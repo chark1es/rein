@@ -26,12 +26,24 @@ const OTHER_PROVIDERS_BOUND: Duration = Duration::from_secs(15);
 /// How many early steer receipts a session remembers.
 const READ_STEER_LIMIT: usize = 64;
 
+/// The code Copilot reports a lost session with.
+const LOST_SESSION_CODE: i64 = -32_603;
+/// What Copilot answers every prompt with once its process lost the session,
+/// until the process is replaced.
+const COPILOT_LOST_SESSION: &[&str] = &[
+    "session event delivery failed: session not found: ",
+    "session lock unavailable during is_session_generation_current: acquisition timed out",
+];
+
 /// The agent behind an ACP client.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum AcpVendor {
     /// Any agent that gets the shared runtime's behaviour alone.
     #[default]
     Standard,
+    /// GitHub Copilot, its CLI or its SDK. Its frames are the shared ones;
+    /// only its lost sessions are its own.
+    Copilot,
     /// Kiro's CLI, V3 engine.
     Kiro,
     /// fx.
@@ -42,10 +54,44 @@ impl AcpVendor {
     /// The vendor of a provider in [`crate::acp_providers`].
     pub(crate) fn of_provider(id: &str) -> Self {
         match id {
+            "copilot" => Self::Copilot,
             "kiro" => Self::Kiro,
             "fx" => Self::Fx,
             _ => Self::Standard,
         }
+    }
+
+    /// Whether this agent's frames are mapped by the shared runtime alone.
+    pub(crate) fn has_shared_frames(self) -> bool {
+        matches!(self, Self::Standard | Self::Copilot)
+    }
+
+    /// Whether a failed prompt says that the agent lost its session, so every
+    /// later prompt to this process fails the same way.
+    pub(crate) fn lost_session(self, error: &AcpError) -> bool {
+        let AcpError::Rpc {
+            code: LOST_SESSION_CODE,
+            message,
+            data,
+            ..
+        } = error
+        else {
+            return false;
+        };
+        // Older versions put the cause in `data.details`.
+        let details = data
+            .as_ref()
+            .and_then(|data| data.get("details"))
+            .and_then(Value::as_str);
+        self == Self::Copilot
+            && [Some(message.as_str()), details]
+                .into_iter()
+                .flatten()
+                .any(|text| {
+                    COPILOT_LOST_SESSION
+                        .iter()
+                        .any(|marker| text.contains(marker))
+                })
     }
 
     /// `_meta` for `initialize`'s client capabilities.
@@ -66,7 +112,7 @@ impl AcpVendor {
     /// Whether this agent reads a message into a turn that is running.
     pub(crate) fn steers(self, capabilities: &AgentCapabilities) -> bool {
         match self {
-            Self::Standard => false,
+            Self::Standard | Self::Copilot => false,
             Self::Kiro => kiro::is_v3(&capabilities.raw),
             Self::Fx => fx::steers(&capabilities.raw),
         }
@@ -96,6 +142,7 @@ impl AcpVendor {
             code,
             message,
             data,
+            ..
         } = error
         else {
             return None;
@@ -105,7 +152,7 @@ impl AcpVendor {
             return None;
         }
         let retryable = match self {
-            Self::Standard => return None,
+            Self::Standard | Self::Copilot => return None,
             Self::Kiro => kiro::retryable(data.as_ref()),
             Self::Fx => fx::retryable(*code),
         };
@@ -116,7 +163,7 @@ impl AcpVendor {
     pub(crate) fn shown_model(self, options: &Value, model: &str) -> String {
         match self {
             Self::Fx => fx::shown_model(options, model),
-            Self::Standard | Self::Kiro => model.to_owned(),
+            Self::Standard | Self::Copilot | Self::Kiro => model.to_owned(),
         }
     }
 }
@@ -145,7 +192,7 @@ pub(crate) async fn prepare_model(
         undo: None,
     };
     match client.vendor() {
-        AcpVendor::Standard => {}
+        AcpVendor::Standard | AcpVendor::Copilot => {}
         AcpVendor::Kiro => {
             if !reveal_kiro_models(client, session).await? {
                 return Ok(request);
@@ -237,7 +284,7 @@ pub(crate) async fn settle_model(client: &AcpClient, session: &mut AcpSessionInf
 async fn wait_for_model(client: &AcpClient, session: &mut AcpSessionInfo, model: &str) {
     let deadline = tokio::time::Instant::now() + MODEL_ADVERT_BOUND;
     loop {
-        if let Some(update) = client.latest_config_update() {
+        if let Some(update) = client.latest_config_update(&session.session_id) {
             session.apply_config_at(update.seq, update.config);
         }
         if current_value(&session.config_options, kiro::MODEL_OPTION).as_deref() == Some(model) {
@@ -292,7 +339,7 @@ pub(crate) async fn set_option(
     if let Some(reply) = reply {
         session.apply_config_at(reply.seq, reply.config);
     }
-    if let Some(update) = client.latest_config_update() {
+    if let Some(update) = client.latest_config_update(&session.session_id) {
         session.apply_config_at(update.seq, update.config);
     }
     Ok(())
@@ -435,6 +482,7 @@ mod tests {
         let refused = AcpError::Rpc {
             code: -32_000,
             message: "The model 'x' is not available.".into(),
+            reason: None,
             data: Some(json!({"retryErrorType": "CLIENT_ERROR"})),
         };
         assert_eq!(AcpVendor::Standard.prompt_failure(&refused), None);
@@ -446,9 +494,35 @@ mod tests {
             AcpVendor::Fx.prompt_failure(&AcpError::Rpc {
                 code: -32_603,
                 message: "internal".into(),
+                reason: None,
                 data: None,
             }),
             Some(("internal".into(), true))
         );
+    }
+
+    #[test]
+    fn only_copilots_own_words_mean_a_lost_session() {
+        let failed = |code: i64, message: &str, data: Option<Value>| AcpError::Rpc {
+            code,
+            message: message.into(),
+            reason: None,
+            data,
+        };
+        let marker = "session event delivery failed: session not found: s-1";
+        let lost = failed(-32_603, marker, None);
+        assert!(AcpVendor::Copilot.lost_session(&lost));
+        assert!(AcpVendor::Copilot.lost_session(&failed(
+            -32_603,
+            "Internal error",
+            Some(json!({"details": marker}))
+        )));
+        assert!(!AcpVendor::Standard.lost_session(&lost));
+        assert!(!AcpVendor::Copilot.lost_session(&failed(-32_602, marker, None)));
+        assert!(!AcpVendor::Copilot.lost_session(&failed(
+            -32_603,
+            "The tool failed: session not found",
+            None
+        )));
     }
 }

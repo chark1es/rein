@@ -21,8 +21,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::process::{GroupSignal, StderrRing, signal_group, spawn_agent, spawn_stderr_reader};
 use super::protocol::{
-    ACP_PROTOCOL_VERSION, AcpPermissionRequest, AcpPromptResult, AcpServerInfo, AcpSessionInfo,
-    AcpUpdate, AgentCapabilities, JSONRPC_VERSION, PromptContent, field, parse_session_update,
+    ACP_PROTOCOL_VERSION, AcpCommand, AcpPermissionRequest, AcpPromptResult, AcpServerInfo,
+    AcpSessionInfo, AcpUpdate, AgentCapabilities, JSONRPC_VERSION, PromptContent, field,
+    parse_session_update, string_field,
 };
 use crate::{TransportCloseKind, TransportHealth};
 
@@ -75,6 +76,11 @@ const STEER_TIMEOUT: Duration = Duration::from_secs(8);
 /// desktop's quit budget.
 const CANCEL_ANSWER_GRACE: Duration = Duration::from_secs(2);
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
+/// A shorter credential is left alone: taking `1` out would garble the text.
+const HIDDEN_CREDENTIAL_BYTES: usize = 6;
+/// How many sessions of one process the reader keeps announcements for. An
+/// agent can run subagents in sessions of their own.
+const ANNOUNCED_SESSIONS: usize = 64;
 /// How long the supervisor waits for the stderr reader to drain after exit.
 ///
 /// A grandchild can inherit the agent's stderr and hold the pipe open past the
@@ -121,6 +127,30 @@ pub struct AcpClientConfig {
 }
 
 impl AcpClientConfig {
+    /// `text` without the credentials this agent was started with, its own
+    /// and the ones it inherited.
+    fn hide_credentials(&self, text: &str) -> String {
+        let inherited = std::env::vars_os().filter_map(|(name, value)| {
+            Some((name.into_string().ok()?, value.into_string().ok()?))
+        });
+        let mut values: Vec<String> = self
+            .env
+            .clone()
+            .into_iter()
+            .chain(inherited)
+            .filter(|(name, _)| super::rpc_error::names_a_secret(name))
+            .map(|(_, value)| value.trim().to_owned())
+            .filter(|value| value.len() >= HIDDEN_CREDENTIAL_BYTES)
+            .collect();
+        // Longest first, so a value inside another leaves nothing of it.
+        values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        values
+            .iter()
+            .fold(self.hidden.redact(text), |text, value| {
+                text.replace(value.as_str(), "[redacted]")
+            })
+    }
+
     /// Creates a configuration for `program` rooted at `workspace`.
     pub fn new(program: impl Into<PathBuf>, workspace: impl Into<PathBuf>) -> Self {
         Self {
@@ -199,12 +229,15 @@ pub enum AcpError {
         message: String,
     },
     /// The agent answered with a JSON-RPC error.
-    #[error("ACP agent error {code}: {message}")]
+    #[error("ACP agent error {code}: {message}{}", super::rpc_error::after_message(.reason))]
     Rpc {
         /// JSON-RPC error code.
         code: i64,
         /// Error message.
         message: String,
+        /// The plain-text reason in `data`, short and without secrets. Unlike
+        /// `data` it can be shown.
+        reason: Option<String>,
         /// Optional error data.
         data: Option<Value>,
     },
@@ -361,6 +394,18 @@ pub struct AcpConfigSnapshot {
     pub config: Value,
 }
 
+/// What an agent last announced for one session, kept by the reader itself so
+/// it does not depend on a turn that runs or an event that is delivered.
+#[derive(Default)]
+struct Announced {
+    /// The newest `current_mode_update`.
+    mode: Option<(u64, String)>,
+    /// The newest option list.
+    config: Option<AcpConfigSnapshot>,
+    /// The newest list of slash commands.
+    commands: Option<Vec<AcpCommand>>,
+}
+
 struct OutgoingFrame {
     /// The frame to write. `Null` is a flush barrier: the writer writes
     /// nothing and only acknowledges it, once every earlier frame is written.
@@ -402,6 +447,7 @@ impl PendingPrompt {
             return Err(AcpError::Rpc {
                 code: -32_603,
                 message: "The conversation could not be compacted.".into(),
+                reason: None,
                 data: None,
             });
         }
@@ -509,9 +555,8 @@ struct Shared {
     /// The sequence number of the last frame the reader parsed, in the order
     /// the agent wrote them. Replies and notifications share it.
     frame_seq: AtomicU64,
-    /// The newest option list a `config_option_update` announced, recorded by
-    /// the reader itself so it never waits behind the turn bridge.
-    config_update: Mutex<Option<AcpConfigSnapshot>>,
+    /// What the agent announced, by session.
+    announced: Mutex<HashMap<String, Announced>>,
     server: Mutex<Option<AcpServerInfo>>,
     stderr: StderrRing,
     pid: Option<u32>,
@@ -865,7 +910,7 @@ impl AcpClient {
             prompt_generation: AtomicU64::new(0),
             fx_subagents: AtomicBool::new(false),
             frame_seq: AtomicU64::new(0),
-            config_update: Mutex::new(None),
+            announced: Mutex::new(HashMap::new()),
             server: Mutex::new(None),
             stderr,
             pid,
@@ -1030,11 +1075,13 @@ impl AcpClient {
             .await?;
         let mut info = AcpSessionInfo::from_value(&result, "");
         info.config_seq = opening_config_seq(&result, seq);
+        info.opened_seq = seq;
         if info.session_id.is_empty() {
             return Err(AcpError::Protocol {
                 message: "session/new returned no sessionId".into(),
             });
         }
+        self.keep_announcements(&info.session_id);
         Ok(info)
     }
 
@@ -1072,9 +1119,13 @@ impl AcpClient {
             }),
             extra,
         );
-        let (seq, result) = self.call_consuming_replay("session/load", params).await?;
+        let (seq, result) = self
+            .call_consuming_replay("session/load", session_id, params)
+            .await?;
         let mut info = AcpSessionInfo::from_value(&result, session_id);
         info.config_seq = opening_config_seq(&result, seq);
+        info.opened_seq = seq;
+        self.keep_announcements(&info.session_id);
         Ok(info)
     }
 
@@ -1084,14 +1135,32 @@ impl AcpClient {
     /// reply. Nothing consumes the event stream yet at startup, so this drains
     /// it alongside the call. Only `session/update` frames are dropped: a death
     /// report, a permission hand or an error that arrives meanwhile is handed
-    /// back to the stream once the call settles.
+    /// back to the stream once the call settles. So is the session's last list
+    /// of slash commands, which is not part of its history.
     async fn call_consuming_replay(
         &self,
         method: &'static str,
+        session_id: &str,
         params: Value,
     ) -> Result<(u64, Value), AcpError> {
         let mut receiver = lock(&self.shared.events_rx).take();
         let mut kept = Vec::new();
+        let mut commands = None;
+        let mut keep = |event: AcpEvent| {
+            let lists_commands = matches!(
+                &event,
+                AcpEvent::SessionUpdate {
+                    update: AcpUpdate::AvailableCommands { .. },
+                    session_id: owner,
+                    ..
+                } if owner == session_id
+            );
+            if lists_commands {
+                commands = Some(event);
+            } else if !matches!(event, AcpEvent::SessionUpdate { .. }) {
+                kept.push(event);
+            }
+        };
         let result = match receiver.as_mut() {
             None => {
                 self.call_sequenced(method, params, Some(SESSION_TIMEOUT))
@@ -1104,8 +1173,7 @@ impl AcpClient {
                     tokio::select! {
                         result = &mut call => break result,
                         event = receiver.recv() => match event {
-                            Some(AcpEvent::SessionUpdate { .. }) => {}
-                            Some(event) => kept.push(event),
+                            Some(event) => keep(event),
                             // The transport is gone; the call reports that.
                             None => break call.await,
                         },
@@ -1125,11 +1193,7 @@ impl AcpClient {
             loop {
                 loop {
                     match receiver.try_recv() {
-                        Ok(event) => {
-                            if !matches!(event, AcpEvent::SessionUpdate { .. }) {
-                                kept.push(event);
-                            }
-                        }
+                        Ok(event) => keep(event),
                         Err(mpsc::error::TryRecvError::Empty) => break,
                         Err(mpsc::error::TryRecvError::Disconnected) => break,
                     }
@@ -1143,7 +1207,7 @@ impl AcpClient {
             }
             // Hand back what arrived during the load before anything newer can
             // be read, so a permission request or an error keeps its order.
-            for event in kept {
+            for event in kept.into_iter().chain(commands) {
                 publish(&self.shared, event);
             }
             *lock(&self.shared.events_rx) = Some(receiver);
@@ -1188,6 +1252,8 @@ impl AcpClient {
             .await?;
         let mut info = AcpSessionInfo::from_value(&result, session_id);
         info.config_seq = opening_config_seq(&result, seq);
+        info.opened_seq = seq;
+        self.keep_announcements(&info.session_id);
         Ok(info)
     }
 
@@ -1288,13 +1354,24 @@ impl AcpClient {
 
     /// Switches the session mode (`session/set_mode`).
     pub async fn set_mode(&self, session_id: &str, mode_id: &str) -> Result<(), AcpError> {
-        self.call(
+        self.set_mode_sequenced(session_id, mode_id)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::set_mode`], returning the reply frame's sequence number.
+    pub(crate) async fn set_mode_sequenced(
+        &self,
+        session_id: &str,
+        mode_id: &str,
+    ) -> Result<u64, AcpError> {
+        self.call_sequenced(
             "session/set_mode",
             json!({"sessionId": session_id, "modeId": mode_id}),
             Some(SESSION_TIMEOUT),
         )
         .await
-        .map(|_| ())
+        .map(|(seq, _)| seq)
     }
 
     /// Selects one ACP v1 session config option (`session/set_config_option`).
@@ -1313,6 +1390,19 @@ impl AcpClient {
         config_id: &str,
         value: &str,
     ) -> Result<Option<AcpConfigSnapshot>, AcpError> {
+        self.set_config_option_sequenced(session_id, config_id, value)
+            .await
+            .map(|(_, config)| config)
+    }
+
+    /// [`Self::set_config_option`], returning the reply frame's sequence
+    /// number also when the reply carries no list.
+    pub(crate) async fn set_config_option_sequenced(
+        &self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<(u64, Option<AcpConfigSnapshot>), AcpError> {
         let (seq, result) = self
             .call_sequenced(
                 "session/set_config_option",
@@ -1320,17 +1410,76 @@ impl AcpClient {
                 Some(SESSION_TIMEOUT),
             )
             .await?;
-        Ok(field(&result, &["configOptions", "config_options"])
+        let config = field(&result, &["configOptions", "config_options"])
             .filter(|config| config.is_array())
             .map(|config| AcpConfigSnapshot {
                 seq,
                 config: config.clone(),
-            }))
+            });
+        // A model or effort reply can also change the permission level while
+        // a turn is live. Keep it visible to the guard, without overwriting an
+        // announcement the reader already received after this reply.
+        if let Some(reply) = &config
+            && let Some(session) = lock(&self.shared.announced).get_mut(session_id)
+            && session.config.as_ref().is_none_or(|known| known.seq < seq)
+        {
+            session.config = Some(reply.clone());
+        }
+        Ok((seq, config))
     }
 
-    /// The newest option list a `config_option_update` announced, if any.
-    pub fn latest_config_update(&self) -> Option<AcpConfigSnapshot> {
-        lock(&self.shared.config_update).clone()
+    /// The newest mode the agent announced for a session, with the sequence
+    /// number of the frame that named it. Agents whose mode controls their
+    /// permissions may announce it through either ACP interface, even when
+    /// the adapter writes the level with `session/set_mode`.
+    pub(crate) fn announced_mode(
+        &self,
+        session_id: &str,
+        config_id: Option<&str>,
+        mode_updates: bool,
+    ) -> Option<(u64, String)> {
+        let announced = lock(&self.shared.announced);
+        let session = announced.get(session_id)?;
+        let listed = session.config.as_ref().and_then(|list| {
+            let option = match config_id {
+                Some(id) => super::vendor::option(&list.config, id)?,
+                None if mode_updates => super::protocol::mode_option(&list.config)?,
+                None => return None,
+            };
+            let mode = string_field(option, &["currentValue", "current_value"])?;
+            Some((list.seq, mode))
+        });
+        listed
+            .into_iter()
+            .chain(session.mode.clone().filter(|_| mode_updates))
+            .max_by_key(|(seq, _)| *seq)
+    }
+
+    /// The newest slash commands the agent announced for a session.
+    pub(crate) fn announced_commands(&self, session_id: &str) -> Option<Vec<AcpCommand>> {
+        lock(&self.shared.announced)
+            .get(session_id)?
+            .commands
+            .clone()
+    }
+
+    /// The newest option list from a session update or option write, if any.
+    pub fn latest_config_update(&self, session_id: &str) -> Option<AcpConfigSnapshot> {
+        lock(&self.shared.announced).get(session_id)?.config.clone()
+    }
+
+    /// The sequence number of the last frame read. What the agent announces
+    /// from now on has a higher one.
+    pub(crate) fn last_frame_seq(&self) -> u64 {
+        self.shared.frame_seq.load(Ordering::SeqCst)
+    }
+
+    /// Makes room for a session rein opened, whatever number of its own
+    /// sessions the agent announces things for.
+    fn keep_announcements(&self, session_id: &str) {
+        lock(&self.shared.announced)
+            .entry(session_id.to_owned())
+            .or_default();
     }
 
     /// Closes the session (`session/close`).
@@ -1343,8 +1492,12 @@ impl AcpClient {
         .await?;
         if self.vendor() == super::AcpVendor::Fx {
             // A later resume may omit configOptions and announce them in a
-            // notification instead. Only the reopened session can confirm them.
-            *lock(&self.shared.config_update) = None;
+            // notification instead. Only the reopened session can confirm them,
+            // and the mode the closed one was in is not the reopened one's.
+            if let Some(session) = lock(&self.shared.announced).get_mut(session_id) {
+                session.config = None;
+                session.mode = None;
+            }
         }
         Ok(())
     }
@@ -1943,14 +2096,17 @@ fn publish(shared: &Arc<Shared>, event: AcpEvent) -> bool {
 ///
 /// Every event that is neither a settlement nor one of the reserved events is
 /// counted, including unknown notifications and the error an unparseable stdout
-/// line produces: those can flood just as a chatty agent's text can. An option
-/// update (`config_option_update`) is the exception: it changes what the
-/// session offers, it is rare, and losing it would leave the controls stale,
+/// line produces: those can flood just as a chatty agent's text can. An update
+/// of the options, the mode or the slash commands is the exception: it changes
+/// what the session offers, it is rare, and losing it would leave that stale,
 /// so like a settlement it keeps its place and is never dropped.
 fn is_counted_event(event: &AcpEvent) -> bool {
     match event {
         AcpEvent::SessionUpdate {
-            update: AcpUpdate::ConfigOptions { .. },
+            update:
+                AcpUpdate::ConfigOptions { .. }
+                | AcpUpdate::CurrentMode { .. }
+                | AcpUpdate::AvailableCommands { .. },
             ..
         } => false,
         AcpEvent::SessionUpdate { .. } | AcpEvent::Notification { .. } | AcpEvent::Error { .. } => {
@@ -2260,17 +2416,7 @@ impl BadFrames {
 async fn handle_notification(shared: &Arc<Shared>, seq: u64, method: &str, params: Value) {
     if method == "session/update" {
         if let Some((session_id, update)) = parse_session_update(&params) {
-            if let AcpUpdate::ConfigOptions { config } = &update
-                && config.is_array()
-            {
-                let mut latest = lock(&shared.config_update);
-                if latest.as_ref().is_none_or(|known| known.seq < seq) {
-                    *latest = Some(AcpConfigSnapshot {
-                        seq,
-                        config: config.clone(),
-                    });
-                }
-            }
+            record_announcement(shared, seq, &session_id, &update);
             // Tag the update with the prompt it follows. The reader reads the
             // generation when it reads the frame, so an update read while no
             // prompt runs is tagged 0 and dropped by the bridge.
@@ -2302,6 +2448,36 @@ async fn handle_notification(shared: &Arc<Shared>, seq: u64, method: &str, param
             params,
         },
     );
+}
+
+/// Keeps what describes the session rather than a turn.
+fn record_announcement(shared: &Shared, seq: u64, session_id: &str, update: &AcpUpdate) {
+    if !matches!(
+        update,
+        AcpUpdate::CurrentMode { .. }
+            | AcpUpdate::ConfigOptions { .. }
+            | AcpUpdate::AvailableCommands { .. }
+    ) {
+        return;
+    }
+    let mut announced = lock(&shared.announced);
+    if announced.len() >= ANNOUNCED_SESSIONS && !announced.contains_key(session_id) {
+        return;
+    }
+    let session = announced.entry(session_id.to_owned()).or_default();
+    match update {
+        AcpUpdate::CurrentMode { mode_id } if !mode_id.is_empty() => {
+            session.mode = Some((seq, mode_id.clone()));
+        }
+        AcpUpdate::ConfigOptions { config } if config.is_array() => {
+            session.config = Some(AcpConfigSnapshot {
+                seq,
+                config: config.clone(),
+            });
+        }
+        AcpUpdate::AvailableCommands { commands } => session.commands = Some(commands.clone()),
+        _ => {}
+    }
 }
 
 async fn handle_inbound(shared: &Arc<Shared>, id: Value, method: &str, params: Value) {
@@ -2501,14 +2677,18 @@ fn resolve_response(shared: &Arc<Shared>, seq: u64, id: Value, frame: &Value) {
         return;
     };
     let outcome = if let Some(error) = frame.get("error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown ACP error");
+        let data = error.get("data");
         Err(AcpError::Rpc {
             code: error.get("code").and_then(Value::as_i64).unwrap_or(-32_603),
-            message: error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown ACP error")
-                .to_string(),
-            data: error.get("data").cloned(),
+            message: shared.config.hide_credentials(message),
+            reason: super::rpc_error::reason(message, data, |text| {
+                shared.config.hide_credentials(text)
+            }),
+            data: data.cloned(),
         })
     } else {
         Ok((seq, frame.get("result").cloned().unwrap_or(Value::Null)))
@@ -2539,10 +2719,12 @@ fn clone_error(error: &AcpError) -> AcpError {
         AcpError::Rpc {
             code,
             message,
+            reason,
             data,
         } => AcpError::Rpc {
             code: *code,
             message: message.clone(),
+            reason: reason.clone(),
             data: data.clone(),
         },
         AcpError::Timeout { method, seconds } => AcpError::Timeout {

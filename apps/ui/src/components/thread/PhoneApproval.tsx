@@ -63,6 +63,8 @@ export function PhoneApprovalSheet({
   };
   // A question or a plan is answered in the sheet, then the sheet closes.
   const answer = (decision: "approve" | "deny", optionId?: string) => {
+    // A second tap or Enter while the sheet slides away answers nothing.
+    if (!open) return;
     const sent = respondApproval(thread.thread_id, approval.approvalId, decision, optionId);
     if (optionId === undefined) draft.leave(sent);
     setOpen(false);
@@ -157,7 +159,7 @@ export function PhoneApprovalSheet({
             >
               {t("approval.skip")}
             </button>
-            {draft.oneTap ? null : (
+            {draft.showSend ? (
               <button
                 type="button"
                 className={buttonVariants()}
@@ -169,7 +171,7 @@ export function PhoneApprovalSheet({
               >
                 {t("approval.sendAnswer")}
               </button>
-            )}
+            ) : null}
           </SheetFooter>
         ) : isPlan ? (
           <SheetFooter>

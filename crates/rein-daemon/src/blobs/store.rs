@@ -36,9 +36,6 @@ use sqlx::{Row, SqlitePool};
 use super::upload::AppendError;
 use super::upload::{UPLOAD_CHUNK_SIZE, UploadOwner, UploadSession};
 
-/// Bytes returned per binary frame by `GetBlob`.
-pub const DOWNLOAD_CHUNK_SIZE: usize = 256 * 1024;
-
 /// Longest display name kept in metadata; the filesystem limit is 255 bytes
 /// and the id prefix is added on materialisation.
 const MAX_NAME_LEN: usize = 120;
@@ -852,13 +849,30 @@ impl BlobStore {
         self.next_stream.fetch_add(1, Ordering::SeqCst)
     }
 
-    /// Metadata and bytes for a `GetBlob` response.
+    /// Metadata and bytes, read in one go. A connection streams them with
+    /// [`Self::open_download`] instead.
     pub async fn download(
         &self,
         id: &AttachmentId,
         range: Option<BlobRange>,
         thumbnail: bool,
     ) -> Result<(BlobDownload, Vec<u8>), BlobError> {
+        let (download, source) = self.open_download(id, range, thumbnail).await?;
+        let len = usize::try_from(download.size).unwrap_or(usize::MAX);
+        let bytes = tokio::task::spawn_blocking(move || source.open()?.next_chunk(len))
+            .await
+            .map_err(|error| BlobError::Io(std::io::Error::other(error)))??;
+        Ok((download, bytes))
+    }
+
+    /// Metadata for a `GetBlob` response, and where its bytes are read from.
+    /// Reads none of them yet.
+    pub async fn open_download(
+        &self,
+        id: &AttachmentId,
+        range: Option<BlobRange>,
+        thumbnail: bool,
+    ) -> Result<(BlobDownload, BlobSource), BlobError> {
         let info = self.info(id).await?;
         if thumbnail && !info.has_thumbnail {
             return Err(BlobError::NotFound(format!(
@@ -873,16 +887,10 @@ impl BlobStore {
         };
         let offset = range.map(|range| range.offset).unwrap_or(0);
         let length = range.and_then(|range| range.length);
-        // Only the asked-for bytes are read, on the blocking pool: the UI's
-        // one-byte existence probe used to read the whole blob (up to the
-        // 50 MB cap) on an async worker.
-        let slice = tokio::task::spawn_blocking(move || {
-            let mut file = std::fs::File::open(&path)?;
-            read_range(&mut file, offset, length)
-        })
-        .await
-        .map_err(|error| BlobError::Io(std::io::Error::other(error)))??
-        .ok_or_else(|| BlobError::NotFound(format!("byte offset {offset} in {}", id.as_str())))?;
+        let whole = tokio::fs::metadata(&path).await?.len();
+        let size = range_len(whole, offset, length).ok_or_else(|| {
+            BlobError::NotFound(format!("byte offset {offset} in {}", id.as_str()))
+        })?;
         let stream_id = self.next_stream.fetch_add(1, Ordering::SeqCst);
         Ok((
             BlobDownload {
@@ -893,12 +901,17 @@ impl BlobStore {
                 } else {
                     info.mime
                 },
-                size: slice.len() as u64,
+                size,
                 offset,
                 stream_id,
                 thumbnail,
             },
-            slice,
+            BlobSource {
+                path,
+                whole,
+                offset,
+                size,
+            },
         ))
     }
 
@@ -1580,23 +1593,61 @@ fn truncate_name(name: &str, max: usize) -> String {
 /// telling entry names come a little later, so this leaves room.
 const SNIFF_BYTES: u64 = 256 * 1024;
 
-/// Reads `length` bytes (or the rest) from `offset`, reading nothing else.
-/// `None` when `offset` is past the end.
-fn read_range<R: Read + Seek>(
-    reader: &mut R,
+/// How many bytes a range of a `size`-byte blob holds: `length`, or fewer when
+/// the blob ends first. `None` when `offset` is past the end.
+fn range_len(size: u64, offset: u64, length: Option<u64>) -> Option<u64> {
+    let available = size.checked_sub(offset)?;
+    Some(length.map_or(available, |length| length.min(available)))
+}
+
+/// The bytes one `GetBlob` asked for, not read yet. It holds no file open, so
+/// many downloads can wait for their turn.
+#[derive(Debug)]
+pub struct BlobSource {
+    path: PathBuf,
+    /// Size of the whole file when the reply was put together.
+    whole: u64,
     offset: u64,
-    length: Option<u64>,
-) -> std::io::Result<Option<Vec<u8>>> {
-    let size = reader.seek(SeekFrom::End(0))?;
-    if offset > size {
-        return Ok(None);
+    size: u64,
+}
+
+impl BlobSource {
+    /// Opens the file at the first asked-for byte. A file of another size than
+    /// the reply was made from is an error. A replacement thumbnail can have
+    /// a different length even though the original is immutable.
+    pub fn open(&self) -> std::io::Result<BlobReader> {
+        let mut file = std::fs::File::open(&self.path)?;
+        if file.metadata()?.len() != self.whole {
+            return Err(std::io::Error::other("the blob changed size"));
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        Ok(BlobReader {
+            reader: file,
+            left: self.size,
+        })
     }
-    let available = size - offset;
-    let wanted = length.map_or(available, |length| length.min(available));
-    reader.seek(SeekFrom::Start(offset))?;
-    let mut bytes = Vec::with_capacity(usize::try_from(wanted).unwrap_or(0));
-    reader.take(wanted).read_to_end(&mut bytes)?;
-    Ok(Some(bytes))
+}
+
+/// Reads a [`BlobSource`] in pieces, and nothing past its end.
+#[derive(Debug)]
+pub struct BlobReader<R = std::fs::File> {
+    reader: R,
+    left: u64,
+}
+
+impl<R: Read> BlobReader<R> {
+    /// The next piece, at most `len` bytes; empty once everything was read. A
+    /// file that ends before the promised size is an error.
+    pub fn next_chunk(&mut self, len: usize) -> std::io::Result<Vec<u8>> {
+        let want = self.left.min(len as u64);
+        let mut bytes = Vec::with_capacity(want as usize);
+        (&mut self.reader).take(want).read_to_end(&mut bytes)?;
+        if (bytes.len() as u64) < want {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        self.left -= want;
+        Ok(bytes)
+    }
 }
 
 /// The BLAKE3 hash of everything `reader` holds, and its first `head` bytes,
@@ -1751,9 +1802,21 @@ fn write_thumbnail(blob_path: &Path) -> bool {
     let mut thumbnail = image.pixels.thumbnail(256, 256);
     thumbnail.apply_orientation(image.orientation);
     let path = thumbnail_beside(blob_path);
-    thumbnail
-        .save_with_format(&path, image::ImageFormat::Png)
-        .is_ok()
+    // Regeneration can race a download. Keep the previous image readable
+    // until the entire replacement is ready, including for same-size PNGs.
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let Ok(mut temp) = tempfile::NamedTempFile::new_in(dir) else {
+        return false;
+    };
+    if thumbnail
+        .write_to(temp.as_file_mut(), image::ImageFormat::Png)
+        .is_err()
+    {
+        return false;
+    }
+    temp.persist(path).is_ok()
 }
 
 fn thumbnail_beside(blob_path: &Path) -> PathBuf {
@@ -1882,50 +1945,59 @@ mod tests {
         }
     }
 
-    impl<R: Seek> Seek for Counting<R> {
-        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
-            self.inner.seek(position)
-        }
+    #[test]
+    fn a_range_stops_at_the_end_of_the_blob() {
+        assert_eq!(range_len(100, 0, None), Some(100));
+        assert_eq!(range_len(100, 40, None), Some(60));
+        assert_eq!(range_len(100, 40, Some(16)), Some(16));
+        assert_eq!(range_len(100, 97, Some(100)), Some(3));
+        assert_eq!(range_len(100, 40, Some(0)), Some(0));
+        assert_eq!(range_len(100, 100, None), Some(0));
+        assert_eq!(range_len(100, 101, None), None);
     }
 
     #[test]
-    fn a_range_read_reads_only_the_range() {
-        let blob: Vec<u8> = (0..10 * 1024 * 1024u32).map(|i| i as u8).collect();
-        let mut reader = Counting {
-            inner: std::io::Cursor::new(&blob),
-            read: 0,
+    fn a_blob_that_changed_size_since_its_reply_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.thumb.png");
+        std::fs::write(&path, b"half").unwrap();
+        let source = BlobSource {
+            path: path.clone(),
+            whole: 4,
+            offset: 1,
+            size: 3,
         };
-        let probe = read_range(&mut reader, 0, Some(1)).unwrap().unwrap();
-        assert_eq!(probe, vec![0]);
-        assert_eq!(
-            reader.read, 1,
-            "a one-byte probe reads one byte, not the blob"
-        );
+        assert_eq!(source.open().unwrap().next_chunk(64).unwrap(), b"alf");
+        std::fs::write(&path, b"half and the rest").unwrap();
+        assert!(source.open().is_err(), "a part is never passed off as whole");
+    }
 
-        reader.read = 0;
-        let middle = read_range(&mut reader, 1_000, Some(16)).unwrap().unwrap();
-        assert_eq!(middle, blob[1_000..1_016]);
-        assert_eq!(reader.read, 16);
+    #[test]
+    fn a_blob_is_read_in_pieces_and_never_past_its_range() {
+        let blob: Vec<u8> = (0..1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let mut reader = BlobReader {
+            reader: Counting {
+                inner: blob.as_slice(),
+                read: 0,
+            },
+            left: 100_000,
+        };
+        let first = reader.next_chunk(64 * 1024).unwrap();
+        assert_eq!(first, blob[..64 * 1024]);
+        assert_eq!(reader.reader.read, 64 * 1024, "one piece at a time");
+        let rest = reader.next_chunk(64 * 1024).unwrap();
+        assert_eq!(rest, blob[64 * 1024..100_000]);
+        assert_eq!(reader.reader.read, 100_000);
+        assert!(reader.next_chunk(64 * 1024).unwrap().is_empty());
 
-        let tail = read_range(&mut reader, blob.len() as u64 - 3, Some(100))
-            .unwrap()
-            .unwrap();
+        let mut cut = BlobReader {
+            reader: &blob[..10],
+            left: 11,
+        };
         assert_eq!(
-            tail,
-            blob[blob.len() - 3..],
-            "a length past the end stops at the end"
-        );
-        let rest = read_range(&mut reader, blob.len() as u64 - 2, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(rest.len(), 2);
-        assert_eq!(
-            read_range(&mut reader, blob.len() as u64, None).unwrap(),
-            Some(Vec::new())
-        );
-        assert_eq!(
-            read_range(&mut reader, blob.len() as u64 + 1, None).unwrap(),
-            None
+            cut.next_chunk(64).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof,
+            "a file shorter than promised is never passed off as whole"
         );
     }
 
@@ -2355,6 +2427,30 @@ mod tests {
             .write_to(&mut out, image::ImageFormat::Png)
             .unwrap();
         out.into_inner()
+    }
+
+    #[test]
+    fn regenerating_a_thumbnail_leaves_an_open_reader_on_the_original_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("blob");
+        let path = thumbnail_beside(&original);
+        let previous = png(32, 32);
+        std::fs::write(&path, &previous).unwrap();
+        let mut reader = std::fs::File::open(&path).unwrap();
+        std::fs::write(&original, png(300, 200)).unwrap();
+        let replaced = write_thumbnail(&original);
+        let mut held = Vec::new();
+        reader.read_to_end(&mut held).unwrap();
+        assert_eq!(held, previous);
+        drop(reader);
+        if cfg!(windows) && !replaced {
+            // Windows can refuse replacement while another handle is open.
+            assert_eq!(std::fs::read(&path).unwrap(), previous);
+            assert!(write_thumbnail(&original));
+        } else {
+            assert!(replaced);
+        }
+        assert_ne!(std::fs::read(path).unwrap(), previous);
     }
 
     #[tokio::test]

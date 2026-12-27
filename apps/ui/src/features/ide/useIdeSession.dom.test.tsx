@@ -15,6 +15,7 @@ import type {
   ThreadId,
   TurnId,
 } from "@/gen";
+import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
 
 import {
@@ -54,6 +55,11 @@ const state = vi.hoisted(() => ({
   readsWhenSent: false,
   /** A file's text on disk, when a test needs more than `<path>\n`. */
   files: {} as Record<string, string>,
+  /** The files a folder lists, by its path; `null` once it is gone. */
+  folders: {} as Record<string, string[] | null>,
+  /** Tells the hook that a watch is back after changes nobody sent. */
+  missed: null as (() => void) | null,
+  ends: new Set<() => void>(),
   /** Daemon events the hook listens to. */
   listeners: [] as Array<(envelope: { event: unknown }) => void>,
   branches: {
@@ -78,6 +84,10 @@ const state = vi.hoisted(() => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({
+    onSessionEnd: (listener: () => void) => {
+      state.ends.add(listener);
+      return () => state.ends.delete(listener);
+    },
     request: async (request: Request) => {
       state.requests.push(request);
       // Numbered when sent, so a held start still answers with its own id.
@@ -97,6 +107,9 @@ vi.mock("@/lib/store/appStore", () => ({
       }
       switch (request.type) {
         case "fs_list":
+          if (state.folders[request.path ?? ""] === null) {
+            throw new ReinRequestError(protoError("not_found", "no such folder"));
+          }
           return { type: "fs_listing", listing: listing(request.path ?? "") };
         case "fs_read":
           return { type: "fs_file", file: seen ?? file(request.path ?? "") };
@@ -162,17 +175,22 @@ vi.mock("@/lib/store/appStore", () => ({
           throw new Error(`unexpected request ${request.type}`);
       }
     },
-    onEvent: (listener: (envelope: { event: unknown }) => void) => {
-      state.listeners.push(listener);
-      return () => {
-        state.listeners = state.listeners.filter((entry) => entry !== listener);
-      };
-    },
   }),
+  onAppEvent: (listener: (envelope: { event: unknown }) => void) => {
+    state.listeners.push(listener);
+    return () => {
+      state.listeners = state.listeners.filter((entry) => entry !== listener);
+    };
+  },
 }));
 
 vi.mock("@/lib/client/fsWatch", () => ({
-  retainWorkspaceWatch: () => () => undefined,
+  retainWorkspaceWatch: (_host: string, _workspace: string, onMissed?: () => void) => {
+    state.missed = onMissed ?? null;
+    return () => {
+      state.missed = null;
+    };
+  },
 }));
 
 const workspace: WorkspaceOption = {
@@ -188,10 +206,10 @@ let project = 0;
 
 function listing(path: string): FsListing {
   const entries =
-    path === ""
-      ? ["a.ts", "b.ts"].map((name) => ({
+    path in state.folders || path === ""
+      ? (state.folders[path] ?? ["a.ts", "b.ts"]).map((name) => ({
           name,
-          path: name,
+          path: path === "" ? name : `${path}/${name}`,
           kind: "file" as const,
           size_bytes: 10,
           modified_at: null,
@@ -368,6 +386,9 @@ beforeEach(() => {
   state.readsWhenSent = false;
   beforeRedraw = null;
   state.files = {};
+  state.folders = {};
+  state.missed = null;
+  state.ends.clear();
   state.listeners = [];
   state.branches = { branches: ["main", "feature"], default_base: "main" };
   state.commits = {
@@ -610,6 +631,9 @@ describe("a dropped reply never leaves a spinner behind", () => {
     await waitFor(() => latest?.state.diffError !== null);
     expect(latest?.state.diffLoading).toBe(false);
     expect(latest?.state.diff).toBeNull();
+    await act(async () => state.missed?.());
+    await waitFor(() => latest?.state.diff?.path === "a.ts");
+    expect(latest?.state.diffError).toBeNull();
   });
 
   it("clears the changed-file spinner when the connection drops", async () => {
@@ -1429,9 +1453,10 @@ describe("the IDE remembers only a few workspaces whole", () => {
     expect(latest?.state.tabs.tabs.find((tab) => tab.path === "a.ts")?.content).toBe(
       "my unsaved edit\n",
     );
-    // Only the file whose contents were dropped is read again.
+    // Each file is read once, the one in front first.
     expect(state.requests.filter((request) => request.type === "fs_read")).toEqual([
       expect.objectContaining({ path: "b.ts" }),
+      expect.objectContaining({ path: "a.ts" }),
     ]);
   });
 });
@@ -1623,20 +1648,109 @@ describe("watcher batches and searches (ADR-209)", () => {
     expect(tab("a.ts")?.content).toBe("mine\n");
   });
 
-  it("re-reads open files after a rescan and leaves an edited one alone", async () => {
+  it("re-reads open files after a rescan and keeps an edited one's text", async () => {
     await openA("one\n");
     state.files["a.ts"] = "two\n";
     await act(async () => emit(batch([], true)));
     await waitFor(() => tab("a.ts")?.content === "two\n");
 
+    // The file under the edit is the one it was typed against: nothing to say.
     await act(async () => latest?.setTabContent("a.ts", "mine\n"));
-    state.files["a.ts"] = "three\n";
-    const reads = state.requests.filter((request) => request.type === "fs_read").length;
     await act(async () => emit(batch([], true)));
     await flush();
-    expect(state.requests.filter((request) => request.type === "fs_read")).toHaveLength(reads);
+    expect(latest?.state.external["a.ts"]).toBeUndefined();
+
+    state.files["a.ts"] = "three\n";
+    await act(async () => emit(batch([], true)));
+    await waitFor(() => latest?.state.external["a.ts"] === "modified");
+    expect(tab("a.ts")?.content).toBe("mine\n");
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(true);
+  });
+
+  /** The connection was replaced and the workspace is watched again. */
+  async function watchedAgain(): Promise<void> {
+    await act(async () => state.missed?.());
+    await flush();
+  }
+
+  it("shows what changed while the connection was away", async () => {
+    await openA("one\n");
+    await act(async () => latest?.openFile("b.ts"));
+    await waitFor(() => tab("b.ts")?.loading === false);
+    await act(async () => latest?.setTabContent("b.ts", "mine\n"));
+    state.files["a.ts"] = "agent\n";
+    state.files["b.ts"] = "agent too\n";
+    await watchedAgain();
+    await waitFor(() => tab("a.ts")?.content === "agent\n");
+    await waitFor(() => latest?.state.external["b.ts"] === "modified");
+    expect(tab("b.ts")?.content).toBe("mine\n");
+    expect(latest?.active?.path).toBe("b.ts");
+  });
+
+  it("shows what changed while the IDE was closed", async () => {
+    await openA("one\n");
+    await act(async () => latest?.openFile("b.ts"));
+    await waitFor(() => tab("b.ts")?.loading === false);
+    await act(async () => latest?.setTabContent("b.ts", "mine\n"));
+    for (const root of roots) act(() => root.unmount());
+    roots = [];
+    state.files["a.ts"] = "agent\n";
+    state.files["b.ts"] = "agent too\n";
+    await mount();
+    await waitFor(() => tab("a.ts")?.content === "agent\n");
+    await waitFor(() => latest?.state.external["b.ts"] === "modified");
+    expect(tab("b.ts")?.content).toBe("mine\n");
+    expect(latest?.active?.path).toBe("b.ts");
+  });
+
+  it("leaves a file as it is when a rescan cannot read it", async () => {
+    await openA("one\n");
+    failNext("fs_read");
+    await watchedAgain();
+    expect(tab("a.ts")?.error).toBeNull();
+    expect(tab("a.ts")?.content).toBe("one\n");
+
+    await act(async () => latest?.setTabContent("a.ts", "mine\n"));
+    failNext("fs_read");
+    await watchedAgain();
     expect(tab("a.ts")?.content).toBe("mine\n");
     expect(latest?.state.external["a.ts"]).toBeUndefined();
+  });
+
+  it("lists open folders again, closes one that is gone and forgets closed ones", async () => {
+    state.folders = { src: ["x.ts"], old: ["y.ts"], shut: ["z.ts"] };
+    await openA("one\n");
+    for (const folder of ["src", "old", "shut"]) {
+      await act(async () => latest?.toggleDirectory(folder));
+      await waitFor(() => latest?.state.listings[folder] !== undefined);
+    }
+    await act(async () => latest?.toggleDirectory("shut"));
+
+    state.folders = { src: ["x.ts", "new.ts"], old: null, shut: ["z.ts"] };
+    state.requests = [];
+    await watchedAgain();
+    await waitFor(() => latest?.state.listings.src?.entries.length === 2);
+    await waitFor(() => latest?.state.expanded.old === undefined);
+    expect(latest?.state.expanded).toEqual({ src: true });
+    expect(Object.keys(latest?.state.listings ?? {}).sort()).toEqual(["", "src"]);
+    expect(latest?.state.treeError).toBeNull();
+    const listed = state.requests.filter((request) => request.type === "fs_list");
+    expect(listed.map((request) => request.path).sort()).toEqual(["", "old", "src"]);
+  });
+
+  it("runs one more rescan for all those asked for during another", async () => {
+    await openA("one\n");
+    state.requests = [];
+    const release = holdNext("fs_read");
+    await act(async () => state.missed?.());
+    await act(async () => state.missed?.());
+    await act(async () => emit(batch([], true)));
+    const reads = () => state.requests.filter((request) => request.type === "fs_read").length;
+    expect(reads()).toBe(1);
+    await releaseHold(release);
+    await waitFor(() => reads() === 2);
+    await flush();
+    expect(reads()).toBe(2);
   });
 
   async function openBoth(): Promise<void> {
@@ -2489,6 +2603,21 @@ describe("watcher batches and searches (ADR-209)", () => {
 
     await switchWorkspace("/elsewhere");
     expect(cancels()).toEqual(["search-1", "search-2"]);
+  });
+
+  it("a lost session ends the search without cancelling the next session’s id", async () => {
+    await mount();
+    await act(async () => {
+      await latest?.runSearch({ query: "foo", regex: false, caseSensitive: false, glob: null });
+    });
+    act(() => {
+      for (const end of [...state.ends]) end();
+    });
+    expect(latest?.state.search.running).toBe(false);
+    expect(latest?.state.search.searchId).toBeNull();
+    expect(latest?.state.search.error).not.toBeNull();
+    expect(state.ends.size).toBe(0);
+    expect(state.requests.some((request) => request.type === "fs_search_cancel")).toBe(false);
   });
 
   it("clearing the query and searching again leaves no spinner", async () => {

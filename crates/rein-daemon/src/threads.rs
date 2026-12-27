@@ -2518,6 +2518,12 @@ struct ActiveTurn {
     /// failed (see [`ThreadRecord::requeue_promoted_turn`]). A prompt the
     /// person sent into a dying session stays their failure to see.
     promoted: bool,
+    /// Whether a pause that held this turn's prompt released it at its reset.
+    ///
+    /// Its next delivery is the daemon's own step too, whoever sent the prompt
+    /// first, and a turn restored after a restart is no longer `promoted`: a
+    /// session start the provider refuses again must park it again.
+    released: bool,
     /// The provider's own id for this turn, when the adapter reported one.
     ///
     /// Codex names each turn it starts. A fork made later asks the provider to
@@ -3282,6 +3288,8 @@ enum DispatchState {
 enum RequeueReason {
     /// Its prompt write failed: it never reached the provider.
     WriteFailed,
+    /// Its session start was refused: this attempt wrote no prompt.
+    StartRefused,
     /// Its own completion reported failure on a closed transport.
     CompletionFailed,
 }
@@ -3328,6 +3336,19 @@ enum HandoffRetry {
     Stopped,
     /// The turn or the thread no longer calls for a handoff.
     Declined,
+}
+
+/// What to do about a refusal for a missing sign-in.
+const SIGN_IN_HINT: &str = "Sign in to the provider, then send the message again";
+
+/// An account refusal says nothing about the saved conversation. Keep both
+/// the native attempt and any pending rewind until the account can use them.
+fn preserves_native_history(error: &rein_harness::HarnessError) -> bool {
+    matches!(
+        error,
+        rein_harness::HarnessError::RateLimited { .. }
+            | rein_harness::HarnessError::AuthenticationRequired { .. }
+    )
 }
 
 /// Why a turn is being moved onto a fresh session with the thread's history.
@@ -5761,6 +5782,7 @@ impl ThreadRecord {
             native_turn_id: None,
             dispatch: Arc::clone(&dispatch),
             promoted: false,
+            released: false,
             applied_limit_reset: None,
             provider: false,
             provider_inside: false,
@@ -7322,6 +7344,7 @@ impl ThreadRecord {
             return None;
         }
         let named = active.promoted
+            || active.released
             || self.pause_parks_turn(&active.turn_id)
             || self
                 .meta
@@ -7457,14 +7480,22 @@ impl ThreadRecord {
     /// or when its completion failed after the harness accepted the prompt (or
     /// after it produced output): the caller then settles it as usual.
     async fn requeue_promoted_turn(&mut self, turn_id: &TurnId, why: RequeueReason) -> bool {
-        if !self.promoted_turn_is(turn_id) {
+        let promoted = self.promoted_turn_is(turn_id);
+        // A prompt an earlier pause held was already proven unwritten, and a
+        // refused start wrote nothing since: it waits for the new reset.
+        let released = matches!(why, RequeueReason::StartRefused)
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|active| &active.turn_id == turn_id && active.released);
+        if !promoted && !released {
             return false;
         }
         // A write that may already have reached the adapter is never sent
         // again on the daemon's own: parking the prompt would deliver the same
         // text when the schedule fires. Its settlement turns the claim into the
         // visible **May have been delivered** row the person decides on.
-        if self.promoted_claim_state(turn_id) == Some(QueuedClaimState::Sending) {
+        if promoted && self.promoted_claim_state(turn_id) == Some(QueuedClaimState::Sending) {
             return false;
         }
         if matches!(why, RequeueReason::CompletionFailed) {
@@ -7504,7 +7535,7 @@ impl ThreadRecord {
             // the finished turn's own text was published when it settled. The
             // trace is cleared only now that the requeue is certain, so a
             // refusal above leaves the turn's evidence intact for its settle.
-            RequeueReason::WriteFailed => {
+            RequeueReason::WriteFailed | RequeueReason::StartRefused => {
                 if let Some(active) = self.active.as_mut() {
                     active.text.clear();
                     active.seen_tools.clear();
@@ -13679,6 +13710,15 @@ impl ThreadManager {
                 // the goal nor pauses it. Noted only now that the goal is
                 // durable, so a refused send leaves no stale skip behind.
                 record.goal_skip_turn = Some(active_turn_id.clone());
+            }
+            // A manual Send can release the same parked prompt as a reset.
+            // Mark it only after the queue write succeeded, while the record
+            // is still locked. A refused start may then park it again.
+            if emitted.is_ok()
+                && release_pending
+                && let Some(active) = record.active.as_mut()
+            {
+                active.released = true;
             }
             drop(record);
             let (_, seq) = emitted?;
@@ -22325,6 +22365,7 @@ impl Inner {
                     native_turn_id: None,
                     dispatch,
                     promoted: false,
+                    released: false,
                     applied_limit_reset: None,
                     provider: false,
                     provider_inside: false,
@@ -23746,9 +23787,10 @@ impl Inner {
                     rein_harness::HarnessError::ResumeGone { .. } => HandoffReason::ResumeGone,
                     _ => HandoffReason::NativeOrigin,
                 };
-                if self
-                    .fall_back_to_handoff(&handle, &turn, generation, reason)
-                    .await
+                if !preserves_native_history(&error)
+                    && self
+                        .fall_back_to_handoff(&handle, &turn, generation, reason)
+                        .await
                 {
                     return;
                 }
@@ -23757,15 +23799,29 @@ impl Inner {
                     // dead id must not fail the next send too.
                     self.forget_gone_resume(&handle, generation).await;
                 }
-                let hint = if matches!(error, rein_harness::HarnessError::HeldCode { .. }) {
-                    Some(checkout::HELD_CODE_HINT.to_owned())
-                } else {
-                    reason
+                let hint = match &error {
+                    rein_harness::HarnessError::HeldCode { .. } => {
+                        Some(checkout::HELD_CODE_HINT.to_owned())
+                    }
+                    rein_harness::HarnessError::AuthenticationRequired { .. } => {
+                        Some(SIGN_IN_HINT.to_owned())
+                    }
+                    rein_harness::HarnessError::Protocol { .. } if !fresh_conversation => {
+                        Some("Send the message again when the conversation is available".into())
+                    }
+                    _ => reason
                         .always_applies()
-                        .then(|| "Send the message again to start a fresh session".into())
+                        .then(|| "Send the message again to start a fresh session".into()),
                 };
-                self.fail_session(handle, Some(generation), turn, error.to_string(), hint)
-                    .await;
+                self.settle_failed_start(
+                    handle,
+                    Some(generation),
+                    turn,
+                    error.to_string(),
+                    hint,
+                    Some(&error),
+                )
+                .await;
                 return;
             }
             Err(StartFailure::Expired) => {
@@ -24291,6 +24347,27 @@ impl Inner {
         message: String,
         hint: Option<String>,
     ) {
+        self.settle_failed_start(handle, generation, turn, message, hint, None)
+            .await;
+    }
+
+    /// [`Self::fail_session`] with the adapter's typed refusal, if any.
+    ///
+    /// No prompt was written, so a message promoted from the queue, or one an
+    /// earlier pause released, is not spent on a limit with a reset: it goes
+    /// back to the pause, which delivers it, as [`Self::fail_prompt_write`] does.
+    /// Settling it would drop it and resume the thread with the policy's own
+    /// prompt instead.
+    async fn settle_failed_start(
+        self: &Arc<Self>,
+        handle: ThreadHandle,
+        generation: Option<u64>,
+        turn: Arc<TurnDispatch>,
+        message: String,
+        hint: Option<String>,
+        refusal: Option<&rein_harness::HarnessError>,
+    ) {
+        let limit = refusal.and_then(rein_harness::HarnessError::limit).cloned();
         // This startup is over without a session, so a fork's copy window has
         // closed: let the source dispatch again. Only the generation that owned
         // the slot releases, and only after the ownership check below.
@@ -24320,31 +24397,75 @@ impl Inner {
             // retry through the bounded handoff instead of the same refused
             // boundary. The fallback is told to every client, exactly as the
             // retry path does.
-            let fell_back = matches!(
-                record.meta.pending_rewind,
-                Some(rein_protocol::PendingRewind::Native { .. })
-            );
+            let fell_back = !refusal.is_some_and(preserves_native_history)
+                && matches!(
+                    record.meta.pending_rewind,
+                    Some(rein_protocol::PendingRewind::Native { .. })
+                );
             if fell_back {
                 record.meta.pending_rewind = Some(rein_protocol::PendingRewind::Handoff);
                 record.meta.resume_id = None;
                 record.meta.agent_fingerprint = None;
             }
-            let settled = match captured {
-                Some(turn_id) => {
-                    self.settle_turn_locked(
-                        &mut record,
-                        &turn_id,
-                        TurnEnd::failed(
-                            message,
-                            Some(hint.unwrap_or_else(|| {
-                                "Install the harness or pick a different one, then retry".into()
-                            })),
-                            false,
-                        ),
-                    )
-                    .await
+            let settled = match (captured, limit) {
+                (Some(turn_id), None) => {
+                    let end = TurnEnd::failed(
+                        message,
+                        Some(hint.unwrap_or_else(|| {
+                            "Install the harness or pick a different one, then retry".into()
+                        })),
+                        false,
+                    );
+                    self.settle_turn_locked(&mut record, &turn_id, end).await
                 }
-                None => false,
+                (Some(turn_id), Some(signal)) => {
+                    let requeued = signal.reset_at.is_some()
+                        && record
+                            .requeue_promoted_turn(&turn_id, RequeueReason::StartRefused)
+                            .await;
+                    let mut end = TurnEnd::failed(format!("Rate limited: {message}"), hint, false);
+                    self.note_refusal_limit(&mut record, &mut end, &turn_id, generation, signal)
+                        .await;
+                    let resumes = record.auto_resume_armed();
+                    if let Some(error) = end.error.as_mut() {
+                        error.hint.get_or_insert_with(|| {
+                            if resumes {
+                                "Check the thread's resume schedule before trying again".into()
+                            } else {
+                                "Send the message again once the limit resets".into()
+                            }
+                        });
+                    }
+                    // Only a pause that names this prompt will deliver it.
+                    // Without one (no meter, or a ledger that refused the
+                    // schedule) the turn settles and shows its failure.
+                    if requeued && record.pause_parks_turn(&turn_id) {
+                        let TurnEnd {
+                            mut wire,
+                            domain,
+                            error,
+                            ..
+                        } = end;
+                        if let Some(error) = error {
+                            wire.push(Event::Error {
+                                thread_id: Some(thread_id.clone()),
+                                message: error.message,
+                                hint: error.hint,
+                                retryable: error.retryable,
+                            });
+                        }
+                        if let Err(error) = self.emit(&mut record, domain, wire).await {
+                            tracing::error!(
+                                %error,
+                                "failed to record a requeued turn's rate limit"
+                            );
+                        }
+                        false
+                    } else {
+                        self.settle_turn_locked(&mut record, &turn_id, end).await
+                    }
+                }
+                (None, _) => false,
             };
             // A settlement spawns its own advance; only a turn this failure
             // leaves alone (or a turn the settlement promoted) needs one here.
@@ -24363,6 +24484,51 @@ impl Inner {
         if settled || advance {
             self.spawn_advance(handle);
         }
+    }
+
+    /// Startup and prompt refusals share the same pause rules. Call only for
+    /// the dispatch we still own, under the lock that settles its turn.
+    async fn note_refusal_limit(
+        &self,
+        record: &mut ThreadRecord,
+        end: &mut TurnEnd,
+        turn_id: &TurnId,
+        generation: Option<u64>,
+        signal: rein_harness::LimitSignal,
+    ) {
+        let now = self.now();
+        let auto_resume = signal.reset_at.is_some();
+        let (ceiling, grant) = record
+            .dispatch_for(turn_id)
+            .map(|dispatch| (dispatch.ceiling(), dispatch.grant().cloned()))
+            .unwrap_or((None, None));
+        if let Some(event) = self
+            .apply_limit_hit(
+                record,
+                generation,
+                ceiling,
+                grant,
+                signal.reset_at,
+                auto_resume,
+                now,
+            )
+            .await
+        {
+            end.wire.push(event);
+        }
+        // What matters is what was armed, not what the adapter asked
+        // for: with no schedule the thread must not read as Scheduled.
+        let auto_resume = auto_resume && record.auto_resume_armed();
+        end.wire.push(Event::UsageLimitHit {
+            thread_id: record.meta.thread_id.clone(),
+            reset_at: signal.reset_at,
+            auto_resume,
+        });
+        end.domain.push(ThreadEvent::UsageLimitHit {
+            reset_at: signal.reset_at,
+            auto_resume,
+            at: now,
+        });
     }
 
     /// Records one usage limit and arms its auto-resume schedule.
@@ -24955,7 +25121,12 @@ impl Inner {
                 }
             }
         };
-        let hint = Some("Check the harness installation with `reind doctor`".into());
+        let hint = match &error {
+            rein_harness::HarnessError::AuthenticationRequired { .. } => {
+                Some(SIGN_IN_HINT.to_owned())
+            }
+            _ => Some("Check the harness installation with `reind doctor`".into()),
+        };
         let mut end = if dead {
             TurnEnd::transport_failed(message, hint, false)
         } else {
@@ -24981,50 +25152,33 @@ impl Inner {
             // from a write that no longer owns the turn (shutdown settled and
             // detached it) must not arm a schedule, and there is nothing left
             // for it to settle.
-            if record.dispatch_for(turn_id).is_none() || !record.session.is_live(session) {
+            let Some(dispatch) = record.dispatch_for(turn_id) else {
+                return;
+            };
+            if !record.session.is_live(session) {
                 return;
             }
-            let now = self.now();
+            // Stop won while the adapter was preparing a prompt. No agent
+            // execution will report the interruption for this turn.
+            if dispatch.state() == DispatchState::ClaimedStopped
+                && matches!(error, rein_harness::HarnessError::NotSent { .. })
+            {
+                end = TurnEnd::new(TurnStatus::Interrupted, Usage::default());
+            }
             // A prompt that never reached the agent's stdin still reports the
             // limit the adapter parsed from its failure detail: the schedule
             // is armed here, before settlement, so the queued turn behind this
             // one cannot be promoted past a paused thread.
             let mut detached = None;
             if let Some(signal) = limit {
-                let auto_resume = signal.reset_at.is_some();
-                // This write still owns the turn, so its dispatch is the work
-                // the limit reported on.
-                let (ceiling, grant) = record
-                    .dispatch_for(turn_id)
-                    .map(|dispatch| (dispatch.ceiling(), dispatch.grant().cloned()))
-                    .unwrap_or((None, None));
-                if let Some(event) = self
-                    .apply_limit_hit(
-                        &mut record,
-                        Some(claimed_generation),
-                        ceiling,
-                        grant,
-                        signal.reset_at,
-                        auto_resume,
-                        now,
-                    )
-                    .await
-                {
-                    end.wire.push(event);
-                }
-                // What matters is what was armed, not what the adapter asked
-                // for: with no schedule the thread must not read as Scheduled.
-                let auto_resume = auto_resume && record.auto_resume_armed();
-                end.wire.push(Event::UsageLimitHit {
-                    thread_id: record.meta.thread_id.clone(),
-                    reset_at: signal.reset_at,
-                    auto_resume,
-                });
-                end.domain.push(ThreadEvent::UsageLimitHit {
-                    reset_at: signal.reset_at,
-                    auto_resume,
-                    at: now,
-                });
+                self.note_refusal_limit(
+                    &mut record,
+                    &mut end,
+                    turn_id,
+                    Some(claimed_generation),
+                    signal,
+                )
+                .await;
             }
             if native_history {
                 // The provider may have committed the history even when the
@@ -29681,6 +29835,9 @@ impl Inner {
             let now = self.now();
             record.clear_pause();
             record.limit = None;
+            if let Some(active) = record.active.as_mut() {
+                active.released = true;
+            }
             // The thread is running that prompt again; leave the paused phase
             // and drop the limit that explained it. The turn itself was
             // already recorded and counted when the person sent it.
@@ -31589,6 +31746,7 @@ fn steer_failure(error: rein_harness::HarnessError) -> SteerFailure {
     use rein_harness::HarnessError;
     match &error {
         HarnessError::NotDetected { .. }
+        | HarnessError::AuthenticationRequired { .. }
         | HarnessError::HeldCode { .. }
         | HarnessError::Spawn { .. }
         | HarnessError::Protocol { .. }
@@ -35378,6 +35536,176 @@ mod tests {
             matches!(record.session, SessionSlot::None),
             "the slot stays free for the next turn"
         );
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_refusal_leaves_the_native_rewind_for_the_next_try() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let manager = open_test_manager(FakeHarness::new(), HostId::new("host_test")).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(HostId::new("host_test"), workspace.path(), "A"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("thread");
+        let rewind = rein_protocol::PendingRewind::Native {
+            session: rein_protocol::SessionRewind::BeforeTurn {
+                turn: "provider-turn".into(),
+            },
+        };
+        let (turn, generation) = {
+            let mut record = handle.lock().await;
+            record.meta.pending_rewind = Some(rewind.clone());
+            record.meta.resume_id = Some("saved-session".into());
+            let generation = record.next_session_gen();
+            record.session = SessionSlot::Starting(generation);
+            let turn = record.begin_turn(
+                manager.now(),
+                UserInput {
+                    text: "B".into(),
+                    attachments: Vec::new(),
+                },
+            );
+            (turn, generation)
+        };
+        let refusal = rein_harness::HarnessError::AuthenticationRequired {
+            harness: rein_protocol::HarnessKind::Acp,
+            message: "sign in".into(),
+        };
+        assert!(super::preserves_native_history(&refusal));
+        manager
+            .inner
+            .settle_failed_start(
+                handle.clone(),
+                Some(generation),
+                turn,
+                refusal.to_string(),
+                None,
+                Some(&refusal),
+            )
+            .await;
+        let record = handle.lock().await;
+        assert_eq!(record.meta.pending_rewind, Some(rewind));
+        assert_eq!(record.meta.resume_id.as_deref(), Some("saved-session"));
+        drop(record);
+        manager.shutdown().await;
+    }
+
+    /// A start the provider refuses for a limit with a reset wrote no prompt, so
+    /// the pause keeps the message, and keeps it again when the start after a
+    /// daemon restart is refused too.
+    #[tokio::test]
+    async fn a_limited_start_parks_its_prompt_again_after_a_restart() {
+        async fn refuse(manager: &ThreadManager, handle: &super::ThreadHandle, hours: i64) {
+            let refusal = rein_harness::HarnessError::RateLimited {
+                harness: HarnessKind::ClaudeCode,
+                message: "quota reached".into(),
+                limit: rein_harness::LimitSignal {
+                    reset_at: Some(Utc::now() + chrono::Duration::hours(hours)),
+                    message: "quota reached".into(),
+                },
+                unsent: true,
+            };
+            let (turn, generation) = {
+                let mut record = handle.lock().await;
+                let generation = record.next_session_gen();
+                record.session = SessionSlot::Starting(generation);
+                let active = record.active.as_ref().expect("the waiting turn");
+                (Arc::clone(&active.dispatch), generation)
+            };
+            manager
+                .inner
+                .settle_failed_start(
+                    handle.clone(),
+                    Some(generation),
+                    turn,
+                    refusal.to_string(),
+                    None,
+                    Some(&refusal),
+                )
+                .await;
+        }
+
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let journal_path = workspace.path().join("journal.sqlite");
+        let meter_path = workspace.path().join("meter.sqlite");
+        let codex = || FakeHarness::new().with_kind(HarnessKind::Codex);
+        let manager =
+            open_persistent_manager(&journal_path, &meter_path, FakeHarness::new(), codex()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(HostId::new("host_test"), workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        wait_for_idle(&manager, &created.thread_id).await;
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("handle");
+        let turn_id = {
+            let mut record = handle.lock().await;
+            if let Some(generation) = record.session.generation() {
+                drop(record.detach_session(generation));
+            }
+            let turn = record.begin_turn(
+                manager.now(),
+                UserInput {
+                    text: "queued".into(),
+                    attachments: Vec::new(),
+                },
+            );
+            record.active.as_mut().expect("the turn").promoted = true;
+            let now = manager.now();
+            manager
+                .inner
+                .emit(
+                    &mut record,
+                    vec![
+                        ThreadEvent::TurnQueued { at: now },
+                        ThreadEvent::TurnStarted { at: now },
+                    ],
+                    Vec::new(),
+                )
+                .await
+                .expect("record the turn");
+            turn.turn_id.clone()
+        };
+        refuse(&manager, &handle, 1).await;
+        assert!(handle.lock().await.parks_active_turn());
+        drop(handle);
+        manager.shutdown().await;
+        drop(manager);
+
+        let manager =
+            open_persistent_manager(&journal_path, &meter_path, FakeHarness::new(), codex()).await;
+        let handle = manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("the restored thread");
+        {
+            // What the due schedule does before it starts a session.
+            let mut record = handle.lock().await;
+            assert!(record.parks_active_turn(), "the restart keeps the pause");
+            record.clear_pause();
+            record.active.as_mut().expect("the parked turn").released = true;
+        }
+        refuse(&manager, &handle, 2).await;
+        {
+            let record = handle.lock().await;
+            assert!(record.parks_active_turn(), "the new reset holds it");
+            let parked = record.meta.parked.as_ref().expect("saved for a restart");
+            assert_eq!(parked.turn_id, turn_id);
+            assert_eq!(parked.text, "queued");
+        }
+        manager.shutdown().await;
     }
 
     /// A startup that fails after planning a native rewind is the second

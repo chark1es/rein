@@ -30,6 +30,7 @@ const mock = vi.hoisted(() => {
   });
   const clearTray = vi.fn(() => undefined);
   const addFiles = vi.fn();
+  const refuseFiles = vi.fn();
   /** Each tray `discard` records the tray it was bound to and the item ids. */
   const discarded: { threadId: string; keys: readonly string[] }[] = [];
   /**
@@ -112,6 +113,7 @@ const mock = vi.hoisted(() => {
     openThread: vi.fn(),
     restoreAttachments,
     addFiles,
+    refuseFiles,
     discarded,
     prepare,
     tray,
@@ -119,7 +121,10 @@ const mock = vi.hoisted(() => {
     request: vi.fn(async (_request: { type: string }): Promise<unknown> => {
       throw new Error("Tests inject a workspace file lister.");
     }),
-    attachments: (threadId: string) => ({
+    attachments: (
+      threadId: string,
+      options?: { accepts?: boolean; enabled: boolean; disabledReason: string | null },
+    ) => ({
       attachments: restoredAttachments,
       tasks: restoredAttachments
         .map((attachment, index) => ({
@@ -155,7 +160,14 @@ const mock = vi.hoisted(() => {
       uploading: tray.pending.some((task) => task.phase === "uploading"),
       failed: tray.pending.some((task) => task.phase === "failed"),
       blockedReason: tray.blockedReason,
-      sendBlockedReason: tray.blockedReason,
+      sendBlockedReason:
+        tray.blockedReason ??
+        (options && !options.enabled && restoredAttachments.length + tray.pending.length > 0
+          ? options.disabledReason
+          : null),
+      checking: false,
+      accepts: options?.accepts ?? true,
+      refuseFiles,
       inputRef: { current: null },
       addFiles,
       addPastedText: () => false,
@@ -216,7 +228,7 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 vi.mock("@/features/attachments/use-attachments", () => ({
-  useAttachmentDrafts: (tray: string) => mock.attachments(tray),
+  useAttachmentDrafts: (...args: Parameters<typeof mock.attachments>) => mock.attachments(...args),
   readTray: () => {
     const files = mock.restoredAttachments;
     return { keys: files.map((_, index) => `att-${index}`), attachments: [...files] };
@@ -308,7 +320,7 @@ import {
 } from "@/lib/composerReferences";
 import { draftStorageKey, flushDrafts, readThreadDraft, writeThreadDraft } from "@/lib/drafts";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
-import { readStashes, resetStashMemory, stashKey } from "@/lib/promptStash";
+import { pushStash, readStashes, resetStashMemory, stashKey } from "@/lib/promptStash";
 import { approvalDrafts, queuedEdits } from "@/lib/sideDrafts";
 import { Composer } from "./Composer";
 
@@ -558,6 +570,7 @@ beforeEach(() => {
   resetStashMemory();
   for (const thread of [THREAD, "thread_other"]) queuedEdits.write([HOST, thread], null);
   mock.addFiles.mockReset();
+  mock.refuseFiles.mockReset();
   mock.pushToast.mockReset();
   mock.toastAddedToDraft.mockReset();
   flow.advance.mockReset();
@@ -818,6 +831,22 @@ describe("pasting", () => {
     expect(mock.addFiles).not.toHaveBeenCalled();
     expect(paste("", "")).toBe(false);
     expect(mock.addFiles).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes a screenshot out of reach too, where it waits in the tray", () => {
+    mock.state.connection.status = "offline";
+    renderComposer();
+    expect(paste("", "")).toBe(false);
+    expect(mock.addFiles).toHaveBeenCalledTimes(1);
+    expect(mock.refuseFiles).not.toHaveBeenCalled();
+  });
+
+  it("says so for a thread that is still being created out of reach", () => {
+    mock.state.connection.status = "offline";
+    renderComposer({ thread_id: "local-start" });
+    expect(paste("", "")).toBe(true);
+    expect(mock.addFiles).not.toHaveBeenCalled();
+    expect(mock.refuseFiles).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1165,10 +1194,10 @@ describe("Composer drafts and history", () => {
     renderComposer();
     const input = textarea();
 
-    // The box takes text; files still need a live daemon.
+    // The box takes text, and files that wait for the daemon.
     expect(input.disabled).toBe(false);
     expect(screen.getByRole("button", { name: "Attach files" }).hasAttribute("disabled")).toBe(
-      true,
+      false,
     );
     fireEvent.change(input, { target: { value: "written on the train" } });
     fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
@@ -1182,6 +1211,22 @@ describe("Composer drafts and history", () => {
       ),
     );
     await waitFor(() => expect(input.value).toBe(""));
+  });
+
+  it("sends nothing with files while offline, and never promises it will", async () => {
+    mock.state.connection.status = "offline";
+    mock.tray.pending.push({ key: "wait", phase: "uploading", name: "photo.jpg" });
+    renderComposer();
+    const input = textarea();
+    expect(input.placeholder).toContain("then press Send");
+    typeInto(input, "look at this");
+    const send = screen.getByRole("button", { name: "Send reply" });
+    expect(send.hasAttribute("disabled")).toBe(true);
+    expect(send.title).toContain("Files wait here until atlas is back");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await settleSends();
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+    expect(input.value).toBe("look at this");
   });
 
   it("offers Send and takes Enter alike for a chips-only reply while offline", async () => {
@@ -1324,6 +1369,49 @@ describe("Composer drafts and history", () => {
     expect(readThreadDraft(HOST, THREAD)).toBe("");
   });
 
+  it("clears a recovered send under an open recall without closing it", async () => {
+    mock.state.logs[THREAD] = log(["earlier prompt"]);
+    mock.sendMessage.mockResolvedValue("unclear");
+    const view = renderComposer();
+    const input = textarea();
+    typeInto(input, "maybe delivered");
+    fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalled());
+    await settleSends();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    runAnimationFrames();
+    expect(input.value).toBe("earlier prompt");
+
+    mock.state.queues = {
+      [THREAD]: {
+        queued: [
+          {
+            message_id: "qm_recovered",
+            text: "maybe delivered",
+            attachments: [],
+            queued_at: "2026-01-01T00:00:00.000Z",
+            steerable: false,
+            delivery_unknown: true,
+          },
+        ],
+        total: 1,
+        revision: 1,
+      },
+    };
+    view.rerender(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={{ ...summary }} />
+      </WorkspaceFilesContext.Provider>,
+    );
+    await waitFor(() => expect(readThreadDraft(HOST, THREAD)).toBe(""));
+    expect(input.value).toBe("earlier prompt");
+    input.setSelectionRange(input.value.length, input.value.length);
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    runAnimationFrames();
+    expect(input.value).toBe("");
+  });
+
   it("clears the draft when only its trimmed text matches the recovered row", async () => {
     mock.sendMessage.mockResolvedValue("unclear");
     const view = renderComposer();
@@ -1401,6 +1489,82 @@ describe("Composer drafts and history", () => {
     expect(readThreadDraft(HOST, THREAD)).toBe("a fresh draft");
   });
 
+  describe("the files of an unconfirmed send", () => {
+    const file = (id: string): Attachment => ({
+      id,
+      name: `${id}.png`,
+      mime: "image/png",
+      size: 10,
+      local_path: "",
+    });
+    const row = (message_id: string, attachments: Attachment[]) => ({
+      message_id,
+      text: "",
+      attachments,
+      queued_at: "2026-01-01T00:00:00.000Z",
+      steerable: false,
+      delivery_unknown: true,
+    });
+    const showRows = (rows: ReturnType<typeof row>[]) => {
+      mock.state.queues = { [THREAD]: { queued: rows, total: rows.length, revision: 1 } };
+    };
+    const composer = () => (
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={{ ...summary }} />
+      </WorkspaceFilesContext.Provider>
+    );
+    /** Sends the tray alone, without words, and gets no confirmation. */
+    const sendFiles = async () => {
+      mock.sendMessage.mockResolvedValue("unclear");
+      const view = render(composer());
+      fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+      await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+      await settleSends();
+      expect(mock.discarded).toEqual([]);
+      return view;
+    };
+
+    it("leave with its row; a file added since and newer words stay", async () => {
+      mock.restoredAttachments.push(file("sent"));
+      const view = await sendFiles();
+      mock.restoredAttachments.push(file("added-since"));
+      typeInto(textarea(), "newer words");
+      showRows([row("qm_recovered", [file("sent")])]);
+      view.rerender(composer());
+
+      await waitFor(() =>
+        expect(mock.discarded).toEqual([
+          { threadId: threadTrayKey(HOST, THREAD), keys: ["restored-0"] },
+        ]),
+      );
+      expect(textarea().value).toBe("newer words");
+    });
+
+    it("stay when the chip holds another file by then (drawn on since)", async () => {
+      mock.restoredAttachments.push(file("sent"));
+      const view = await sendFiles();
+      mock.restoredAttachments[0] = file("drawn-on");
+      showRows([row("qm_recovered", [file("sent")])]);
+      view.rerender(composer());
+      await settleSends();
+      expect(mock.discarded.flatMap(({ keys }) => keys)).toEqual([]);
+    });
+
+    it("stay for a row with other files, or one that was there before the send", async () => {
+      showRows([{ ...row("qm_earlier", [file("sent")]), delivery_unknown: false }]);
+      mock.restoredAttachments.push(file("sent"));
+      const view = await sendFiles();
+      showRows([row("qm_earlier", [file("sent")]), row("qm_other", [file("other")])]);
+      view.rerender(composer());
+      await settleSends();
+      expect(mock.discarded).toEqual([]);
+
+      showRows([row("qm_earlier", [file("sent")]), row("qm_own", [file("sent")])]);
+      view.rerender(composer());
+      await waitFor(() => expect(mock.discarded).toHaveLength(1));
+    });
+  });
+
   it("leaves history mode when the user types after a recall", () => {
     mock.state.logs[THREAD] = log(["earlier prompt"]);
     renderComposer();
@@ -1444,6 +1608,46 @@ describe("Composer drafts and history", () => {
     );
     await waitFor(() => expect(input.value).toBe("half typed"));
     // The recalled prompt was sent; the unsent draft it replaced was not.
+    expect(readThreadDraft(HOST, THREAD)).toBe("half typed");
+  });
+
+  it("keeps the preserved draft when a recalled send comes back unconfirmed", async () => {
+    mock.state.logs[THREAD] = log(["earlier prompt"]);
+    mock.sendMessage.mockResolvedValue("unclear");
+    const view = renderComposer();
+    const input = textarea();
+
+    fireEvent.change(input, { target: { value: "half typed" } });
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    runAnimationFrames();
+    fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalled());
+    await settleSends();
+    expect(input.value).toBe("earlier prompt");
+
+    mock.state.queues = {
+      [THREAD]: {
+        queued: [
+          {
+            message_id: "qm_recovered",
+            text: "earlier prompt",
+            attachments: [],
+            queued_at: "2026-01-01T00:00:00.000Z",
+            steerable: false,
+            delivery_unknown: true,
+          },
+        ],
+        total: 1,
+        revision: 1,
+      },
+    };
+    view.rerender(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={{ ...summary }} />
+      </WorkspaceFilesContext.Provider>,
+    );
+    await waitFor(() => expect(input.value).toBe("half typed"));
     expect(readThreadDraft(HOST, THREAD)).toBe("half typed");
   });
 
@@ -1862,14 +2066,14 @@ describe("Composer @ file picker", () => {
     );
   });
 
-  it("keeps a title on the attach and @ buttons while they're disabled", () => {
+  it("keeps a title on the attach and @ buttons while offline", () => {
     mock.state.connection.status = "offline";
     renderComposer();
     const attach = screen.getByRole("button", { name: "Attach files" });
     const mention = screen.getByRole("button", {
       name: "Mention a file, thread, project or model",
     });
-    expect(attach.hasAttribute("disabled")).toBe(true);
+    expect(attach.hasAttribute("disabled")).toBe(false);
     expect(mention.hasAttribute("disabled")).toBe(true);
     expect(attach.getAttribute("title")).toBeTruthy();
     expect(mention.getAttribute("title")).toBe("Mention a file, thread, project or model");
@@ -2925,6 +3129,45 @@ describe("follow-up behaviour and queued messages", () => {
     await waitFor(() =>
       expect(mock.editQueuedMessage).toHaveBeenCalledWith(THREAD, "qm_one", "", [file]),
     );
+  });
+
+  it("keeps the draft's files out of an edit, and says which files the message has", async () => {
+    const file = {
+      id: "att_one",
+      name: "wrong.png",
+      mime: "image/png",
+      size: 10,
+      local_path: "/tmp/wrong.png",
+    };
+    // A file that failed in the draft has nothing to do with the edit.
+    mock.tray.pending.push({ key: "bad", phase: "failed", name: "draft-file.txt" });
+    mock.tray.blockedReason = "Retry or remove the failed attachment.";
+    render(showQueued({}, [{ ...queuedMessage("qm_one", "queued words"), attachments: [file] }]));
+    expect(screen.getByText("draft-file.txt")).toBeTruthy();
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+
+    expect(screen.queryByText("draft-file.txt")).toBeNull();
+    expect(screen.getByText(/Keeps its file: wrong\.png/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Attach files" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    const shot = new File(["x"], "image.png", { type: "image/png" });
+    fireEvent.paste(input, { clipboardData: { files: [shot], getData: () => "" } });
+    const composer = input.closest("fieldset") as HTMLElement;
+    fireEvent.drop(composer, { dataTransfer: { types: ["Files"], files: [shot] } });
+    expect(mock.addFiles).not.toHaveBeenCalled();
+    expect(mock.refuseFiles).toHaveBeenCalledTimes(2);
+
+    fireEvent.change(input, { target: { value: "edited words" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(mock.editQueuedMessage).toHaveBeenCalledWith(THREAD, "qm_one", "edited words", [file]),
+    );
+    // The draft's file is back where it was.
+    await waitFor(() => expect(screen.getByText("draft-file.txt")).toBeTruthy());
+    expect(mock.discarded).toEqual([]);
   });
 
   it("keeps newer text typed while a Save acknowledgement is in flight", async () => {
@@ -4724,6 +4967,42 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
       expect(send.title, phase).toBe(mock.tray.blockedReason);
       cleanup();
     }
+  });
+
+  it("says in words why files hold Send back while the computer is out of reach", () => {
+    mock.state.connection.status = "offline";
+    mock.tray.pending.push({ key: "wait", phase: "uploading", name: "photo.jpg" });
+    const view = renderComposer(idle);
+    expect(sendSlot(view).disabled).toBe(true);
+    expect(screen.getByRole("status").textContent).toContain("Files wait here until atlas is back");
+    // Not the promise that the reply sends by itself.
+    expect(textarea().placeholder).not.toContain("reconnects");
+  });
+
+  it("brings back the newest stashed prompt with a button above the box", () => {
+    const key = stashKey("thread", HOST, THREAD);
+    for (const text of ["older", "newer"]) {
+      pushStash(key, { text, attachments: [], references: [], at: 1 });
+    }
+    const view = renderComposer(idle);
+    const restore = screen.getByRole("button", { name: /Bring back the stashed prompt/ });
+    expect(restore.textContent).toBe("Stashed · 2");
+    expect(pill(view).contains(restore)).toBe(false);
+
+    // With a draft in the box a tap says what it waits for and moves nothing.
+    typeInto(textarea(), "a draft");
+    expect(restore.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(restore);
+    expect(textarea().value).toBe("a draft");
+    expect(readStashes(key)).toHaveLength(2);
+    expect(mock.pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: expect.stringContaining("Send or clear") }),
+    );
+
+    typeInto(textarea(), "");
+    fireEvent.click(restore);
+    expect(textarea().value).toBe("newer");
+    expect(readStashes(key).map((stash) => stash.text)).toEqual(["older"]);
   });
 
   it("disables the phone Stop slot while waiting for confirmation", () => {

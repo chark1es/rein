@@ -175,5 +175,19 @@ describe("what a turn shows", () => {
       say("m3", "Final."),
     ];
     expect(ids(visibleTurnItems(steered, "zen", "completed"))).toEqual(["m1", "s1", "m3"]);
+    expect(ids(visibleTurnItems(steered, "zen", "running"))).toEqual(["m1", "s1"]);
+  });
+
+  it("looks only at the very next message for a steer in Zen", () => {
+    const steered = [
+      say("m1", "Answer."),
+      say("blank", " "),
+      say("s1", "Do this.", "user"),
+      { ...say("m2", "Cut off"), streaming: true } as TurnItem,
+      say("s2", "And this.", "user"),
+    ];
+    // A blank reply still stands between m1 and the steer.
+    expect(ids(visibleTurnItems(steered, "zen", "running"))).toEqual(["s1", "s2"]);
+    expect(ids(visibleTurnItems(steered, "zen", "completed"))).toEqual(["s1", "m2", "s2"]);
   });
 });

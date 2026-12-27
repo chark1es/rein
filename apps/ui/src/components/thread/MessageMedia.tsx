@@ -10,6 +10,7 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
+  type RefObject,
   useCallback,
   useContext,
   useEffect,
@@ -22,6 +23,7 @@ import { useTranslation } from "react-i18next";
 
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { whenBackOnline } from "@/features/attachments/download";
 import { LazyImageViewer } from "@/features/attachments/LazyMedia";
 import {
   blobAsAttachment,
@@ -62,7 +64,8 @@ export type MessageThread = {
 
 export const MessageThreadContext = createContext<MessageThread | null>(null);
 
-type GalleryEntry = { node: HTMLElement | null; image: Attachment };
+/** `node` is read when the viewer opens: a retried image has a new element. */
+type GalleryEntry = { node: RefObject<HTMLElement | null>; image: Attachment };
 
 type Gallery = {
   register: (key: string, entry: GalleryEntry) => () => void;
@@ -93,8 +96,11 @@ export function MessageGallery({ children }: { children: ReactNode }) {
       register,
       open: (key) => {
         const ordered = [...entries.current.entries()].sort(([, a], [, b]) => {
-          if (!a.node || !b.node) return 0;
-          return a.node.compareDocumentPosition(b.node) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+          const from = a.node.current;
+          const to = b.node.current;
+          // One that failed has no element: after the ones on screen.
+          if (!from || !to) return from ? -1 : to ? 1 : 0;
+          return from.compareDocumentPosition(to) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
         });
         const index = ordered.findIndex(([entryKey]) => entryKey === key);
         if (index < 0) return;
@@ -140,16 +146,25 @@ function useResolvedImage(
       return;
     }
     let live = true;
-    setState("loading");
-    resolveMessageImage(threadId, path)
-      .then((answer) => {
-        if (live) setState(answer);
-      })
-      .catch(() => {
-        if (live) setState("failed");
-      });
+    let stopRetry: (() => void) | null = null;
+    const resolve = () => {
+      setState("loading");
+      resolveMessageImage(threadId, path)
+        .then((answer) => {
+          if (live) setState(answer);
+        })
+        .catch(() => {
+          if (!live) return;
+          setState("failed");
+          // No answer came: ask once more each time the connection returns.
+          const client = threadClient(threadId);
+          if (client) stopRetry = whenBackOnline(client, resolve);
+        });
+    };
+    resolve();
     return () => {
       live = false;
+      stopRetry?.();
     };
   }, [threadId, path, streaming]);
   return state;
@@ -192,7 +207,7 @@ function ReadyImage({ blob, label }: { blob: BlobInfo; label: string }) {
   const key = useId();
 
   useEffect(
-    () => gallery?.register(key, { node: node.current, image: blobAsAttachment(blob) }),
+    () => gallery?.register(key, { node, image: blobAsAttachment(blob) }),
     [gallery, key, blob],
   );
 

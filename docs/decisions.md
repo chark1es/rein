@@ -14398,7 +14398,7 @@ and fixed sleeps than the protocol required:
      | Fresh engine with saved ticket | Verify device and ticket. On proof rotate the ticket, detach all old paths and replace both windows at (1, 1), even if output arrived during proof. Sibling proofs join without another reset. | Adopt Welcome positions, then send queued requests. Recover application history through journal cursors (ADR-094). |
      | Continuing engine | Check ownership and that the requested receive position is covered by the send window and the send position reaches the daemon’s receive cursor. On proof advance acknowledgements only. Replay retained records. | Keep both windows. Never rewind for a late Welcome. |
      | Incompatible positions or expired ticket | Refuse with `PositionMismatch` or `SessionExpired` before accepting the path. | Start a fresh session. If a sibling has already advanced beyond the rejected snapshot or replaced the ticket, retry just that path with current state. |
-     | Missing mode, either handshake | Apply 2.7.0 reconciliation on every attach, including with an old path still open. | A new client talking to a 2.7.0 daemon uses the encrypted 2-RTT fallback and accepts its retained replay. |
+     | Missing mode, either handshake | Keep sequence positions monotonic. A recognized 2.7.0 restart opens its own session (ADR-287). | A new client talking to a 2.7.0 daemon uses the encrypted 2-RTT fallback and accepts its retained replay. |
 
 2. **Upgrade handshake piggyback for both native (`x-rein-handshake`) and browser (`/secure?hs=`) clients.**
    - Native WebSocket clients attach hex-encoded plain `IK` message 1 on `GET /secure` via
@@ -15313,7 +15313,8 @@ a Codex thread whose encrypted history the provider rejects on every turn were a
      the session is archived (`session <id> is archived`, `codex unarchive`) gets one
      `thread/unarchive` and one more open; a failed unarchive returns the original refusal.
    - ACP (Antigravity and generic agents): a JSON-RPC error answer to `session/load` or
-     `session/resume`, except `-32000` (authentication required).
+     `session/resume`, except `-32000` (authentication required) and, as amended by ADR-287,
+     `-32003` (quota exceeded) and temporary SDK failures marked `reinKeepConversation`.
    - OpenCode: `404` from `GET /api/session/{id}`, with the stored id percent-encoded as one path
      segment so it cannot name another resource.
 2. **The daemon treats it like a spent native origin.** At start, `fall_back_to_handoff` takes a
@@ -15400,7 +15401,8 @@ person could not tell a retry from a hang.
    from the provider except those that do not describe the running request: a steer receipt (a
    steer must not reset it, t3code #45928), advertised commands, a controls change, a predicted
    prompt and background-work reports. A retry restarts it with the announced delay added and is
-   kept as the failure's text until any other sign of life clears it. The window is held (and
+   kept as the failure's text until any other sign of life clears it. OpenCode also has a
+   shared budget across repeated retries without progress (ADR-287). The window is held (and
    restarts when the hold ends) while a tool call runs, while `Reasoning` is open, an approval or
    secret card waits, one of
    the provider's own subagents runs, a Stop or force stop is in flight, a usage limit pauses the
@@ -19425,7 +19427,8 @@ each `cargo test` asked again, and the only way out was a wider mode for the who
    turned upright and encoded for the message only. Anything else is named by its path. The type comes
    from the bytes, not the name. This covers every client, old ones included.
 2. **`AttachmentClass::Image` means those four formats,** so Codex and OpenCode give other images by path
-   too. They still get the original file; how each handles a very large one was not checked.
+   too. OpenCode now checks that the original decodes within budget before sending it as an
+   image and falls back to a path if that check fails (ADR-287).
 3. **The decode budget is shared.** The thumbnailer's header-first limits moved from the daemon's blob
    store to `rein_harness::image_decode`. Message images decode one at a time on the blocking pool.
    The fitted copy is not cached: a message is built once, and a resumed conversation holds it.
@@ -19623,12 +19626,14 @@ text did nothing.
   it fits a paired session's frame however it is escaped.
 - **`FsDownload { host, workspace, path }` answers `FsDownload { name, size, stream_id }`**, then exactly
   `size` bytes in `blob_chunk` frames, only with `hello.fs_download`. The path is resolved as `FsRead`
-  resolves it. The file is read from one handle, 64 KiB at a time, up to 50 MiB (an attachment's cap).
+  resolves it. The daemon reads up to 50 MiB from one handle (an attachment's cap). Each chunk
+  fits in one paired transport record, including the binary header.
   An empty chunk before the end says that the rest will not come, so a file that shrank fails at once
   and is never saved cut. One connection downloads at most 8 files at a time.
-- **Its bytes use the queue behind live output** (ADR-205's, for preview pages), from a task of their
-  own that ends with the connection. On the main queue 200 chunks would hold back replies and overflow
-  the 128 frames after which a connection is dropped.
+- **File transfers run behind live output** in tasks that end with the connection. Plain WebSockets
+  share the preview queue (ADR-205). Paired connections have a separate one-chunk queue for downloads
+  and pace them against unacknowledged data (ADR-287). Sending 200 chunks on the main queue could
+  delay replies and overflow its 128 frames.
 - **It has its own response** rather than `Blob`: `BlobDownload.id` is a content address, and hashing
   the file first would mean reading it twice.
 - **A path in inline code is a reference, strictly read.** It needs a folder and an extension, a name
@@ -21734,3 +21739,39 @@ paused.
 
 Starting the app and short drops move nothing on screen. The desktop names the cause of a drop, and
 offers Retry now, up to 9 seconds later than before.
+
+---
+
+## ADR-287: Recover reads and preserve the person’s choices across interruptions
+
+Date: 2026-12-26. The [comparison and implementation notes](research/t3code-2026-12-26.md)
+give the evidence and remaining risks.
+
+### Decision
+
+The shared client repeats explicitly listed reads within the caller’s deadline. A renewed watch
+triggers a rescan only after acknowledgement. Mutable file downloads fail on session loss.
+The client requests content-addressed originals in 1 MiB ranges and can resume at a byte offset.
+Metadata goes first and blob data shares the bounded queue used by file downloads (ADR-256).
+On paired connections the writer waits for space in the session’s retransmit window before
+admitting another download chunk. This leaves room for live events and replies, even when
+several transfers share a slow link. A path handoff preserves the open file handle. A fresh
+transport engine invalidates the old readers, including chunks already waiting for space.
+For 2.7.0, compare resume positions with the ones recorded before the handshake reply.
+A recognized restart gets its own session. An ambiguous first-position resume after
+progress during the handshake closes only that path, preserving any healthy sibling.
+
+Both phone shells can report a network change (ADR-221). File drafts may wait offline,
+with the existing persistence limits and explicit Send rules (ADR-093 and ADR-260).
+
+On ACP the selected mode belongs to the thread. An approved departure applies to one turn.
+A typed quota error, like an authentication error, preserves the saved conversation (ADR-200).
+OpenCode checks image decodability before delivery (ADR-253). A sequence of retries without
+output has one stall budget plus the longest announced delay (ADR-201).
+
+### Consequences
+
+A resumed read can reflect a newer file. An edited buffer stays local. Partial image downloads
+use memory until completion or cancellation. An uncooperative agent can be stopped, and a
+valid image above the decoder limit goes by path. Recovery never uses a failed image or a lost
+Copilot session as permission to resend an uncertain prompt.

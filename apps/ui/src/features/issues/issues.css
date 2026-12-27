@@ -41,9 +41,28 @@
   outline-offset: 1px;
 }
 .q-issues-body {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
+}
+/* Rows from a connection that ended, until they are read again. It lies over
+   the list, so neither the rows nor the scroll position move. */
+.q-issues-outdated {
+  position: absolute;
+  z-index: 1;
+  top: 8px;
+  left: calc(min(540px, 46%) / 2);
+  translate: -50% 0;
+  margin: 0;
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg-raised);
+  color: var(--fg-2);
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
 }
 .q-issues-list {
   width: min(540px, 46%);
@@ -349,6 +368,9 @@
   }
   .q-issues-body {
     flex-direction: column;
+  }
+  .q-issues-outdated {
+    left: 50%;
   }
   .q-issues-list {
     width: 100%;

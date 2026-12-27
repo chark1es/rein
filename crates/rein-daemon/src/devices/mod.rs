@@ -3107,12 +3107,14 @@ impl ConnectionDevices {
         &self,
         service: &Arc<DeviceService>,
         device_id: &str,
-        reply: impl FnOnce(u32) -> String,
+        reply: impl FnOnce(u32) -> Outbound,
     ) -> Result<(), ProtoError> {
         let subscription = service.watch(device_id).await?;
         let (stream_id, gate) = self.start(subscription)?;
-        if self.tx.send(Outbound::Text(reply(stream_id))).await.is_ok() {
+        if reply(stream_id).announce_stream(&self.tx).await {
             gate.open();
+        } else {
+            self.stop(stream_id);
         }
         Ok(())
     }

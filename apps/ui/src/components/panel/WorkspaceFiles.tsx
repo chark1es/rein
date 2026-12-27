@@ -34,7 +34,7 @@ import { toProtoError } from "@/lib/client/errors";
 import { rankFilePaths, splitPath } from "@/lib/composerMenu";
 import { formatNumber } from "@/lib/i18n";
 import { fold } from "@/lib/palette";
-import { getClient, openInIde, useApp } from "@/lib/store/appStore";
+import { getClient, onConnectionReady, openInIde, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
 type Row = { entry: FileEntry; depth: number };
@@ -269,8 +269,20 @@ export function WorkspaceFiles({
     if (focusNonce > 0) input?.focus();
   }, [focusNonce, input]);
 
+  /** Bumped by a reconnect and by leaving the workspace: older answers are dropped. */
+  const generation = useRef(0);
+  /** The folders this generation is asking for. */
+  const pending = useRef(new Set<string>());
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  const listingsRef = useRef(listings);
+  listingsRef.current = listings;
+  /** `quiet`: the tree stays on screen when the folder cannot be read. */
   const load = useCallback(
-    async (path: string) => {
+    async (path: string, quiet = false) => {
+      const started = generation.current;
+      const asked = pending.current;
+      asked.add(path);
       try {
         const response = await getClient().request({
           type: "fs_list",
@@ -278,13 +290,24 @@ export function WorkspaceFiles({
           workspace,
           path,
         });
-        if (response.type !== "fs_listing") return;
+        if (started !== generation.current || response.type !== "fs_listing") return;
         setListings((current) => ({ ...current, [path]: response.listing }));
         setError(null);
       } catch (cause) {
-        setError(toProtoError(cause));
+        if (started !== generation.current) return;
+        const failure = toProtoError(cause);
+        if (!quiet) {
+          setError(failure);
+        } else if (path !== "" && failure.code === "not_found") {
+          // Removed during the gap. Any other failure keeps what is shown.
+          const without = <T,>(record: Record<string, T>): Record<string, T> =>
+            Object.fromEntries(Object.entries(record).filter(([key]) => key !== path));
+          setListings((current) => without(current));
+          setExpanded((current) => without(current));
+        }
       } finally {
-        setLoading(false);
+        asked.delete(path);
+        if (started === generation.current && !quiet) setLoading(false);
       }
     },
     [host, workspace],
@@ -296,10 +319,44 @@ export function WorkspaceFiles({
     setLoading(true);
     setError(null);
     void load("");
+    // Files has a directory cache separate from the IDE's watched buffers.
+    // Open folders keep their rows until the new ones arrive; closed ones are
+    // forgotten, so opening one later fetches fresh rows.
+    const stop = onConnectionReady(() => {
+      const current = ++generation.current;
+      pending.current = new Set();
+      const open = expandedRef.current;
+      const paths = Object.keys(open);
+      setListings((previous) =>
+        Object.fromEntries(
+          Object.entries(previous).filter(([path]) => path === "" || open[path] === true),
+        ),
+      );
+      void load("", listingsRef.current[""] !== undefined);
+      const refresh = async () => {
+        while (current === generation.current && paths.length) {
+          const path = paths.pop();
+          if (path !== undefined) await load(path, true);
+        }
+      };
+      for (let i = 0; i < 3; i++) void refresh();
+    });
+    return () => {
+      generation.current++;
+      pending.current = new Set();
+      stop();
+    };
   }, [load]);
 
-  const listingsRef = useRef(listings);
-  listingsRef.current = listings;
+  // The tree asks for a folder's children only the first time it opens. One
+  // whose rows were forgotten, or whose answer a reconnect dropped, is asked
+  // for here.
+  useEffect(() => {
+    for (const path of Object.keys(expanded)) {
+      if (!listings[path] && !pending.current.has(path)) void load(path, true);
+    }
+  }, [expanded, listings, load]);
+
   const known = useMemo(() => {
     const map = new Map<string, FileEntry>();
     for (const listing of Object.values(listings)) {

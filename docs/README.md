@@ -128,6 +128,8 @@ in the [root README](../README.md).
 - [research/cliproxyapi.md](research/cliproxyapi.md) and
   [research/orbitid.md](research/orbitid.md): the source studies the CLIProxyAPI and OrbitID
   integrations were built on.
+- [T3 Code review, 26 December 2026](research/t3code-2026-12-26.md) ranks the changes to rein
+  and links the ledger of all 23,585 merged pull requests in the snapshot.
 - [research/t3code-whats-left.md](research/t3code-whats-left.md): what is left to do after the t3code
   comparison: the release, known bugs that can wait, features not built, and tests.
 

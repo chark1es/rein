@@ -237,7 +237,7 @@ describe("connection status model (ADR-092)", () => {
     expect(stopped && problemDelayMs(stopped)).toBe(0);
   });
 
-  it("matches the event the mobile shell dispatches on resume", () => {
+  it("matches the resume and network events from both mobile shells", () => {
     const shell = readFileSync(
       new URL("../../../../mobile/src-tauri/src/lib.rs", import.meta.url),
       "utf8",
@@ -252,5 +252,10 @@ describe("connection status model (ADR-092)", () => {
       "utf8",
     );
     expect(activity).toContain(`new Event('${NETWORK_CHANGED_EVENT}')`);
+    const life = readFileSync(
+      new URL("../../../../mobile/native/ios/Sources/ReinPush/ReinAppLife.swift", import.meta.url),
+      "utf8",
+    );
+    expect(life).toContain(`new Event('${NETWORK_CHANGED_EVENT}')`);
   });
 });

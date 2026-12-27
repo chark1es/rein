@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import UIKit
 import WebKit
 
@@ -14,16 +15,29 @@ import WebKit
 ///   (`pausedMs` in `rein-app-resumed`), and a short trip only checks the
 ///   connections instead of replacing them. Whether WebKit keeps the page's
 ///   sockets running for the task's length needs a device check.
+/// - Another usable network (Wi-Fi to cellular, or one back after none) reaches
+///   the page as `rein-network-changed`, as Android's does (ADR-221): the
+///   client re-dials at once instead of waiting for the old path to time out.
 final class ReinAppLife {
   static let shared = ReinAppLife()
 
   /// `MEMORY_PRESSURE_EVENT` in `apps/ui/src/lib/platform/memoryPressure.ts`.
   private static let memoryPressureScript =
     "window.dispatchEvent(new Event('rein-memory-pressure'));"
+  /// `NETWORK_CHANGED_EVENT` in `apps/ui/src/lib/client/client.ts`.
+  private static let networkChangedScript =
+    "window.dispatchEvent(new Event('rein-network-changed'));"
+  /// A handoff reports several paths in a row; the page hears of the last.
+  private static let networkSettles: TimeInterval = 0.5
 
   private weak var webView: WKWebView?
   private var observers: [NSObjectProtocol] = []
   private var shortTrip: UIBackgroundTaskIdentifier = .invalid
+  /// Main queue only, like everything here. Kept for the app's life: a
+  /// cancelled monitor cannot start again.
+  private let pathMonitor = NWPathMonitor()
+  private var networkWake = NetworkPathWake()
+  private var networkSettling: DispatchWorkItem?
 
   private init() {}
 
@@ -48,9 +62,44 @@ final class ReinAppLife {
           forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
           self?.endShortTrip()
+          // A change held back while the app was away.
+          self?.settleNetwork()
         },
       ]
+      self.pathMonitor.pathUpdateHandler = { [weak self] path in
+        self?.networkPath(path)
+      }
+      self.pathMonitor.start(queue: .main)
     }
+  }
+
+  private func networkPath(_ path: NWPath) {
+    let route =
+      path.status == .satisfied
+      ? NetworkPathWake.route(
+        interfaces: path.availableInterfaces.map {
+          (name: $0.name, physical: $0.type != .other)
+        })
+      : nil
+    // Every report restarts the wait, so a burst ends in one event. One that
+    // ends without a network sends none and is remembered.
+    if networkWake.report(route: route) { settleNetwork() } else { networkSettling?.cancel() }
+  }
+
+  /// Tells the page about a changed network once the reports stop coming.
+  private func settleNetwork() {
+    networkSettling?.cancel()
+    guard networkWake.due else { return }
+    let settled = DispatchWorkItem { [weak self] in
+      guard let self, let webView = self.webView else { return }
+      // In the background iOS may suspend the page before it can dial; the
+      // change stays due until the app is active again.
+      guard UIApplication.shared.applicationState == .active else { return }
+      guard self.networkWake.settle() else { return }
+      webView.evaluateJavaScript(Self.networkChangedScript)
+    }
+    networkSettling = settled
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.networkSettles, execute: settled)
   }
 
   private func memoryWarning() {

@@ -127,9 +127,14 @@ jobs:
               - 'apps/site/**'
               - 'apps/web/**'
               # Sources the interface's tests compare themselves with.
+              - 'apps/mobile/native/android/app/build.gradle.kts'
               - 'apps/mobile/native/android/app/src/main/**'
+              - 'apps/mobile/native/ios/Sources/ReinPush/ReinAppLife.swift'
+              - 'apps/mobile/src-tauri/Info.plist'
               - 'apps/mobile/src-tauri/src/lib.rs'
+              - 'apps/mobile/src-tauri/tauri.conf.json'
               - 'crates/rein-daemon/src/harness_versions.rs'
+              - 'crates/rein-daemon/src/html_tools/**'
               - 'crates/rein-daemon/src/server.rs'
               - 'crates/rein-daemon/src/server/**'
               - 'crates/rein-daemon/tests/fixtures/line_counts.json'
@@ -177,6 +182,7 @@ jobs:
               - *ci
               - *js
               - 'apps/mobile/**'
+              - 'scripts/mobile-ios-icons.sh'
               - 'scripts/mobile-ios-notifications.sh'
               # Native code the phone compiles from outside apps/mobile (ADR-158).
               - 'apps/desktop/src-tauri/src/port_forward.rs'
@@ -756,6 +762,57 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          # A pull request's merge commit and its parents, for the next step.
+          fetch-depth: 2
+      # Advisory, never a failure: says in the run's summary when merging would
+      # change the runtime fingerprint, so reviewers can plan store
+      # releases for changes that affect interface updates (ADR-120).
+      # The merge's first parent is the base branch it was tested against. Each
+      # tree runs its own copy of the script, which hashes the checkout it is
+      # in, so a change to the script itself counts too. This job's gate
+      # covers every input of the fingerprint.
+      - name: Compare the phone's runtime fingerprint with the base branch
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          unavailable() {
+            echo "::notice::Phone runtime fingerprint not compared: $1"
+            {
+              echo "### Phone runtime fingerprint"
+              echo
+              echo "Not compared: $1."
+            } >>"${GITHUB_STEP_SUMMARY}"
+            exit 0
+          }
+          base="$(git rev-parse --verify --quiet "${GITHUB_SHA}^1^{commit}")" \
+            || unavailable "the merge commit's first parent is not available"
+          base_tree="${RUNNER_TEMP}/fingerprint-base"
+          git worktree add --quiet --detach "${base_tree}" "${base}" \
+            || unavailable "the base branch could not be checked out"
+          before="$(node "${base_tree}/scripts/ota-fingerprint.mjs")" || before=""
+          after="$(node scripts/ota-fingerprint.mjs)" || after=""
+          git worktree remove --force "${base_tree}" || true
+          [[ "${before}" =~ ^[0-9a-f]{64}$ ]] || unavailable "the base branch gave no fingerprint"
+          [[ "${after}" =~ ^[0-9a-f]{64}$ ]] || unavailable "this pull request gave no fingerprint"
+          if [[ "${before}" == "${after}" ]]; then
+            {
+              echo "### Phone runtime fingerprint: unchanged"
+              echo
+              echo "\`${after}\`. This pull request keeps the base branch's runtime. Phones can take its interface over the air only if their store build has this runtime too."
+            } >>"${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          echo "::notice::This pull request changes the phone's runtime fingerprint; see the run's summary."
+          {
+            echo "### Phone runtime fingerprint: changed"
+            echo
+            echo "- Base branch: \`${before}\`"
+            echo "- With this pull request: \`${after}\`"
+            echo
+            echo "Phones on the base runtime cannot take a bundle built for this change. Check the latest store runtime before merging."
+          } >>"${GITHUB_STEP_SUMMARY}"
       - uses: azure/setup-helm@v5
         with:
           version: v3.22.2

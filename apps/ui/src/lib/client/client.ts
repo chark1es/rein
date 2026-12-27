@@ -53,6 +53,7 @@ import {
   emitScheduleFrame,
   emitUsageFrame,
 } from "./frames";
+import { isRepeatableRead } from "./repeatable";
 import type {
   ClientOptions,
   ConnectionSnapshot,
@@ -854,8 +855,6 @@ type Pending = {
 /** Errors produced by a dropped connection, as opposed to a daemon answer. */
 const DISCONNECTED = new WeakSet<ReinRequestError>();
 
-const READ_PREFIXES = ["list_", "get_", "read_", "search_"];
-
 /**
  * Whether a failed request may still have run on the daemon: no answer came
  * back because it timed out, the connection dropped, or it never got onto a
@@ -934,14 +933,15 @@ export function sentOnce(body: ClientRequest): boolean {
 }
 
 /**
- * Requests that are safe to send a second time: reads, a thread start that
- * carries a start id (the daemon runs one start id once, ADR-062), a message
- * that carries a client message id when the daemon deduplicates them
- * (`hello.client_message_ids`, ADR-093), and, only to a daemon that reports
- * `hello.idempotent_actions`, the thread actions, a Stop that names the turn
- * it meant and an approval answer, each sent wrapped in `once` (ADR-210). An
- * older daemon would apply a second copy on top of a change made since, stop
- * the turn that took the first one's place, or refuse an answer it took.
+ * Requests that are safe to send a second time: the reads `repeatable.ts`
+ * names, a thread start that carries a start id (the daemon runs one start id
+ * once, ADR-062), a message that carries a client message id when the daemon
+ * deduplicates them (`hello.client_message_ids`, ADR-093), and, only to a
+ * daemon that reports `hello.idempotent_actions`, the thread actions, a Stop
+ * that names the turn it meant and an approval answer, each sent wrapped in
+ * `once` (ADR-210). An older daemon would apply a second copy on top of a
+ * change made since, stop the turn that took the first one's place, or refuse
+ * an answer it took.
  */
 export function isIdempotent(
   body: ClientRequest,
@@ -953,12 +953,7 @@ export function isIdempotent(
   // A Stop that names no turn could stop the next one, or end a wait.
   if (body.type === "interrupt") return idempotentActions && body.turn_id !== undefined;
   if (ONCE_ACTIONS.has(body.type)) return idempotentActions;
-  if (body.type === "mcp_list") return true;
-  if (body.type === "mcp") {
-    const inner = (body as { request?: { type?: string } }).request?.type ?? "";
-    return READ_PREFIXES.some((prefix) => inner.startsWith(prefix));
-  }
-  return READ_PREFIXES.some((prefix) => body.type.startsWith(prefix));
+  return isRepeatableRead(body);
 }
 
 /**
@@ -1061,9 +1056,9 @@ const CREDENTIAL_STOP_KINDS = new Set(["relaySignedOut"]);
 /** A DOM event the mobile shell dispatches when the app comes to the foreground. */
 export const APP_RESUMED_EVENT = "rein-app-resumed";
 /**
- * A DOM event the Android shell dispatches when the default network changes
- * or a background block on it (Doze, app standby, Data Saver) lifts, which
- * the WebView's own `online` event misses (ADR-221). Handled like `online`.
+ * Both phone shells signal a network change. Android also reports a lifted
+ * background block (Doze, app standby, Data Saver), which the WebView's own
+ * `online` event misses (ADR-221). Handled like `online`.
  */
 export const NETWORK_CHANGED_EVENT = "rein-network-changed";
 
@@ -1285,7 +1280,7 @@ export class ReinClient {
     value: null,
   };
   /** The daemon skipped the gap this socket's subscribe asked for. */
-  private snapshotRequired = false;
+  private skippedReplay = false;
   private attempt = 0;
   /** Mockable wall-clock start of the in-flight connect attempt. */
   private attemptStartedAt = 0;
@@ -1487,8 +1482,10 @@ export class ReinClient {
   private readonly tunnelClosedListeners = new Set<
     (closed: { streamId: number; reason: TunnelCloseReason }) => void
   >();
-  /** A socket that finished its hello is open; its daemon connection lives. */
+  /** This socket reached ready and its daemon connection is still open. */
   private sessionLive = false;
+  /** Stream ids can be reused after reconnect. Track the actual replies instead. */
+  private downloadReplies = new WeakSet<ResponseBody>();
   private readonly sessionEndListeners = new Set<() => void>();
   private readonly stopListeners = new Set<() => void>();
   /** Whether the daemon stores a computer colour (ADR-150). */
@@ -1622,9 +1619,11 @@ export class ReinClient {
     this.settleHandshakeWaiters(stoppedError);
     this.settleHelloSentWaiters(stoppedError);
     this.rejectPending(stoppedError);
+    this.socketSeq += 1;
     this.transport?.close();
     this.transport = null;
     this.socketOpen = false;
+    this.onlineAt = null;
     this.setSnapshot({ status: "offline", nextRetryAt: null });
   }
 
@@ -1637,22 +1636,25 @@ export class ReinClient {
     // `stop()` removed the wake listeners; a manual Reconnect starts a live
     // client again, so put them back (installing twice is a no-op).
     this.installWakeListeners();
-    this.attempt = 0;
     if (this.socketOpen && this.handshaken) {
+      this.attempt = 0;
       // The socket believes it is up: ask the daemon instead of tearing a
       // working session down, and reconnect only if nothing answers.
       this.probeLink(WAKE_PROBE_MS, true);
       return;
     }
-    // The link is still down until a hello says otherwise: keep the reason
+    // The link is still down until the handshake finishes. Keep the reason
     // and the time it went down, so the banner goes on saying what is wrong
     // ("retrying") instead of vanishing while this attempt runs.
     this.setSnapshot({ status: "connecting", attempt: 0, nextRetryAt: null });
-    if (this.socketOpen) {
-      void this.performHello();
-      return;
-    }
-    this.transport?.close();
+    // A second hello on a half-open handshake would share the first one's
+    // subscribe cursor and replay buffer. Retire that attempt before retrying.
+    const previous = this.transport;
+    this.socketSeq += 1;
+    if (this.socketOpen) this.clearSession(1000, "retry");
+    // After `clearSession`, which gives a short-lived connection its count back.
+    this.attempt = 0;
+    previous?.close();
     this.transport = null;
     this.openSocket();
   }
@@ -2148,7 +2150,14 @@ export class ReinClient {
     return () => this.stopListeners.delete(listener);
   }
 
+  /** Is the stream still on the connection that answered this request? */
+  ownsDownload(reply: ResponseBody): boolean {
+    return this.downloadReplies.has(reply);
+  }
+
   private endSession(): void {
+    // Before the check: a reply can arrive just before the session is live.
+    this.downloadReplies = new WeakSet();
     if (!this.sessionLive) return;
     this.sessionLive = false;
     emit([...this.sessionEndListeners], undefined);
@@ -2293,6 +2302,7 @@ export class ReinClient {
             : ({ type: "once", action_id: actionId, request: body } as ClientRequest);
         return (await this.dispatch(wire as typeof body, {
           timeoutMs: Math.max(1, deadline - Date.now()),
+          allowedMs: timeoutMs,
         })) as ResponseOf<T>;
       } catch (error) {
         if (written && neverDispatched(error)) throw written;
@@ -2442,7 +2452,9 @@ export class ReinClient {
 
   private async dispatch<T extends ClientRequest["type"]>(
     body: Extract<ClientRequest, { type: T }>,
-    options: { timeoutMs?: number } = {},
+    // `allowedMs` is all the time the caller gave, for the error to name: a
+    // copy sent again after a drop has only what is left of it.
+    options: { timeoutMs?: number; allowedMs?: number } = {},
   ): Promise<ResponseOf<T>> {
     if (!this.socketOpen || !this.transport) {
       throw new ReinRequestError(clientProto("internal", "notConnected"));
@@ -2478,7 +2490,7 @@ export class ReinClient {
               // A `once` copy is named by the action it carries (ADR-210).
               params: {
                 request: onceRequestType(body),
-                seconds: Math.round(timeoutMs / 1000),
+                seconds: Math.round((options.allowedMs ?? timeoutMs) / 1000),
               },
             }),
             id,
@@ -2531,7 +2543,7 @@ export class ReinClient {
     if (this.snapshot.nextRetryAt != null) this.patchSnapshot({ nextRetryAt: null });
     this.socketSeq += 1;
     const seq = this.socketSeq;
-    const current = () => seq === this.socketSeq;
+    const current = () => seq === this.socketSeq && this.transport !== null;
     const handlers: TransportHandlers = {
       onOpen: () => {
         if (!current()) return;
@@ -2615,7 +2627,7 @@ export class ReinClient {
       // Hold `finishSubscribe` (`holdingSubscribeFinish = true`) until `hello`
       // verifies `journal_id` and `thread_watch` so a stale/changed journal can
       // never flush wrong-journal events to listeners (ADR-094, ADR-178).
-      this.snapshotRequired = false;
+      this.skippedReplay = false;
       this.holdingSubscribeFinish = false;
       this.deferredSubscribeResult = null;
       let pipelinedSubscribe: {
@@ -2863,11 +2875,11 @@ export class ReinClient {
           );
         }
         // The answer was already read as it arrived (`handleMessage`): a skip
-        // or a reset set `snapshotRequired`. Only a resume the daemon accepted
+        // or a reset set `snapshotPending`. Only a resume the daemon accepted
         // at or past the cursor confirms it.
         if (
           answer.type === "subscribed" &&
-          !this.snapshotRequired &&
+          !this.snapshotPending &&
           resumeFrom > 0 &&
           (answer.replay_through ?? 0) >= resumeFrom
         ) {
@@ -2878,6 +2890,9 @@ export class ReinClient {
         // held frames buffered: `handleMessage` flushes them with the answer's
         // boundary, and a dropped socket discards them so the next subscribe
         // replays the same range. Reads and lists still work meanwhile.
+        // A late answer can say the daemon skipped the gap after ready has
+        // already fired. Rebuild now if this resume is still unconfirmed.
+        if (live() && this.subscribeSince !== null) this.snapshotPending = true;
       }
       // The subscribe also ends when its socket closes. Then there is no
       // session: waiting requests stay for the next socket's handshake.
@@ -3020,12 +3035,14 @@ export class ReinClient {
     // Why the transport is degraded (e.g. `relay_restarting`, ADR-091), for
     // the status model; it can change while the state stays degraded.
     const detail = degraded ? (status.detail ?? null) : null;
-    if (degraded === this.transportDegraded) {
-      if (this.handshaken) this.patchSnapshot({ transportDetail: detail });
+    // Before the handshake ends there is no session to call degraded or online:
+    // remember the path's state, and `performHello` publishes it with the rest.
+    if (degraded === this.transportDegraded || !this.handshaken) {
+      this.transportDegraded = degraded;
+      this.patchSnapshot({ transportDetail: detail });
       return;
     }
     this.transportDegraded = degraded;
-    if (!this.handshaken) return;
     if (degraded) {
       this.stopLiveness();
       this.setSnapshot({
@@ -3134,6 +3151,11 @@ export class ReinClient {
       clearTimeout(pending.timer);
       this.pending.delete(frame.id);
       if ("Ok" in frame.result) {
+        // Bind the reply before resolving. The socket can close before an
+        // awaiting reader installs its session-end listener.
+        if (frame.result.Ok?.type === "blob" || frame.result.Ok?.type === "fs_download") {
+          this.downloadReplies.add(frame.result.Ok);
+        }
         pending.resolve(frame.result.Ok);
       } else {
         pending.reject(new ReinRequestError(frame.result.Err, frame.id));
@@ -3385,7 +3407,7 @@ export class ReinClient {
     // A snapshot already advanced lastSeq to its head. Within the skipped
     // gap only deliver notifications known to be live, once each. Leave
     // transcript detail to the complete reload (ADR-094).
-    let deliveredThrough = this.snapshotRequired
+    let deliveredThrough = this.skippedReplay
       ? (this.supersededReplayThrough ?? this.lastSeq)
       : this.lastSeq;
     const pending = this.replayBuffer.splice(0).sort((left, right) => left.seq - right.seq);
@@ -3443,7 +3465,7 @@ export class ReinClient {
           this.lastSeq = head;
           this.ackSeq = head;
           this.subscribeSince = null;
-          this.snapshotRequired = true;
+          this.skippedReplay = true;
           this.snapshotPending = true;
         }
         this.finishSubscribe(answer.replay_through ?? null, true);
@@ -3484,7 +3506,6 @@ export class ReinClient {
   }
 
   private clearSession(code: number, reason: string, source?: ClientErrorSource): void {
-    const wasOnline = this.handshaken;
     this.endSession();
     this.socketOpen = false;
     this.helloSent = false;
@@ -3497,7 +3518,6 @@ export class ReinClient {
     // A connection that dropped soon after its handshake keeps the backoff it
     // had, so a flapping link slows down instead of retrying every 250 ms.
     if (
-      wasOnline &&
       this.onlineAt !== null &&
       Date.now() - this.onlineAt < STABLE_CONNECTION_MS &&
       this.attempt === 0
@@ -3713,7 +3733,7 @@ export class ReinClient {
     }
     this.attempt = 0;
     // Stay in the cached `degraded` phase rather than flashing the skeleton.
-    // Keep the last reason until a hello clears it (see `reconnectNow`).
+    // Keep the last reason until the handshake finishes (see `reconnectNow`).
     if (!firstConnect) this.setSnapshot({ status: "degraded", attempt: 0 });
     this.openSocket();
   }

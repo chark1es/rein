@@ -461,7 +461,9 @@ own turn. ACP agents have no standard subagent, so none are shown for them.
 
 Claude's `AskUserQuestion` is a question card: each question with its
 suggestions as buttons and a field for your own words. A single question with
-choices is answered by one tap; Skip lets Claude carry on without an answer.
+choices takes one tap. Typing your own answer reveals **Send answer** on both
+the phone and desktop. On a phone keyboard, Enter adds a new line. **Skip**
+lets Claude carry on without an answer.
 `ExitPlanMode` is a plan card showing the plan; **Approve plan** lets Claude
 start (in the thread's own mode, accept-edits or full access included), and
 **Keep planning** sends your optional feedback back. What you typed or picked

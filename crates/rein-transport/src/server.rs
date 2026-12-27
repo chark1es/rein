@@ -25,13 +25,15 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use async_trait::async_trait;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::DEFAULT_MAX_FRAME_BYTES;
 use crate::engine::PathId;
 use crate::keys::{DeviceIdentity, KEY_LEN};
 use crate::noise::{NoiseError, RekeyLimits};
-use crate::server_session::{PairingPolicy, ServerHandshakeRead, ServerPath, ServerSession};
+use crate::server_session::{
+    LegacyMark, LegacyOpen, PairingPolicy, ServerHandshakeRead, ServerPath, ServerSession,
+};
 use crate::session::{AppFrame, Incoming, IncomingKind, Outgoing, ResumeTicket, SessionError};
 use crate::wire::{
     Control, OpenMode, Packet, PacketKind, Record, RecordKind, RejectReason, SessionId, TOKEN_LEN,
@@ -155,6 +157,8 @@ pub struct SessionHandle {
     commands: mpsc::UnboundedSender<SessionCommand>,
     closed: Arc<AtomicBool>,
     liveness: SessionLiveness,
+    /// Changes on engine takeover, never on a continuing path switch.
+    engine: watch::Receiver<u64>,
     /// Whether the client inflates compressed frames (ADR-211).
     peer_inflates: Arc<AtomicBool>,
 }
@@ -205,6 +209,8 @@ impl SessionHandle {
                 commands: self.commands,
                 closed: self.closed,
                 peer_inflates: self.peer_inflates,
+                download_turn: Arc::default(),
+                engine: self.engine,
             },
             self.frames,
         )
@@ -212,12 +218,18 @@ impl SessionHandle {
 }
 
 /// A clonable, synchronous handle for queueing frames to a secure session.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SessionSender {
     commands: mpsc::UnboundedSender<SessionCommand>,
     closed: Arc<AtomicBool>,
     peer_inflates: Arc<AtomicBool>,
+    /// Held by the one [`Self::send_download`] call whose frame is on its way
+    /// to the command loop or parked there.
+    download_turn: Arc<tokio::sync::Mutex<()>>,
+    /// Clones held by file readers stay bound to the requesting engine.
+    engine: watch::Receiver<u64>,
 }
+
 impl SessionSender {
     /// Queues one application frame for the client.
     pub fn send(&self, frame: AppFrame) -> Result<(), SecureError> {
@@ -244,6 +256,124 @@ impl SessionSender {
             frame
         };
         self.send(frame)
+    }
+
+    /// Bind replies and downloads when processing the first input from a new engine.
+    /// `index` counts application frames from zero, including pings, across all
+    /// paths and takeovers. Older requests can still be queued at a reset.
+    /// Returns true only when crossing the boundary. Readers keep their clones.
+    pub fn refresh_engine(&mut self, index: u64) -> bool {
+        if !self.engine.has_changed().unwrap_or(false) {
+            return false;
+        }
+        // Check and acknowledge the same version, even across two quick resets.
+        let mut next = self.engine.clone();
+        if index < *next.borrow_and_update() {
+            return false;
+        }
+        self.engine = next;
+        true
+    }
+
+    /// Lets a reader stop before queueing more bytes for a departed client.
+    /// Admission checks the binding again under the session lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecureError::Closed`] after shutdown or [`SecureError::Replaced`]
+    /// when a new engine has taken over since this reader started.
+    pub fn check_engine(&self) -> Result<(), SecureError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(SecureError::Closed);
+        }
+        if self.engine.has_changed().map_err(|_| SecureError::Closed)? {
+            return Err(SecureError::Replaced);
+        }
+        Ok(())
+    }
+
+    /// Queue a reply for this engine. Only use `bulk` for the server-generated
+    /// pages listed on [`Self::send_bulk`]. The watch read lock covers the
+    /// synchronous send so a reset cannot land between checking the requester
+    /// and queueing its reply.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecureError::Replaced`] for an obsolete reader or
+    /// [`SecureError::Closed`] if the session has ended.
+    pub fn send_reply(&self, text: String, bulk: bool) -> Result<(), SecureError> {
+        let frame = AppFrame::text(text);
+        let frame = if bulk && self.peer_inflates() {
+            crate::compress::deflate_frame(frame)
+        } else {
+            frame
+        };
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(SecureError::Closed);
+        }
+        let engine = self.engine.borrow();
+        if engine.has_changed() {
+            return Err(SecureError::Replaced);
+        }
+        self.send(frame)
+    }
+
+    /// Sends one frame of a download (a workspace file, an attachment blob),
+    /// waiting until the client has taken enough of what went before.
+    ///
+    /// Returns `Ok` once the frame is in the retransmit window, which it may
+    /// fill only to [`crate::session::DOWNLOAD_WINDOW_BYTES`] and
+    /// [`crate::session::DOWNLOAD_WINDOW_RECORDS`], counting everything not
+    /// acknowledged yet. A waiting frame is held outside the overflow queue,
+    /// so a slow or absent client never ends its session over a download.
+    ///
+    /// The frame follows everything queued before this call. Frames given to
+    /// [`Self::send`] and [`Self::send_bulk`] while it waits go ahead of it.
+    /// One call waits at a time; others, on any clone, take their turn after
+    /// it. The frame is never compressed.
+    ///
+    /// Without a path the wait goes on until the client resumes or the resume
+    /// grace ends the session. Dropping the future withdraws a frame that is
+    /// still waiting; one admitted at that very moment is sent.
+    ///
+    /// # Errors
+    ///
+    /// - [`SecureError::Closed`]: the session ended.
+    /// - [`SecureError::Replaced`]: a new engine took the session over before
+    ///   the frame was admitted, and the frame was discarded. The session
+    ///   itself is healthy: abandon the download, not the connection.
+    /// - [`SecureError::Session`] or [`SecureError::Protocol`]: the frame is
+    ///   over the frame limit or already compressed. Nothing was queued.
+    pub async fn send_download(&self, frame: AppFrame) -> Result<(), SecureError> {
+        if frame.payload.len() > DEFAULT_MAX_FRAME_BYTES {
+            return Err(SessionError::FrameTooLarge {
+                got: frame.payload.len(),
+                max: DEFAULT_MAX_FRAME_BYTES,
+            }
+            .into());
+        }
+        // The engine may change while the frame waits, and the next one may
+        // not inflate.
+        if frame.compressed {
+            return Err(SecureError::Protocol("a download frame is not compressed"));
+        }
+        let _turn = self.download_turn.lock().await;
+        self.check_engine()?;
+        let (admitted, outcome) = oneshot::channel();
+        self.commands
+            .send(SessionCommand::Download(ParkedDownload {
+                frame,
+                admitted,
+                engine: self.engine.clone(),
+            }))
+            .map_err(|_| SecureError::Closed)?;
+        tokio::select! {
+            biased;
+            outcome = outcome => outcome.unwrap_or(Err(SecureError::Closed)),
+            // A command that races the end of the loop can stay in the
+            // channel, unread, for as long as this sender lives.
+            () = self.commands.closed() => Err(SecureError::Closed),
+        }
     }
 
     /// Whether bulk frames are compressed for this client right now.
@@ -319,6 +449,7 @@ pub enum AcceptOutcome {
 
 enum SessionCommand {
     Frame(AppFrame),
+    Download(ParkedDownload),
     // FIFO boundary between output for the previous and new engine.
     Reset(ResumeTicket),
     Close,
@@ -331,6 +462,12 @@ struct SessionEndpoint {
     commands: mpsc::UnboundedSender<SessionCommand>,
     closed: Arc<AtomicBool>,
     notify: Arc<tokio::sync::Notify>,
+    /// Tells the command loop, the only waiter, that an acknowledgement may
+    /// have made room for a parked download frame. A signal sent while
+    /// nothing waits is kept, and costs one needless check later.
+    room: tokio::sync::Notify,
+    /// Index of the first application frame belonging to the current engine.
+    engine: watch::Sender<u64>,
     /// How many path tasks are currently attached. Failover may briefly hold
     /// two; a drop to zero means the peer has no way back to this session.
     live_paths: AtomicUsize,
@@ -426,6 +563,9 @@ struct OpenPlan {
     /// compressed frames (ADR-211). `None` for a one-round-trip open, whose
     /// proof record says it instead.
     open_inflates: Option<bool>,
+    /// The session before a two-round-trip handshake was answered, to judge
+    /// a 2.7.0 client's `Open` by.
+    legacy_mark: Option<LegacyMark>,
 }
 
 /// The daemon's secure transport service.
@@ -949,6 +1089,7 @@ impl SecureService {
             None
         };
 
+        let mut legacy_mark = None;
         let (token, recv_next, send_next, mode, one_rtt, open_inflates) = match piggybacked_open {
             Some(Control::Open {
                 token,
@@ -967,6 +1108,9 @@ impl SecureService {
             _ => {
                 // 2.7.0 client or `IKpsk2` pairing: finish the handshake with
                 // an empty message 2 payload, then read the encrypted `Open`.
+                // Read before the answer leaves: the client takes its
+                // positions only after it arrives.
+                legacy_mark = self.legacy_mark(&session_id, &device);
                 let reply = path.finish_handshake(&[])?;
                 send_handshake(&mut *link, session_id, reply).await?;
 
@@ -1051,7 +1195,13 @@ impl SecureService {
         let (mut plan, welcome, ack, bits) = match planned {
             Ok(plan) => plan,
             Err(reason) => {
-                let _ = reject(&mut *link, session_id, reason).await;
+                // A 2.7.0 client that got its ticket on another path reads
+                // any reject as the end of the session. Its ticketless
+                // sibling lost a race, so close only that socket, as the
+                // 2.7.0 daemon did: the path is dialled again with the ticket.
+                if mode != OpenMode::Legacy || reason != RejectReason::BadHandshake {
+                    let _ = reject(&mut *link, session_id, reason).await;
+                }
                 return Err(if reason == RejectReason::SessionExpired {
                     SecureError::NotPaired
                 } else {
@@ -1060,6 +1210,7 @@ impl SecureService {
             }
         };
         plan.open_inflates = open_inflates;
+        plan.legacy_mark = legacy_mark;
         if one_rtt {
             let reply = path.finish_handshake(&encode_handshake_welcome(&welcome, ack, bits))?;
             send_handshake(&mut *link, session_id, reply).await?;
@@ -1074,6 +1225,13 @@ impl SecureService {
             }
         }
         self.finish_open(plan, path, link, one_rtt).await
+    }
+
+    /// Where the session of `device` stands now, if there is one.
+    fn legacy_mark(&self, session_id: &SessionId, device: &[u8; KEY_LEN]) -> Option<LegacyMark> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let session = lock(&sessions.get(session_id)?.session);
+        (session.device.as_ref() == Some(device)).then(|| session.legacy_mark())
     }
 
     /// Message 1 can be replayed. Promise a ticket and positions without
@@ -1153,6 +1311,7 @@ impl SecureService {
                 send_next,
                 reservation,
                 open_inflates: None,
+                legacy_mark: None,
             },
             welcome,
             ack.0,
@@ -1178,6 +1337,7 @@ impl SecureService {
             send_next,
             reservation,
             open_inflates,
+            legacy_mark,
         } = plan;
         let session_id = ticket.session_id;
         let mut link: Box<dyn Link> = Box::new(BoundedWrites {
@@ -1223,6 +1383,7 @@ impl SecureService {
         let now = self.now_ms();
         let path_id = self.next_path.fetch_add(1, Ordering::Relaxed);
         let mut app_channels = None;
+        let mut unclear = false;
         let attached = 'attach: {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             self.evict_stale(&mut sessions, now);
@@ -1238,13 +1399,18 @@ impl SecureService {
                 session.set_device(device);
                 let (frames, frames_rx) = mpsc::channel(256);
                 let (commands, commands_rx) = mpsc::unbounded_channel();
-                app_channels = Some((frames_rx, commands_rx));
+                // Subscribed before the session is reachable, so a takeover
+                // that follows at once still counts as one for this handle.
+                let (engine, engine_rx) = watch::channel(0);
+                app_channels = Some((frames_rx, commands_rx, engine_rx));
                 Arc::new(SessionEndpoint {
                     session: Arc::new(Mutex::new(session)),
                     frames,
                     commands,
                     closed: Arc::new(AtomicBool::new(false)),
                     notify: Arc::new(tokio::sync::Notify::new()),
+                    room: tokio::sync::Notify::new(),
+                    engine,
                     live_paths: AtomicUsize::new(0),
                     liveness: watch::channel(false).0,
                     ever_live: Arc::new(AtomicBool::new(false)),
@@ -1272,6 +1438,27 @@ impl SecureService {
                 endpoint.notify.notify_waiters();
                 break 'attach None;
             }
+            if mode == OpenMode::Legacy && app_channels.is_none() {
+                match guard.judge_legacy_open(recv_next, send_next, legacy_mark) {
+                    LegacyOpen::Owner => {}
+                    // Request ids start again in a restarted 2.7.0 client,
+                    // and it cannot be told of a new ticket for this session
+                    // without losing its sibling paths. As expired, it opens
+                    // a session of its own at once, where no reply, stream
+                    // or watch of its predecessor can reach it. A path still
+                    // attached may be another window's: that one is left be.
+                    LegacyOpen::Other => {
+                        guard.superseded = true;
+                        drop(guard);
+                        self.evict_stale(&mut sessions, now);
+                        break 'attach None;
+                    }
+                    LegacyOpen::Unclear => {
+                        unclear = true;
+                        break 'attach None;
+                    }
+                }
+            }
             if winner {
                 pending.remove(&session_id);
                 guard.token = ticket.token;
@@ -1279,11 +1466,16 @@ impl SecureService {
                     // Queue the boundary under the same lock as the reset.
                     // Even output still waiting in the command queue or
                     // overflow must never enter the new sequence window.
+                    // Invalidate readers before the FIFO boundary. Any
+                    // in-flight send_reply must precede Reset.
+                    endpoint.engine.send_replace(guard.delivered_frames);
                     let _ = endpoint.commands.send(SessionCommand::Reset(ticket));
                 }
             }
             let attach = guard.attach_with_mode(path_id, recv_next, send_next, now, mode)?;
             guard.note_peer_inflates(inflates);
+            // The position a resume reports acknowledges records too.
+            endpoint.room.notify_one();
             if attach.detached_others {
                 endpoint.notify.notify_waiters();
             }
@@ -1297,6 +1489,13 @@ impl SecureService {
         };
         drop(reservation);
         let Some((endpoint, welcome, ack, bits, replay)) = attached else {
+            if unclear {
+                // Only the client knows which it is. With another path
+                // carrying the session, a 2.7.0 client just dials this one
+                // again from its current positions; without one it takes the
+                // bare close for an expired ticket and starts afresh.
+                return Err(SecureError::Protocol("ambiguous legacy resume"));
+            }
             let _ = reject(&mut *link, session_id, RejectReason::SessionExpired).await;
             return Err(SecureError::NotPaired);
         };
@@ -1364,7 +1563,7 @@ impl SecureService {
                 .await;
         });
 
-        let Some((frames, commands_rx)) = app_channels else {
+        let Some((frames, commands_rx, engine)) = app_channels else {
             return Ok(AcceptOutcome::Resumed { session_id });
         };
         let loop_service = Arc::clone(self);
@@ -1381,6 +1580,7 @@ impl SecureService {
             path: path_id,
             frames,
             commands: endpoint.commands.clone(),
+            engine,
             closed: Arc::clone(&endpoint.closed),
             liveness: SessionLiveness {
                 attached: endpoint.liveness.subscribe(),
@@ -1418,6 +1618,9 @@ impl SecureService {
         // order as acknowledgements free it. Only past the cap does the
         // session end.
         let mut overflow = Overflow::default();
+        // The one download frame waiting for room (`send_download`). It never
+        // enters the overflow, so it cannot bring the session near its cap.
+        let mut parked: Option<ParkedDownload> = None;
         let mut drain = tokio::time::interval(self.options.tick);
         drain.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // The loop starts with the first path attached; a detach may already
@@ -1425,6 +1628,19 @@ impl SecureService {
         // rather than only through `changed`.
         let mut was_attached = true;
         loop {
+            // Whatever woke the loop may have made room.
+            if parked.is_some() && !endpoint.closed.load(Ordering::SeqCst) {
+                let admitted = ParkedDownload::admit(
+                    &mut parked,
+                    &overflow,
+                    &mut lock(&endpoint.session),
+                    &ticket,
+                    self.now_ms(),
+                );
+                if admitted {
+                    endpoint.notify.notify_waiters();
+                }
+            }
             // Register for the wake-up before reading the flag, so a close
             // that lands in between is never missed.
             let notified = endpoint.notify.notified();
@@ -1454,7 +1670,14 @@ impl SecureService {
                     Some(SessionCommand::Reset(next)) => {
                         ticket = next;
                         overflow = Overflow::default();
+                        if let Some(download) = parked.take() {
+                            download.refuse(SecureError::Replaced);
+                        }
                     }
+                    // Tried at the top of the loop. The sender's turn lets
+                    // only one call wait, so a frame still here belongs to a
+                    // call that was dropped.
+                    Some(SessionCommand::Download(download)) => parked = Some(download),
                     Some(SessionCommand::Frame(frame)) => {
                         let now = self.now_ms();
                         let mut session = lock(&endpoint.session);
@@ -1496,7 +1719,12 @@ impl SecureService {
                     }
                 },
                 _ = &mut notified => {}
-                _ = drain.tick(), if !overflow.is_empty() => {
+                _ = endpoint.room.notified(), if parked.is_some() => {}
+                () = ParkedDownload::withdrawn(&mut parked) => parked = None,
+                // A parked download is only checked again here, in case the
+                // path task is held up between taking an acknowledgement and
+                // signalling it. Without a path nothing is acknowledged.
+                _ = drain.tick(), if !overflow.is_empty() || (parked.is_some() && !detached) => {
                     let before = overflow.len();
                     let mut session = lock(&endpoint.session);
                     if session.token_matches(&ticket.token) {
@@ -1702,7 +1930,7 @@ impl SecureService {
                 // closed/revoked. Either way, wake up and flush promptly.
                 _ = &mut notified => true,
                 packet = link.recv_packet() => {
-                    self.on_packet(
+                    let keep_going = self.on_packet(
                         &endpoint.session,
                         path_id,
                         &mut path,
@@ -1711,7 +1939,10 @@ impl SecureService {
                         &mut idle_since,
                         packet,
                     )
-                    .await
+                    .await;
+                    // Any record can carry an acknowledgement.
+                    endpoint.room.notify_one();
+                    keep_going
                 }
                 _ = tokio::time::sleep_until(wake) => {
                     let now = self.now_ms();
@@ -1864,10 +2095,11 @@ impl SecureService {
                     };
                     // A full application channel may have delayed delivery
                     // across a takeover. Commit under the attachment lock.
-                    let guard = lock(session);
+                    let mut guard = lock(session);
                     if !guard.attached.contains(&path_id) {
                         return false;
                     }
+                    guard.delivered_frames += 1;
                     slot.send(frame);
                 }
                 true
@@ -1899,7 +2131,8 @@ impl SecureService {
             } else {
                 let guard = lock(&endpoint.session);
                 let grace = self.resume_grace_ms();
-                !guard.attached.is_empty() || now.saturating_sub(guard.last_seen_ms) < grace
+                !guard.attached.is_empty()
+                    || (!guard.superseded && now.saturating_sub(guard.last_seen_ms) < grace)
             };
             if !keep {
                 // Ends the application loop of a session nobody can resume.
@@ -1972,6 +2205,10 @@ pub enum SecureError {
     /// The peer closed before the session was established.
     #[error("the connection closed before the session was established")]
     Closed,
+    /// A new client engine took the session over, and output meant for the
+    /// previous one was discarded. The session goes on.
+    #[error("a new client engine took the session over")]
+    Replaced,
     /// The peer violated the protocol.
     #[error("secure transport protocol violation: {0}")]
     Protocol(&'static str),
@@ -2063,6 +2300,62 @@ impl Overflow {
             // A frame too large for any window is dropped rather than
             // blocking everything behind it; the application never sends one.
             let _ = session.send(frame, now);
+        }
+    }
+}
+
+/// A download frame that waits in the command loop for room in the window,
+/// and the [`SessionSender::send_download`] call waiting with it.
+struct ParkedDownload {
+    frame: AppFrame,
+    admitted: oneshot::Sender<Result<(), SecureError>>,
+    engine: watch::Receiver<u64>,
+}
+
+impl ParkedDownload {
+    /// Moves the parked frame into the session window if it may enter now;
+    /// `true` when it did. The slot is emptied unless the frame has to wait
+    /// longer: behind frames in the overflow, or for room.
+    fn admit(
+        parked: &mut Option<Self>,
+        overflow: &Overflow,
+        session: &mut ServerSession,
+        ticket: &ResumeTicket,
+        now: u64,
+    ) -> bool {
+        let Some(download) = parked.take() else {
+            return false;
+        };
+        if download.admitted.is_closed() {
+            return false;
+        }
+        // The ticket catches a pending Reset. The reader's binding also
+        // catches a Reset processed between checking and queueing the frame.
+        if !session.token_matches(&ticket.token) || download.engine.has_changed().unwrap_or(true) {
+            download.refuse(SecureError::Replaced);
+            return false;
+        }
+        if !overflow.is_empty() || !session.has_room_for_download(download.frame.payload.len()) {
+            *parked = Some(download);
+            return false;
+        }
+        let outcome = session.send(download.frame, now).map_err(SecureError::from);
+        let admitted = outcome.is_ok();
+        let _ = download.admitted.send(outcome);
+        admitted
+    }
+
+    /// Discards the frame and tells the waiting call why.
+    fn refuse(self, error: SecureError) {
+        let _ = self.admitted.send(Err(error));
+    }
+
+    /// Resolves when the call waiting with the parked frame is dropped; never
+    /// while nothing is parked. Cancel-safe.
+    async fn withdrawn(parked: &mut Option<Self>) {
+        match parked {
+            Some(download) => download.admitted.closed().await,
+            None => std::future::pending().await,
         }
     }
 }
@@ -4070,7 +4363,6 @@ mod tests {
         use crate::engine::{
             Effect, EngineConfig, PathSpec, SESSION_EXPIRED_REASON, TransportEngine,
         };
-        use crate::wire::encode_handshake_open;
         use rein_protocol::TransportPathKind;
 
         const ID: SessionId = [90; SESSION_ID_LEN];
@@ -4287,6 +4579,102 @@ mod tests {
         }
 
         #[tokio::test(start_paused = true)]
+        async fn a_restarted_engine_never_gets_a_download_parked_for_the_last_one() {
+            let (service, mut config) = setup();
+            let mut old = TransportEngine::new(config.clone()).unwrap();
+            let (a, handle) = established(&service, &mut old).await;
+            let (sender, mut frames) = handle.into_parts();
+            a.forward(old.send(AppFrame::text("old hello"), 10).unwrap());
+            let queued = frames.recv().await.unwrap();
+            let (call, _) = park_download(&sender).await;
+
+            config.resume = old.ticket();
+            let mut fresh = TransportEngine::new(config).unwrap();
+            let id = candidate(&mut fresh, TransportPathKind::Direct);
+            let mut b = Dial::open(
+                &service,
+                id,
+                fresh.prepare_upgrade_handshake(id, 500).unwrap(),
+            );
+            assert!(matches!(
+                b.prove(&mut fresh, 510).await,
+                AcceptOutcome::Resumed { .. }
+            ));
+            drop(a);
+            assert!(call.is_finished());
+            assert!(matches!(call.await.unwrap(), Err(SecureError::Replaced)));
+
+            // A reader between two chunks at takeover is stale too, even
+            // once a new hello has renewed the connection's sender.
+            let mut renewed = sender.clone();
+            assert_eq!(queued, AppFrame::text("old hello"));
+            assert!(!renewed.refresh_engine(0));
+            assert!(matches!(renewed.check_engine(), Err(SecureError::Replaced)));
+            assert!(matches!(
+                renewed.send_reply("old metadata".into(), false),
+                Err(SecureError::Replaced)
+            ));
+            b.forward(fresh.send(AppFrame::text("hello"), 520).unwrap());
+            assert_eq!(frames.recv().await, Some(AppFrame::text("hello")));
+            assert!(renewed.refresh_engine(1));
+            assert!(!renewed.refresh_engine(2));
+            assert!(matches!(
+                sender.send_download(AppFrame::binary(vec![1u8])).await,
+                Err(SecureError::Replaced)
+            ));
+            // The session goes on, and the new engine's first frame is its own.
+            let own = AppFrame::binary(vec![9u8; 1024]);
+            renewed.send_download(own.clone()).await.unwrap();
+            assert_eq!(b.frame(&mut fresh, 550).await, own);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_path_switch_admits_a_waiting_download_and_keeps_its_reader() {
+            let (service, config) = setup();
+            let mut engine = TransportEngine::new(config).unwrap();
+            let (mut a, handle) = established(&service, &mut engine).await;
+            let (mut sender, _frames) = handle.into_parts();
+            let (call, admitted) = park_download(&sender).await;
+
+            // The client takes every chunk, but no acknowledgement gets out
+            // before the path is lost.
+            let mut taken = 0;
+            while taken < admitted {
+                let packet = a.read().await;
+                let effects = engine.on_packet(a.id, &packet, 20).unwrap();
+                taken += effects
+                    .iter()
+                    .filter(|effect| matches!(effect, Effect::Frame(_)))
+                    .count();
+            }
+            engine.on_path_closed(a.id, 30);
+            drop(a);
+            settle().await;
+            assert_eq!(service.attached_paths(), 0);
+            assert!(!call.is_finished());
+
+            // The position the same engine resumes with makes the room.
+            let id = candidate(&mut engine, TransportPathKind::Relay);
+            let mut b = Dial::open(
+                &service,
+                id,
+                engine.prepare_upgrade_handshake(id, 40).unwrap(),
+            );
+            assert!(matches!(
+                b.prove(&mut engine, 50).await,
+                AcceptOutcome::Resumed { .. }
+            ));
+            assert!(call.is_finished());
+            call.await.unwrap().unwrap();
+            assert_eq!(
+                b.frame(&mut engine, 60).await,
+                AppFrame::binary(vec![7u8; 64 * 1024])
+            );
+            assert!(sender.check_engine().is_ok());
+            assert!(!sender.refresh_engine(0));
+        }
+
+        #[tokio::test(start_paused = true)]
         async fn restart_with_half_open_old_path() {
             restart(true).await;
         }
@@ -4405,91 +4793,202 @@ mod tests {
             first.forward(fresh.send(AppFrame::text("second"), 20).unwrap());
             expect_request(&mut handle, "second").await;
         }
-        fn encrypted(channel: &mut SecureChannel, record: Record) -> Vec<u8> {
-            Packet {
-                kind: PacketKind::Record,
-                session_id: ID,
-                body: channel.seal(&record.encode_plaintext().unwrap()).unwrap(),
+
+        /// One path of a 2.7.0 client: the handshake is answered, and its
+        /// `Open` goes out when the test says so.
+        struct LegacyPath {
+            link: MemLink,
+            channel: SecureChannel,
+            accept: tokio::task::JoinHandle<Result<AcceptOutcome, SecureError>>,
+        }
+
+        impl LegacyPath {
+            async fn dial(service: &Arc<SecureService>, device: &DeviceIdentity) -> Self {
+                let (mut link, server) = mem_pair();
+                let accept = tokio::spawn({
+                    let service = Arc::clone(service);
+                    async move { service.accept(Box::new(server)).await }
+                });
+                let channel = client_handshake(&mut link, service, device, ID, None).await;
+                Self {
+                    link,
+                    channel,
+                    accept,
+                }
             }
-            .encode()
+
+            /// Sends the `Open`; returns the outcome and the daemon's first
+            /// packet, `None` when it only closed the socket.
+            async fn open(
+                &mut self,
+                token: Option<[u8; TOKEN_LEN]>,
+                recv_next: u64,
+                send_next: u64,
+            ) -> (Result<AcceptOutcome, SecureError>, Option<Vec<u8>>) {
+                let open = Control::Open {
+                    token,
+                    recv_next,
+                    send_next,
+                    mode: OpenMode::Legacy,
+                };
+                let record = Record::control(&open).encode_plaintext().unwrap();
+                let packet = Packet {
+                    kind: PacketKind::Record,
+                    session_id: ID,
+                    body: self.channel.seal(&record).unwrap(),
+                }
+                .encode();
+                self.link.send_packet(packet).await.unwrap();
+                let answer = self.link.recv_packet().await.unwrap();
+                ((&mut self.accept).await.unwrap(), answer)
+            }
+
+            async fn data(&mut self, seq: u64) {
+                client_data(&mut self.link, &mut self.channel, ID, seq, false).await;
+            }
+        }
+
+        async fn legacy_session(
+            service: &Arc<SecureService>,
+            device: &DeviceIdentity,
+        ) -> (LegacyPath, SessionHandle, [u8; TOKEN_LEN]) {
+            let mut path = LegacyPath::dial(service, device).await;
+            let (outcome, welcome) = path.open(None, 1, 1).await;
+            let Ok(AcceptOutcome::New(handle)) = outcome else {
+                panic!("expected New")
+            };
+            let token = welcome_token(&mut path.channel, &welcome.unwrap());
+            (path, handle, token)
+        }
+
+        async fn expect_end(service: &SecureService, handle: &mut SessionHandle) {
+            let ended = tokio::time::timeout(Duration::from_secs(2), handle.recv()).await;
+            assert_eq!(ended.expect("the old application loop ends"), None);
+            assert_eq!(service.session_count(), 0);
+            assert!(handle.send(AppFrame::text("late reply")).is_err());
         }
 
         #[tokio::test(start_paused = true)]
-        async fn legacy_restart_with_half_open_path_keeps_original_reconciliation() {
-            for one_rtt in [false, true] {
+        async fn a_restarted_legacy_client_gets_a_session_of_its_own() {
+            for half_open in [false, true] {
                 let (service, config) = setup();
-                let (mut old, mut channel, initial, _) =
-                    attach(&service, &config.identity, ID, None).await;
-                let AcceptOutcome::New(mut handle) = initial.unwrap() else {
-                    panic!("expected New")
-                };
+                let device = &config.identity;
+                let (mut old, mut handle, token) = legacy_session(&service, device).await;
                 for seq in 1..=3 {
-                    let mut record = Record::data(false, b"old".to_vec());
-                    record.seq = seq;
-                    record.msg_id = seq;
-                    old.send_packet(encrypted(&mut channel, record))
-                        .await
-                        .unwrap();
-                    expect_request(&mut handle, "old").await;
+                    old.data(seq).await;
+                    expect_request(&mut handle, &format!("frame {seq}")).await;
+                }
+                let mut previous = Some(old);
+                if !half_open {
+                    previous = None;
+                    settle().await;
+                    assert_eq!(service.attached_paths(), 0);
                 }
 
-                let open = Control::Open {
-                    token: Some(handle.ticket.token),
-                    recv_next: 1,
-                    send_next: 1,
-                    mode: OpenMode::Legacy,
-                };
-                assert_eq!(open.encode().len(), 2 + TOKEN_LEN + 16);
-                let payload = if one_rtt {
-                    encode_handshake_open(&open)
-                } else {
-                    vec![]
-                };
-                let (mut hs, msg1) = Handshake::start_initiator_with_payload(
-                    &HandshakeConfig {
-                        session_id: &ID,
-                        local_static: config.identity.noise_secret(),
-                        remote_static: Some(&config.daemon_public),
-                        psk: None,
-                    },
-                    &payload,
-                )
-                .unwrap();
-                let mut dial = Dial::open(&service, 0, hs_packet(ID, msg1));
-                hs.read(&Packet::decode(&dial.read().await).unwrap().body)
-                    .unwrap();
-                let mut channel = hs.into_channel(RekeyLimits::default()).unwrap();
-                if !one_rtt {
-                    dial.link
-                        .tx
-                        .send(encrypted(&mut channel, Record::control(&open)))
-                        .unwrap();
-                    let welcome = Packet::decode(&dial.read().await).unwrap();
-                    let plain = channel.open(&welcome.body).unwrap();
-                    let record = Record::decode_plaintext(&plain).unwrap();
-                    assert!(matches!(
-                        Control::decode(&record.payload),
-                        Ok(Control::Welcome {
-                            recv_next: 1,
-                            send_next: 1,
-                            ..
-                        })
-                    ));
+                let mut restarted = LegacyPath::dial(&service, device).await;
+                let (outcome, answer) = restarted.open(Some(token), 1, 1).await;
+                assert!(matches!(outcome, Err(SecureError::NotPaired)));
+                assert_eq!(
+                    reject_reason(&answer.unwrap()),
+                    Some(RejectReason::SessionExpired)
+                );
+
+                if let Some(mut old) = previous {
+                    // It may be another window: it keeps its replies and its
+                    // place until its own path goes.
+                    handle.send(AppFrame::text("reply")).unwrap();
+                    let reply = daemon_frame(&mut old.link, &mut old.channel, &mut 0).await;
+                    assert_eq!(joined(&reply), b"reply");
+                    drop(old);
                 }
-                let mut request = Record::data(false, b"restarted".to_vec());
-                request.seq = 1;
-                request.msg_id = 1;
-                dial.link.tx.send(encrypted(&mut channel, request)).unwrap();
-                expect_request(&mut handle, "restarted").await;
-                handle.send(AppFrame::text("reply")).unwrap();
-                let packet = Packet::decode(&dial.read().await).unwrap();
-                let plain = channel.open(&packet.body).unwrap();
-                let reply = Record::decode_plaintext(&plain).unwrap();
-                assert_eq!(reply.seq, 1);
-                assert_eq!(reply.payload, b"reply");
+                expect_end(&service, &mut handle).await;
+
+                let (_link, _channel, outcome, _) =
+                    attach(&service, device, [91; SESSION_ID_LEN], None).await;
+                assert!(matches!(outcome, Ok(AcceptOutcome::New(_))));
             }
         }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_delayed_legacy_open_neither_rewinds_nor_repeats_a_request() {
+            let (service, config) = setup();
+            let device = &config.identity;
+            let (mut a, mut handle, token) = legacy_session(&service, device).await;
+            a.data(1).await;
+            expect_request(&mut handle, "frame 1").await;
+            let mut b = LegacyPath::dial(&service, device).await;
+            // The first path moves on while the second one's Open travels.
+            a.data(2).await;
+            expect_request(&mut handle, "frame 2").await;
+            let (outcome, welcome) = b.open(Some(token), 1, 2).await;
+            assert!(matches!(outcome, Ok(AcceptOutcome::Resumed { .. })));
+            let packet = Packet::decode(&welcome.unwrap()).unwrap();
+            let plain = b.channel.open(&packet.body).unwrap();
+            let record = Record::decode_plaintext(&plain).unwrap();
+            assert!(matches!(
+                Control::decode(&record.payload),
+                Ok(Control::Welcome { recv_next: 3, .. })
+            ));
+            b.data(2).await;
+            b.data(3).await;
+            expect_request(&mut handle, "frame 3").await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn an_unclear_legacy_open_closes_only_its_own_path() {
+            let (service, config) = setup();
+            let device = &config.identity;
+            let (mut a, mut handle, token) = legacy_session(&service, device).await;
+            let mut b = LegacyPath::dial(&service, device).await;
+            a.data(1).await;
+            expect_request(&mut handle, "frame 1").await;
+            let (outcome, answer) = b.open(Some(token), 1, 1).await;
+            assert!(matches!(outcome, Err(SecureError::Protocol(_))));
+            // A reject would end the client's session on every path.
+            assert!(answer.is_none());
+            a.data(2).await;
+            expect_request(&mut handle, "frame 2").await;
+
+            let mut again = LegacyPath::dial(&service, device).await;
+            let (outcome, _) = again.open(Some(token), 1, 3).await;
+            assert!(matches!(outcome, Ok(AcceptOutcome::Resumed { .. })));
+            again.data(3).await;
+            expect_request(&mut handle, "frame 3").await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_ticketless_legacy_sibling_that_lost_the_race_is_not_rejected() {
+            let (service, config) = setup();
+            let device = &config.identity;
+            let mut late = LegacyPath::dial(&service, device).await;
+            let (_a, _handle, token) = legacy_session(&service, device).await;
+            let (outcome, answer) = late.open(None, 1, 1).await;
+            assert!(outcome.is_err());
+            assert!(answer.is_none());
+            let mut again = LegacyPath::dial(&service, device).await;
+            let (outcome, _) = again.open(Some(token), 1, 1).await;
+            assert!(matches!(outcome, Ok(AcceptOutcome::Resumed { .. })));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_legacy_client_never_joins_an_identified_engines_session() {
+            let (service, config) = setup();
+            let mut engine = TransportEngine::new(config.clone()).unwrap();
+            let (mut a, mut handle) = established(&service, &mut engine).await;
+            let mut older = LegacyPath::dial(&service, &config.identity).await;
+            let (outcome, answer) = older.open(Some(handle.ticket.token), 1, 1).await;
+            assert!(outcome.is_err());
+            assert_eq!(
+                reject_reason(&answer.unwrap()),
+                Some(RejectReason::SessionExpired)
+            );
+            a.forward(engine.send(AppFrame::text("still here"), 20).unwrap());
+            expect_request(&mut handle, "still here").await;
+            handle.send(AppFrame::text("reply")).unwrap();
+            assert_eq!(a.frame(&mut engine, 30).await, AppFrame::text("reply"));
+        }
     }
+
     /// About 64 KiB of transcript-shaped JSON: compressible like a thread page.
     fn bulk_text() -> String {
         let mut out =
@@ -4672,6 +5171,168 @@ mod tests {
         sender.send(AppFrame::text(bulk.clone())).unwrap();
         let live = daemon_frame(&mut client, &mut channel, &mut after).await;
         assert!(live.iter().all(|record| !record.compressed));
+    }
+
+    /// What the session has not had acknowledged yet, in records.
+    fn unacked(service: &SecureService, session: SessionId) -> usize {
+        let sessions = service.sessions.lock().unwrap();
+        lock(&sessions[&session].session).layer.unacked_records()
+    }
+
+    /// Sends 64 KiB download frames until one has to wait, and returns that
+    /// waiting call and how many were admitted before it.
+    async fn park_download(
+        sender: &SessionSender,
+    ) -> (tokio::task::JoinHandle<Result<(), SecureError>>, usize) {
+        for admitted in 0..crate::session::DOWNLOAD_WINDOW_RECORDS {
+            let call = tokio::spawn({
+                let sender = sender.clone();
+                async move {
+                    sender
+                        .send_download(AppFrame::binary(vec![7u8; 64 * 1024]))
+                        .await
+                }
+            });
+            settle().await;
+            if !call.is_finished() {
+                return (call, admitted);
+            }
+            call.await.unwrap().unwrap();
+        }
+        panic!("no download ever waited");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_download_waits_for_acknowledgements_while_replies_go_ahead() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [91u8; SESSION_ID_LEN];
+        let (mut client, mut channel, outcome, welcome) =
+            attach(&service, &device, session, None).await;
+        welcome_token(&mut channel, &welcome.unwrap());
+        let Ok(AcceptOutcome::New(handle)) = outcome else {
+            panic!("new session");
+        };
+        let (sender, _frames) = handle.into_parts();
+
+        sender.send(AppFrame::text("announce")).unwrap();
+        let (call, admitted) = park_download(&sender).await;
+        assert_eq!(
+            admitted,
+            crate::session::DOWNLOAD_WINDOW_BYTES / (64 * 1024) - 1,
+            "the announcement leaves no room for the last one"
+        );
+        // A reply enters the window at once, past the waiting frame.
+        let before = unacked(&service, session);
+        sender.send(AppFrame::text("reply")).unwrap();
+        settle().await;
+        assert_eq!(unacked(&service, session), before + 1);
+        assert!(!call.is_finished());
+
+        let mut after = 0;
+        let first = daemon_frame(&mut client, &mut channel, &mut after).await;
+        assert_eq!(joined(&first), b"announce");
+        for _ in 0..admitted {
+            let chunk = daemon_frame(&mut client, &mut channel, &mut after).await;
+            assert_eq!(joined(&chunk).len(), 64 * 1024);
+        }
+        let reply = daemon_frame(&mut client, &mut channel, &mut after).await;
+        assert_eq!(joined(&reply), b"reply");
+
+        let ack = Record::ack(after, 0);
+        client
+            .send_packet(
+                Packet {
+                    kind: PacketKind::Record,
+                    session_id: session,
+                    body: channel.seal(&ack.encode_plaintext().unwrap()).unwrap(),
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+        settle().await;
+        assert!(call.is_finished(), "the acknowledgement admits the frame");
+        call.await.unwrap().unwrap();
+        let chunk = daemon_frame(&mut client, &mut channel, &mut after).await;
+        assert_eq!(joined(&chunk), vec![7u8; 64 * 1024]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_download_leaves_its_place_and_closing_ends_the_wait() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [92u8; SESSION_ID_LEN];
+        let (client, _channel, outcome, _welcome) = attach(&service, &device, session, None).await;
+        let Ok(AcceptOutcome::New(handle)) = outcome else {
+            panic!("new session");
+        };
+        let (sender, _frames) = handle.into_parts();
+        drop(client);
+        settle().await;
+
+        let (dropped, _) = park_download(&sender).await;
+        dropped.abort();
+        settle().await;
+        let (call, admitted) = park_download(&sender).await;
+        assert_eq!(admitted, 0, "nothing was acknowledged");
+        assert!(!sender.closed.load(Ordering::SeqCst));
+
+        sender.close();
+        settle().await;
+        assert!(call.is_finished());
+        assert!(matches!(call.await.unwrap(), Err(SecureError::Closed)));
+        assert!(matches!(
+            sender.send_download(AppFrame::binary(vec![7u8])).await,
+            Err(SecureError::Closed)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_download_waiting_on_an_absent_client_ends_with_the_resume_grace() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [93u8; SESSION_ID_LEN];
+        let (client, _channel, outcome, _welcome) = attach(&service, &device, session, None).await;
+        let Ok(AcceptOutcome::New(handle)) = outcome else {
+            panic!("new session");
+        };
+        let (sender, _frames) = handle.into_parts();
+        drop(client);
+        settle().await;
+        let (call, _) = park_download(&sender).await;
+        let grace = service.options().resume_grace;
+        let outcome = tokio::time::timeout(grace + Duration::from_secs(1), call)
+            .await
+            .expect("the wait is bounded");
+        assert!(matches!(outcome.unwrap(), Err(SecureError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn a_download_frame_that_cannot_be_sent_is_refused_without_ending_the_session() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let (_client, _channel, outcome, _welcome) =
+            attach(&service, &device, [94u8; SESSION_ID_LEN], None).await;
+        let Ok(AcceptOutcome::New(handle)) = outcome else {
+            panic!("new session");
+        };
+        let (sender, _frames) = handle.into_parts();
+        let huge = AppFrame::binary(vec![0u8; DEFAULT_MAX_FRAME_BYTES + 1]);
+        assert!(matches!(
+            sender.send_download(huge).await,
+            Err(SecureError::Session(SessionError::FrameTooLarge { .. }))
+        ));
+        let packed = crate::compress::deflate_frame(AppFrame::text(bulk_text()));
+        assert!(packed.compressed);
+        assert!(matches!(
+            sender.send_download(packed).await,
+            Err(SecureError::Protocol(_))
+        ));
+        sender
+            .send_download(AppFrame::binary(vec![1u8]))
+            .await
+            .unwrap();
     }
 
     /// A current engine with an established session on `service`: the

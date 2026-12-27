@@ -129,4 +129,82 @@ describe("projection budgets", () => {
     expect(reply?.kind === "message" ? reply.text : "").toBe(`a${"b".repeat(20)}`);
     expect(reads).toBe(0);
   });
+
+  test("a batch finds each tool call's row among other rows and later batches", () => {
+    vi.useFakeTimers({ now: new Date("2026-12-08T00:00:00.000Z") });
+    try {
+      const at = "2026-01-01T00:00:00Z";
+      const tool = (id: string, status: "running" | "completed"): Event => ({
+        type: "tool_call",
+        thread_id: "t",
+        turn_id: "live",
+        tool_call: {
+          tool_call_id: id,
+          name: "Bash",
+          status,
+          summary: id,
+          input: null,
+          output: null,
+          started_at: at,
+          completed_at: status === "running" ? null : at,
+        },
+      });
+      const delta = (id: string): Event => ({
+        type: "message_delta",
+        thread_id: "t",
+        turn_id: "live",
+        item_id: id,
+        text: "x",
+      });
+      const events: Event[] = [
+        { type: "turn_started", thread_id: "t", turn_id: "live", started_at: at },
+        tool("a", "running"),
+        delta("m1"),
+        tool("b", "running"),
+        tool("a", "completed"),
+        delta("m2"),
+        tool("c", "running"),
+        tool("b", "completed"),
+        {
+          type: "turn_completed",
+          thread_id: "t",
+          turn_id: "live",
+          status: "completed",
+          usage: {
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            cost_micros: 0,
+            duration_ms: 0,
+            generation_ms: 0,
+            tps: 0,
+          },
+        },
+        // Late updates for an ended turn: a known call and a new one.
+        tool("c", "running"),
+        tool("d", "running"),
+      ];
+      const entries = events.map((event, index) => ({ seq: index + 1, event }));
+      const single = events.reduce((log, event) => foldEvent(log, event), createThreadLog());
+      const whole = foldEvents(createThreadLog(), entries);
+      expect(whole.turns).toEqual(single.turns);
+      expect(whole.turns[0]?.items.map((item) => item.itemId)).toEqual([
+        "tool:a",
+        "m1",
+        "tool:b",
+        "m2",
+        "tool:c",
+        "tool:d",
+      ]);
+      // Every split gives the same log, and the first batch's stays as it was.
+      for (let cut = 1; cut < entries.length; cut += 1) {
+        const first = foldEvents(createThreadLog(), entries.slice(0, cut));
+        const before = JSON.stringify(first.turns);
+        expect(foldEvents(first, entries.slice(cut)).turns).toEqual(whole.turns);
+        expect(JSON.stringify(first.turns)).toBe(before);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

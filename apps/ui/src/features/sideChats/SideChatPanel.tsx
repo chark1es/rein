@@ -8,7 +8,9 @@ import {
   type FormEvent,
   type KeyboardEvent,
   type ReactNode,
+  type UIEvent,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -19,6 +21,7 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { ApprovalCard } from "@/components/thread/ApprovalCard";
 import { Markdown } from "@/components/thread/Markdown";
 import { useTypedAnswersBack } from "@/components/thread/questionDraft";
+import { AT_END_PX, StreamFollow } from "@/components/thread/streamFollow";
 import { ToolGroup } from "@/components/thread/ToolCard";
 import { LimitItemView } from "@/components/thread/TurnBlock";
 import { VisitWhileViewed } from "@/components/thread/VisitWhileViewed";
@@ -29,9 +32,10 @@ import { startSideChat, useThreadExtras } from "@/features/threads/extras";
 import type { ThreadSummary } from "@/gen";
 import { useFormDraft } from "@/hooks/use-form-draft";
 import { glyphForThread, isTurnRunning } from "@/lib/agent";
+import { useMultilineEnter } from "@/lib/chatSettings";
 import { belowDraft } from "@/lib/drafts";
 import { isUnread } from "@/lib/inbox";
-import { isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
+import { isImeKey, isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
 import { ensureThread, getState, openThread, sendMessage, useApp } from "@/lib/store/appStore";
 import { stableThreadId } from "@/lib/store/machines";
 import type { StreamTurn, ToolItem } from "@/lib/store/projection";
@@ -165,8 +169,12 @@ function AskForm({ parent, supported }: { parent: ThreadSummary; supported: bool
         disabled={reason !== null || busy}
         onChange={(event) => written.type({ text: event.currentTarget.value })}
         onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
-          // An IME's confirming Enter (Safari: keyCode 229) never submits.
-          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          if (event.key === "Backspace" && (event.metaKey || event.ctrlKey)) {
+            event.stopPropagation();
+            return;
+          }
+          // An IME's confirming Enter never submits.
+          if (isImeKey(event)) return;
           if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();
             void submit();
@@ -187,8 +195,70 @@ function AskForm({ parent, supported }: { parent: ThreadSummary; supported: bool
   );
 }
 
+/**
+ * Keeps a side chat's end in sight the way the thread does (`streamFollow.ts`):
+ * from the first paint, through every size change of the scroller or its
+ * content, until the reader scrolls up; back at the end, it follows again.
+ * Only this scroller moves, never the panel or the page around it.
+ */
+function useFollowEnd(turns: StreamTurn[]) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  /** Where the last pin left the scroller. */
+  const pinnedTop = useRef(0);
+  const [follow] = useState(
+    () =>
+      new StreamFollow(true, {
+        pin: () => {
+          const scroller = scrollRef.current;
+          if (!scroller) return;
+          scroller.scrollTop = scroller.scrollHeight;
+          pinnedTop.current = scroller.scrollTop;
+        },
+        // A pin lands at once: none is ever left settling.
+        cancel: () => undefined,
+        onChange: () => undefined,
+      }),
+  );
+
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current;
+    const content = contentRef.current;
+    if (!scroller || !content) return;
+    const detach = follow.attach(scroller, [content]);
+    follow.follow();
+    return detach;
+  }, [follow]);
+
+  // New words pin in the frame that paints them; sizes alone report a frame late.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the turns are the trigger.
+  useLayoutEffect(() => {
+    follow.request();
+  }, [turns, follow]);
+
+  // `StreamFollow` takes an upward scroll soon after a pin for the pin's own,
+  // and a streaming answer pins all the time, so a scrollbar drag would be
+  // undone. These pins land at once: above the last one, while the end has not
+  // moved up (content that shrank), only the reader can have scrolled.
+  const onScroll = (event: UIEvent<HTMLDivElement>) => {
+    const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+    const end = scrollHeight - clientHeight;
+    if (
+      follow.following &&
+      end - scrollTop > AT_END_PX &&
+      scrollTop < pinnedTop.current - 1 &&
+      end > pinnedTop.current - 1
+    ) {
+      follow.release({ cancel: true });
+    }
+  };
+
+  return { follow, scrollRef, contentRef, onScroll };
+}
+
 /** One side chat: its own turns (not the history it copied) and a follow-up field. */
 function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSummary }) {
+  const multiline = useMultilineEnter();
   const { t } = useTranslation("thread");
   const turns = useApp((state) => state.logs[side.thread_id]?.turns ?? NO_TURNS);
   const online = useApp((state) => state.hosts[side.host]?.online ?? false);
@@ -204,7 +274,7 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
     const now = written.read().text ?? "";
     if (!now.includes(words)) written.type({ text: belowDraft(now, words, "\n") });
   });
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const { follow, scrollRef, contentRef, onScroll } = useFollowEnd(turns);
 
   useEffect(() => {
     ensureThread(side.thread_id);
@@ -214,13 +284,6 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
   // while the panel shows it (in a shown, focused window) is recorded as
   // visited, not left unread (`VisitWhileViewed`).
   const unread = isUnread(side);
-
-  // A new turn scrolls into view; the count is the trigger, not a value read.
-  const turnCount = own.length;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the count is the trigger.
-  useEffect(() => {
-    endRef.current?.scrollIntoView?.({ block: "end" });
-  }, [turnCount]);
 
   const running = isTurnRunning(side);
   const send = async () => {
@@ -233,6 +296,8 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
       return;
     }
     written.clear();
+    // Whoever sends wants to see the answer, wherever they had scrolled.
+    follow.follow();
     const result = await sendMessage(side.thread_id, text);
     // Not sent, or maybe not: it comes back before what was typed since.
     if (result === "failed" || result === "unclear") {
@@ -244,37 +309,41 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
   return (
     <>
       <VisitWhileViewed threadId={side.thread_id} unread={unread} />
-      <div className="q-rp-body q-scroll q-side-chat">
-        {own.map((turn) => {
-          const answer = turn.status !== "running" ? lastReplyText(turn) : null;
-          return (
-            <div key={turn.id} className="q-side-turn">
-              {sideTurnContent(turn, side.thread_id, toolCallMode)}
-              {answer ? (
-                <div className="q-side-actions">
-                  <button
-                    type="button"
-                    className="q-btn ghost"
-                    onClick={() => citeIntoComposer(parent.thread_id, answer)}
-                  >
-                    <QuoteIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                    {t("sideChat.addToChat")}
-                  </button>
-                </div>
-              ) : null}
+      <div ref={scrollRef} className="q-rp-body q-scroll q-side-chat" onScroll={onScroll}>
+        {/* One element around it all, whose size says when the end moved. */}
+        <div ref={contentRef}>
+          {own.map((turn) => {
+            const answer = turn.status !== "running" ? lastReplyText(turn) : null;
+            return (
+              <div key={turn.id} className="q-side-turn">
+                {sideTurnContent(turn, side.thread_id, toolCallMode)}
+                {answer ? (
+                  <div className="q-side-actions">
+                    <button
+                      type="button"
+                      className="q-btn ghost"
+                      onClick={() => citeIntoComposer(parent.thread_id, answer)}
+                    >
+                      <QuoteIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                      {t("sideChat.addToChat")}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+          {/* Side chats inherit the thread's approval mode, so a command or a
+              question can wait on the person here. The approve chords belong
+              to the open thread's own card. */}
+          <ApprovalCard threadId={side.thread_id} shortcuts={false} />
+          {running ? (
+            <div className="q-live-line q-live-state">
+              <span>{glyphForThread(side, online).label}</span>
             </div>
-          );
-        })}
-        {/* Side chats inherit the thread's approval mode, so a command or a
-            question can wait on the person here. The approve chords belong
-            to the open thread's own card. */}
-        <ApprovalCard threadId={side.thread_id} shortcuts={false} />
-        {running ? (
-          <div className="q-live-line q-live-state">
-            <span>{glyphForThread(side, online).label}</span>
-          </div>
-        ) : null}
-        <div ref={endRef} />
+          ) : null}
+          {/* Keeps the rule under the newest turn (`.q-side-turn:last-of-type`). */}
+          <div />
+        </div>
       </div>
       <form
         className="q-side-reply"
@@ -290,16 +359,18 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
           className={`min-h-10 ${QUIET_FOCUS}`}
           onChange={(event) => written.type({ text: event.currentTarget.value })}
           onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
-            // The composer's Enter rules: an IME's confirming Enter (Safari
-            // sends it as keyCode 229) and an on-screen keyboard's plain
+            if (event.key === "Backspace" && (event.metaKey || event.ctrlKey)) {
+              event.stopPropagation();
+              return;
+            }
+            // An IME's confirming Enter and an on-screen keyboard's plain
             // Enter never send; the button does. Cmd/Ctrl+Enter always sends,
             // so it never reaches the page's approve shortcut.
             if (
               event.key === "Enter" &&
               !event.shiftKey &&
-              !event.nativeEvent.isComposing &&
-              event.keyCode !== 229 &&
-              (event.metaKey || event.ctrlKey || !isSoftwareKeyboardEnter(event))
+              !isImeKey(event) &&
+              (event.metaKey || event.ctrlKey || (!multiline && !isSoftwareKeyboardEnter(event)))
             ) {
               event.preventDefault();
               void send();
@@ -354,7 +425,13 @@ function sideTurnContent(turn: StreamTurn, threadId: string, mode: ToolCallMode)
             {item.text}
           </p>
         ) : (
-          <Markdown key={item.itemId} text={item.text} className="q-side-a" math />
+          <Markdown
+            key={item.itemId}
+            text={item.text}
+            className="q-side-a"
+            streaming={item.streaming}
+            math
+          />
         ),
       );
     } else if (item.kind === "error") {

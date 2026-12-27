@@ -122,7 +122,7 @@ function take(slot: DraftSlot, { draft, revision, keys }: SlotDraft, sent: boole
   const words = revision === undefined ? () => undefined : drafts.slots.takeWaits(slot, revision);
   const cleared = revision === undefined || drafts.slots.clearIfRevision(slot, revision);
   if (!cleared && !sent) return null;
-  const files = takeFiles(trayOf(slot), keys);
+  const files = takeFiles(trayOf(slot), keys, sent ? draft.attachments : undefined);
   if (draft.references.length > 0) {
     const gone = new Set(draft.references.map(referenceKey));
     // From the list as it is now: another window may have added one.

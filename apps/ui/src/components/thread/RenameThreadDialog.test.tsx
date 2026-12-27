@@ -91,6 +91,17 @@ describe("RenameThreadDialog", () => {
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
   });
 
+  it("saves on Enter, but not on the Enter that confirms an IME's conversion", async () => {
+    renderDialog("Fix the build");
+    const input = screen.getByLabelText("Thread title");
+    fireEvent.change(input, { target: { value: "ビルドを直す" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 229 });
+    expect(renameThread).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(renameThread).toHaveBeenCalledWith(THREAD, "ビルドを直す"));
+  });
+
   it("closes without a request when nothing changed", async () => {
     const { onOpenChange } = renderDialog("Fix the build");
     fireEvent.click(screen.getByRole("button", { name: "Save name" }));

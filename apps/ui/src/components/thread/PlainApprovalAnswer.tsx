@@ -82,7 +82,7 @@ export function PlainApprovalAnswer({
               ? t("approval.keepPlanning")
               : t("approval.deny")}
         </button>
-        {isQuestion && draft.oneTap ? null : (
+        {isQuestion && !draft.showSend ? null : (
           <button
             type="button"
             className="q-btn primary"

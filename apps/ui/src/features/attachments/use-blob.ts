@@ -7,6 +7,7 @@ import { i18n } from "@/lib/i18n";
 import { getClient } from "@/lib/store/appStore";
 
 import { cachedBlob, peekBlob } from "./blobCache";
+import { whenBackOnline } from "./download";
 
 /**
  * Blobs the daemon said have no thumbnail. Remembered for the session so a
@@ -34,7 +35,8 @@ export function rememberNoThumbnail(id: AttachmentId): void {
  * come from the session's cache when it has them (`blobCache.ts`), so an
  * image shown again is not downloaded again; a viewer that unmounts before
  * its download finished stops waiting, and the download stops once nobody
- * waits for it.
+ * waits for it. One that failed is asked for once more each time the
+ * connection comes back.
  */
 export function useBlobUrl(
   id: AttachmentId,
@@ -81,26 +83,37 @@ export function useBlobUrl(
     if (!enabled) return;
 
     const controller = new AbortController();
-    cachedBlob(source, id, { thumbnail, signal: controller.signal })
-      .then((blob) => {
-        if (disposed) return;
-        url = URL.createObjectURL(blob);
-        setState({ url, loading: false, error: null });
-      })
-      .catch((error: unknown) => {
-        // The daemon has no thumbnail for it (or no longer has the blob):
-        // asking again will not change that.
-        if (thumbnail && toProtoError(error).code === "not_found") rememberNoThumbnail(id);
-        if (disposed) return;
-        setState({
-          url: null,
-          loading: false,
-          error: error instanceof Error ? error.message : i18n.t("thread:attachments.loadFailed"),
+    let stopRetry: (() => void) | null = null;
+    const load = () => {
+      cachedBlob(source, id, { thumbnail, signal: controller.signal })
+        .then((blob) => {
+          if (disposed) return;
+          url = URL.createObjectURL(blob);
+          setState({ url, loading: false, error: null });
+        })
+        .catch((error: unknown) => {
+          // The daemon has no thumbnail for it (or no longer has the blob):
+          // asking again will not change that.
+          const gone = toProtoError(error).code === "not_found";
+          if (thumbnail && gone) rememberNoThumbnail(id);
+          if (disposed) return;
+          setState({
+            url: null,
+            loading: false,
+            error: error instanceof Error ? error.message : i18n.t("thread:attachments.loadFailed"),
+          });
+          if (gone) return;
+          stopRetry = whenBackOnline(source, () => {
+            setState({ url: null, loading: true, error: null });
+            load();
+          });
         });
-      });
+    };
+    load();
 
     return () => {
       disposed = true;
+      stopRetry?.();
       // Scrolled away or closed before the bytes came: stop waiting.
       controller.abort();
       if (url) URL.revokeObjectURL(url);

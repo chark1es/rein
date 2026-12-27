@@ -94,33 +94,48 @@ describe("the phone approval sheet without its code", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  const color = {
+    kind: "approval",
+    itemId: "approval:q1",
+    approvalId: "q1",
+    approvalKind: "question",
+    prompt: "Color: Which color?",
+    options: [
+      { id: "q1.o1", label: "Red" },
+      { id: "q1.o2", label: "Blue" },
+    ],
+    questions: [
+      {
+        id: "Which color?",
+        header: "Color",
+        question: "Which color?",
+        options: [
+          { id: "q1.o1", label: "Red", description: null },
+          { id: "q1.o2", label: "Blue", description: null },
+        ],
+        multi_select: false,
+      },
+    ],
+  } as unknown as ApprovalItem;
+
+  it("sends typed words for a one-tap question with one Send button", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    render(sheet({ ...color, itemId: "approval:q2", approvalId: "q2" }));
+    await flush();
+    expect(screen.queryByRole("button", { name: "Send answer" })).toBeNull();
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "dark green" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+    expect(respondApproval).toHaveBeenCalledExactlyOnceWith(
+      "thr_phone",
+      "q2",
+      "approve",
+      JSON.stringify({ "Which color?": "dark green" }),
+    );
+  });
+
   it("answers a one-tap question by the choice's id", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    render(
-      sheet({
-        kind: "approval",
-        itemId: "approval:q1",
-        approvalId: "q1",
-        approvalKind: "question",
-        prompt: "Color: Which color?",
-        options: [
-          { id: "q1.o1", label: "Red" },
-          { id: "q1.o2", label: "Blue" },
-        ],
-        questions: [
-          {
-            id: "Which color?",
-            header: "Color",
-            question: "Which color?",
-            options: [
-              { id: "q1.o1", label: "Red", description: null },
-              { id: "q1.o2", label: "Blue", description: null },
-            ],
-            multi_select: false,
-          },
-        ],
-      } as unknown as ApprovalItem),
-    );
+    render(sheet(color));
     await flush();
     fireEvent.click(screen.getByRole("button", { name: "Blue" }));
     expect(respondApproval).toHaveBeenCalledTimes(1);

@@ -1,6 +1,6 @@
-import type { AttachmentId, BlobRange, HostId } from "@/gen";
+import type { AttachmentId, BlobDownload, BlobRange, HostId } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
-import { toProtoError } from "@/lib/client/errors";
+import { clientProto, clientSource, ReinRequestError, toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 
 import { BinaryKind, type BinaryRouter, binaryRouterFor } from "./frames";
@@ -15,9 +15,24 @@ export type DownloadedBlob = {
 /**
  * How long a download may go without a chunk before it counts as stalled.
  * An idle limit, not a total one: a large original on a slow link keeps
- * going as long as its bytes keep coming.
+ * going as long as its bytes keep coming. Not counted while every path to the
+ * daemon is down: the session, and the stream in it, can still resume.
  */
 export const DOWNLOAD_IDLE_TIMEOUT_MS = 30_000;
+
+/** Lost connections in a row, with no new byte between them, before giving up. */
+const MAX_CUTS = 3;
+
+/** What of a stream is here so far. */
+type Parts = { chunks: Uint8Array[]; length: number };
+
+/**
+ * Bytes of an original asked for at a time. Older paired daemons can fill
+ * their retransmit window and overflow queue with one large request. Keep
+ * using ranges with newer daemons too. They pace all downloads together,
+ * while a range also bounds how much can arrive after local cancellation.
+ */
+export const DOWNLOAD_PIECE_BYTES = 1024 * 1024;
 
 /**
  * Streams one blob (or its thumbnail) from the daemon.
@@ -25,31 +40,80 @@ export const DOWNLOAD_IDLE_TIMEOUT_MS = 30_000;
  * `GetBlob` answers with JSON metadata and a binary stream id; the router
  * buffers chunks that overtake the response, so a small blob that arrives in
  * the same tick is still collected.
+ *
+ * A stream ends with its daemon connection. The bytes behind an id never
+ * change, so what came before stays, and only the rest is asked for once the
+ * client is connected again. A thumbnail comes whole or starts over: the
+ * daemon makes it, and one updated meanwhile may make another.
  */
 export async function downloadBlob(
   client: ReinClient,
   id: AttachmentId,
   options: { thumbnail?: boolean; signal?: AbortSignal; range?: BlobRange } = {},
 ): Promise<DownloadedBlob> {
+  const { signal } = options;
+  const thumbnail = options.thumbnail ?? false;
+  const start = options.range?.offset ?? 0;
+  const end = start + (options.range?.length ?? Number.POSITIVE_INFINITY);
   const router = binaryRouterFor(client);
-  const response = await client.request({
-    type: "get_blob",
-    id,
-    range: options.range ?? null,
-    thumbnail: options.thumbnail ?? false,
-  });
-  if (response.type !== "blob") {
-    // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
-    throw new Error("The daemon answered the blob request with an unexpected response.");
+  const parts: Parts = { chunks: [], length: 0 };
+  let first: BlobDownload | null = null;
+  let cuts = 0;
+  for (;;) {
+    if (signal?.aborted) throw cancelled();
+    const held = parts.length;
+    const offset = start + held;
+    const length = Math.min(DOWNLOAD_PIECE_BYTES, end - offset);
+    const range: BlobRange | null = thumbnail ? (options.range ?? null) : { offset, length };
+    try {
+      const response = await client.request(
+        { type: "get_blob", id, range, thumbnail },
+        // Later pieces may wait behind other downloads' bytes: give them as
+        // long as the bytes themselves get.
+        first ? { timeoutMs: DOWNLOAD_IDLE_TIMEOUT_MS } : undefined,
+      );
+      if (response.type !== "blob") {
+        // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+        throw new Error("The daemon answered the blob request with an unexpected response.");
+      }
+      const { download } = response;
+      if (!thumbnail && (download.offset !== offset || download.size > length)) {
+        // i18n-ignore-next-line: a range nobody asked for is a bug, not a state
+        throw new Error("The daemon answered the blob request with the wrong bytes.");
+      }
+      if (!first || thumbnail) first = download;
+      if (
+        client.ownsDownload(response) &&
+        (await collect(client, router, download, parts, signal)) === "whole"
+      ) {
+        // A piece shorter than asked for is the blob's last one.
+        if (thumbnail || download.size < length || start + parts.length >= end) {
+          return {
+            bytes: join(parts),
+            mime: first.mime,
+            name: first.name,
+            thumbnail: first.thumbnail,
+          };
+        }
+        cuts = 0;
+        continue;
+      }
+    } catch (error) {
+      // A first request that fails holds nothing worth waiting for.
+      if (!first || !lostConnection(client, error)) throw error;
+    }
+    if (thumbnail) clear(parts);
+    cuts = parts.length > held ? 1 : cuts + 1;
+    if (cuts > MAX_CUTS || !(await untilOnline(client, signal))) {
+      throw signal?.aborted ? cancelled() : connectionLost(client);
+    }
   }
-  const { download } = response;
-  const bytes = await collect(router, download, options.signal);
-  return { bytes, mime: download.mime, name: download.name, thumbnail: download.thumbnail };
 }
 
 /**
  * Streams one workspace file from a daemon that reports `fs_download`
- * (ADR-256), however many frames it takes.
+ * (ADR-256), however many frames it takes. A lost connection fails it at
+ * once: the file may have changed since, and there is no range to ask for.
  */
 export async function downloadFile(
   client: ReinClient,
@@ -61,43 +125,132 @@ export async function downloadFile(
     // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
     throw new Error("The daemon answered the download with an unexpected response.");
   }
-  return { bytes: await collect(router, response), name: response.name };
+  const parts: Parts = { chunks: [], length: 0 };
+  if (
+    !client.ownsDownload(response) ||
+    (await collect(client, router, response, parts)) === "cut"
+  ) {
+    throw connectionLost(client);
+  }
+  return { bytes: join(parts), name: response.name };
 }
 
-/** Collects a stream the daemon announced, until all its bytes are here. */
+function clear(parts: Parts): void {
+  parts.chunks = [];
+  parts.length = 0;
+}
+
+function join(parts: Parts): Uint8Array {
+  const bytes = new Uint8Array(parts.length);
+  let offset = 0;
+  for (const chunk of parts.chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return bytes;
+}
+
+function cancelled(): Error {
+  return new Error(i18n.t("thread:attachments.cancelled"));
+}
+
+/** The connection a download was on is gone, worded as the client words it. */
+function connectionLost(client: ReinClient): ReinRequestError {
+  return new ReinRequestError(client.getSnapshot().error ?? clientProto("internal", "closed"));
+}
+
+/** Whether `error` is the connection going away rather than a refusal. */
+function lostConnection(client: ReinClient, error: unknown): boolean {
+  const kind = clientSource(toProtoError(error))?.kind;
+  if (!kind || kind === "unexpected" || kind === "unreadable") return false;
+  return (
+    kind === "notConnected" ||
+    kind === "handshakeTimeout" ||
+    client.getSnapshot().status !== "online"
+  );
+}
+
+/**
+ * Waits for the connection to be online again. False when it will not come
+ * back by itself (signed out, replaced) or `signal` aborted.
+ */
+function untilOnline(client: ReinClient, signal?: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    let off: () => void = () => undefined;
+    const settle = (online: boolean) => {
+      off();
+      signal?.removeEventListener("abort", stop);
+      resolve(online);
+    };
+    const stop = () => settle(false);
+    const check = () => {
+      const { status, nextRetryAt } = client.getSnapshot();
+      if (status === "online") settle(true);
+      else if (status === "offline" && nextRetryAt == null) settle(false);
+    };
+    off = client.onStatus(check);
+    signal?.addEventListener("abort", stop, { once: true });
+    if (signal?.aborted) stop();
+    else check();
+  });
+}
+
+/**
+ * Calls `run` once, the next time the connection comes back: at once after it
+ * was down when this was called, else after the next drop. Covers a path that
+ * returned inside its session too, which no handshake follows.
+ */
+export function whenBackOnline(client: ReinClient, run: () => void): () => void {
+  let away = client.getSnapshot().status !== "online";
+  const off = client.onStatus(({ status }) => {
+    if (status !== "online") {
+      away = true;
+    } else if (away) {
+      off();
+      run();
+    }
+  });
+  return off;
+}
+
+/**
+ * Collects a stream the daemon announced into `parts`: `whole` once all its
+ * bytes are here, `cut` when its daemon connection ended first.
+ */
 function collect(
+  client: ReinClient,
   router: BinaryRouter,
   { stream_id, size }: { stream_id: number; size: number },
+  parts: Parts,
   signal?: AbortSignal,
-): Promise<Uint8Array> {
-  const chunks: Uint8Array[] = [];
-  let received = 0;
-
-  return new Promise<Uint8Array>((resolve, reject) => {
+): Promise<"whole" | "cut"> {
+  return new Promise((resolve, reject) => {
     let settled = false;
-    let off: () => void = () => undefined;
+    let cut = false;
+    let received = 0;
+    let nextSeq = 0;
+    let online = client.getSnapshot().status === "online";
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const abort = () => finish(new Error(i18n.t("thread:attachments.cancelled")));
-    const finish = (error?: Error) => {
+    const offs: Array<() => void> = [];
+    const settle = (finish: () => void) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      off();
+      for (const off of offs) off();
       // Chunks still on their way for a finished, cancelled or stalled
-      // download have no one to claim them.
-      router.close(stream_id);
+      // download have no one to claim them. After a cut none come, and the
+      // next daemon connection may use the id again.
+      if (!cut) router.close(stream_id);
       signal?.removeEventListener("abort", abort);
-      if (error) {
-        reject(error);
-        return;
-      }
-      const bytes = new Uint8Array(received);
-      let offset = 0;
-      for (const chunk of chunks) {
-        bytes.set(chunk, offset);
-        offset += chunk.length;
-      }
-      resolve(bytes);
+      finish();
+    };
+    const abort = () => settle(() => reject(cancelled()));
+    const stalled = () => settle(() => reject(new Error(i18n.t("thread:attachments.stalled"))));
+    const quiet = () => {
+      // The daemon sends a few downloads at a time. One still waiting for its
+      // turn has not stalled while bytes of the others keep coming.
+      if (received === 0 && router.sinceLastChunk() < DOWNLOAD_IDLE_TIMEOUT_MS) armIdle();
+      else stalled();
     };
 
     signal?.addEventListener("abort", abort, { once: true });
@@ -105,49 +258,68 @@ function collect(
       abort();
       return;
     }
-
-    const stalled = () => finish(new Error(i18n.t("thread:attachments.stalled")));
-    const armIdle = () => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(stalled, DOWNLOAD_IDLE_TIMEOUT_MS);
-    };
-
-    off = router.listen(stream_id, (frame) => {
-      if (frame.kind !== BinaryKind.BlobChunk) return;
-      // An empty chunk ends a file the daemon could not read to its end.
-      if (frame.payload.length === 0) {
-        stalled();
-        return;
-      }
-      chunks.push(frame.payload.slice());
-      received += frame.payload.length;
-      if (received >= size) finish();
-      // Each chunk proves the download is alive.
-      else if (!settled) armIdle();
-    });
-    // Chunks that were waiting have already ended it.
-    if (settled) {
-      off();
+    // An empty file has no chunk to wait for.
+    if (size === 0) {
+      settle(() => resolve("whole"));
       return;
     }
 
+    const armIdle = () => {
+      if (timer) clearTimeout(timer);
+      timer = online ? setTimeout(quiet, DOWNLOAD_IDLE_TIMEOUT_MS) : null;
+    };
+    offs.push(
+      client.onSessionEnd(() => {
+        cut = true;
+        settle(() => resolve("cut"));
+      }),
+    );
+    offs.push(
+      client.onStatus(({ status }) => {
+        const now = status === "online";
+        // Told on every latency reading too: only a change counts.
+        if (now === online) return;
+        online = now;
+        armIdle();
+      }),
+    );
     armIdle();
 
-    // An empty file has no chunk to wait for.
-    if (size === 0) finish();
+    const off = router.listen(stream_id, (frame) => {
+      if (settled || frame.kind !== BinaryKind.BlobChunk) return;
+      const { length } = frame.payload;
+      // An empty chunk ends a file the daemon could not read to its end. A
+      // missing or extra piece would put every later byte in the wrong place.
+      if (length === 0 || frame.seq !== nextSeq || received + length > size) {
+        stalled();
+        return;
+      }
+      nextSeq += 1;
+      parts.chunks.push(frame.payload.slice());
+      parts.length += length;
+      received += length;
+      if (received === size) settle(() => resolve("whole"));
+      // Each chunk proves the download is alive.
+      else armIdle();
+    });
+    // Chunks that were waiting may have ended it already.
+    if (settled) off();
+    else offs.push(off);
   });
 }
 
 /**
- * Whether the daemon still holds a blob, by asking for its first byte. A
- * reference kept across a reload can outlive the blob: unsent uploads are
- * swept after a grace window. Resolves false only when the daemon says the
- * blob is gone; any other failure (offline, a timeout) throws.
+ * Whether the daemon still holds a blob, by asking for none of its bytes: the
+ * answer alone says so, without waiting behind other downloads. A reference
+ * kept across a reload can outlive the blob: unsent uploads are swept after a
+ * grace window. Resolves false only when the daemon says the blob is gone; any
+ * other failure (offline, a timeout) throws.
  */
 export async function blobExists(client: ReinClient, id: AttachmentId): Promise<boolean> {
   try {
-    await downloadBlob(client, id, { range: { offset: 0, length: 1 } });
-    return true;
+    const range: BlobRange = { offset: 0, length: 0 };
+    const response = await client.request({ type: "get_blob", id, range, thumbnail: false });
+    return response.type === "blob";
   } catch (error) {
     if (toProtoError(error).code === "not_found") return false;
     throw error;

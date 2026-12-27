@@ -21,7 +21,7 @@ import type {
 import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors";
 import { workspaceChanges } from "@/lib/client/fsChanges";
 import { retainWorkspaceWatch } from "@/lib/client/fsWatch";
-import { getClient } from "@/lib/store/appStore";
+import { getClient, onAppEvent } from "@/lib/store/appStore";
 import { conflictFromWrite, keepMineBaseEtag } from "./conflict";
 import {
   type DiskBase,
@@ -137,6 +137,14 @@ export type IdeState = {
   agentLoading: boolean;
   agentError: ProtoError | null;
 };
+
+/** Only errors for the active scope warrant retrying its reads. */
+function failedReview(state: IdeState): boolean {
+  if (state.diffError) return true;
+  if (state.diffSource === "branch") return Boolean(state.filesError || state.branchesError);
+  if (state.diffSource === "commit") return Boolean(state.filesError || state.commitsError);
+  return false;
+}
 
 const emptySearch: SearchState = {
   query: "",
@@ -307,6 +315,18 @@ export const DIFF_REFRESH_MS = 300;
 /** How long a thread is quiet before its activity counts as settled. */
 const ACTIVITY_SETTLE_MS = 600;
 
+/** Files and folders a rescan reads at once. */
+const RESCAN_READS = 4;
+
+/** Runs `jobs` in order, {@link RESCAN_READS} at a time, for as long as `live` says. */
+async function fewAtOnce(jobs: Array<() => Promise<void>>, live: () => boolean): Promise<void> {
+  const left = [...jobs];
+  const work = async () => {
+    for (let job = left.shift(); job && live(); job = left.shift()) await job();
+  };
+  await Promise.all(Array.from({ length: RESCAN_READS }, work));
+}
+
 /**
  * The mounted IDEs, each with the project it shows. A reply belongs to the
  * project it was asked for, not to the instance that asked: leaving the IDE and
@@ -340,6 +360,8 @@ export function useIdeSession(
   stateRef.current = state;
 
   const searchIdRef = useRef<string | null>(null);
+  // A search id is local to the connection that started it.
+  const releaseSearch = useRef<((cancel: boolean) => void) | null>(null);
   /** Bumped by every new or stopped search: a start answered for an older
    * one is cancelled on arrival (ADR-209). */
   const searchGenerationRef = useRef(0);
@@ -457,6 +479,44 @@ export function useIdeSession(
     [setStateFor],
   );
 
+  /**
+   * Lists a folder again in place. One that is gone closes; one that could not
+   * be read keeps what it shows.
+   */
+  const refreshListing = useCallback(
+    async (target: WorkspaceOption, path: string) => {
+      const key = projectKey(target.host, target.path);
+      let listing: FsListing | null = null;
+      try {
+        const response = await getClient().request({
+          type: "fs_list",
+          host: target.host,
+          workspace: target.path,
+          path,
+        });
+        if (response.type !== "fs_listing") return;
+        listing = response.listing;
+      } catch (error) {
+        if (path === "" || toProtoError(error).code !== "not_found") return;
+      }
+      const found = listing;
+      setStateFor(key, (current) =>
+        found
+          ? {
+              ...current,
+              listings: { ...current.listings, [path]: found },
+              ...(path === "" ? { treeLoading: false, treeError: null } : {}),
+            }
+          : {
+              ...current,
+              listings: omit(current.listings, path),
+              expanded: omit(current.expanded, path),
+            },
+      );
+    },
+    [setStateFor],
+  );
+
   // -------------------------------------------------------------------
   // Files and tabs
   // -------------------------------------------------------------------
@@ -513,6 +573,9 @@ export function useIdeSession(
    * and text), the event was the editor's own save arriving late, so the buffer,
    * its undo history and its line ending stay as they are.
    *
+   * A "rescan" follows changes nobody named. When it cannot read, nothing says
+   * that this file changed, so the tab stays as it is.
+   *
    * Unsaved text is never replaced: the tab says that the file changed on disk
    * instead. Only Reload replaces it, and only the text it was asked `over`:
    * what was typed since stays ("kept"). A Reload that cannot read throws.
@@ -522,7 +585,7 @@ export function useIdeSession(
       path: string,
       line: number | null = null,
       activate = true,
-      fromWatcher = false,
+      fromWatcher: false | "change" | "rescan" = false,
       target = workspaceRef.current,
       over: IdeTab | null = null,
     ): Promise<ReloadEnd> => {
@@ -537,13 +600,14 @@ export function useIdeSession(
       }
       let read: DiskRead | null;
       try {
-        read = await readDisk(target, path, fromWatcher);
+        read = await readDisk(target, path, fromWatcher !== false);
       } catch (cause) {
         const now = IDE_CACHE.get(key);
         const open = tabAt(now, path);
         const keeps = now !== undefined && open !== undefined && keepsText(now, open, null);
         setStateFor(key, (current) => {
           const tab = tabAt(current, path);
+          if (fromWatcher === "rescan" && tab && !tab.loading && !tab.error) return current;
           if (tab && keepsText(current, tab, null)) {
             return fromWatcher
               ? { ...current, external: { ...current.external, [path]: "modified" } }
@@ -775,7 +839,7 @@ export function useIdeSession(
           };
         });
         // Somebody else may have written after the last write.
-        if (takeChange(file)) void readInto(path, null, false, true, target);
+        if (takeChange(file)) void readInto(path, null, false, "change", target);
       }
     },
     [readInto, setStateFor],
@@ -1590,6 +1654,70 @@ export function useIdeSession(
   );
 
   // -------------------------------------------------------------------
+  // Changes nobody named
+  // -------------------------------------------------------------------
+
+  /** The rescan under way; leaving the workspace or the IDE ends it. */
+  const rescanRef = useRef<{ again: boolean } | null>(null);
+  /**
+   * Reads again everything shown from the workspace, after changes were lost:
+   * in a burst (ADR-209), or while nothing carried the watch.
+   *
+   * Unsaved edits are looked at too. Their text stays, and the tab says when
+   * the file under it changed. Folders that are closed are only forgotten:
+   * they are listed when they open. A rescan asked for during another runs
+   * once after it.
+   */
+  const rescan = useCallback(async () => {
+    scheduleDiffRefresh();
+    if (rescanRef.current) {
+      rescanRef.current.again = true;
+      return;
+    }
+    const target = workspaceRef.current;
+    if (!target) return;
+    const key = projectKey(target.host, target.path);
+    const run = { again: false };
+    rescanRef.current = run;
+    const live = () => rescanRef.current === run;
+    const reread = async (path: string) => {
+      // Closed by now, or being saved: the end of the save looks at it.
+      if (!tabAt(IDE_CACHE.get(key), path) || noteChange(fileKey(key, path))) return;
+      await readInto(path, null, false, "rescan", target);
+    };
+    do {
+      run.again = false;
+      const state = IDE_CACHE.get(key);
+      if (!state) break;
+      const { tabs, activePath } = state.tabs;
+      const paths = tabs.map((tab) => tab.path);
+      // The file in front first.
+      paths.sort((a, b) => Number(b === activePath) - Number(a === activePath));
+      const open = (folder: string) => folder === "" || state.expanded[folder] === true;
+      if (Object.keys(state.listings).some((folder) => !open(folder))) {
+        setStateFor(key, (current) => ({
+          ...current,
+          listings: Object.fromEntries(
+            Object.entries(current.listings).filter(
+              ([folder]) => folder === "" || current.expanded[folder] === true,
+            ),
+          ),
+        }));
+      }
+      await fewAtOnce(
+        [
+          ...paths.map((path) => () => reread(path)),
+          ...["", ...Object.keys(state.expanded)].map(
+            (folder) => () => refreshListing(target, folder),
+          ),
+        ],
+        live,
+      );
+    } while (live() && run.again);
+    if (live()) rescanRef.current = null;
+  }, [readInto, refreshListing, scheduleDiffRefresh, setStateFor]);
+
+  // -------------------------------------------------------------------
   // Search
   // -------------------------------------------------------------------
 
@@ -1597,12 +1725,9 @@ export function useIdeSession(
    * start is still in flight (ADR-209). */
   const cancelSearch = useCallback(() => {
     searchGenerationRef.current += 1;
-    const running = searchIdRef.current;
-    if (!running) return;
+    releaseSearch.current?.(true);
+    releaseSearch.current = null;
     searchIdRef.current = null;
-    void getClient()
-      .request({ type: "fs_search_cancel", search_id: running })
-      .catch(() => undefined);
   }, []);
 
   /** Stops the search because nobody looks at it any more (its panel closed);
@@ -1650,8 +1775,32 @@ export function useIdeSession(
           searchId: null,
         },
       }));
+      const client = getClient();
+      // Search batches cannot be replayed. Mark partial results as interrupted
+      // when the session ends, even if the watch never comes back.
+      let ended = false;
+      const stop = client.onSessionEnd(() => {
+        ended = true;
+        stop();
+        if (generation !== searchGenerationRef.current) return;
+        searchGenerationRef.current += 1;
+        releaseSearch.current = null;
+        searchIdRef.current = null;
+        setState((current) => ({
+          ...current,
+          search: {
+            ...current.search,
+            running: false,
+            searchId: null,
+            error: clientProto("internal", "closed"),
+          },
+        }));
+      });
+      const cancel = (id: string) => {
+        void client.request({ type: "fs_search_cancel", search_id: id }).catch(() => undefined);
+      };
       try {
-        const response = await getClient().request({
+        const response = await client.request({
           type: "fs_search",
           host: target.host,
           workspace: target.path,
@@ -1661,21 +1810,25 @@ export function useIdeSession(
           glob: input.glob,
           max_results: 500,
         });
-        if (response.type !== "fs_search_started") return;
+        if (response.type !== "fs_search_started") {
+          throw new ReinRequestError(clientProto("internal", "unreadable"));
+        }
         if (generation !== searchGenerationRef.current) {
-          // Replaced or stopped while its start was in flight: stop its walk
-          // now that its id is known.
-          void getClient()
-            .request({ type: "fs_search_cancel", search_id: response.search_id })
-            .catch(() => undefined);
+          stop();
+          if (!ended) cancel(response.search_id);
           return;
         }
+        releaseSearch.current = (shouldCancel) => {
+          stop();
+          if (shouldCancel) cancel(response.search_id);
+        };
         searchIdRef.current = response.search_id;
         setState((current) => ({
           ...current,
           search: { ...current.search, searchId: response.search_id },
         }));
       } catch (error) {
+        stop();
         if (generation !== searchGenerationRef.current) return;
         searchIdRef.current = null;
         setState((current) => ({
@@ -1712,6 +1865,7 @@ export function useIdeSession(
   const workspaceHost = workspace?.host ?? null;
   const workspaceKey =
     workspacePath && workspaceHost ? projectKey(workspaceHost, workspacePath) : null;
+  const [agentRetry, setAgentRetry] = useState(0);
   useEffect(() => {
     if (!workspacePath || !workspaceHost || !workspaceKey) return;
     autoOpenedRef.current = null;
@@ -1741,7 +1895,8 @@ export function useIdeSession(
       // belongs to the previous request (`openDiff` keeps the last body until
       // its reply lands), so never show it under the newer choice: clear it and
       // ask again for exactly what was being loaded.
-      const interrupted = cached.diffLoading || cached.filesLoading || cached.commitsLoading;
+      const interrupted =
+        cached.diffLoading || cached.filesLoading || cached.commitsLoading || failedReview(cached);
       const stale: Partial<IdeState> = interrupted
         ? {
             diff: null,
@@ -1749,8 +1904,8 @@ export function useIdeSession(
             ...(cached.commitsLoading ? { diffCommits: null } : {}),
           }
         : {};
-      // A project keeps its tabs. Do not auto-open over them; just refresh the
-      // root listing so new or deleted files still show up.
+      // A project keeps its tabs. Do not auto-open over them: the rescan below
+      // reads them and the tree again.
       applyState({
         ...cached,
         ...idle,
@@ -1764,11 +1919,6 @@ export function useIdeSession(
         treeError: null,
       });
       if (cached.listings[""] === undefined) void loadListing("");
-      // A workspace left long enough ago kept only its tabs: their files are
-      // read again, in place, without changing which one is in front.
-      for (const tab of cached.tabs.tabs) {
-        if (tab.loading && !tab.error) void readInto(tab.path, null, false);
-      }
       if (interrupted) {
         const resume = resumeDiffRef.current;
         // A list that was still out resumes the file it was started for. Its
@@ -1808,10 +1958,37 @@ export function useIdeSession(
       applyState({ ...initialState(), ...idle, workspaceKey });
       void loadListing("");
     }
-    const release = retainWorkspaceWatch(workspaceHost, workspacePath);
-    return release;
-  }, [workspaceKey, workspacePath, workspaceHost, loadListing, readInto]);
+    const release = retainWorkspaceWatch(workspaceHost, workspacePath, () => {
+      const shown = stateRef.current;
+      if (shown.workspaceKey !== workspaceKey) return;
+      if (shown.agentError) setAgentRetry((value) => value + 1);
+      // The ordinary rescan updates an existing diff in place. A failed
+      // read has no body to refresh, so retry the scope that was selected.
+      if (
+        diffShownRef.current &&
+        !shown.diffLoading &&
+        !shown.filesLoading &&
+        !shown.commitsLoading &&
+        failedReview(shown)
+      ) {
+        const path = shown.diffListPath ?? shown.diffPath ?? activeTab(shown.tabs)?.path ?? null;
+        const resume = resumeDiffRef.current;
+        if (shown.diffSource === "branch") void resume.loadBranch(path);
+        else if (shown.diffSource === "commit") void resume.loadCommit(path);
+        else if (path) void resume.openDiff(path, shown.diffSource);
+      }
+      void rescan();
+    });
+    // Nobody watched a workspace while it was away, and one left long enough
+    // ago kept only its tabs: what it shows is read again, in place.
+    if (cached) void rescan();
+    return () => {
+      release();
+      rescanRef.current = null;
+    };
+  }, [workspaceKey, workspacePath, workspaceHost, loadListing, rescan]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: agentRetry retries a failed read after reconnect
   useEffect(() => {
     if (!workspace?.threadId || !workspace.turnId) {
       setState((current) => ({
@@ -1852,7 +2029,14 @@ export function useIdeSession(
     return () => {
       cancelled = true;
     };
-  }, [workspace?.path, workspace?.host, workspace?.threadId, workspace?.turnId, setState]);
+  }, [
+    workspace?.path,
+    workspace?.host,
+    workspace?.threadId,
+    workspace?.turnId,
+    setState,
+    agentRetry,
+  ]);
 
   // Auto-open the first plausible code file the first time a project is
   // opened. A project with remembered tabs is left exactly as it was.
@@ -1906,14 +2090,21 @@ export function useIdeSession(
     setState,
   ]);
 
-  // Events: streamed search batches and external file changes.
+  // Events: streamed search batches and external file changes. The app-level
+  // bus outlives the client, which a sign-in, a pairing or a machine switch
+  // replaces; a listener on the client from mount would go quiet with it.
   const watchedPath = workspace?.path ?? null;
   useEffect(() => {
     if (!watchedPath) return;
-    const off = getClient().onEvent((envelope) => {
+    const off = onAppEvent((envelope) => {
       const event = envelope.event;
       if (event.type === "fs_search_batch") {
         if (!searchIdRef.current || event.search_id !== searchIdRef.current) return;
+        if (event.done) {
+          releaseSearch.current?.(false);
+          releaseSearch.current = null;
+          searchIdRef.current = null;
+        }
         setState((current) => ({
           ...current,
           search: {
@@ -1927,16 +2118,18 @@ export function useIdeSession(
       }
       const seen = workspaceChanges(event, watchedPath);
       if (!seen) return;
-      const onChange = (path: string, change: FsChangeKind | null) => {
+      // Changes were lost in a burst: the ones named are not all of them.
+      if (seen.rescan) {
+        void rescan();
+        return;
+      }
+      const onChange = (path: string, change: FsChangeKind) => {
         const tab = stateRef.current.tabs.tabs.find((entry) => entry.path === path);
         if (!tab) return;
         // Looked at once the save that is out ended: the change may be the
         // save itself, or somebody else's after it.
         if (noteChange(fileKey(loadedKeyRef.current ?? "", path))) return;
         if (isDirty(tab) && !tab.unsettled) {
-          // A rescan does not know whether this file changed; its save still
-          // checks the etag, so nothing is overwritten unseen.
-          if (change === null) return;
           setState((current) => ({
             ...current,
             external: {
@@ -1947,25 +2140,15 @@ export function useIdeSession(
           return;
         }
         // In place: an agent's edit never changes which tab is in front.
-        void readInto(path, null, false, true);
+        void readInto(path, null, false, "change");
       };
       for (const { path, change } of seen.changes) onChange(path, change);
-      // Changes were lost in a burst: re-read every open file not already
-      // re-read above (ADR-209).
-      if (seen.rescan) {
-        const named = new Set(seen.changes.map((change) => change.path));
-        for (const tab of stateRef.current.tabs.tabs) {
-          if (!named.has(tab.path)) onChange(tab.path, null);
-        }
-      }
       const shown = stateRef.current;
       const compared = [shown.diffPath, shown.diff?.old_path];
-      if (seen.rescan || seen.changes.some(({ path }) => compared.includes(path))) {
-        scheduleDiffRefresh();
-      }
+      if (seen.changes.some(({ path }) => compared.includes(path))) scheduleDiffRefresh();
     });
     return off;
-  }, [watchedPath, readInto, scheduleDiffRefresh, setState]);
+  }, [watchedPath, readInto, rescan, scheduleDiffRefresh, setState]);
 
   // The watcher leaves `.git` out, so a commit, which empties an Uncommitted
   // diff, shows only as thread activity.
@@ -1978,9 +2161,9 @@ export function useIdeSession(
 
   // Leaving the workspace, or closing the IDE, stops its search.
   useEffect(() => {
-    if (!watchedPath) return;
+    if (!workspaceKey) return;
     return cancelSearch;
-  }, [watchedPath, cancelSearch]);
+  }, [workspaceKey, cancelSearch]);
 
   return {
     state,

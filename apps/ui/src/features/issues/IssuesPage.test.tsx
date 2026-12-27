@@ -111,6 +111,11 @@ const mock = vi.hoisted(() => {
   const state = {
     threads: {},
     connection: { status: "ready" },
+    /** The computer in front, and its daemon's own host. */
+    focus: null as string | null,
+    localHostId: "host_local",
+    /** Whether the client in use finished its handshake. */
+    handshaken: true,
     ui: { selectedThreadId: "th_1" },
     // The project list has been read; the page waits for it before listing.
     loaded: true,
@@ -568,12 +573,31 @@ const mock = vi.hoisted(() => {
     }
   };
   const request = vi.fn(defaultRequest);
-  return { state, defaultRequest, request, issue };
+  const ready = new Set<(info: { reconnected: boolean }) => void>();
+  const ended = new Set<() => void>();
+  const follow = <T,>(listeners: Set<T>, listener: T) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  };
+  const changed = new Set<() => void>();
+  // One client, as the app keeps one per connection, until a test replaces it.
+  const client = {
+    request,
+    onReady: (listener: (info: { reconnected: boolean }) => void) => follow(ready, listener),
+    onSessionEnd: (listener: () => void) => follow(ended, listener),
+  };
+  const inUse = { client };
+  return { state, defaultRequest, request, issue, client, inUse, ready, ended, changed, follow };
 });
 
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
-  getClient: () => ({ request: mock.request }),
+  getClient: () => mock.inUse.client,
+  onClientChange: (listener: () => void) => mock.follow(mock.changed, listener),
+  currentConnectionReady: () =>
+    mock.state.handshaken ? { machineId: null, daemonMachineId: null } : null,
   pushToast: vi.fn(),
   navigate: vi.fn(),
 }));
@@ -584,6 +608,7 @@ vi.mock("@/features/projects/store", () => ({
 
 import { pushToast } from "@/lib/store/appStore";
 import { IssuesPage } from "./IssuesPage";
+import { forgetIssueEdits } from "./issueEdits";
 import { issueCapabilitiesFor, linearIssueRow } from "./store";
 
 // The screen's own production preload list, not a hand-written superset.
@@ -631,6 +656,10 @@ function resetTracker(
   mock.state.page1Gate = null;
   mock.state.linearPageGate = null;
   mock.state.connection = { status: "ready" };
+  mock.state.focus = null;
+  mock.state.localHostId = "host_local";
+  mock.state.handshaken = true;
+  mock.inUse.client = mock.client;
   mock.state.fail = options.fail ?? null;
   mock.state.linked = false;
   mock.state.detailLabels = options.detailLabels ?? null;
@@ -656,13 +685,40 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  for (const account of ["acct_1", "acct_2", "lin_1"]) forgetAccountDrafts(account);
+  for (const account of ["acct_1", "acct_2", "lin_1"]) {
+    forgetAccountDrafts(account);
+    forgetIssueEdits(account);
+  }
 });
 
 function requestsOfType(type: string): ClientRequest[] {
   return mock.request.mock.calls
     .map(([value]) => value as ClientRequest)
     .filter((value) => value.type === type);
+}
+
+type View = { rerender: (ui: React.ReactNode) => void };
+
+/** The connection's status changes, as the app store reports it. */
+function setStatus(view: View, status: string) {
+  mock.state.connection = { status };
+  view.rerender(<IssuesPage />);
+}
+
+/** The daemon connection is gone, not only the path to it. */
+function dropSession(view: View) {
+  act(() => {
+    for (const listener of [...mock.ended]) listener();
+  });
+  setStatus(view, "degraded");
+}
+
+/** A new daemon connection: online first, then its handshake is done. */
+function reconnect(view: View) {
+  setStatus(view, "ready");
+  act(() => {
+    for (const listener of [...mock.ready]) listener({ reconnected: true });
+  });
 }
 
 async function openIssue() {
@@ -1723,24 +1779,23 @@ describe("issue paging", () => {
     mock.state.page2Gate = new Promise<void>((resolve) => {
       releasePage = resolve;
     });
-    const { rerender } = render(<IssuesPage />);
+    const view = render(<IssuesPage />);
     expect(await screen.findByText("Linear · Acme")).toBeTruthy();
     expect(await screen.findByText("ENG-1")).toBeTruthy();
     fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
 
     // The team was changed in Settings. The page learns of it on the next
-    // start of the connection, and the new team's first page is held so the
+    // connection, and the new team's first page is held so the
     // old team's page lands while the listing is still being replaced.
     let releaseList = () => {};
     mock.state.linearPageGate = new Promise<void>((resolve) => {
       releaseList = resolve;
     });
     mock.state.mappings = [mapping("team_2", "OPS", "Operations")];
-    mock.state.connection = { status: "connecting" };
-    rerender(<IssuesPage />);
-    mock.state.connection = { status: "ready" };
-    rerender(<IssuesPage />);
-    await waitFor(() => expect(requestsOfType("linear_list_issues").length).toBeGreaterThan(3));
+    dropSession(view);
+    reconnect(view);
+    // Page one, the page still on its way, and the new team's page one.
+    await waitFor(() => expect(requestsOfType("linear_list_issues")).toHaveLength(3));
 
     releasePage();
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -1864,6 +1919,349 @@ describe("issue paging", () => {
         (value) => value.type === "linear_get_issue" && value.comments_after === "lc_2",
       ),
     ).toBe(true);
+  });
+});
+
+describe("a connection that drops", () => {
+  /** The list with its second page loaded. */
+  async function twoPages() {
+    resetTracker({ hasMore: { widget: true } });
+    const view = render(<IssuesPage />);
+    await screen.findByText("#12");
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await screen.findByText("Stale page row");
+    return view;
+  }
+
+  /** Holds the first page of the next listing until released. */
+  function holdListing() {
+    let release = () => {};
+    mock.state.page1Gate = {
+      repo: "widget",
+      promise: new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    };
+    return () => release();
+  }
+
+  const pagesRead = () =>
+    requestsOfType("forge_list_issues").map((value) =>
+      value.type === "forge_list_issues" ? value.page : null,
+    );
+
+  it("keeps every row and reads nothing when the session is resumed", async () => {
+    const view = await twoPages();
+    const before = mock.request.mock.calls.length;
+    const row = screen.getByText("Stale page row");
+
+    setStatus(view, "degraded");
+    expect(screen.getByText("Stale page row")).toBe(row);
+    expect(screen.queryByText("Reading trackers…")).toBeNull();
+    setStatus(view, "ready");
+    await act(async () => undefined);
+
+    expect(screen.getByText("Stale page row")).toBe(row);
+    expect(mock.request.mock.calls).toHaveLength(before);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("marks the rows until a full reconnect has read as many pages again, once", async () => {
+    const view = await twoPages();
+    const row = screen.getByText("Stale page row");
+    const accountsRead = requestsOfType("forge_list_accounts").length;
+    const release = holdListing();
+
+    dropSession(view);
+    expect(screen.getByRole("status").textContent).toBe("Reconnecting");
+    // The handshake reads the projects again: the same ones, in a new list.
+    mock.state.projects = [...mock.state.projects];
+    reconnect(view);
+    await waitFor(() => expect(pagesRead()).toEqual([1, 2, 1]));
+    expect(screen.getByRole("status").textContent).toBe("Refreshing…");
+    expect(screen.getByText("Stale page row")).toBe(row);
+    expect(screen.queryByText("Reading trackers…")).toBeNull();
+
+    release();
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+    expect(screen.getByText("Stale page row")).toBe(row);
+    expect(pagesRead()).toEqual([1, 2, 1, 2]);
+    expect(requestsOfType("forge_list_accounts")).toHaveLength(accountsRead + 1);
+  });
+
+  it("replaces rows the tracker no longer lists after a full reconnect", async () => {
+    const view = render(<IssuesPage />);
+    await screen.findByText("#12");
+    mock.state.hideRow = true;
+    dropSession(view);
+    expect(screen.getByText("#12")).toBeTruthy();
+    reconnect(view);
+    await waitFor(() => expect(screen.queryByText("#12")).toBeNull());
+  });
+
+  it("keeps the rows when the connection drops again before they are read", async () => {
+    const view = await twoPages();
+    dropSession(view);
+    let cut = () => {};
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type !== "forge_list_issues") return mock.defaultRequest(request);
+      await new Promise<void>((resolve) => {
+        cut = resolve;
+      });
+      throw new Error("the connection closed");
+    });
+    reconnect(view);
+    await waitFor(() => expect(pagesRead()).toEqual([1, 2, 1]));
+    dropSession(view);
+    await act(async () => cut());
+    expect(screen.getByText("Stale page row")).toBeTruthy();
+    expect(screen.queryByText("the connection closed")).toBeNull();
+
+    mock.request.mockImplementation(mock.defaultRequest);
+    reconnect(view);
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+    expect(screen.getByText("Stale page row")).toBeTruthy();
+    expect(pagesRead()).toEqual([1, 2, 1, 1, 2]);
+  });
+
+  it("reads again after the connection cut a page off, with no error", async () => {
+    resetTracker({ hasMore: { widget: true } });
+    const view = render(<IssuesPage />);
+    await screen.findByText("#12");
+    let cut = () => {};
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type !== "forge_list_issues") return mock.defaultRequest(request);
+      await new Promise<void>((resolve) => {
+        cut = resolve;
+      });
+      throw new Error("the page timed out");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(pagesRead()).toEqual([1, 2]));
+    // The path is down, and the daemon session is kept.
+    setStatus(view, "degraded");
+    await act(async () => cut());
+    expect(screen.queryByText("the page timed out")).toBeNull();
+    expect(screen.getByText("#12")).toBeTruthy();
+
+    mock.request.mockImplementation(mock.defaultRequest);
+    setStatus(view, "ready");
+    await waitFor(() => expect(pagesRead()).toEqual([1, 2, 1]));
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+    expect(screen.getByText("#12")).toBeTruthy();
+  });
+
+  it("reads the thread's issue links again after a full reconnect", async () => {
+    const view = render(<IssuesPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /Dark mode flickers/ }));
+    await waitFor(() => expect(requestsOfType("list_thread_issues")).toHaveLength(1));
+    expect(screen.queryByRole("button", { name: /Unlink/ })).toBeNull();
+    // Another device linked the issue while this one was away.
+    mock.state.linked = true;
+    dropSession(view);
+    reconnect(view);
+    expect(await screen.findByRole("button", { name: /Unlink/ })).toBeTruthy();
+    expect(requestsOfType("list_thread_issues")).toHaveLength(2);
+  });
+
+  it("reads an open issue again when the connection cut its read off", async () => {
+    const view = render(<IssuesPage />);
+    const row = await screen.findByRole("button", { name: /Dark mode flickers/ });
+    let cut = () => {};
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type !== "forge_get_issue") return mock.defaultRequest(request);
+      await new Promise<void>((resolve) => {
+        cut = resolve;
+      });
+      throw new Error("the connection closed");
+    });
+    fireEvent.click(row);
+    await waitFor(() => expect(requestsOfType("forge_get_issue")).toHaveLength(1));
+    dropSession(view);
+    await act(async () => cut());
+    expect(await screen.findByText("the connection closed")).toBeTruthy();
+
+    mock.request.mockImplementation(mock.defaultRequest);
+    reconnect(view);
+    await waitFor(() => expect(requestsOfType("forge_get_issue")).toHaveLength(2));
+    await waitFor(() => expect(screen.queryByText("the connection closed")).toBeNull());
+  });
+
+  it("shows none of another computer's rows", async () => {
+    const view = await twoPages();
+    holdListing();
+    mock.state.focus = "machine_2";
+    view.rerender(<IssuesPage />);
+    expect(screen.queryByText("#12")).toBeNull();
+    expect(screen.queryByText("Stale page row")).toBeNull();
+  });
+
+  it("shows no rows of a different daemon that answers at the same address", async () => {
+    const view = await twoPages();
+    holdListing();
+    dropSession(view);
+    mock.state.localHostId = "host_other";
+    reconnect(view);
+    expect(screen.queryByText("#12")).toBeNull();
+    expect(screen.queryByText("Stale page row")).toBeNull();
+  });
+});
+
+describe("a client that is replaced", () => {
+  const body = () => screen.getByLabelText<HTMLTextAreaElement>("Issue description");
+  const updates = () => requestsOfType("forge_update_issue");
+
+  /** A sign-in or a pairing: another client, and the host its handshake names. */
+  function replaceClient(view: View, host = "host_local") {
+    mock.state.localHostId = host;
+    act(() => {
+      mock.inUse.client = { ...mock.client };
+      for (const listener of [...mock.changed]) listener();
+    });
+    view.rerender(<IssuesPage />);
+  }
+
+  async function choose() {
+    fireEvent.click(await screen.findByRole("button", { name: /Dark mode flickers/ }));
+    await screen.findByLabelText("Issue title");
+  }
+
+  async function typeEverywhere() {
+    const view = render(<IssuesPage />);
+    await choose();
+    fireEvent.change(screen.getByLabelText("Issue title"), { target: { value: "It flickers" } });
+    fireEvent.change(body(), { target: { value: "A longer story" } });
+    fireEvent.change(screen.getByLabelText("Labels"), { target: { value: "bug, ui" } });
+    fireEvent.change(screen.getByLabelText("Assignees"), { target: { value: "carol" } });
+    return view;
+  }
+
+  it("brings unsaved edits back to the same issue, and sends them only on Save", async () => {
+    const view = await typeEverywhere();
+    replaceClient(view);
+    expect(screen.queryByLabelText("Issue title")).toBeNull();
+    await choose();
+    const title = screen.getByLabelText<HTMLInputElement>("Issue title");
+    const labels = screen.getByLabelText<HTMLInputElement>("Labels");
+    const assignees = screen.getByLabelText<HTMLInputElement>("Assignees");
+    expect(title.value).toBe("It flickers");
+    expect(body().value).toBe("A longer story");
+    expect(labels.value).toBe("bug, ui");
+    expect(assignees.value).toBe("carol");
+    // Passing through the fields is not a decision to save them.
+    for (const field of [title, body(), labels, assignees]) fireEvent.blur(field);
+    await act(async () => undefined);
+    expect(updates()).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByText("Unsaved changes")).toBeNull());
+    expect(updates()).toMatchObject([
+      {
+        account_id: "acct_1",
+        update: {
+          title: "It flickers",
+          body: "A longer story",
+          labels: ["bug", "ui"],
+          assignees: ["carol"],
+          state: null,
+        },
+      },
+    ]);
+  });
+
+  it("shows none of them on another computer, and has them back on the first", async () => {
+    const view = await typeEverywhere();
+    replaceClient(view, "host_other");
+    await choose();
+    expect(body().value).toBe("The list flashes.");
+    expect(screen.queryByText("Unsaved changes")).toBeNull();
+    replaceClient(view);
+    await choose();
+    expect(body().value).toBe("A longer story");
+  });
+
+  it("shows none of them with another account", async () => {
+    const view = await typeEverywhere();
+    mock.state.accounts = [account({ account_id: "acct_2" })];
+    replaceClient(view);
+    await choose();
+    expect(body().value).toBe("The list flashes.");
+  });
+
+  it("opens no issue under the last computer's host before the handshake", async () => {
+    const view = await typeEverywhere();
+    mock.state.handshaken = false;
+    replaceClient(view);
+    fireEvent.click(await screen.findByRole("button", { name: /Dark mode flickers/ }));
+    await act(async () => undefined);
+    expect(screen.queryByLabelText("Issue title")).toBeNull();
+    mock.state.handshaken = true;
+    view.rerender(<IssuesPage />);
+    await screen.findByLabelText("Issue title");
+    expect(body().value).toBe("A longer story");
+  });
+
+  it("drops them on Reset", async () => {
+    const view = await typeEverywhere();
+    replaceClient(view);
+    await choose();
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    expect(body().value).toBe("The list flashes.");
+    expect(screen.queryByText("Unsaved changes")).toBeNull();
+    expect(updates()).toHaveLength(0);
+  });
+
+  it("keeps an edit whose save failed with the old client", async () => {
+    let refuse = () => {};
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type !== "forge_update_issue") return mock.defaultRequest(request);
+      await new Promise<void>((resolve) => {
+        refuse = resolve;
+      });
+      throw new Error("the client stopped");
+    });
+    const view = render(<IssuesPage />);
+    await choose();
+    fireEvent.change(body(), { target: { value: "A longer story" } });
+    fireEvent.blur(body());
+    await waitFor(() => expect(updates()).toHaveLength(1));
+    replaceClient(view);
+    await act(async () => refuse());
+    await choose();
+    expect(body().value).toBe("A longer story");
+    expect(screen.getByText("Unsaved changes")).toBeTruthy();
+    expect(updates()).toHaveLength(1);
+  });
+
+  it("reads the issue again when the old client's save lands after its read", async () => {
+    let land = () => {};
+    let stored = "The list flashes.";
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_update_issue") {
+        await new Promise<void>((resolve) => {
+          land = resolve;
+        });
+        stored = request.update.body ?? stored;
+      }
+      const response = await mock.defaultRequest(request);
+      return response.type === "forge_issue"
+        ? { ...response, issue: { ...response.issue, body: stored } }
+        : response;
+    });
+    const view = render(<IssuesPage />);
+    await choose();
+    fireEvent.change(body(), { target: { value: "A longer story" } });
+    fireEvent.blur(body());
+    await waitFor(() => expect(updates()).toHaveLength(1));
+    replaceClient(view);
+    await choose();
+    expect(screen.getByText("Unsaved changes")).toBeTruthy();
+    await act(async () => land());
+    await waitFor(() => expect(requestsOfType("forge_get_issue")).toHaveLength(3));
+    await screen.findByLabelText("Issue description");
+    expect(body().value).toBe("A longer story");
+    expect(screen.queryByText("Unsaved changes")).toBeNull();
+    expect(updates()).toHaveLength(1);
   });
 });
 

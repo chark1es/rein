@@ -117,7 +117,8 @@ ACP agent.
 - **fx's fast modes** aren't offered.
 - **Permission requests from fx's subagents.** fx doesn't forward them, so in Approval required a
   subagent that needs one can't go on.
-- **Usage limits** of either agent aren't recognised, so a limited turn doesn't resume by itself.
+- **Usage limits** are recognised only when the agent sends ACP’s quota code `-32003`.
+  Automatic resume also needs a valid future reset time and an enabled resume policy.
 - **fx on Windows.** There is no build.
 
 ## Sources

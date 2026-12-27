@@ -719,6 +719,31 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     expect(stored(TRAY)?.map((item) => item.blob?.id)).toEqual(["ef".repeat(32)]);
   });
 
+  it("keeps a redraw made after the send took its copy of a chip", async () => {
+    daemon.commitAs = ID;
+    await load();
+    render(<Probe tray={TRAY} />);
+    const image = (byte: number) =>
+      new File([new Uint8Array([byte])], "shot.png", { type: "image/png" });
+    act(() => {
+      latest?.addFiles([image(1)]);
+    });
+    await waitFor(() => expect(latest?.attachments).toHaveLength(1), SLOW);
+    const sent = await latest?.prepareSubmit();
+    const key = sent?.keys[0];
+    if (!sent || !key) throw new Error("Missing submission");
+    daemon.commitAs = "ef".repeat(32);
+    act(() => {
+      hook.replaceAttachmentFile(key, image(2), null);
+    });
+    await waitFor(() => expect(latest?.attachments[0]?.id).toBe(daemon.commitAs), SLOW);
+    act(() => {
+      latest?.discard(sent.keys, sent.attachments);
+    });
+    expect(latest?.tasks[0]?.key).toBe(key);
+    expect(latest?.attachments[0]?.id).toBe(daemon.commitAs);
+  });
+
   it("drops a failed start's tray and stops its upload", async () => {
     await load();
     const { drafts } = await import("@/lib/drafts");
@@ -798,6 +823,24 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
     view.rerender(<Probe tray={TRAY} enabled />);
     await waitFor(() => expect(latest?.attachments).toHaveLength(1), SLOW);
     expect(latest?.sendBlockedReason).toBeNull();
+  });
+
+  it("uploads what waited on the connection there is by then", async () => {
+    await load();
+    const view = render(<Probe tray={TRAY} enabled={false} />);
+    act(() => {
+      latest?.addFiles([new File(["abc"], "shot.txt")]);
+    });
+    // Signing in or pairing again meanwhile replaces the client.
+    const before = daemon.clients;
+    daemon.via = [];
+    view.rerender(<Probe tray={TRAY} enabled />);
+    await waitFor(
+      () => expect(daemon.via.some(({ type }) => type === "begin_upload")).toBe(true),
+      SLOW,
+    );
+    expect(daemon.via.every(({ client }) => client > before)).toBe(true);
+    expect(latest?.tasks).toHaveLength(1);
   });
 
   it("does not block a send of words alone while the host is out of reach", async () => {

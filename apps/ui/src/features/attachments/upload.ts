@@ -200,7 +200,7 @@ export class AttachmentUploader {
   private drops = 0;
 
   constructor(
-    private readonly client: ReinClient,
+    private client: ReinClient,
     /** The file that uploads: as picked, until `prepare` replaced it. */
     public file: File,
     /** Readies the file once, right before it is first read (`imageFit.ts`). */
@@ -248,9 +248,14 @@ export class AttachmentUploader {
     this.transition({ type: "cancelled" });
   }
 
-  /** Resumes a failed upload from the bytes the daemon already accepted. */
-  retry(): Promise<BlobInfo | null> {
+  /** Resume on the same computer, including after a renewed pairing. */
+  retry(current?: (original: ReinClient) => ReinClient | null): Promise<BlobInfo | null> {
     if (this.snapshot.phase !== "failed") return this.start();
+    const client = current?.(this.client);
+    if (client && client !== this.client) {
+      this.client = client;
+      binaryRouterFor(client);
+    }
     this.cancelled = false;
     this.drops = 0;
     this.promise = null;

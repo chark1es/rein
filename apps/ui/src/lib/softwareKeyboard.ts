@@ -52,3 +52,17 @@ export function isSoftwareKeyboardEnter(
   if (event.key !== "Enter" || !isTouchPrimary(win)) return false;
   return event.code === "" || isSoftwareKeyboardOpen(win);
 }
+
+/**
+ * A key an IME is using, such as the Enter that confirms a Japanese or Chinese
+ * conversion: it must never send, save or cancel. WebKit reports that Enter
+ * after the composition ended, with `isComposing` false and `keyCode` 229.
+ * Takes React's event or the browser's own.
+ */
+export function isImeKey(event: {
+  keyCode: number;
+  isComposing?: boolean;
+  nativeEvent?: { isComposing: boolean };
+}): boolean {
+  return (event.nativeEvent ?? event).isComposing === true || event.keyCode === 229;
+}

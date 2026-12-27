@@ -13,6 +13,17 @@ again on a fresh port, up to three times, a quarter of a second or so apart. Tha
 several threads wake at once. Any other startup failure is shown straight away. A server gets 30
 seconds to answer before rein gives up.
 
+When a thread uses rein’s MCP hub, the adapter tries one reconnect if OpenCode reports a
+failed connection during setup. A definite failure still prevents startup. A server that is
+still connecting can proceed. Before an idle session takes another prompt, rein checks for
+a missing or failed hub and tries to add or reconnect it once when possible. If OpenCode
+confirms a failure or still lists no hub after that attempt, rein says so once until recovery.
+If the status is unreadable or the repair is still pending, the prompt proceeds silently.
+A refused token needs attention. Repair waits while work is running because reconnecting
+can interrupt tool calls. Stop during image preparation or the connection check
+prevents the prompt from being sent. If the request is already in flight, rein
+repeats the interrupt once OpenCode has had a chance to receive the prompt.
+
 ## The event stream
 
 rein follows `GET /api/event`. A thread is handed over only once that stream has started, so the
@@ -116,7 +127,15 @@ asks.
 While OpenCode retries a refused request by itself, the turn shows the retry and goes on. It
 becomes a usage limit only when the turn fails on it ([metering.md](metering.md#limits-and-resets)).
 
+Repeated retry notices without output share one stall window plus the longest advertised wait.
+Output starts a fresh window. The usual holds still apply and `REIN_TURN_STALL_MINUTES=0`
+turns the watchdog off.
+
 ## Sending
+
+Before sending or steering, rein checks images one at a time off the async worker. An unreadable
+image or one outside the decoder’s limits is named by path with a note. The rest of the message
+can still reach the model. No prompt is replayed to work around an image error.
 
 A prompt that never reached OpenCode (no connection), or that OpenCode refused (4xx), is reported as
 not sent, so the daemon can put the message back. A prompt whose answer was lost after it was written

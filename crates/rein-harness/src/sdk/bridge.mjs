@@ -5,6 +5,7 @@ import { createInterface } from "node:readline";
 
 const write = process.stdout.write.bind(process.stdout);
 const send = (body) => write(JSON.stringify({ jsonrpc: "2.0", ...body }) + "\n");
+const KEEP_CONVERSATION = { reinKeepConversation: true };
 
 function check(condition, message, code = -32602) {
   if (!condition) throw Object.assign(new Error(message), { code });
@@ -175,20 +176,20 @@ export function run(sdk) {
     if (id == null) return;
     const interrupt = method === "session/close";
     if (busy && !interrupt) {
-      send({ id, error: { code: -32600, message: "SDK session busy." } });
+      const data = method === "session/resume" ? KEEP_CONVERSATION : undefined;
+      send({ id, error: { code: -32600, message: "SDK session busy.", data } });
       return;
     }
     if (!interrupt) busy = true;
     try {
       send({ id, result: await handle(method, params) });
     } catch (cause) {
-      // Rein retains a conversation on -32000. A failed startup, model
-      // lookup or sign-in says nothing about whether the session still exists.
-      const code = method === "session/resume"
-        ? (cause?.resumeGone === true ? -32603 : -32000)
-        : ([-32601, -32602, -32000].includes(cause?.code) ? cause.code : -32603);
+      const code = [-32601, -32602, -32000].includes(cause?.code) ? cause.code : -32603;
+      // A busy session or a failed startup says nothing about whether the
+      // conversation still exists. Reserve -32000 for actual sign-in requests.
+      const keep = method === "session/resume" && cause?.resumeGone !== true && code !== -32000;
       const message = String(cause?.message ?? "SDK request failed.").slice(0, 1500);
-      send({ id, error: { code, message } });
+      send({ id, error: { code, message, data: keep ? KEEP_CONVERSATION : undefined } });
     } finally {
       if (!interrupt) busy = false;
     }

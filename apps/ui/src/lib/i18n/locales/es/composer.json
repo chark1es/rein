@@ -5,7 +5,8 @@
   "disabled": {
     "offline": "Tu respuesta se guarda como borrador y se envía cuando {{host}} se reconecte",
     "unreachable": "{{host}} no está accesible. Tu respuesta espera aquí y se envía cuando vuelva.",
-    "attachOffline": "Los adjuntos necesitan que {{host}} esté conectado"
+    "attachOffline": "Los adjuntos necesitan que {{host}} esté conectado",
+    "filesWait": "Los archivos esperan aquí hasta que vuelva {{host}}; entonces pulsa Enviar. Quítalos para enviar ahora solo el texto."
   },
   "enhance": {
     "label": "Mejorar el mensaje",
@@ -45,13 +46,19 @@
     "title": "Editando un mensaje en cola",
     "titleNoSteer": "Editando un mensaje en cola · este agente no puede recibirlo a mitad de turno",
     "stashed": "El mensaje salió de la cola antes de que lo guardaras. Tu edición está guardada aparte.",
-    "stashedOther": "Tu edición sin guardar del otro mensaje está guardada aparte."
+    "stashedOther": "Tu edición sin guardar del otro mensaje está guardada aparte.",
+    "filesFixed": "No se pueden cambiar los archivos mientras editas un mensaje en cola.",
+    "filesKept_one": "Conserva su archivo: {{names}}. Aquí no se pueden cambiar los archivos.",
+    "filesKept_many": "Conserva sus {{count, number}} archivos: {{names}}. Aquí no se pueden cambiar los archivos.",
+    "filesKept_other": "Conserva sus {{count, number}} archivos: {{names}}. Aquí no se pueden cambiar los archivos.",
+    "offline": "Para guardar, {{host}} tiene que estar conectado. Tu edición se conserva aquí."
   },
   "attach": {
     "label": "Adjuntar archivos",
     "files": "Fotos y archivos",
     "takePhoto": "Hacer foto",
     "drop": "Suelta archivos para adjuntarlos",
+    "late": "Los archivos no se adjuntaron: saliste de ese borrador antes de elegirlos.",
     "count_one": "{{count, number}} adjunto",
     "count_many": "{{count, number}} adjuntos",
     "count_other": "{{count, number}} adjuntos"
@@ -279,6 +286,7 @@
     "failed": "No se pudo guardar aparte este prompt, así que sigue en el cuadro.",
     "held": "El almacenamiento de este dispositivo está lleno o bloqueado, así que solo estará ahí hasta que cierres o recargues rein.",
     "files": "Hay un archivo sin subir, así que este prompt no se puede guardar aparte. Espera a que termine o quítalo.",
+    "occupied": "Envía o borra lo que hay en el cuadro para recuperar el prompt guardado aparte.",
     "changed": "Este borrador se cambió en otra ventana. Vuelve a abrirlo para verlo.",
     "apart": "«{{title}}» está guardado aparte en él."
   },

@@ -9,8 +9,9 @@ import {
   onThreadDraftMoved,
 } from "@/lib/drafts";
 import { formatNumber, i18n } from "@/lib/i18n";
+import { holdBusy } from "@/lib/platform/otaSafeApply";
 import { onSpareBytesForgotten } from "@/lib/spareBytes";
-import { getClient } from "@/lib/store/appStore";
+import { clientMachineKey, getClient, machineRef } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
 
 import type { Mark } from "./annotation";
@@ -72,6 +73,13 @@ type DraftTask = {
    * the original back. Kept in memory only, until the send.
    */
   annotation?: { original: File; marks: Mark[] };
+  /**
+   * The client a file added out of reach, or read back after a reload, was
+   * given; its upload has not started. Signing in or pairing again meanwhile
+   * replaces that client, so the upload starts on the one that is there by
+   * then (`startWaiting`).
+   */
+  waitsOn?: ReinClient;
 };
 
 export type AttachmentDraft = DraftTask & {
@@ -92,6 +100,8 @@ export type AttachmentDrafts = {
    * with nothing attached.
    */
   sendBlockedReason: string | null;
+  /** Files are being confirmed with the daemon: a moment, not something to act on. */
+  checking: boolean;
   inputRef: RefObject<HTMLInputElement | null>;
   /**
    * Adds files; returns how many fit. Files past the limit are named in a
@@ -104,8 +114,18 @@ export type AttachmentDrafts = {
    * text instead: a short paste, a full tray, or attachments off.
    */
   addPastedText: (text: string) => boolean;
+  /** Whether files can be added now, if only to wait in the tray. */
+  accepts: boolean;
+  /** Says why files cannot be added now: nothing pasted, dropped or picked vanishes unseen. */
+  refuseFiles: () => void;
   openPicker: () => void;
+  /** The file input's answer, for the tray `openPicker` was called on. */
   onInputChange: (files: FileList | null) => void;
+  /**
+   * The camera's answer, for this render's tray. Keep the function from when
+   * the camera opened: another thread may be on screen once it answers.
+   */
+  onPhoto: (files: FileList | null) => void;
   remove: (key: string) => void;
   retry: (key: string) => void;
   /**
@@ -123,7 +143,7 @@ export type AttachmentDrafts = {
    * thread still takes what it sent out of the tray it was sent from, and
    * every other chip stays, even one holding the same file.
    */
-  discard: (keys: readonly string[]) => void;
+  discard: (keys: readonly string[], sent?: readonly Attachment[]) => void;
   /** Puts already-committed attachments back in the tray, without re-uploading. */
   restore: (attachments: Attachment[]) => void;
 };
@@ -179,6 +199,7 @@ export function reopenTray(key: string): void {
   hydrated.delete(key);
   hydrate(key);
   putTray(key, [...(draftsByThread.get(key) ?? NO_TASKS), ...own]);
+  holdWaiting();
   notifyTrays();
 }
 
@@ -235,16 +256,25 @@ export type MovingFiles = {
  * chip stays, including one holding the same file. Whoever waits for them to
  * be kept waits until one of the two answers.
  */
-export function takeFiles(trayKey: string, keys: readonly string[]): MovingFiles {
+export function takeFiles(
+  trayKey: string,
+  keys: readonly string[],
+  sent?: readonly Attachment[],
+): MovingFiles {
   if (keys.length > 0) hydrate(trayKey);
-  const wanted = new Set(keys);
+  // Saving an annotation replaces the upload but keeps the chip key. Once a
+  // send is in flight only the version actually submitted may leave the tray.
+  const wanted = new Map(keys.map((key, index) => [key, sent?.[index]?.id]));
   const tasks = draftsByThread.get(trayKey) ?? NO_TASKS;
-  const taken = tasks.filter((task) => wanted.has(task.key));
+  const taken = tasks.filter(
+    (task) => wanted.has(task.key) && (!sent || committedId(task) === wanted.get(task.key)),
+  );
   if (taken.length > 0) {
+    const removed = new Set(taken);
     for (const task of taken) moving.set(task.key, task);
     putTray(
       trayKey,
-      tasks.filter((task) => !wanted.has(task.key)),
+      tasks.filter((task) => !removed.has(task)),
     );
     persistNow(trayKey);
     notifyTrays();
@@ -380,7 +410,10 @@ export function persistNow(key: string): void {
   const timer = persistTimers.get(key);
   if (timer !== undefined) clearTimeout(timer);
   persistTimers.delete(key);
-  if (!isPersistentTrayKey(key)) return;
+  if (!isPersistentTrayKey(key)) {
+    holdWaiting();
+    return;
+  }
   const items: StoredAttachment[] = [];
   for (const task of draftsByThread.get(key) ?? []) {
     const item = storedItem(task);
@@ -389,7 +422,34 @@ export function persistNow(key: string): void {
   // A refused write leaves what another window stored as unseen as it was.
   const known = isTrayAsLoaded(key);
   if (store.write(key, items) || known) loadedAs.note(key);
+  holdWaiting();
   settleKept();
+}
+
+/** Keeps the page from reloading by itself; see `holdWaiting`. */
+let releaseWaiting: (() => void) | null = null;
+
+/**
+ * A file waiting for its upload that storage does not hold (its bytes are
+ * still being read, are too many, or the quota refused them) exists only in
+ * memory. Hold off automatic reloads until it is stored or the uploader takes
+ * over.
+ */
+function holdWaiting(): void {
+  const waiting = [...draftsByThread].some(([key, tasks]) => {
+    const waits = tasks.filter((task) => task.waitsOn && !task.invalid);
+    if (waits.length === 0) return false;
+    if (waits.some((task) => !task.data)) return true;
+    // A redraw reuses its key. A refused write can leave the old bytes there.
+    const kept = new Map(store.read(key)?.items.map((item) => [item.key, item.data]));
+    return waits.some((task) => kept.get(task.key) !== task.data);
+  });
+  if (waiting) {
+    releaseWaiting ??= holdBusy();
+  } else {
+    releaseWaiting?.();
+    releaseWaiting = null;
+  }
 }
 
 /**
@@ -397,6 +457,7 @@ export function persistNow(key: string): void {
  * after a send cannot bring back what was sent.
  */
 function schedulePersist(key: string | null): void {
+  holdWaiting();
   if (key === null) return;
   if ((draftsByThread.get(key) ?? []).length === 0) {
     persistNow(key);
@@ -496,26 +557,56 @@ function newItemKey(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${taskCounter}-${Math.random().toString(36).slice(2)}`;
 }
 
+/** Uploads `file`, readied for a model first where it needs that; `onReadied` gets what it became. */
+function uploaderFor(
+  file: File,
+  client: ReinClient,
+  onReadied: (ready: File) => void,
+): AttachmentUploader {
+  const prepare = imagePreparation(file);
+  return new AttachmentUploader(
+    client,
+    file,
+    prepare &&
+      (async () => {
+        const ready = await prepare();
+        if (ready !== file) onReadied(ready);
+        return ready;
+      }),
+  );
+}
+
+/**
+ * Starts an upload that waited in the tray. One added out of reach goes to
+ * `client`, the one there is now; the one it was given may have been replaced.
+ */
+function startWaiting(task: DraftTask, client: ReinClient = getClient()): void {
+  const given = task.waitsOn;
+  if (given) {
+    delete task.waitsOn;
+    if (client !== given) {
+      task.uploader = uploaderFor(task.file, client, (ready) => takeReadied(task, ready));
+      watchUpload(task);
+      // A new array for the tray, so a mounted composer follows the new upload.
+      const tray = trayOf(task);
+      if (tray !== null) putTray(tray, [...(draftsByThread.get(tray) ?? NO_TASKS)]);
+      notifyTrays();
+    }
+  }
+  void task.uploader.start();
+  if (given) holdWaiting();
+}
+
 function uploadTask(
   file: File,
   data?: string,
   key?: string,
   client: ReinClient = getClient(),
 ): DraftTask {
-  const prepare = imagePreparation(file);
   const task: DraftTask = {
     key: key ?? newItemKey("att"),
     file,
-    uploader: new AttachmentUploader(
-      client,
-      file,
-      prepare &&
-        (async () => {
-          const ready = await prepare();
-          if (ready !== file) takeReadied(task, ready);
-          return ready;
-        }),
-    ),
+    uploader: uploaderFor(file, client, (ready) => takeReadied(task, ready)),
     previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
     invalid: validateFile(file),
     ...(data !== undefined ? { data } : {}),
@@ -701,6 +792,10 @@ export async function prepareSubmission(
   const captured = () => (draftsByThread.get(trayKey) ?? []).filter((task) => keys.has(task.key));
 
   if (signal) {
+    // Before anything listens to them: starting one can give it a new uploader.
+    for (const task of captured()) {
+      if (task.waitsOn && !task.invalid) startWaiting(task, client);
+    }
     for (;;) {
       const tasks = captured();
       const uploading = tasks.filter(isUploading);
@@ -749,13 +844,16 @@ export function replaceAttachmentFile(
     if (validateFile(file)) return false;
     previous.uploader.cancel();
     if (previous.previewUrl) URL.revokeObjectURL(previous.previewUrl);
-    const next = uploadTask(file, undefined, itemKey);
+    const client = getClient();
+    const next = uploadTask(file, undefined, itemKey, client);
     if (annotation) next.annotation = annotation;
+    // Drawn on while it waits for its computer: it goes on waiting.
+    if (previous.waitsOn) next.waitsOn = client;
     const replaced = [...tasks];
     replaced[index] = next;
     draftsByThread.set(trayKey, replaced);
     if (!next.invalid) {
-      void next.uploader.start();
+      if (!next.waitsOn) void next.uploader.start();
       keepBytes(next);
     }
     schedulePersist(trayKey);
@@ -828,8 +926,12 @@ export function takeAnnotateRequest(itemKey: string): boolean {
 }
 
 /** Removes submitted items from one tray by their item ids: they were sent. */
-export function discardAttachmentDrafts(trayKey: string, keys: readonly string[]): void {
-  takeFiles(trayKey, keys).safe();
+export function discardAttachmentDrafts(
+  trayKey: string,
+  keys: readonly string[],
+  sent?: readonly Attachment[],
+): void {
+  takeFiles(trayKey, keys, sent).safe();
 }
 
 /** Puts committed files back in a tray, mounted or not, without uploading them again. */
@@ -879,7 +981,11 @@ function hydrate(key: string): void {
     if (!bytes || bytes.byteLength !== item.size) continue;
     const buffer = new ArrayBuffer(bytes.byteLength);
     new Uint8Array(buffer).set(bytes);
-    tasks.push(uploadTask(new File([buffer], item.name, { type: item.mime }), item.data, item.key));
+    const client = getClient();
+    const file = new File([buffer], item.name, { type: item.mime });
+    const task = uploadTask(file, item.data, item.key, client);
+    task.waitsOn = client;
+    tasks.push(task);
   }
   if (tasks.length > 0) draftsByThread.set(key, tasks);
 }
@@ -934,7 +1040,9 @@ export function clearAttachmentDrafts(match: (key: string) => boolean): void {
     store.remove(key);
     markHydrated(key);
   }
-  if (changed) notifyTrays();
+  if (!changed) return;
+  holdWaiting();
+  notifyTrays();
 }
 
 function isActive(snapshot: UploadSnapshot): boolean {
@@ -946,17 +1054,41 @@ function isActive(snapshot: UploadSnapshot): boolean {
   );
 }
 
+/** Whether the tray `from` is the one on screen, under its own key or the one it was renamed to. */
+function isShown(
+  live: string | null,
+  from: string,
+  renamed: { from: string; to: string } | null,
+): boolean {
+  return live !== null && (live === from || (renamed?.from === from && renamed.to === live));
+}
+
 /**
  * Attachment tray state for one composer.
  *
  * `enabled` mirrors the composer's writable state: while the host is offline
- * the picker stays shut and nothing uploads; files already on their way in wait
- * in the tray.
+ * nothing uploads, and files wait in the tray. `accepts` says whether files
+ * can be added now (by default only while `enabled`): a thread's composer
+ * takes them offline too, and takes none while a queued message has the box.
  */
 export function useAttachmentDrafts(
   threadId: string,
-  options: { enabled: boolean; disabledReason: string | null },
+  options: {
+    enabled: boolean;
+    /** Why the tray's files cannot be sent while not `enabled`. */
+    disabledReason: string | null;
+    accepts?: boolean;
+    /** Why files cannot be added while not `accepts`; `disabledReason` unless given. */
+    refusal?: string | null;
+    /**
+     * Files from a picker that was opened while they could be added arrived
+     * after that ended. They are in the tray, which may not be on screen.
+     */
+    onLateFiles?: () => void;
+  },
 ): AttachmentDrafts {
+  const accepts = options.accepts ?? options.enabled;
+  const refusal = options.refusal ?? options.disabledReason;
   const [, setRevision] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   hydrate(threadId);
@@ -972,12 +1104,29 @@ export function useAttachmentDrafts(
   // moved to another host or project): its files then belong nowhere.
   const liveKey = useRef<string | null>(threadId);
   liveKey.current = threadId;
+  /** What a picker finds when it answers, which may be long after it opened. */
+  const arrival = useRef({ accepts, enabled: options.enabled, onLateFiles: options.onLateFiles });
+  arrival.current = { accepts, enabled: options.enabled, onLateFiles: options.onLateFiles };
+  /** The tray the file input was opened for; it outlives a switch of threads. */
+  const pickedFor = useRef<string | null>(null);
+  /** The last tray that got its thread's real id while it was on screen here. */
+  const renamed = useRef<{ from: string; to: string } | null>(null);
   useEffect(
-    () => () => {
-      liveKey.current = null;
-    },
+    () =>
+      onThreadDraftMoved((host, fromThreadId, toThreadId) => {
+        const from = threadTrayKey(host, fromThreadId);
+        if (liveKey.current !== from) return;
+        renamed.current = { from, to: threadTrayKey(host, toThreadId) };
+      }),
     [],
   );
+  useEffect(() => {
+    // Again here: StrictMode runs the cleanup once without a new render.
+    liveKey.current = threadId;
+    return () => {
+      liveKey.current = null;
+    };
+  }, [threadId]);
 
   const setTasks = useCallback(
     (next: DraftTask[] | ((current: DraftTask[]) => DraftTask[])) => {
@@ -1013,14 +1162,21 @@ export function useAttachmentDrafts(
         continue;
       }
       if (task.restored || task.invalid) continue;
-      if (task.uploader.getSnapshot().phase === "queued") void task.uploader.start();
+      if (task.uploader.getSnapshot().phase === "queued") startWaiting(task);
     }
   });
 
   const addFiles = useCallback(
     (files: Iterable<File>): number => {
       const additions: DraftTask[] = [];
-      for (const file of files) additions.push(uploadTask(file));
+      const client = getClient();
+      // As it is now, not when a picker that answers late was opened.
+      const { enabled } = arrival.current;
+      for (const file of files) {
+        const task = uploadTask(file, undefined, undefined, client);
+        if (!enabled) task.waitsOn = client;
+        additions.push(task);
+      }
       if (additions.length === 0) return 0;
 
       let added = 0;
@@ -1032,7 +1188,7 @@ export function useAttachmentDrafts(
         }
         for (const task of accepted) {
           if (task.invalid) continue;
-          if (options.enabled) void task.uploader.start();
+          if (enabled) void task.uploader.start();
           keepBytes(task);
         }
         added = accepted.length;
@@ -1041,44 +1197,81 @@ export function useAttachmentDrafts(
       tellLeftOut(additions.length - added);
       return added;
     },
-    [options.enabled, setTasks],
+    [setTasks],
   );
+
+  /** Adds to the tray on screen, for a picker's answer to an earlier render. */
+  const addToShown = useRef(addFiles);
+  addToShown.current = addFiles;
 
   const addPastedText = useCallback(
     (text: string): boolean => {
       if (text.length <= TEXT_ATTACHMENT_THRESHOLD) return false;
       // With no room for the file (a full tray, or attachments off), the box
-      // takes the text: a long paste is never dropped.
-      if (!options.enabled) return false;
+      // takes the text: a long paste is never dropped. Out of reach it stays
+      // text too, since text can wait to be sent and a file cannot.
+      if (!options.enabled || !accepts) return false;
       if ((draftsByThread.get(threadId) ?? NO_TASKS).length >= MAX_ATTACHMENTS) return false;
       const file = new File([text], pastedTextName(), { type: "text/plain" });
       return addFiles([file]) > 0;
     },
-    [addFiles, options.enabled, threadId],
+    [accepts, addFiles, options.enabled, threadId],
   );
 
+  const refuseFiles = useCallback(() => {
+    if (!refusal) return;
+    pushToast({ variant: "info", title: refusal });
+  }, [refusal]);
+
+  /**
+   * Adds what a picker or the camera, opened for the tray `from`, answered
+   * with. Never to another tray: that would send them to another thread, or
+   * another computer. A thread that got its real id meanwhile is the same one.
+   */
+  const addPicked = useCallback((files: File[], from: string) => {
+    if (files.length === 0) return;
+    if (!isShown(liveKey.current, from, renamed.current)) {
+      pushToast({ variant: "info", title: i18n.t("composer:attach.late") });
+      return;
+    }
+    if (addToShown.current(files) > 0 && !arrival.current.accepts) arrival.current.onLateFiles?.();
+  }, []);
+
   const openPicker = useCallback(() => {
-    if (!options.enabled) return;
-    const pickedFor = threadId;
+    if (!accepts) {
+      refuseFiles();
+      return;
+    }
+    const openInput = () => {
+      if (!isShown(liveKey.current, threadId, renamed.current)) return;
+      pickedFor.current = threadId;
+      inputRef.current?.click();
+    };
     void pickWithDesktop()
       .then((files) => {
-        if (liveKey.current !== pickedFor) return;
-        if (files === null) inputRef.current?.click();
-        else if (files.length > 0) addFiles(files);
+        if (files === null) openInput();
+        else addPicked(files, threadId);
       })
-      .catch(() => {
-        // A native dialog failure should not strand the composer; the input is
-        // the dependable path in every webview.
-        inputRef.current?.click();
-      });
-  }, [addFiles, options.enabled, threadId]);
+      // A native dialog failure should not strand the composer; the input is
+      // the dependable path in every webview.
+      .catch(openInput);
+  }, [accepts, addPicked, refuseFiles, threadId]);
 
   const onInputChange = useCallback(
     (files: FileList | null) => {
-      if (files && files.length > 0) addFiles(Array.from(files));
+      const from = pickedFor.current ?? threadId;
+      pickedFor.current = null;
+      if (files) addPicked(Array.from(files), from);
       if (inputRef.current) inputRef.current.value = "";
     },
-    [addFiles],
+    [addPicked, threadId],
+  );
+
+  const onPhoto = useCallback(
+    (files: FileList | null) => {
+      if (files) addPicked(Array.from(files), threadId);
+    },
+    [addPicked, threadId],
   );
 
   const remove = useCallback(
@@ -1101,7 +1294,12 @@ export function useAttachmentDrafts(
       const task = draftsByThread.get(threadId)?.find((candidate) => candidate.key === key);
       if (!task) return;
       if (task.invalid) return;
-      void task.uploader.retry();
+      // Pairing again can replace the transport. A different computer in
+      // front must never receive this upload or its old upload id.
+      void task.uploader.retry((original) => {
+        const machine = clientMachineKey(original);
+        return machine === null ? null : (machineRef(machine)?.client ?? null);
+      });
       refresh();
     },
     [threadId, refresh],
@@ -1117,7 +1315,8 @@ export function useAttachmentDrafts(
     [threadId],
   );
   const discard = useCallback(
-    (keys: readonly string[]) => discardAttachmentDrafts(threadId, keys),
+    (keys: readonly string[], sent?: readonly Attachment[]) =>
+      discardAttachmentDrafts(threadId, keys, sent),
     [threadId],
   );
 
@@ -1198,11 +1397,15 @@ export function useAttachmentDrafts(
     failed,
     blockedReason,
     sendBlockedReason,
+    checking,
     inputRef,
     addFiles,
     addPastedText,
+    accepts,
+    refuseFiles,
     openPicker,
     onInputChange,
+    onPhoto,
     remove,
     retry,
     prepareSubmit,

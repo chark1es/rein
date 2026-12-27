@@ -65,6 +65,8 @@ type FrameListener = (frame: DecodedFrame) => void;
 /** What a router listens on: one connection's binary messages. */
 export type BinarySource = {
   onBinary: (listener: (data: ArrayBuffer) => void) => () => void;
+  /** The daemon connection the streams were numbered on ended. */
+  onSessionEnd?: (listener: () => void) => () => void;
 };
 
 /**
@@ -83,6 +85,9 @@ export const FRAME_BUFFER_LIMITS = {
   /** How long an unclaimed frame is kept. */
   ttlMs: 10_000,
 } as const;
+
+/** Finished downloads remembered so their late chunks are not held. */
+const MAX_CLOSED = 256;
 
 /** Only the frames an attachment stream can claim are ever held. */
 const CLAIMABLE_KINDS: ReadonlySet<number> = new Set([BinaryKind.BlobChunk, BinaryKind.Ack]);
@@ -103,8 +108,12 @@ type HeldFrame = { frame: DecodedFrame; at: number };
 export class BinaryRouter {
   private readonly listeners = new Map<number, Set<FrameListener>>();
   private readonly buffered = new Map<number, HeldFrame[]>();
+  /** Streams whose transfer ended, oldest first. */
+  private readonly closed = new Set<number>();
   private heldFrames = 0;
   private heldBytes = 0;
+  /** When the last blob chunk of any stream came. */
+  private lastChunkAt = Number.NEGATIVE_INFINITY;
   private sweepTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -117,12 +126,16 @@ export class BinaryRouter {
   push(data: ArrayBuffer | Uint8Array): void {
     const frame = decodeFrame(data);
     if (!frame) return;
+    if (frame.kind === BinaryKind.BlobChunk) this.lastChunkAt = this.now();
     const listeners = this.listeners.get(frame.streamId);
     if (listeners && listeners.size > 0) {
       this.dispatch(frame, listeners);
       return;
     }
     if (!CLAIMABLE_KINDS.has(frame.kind)) return;
+    // The rest of a download nobody wants any more. An upload's acks are not
+    // skipped: it goes on with the same stream after a retry.
+    if (frame.kind === BinaryKind.BlobChunk && this.closed.has(frame.streamId)) return;
     this.hold(frame);
   }
 
@@ -142,9 +155,35 @@ export class BinaryRouter {
     };
   }
 
-  /** A stream's transfer ended (done, cancelled or timed out): drop what it left. */
+  /**
+   * A stream's transfer ended (done, cancelled or timed out): drop what it
+   * left, and the chunks the daemon still sends for it.
+   */
   close(streamId: number): void {
     this.take(streamId);
+    this.closed.add(streamId);
+    if (this.closed.size > MAX_CLOSED) {
+      const oldest = this.closed.values().next().value;
+      if (oldest !== undefined) this.closed.delete(oldest);
+    }
+  }
+
+  /**
+   * The daemon connection ended: its streams are over, and a restarted daemon
+   * numbers new ones from the start again.
+   */
+  reset(): void {
+    this.closed.clear();
+    this.buffered.clear();
+    this.heldFrames = 0;
+    this.heldBytes = 0;
+    this.lastChunkAt = Number.NEGATIVE_INFINITY;
+    this.cancelSweep();
+  }
+
+  /** Milliseconds since a blob chunk of any stream came; infinite before one did. */
+  sinceLastChunk(): number {
+    return this.now() - this.lastChunkAt;
   }
 
   /** Frames held for streams with no listener; for tests and budgets. */
@@ -250,6 +289,7 @@ export function binaryRouterFor(client: BinarySource): BinaryRouter {
   if (!router) {
     const created = new BinaryRouter();
     client.onBinary((data) => created.push(data));
+    client.onSessionEnd?.(() => created.reset());
     routers.set(client, created);
     router = created;
   }

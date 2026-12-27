@@ -56,6 +56,12 @@ describe("imagePlan", () => {
       });
       // Chromium does not know HEIC and leaves the type empty.
       expect(imagePlan(file("IMG_1.HEIC", ""), phone)?.type).toBe("image/jpeg");
+      // Android's document picker can call it plain bytes.
+      expect(imagePlan(file("IMG_1.HEIC", "application/octet-stream"), phone)).toEqual({
+        type: "image/jpeg",
+        always: true,
+      });
+      expect(imagePlan(file("a.bin", "application/octet-stream"), phone)).toBeNull();
       expect(imagePlan(file("a.bmp", "image/bmp"), phone)?.type).toBe("image/png");
     }
   });

@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { approvalPromptText } from "@/features/subagents/subagentStore";
 import type { ApprovalItem } from "@/lib/store/projection";
 
+import { AnswerField } from "./AnswerField";
 import { ChunkBoundary } from "./ChunkBoundary";
 import { lazyChunk } from "./lazyChunk";
 import { optionKey, type QuestionDraft } from "./questionDraft";
@@ -75,8 +76,7 @@ export function RetryRow({ retry }: { retry: () => void }) {
 /**
  * Each question with its suggestions and a field for the answer: enough to
  * answer without the full form. A suggestion is sent by its own id, as the
- * full form does. A lone single-choice question has no Send on the card (a
- * suggestion answers it at once), so this form brings its own for the field.
+ * full form does. Send is the card's own button, as with the full form.
  */
 export function PlainQuestionFields({
   draft,
@@ -85,10 +85,6 @@ export function PlainQuestionFields({
   retry,
 }: QuestionProps & { retry: () => void }) {
   const { t } = useTranslation("thread");
-  const send = () => {
-    const optionId = draft.optionId();
-    if (optionId !== null && !disabled) onSend(optionId);
-  };
   return (
     <div className="q-ask-qs">
       <RetryRow retry={retry} />
@@ -126,36 +122,22 @@ export function PlainQuestionFields({
                 })}
               </div>
             ) : null}
-            <input
-              className="q-input q-ask-q-in"
+            <AnswerField
               value={answer.text}
               disabled={disabled}
               placeholder={
                 question.options.length > 0 ? t("approval.ownAnswer") : t("approval.typeAnswer")
               }
-              aria-label={t("approval.answerTo", { question: question.question })}
-              onChange={(event) => draft.write(index, event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
-                event.preventDefault();
-                send();
+              label={t("approval.answerTo", { question: question.question })}
+              onChange={(text) => draft.write(index, text)}
+              onSend={() => {
+                const optionId = draft.optionId();
+                if (optionId !== null) onSend(optionId);
               }}
             />
           </div>
         );
       })}
-      {draft.oneTap ? (
-        <div className="flex justify-end">
-          <button
-            type="button"
-            className="q-btn primary"
-            disabled={disabled || !draft.complete}
-            onClick={send}
-          >
-            {t("approval.sendAnswer")}
-          </button>
-        </div>
-      ) : null}
     </div>
   );
 }

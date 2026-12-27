@@ -425,6 +425,23 @@ describe("an upload cut by a dropped connection", () => {
     expect(uploader.getSnapshot().phase).toBe("failed");
   });
 
+  it("uses the replacement connection for both requests and acknowledgements on Retry", async () => {
+    const original = flakyDaemon([1]);
+    const renewed = flakyDaemon([]);
+    const uploader = new AttachmentUploader(original.client, file());
+    const run = uploader.start();
+    await vi.waitFor(() => expect(original.client.getSnapshot().status).toBe("degraded"));
+    original.go("offline");
+    expect(await run).toBeNull();
+    const result = await uploader.retry((previous) => {
+      expect(previous).toBe(original.client);
+      return renewed.client;
+    });
+    expect(result?.size).toBe(12);
+    expect(original.requests).toEqual(["begin_upload"]);
+    expect(renewed.requests).toEqual(["query_upload", "commit_upload"]);
+  });
+
   it("stops waiting for the connection when it is removed", async () => {
     const daemon = flakyDaemon([1]);
     const uploader = new AttachmentUploader(daemon.client, file());

@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { forgetAccountDrafts } from "@/features/forge/commentDrafts";
 import { useProjects } from "@/features/projects/store";
 import type { LinearAccount, LinearProjectTeam, LinearTeam, Project } from "@/gen";
 import { formatRelativeTime } from "@/lib/i18n";
@@ -129,6 +130,7 @@ export function LinearSettings({
     setBusy(true);
     try {
       await api(request).removeLinear(account.account_id);
+      forgetAccountDrafts(account.account_id);
       load();
     } catch (cause) {
       pushToast({

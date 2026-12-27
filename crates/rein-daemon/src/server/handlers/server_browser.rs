@@ -13,14 +13,13 @@ use rein_protocol::{
     ClientRequest, PairScope, ProtoError, ResponseBody, ServerBrowserRequest, ServerFrame, Topic,
 };
 use serde_json::json;
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::remote::SessionOrigin;
 use crate::server::forward::{
     ForwardConfig, ForwardContext, ForwardFrame, FullPolicy, LagPolicy, forward_loop,
 };
-use crate::server::{AppState, Connection, Outbound, error_frame, record_audit, response_frame};
+use crate::server::{AppState, Connection, ReplySender, error_frame, record_audit, response_frame};
 use crate::server_browser::Trouble;
 
 /// Requests owned by this service.
@@ -42,7 +41,7 @@ pub(in crate::server) struct Deferred {
     pub(in crate::server) state: AppState,
     pub(in crate::server) origin: SessionOrigin,
     pub(in crate::server) connection: u64,
-    pub(in crate::server) tx: mpsc::Sender<Outbound>,
+    pub(in crate::server) replies: ReplySender,
     pub(in crate::server) frame_limit: Option<usize>,
 }
 
@@ -51,7 +50,7 @@ async fn send(deferred: &Deferred, id: u64, answer: Result<ResponseBody, ProtoEr
         Ok(body) => response_frame(id, body, deferred.frame_limit),
         Err(error) => error_frame(id, error),
     };
-    let _ = deferred.tx.send(Outbound::Text(frame)).await;
+    let _ = deferred.replies.send(frame).await;
 }
 
 /// Answers a request from its own task.
@@ -82,8 +81,12 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
             let watched = deferred
                 .state
                 .server_browser
-                .watch(deferred.connection, &deferred.tx, tab, |stream_id| {
-                    response_frame(id, ResponseBody::ServerBrowserWatch { stream_id }, limit)
+                .watch_with_reply(deferred.connection, &deferred.replies.tx, tab, |stream_id| {
+                    deferred.replies.reply(response_frame(
+                        id,
+                        ResponseBody::ServerBrowserWatch { stream_id },
+                        limit,
+                    ))
                 })
                 .await;
             if let Err(trouble) = watched {

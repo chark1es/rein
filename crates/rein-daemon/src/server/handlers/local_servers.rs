@@ -11,12 +11,13 @@ use rein_protocol::{
     ClientRequest, LocalServersRequest, LocalServersView, PairScope, ProtoError, ResponseBody,
     ServerFrame, ThreadId, TunnelAvailability,
 };
+#[cfg(test)]
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::local_servers::{ConnectionServers, LocalServerService};
 use crate::remote::{DeviceRegistry, SessionOrigin};
-use crate::server::{Connection, Outbound, error_frame, response_frame};
+use crate::server::{Connection, Outbound, ReplySender, error_frame, response_frame};
 
 /// Requests owned by this service.
 pub(super) fn matches(request: &ClientRequest) -> bool {
@@ -141,7 +142,7 @@ pub(in crate::server) struct Deferred {
     pub(in crate::server) devices: Arc<DeviceRegistry>,
     pub(in crate::server) origin: SessionOrigin,
     pub(in crate::server) servers: Arc<ConnectionServers>,
-    pub(in crate::server) tx: mpsc::Sender<Outbound>,
+    pub(in crate::server) replies: ReplySender,
     pub(in crate::server) frame_limit: Option<usize>,
     /// Records what a stop did, for the audit trail.
     pub(in crate::server) audit: Audit,
@@ -165,10 +166,7 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
             }
             Err(error) => {
                 tokio::spawn(async move {
-                    let _ = deferred
-                        .tx
-                        .send(Outbound::Text(error_frame(id, error)))
-                        .await;
+                    let _ = deferred.replies.send(error_frame(id, error)).await;
                 });
             }
         },
@@ -177,15 +175,23 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
                 let result = deferred
                     .servers
                     .tunnels
-                    .open(&deferred.service, &thread_id, port)
+                    .open_waiting(&deferred.service, &thread_id, port)
                     .await;
-                let frame = match result {
-                    Ok(stream_id) => {
-                        response_frame(id, ResponseBody::TunnelOpened { stream_id }, None)
+                match result {
+                    Ok((stream_id, start)) => {
+                        let text =
+                            response_frame(id, ResponseBody::TunnelOpened { stream_id }, None);
+                        let reply = deferred.replies.reply(text);
+                        if reply.announce_stream(&deferred.replies.tx).await {
+                            let _ = start.send(());
+                        } else {
+                            deferred.servers.tunnels.discard(stream_id);
+                        }
                     }
-                    Err(error) => error_frame(id, error),
-                };
-                let _ = deferred.tx.send(Outbound::Text(frame)).await;
+                    Err(error) => {
+                        let _ = deferred.replies.send(error_frame(id, error)).await;
+                    }
+                }
             });
         }
         LocalServersRequest::Stop { thread_id, port } => {
@@ -203,7 +209,7 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
                     Ok(()) => response_frame(id, ResponseBody::Ack, None),
                     Err(error) => error_frame(id, error),
                 };
-                let _ = deferred.tx.send(Outbound::Text(frame)).await;
+                let _ = deferred.replies.send(frame).await;
             });
         }
         _ => {}
@@ -226,7 +232,7 @@ async fn follow(
         devices,
         origin,
         servers,
-        tx,
+        replies,
         frame_limit,
         audit: _,
     } = deferred;
@@ -246,7 +252,7 @@ async fn follow(
         ResponseBody::LocalServers { view: last.clone() },
         frame_limit,
     );
-    if tx.send(Outbound::Text(answer)).await.is_err() {
+    if !replies.reply(answer).announce_stream(&replies.tx).await {
         return;
     }
     loop {
@@ -271,7 +277,7 @@ async fn follow(
         let Ok(text) = serde_json::to_string(&frame) else {
             continue;
         };
-        if tx.send(Outbound::Text(text)).await.is_err() {
+        if replies.tx.send(Outbound::Text(text)).await.is_err() {
             return;
         }
     }
@@ -329,7 +335,10 @@ mod tests {
             devices: Arc::clone(&devices),
             origin: SessionOrigin::local(),
             servers: Arc::clone(&servers),
-            tx: tx.clone(),
+            replies: ReplySender {
+                tx: tx.clone(),
+                paired: None,
+            },
             frame_limit: None,
             audit: Arc::new(|_: &str, _: serde_json::Value| {}),
         };

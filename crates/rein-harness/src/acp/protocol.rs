@@ -222,6 +222,9 @@ pub struct AcpSessionInfo {
     /// (the opening reply, a `set_config_option` reply or an update). A list
     /// from an older frame is never applied over it. `0` when unknown.
     pub config_seq: u64,
+    /// The client's sequence number for the opening reply. What the agent
+    /// announced before it is history. `0` when unknown.
+    pub opened_seq: u64,
     /// Whether a legacy `models`/`modes` object wins over `configOptions`,
     /// kept so a later config refresh is read under the same precedence.
     legacy_first: bool,
@@ -249,6 +252,7 @@ impl AcpSessionInfo {
     pub fn prefer_config_options(self) -> Self {
         Self {
             config_seq: self.config_seq,
+            opened_seq: self.opened_seq,
             ..Self::parse(&self.raw, &self.session_id, false, self.permissions)
         }
     }
@@ -261,6 +265,7 @@ impl AcpSessionInfo {
         }
         Self {
             config_seq: self.config_seq,
+            opened_seq: self.opened_seq,
             ..Self::parse(&self.raw, &self.session_id, self.legacy_first, permissions)
         }
     }
@@ -293,12 +298,7 @@ impl AcpSessionInfo {
                 .find(|option| string_field(option, &["id"]).as_deref() == Some("model"))
                 .or_else(|| selects.next())
         });
-        let mode_option = config_array.and_then(|options| {
-            options.iter().find(|option| {
-                string_field(option, &["category"]).as_deref() == Some("mode")
-                    && string_field(option, &["type"]).as_deref() == Some("select")
-            })
-        });
+        let mode_option = mode_option(&config_options);
         // Effort moved into the ACP v1 session config under the
         // `thought_level` category. Some agents name the option rather than
         // categorising it, so the id and label are checked too.
@@ -420,6 +420,7 @@ impl AcpSessionInfo {
             config_options,
             raw: result.clone(),
             config_seq: 0,
+            opened_seq: 0,
             legacy_first,
             permissions,
         }
@@ -609,7 +610,15 @@ fn parse_config_models(option: &Value) -> Vec<AcpModel> {
         .collect()
 }
 
-fn parse_config_modes(option: &Value) -> Vec<AcpMode> {
+/// The select in a `configOptions` list that holds the session mode.
+pub(super) fn mode_option(config: &Value) -> Option<&Value> {
+    config.as_array()?.iter().find(|option| {
+        string_field(option, &["category"]).as_deref() == Some("mode")
+            && string_field(option, &["type"]).as_deref() == Some("select")
+    })
+}
+
+pub(super) fn parse_config_modes(option: &Value) -> Vec<AcpMode> {
     config_choices(option)
         .into_iter()
         .map(|choice| AcpMode {

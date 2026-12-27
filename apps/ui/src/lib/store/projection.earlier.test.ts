@@ -73,6 +73,28 @@ describe("prependEarlier (ADR-229)", () => {
     expect(joined.earlier).toBe(5);
   });
 
+  it("replaces a row both sides hold where the older side has it, and appends the rest", () => {
+    const say = (seq: number, id: string, text: string): Entry => ({
+      seq,
+      event: {
+        type: "item_completed",
+        thread_id: "th",
+        turn_id: "turn_x",
+        item: { kind: "message", item_id: id, role: "assistant", text, attachments: [] },
+      },
+    });
+    const older = fold([say(1, "a", "old a"), say(2, "b", "old b")]);
+    const tail = fold([say(3, "c", "new c"), say(4, "a", "new a"), say(5, "d", "new d")]);
+    const joined = prependEarlier(older, tail, undefined);
+    expect(joined.turns).toHaveLength(1);
+    expect(
+      joined.turns[0]?.items.map((item) => (item.kind === "message" ? item.text : item.kind)),
+    ).toEqual(["new a", "old b", "new c", "new d"]);
+    // Neither side is edited.
+    expect(older.turns[0]?.items).toHaveLength(2);
+    expect(older.turns[0]?.items[0]).toMatchObject({ text: "old a" });
+  });
+
   it("names the harness a later switch says the older turns ran on", () => {
     const entries = longThreadEvents("th", { turns: 2, deltasPerTurn: 1, toolsPerTurn: 0 });
     const cut = completionOf(entries, "turn_0");

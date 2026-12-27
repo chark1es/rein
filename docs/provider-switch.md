@@ -125,8 +125,9 @@ rein only does this on the harness's own word, never on a timeout or a crash:
   rein cannot read is left to Claude.
 - Codex: "no rollout found for thread id". A thread archived with `codex archive` is unarchived and
   resumed instead, with its history intact.
-- Antigravity and other ACP agents: an error answer to loading or resuming the session (except
-  "authentication required").
+- Antigravity and other ACP agents use a fresh conversation after an error reply to load or
+  resume. A sign-in request or typed quota refusal keeps the saved conversation. The built-in
+  SDK bridge also keeps it until the provider reports that the conversation is gone.
 - OpenCode: a 404 for the stored session.
 
 Codex can also keep a thread whose saved history it no longer accepts (`invalid_encrypted_content`

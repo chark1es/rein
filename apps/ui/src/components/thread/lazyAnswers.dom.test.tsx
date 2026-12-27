@@ -54,6 +54,7 @@ function draft(): QuestionDraft & { written: string[] } {
     complete: true,
     optionId: () => answers[0]?.text || null,
     oneTap: false,
+    showSend: true,
   };
 }
 
@@ -73,7 +74,7 @@ describe("approval answers without their chunk", () => {
     expect(screen.getByRole("button", { name: /Retry/ })).toBeTruthy();
   });
 
-  it("offers a one-tap question's choices by their ids, and a Send for typed words", async () => {
+  it("offers a one-tap question's choices by their ids, and sends typed words", async () => {
     const onSend = vi.fn();
     const answers = [{ picked: [] as string[], text: "" }];
     const oneTap: QuestionDraft = {
@@ -102,18 +103,25 @@ describe("approval answers without their chunk", () => {
       },
       optionId: (override) => override?.key ?? (answers[0]?.text || null),
       oneTap: true,
+      get showSend() {
+        return this.complete;
+      },
     };
     const { rerender } = render(<QuestionFields draft={oneTap} disabled={false} onSend={onSend} />);
     await flush();
     // The choices are on screen and answer with the agent's own ids.
     fireEvent.click(screen.getByRole("button", { name: "Not yet" }));
     expect(onSend).toHaveBeenLastCalledWith("q1.o2");
-    // The card hides its own Send for a one-tap question; this form has one.
+    // Send is the card's, so this form shows none of its own beside it.
     fireEvent.change(screen.getByPlaceholderText("Or answer in your own words"), {
       target: { value: "after lunch" },
     });
     rerender(<QuestionFields draft={oneTap} disabled={false} onSend={onSend} />);
-    fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+    expect(screen.queryByRole("button", { name: "Send answer" })).toBeNull();
+    const field = screen.getByPlaceholderText("Or answer in your own words");
+    fireEvent.keyDown(field, { key: "Enter", keyCode: 229 });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(field, { key: "Enter" });
     expect(onSend).toHaveBeenLastCalledWith("after lunch");
   });
 

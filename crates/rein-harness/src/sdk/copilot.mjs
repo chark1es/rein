@@ -46,8 +46,7 @@ const LIVENESS_MS = 5_000;
 const SHELL_UPDATE_MS = 200;
 const SHELL_TAIL = 16_384;
 
-// Rein reads any other failure to resume as "this conversation is gone" and starts a new one.
-const KEEP_CONVERSATION = -32000;
+const AUTH_REQUIRED = -32000;
 
 const SIGN_IN =
   "GitHub Copilot is not signed in. Run `copilot login`, or sign in with `gh auth login`, then try again.";
@@ -318,10 +317,13 @@ function approvalCall(request, invocation, cwd, redact) {
   };
 }
 
-function linkedPath(uri) {
-  // Rein writes the path as it is, so a "%" in it need not be an escape.
-  const plain = uri.slice("file://".length);
-  return isAbsolute(plain) && existsSync(plain) ? plain : fileURLToPath(uri);
+/** How an attachment is named to the model: by its path when it is a file here. */
+function location(uri) {
+  try {
+    return uri.startsWith("file:") ? fileURLToPath(uri) : uri;
+  } catch {
+    return String(uri);
+  }
 }
 
 function promptMessage(blocks, takesImages) {
@@ -345,17 +347,17 @@ function promptMessage(blocks, takesImages) {
       case "resource": {
         const { uri = "file", text: body, blob, mimeType } = block.resource ?? {};
         if (typeof body === "string") {
-          text.push(`Attached file ${uri}:\n\n${body}`);
+          text.push(`Attached file ${location(uri)}:\n\n${body}`);
         } else if (typeof blob === "string" && mimeType?.startsWith("image/")) {
           image(blob, mimeType);
         } else {
-          throw new Error(`GitHub Copilot cannot read the attachment ${uri}.`);
+          throw new Error(`GitHub Copilot cannot read the attachment ${location(uri)}.`);
         }
         break;
       }
       case "resource_link":
         if (block.uri?.startsWith("file:")) {
-          const path = linkedPath(block.uri);
+          const path = fileURLToPath(block.uri);
           attachments.push({
             type: statSync(path).isDirectory() ? "directory" : "file",
             path,
@@ -551,19 +553,13 @@ export async function createDriver({ cwd, resumeId, mcpServers, emit, ask }) {
     });
     client = next;
     try {
-      let disabledServers;
-      let settings;
-      try {
-        await next.start();
-        if (!(await next.getAuthStatus()).isAuthenticated) throw new Error(SIGN_IN);
-        catalog = (await next.listModels()).filter(({ policy }) => policy?.state !== "disabled");
-        ({ settings } = await next.rpc.user.settings.get());
-        disabledServers = await projectServers(next);
-        if (id && !(await isFree(next, id))) {
-          throw new Error("This Copilot conversation is open in another program. Close it there first.");
-        }
-      } catch (error) {
-        throw failure(error?.message ?? String(error), KEEP_CONVERSATION);
+      await next.start();
+      if (!(await next.getAuthStatus()).isAuthenticated) throw failure(SIGN_IN, AUTH_REQUIRED);
+      catalog = (await next.listModels()).filter(({ policy }) => policy?.state !== "disabled");
+      const { settings } = await next.rpc.user.settings.get();
+      const disabledServers = await projectServers(next);
+      if (id && !(await isFree(next, id))) {
+        throw new Error("This Copilot conversation is open in another program. Close it there first.");
       }
       if (id) {
         const known = await next.getSessionMetadata(id);

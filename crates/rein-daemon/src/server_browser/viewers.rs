@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rein_protocol::{BinaryFrame, BinaryKind, ServerBrowserStreamEnd, ServerFrame};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::tab::Tab;
@@ -47,34 +47,33 @@ impl Viewers {
         connection: u64,
         tx: &mpsc::Sender<Outbound>,
         tab: &Arc<Tab>,
-        reply: impl FnOnce(u32) -> String,
+        reply: impl FnOnce(u32) -> Outbound,
     ) -> bool {
-        let held = {
+        // Register before waiting for the reply. A takeover or unwatch
+        // during that wait must be able to cancel the pending viewer too.
+        let (start, opened) = oneshot::channel::<()>();
+        let stream = {
             let mut watches = self.lock();
             watches.retain(|_, watching| !watching.task.is_finished());
-            watches.keys().filter(|key| key.0 == connection).count()
+            if watches.keys().filter(|key| key.0 == connection).count() >= MAX_WATCHES {
+                return false;
+            }
+            let stream = self.next.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            let (drawn, drew) = watch::channel(0);
+            let sent = Arc::new(AtomicU64::new(0));
+            let run = forward(stream, Arc::clone(tab), drew, Arc::clone(&sent), tx.clone());
+            let task = tokio::spawn(async move {
+                if opened.await.is_ok() {
+                    run.await;
+                }
+            });
+            watches.insert((connection, stream), Watching { task, drawn, sent });
+            stream
         };
-        if held >= MAX_WATCHES {
-            return false;
-        }
-        let stream = self.next.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        if tx.send(Outbound::Text(reply(stream))).await.is_err() {
-            return true;
-        }
-        let (drawn, drew) = watch::channel(0);
-        let sent = Arc::new(AtomicU64::new(0));
-        let task = tokio::spawn(forward(
-            stream,
-            Arc::clone(tab),
-            drew,
-            Arc::clone(&sent),
-            tx.clone(),
-        ));
-        self.lock()
-            .insert((connection, stream), Watching { task, drawn, sent });
-        // The connection closed while its answer was queued.
-        if tx.is_closed() {
-            self.forget(connection);
+        if reply(stream).announce_stream(tx).await && !tx.is_closed() {
+            let _ = start.send(());
+        } else {
+            self.stop(connection, stream);
         }
         true
     }
@@ -227,7 +226,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
         assert!(
             viewers
-                .open(7, &tx, &tab, |id| format!("stream {id}"))
+                .open(7, &tx, &tab, |id| Outbound::Text(format!("stream {id}")))
                 .await
         );
         assert!(matches!(rx.recv().await, Some(Outbound::Text(text)) if text == "stream 1"));
