@@ -130,6 +130,9 @@ pub const PR_BODY_MAX_CHARS: usize = 8_000;
 const COMMIT_MESSAGE_TOKENS: usize = 400;
 /// Output cap for a pull request request.
 const PULL_REQUEST_TOKENS: usize = 1_200;
+/// Added to the cap on Anthropic requests: current Claude models think by default,
+/// and thinking counts toward `max_tokens`.
+const ANTHROPIC_THINKING_TOKENS: usize = 4_096;
 /// Recent subjects offered to a commit-message model.
 const RECENT_SUBJECTS_MAX: usize = 40;
 
@@ -1528,7 +1531,7 @@ fn generator_request(
             },
             serde_json::json!({
                 "model": generator.model,
-                "max_tokens": max_tokens,
+                "max_tokens": max_tokens + ANTHROPIC_THINKING_TOKENS,
                 "system": instruction,
                 "messages": [{ "role": "user", "content": prompt }],
             }),
@@ -2610,7 +2613,7 @@ mod tests {
             .and(header("anthropic-version", "2023-06-01"))
             .and(wiremock::matchers::body_partial_json(serde_json::json!({
                 "model": "tiny-model",
-                "max_tokens": 64,
+                "max_tokens": 64 + ANTHROPIC_THINKING_TOKENS,
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "content": [{ "type": "text", "text": "Anthropic title" }]
