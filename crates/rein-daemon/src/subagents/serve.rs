@@ -2025,27 +2025,30 @@ mod tests {
     /// under it.
     #[tokio::test]
     async fn a_vouched_grant_lasts_only_for_the_run_it_was_sent_with() {
+        let (claude, gate) = rein_harness::FakeHarness::new().with_start_gate();
         let (manager, _data, _home, _project) =
-            peer_host(super::super::SubagentOptions::default()).await;
+            peer_host_with(super::super::SubagentOptions::default(), claude).await;
         let origin = origin_line(&manager, true);
-        let mut spawn = peer_spawn("api", SubagentIsolation::Shared);
-        spawn.grant = Some(wire::RemoteGrant {
-            client_id: "client".into(),
-            grant_ref: Some("ref-0".into()),
-        });
-        let id = spawn.subagent_id.clone();
-        let state = manager
-            .inner
-            .spawn_for_peer(&laptop(), spawn)
-            .await
-            .expect("spawn");
-        let family = manager
-            .inner
-            .records
-            .lock()
-            .await
-            .get(id.as_str())
-            .and_then(|record| record.run_grant.clone());
+        let id = held_spawn(&manager, Some("ref-0")).await;
+        // Read while the run is held: it gives its grant up when it ends.
+        let family = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let held = manager
+                    .inner
+                    .records
+                    .lock()
+                    .await
+                    .get(id.as_str())
+                    .and_then(|record| record.run_grant.clone());
+                if let Some(family) = held {
+                    break family;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the run held a grant family");
+        gate.release();
         let view = manager
             .wait(&id, Duration::from_secs(10))
             .await
@@ -2053,14 +2056,14 @@ mod tests {
         // The run itself was let through under the vouched grant, after the
         // laptop confirmed it, naming the child and the grant.
         assert_eq!(view.state, SubagentState::Completed, "{view:?}");
-        assert!(state.view.child_thread_id.is_some());
+        assert!(view.child_thread_id.is_some());
         let asked = origin.asked();
         assert_eq!(asked.len(), 1, "{asked:?}");
         assert_eq!(asked[0]["subagent_id"], id.as_str());
         assert_eq!(asked[0]["grant_ref"], "ref-0");
         let grant = rein_protocol::WorkGrant {
             client_id: "client".into(),
-            family: family.expect("the run held a grant family"),
+            family,
             ceiling: None,
         };
         assert!(crate::threads::is_peer_grant_family(&grant.family));

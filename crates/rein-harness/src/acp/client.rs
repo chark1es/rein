@@ -144,11 +144,9 @@ impl AcpClientConfig {
             .collect();
         // Longest first, so a value inside another leaves nothing of it.
         values.sort_by_key(|value| std::cmp::Reverse(value.len()));
-        values
-            .iter()
-            .fold(self.hidden.redact(text), |text, value| {
-                text.replace(value.as_str(), "[redacted]")
-            })
+        values.iter().fold(self.hidden.redact(text), |text, value| {
+            text.replace(value.as_str(), "[redacted]")
+        })
     }
 
     /// Creates a configuration for `program` rooted at `workspace`.

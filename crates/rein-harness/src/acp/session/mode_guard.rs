@@ -420,9 +420,8 @@ impl ModeGuard {
     /// includes a next prompt still being prepared, which holds the turn's slot
     /// under the last prompt's generation.
     async fn stop_turn(&self, drift: &Drift, error: &str) {
-        let running = || {
-            self.turn.prompt_running.load(Ordering::SeqCst) && !lock(&self.state).preparing
-        };
+        let running =
+            || self.turn.prompt_running.load(Ordering::SeqCst) && !lock(&self.state).preparing;
         let generation = self.turn.client.prompt_generation();
         let message = self.failure(drift, error, "rein stopped the turn.");
         if !running() {
