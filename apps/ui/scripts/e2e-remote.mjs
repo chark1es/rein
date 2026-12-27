@@ -747,13 +747,13 @@ async function main() {
     await page.getByRole("heading", { name: /^Pair through relay/ }).waitFor({ timeout: 30_000 });
 
     // Pair by the typed short code with a restricted scope. This second
-    // browser makes the pairing, drops "Approve and reply" (connect recreates
-    // the code with the new scopes), then claims the code on the phone
-    // pairing screen, so it ends up holding `view` alone.
+    // browser makes the pairing, chooses "Read only" (connect recreates the
+    // code with the new scopes), then claims the code on the phone pairing
+    // screen, so it ends up holding `view` alone.
     const codeLabel = page.locator(".q-code-big");
     await codeLabel.waitFor({ timeout: 30_000 });
     const offeredCode = (await codeLabel.textContent())?.trim() ?? "";
-    await page.getByText("Approve and reply", { exact: true }).click();
+    await page.getByRole("button", { name: "Read only", exact: true }).click();
     await page.waitForFunction(
       (previous) => {
         const text = document.querySelector(".q-code-big")?.textContent?.trim();

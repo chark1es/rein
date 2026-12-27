@@ -192,10 +192,8 @@ pub enum Command {
         #[arg(long, value_name = "NAME")]
         label: Option<String>,
         /// Scope to grant the new device (repeatable): view, approve, terminal,
-        /// files, admin. `view` is always granted. Over connect the default is
-        /// everything but admin. With `--direct` and no `--scope` the device
-        /// gets only `view` and `approve`; add `--scope terminal`, `--scope
-        /// files` or `--scope admin` to widen it.
+        /// files, admin. `view` is always granted. Without `--scope` the
+        /// device gets all of them; name the ones it should have to limit it.
         #[arg(long = "scope", value_name = "SCOPE", value_parser = parse_scope)]
         scopes: Vec<rein_protocol::PairScope>,
     },

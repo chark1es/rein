@@ -534,16 +534,17 @@ reind serve
 reind service install   # run the same daemon as a per-user service instead
 reind update            # install a signed release and restart the service
 reind pair              # QR for a device, via connect
-reind pair --direct     # QR with a LAN/tailnet endpoint and one-time PSK (view and approve unless --scope is given)
-reind pair --scope approve --scope files   # restrict what the new device may do
+reind pair --direct     # QR with a LAN/tailnet endpoint and one-time PSK
+reind pair --scope approve --scope files   # limit what the new device may do; without --scope it gets everything
 ```
 
 A pairing also prints an 8-character code (`ABCD-EFGH`) for a device that
 cannot scan. It is single use and expires with the QR. Claiming by code is
 rate limited per user and per IP (`REIN_CONNECT_RATE_PAIRING_CODE_PER_HOUR`,
 default `10`). Pairings carry scopes (`view`, `approve`, `terminal`, `files`,
-`admin`); only a device holding `admin` *on that machine* can create or revoke its pairings
-(admin on one machine does not carry to another). Renaming and removing the account's devices is
+`admin`), all of them unless `--scope` or Settings limits it (ADR-289); only a device holding `admin`
+*on that machine* can create or revoke its pairings (admin on one machine does not carry to
+another), and it can grant only the scopes it holds there itself. Renaming and removing the account's devices is
 an account action (ADR-100): any app signed in to the account (desktop, phone or browser) may do it
 with its own session, whatever its scopes; a daemon still needs `admin` over the device. Removing a
 computer's daemon also removes the desktop app that signed it in (`devices.host_machine_id`,
@@ -556,7 +557,8 @@ Devices signed in to one account reach that account's computers with no
 pairing at all (ADR-097). The relay links every signed-in phone, desktop app
 and browser to every computer of the account whose daemon says it admits them
 (the `account_links` relay hello feature; `machine_devices.origin = 'account'`,
-scopes `view`, `approve`, `terminal`, `files`, never `admin`), and drops those
+every scope; migration `0025_account_links_full_access.sql` adds `admin` to
+older links), and drops those
 links when the device signs out, is revoked or its last session expires (the
 retention sweep removes them, and an expired session's links are ignored even
 before it runs). Each link the relay sends a daemon says when it lapses (the

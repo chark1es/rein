@@ -885,12 +885,12 @@ async fn short_code_pairing_grants_exactly_the_chosen_scopes() {
     let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
     let machine_id = daemon.device.machine_id.expect("daemon machine");
 
-    // An unpaired phone holds `view` alone: it can claim, not mint pairings.
-    // Its computer's daemon never said it admits account devices (ADR-097),
-    // so the account links nothing here.
+    // Nobody narrowed the phone yet, so it holds everything, like any other
+    // app of the account: the kind of device plays no part (ADR-289). A
+    // pairing that names no scopes grants everything too.
     assert_eq!(
         state.store.token_scopes(phone.device.id).await.unwrap(),
-        vec!["view".to_string()]
+        default_scopes()
     );
     let (status, body) = send(
         &state,
@@ -902,8 +902,11 @@ async fn short_code_pairing_grants_exactly_the_chosen_scopes() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "scope_required");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["pairing"]["scopes"],
+        serde_json::json!(default_scopes())
+    );
 
     // The daemon mints a pairing that grants `approve` (and the implied view).
     let (status, created) = send(
@@ -1223,7 +1226,23 @@ async fn admin_on_one_machine_does_not_mint_pairings_for_another() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let alpha_pairing = body["pairing"]["id"].as_str().unwrap().to_string();
 
-    // ...but not for beta, where it holds `view` only.
+    // ...but only with what it holds there itself (ADR-289): it was paired
+    // with `admin` and the implied `view`, so neither `terminal` nor the full
+    // default is its to give.
+    for refused in [
+        serde_json::json!({"machine_id": alpha_id.to_string(), "scopes": ["terminal"]}),
+        serde_json::json!({"machine_id": alpha_id.to_string()}),
+    ] {
+        let (status, body) = send(
+            &state,
+            request(Method::POST, "/v1/pairings", Some(&phone), Some(refused)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "scope_required");
+    }
+
+    // And nothing for beta, where it holds `view` only.
     let (status, body) = send(
         &state,
         request(
@@ -7548,7 +7567,7 @@ async fn link_row(
 }
 
 fn default_scopes() -> Vec<String> {
-    ["view", "approve", "terminal", "files"]
+    ["view", "approve", "terminal", "files", "admin"]
         .map(ToOwned::to_owned)
         .to_vec()
 }
@@ -7709,8 +7728,8 @@ async fn signed_in_devices_are_linked_once_their_computer_says_it_admits_them() 
     assert!(linked_machines(&state, &phone).await.is_empty());
 
     // A current daemon connects and says hello: the account's signed-in
-    // clients are linked with the default scopes, never `admin`, and the
-    // daemon gets them, vouched for, in a fresh snapshot.
+    // clients are linked with every scope (ADR-289), and the daemon gets
+    // them, vouched for, in a fresh snapshot.
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (base, _server) = serve_relay(&state, async {
         let _ = stopped.await;
@@ -7720,7 +7739,7 @@ async fn signed_in_devices_are_linked_once_their_computer_says_it_admits_them() 
     let devices = snapshot_where(&mut socket, |devices| devices.len() == 2).await;
     for device in &devices {
         assert!(device.account_trusted, "{device:?}");
-        assert!(!device.scopes.contains(&rein_protocol::PairScope::Admin));
+        assert_eq!(device.scopes, rein_protocol::PairScope::ALL.to_vec());
     }
     for client in [&phone, &desktop] {
         assert!(lists(&devices, client));
@@ -7969,9 +7988,8 @@ async fn account_links_never_take_admin_or_touch_a_pairings_scopes() {
     let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
     let desktop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
 
-    // The phone's account link carries the default scopes: it can work on
-    // the computer but not mint pairings (removing devices is an account action,
-    // ADR-100).
+    // The phone's account link carries every scope, so it can add another
+    // device too (ADR-289).
     assert_eq!(
         state.store.token_scopes(phone.device.id).await.unwrap(),
         default_scopes()
@@ -7986,10 +8004,9 @@ async fn account_links_never_take_admin_or_touch_a_pairings_scopes() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["code"], "scope_required");
+    assert_eq!(status, StatusCode::OK, "{body}");
 
-    // The owner's desktop keeps `admin`: an account link adds, never lowers.
+    // So does the owner's desktop.
     assert!(
         state
             .store
@@ -8778,9 +8795,20 @@ async fn an_app_signed_in_to_the_account_removes_its_devices() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
 
-    // The phone holds no `admin` anywhere (an unpaired phone, plus account
-    // links that never carry it), yet renaming and removing the account's
-    // devices are account actions it may take.
+    // The phone was paired with this computer for viewing only, so it holds no
+    // `admin` anywhere, yet renaming and removing the account's devices are
+    // account actions it may take.
+    sqlx::query(
+        "INSERT INTO machine_devices (machine_id, device_id, scopes, origin)
+         VALUES ($1, $2, '{view}', 'pairing')
+         ON CONFLICT (machine_id, device_id)
+         DO UPDATE SET scopes = EXCLUDED.scopes, origin = EXCLUDED.origin",
+    )
+    .bind(Uuid::parse_str(&machine_id).unwrap())
+    .bind(phone.device.id)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
     assert!(
         !state
             .store
@@ -9142,6 +9170,50 @@ async fn names_people_gave_before_the_upgrade_survive_and_made_up_ones_are_repla
     );
     let listed = listed_device(&state, &renamed, &plain_pc.device.id.to_string()).await;
     assert_eq!(listed["name"], "garage-host", "{listed}");
+}
+
+/// Migration 0025: the links an older relay wrote for the account's devices
+/// take the full default; what the owner chose for a pairing stays (ADR-289).
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn the_upgrade_raises_account_links_and_leaves_pairings_alone() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let daemon =
+        actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("older"), &subject).await;
+    let machine_id = daemon.device.machine_id.expect("a daemon has a machine");
+    let linked = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let paired = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let older: Vec<String> = ["view", "approve", "terminal", "files"]
+        .map(ToOwned::to_owned)
+        .to_vec();
+    for (actor, origin) in [(&linked, "account"), (&paired, "pairing")] {
+        sqlx::query(
+            "INSERT INTO machine_devices (machine_id, device_id, scopes, origin)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(machine_id)
+        .bind(actor.device.id)
+        .bind(&older)
+        .bind(origin)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    }
+    sqlx::raw_sql(include_str!(
+        "../migrations/0025_account_links_full_access.sql"
+    ))
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        link_row(&state, machine_id, linked.device.id).await,
+        account_link()
+    );
+    assert_eq!(
+        link_row(&state, machine_id, paired.device.id).await,
+        Some((older, "pairing".to_string()))
+    );
 }
 
 #[tokio::test]

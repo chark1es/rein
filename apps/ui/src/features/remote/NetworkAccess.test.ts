@@ -118,7 +118,7 @@ describe("network access settings", () => {
         scopes: ["view", "approve"],
         hostName: "atlas",
         now: Date.now(),
-        onToggleScope: () => undefined,
+        onChangeScopes: () => undefined,
         onNewCode: () => undefined,
         onCancel: () => undefined,
       }),

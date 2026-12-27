@@ -1467,7 +1467,8 @@ replace: boolean, } | { "type": "cancel_connect_sign_in" } | { "type": "set_netw
  */
 enabled: boolean, } | { "type": "create_direct_pairing", 
 /**
- * Scopes the new device is granted; `view` and `approve` when empty.
+ * Scopes the new device is granted; every scope when empty. The
+ * caller must hold each of them.
  */
 scopes: Array<PairScope>, 
 /**

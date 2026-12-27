@@ -811,8 +811,8 @@ impl DeviceRegistry {
     /// Records the device that just paired directly with the armed scopes.
     ///
     /// With nothing armed (an operator-provisioned `REIN_PAIRING_PSK`) the
-    /// device gets `view` and `approve`: the same safe default as a CLI direct
-    /// pairing without `--scope`. Wider authority needs an explicit arm.
+    /// device gets `view` and `approve`: nothing says which scopes were meant
+    /// for it. Wider authority needs an explicit arm.
     pub fn complete_direct(&self, key: [u8; KEY_LEN]) -> Result<(), PersistError> {
         let scopes = self
             .pending_direct
@@ -1656,8 +1656,9 @@ mod tests {
     fn removing_a_direct_pairing_leaves_the_account_grant() {
         let key = [10u8; KEY_LEN];
         let devices = DeviceRegistry::in_memory();
+        let account = vec![PairScope::View, PairScope::Approve];
         devices
-            .insert_scoped("phone", key, PairScope::DEFAULT.to_vec())
+            .insert_scoped("phone", key, account.clone())
             .expect("persist");
         // Paired over the LAN afterwards, with admin for this computer.
         devices
@@ -1665,9 +1666,7 @@ mod tests {
             .expect("persist");
         assert_eq!(
             devices.scopes_for_key(&key),
-            Some(PairScope::normalize(
-                PairScope::DEFAULT.iter().copied().chain([PairScope::Admin])
-            ))
+            Some(vec![PairScope::View, PairScope::Approve, PairScope::Admin])
         );
         assert_eq!(devices.direct_devices().len(), 1);
 
@@ -1677,7 +1676,7 @@ mod tests {
         assert!(devices.direct_devices().is_empty());
         assert_eq!(
             devices.scopes_for_key(&key),
-            Some(PairScope::normalize(PairScope::DEFAULT.to_vec())),
+            Some(account),
             "the account grant is untouched"
         );
         assert_eq!(devices.key_for_device("phone"), Some(key));

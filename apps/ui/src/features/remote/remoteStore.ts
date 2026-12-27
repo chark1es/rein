@@ -705,6 +705,8 @@ export function initializeRemote(): void {
         browserDeviceName(ua, typeof navigator === "undefined" ? 0 : navigator.maxTouchPoints),
         deviceKind(),
       ),
+      // Signed in to the account and paired with nothing narrower.
+      scopes: [],
       platform: /iPhone|iPad|iPod/.test(ua) ? "ios" : /Android/.test(ua) ? "android" : "web",
     };
     remoteStore.setState({

@@ -880,7 +880,6 @@
     "scan": "在另一台设备上用 rein 应用扫描，或复制链接。",
     "generateNew": "生成新配对码以进行配对。",
     "oneDevice": "仅限一台设备、一次使用。<countdown>{{time}}</countdown> 后过期。",
-    "adminNote": "“管理员”权限允许该设备更改 {{host}} 上的主机、设备和此设置。",
     "thisComputerLower": "这台电脑",
     "deviceName": "设备 {{id}}",
     "connected": "已连接",
@@ -966,7 +965,13 @@
       "newCode": "新代码",
       "preparing": "正在准备代码…",
       "noCode": "还没有代码",
-      "generate": "生成配对码"
+      "generate": "生成配对码",
+      "permissions": "权限",
+      "permissionsHint": "限制已配对设备可以执行的操作。",
+      "readOnly": "只读",
+      "standard": "标准",
+      "terminalNote": "命令以那台电脑的用户身份运行，因此也能更改其中的文件",
+      "adminNote": "已配对的设备可以更改 {{host}} 的设置，并添加或移除其他设备。"
     },
     "includesApp": "包含 rein 应用",
     "approval": {

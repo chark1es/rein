@@ -248,10 +248,7 @@ describe("This computer is the desktop's own daemon, proven (ADR-142)", () => {
     });
     // The QR and its admin warning name the desktop's own host.
     await screen.findByLabelText("Direct pairing QR code for atlas");
-    await act(async () => {
-      fireEvent.click(screen.getByText("Manage hosts and devices"));
-    });
-    await screen.findByText(/on atlas\./);
+    await screen.findByText(/change settings on atlas/);
     expect(document.body.textContent).not.toContain("devbox");
     expect(front).not.toHaveBeenCalled();
     expect(own.request).toHaveBeenCalledWith({ type: "get_network_access" });

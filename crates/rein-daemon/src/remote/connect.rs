@@ -1354,7 +1354,7 @@ impl ConnectClient {
 
     /// Creates a pairing for this daemon's machine.
     ///
-    /// `scopes` of `None` takes connect's default (everything but `admin`).
+    /// `scopes` of `None` takes connect's default (every scope).
     pub async fn create_pairing(
         &self,
         scopes: Option<Vec<rein_protocol::PairScope>>,

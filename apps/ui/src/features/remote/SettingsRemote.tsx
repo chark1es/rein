@@ -49,13 +49,14 @@ import { machinesOverSsh, withoutSshTwins } from "./machineSync";
 import { NetworkAccessSettings, networkAccessVisible } from "./NetworkAccess";
 import { localClient } from "./networkAccessStore";
 import { useOwnDaemon } from "./ownDaemon";
-import { scopeLabel, scopeSub, scopesLabel } from "./pairingScopeLabels";
+import { PairPermissions } from "./PairPermissions";
+import { scopesLabel } from "./pairingScopeLabels";
 import {
   DEFAULT_PAIR_SCOPES,
   formatShortCode,
+  grantableScopes,
+  isPairScope,
   orderedScopes,
-  SCOPE_OPTIONS,
-  toggleScope,
 } from "./pairingScopes";
 import { QrCode } from "./QrCode";
 import { RelayLinkRow } from "./RelayLinkRow";
@@ -740,7 +741,21 @@ function PairDeviceGroup({ onClose }: { onClose: () => void }) {
       activeId ?? available.find((machine) => machine.id === local)?.id ?? available[0]?.id ?? "",
   );
   const [copied, setCopied] = useState(false);
-  const [scopes, setScopes] = useState<PairScope[]>(() => [...DEFAULT_PAIR_SCOPES]);
+  // This device hands out only what it holds itself, as the relay lists it.
+  // A string, so a refresh that changes nothing does not ask for a new code.
+  const held = useRemote((state) =>
+    (
+      state.devices.find((device) => device.id === state.device?.id)?.scopes ??
+      state.device?.scopes ??
+      []
+    ).join(","),
+  );
+  const grantable = useMemo(() => grantableScopes(held.split(",").filter(isPairScope)), [held]);
+  const [picked, setPicked] = useState<PairScope[]>(() => [...DEFAULT_PAIR_SCOPES]);
+  const scopes = useMemo(
+    () => picked.filter((scope) => grantable.includes(scope)),
+    [picked, grantable],
+  );
   const expiring = useRef(false);
 
   // A computer that joined the list since (this one, just signed in) is
@@ -882,33 +897,12 @@ function PairDeviceGroup({ onClose }: { onClose: () => void }) {
                   machine: pairingMachine?.name ?? t("devices.pairing.thisMachine"),
                 })}
               </div>
-              <div className="q-pair-scopes">
-                {SCOPE_OPTIONS.map((scope) => (
-                  <label key={scope.id} className="q-pair-scope">
-                    <input
-                      type="checkbox"
-                      className="sr-only"
-                      checked={scope.locked || scopes.includes(scope.id)}
-                      disabled={scope.locked}
-                      onChange={() => setScopes((current) => toggleScope(current, scope.id))}
-                    />
-                    <span
-                      className={`q-check${scope.locked || scopes.includes(scope.id) ? " on" : ""}`}
-                      aria-hidden
-                    >
-                      {scope.locked || scopes.includes(scope.id) ? (
-                        <CheckIcon className="q-icon s14" strokeWidth={2} />
-                      ) : null}
-                    </span>
-                    <span>
-                      <span className="font-medium">{scopeLabel(scope.id)}</span>
-                      {scopeSub(scope.id) ? (
-                        <span className="q-faint sub">{scopeSub(scope.id)}</span>
-                      ) : null}
-                    </span>
-                  </label>
-                ))}
-              </div>
+              <PairPermissions
+                scopes={scopes}
+                grantable={grantable}
+                host={pairingMachine?.name ?? t("devices.pairing.thisMachine")}
+                onChange={setPicked}
+              />
               <div className="flex gap-1.5 mt-3 flex-wrap">
                 <button
                   type="button"

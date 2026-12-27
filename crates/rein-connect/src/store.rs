@@ -2807,43 +2807,27 @@ impl Store {
     ///
     /// The device's pairing links decide the base, as before account links:
     /// a device paired with machines holds the union of the scopes on those
-    /// links. A device with no pairing link holds `view` alone when it is a
-    /// phone (it can only claim a pairing) and everything otherwise: the
-    /// account owner's desktop, browser and daemon are not scope-limited until
-    /// they are paired like a remote. The scopes of its account links
-    /// (ADR-097) are added to that base; they never take anything away.
+    /// links. A device with no pairing link holds everything, whatever kind it
+    /// is: the account owner's phone, desktop, browser and daemon are not
+    /// scope-limited until they are paired with fewer scopes (ADR-289). The
+    /// scopes of its account links (ADR-097) are added to that base; they
+    /// never take anything away.
     pub async fn device_scopes(&self, device_id: Uuid) -> Result<Vec<PairScope>> {
         device_scopes_in(&self.pool, device_id).await
-    }
-
-    /// Like [`Self::device_scopes`], reusing an already-loaded `device_kind`
-    /// so an unpaired device does not re-read `devices.kind`.
-    pub async fn device_scopes_for(
-        &self,
-        device_id: Uuid,
-        device_kind: &str,
-    ) -> Result<Vec<PairScope>> {
-        let rows: Vec<(Vec<String>, String)> =
-            sqlx::query_as("SELECT scopes, origin FROM machine_devices WHERE device_id = $1")
-                .bind(device_id)
-                .fetch_all(&self.pool)
-                .await?;
-        Ok(resolve_device_scopes(Some(device_kind), &rows))
     }
 
     /// Loads [`Self::device_scopes`] for many devices in one query.
     pub async fn device_scopes_batch(
         &self,
-        devices: &[(Uuid, &str)],
+        devices: &[Uuid],
     ) -> Result<std::collections::HashMap<Uuid, Vec<PairScope>>> {
         if devices.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
-        let ids: Vec<Uuid> = devices.iter().map(|(id, _)| *id).collect();
         let rows: Vec<(Uuid, Vec<String>, String)> = sqlx::query_as(
             "SELECT device_id, scopes, origin FROM machine_devices WHERE device_id = ANY($1)",
         )
-        .bind(&ids)
+        .bind(devices)
         .fetch_all(&self.pool)
         .await?;
         let mut by_device: std::collections::HashMap<Uuid, Vec<(Vec<String>, String)>> =
@@ -2855,21 +2839,11 @@ impl Store {
                 .push((scopes, origin));
         }
         let mut out = std::collections::HashMap::with_capacity(devices.len());
-        for &(device_id, kind) in devices {
+        for &device_id in devices {
             let links = by_device.get(&device_id).map(Vec::as_slice).unwrap_or(&[]);
-            out.insert(device_id, resolve_device_scopes(Some(kind), links));
+            out.insert(device_id, resolve_device_scopes(links));
         }
         Ok(out)
-    }
-
-    /// What a device with no pairing link holds: `view` for a phone, every
-    /// scope for the account owner's desktop, browser and daemon.
-    async fn unpaired_default(&self, device_id: Uuid) -> Result<Vec<PairScope>> {
-        let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM devices WHERE id = $1")
-            .bind(device_id)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(unpaired_default_for(kind.as_deref()))
     }
 
     /// [`Self::device_scopes`] spelled for a token claim.
@@ -2887,12 +2861,10 @@ impl Store {
     /// - A machine's own daemon holds every scope on its machine.
     /// - Otherwise the base is what the device held before account links: a
     ///   device paired only with *other* machines holds nothing here, and a
-    ///   device paired with no machine keeps the unpaired default (the account
-    ///   owner's desktop, browser and daemon are not scope-limited; an
-    ///   unpaired phone holds `view`).
+    ///   device paired with no machine holds every scope (the account owner's
+    ///   devices are not scope-limited, whatever their kind).
     /// - An account link (ADR-097) adds its scopes to that base. It never
-    ///   lowers it, so the owner's desktop keeps `admin` and can still revoke
-    ///   a lost phone.
+    ///   lowers it.
     pub async fn machine_scopes(
         &self,
         machine_id: Uuid,
@@ -2927,7 +2899,7 @@ impl Store {
         let mut scopes = if paired_elsewhere > 0 {
             Vec::new()
         } else {
-            self.unpaired_default(device_id).await?
+            PairScope::DEFAULT.to_vec()
         };
         if let Some((account, _)) = &link {
             scopes.extend(parse_scopes(account));
@@ -5490,24 +5462,14 @@ impl Store {
     }
 }
 
-fn unpaired_default_for(kind: Option<&str>) -> Vec<PairScope> {
-    match kind {
-        Some("mobile") => vec![PairScope::View],
-        _ => PairScope::ALL.to_vec(),
-    }
-}
-
-fn resolve_device_scopes(
-    device_kind: Option<&str>,
-    links: &[(Vec<String>, String)],
-) -> Vec<PairScope> {
+fn resolve_device_scopes(links: &[(Vec<String>, String)]) -> Vec<PairScope> {
     let paired: Vec<&Vec<String>> = links
         .iter()
         .filter(|(_, origin)| origin != "account")
         .map(|(scopes, _)| scopes)
         .collect();
     let mut scopes = if paired.is_empty() {
-        unpaired_default_for(device_kind)
+        PairScope::DEFAULT.to_vec()
     } else {
         paired.iter().flat_map(|row| parse_scopes(row)).collect()
     };
@@ -5524,21 +5486,12 @@ async fn device_scopes_in<'e, E>(executor: E, device_id: Uuid) -> Result<Vec<Pai
 where
     E: sqlx::Executor<'e, Database = Postgres>,
 {
-    let rows: Vec<(String, Option<Vec<String>>, Option<String>)> = sqlx::query_as(
-        "SELECT d.kind, md.scopes, md.origin
-         FROM devices d
-         LEFT JOIN machine_devices md ON md.device_id = d.id
-         WHERE d.id = $1",
-    )
-    .bind(device_id)
-    .fetch_all(executor)
-    .await?;
-    let kind = rows.first().map(|(kind, _, _)| kind.as_str());
-    let links: Vec<(Vec<String>, String)> = rows
-        .iter()
-        .filter_map(|(_, scopes, origin)| Some((scopes.clone()?, origin.clone()?)))
-        .collect();
-    Ok(resolve_device_scopes(kind, &links))
+    let links: Vec<(Vec<String>, String)> =
+        sqlx::query_as("SELECT scopes, origin FROM machine_devices WHERE device_id = $1")
+            .bind(device_id)
+            .fetch_all(executor)
+            .await?;
+    Ok(resolve_device_scopes(&links))
 }
 
 async fn token_scopes_in<'e, E>(executor: E, device_id: Uuid) -> Result<Vec<String>>
@@ -5967,8 +5920,8 @@ const ACCOUNT_LINK_ELIGIBLE: &str = "m.user_id = $1 AND m.account_links
     AND NOT EXISTS (SELECT 1 FROM device_approvals a JOIN devices dd ON dd.id = a.device_id
                     WHERE dd.machine_id = m.id AND dd.kind = 'daemon')";
 
-/// The scopes an account link carries (ADR-097): everything a person needs
-/// to work on the computer, never `admin`.
+/// The scopes an account link carries (ADR-097): the default grant, which is
+/// every scope (ADR-289). Migration 0025 raised the links written before that.
 fn account_link_scopes() -> Vec<String> {
     scope_strings(&PairScope::DEFAULT)
 }

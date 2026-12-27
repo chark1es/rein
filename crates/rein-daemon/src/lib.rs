@@ -863,14 +863,11 @@ async fn pair(
     Ok(())
 }
 
-/// The scopes a direct pairing grants: `view` and `approve` when none were
-/// requested, otherwise exactly the requested ones plus the always-held `view`.
-///
-/// A LAN/tailnet window is short but a QR can be photographed, so terminal,
-/// files and admin authority must be asked for explicitly.
+/// The scopes a direct pairing grants: every scope when none were requested,
+/// otherwise exactly the requested ones plus the always-held `view` (ADR-289).
 pub fn direct_scopes(requested: &[rein_protocol::PairScope]) -> Vec<rein_protocol::PairScope> {
     if requested.is_empty() {
-        rein_protocol::PairScope::MINIMAL.to_vec()
+        rein_protocol::PairScope::DEFAULT.to_vec()
     } else {
         rein_protocol::PairScope::normalize(requested.iter().copied())
     }
@@ -1174,12 +1171,8 @@ mod tests {
             super::direct_scopes(&[PairScope::Files]),
             vec![PairScope::View, PairScope::Files]
         );
-        // Without `--scope` the QR grants read and reply only; widening it
-        // needs an explicit `--scope`.
-        assert_eq!(
-            super::direct_scopes(&[]),
-            vec![PairScope::View, PairScope::Approve]
-        );
+        // Without `--scope` the QR grants everything; `--scope` narrows it.
+        assert_eq!(super::direct_scopes(&[]), PairScope::ALL.to_vec());
     }
 
     #[test]

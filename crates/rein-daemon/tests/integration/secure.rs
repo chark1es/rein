@@ -3248,6 +3248,54 @@ async fn network_settings_are_admin_only() {
     daemon.stop().await;
 }
 
+/// A device that may add others hands out only what it holds (ADR-289).
+#[tokio::test]
+async fn a_direct_pairing_never_grants_more_than_its_creator_holds() {
+    let creator = device_identity();
+    let key = creator.public().noise_public;
+    let service = Arc::new(secure(
+        SecureOptions::new(device_identity()).with_policy(PairingPolicy::new([key])),
+    ));
+    let devices = Arc::new(DeviceRegistry::in_memory());
+    devices
+        .insert_scoped("dev_admin", key, vec![PairScope::View, PairScope::Admin])
+        .expect("persist");
+    let daemon = boot_with(Arc::clone(&service), devices).await;
+    let mut client = SecureClient::connect(&daemon, creator, None).await;
+    client.hello().await;
+    client
+        .request(ClientRequest::SetNetworkAccess { enabled: true })
+        .await
+        .expect("enable network access");
+
+    // Naming no scopes asks for all of them, so it is refused too.
+    for scopes in [vec![PairScope::Terminal], Vec::new()] {
+        let denied = client
+            .request(ClientRequest::CreateDirectPairing {
+                scopes: scopes.clone(),
+                label: None,
+            })
+            .await
+            .expect_err("a scope the creator does not hold");
+        assert_eq!(denied.code, ProtoErrorCode::Forbidden, "{scopes:?}");
+        assert_eq!(service.psk(), None, "a refused offer arms nothing");
+    }
+
+    let ResponseBody::DirectPairingOffer { scopes, .. } = client
+        .request(ClientRequest::CreateDirectPairing {
+            scopes: vec![PairScope::Admin],
+            label: None,
+        })
+        .await
+        .expect("a scope it holds")
+    else {
+        panic!("unexpected pairing response");
+    };
+    assert_eq!(scopes, vec![PairScope::View, PairScope::Admin]);
+    client.close().await;
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn a_newer_direct_pairing_file_replaces_the_previous_offer() {
     // The CLI and the UI both drive `<data_dir>/direct-pairing.json`. A second

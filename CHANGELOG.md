@@ -287,6 +287,14 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **A device you pair gets full access unless you limit it,** as in T3 Code. This is the same for a
+  phone, desktop app or browser, however it is added: a code from Settings or `reind pair`, on the
+  network or through rein-connect, or signing in to your account. Before, a code from Settings gave
+  view and approve only, and your account's devices could never manage a computer. Choose **Read
+  only**, or turn single permissions off, when you create the code. A device can only pass on
+  permissions it has itself. Devices you paired earlier keep what they had; pair them again to change
+  it. Devices on your account get full access once your rein-connect relay is updated, so anyone who
+  gets into that account can now also change your computers' settings.
 - **Connecting shows as a small toast instead of a banner,** once it has taken 3 seconds. The desktop
   banner, or the phone's error toast, appears when reconnecting has not worked after 10 seconds.
 - **Message boxes stay quiet while you type.** Their edge no longer lights up; the caret shows the focus.

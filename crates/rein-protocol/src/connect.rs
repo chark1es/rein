@@ -1017,12 +1017,16 @@ impl PairScope {
         Self::Admin,
     ];
 
-    /// The set granted when a pairing request names none: everything but
-    /// `admin`.
-    pub const DEFAULT: [Self; 4] = [Self::View, Self::Approve, Self::Terminal, Self::Files];
+    /// The set a device gets when nobody narrows it: every scope (ADR-289).
+    ///
+    /// `terminal` and `approve` already run commands as the user the daemon
+    /// runs as, so holding `admin` back would not be a real boundary. A
+    /// device that should do less is paired with fewer scopes.
+    pub const DEFAULT: [Self; 5] = Self::ALL;
 
-    /// The least authority a pairing gets when it names no scopes: read and
-    /// reply. Terminal, files and admin need an explicit request.
+    /// What a direct pairing gets when the scopes chosen for it are unknown:
+    /// an operator's `REIN_PAIRING_PSK`, or a pairing file that records none.
+    /// An unknown grant is never read as the full one.
     pub const MINIMAL: [Self; 2] = [Self::View, Self::Approve];
 
     /// The database/wire spelling.
@@ -1937,7 +1941,8 @@ mod tests {
         // pairing can never grant one.
         assert_eq!(PairScope::parse("guest"), None);
         assert!(!PairScope::ALL.iter().any(|scope| scope.as_str() == "guest"));
-        assert!(!PairScope::DEFAULT.contains(&PairScope::Admin));
+        // Nobody narrowed it: everything, like T3 Code (ADR-289).
+        assert_eq!(PairScope::DEFAULT, PairScope::ALL);
     }
 
     #[test]

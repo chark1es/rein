@@ -26,8 +26,20 @@ export const SCOPE_OPTIONS: readonly ScopeOption[] = [
 
 const ALL_SCOPES: readonly PairScope[] = SCOPE_OPTIONS.map((option) => option.id);
 
-/** What the Settings checkboxes start as: view plus approve. */
-export const DEFAULT_PAIR_SCOPES: readonly PairScope[] = ["view", "approve"];
+/** What a pairing grants until the person limits it: everything (ADR-289). */
+export const DEFAULT_PAIR_SCOPES: readonly PairScope[] = ALL_SCOPES;
+
+/** The "Read only" choice. */
+export const READ_ONLY_PAIR_SCOPES: readonly PairScope[] = ["view"];
+
+/**
+ * The scopes a device holding `held` may give another one: a pairing never
+ * grants more than its creator has. The relay and the daemon check it again. A
+ * relay from before scopes lists none, which means all of them.
+ */
+export function grantableScopes(held: readonly PairScope[] | undefined): readonly PairScope[] {
+  return held && held.length > 0 ? orderedScopes(held) : ALL_SCOPES;
+}
 
 /** `view` first, the rest in the order the options are listed, no repeats. */
 export function orderedScopes(scopes: Iterable<PairScope>): PairScope[] {
