@@ -35,8 +35,8 @@ mod math;
 mod webhook;
 
 pub use math::{
-    CronExpr, MAX_INTERVAL_MINUTES, ScheduleError as ScheduleMathError, daemon_timezone, describe,
-    next_after, parse_timezone, resolve_timezone,
+    CronExpr, MAX_INTERVAL_MINUTES, ScheduleError as ScheduleMathError, daemon_timezone,
+    daemon_timezone_name, describe, next_after, parse_timezone, resolve_timezone,
 };
 pub use webhook::{
     MAX_RENDERED_PROMPT_BYTES, UNTRUSTED_NOTICE, WebhookRequest, placeholder_count, render_prompt,

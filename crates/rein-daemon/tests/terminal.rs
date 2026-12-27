@@ -517,9 +517,10 @@ fn report_stalls(watch: &StallWatch) {
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_interrupt_keeps_the_packaged_terminal_alive() {
-    // CI has seen this test's runtime blocked for six seconds during a hello.
-    // The daemon's log, the steps below and the stalls share one output, so
-    // the last lines before a stall name what ran.
+    // CI has seen this test's runtime blocked for six seconds during a hello,
+    // by the time zone lookup. Should anything else do that, the daemon's log,
+    // the steps below and the stalls share one output, so the last lines
+    // before a stall name what ran.
     let _ = tracing_subscriber::fmt()
         .with_env_filter("info,rein_daemon=trace,terminal=trace")
         .with_test_writer()
@@ -568,6 +569,10 @@ async fn windows_interrupt_keeps_the_packaged_terminal_alive() {
 
     step("start the daemon");
     let daemon = boot().await;
+    // The hello names it, and a fresh runner has taken over six seconds to
+    // load what Windows looks it up with: longer than a client here waits.
+    step("look up the time zone");
+    rein_daemon::schedules::daemon_timezone_name().await;
     step("first client");
     let host = host_id_for(&daemon).await;
     let cwd = tempfile::tempdir().unwrap();

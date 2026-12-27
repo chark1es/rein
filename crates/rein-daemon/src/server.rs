@@ -3084,6 +3084,8 @@ impl Connection {
                             "Update the client or the daemon so both speak the same protocol major",
                         ))
                     } else {
+                        // Before anything marks this connection ready: it waits.
+                        let daemon_timezone = crate::schedules::daemon_timezone_name().await;
                         self.hello_done = true;
                         self.ready.store(true, Ordering::Relaxed);
                         self.device = Some(device.clone());
@@ -3102,7 +3104,7 @@ impl Connection {
                                 .and_then(|remote| remote.machine_id()),
                             local_host: self.state.hosts.local_id(),
                             hosts: self.state.hosts.client_summaries(),
-                            daemon_timezone: crate::schedules::daemon_timezone().1,
+                            daemon_timezone,
                             thread_lifecycle: rein_protocol::THREAD_LIFECYCLE,
                             account_limits: true,
                             usage_prices: true,

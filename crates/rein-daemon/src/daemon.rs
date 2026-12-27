@@ -403,6 +403,12 @@ impl DaemonBuilder {
         // second process on the same directory must not adopt or clear what
         // the first one owns.
         let data_lock = DataDirLock::acquire(&self.config.data_dir)?;
+        // Every client's hello names the time zone, and the first look at it
+        // can take Windows seconds: start it now, beside the rest of the start.
+        #[cfg(windows)]
+        drop(tokio::task::spawn_blocking(
+            crate::schedules::daemon_timezone,
+        ));
         // Whatever a predecessor announced no longer answers (ADR-261).
         crate::serving::clear(&self.config.data_dir);
         // Agents a crashed predecessor left running end here, before any
