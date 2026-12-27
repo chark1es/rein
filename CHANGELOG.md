@@ -364,6 +364,8 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **The daemon encrypts and decrypts traffic with your other devices faster.** Since 2.6.0, released
+  builds did this about 11 times slower than they should, measured on x86-64 Linux.
 - **Back works on every phone screen.** Swipe from the left edge in the iPhone and iPad app. On Android,
   Back no longer reopens the screen you just left, leaves a pull request or issue for its list, and goes
   to the inbox instead of closing the app when an alert opened the thread. Screens that had no way back

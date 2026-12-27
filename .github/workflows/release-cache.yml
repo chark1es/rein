@@ -81,7 +81,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"
   CARGO_PROFILE_RELEASE_LTO: "off"
   # Desktop shell warm builds only need apps/ui/dist for tauri-build, not `tsc`.
   REIN_SKIP_TYPECHECK: "1"
@@ -205,6 +204,9 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.desktop) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      # As release.yml's `desktop` job sets it before restoring this entry.
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"
     steps:
       - name: Exclude build paths from Windows Defender and turn off short file names
         if: runner.os == 'Windows'

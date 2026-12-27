@@ -39,6 +39,7 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Idle connection pings | `crates/rein-transport/tests/multipath.rs` (`an_idle_session_pings_its_active_path_only_when_silent_and_standbys_rarely`, `traffic_on_the_active_path_replaces_its_pings`) | An idle minute pings the active LAN path more than once per 500 ms of silence or a standby more than once per 3 s, or a busy path is pinged beyond its 3 s RTT refresh (ADR-127). |
 | Idle connection wake-ups | `multipath.rs` (`a_caller_sleeping_until_the_next_deadline_wakes_rarely_when_idle`), `crates/rein-transport/src/server.rs` (`an_idle_path_sleeps_until_its_deadline_instead_of_ticking`) | A client driven by `next_deadline` wakes more than 200 times in an idle minute (a 25 ms tick is 2,400), or a daemon path task wakes more than twice in four idle seconds (it was 160). |
 | Failover with slow pings | `multipath.rs` (`failover_driven_by_deadlines_alone_stays_under_two_seconds`) | A LAN path that goes silent fails over in 2 s or more, or the promoted standby is failed for having been quiet between its pings. |
+| Release build profile | `crates/rein-transport/tests/release_speed.rs`, `packaging/scripts/stage-sidecar.sh`, `packaging/scripts/build-daemon-archives.sh` | `Cargo.toml` builds a third-party crate, or one the browser wasm contains, for size, or a daemon release is built with `CARGO_PROFILE_RELEASE_OPT_LEVEL` set. The speed itself is measured by hand, and has a floor only on x86-64 with AVX2: `CARGO_PROFILE_RELEASE_LTO=off cargo test --release -p rein-transport --test release_speed -- --ignored --nocapture`. |
 
 Run the bundle report after a build:
 
@@ -189,6 +190,12 @@ otherwise load it lazily (see below).
   the next file once nobody listens (cancelled, replaced, or its connection closed), skips files
   over 8 MB and stops reading a file at the result cap. File watches send one batch per ~100 ms
   per connection, each path once, at most 1,000 paths, with `rescan` when changes were lost.
+- **The daemon and relay build only rein's own crates for size.** `Cargo.toml` builds most of the
+  large ones at `opt-level = "s"` (not those the browser wasm contains), which keeps releases quick to
+  compile. Third-party crates are built at 3, though their generic code follows the crate that uses
+  it. While whole releases were built at "s", encrypting 65 KB records ran at 78 MB/s instead of about
+  850 on one x86-64 Linux machine. Other processors were not measured. The desktop and phone shells
+  do not contain that code and are still built at "s" throughout.
 - **Reads name their columns.** A store whose tables can gain a column (an upgrade's migration)
   never reads `SELECT *` or `RETURNING *`. SQLite re-prepares a statement whose table changed
   after its connection read the schema, and a `*` that grew then has more columns than sqlx

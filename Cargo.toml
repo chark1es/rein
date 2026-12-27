@@ -17,6 +17,39 @@ debug = "line-tables-only"
 opt-level = 1
 debug = false
 
+# Release builds compile rein's largest crates for size, which takes less time;
+# they are compiled again for every release. Never set "s" for third-party
+# crates: it made encrypting traffic between computers about 11 times slower on
+# x86-64. rein-transport and rein-protocol are left out as well, since a change
+# to their level changes the committed browser wasm (scripts/wasm.sh). A plain
+# `cargo build --release` uses this too, not only the release workflows.
+[profile.release.package.rein-connect]
+opt-level = "s"
+
+[profile.release.package.rein-core]
+opt-level = "s"
+
+[profile.release.package.rein-daemon]
+opt-level = "s"
+
+[profile.release.package.rein-forge]
+opt-level = "s"
+
+[profile.release.package.rein-harness]
+opt-level = "s"
+
+[profile.release.package.rein-mcp]
+opt-level = "s"
+
+[profile.release.package.rein-memory]
+opt-level = "s"
+
+[profile.release.package.rein-proxy]
+opt-level = "s"
+
+[profile.release.package.rein-skills]
+opt-level = "s"
+
 [workspace.package]
 version = "2.9.1"
 edition = "2024"
