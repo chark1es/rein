@@ -163,7 +163,10 @@ impl PeerSubagents {
                         // A subagent the followed child started itself is
                         // pushed as part of that child (nested in it).
                         let holder = watched.lock().await.by_child.get(&view.parent_thread_id).cloned();
-                        push_view(&manager, &origin, &mut watched.lock().await, &sender, view).await;
+                        {
+                            let mut watched = watched.lock().await;
+                            push_view(&manager, &origin, &mut watched, &sender, view).await;
+                        }
                         if let Some(holder) = holder {
                             push_current(&manager, &origin, &watched, &sender, &holder).await;
                         }
