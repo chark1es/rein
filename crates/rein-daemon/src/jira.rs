@@ -422,27 +422,17 @@ pub fn into_proto(error: ForgeServiceError) -> ProtoError {
     proto
 }
 
+/// A damaged file is moved aside and reads as empty, so it never keeps the
+/// daemon from starting (ADR-262).
 fn read_list<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(ForgeServiceError::Local(format!(
-            "read {}: {error}",
-            path.display()
-        ))),
-    }
+    crate::atomic_file::read_json(path)
+        .map(Option::unwrap_or_default)
+        .map_err(|error| ForgeServiceError::Local(format!("read {}: {error}", path.display())))
 }
 
 fn write_list<T: Serialize>(path: &Path, value: &[T]) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&temporary, path)?;
+    crate::atomic_file::write_atomic(path, &bytes)?;
     Ok(())
 }
 

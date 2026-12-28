@@ -717,3 +717,192 @@ async fn a_background_subagent_left_working_is_stopped_across_a_restart() {
         second.shutdown().await;
     }
 }
+
+/// Four agents work when the daemon stops. The first one takes a moment to
+/// save its conversation, and the others report a tool call meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_working_agent_is_marked_when_the_daemon_stops_them_one_by_one() {
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let host = HostId::new("host_test");
+    let (fake, injector) = running_fake(HarnessKind::ClaudeCode, true).with_event_injector();
+    let first = open_test_manager_with_journal(fake, host.clone(), Arc::clone(&journal)).await;
+    let mut workspaces = Vec::new();
+    let mut ids = Vec::new();
+    let mut sessions = Vec::new();
+    for index in 0..4 {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let mut events = first.subscribe();
+        let created = first
+            .create_thread(new_thread(
+                host.clone(),
+                workspace.path(),
+                &format!("job {index}"),
+            ))
+            .await
+            .expect("create");
+        wait_for_running_turn(&mut events).await;
+        let handle = first
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .expect("handle");
+        sessions.push(handle.lock().await.live_session().cloned().expect("live"));
+        ids.push(created.thread_id);
+        workspaces.push(workspace);
+    }
+    // A CLI that takes a second to end: its session stays busy meanwhile.
+    let mut busy = Vec::new();
+    for session in &sessions {
+        busy.push(session.lock().await);
+    }
+    let first = Arc::new(first);
+    let stopping = tokio::spawn({
+        let first = Arc::clone(&first);
+        async move { first.shutdown().await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for index in 0..4 {
+        injector.emit_to(
+            index,
+            HarnessEvent::Plan {
+                entries: Vec::new(),
+            },
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(busy);
+    stopping.await.expect("shutdown");
+    let mut marked = 0;
+    for id in &ids {
+        let meta = persisted_meta(&journal, id).await;
+        marked += usize::from(meta.restart.interrupted.is_some());
+    }
+    assert_eq!(
+        marked, 4,
+        "only {marked} of 4 working agents will be continued"
+    );
+}
+
+/// The person sends a message, the agent is still starting, the daemon stops.
+#[tokio::test]
+async fn a_message_sent_just_before_a_restart_still_reaches_the_agent() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let host = HostId::new("host_test");
+    let first = open_test_manager_with_journal(
+        finishing_fake(HarnessKind::ClaudeCode, true),
+        host.clone(),
+        Arc::clone(&journal),
+    )
+    .await;
+    let mut events = first.subscribe();
+    let created = first
+        .create_thread(new_thread(
+            host.clone(),
+            workspace.path(),
+            "build the parser",
+        ))
+        .await
+        .expect("create");
+    tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+        .await
+        .expect("first turn");
+    first.shutdown().await;
+    drop(first);
+
+    let (fake, gate) = finishing_fake(HarnessKind::ClaudeCode, true).with_start_gate();
+    let (fake, held) = fake.with_sent_prompts();
+    let second = open_test_manager_with_journal(fake, host.clone(), Arc::clone(&journal)).await;
+    second
+        .send_message(
+            &created.thread_id,
+            "now delete the old lexer".into(),
+            Vec::new(),
+        )
+        .await
+        .expect("send");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(held.get().is_empty(), "the agent has not seen it yet");
+    second.shutdown().await;
+    drop(second);
+    drop(gate);
+
+    let (fake, prompts) = finishing_fake(HarnessKind::ClaudeCode, true).with_sent_prompts();
+    let third = open_test_manager_with_journal(fake, host, Arc::clone(&journal)).await;
+    let mut events = third.subscribe();
+    assert_eq!(third.continue_restarted_threads().await, 1);
+    tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+        .await
+        .expect("continuation");
+    let sent = prompts.get();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].starts_with(RESTART_UNDELIVERED_PROMPT), "{sent:?}");
+    assert!(sent[0].contains("now delete the old lexer"), "{sent:?}");
+    third.shutdown().await;
+}
+
+/// The same for a message that waited in the queue: its turn had started, but
+/// no agent was given it, so a planned stop puts it back in the queue.
+#[tokio::test]
+async fn a_queued_message_no_agent_was_given_waits_again_after_a_stop() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.expect("journal"));
+    let host = HostId::new("host_test");
+    let (fake, injector) = running_fake(HarnessKind::ClaudeCode, true).with_event_injector();
+    let (fake, gate) = fake.with_start_gate_after(1);
+    let first = open_test_manager_with_journal(fake, host.clone(), Arc::clone(&journal)).await;
+    let mut events = first.subscribe();
+    let mut request = new_thread(host.clone(), workspace.path(), "build the parser");
+    request.runtime_mode = RuntimeMode::FullAccess;
+    let created = first.create_thread(request).await.expect("create");
+    wait_for_running_turn(&mut events).await;
+    // A lower mode needs a session of its own, whose start this test holds.
+    first
+        .send_message_at_most(
+            &created.thread_id,
+            "then the printer".into(),
+            Vec::new(),
+            Some(RuntimeMode::ApprovalRequired),
+        )
+        .await
+        .expect("queue");
+    injector.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: Usage::default(),
+    });
+    let handle = first
+        .inner
+        .handle(&created.thread_id)
+        .await
+        .expect("handle");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let record = handle.lock().await;
+            if record.meta.claimed.iter().any(|claim| {
+                claim.from_queue && claim.state == crate::journal::QueuedClaimState::Claimed
+            }) {
+                assert!(record.meta.queued.is_empty(), "it left the queue");
+                return;
+            }
+            drop(record);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the queued message's turn started");
+    first.shutdown().await;
+    let meta = persisted_meta(&journal, &created.thread_id).await;
+    let waiting: Vec<_> = meta
+        .queued
+        .iter()
+        .map(|message| {
+            (
+                message.message.text.as_str(),
+                message.message.delivery_unknown,
+            )
+        })
+        .collect();
+    assert_eq!(waiting, [("then the printer", false)]);
+    assert!(meta.claimed.is_empty());
+    drop(gate);
+}

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use rein_protocol::{TurnId, WorkGrant};
+use rein_protocol::{RuntimeMode, TurnId, WorkGrant};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -41,6 +41,9 @@ pub struct ToolAdmission {
     pub turn_id: Option<TurnId>,
     /// The outside grant that turn ran under, when one did.
     pub grant: Option<WorkGrant>,
+    /// The most that turn may do, when its sender held it below the thread's
+    /// own mode (a workflow step, a scheduled run).
+    pub ceiling: Option<RuntimeMode>,
 }
 
 /// Supplies the admission snapshot for one MCP request.

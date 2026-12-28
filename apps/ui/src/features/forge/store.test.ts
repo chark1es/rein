@@ -287,6 +287,36 @@ describe("patch parsing", () => {
     expect(rows[4]).toMatchObject({ oldLine: null, newLine: 3 });
   });
 
+  test("a deleted SQL comment is a line, not a file header", () => {
+    const rows = parsePatch(
+      [
+        "--- a/a.sql",
+        "+++ b/a.sql",
+        "@@ -10,4 +10,3 @@",
+        " select 1;",
+        "--- drop audit check",
+        "-delete from t;",
+        "+++ counter",
+        " select 2;",
+        "diff --git a/b.sql b/b.sql",
+        "--- a/b.sql",
+        "+++ b/b.sql",
+        "@@ -1 +1 @@",
+        "-x",
+      ].join("\n"),
+    );
+    expect(rows.map((row) => [row.kind, row.text, row.oldLine, row.newLine])).toEqual([
+      ["hunk", "@@ -10,4 +10,3 @@", null, null],
+      ["context", "select 1;", 10, 10],
+      ["del", "-- drop audit check", 11, null],
+      ["del", "delete from t;", 12, null],
+      ["add", "++ counter", null, 11],
+      ["context", "select 2;", 13, 12],
+      ["hunk", "@@ -1 +1 @@", null, null],
+      ["del", "x", 1, null],
+    ]);
+  });
+
   test("an absent patch is an empty list", () => {
     expect(parsePatch(null)).toEqual([]);
   });

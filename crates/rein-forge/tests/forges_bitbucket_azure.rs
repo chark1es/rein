@@ -1186,6 +1186,8 @@ async fn azure_server() -> MockServer {
 
     Mock::given(method("GET"))
         .and(path("/acme/_apis/connectionData"))
+        // Azure answers 400 without the preview flag.
+        .and(query_param("api-version", "7.1-preview.1"))
         .respond_with(ok(AZ_CONNECTION))
         .mount(&server)
         .await;
@@ -1654,6 +1656,8 @@ async fn azure_sends_a_basic_pat_with_an_empty_username() {
     let expected = base64::engine::general_purpose::STANDARD.encode(":pat-token");
     Mock::given(method("GET"))
         .and(path("/acme/_apis/connectionData"))
+        // Azure answers 400 without the preview flag.
+        .and(query_param("api-version", "7.1-preview.1"))
         .and(header("authorization", format!("Basic {expected}")))
         .respond_with(ok(AZ_CONNECTION))
         .expect(1)

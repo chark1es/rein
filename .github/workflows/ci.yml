@@ -449,6 +449,8 @@ jobs:
           tool: cargo-nextest@0.9.154
       # rein.json's tests run here too: Windows paths and cmd.exe quoting
       # (ADR-147) behave differently from every other platform.
+      # The attachment store's run here because Windows refuses to sync a file
+      # opened only to read.
       # Everything is one Cargo invocation, so features are unified once and
       # the daemon's library (for its integration test) compiles beside its
       # unit tests instead of after them. rein-port-forward's owner check (the
@@ -459,7 +461,7 @@ jobs:
           cargo nextest run --locked --profile ci
           -p rein-daemon -p rein-harness -p rein-port-forward -p rein-resources
           --lib --test terminal
-          -E '(package(rein-daemon) & kind(lib) & (test(terminal::session) | test(project_config::) | test(local_servers::) | test(workflows::shell))) | (package(rein-harness) & test(windows_cmd_shim)) | (package(rein-harness) & test(private_files)) | package(rein-port-forward) | (binary(terminal) & test(=windows_interrupt_keeps_the_packaged_terminal_alive))'
+          -E '(package(rein-daemon) & kind(lib) & (test(terminal::session) | test(project_config::) | test(local_servers::) | test(blobs::store) | test(workflows::shell))) | (package(rein-harness) & test(windows_cmd_shim)) | (package(rein-harness) & test(private_files)) | package(rein-port-forward) | (binary(terminal) & test(=windows_interrupt_keeps_the_packaged_terminal_alive))'
       - name: Measure nested job limits and verify Playwright workers
         if: ${{ !cancelled() }}
         shell: pwsh

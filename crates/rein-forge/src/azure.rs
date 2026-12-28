@@ -61,6 +61,8 @@ use crate::{Forge, ForgeViewer, PrPage};
 
 /// API version every request names.
 const API_VERSION: &str = "7.1";
+/// `connectionData` exists only as a preview: Azure answers 400 without the flag.
+const CONNECTION_API_VERSION: &str = "7.1-preview.1";
 /// Policy evaluations only exist on the preview version.
 const POLICY_API_VERSION: &str = "7.1-preview.1";
 /// File contents fetched at once for one diff page.
@@ -220,11 +222,18 @@ impl AzureDevOpsClient {
         })
     }
 
+    /// Who the token belongs to.
+    async fn connection_data(&self) -> Result<Value> {
+        self.http
+            .get_json(&with_query(
+                &format!("{}/_apis/connectionData", self.api),
+                &[("api-version", CONNECTION_API_VERSION.to_owned())],
+            ))
+            .await
+    }
+
     async fn identity_id(&self) -> Result<String> {
-        let value = self
-            .http
-            .get_json(&versioned(&format!("{}/_apis/connectionData", self.api)))
-            .await?;
+        let value = self.connection_data().await?;
         optional_text(&value["authenticatedUser"], "id")
             .ok_or_else(|| ForgeError::Parse("Azure DevOps returned no authenticated user".into()))
     }
@@ -520,10 +529,7 @@ impl Forge for AzureDevOpsClient {
     }
 
     async fn viewer(&self) -> Result<ForgeViewer> {
-        let value = self
-            .http
-            .get_json(&versioned(&format!("{}/_apis/connectionData", self.api)))
-            .await?;
+        let value = self.connection_data().await?;
         let user = &value["authenticatedUser"];
         let login = optional_text(user, "providerDisplayName")
             .or_else(|| optional_text(user, "customDisplayName"))

@@ -25,7 +25,17 @@ use crate::mcp_peers::{Peer, PeerDirectory};
 /// Source name under which connect reports peers.
 const SOURCE: &str = "connect";
 
+/// How long a failed read waits before the first retry, and at most.
+const RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(5);
+const RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Rebuilds the connect-sourced peers whenever the relay signals a change.
+///
+/// The list belongs to the session it was read with. After a sign-out, or a
+/// sign-in to another account that cannot be read yet, the old computers are
+/// forgotten rather than kept until a read succeeds. A read that fails while
+/// the session stands keeps the list and is tried again: it may be the one
+/// that says a computer was removed.
 pub async fn run_peer_sync(
     client: Arc<ConnectClient>,
     peers: Arc<PeerDirectory>,
@@ -35,11 +45,41 @@ pub async fn run_peer_sync(
 ) {
     // `notify_one` stores a permit, so the first pass runs immediately.
     devices.topology().notify_one();
+    let mut listed_for = devices.connect_owner();
+    let mut retry: Option<std::time::Duration> = None;
     loop {
-        devices.topology().notified().await;
-        match refresh(&client, &hosts, &names).await {
-            Ok(found) => peers.replace_source(SOURCE, found),
-            Err(error) => tracing::debug!(%error, "could not refresh peer daemons from connect"),
+        match retry {
+            Some(wait) => {
+                let _ = tokio::time::timeout(wait, devices.topology().notified()).await;
+            }
+            None => devices.topology().notified().await,
+        }
+        let owner = devices.connect_owner();
+        let read = refresh(&client, &hosts, &names).await;
+        if devices.connect_owner() != owner {
+            // The session changed under the read: it says nothing about the
+            // new one, whose change left a wake-up of its own.
+            retry = Some(RETRY_FIRST);
+            continue;
+        }
+        match read {
+            Ok(found) if owner.is_some() => {
+                peers.replace_source(SOURCE, found);
+                listed_for = owner;
+                retry = None;
+            }
+            Ok(_) | Err(_) if owner != listed_for => {
+                peers.replace_source(SOURCE, Vec::new());
+                retry = owner.is_some().then_some(RETRY_FIRST);
+                listed_for = owner;
+            }
+            Ok(_) => retry = None,
+            Err(error) => {
+                tracing::debug!(%error, "could not refresh peer daemons from connect");
+                retry = owner.is_some().then(|| {
+                    retry.map_or(RETRY_FIRST, |last| last.saturating_mul(2).min(RETRY_MAX))
+                });
+            }
         }
     }
 }
@@ -94,7 +134,11 @@ fn peers_from(
     }
     let mut peers = Vec::new();
     for device in &me.devices {
-        if device.kind != ConnectDeviceKind::Daemon || device.revoked_at.is_some() {
+        // A computer nobody approved yet is no peer (ADR-121).
+        if device.kind != ConnectDeviceKind::Daemon
+            || device.revoked_at.is_some()
+            || me.pending_approval.contains(&device.id)
+        {
             continue;
         }
         let Some(machine_id) = device.machine_id.clone() else {
@@ -324,6 +368,20 @@ mod tests {
             },
         ];
         machine
+    }
+
+    #[test]
+    fn a_computer_waiting_for_approval_is_not_a_peer() {
+        let mut me = me_with_daemons(&[("dev_a", "machine_a", 1), ("dev_b", "machine_b", 2)]);
+        let machines = [
+            machine("machine_a", true, &["192.168.1.9:7000"]),
+            machine("machine_b", true, &["192.168.1.10:7000"]),
+        ];
+        assert_eq!(peers_from(&me, &machines, None).len(), 2);
+        me.pending_approval = vec!["dev_b".into()];
+        let peers = peers_from(&me, &machines, None);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].device_id.as_deref(), Some("dev_a"));
     }
 
     #[test]

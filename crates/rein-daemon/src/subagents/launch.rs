@@ -557,6 +557,7 @@ mod tests {
                         client_id: "client".into(),
                         ceiling: Some(RuntimeMode::ApprovalRequired),
                     }),
+                    ceiling: None,
                 },
             )
             .await

@@ -155,6 +155,8 @@ pub fn follow_connect_owner(
     let devices = std::sync::Arc::clone(devices);
     client.observe_identity(std::sync::Arc::new(move |owner| {
         let before = devices.set_connect_owner(owner);
+        // The peer list follows the session too (`run_peer_sync`).
+        devices.topology().notify_one();
         if before.is_empty() {
             return;
         }
@@ -411,7 +413,7 @@ pub fn authorize_scope(
             "this device was paired without the `{}` permission",
             needed.as_str()
         ),
-        "Pair the device again and enable that permission in Settings → Devices",
+        "Remove the device in Settings → Devices, then pair it again with that permission",
     ))
 }
 

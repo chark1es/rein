@@ -10912,7 +10912,7 @@ answering, and a stop that must cancel the exact forward. The daemon's tests sig
 with a test minisign key and check that another key, a missing signature, a tampered archive and
 an unsigned build all refuse; the transport checks a loopback-only secret is refused over a
 remote link and kept armed; and an end-to-end test revokes a device's own key over its session,
-gets the answer, keeps another device's pairing, refuses the revoked key and pairs a fresh one.
+gets the answer, keeps another device's pairing, and lets the revoked key in only with a new code.
 The host-side upgrade runs against a fake host that answers each probe in turn: an active service
 that does not answer, a daemon that turns busy between the binary's move and the restart, a
 service on a custom bind and one that cannot be verified; and end to end, through `pair --ssh`'s
@@ -21846,7 +21846,8 @@ Rein keeps its five scopes and takes T3 Code's rules for them.
   pairing would carry, on that computer. The relay and the daemon both check, and Settings offers
   only what this device can give. Leaving the scopes out asks for all of them, so a narrower device
   is refused rather than given less than it asked for.
-- **Existing pairings keep their scopes.** Pair the device again to change them.
+- **Existing pairings keep their scopes.** Remove the device and pair it again to change them. A
+  removed key is refused, except while a one-time code is armed: then it may pair with that code.
 - **An unknown grant is not a full one.** An operator's `REIN_PAIRING_PSK`, and a pairing file that
   records no scopes, still give `view` and `approve`.
 

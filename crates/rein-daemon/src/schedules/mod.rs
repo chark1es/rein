@@ -1141,10 +1141,15 @@ impl ScheduleService {
 
     async fn take_slot(&self, key: String, limit: usize) -> Option<Instant> {
         let now = Instant::now();
-        let cutoff = now - Duration::from_secs(60);
+        // `None` within a minute of boot on Windows, whose clock starts there:
+        // no delivery can be older than that.
+        let cutoff = now.checked_sub(Duration::from_secs(60));
         let mut deliveries = self.inner.deliveries.lock().await;
         let entries = deliveries.entry(key).or_default();
-        while entries.front().is_some_and(|at| *at < cutoff) {
+        while entries
+            .front()
+            .is_some_and(|at| cutoff.is_some_and(|cutoff| *at < cutoff))
+        {
             entries.pop_front();
         }
         if entries.len() >= limit {

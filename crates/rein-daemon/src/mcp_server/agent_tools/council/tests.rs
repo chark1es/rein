@@ -67,7 +67,11 @@ async fn setup() -> Setup {
 async fn admission(setup: &Setup) -> ToolAdmission {
     let (turn_id, grant) = setup.provider.manager.tool_admission(&setup.caller).await;
     assert!(turn_id.is_some(), "the caller's turn is running");
-    ToolAdmission { turn_id, grant }
+    ToolAdmission {
+        turn_id,
+        grant,
+        ceiling: None,
+    }
 }
 
 async fn call(

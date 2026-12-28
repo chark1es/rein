@@ -643,12 +643,7 @@ impl SubagentManager {
         &self,
         request: rein_protocol::SpawnSubagentRequest,
     ) -> Result<SubagentView, SubagentError> {
-        let (turn_id, grant) = self
-            .inner
-            .threads
-            .tool_admission(&request.parent_thread)
-            .await;
-        let admission = rein_mcp::provider::ToolAdmission { turn_id, grant };
+        let admission = self.inner.threads.admission(&request.parent_thread).await;
         self.spawn_admitted(request, admission).await
     }
 
@@ -1307,7 +1302,11 @@ impl Inner {
         // The child inherits the calling turn's authority, and may be given
         // less of it, never more.
         let runtime_mode = launch::spawn_mode(
-            inherited_mode(parent.runtime_mode, admission.grant.as_ref()),
+            inherited_mode(
+                parent.runtime_mode,
+                admission.grant.as_ref(),
+                admission.ceiling,
+            ),
             &request.launch,
         )?;
         // Another computer runs the child itself and decides what it may run
@@ -1546,7 +1545,14 @@ impl Inner {
         let ceiling = if limited {
             Some(runtime_mode)
         } else {
-            grant.as_ref().and_then(|grant| grant.ceiling)
+            // The stricter of the two, when the turn has both.
+            match (
+                grant.as_ref().and_then(|grant| grant.ceiling),
+                admission.ceiling,
+            ) {
+                (Some(grant), Some(turn)) => Some(grant.clamped_to(turn)),
+                (grant, turn) => grant.or(turn),
+            }
         };
         let created = self
             .threads
@@ -2624,14 +2630,12 @@ impl Inner {
             && let Some(worktree) = &worktree
             && let Some(branch) = &view.branch
         {
-            // The work of a child stopped before any of its turns completed
-            // is not wanted. Any other checkout goes only once nothing in it
-            // can be lost, and its branch stays.
-            let discard = !answered
-                && matches!(
-                    state,
-                    SubagentState::Cancelled | SubagentState::BudgetExceeded
-                );
+            // The work of a child somebody stopped before any of its turns
+            // completed is not wanted. Any other checkout goes only once
+            // nothing in it can be lost, and its branch stays: also after a
+            // budget overrun, which nobody chose and which may cut off a child
+            // that committed everything but its last step.
+            let discard = !answered && state == SubagentState::Cancelled;
             let threads = Arc::clone(&self.threads);
             let folder = worktree.clone();
             let stopped = state != SubagentState::Completed;
@@ -2893,17 +2897,19 @@ pub(crate) fn latest_reply(events: impl IntoIterator<Item = Event>) -> String {
 }
 
 /// The mode a child runs in for one of its parent's turns: the parent
-/// thread's mode now, held to that turn's grant ceiling (ADR-157). Every run
+/// thread's mode now, held to that turn's grant ceiling (ADR-157) and to the
+/// limit its sender set, if any (a workflow step, a scheduled run). Every run
 /// takes it afresh, a follow-up's too, so a child never keeps a mode its
 /// parent no longer has.
 fn inherited_mode(
     parent_mode: rein_protocol::RuntimeMode,
     grant: Option<&rein_protocol::WorkGrant>,
+    ceiling: Option<rein_protocol::RuntimeMode>,
 ) -> rein_protocol::RuntimeMode {
-    match grant.and_then(|grant| grant.ceiling) {
-        Some(ceiling) => parent_mode.clamped_to(ceiling),
-        None => parent_mode,
-    }
+    [grant.and_then(|grant| grant.ceiling), ceiling]
+        .into_iter()
+        .flatten()
+        .fold(parent_mode, |mode, limit| mode.clamped_to(limit))
 }
 
 /// A new grant family for one run a peer computer vouched for (ADR-157).

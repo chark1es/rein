@@ -292,8 +292,8 @@ All notable changes to rein are recorded here. The format follows
   network or through rein-connect, or signing in to your account. Before, a code from Settings gave
   view and approve only, and your account's devices could never manage a computer. Choose **Read
   only**, or turn single permissions off, when you create the code. A device can only pass on
-  permissions it has itself. Devices you paired earlier keep what they had; pair them again to change
-  it. Devices on your account get full access once your rein-connect relay is updated, so anyone who
+  permissions it has itself. Devices you paired earlier keep what they had; to change it, remove the
+  device and pair it again. Devices on your account get full access once your rein-connect relay is updated, so anyone who
   gets into that account can now also change your computers' settings.
 - **New thread is a floating button on the phone,** at the bottom right of the inbox instead of the top.
 - **Connecting shows as a small toast instead of a banner,** once it has taken 3 seconds. The desktop
@@ -364,6 +364,33 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A message sent just before a restart reaches the agent.** If rein stopped or crashed while the agent
+  was still starting, the agent was only told to continue and never saw your message. A queued message
+  that was about to start goes back to the queue.
+- **Every working agent continues after a restart.** When several worked as rein stopped or updated, some
+  ended as failed and stayed that way.
+- **The approve and deny shortcuts answer only the request you see.** Pressing one twice, or holding it,
+  could answer the next request before it was on screen.
+- **Signing out also shuts out your other computers.** They could still reach this one directly, on the
+  same network, until it restarted. A computer that waits for approval is no longer let in this way either.
+- **Work a limited turn starts keeps its limit.** A subagent or scheduled task started by a workflow step
+  or scheduled run with a lower permission mode got the thread's own mode. Such a turn can no longer
+  watch a pull request, which would wake the thread in that mode.
+- **A subagent that runs out of time keeps its work.** In its first turn, its worktree and branch were
+  deleted, commits included. Cancel and Stop still delete them.
+- **A new thread offers an agent you just installed,** and the ones on a computer that took a while to
+  connect. It said "No harness detected" until rein restarted.
+- **A removed device can be paired again** with a new code. It was refused until rein restarted.
+- **A reply no longer shows part of its text twice** after you open its thread or the connection returns.
+- **A phone's own interface update waits for unsaved file edits** instead of losing them.
+- **Diffs show deleted lines that start with `-- `,** such as SQL and Lua comments, and number the lines
+  after them correctly, so a review comment lands on the right one.
+- **Azure DevOps accounts can be added.** Azure refused the request that checks the token.
+- **GitHub's review tools load without the `read:org` permission,** which rein's own sign-in does not ask
+  for. A requested team is then not listed.
+- **New attachments can be saved on Windows,** and rein no longer risks failing to start there within
+  30 seconds of a boot.
+- **A damaged Jira settings file no longer keeps rein from starting.**
 - **The daemon encrypts and decrypts traffic with your other devices faster.** Since 2.6.0, released
   builds did this about 11 times slower than they should, measured on x86-64 Linux.
 - **Back works on every phone screen.** Swipe from the left edge in the iPhone and iPad app. On Android,
