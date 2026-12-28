@@ -384,7 +384,7 @@ impl EventStore for SqliteEventStore {
         let mut events = Vec::with_capacity(rows.len());
         for (seq, event_json, recorded_at) in rows {
             let seq = seq as u64;
-            let event = serde_json::from_str(&event_json)?;
+            let event = ThreadEvent::from_stored(&event_json)?;
             let recorded_at = DateTime::parse_from_rfc3339(&recorded_at)
                 .map(|value| value.with_timezone(&Utc))
                 .map_err(|_| StoreError::InvalidTimestamp {
@@ -409,7 +409,7 @@ async fn insert_event(
     event: &ThreadEvent,
 ) -> Result<StoredEvent, StoreError> {
     let recorded_at = Utc::now();
-    let event_json = serde_json::to_string(event)?;
+    let event_json = event.to_stored()?;
     sqlx::query(
         "INSERT INTO thread_events (thread_id, seq, event_json, recorded_at) VALUES (?, ?, ?, ?)",
     )

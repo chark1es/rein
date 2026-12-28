@@ -247,6 +247,26 @@ function readInTime<T>(work: Promise<T>): Promise<T> {
   });
 }
 
+/** The save under way to each computer, by resource. */
+const underWay = new WeakMap<object, Map<MachineKey, Promise<unknown>>>();
+
+/**
+ * Runs `save` after the ones before it for the same resource and computer. A
+ * save writes the whole object back with its own field changed: two at once
+ * would both start from the same copy, and the later write would undo the
+ * earlier one.
+ */
+function inTurn<T>(store: object, key: MachineKey, save: () => Promise<T>): Promise<T> {
+  let saves = underWay.get(store);
+  if (!saves) {
+    saves = new Map();
+    underWay.set(store, saves);
+  }
+  const mine = (saves.get(key) ?? Promise.resolve()).then(save, save);
+  saves.set(key, mine);
+  return mine;
+}
+
 /**
  * Writes the change to each target, side by side, on top of each one's own
  * value. Answers whether every target that was written stored it; a computer
@@ -284,62 +304,66 @@ export async function saveScoped<T extends object>(
         failed.push({ computer, error: notReached() });
         return;
       }
-      try {
-        // Built on what the computer stores now, never on a copy read before
-        // another device changed it.
-        const base = resource.partial
-          ? (entryOf(store, computer.key).base ??
-            (await readInTime(resource.read(client, computer.key))))
-          : await readInTime(resource.read(client, computer.key));
-        if (
-          (field.policyKey &&
-            sliceFor(computer.key)?.managedPolicy?.locked_settings.includes(field.policyKey)) ||
-          (field.present && !field.present(base)) ||
-          (field.editable && !field.editable(base)) ||
-          (field.uses && !field.uses(base))
-        ) {
-          // Its daemon turns out not to have the field, or not to let this
-          // device change it: nothing is sent, and the page names it beside
-          // the field from this answer.
+      const save = async (): Promise<void> => {
+        try {
+          // Built on what the computer stores now, never on a copy read before
+          // another device changed it.
+          const base = resource.partial
+            ? (entryOf(store, computer.key).base ??
+              (await readInTime(resource.read(client, computer.key))))
+            : await readInTime(resource.read(client, computer.key));
+          if (
+            (field.policyKey &&
+              sliceFor(computer.key)?.managedPolicy?.locked_settings.includes(field.policyKey)) ||
+            (field.present && !field.present(base)) ||
+            (field.editable && !field.editable(base)) ||
+            (field.uses && !field.uses(base))
+          ) {
+            // Its daemon turns out not to have the field, or not to let this
+            // device change it: nothing is sent, and the page names it beside
+            // the field from this answer.
+            patchEntry(store, computer.key, (latest) => ({
+              base,
+              error: null,
+              source: client,
+              pending: latest.pending.filter((write) => write.id !== id),
+            }));
+            return;
+          }
+          const patch = patchFor(base, computer);
+          if (patch === null) {
+            // Not for this computer after all (it lacks what the change names).
+            patchEntry(store, computer.key, (latest) => ({
+              base,
+              source: client,
+              pending: latest.pending.filter((write) => write.id !== id),
+            }));
+            return;
+          }
+          // A link that dropped since the read would hold the write in the
+          // client's handshake wait (10 s) and send it after a reconnect; the
+          // computer is named not reached instead, with nothing sent.
+          if (!online(client)) throw NOT_REACHED;
+          const stored = await resource.write(client, { ...base, ...patch }, patch, computer.key);
           patchEntry(store, computer.key, (latest) => ({
-            base,
+            base: stored,
             error: null,
             source: client,
             pending: latest.pending.filter((write) => write.id !== id),
           }));
-          return;
-        }
-        const patch = patchFor(base, computer);
-        if (patch === null) {
-          // Not for this computer after all (it lacks what the change names).
+          resource.saved?.(computer.key, stored);
+        } catch (error) {
           patchEntry(store, computer.key, (latest) => ({
-            base,
-            source: client,
             pending: latest.pending.filter((write) => write.id !== id),
           }));
-          return;
+          failed.push({
+            computer,
+            error: error === NOT_REACHED ? notReached() : toProtoError(error),
+          });
         }
-        // A link that dropped since the read would hold the write in the
-        // client's handshake wait (10 s) and send it after a reconnect; the
-        // computer is named not reached instead, with nothing sent.
-        if (!online(client)) throw NOT_REACHED;
-        const stored = await resource.write(client, { ...base, ...patch }, patch, computer.key);
-        patchEntry(store, computer.key, (latest) => ({
-          base: stored,
-          error: null,
-          source: client,
-          pending: latest.pending.filter((write) => write.id !== id),
-        }));
-        resource.saved?.(computer.key, stored);
-      } catch (error) {
-        patchEntry(store, computer.key, (latest) => ({
-          pending: latest.pending.filter((write) => write.id !== id),
-        }));
-        failed.push({
-          computer,
-          error: error === NOT_REACHED ? notReached() : toProtoError(error),
-        });
-      }
+      };
+      // A resource that sends only the changed field cannot undo another.
+      await (resource.partial ? save() : inTurn(store, computer.key, save));
     }),
   );
   if (failed.length > 0) {

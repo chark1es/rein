@@ -518,6 +518,32 @@ impl KeychainOrFileVaultStore {
         &self.file
     }
 
+    /// Moves the file key into the keychain when an earlier start had none and
+    /// kept it beside the file: over SSH, say, before anybody logged in at the
+    /// desktop. Without it the held keys would read as malformed.
+    fn adopt_sibling(&self) -> Result<(), KeyStoreError> {
+        let FileKey::Keychain(account) = &self.key else {
+            return Ok(());
+        };
+        let beside = sibling(self.file.path());
+        if !self.file.exists() || !beside.exists() {
+            return Ok(());
+        }
+        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account).map_err(backend)?;
+        match entry.get_password() {
+            Err(keyring::Error::NoEntry) => {}
+            Ok(_) => return Ok(()),
+            Err(error) => return Err(backend(error)),
+        }
+        let Some(bytes) = rein_transport::keys::read_secret_file(&beside).map_err(backend)? else {
+            return Ok(());
+        };
+        let text = Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned());
+        // The copy beside the file stays: a later start may be without a
+        // keychain again.
+        entry.set_password(text.trim()).map_err(backend)
+    }
+
     /// The file key, made and kept when `create` and none exists. A read
     /// error is an error, never "no key": a later save would replace every
     /// held epoch (review round 1).
@@ -569,6 +595,7 @@ fn sibling(path: &Path) -> PathBuf {
 
 impl VaultKeyStore for KeychainOrFileVaultStore {
     fn load(&self) -> Result<StoredKeys, KeyStoreError> {
+        self.adopt_sibling()?;
         match self.file_key(false)? {
             Some(key) => self.file.load(&key),
             // A file sealed under a key nobody holds any more: an error, so
@@ -579,6 +606,7 @@ impl VaultKeyStore for KeychainOrFileVaultStore {
     }
 
     fn save(&self, keys: &StoredKeys) -> Result<(), KeyStoreError> {
+        self.adopt_sibling()?;
         let key = self
             .file_key(true)?
             .ok_or_else(|| KeyStoreError::Backend("no file key".into()))?;

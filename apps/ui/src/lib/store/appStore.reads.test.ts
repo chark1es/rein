@@ -128,6 +128,25 @@ describe("a read that overtakes live events", () => {
   });
 });
 
+describe("a message sent while the thread is being read", () => {
+  it("is still there when the read lands", async () => {
+    let land: (value: unknown) => void = () => undefined;
+    fake.holder.answer = (body) =>
+      body.type === "get_thread"
+        ? new Promise((resolve) => {
+            land = resolve;
+          })
+        : new Promise(() => undefined);
+    const reading = app.loadThread("t1");
+    void app.sendMessage("t1", "typed while loading");
+    const waiting = () => app.getState().logs.t1?.pending.map((message) => message.text);
+    expect(waiting()).toEqual(["typed while loading"]);
+    land(page([started, delta(2, "one ")]));
+    await reading;
+    expect(waiting()).toEqual(["typed while loading"]);
+  });
+});
+
 describe("the approve and deny shortcuts", () => {
   const sent: string[] = [];
   beforeEach(async () => {

@@ -242,6 +242,14 @@ impl JiraService {
         update: &ForgeIssueUpdate,
     ) -> Result<JiraIssue> {
         let (client, issue) = self.writable(projects, account_id, issue_id).await?;
+        if let Some(expect) = &update.expect {
+            let now = self.read_back(&client, &issue).await?;
+            crate::forge::refuse_newer(expect.changed(
+                &now.summary.title,
+                &now.description,
+                &now.summary.labels,
+            ))?;
+        }
         client.update_issue(&issue, update).await?;
         self.read_back(&client, &issue).await
     }

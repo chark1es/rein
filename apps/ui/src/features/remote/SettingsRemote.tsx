@@ -779,6 +779,12 @@ function PairDeviceGroup({ onClose }: { onClose: () => void }) {
     return () => window.clearTimeout(timer);
   }, [scopes, offeredScopes, pairing, machineId]);
 
+  // The code on hand grants something else than what is ticked: a new one is on
+  // its way, or could not be made. Showing it would hand out what the person
+  // just took away.
+  const stale = pairing !== null && offeredScopes !== orderedScopes(scopes).join(",");
+  const generating = useRemote((state) => state.busy?.kind === "generatingCode");
+
   const pairingExpired = pairing !== null && pairing.expiresAt <= now;
   const [codeCopied, setCodeCopied] = useState(false);
   const codeCopyTimer = useRef<number | null>(null);
@@ -851,47 +857,60 @@ function PairDeviceGroup({ onClose }: { onClose: () => void }) {
         {pairing ? (
           <div className="q-pair-panel">
             <div className="q-qr">
-              <QrCode
-                value={pairing.qr}
-                label={t("devices.pairing.qrLabel", {
-                  machine: pairingMachine?.name ?? t("devices.pairing.thisMachine"),
-                })}
-                size={148}
-              />
+              {stale ? (
+                <div style={{ width: 148, height: 148 }} aria-hidden />
+              ) : (
+                <QrCode
+                  value={pairing.qr}
+                  label={t("devices.pairing.qrLabel", {
+                    machine: pairingMachine?.name ?? t("devices.pairing.thisMachine"),
+                  })}
+                  size={148}
+                />
+              )}
             </div>
             <div className="flex-1 min-w-0">
               <div className="q-muted text-xs">{t("devices.pairing.scan")}</div>
-              <Tip label={codeCopied ? t("common:copied") : t("common:copy")}>
-                <button
-                  type="button"
-                  className="q-code-big -mx-1 mt-1 mb-0.5 inline-flex items-center gap-2 rounded-sm px-1 text-left transition-colors hover:bg-hover"
-                  onClick={() => {
-                    const formatted = formatShortCode(pairing.shortCode);
-                    void navigator.clipboard?.writeText(formatted).then(() => {
-                      setCodeCopied(true);
-                      if (codeCopyTimer.current !== null) {
-                        window.clearTimeout(codeCopyTimer.current);
-                      }
-                      codeCopyTimer.current = window.setTimeout(() => setCodeCopied(false), 1_500);
-                    });
-                  }}
-                >
-                  <span>{formatShortCode(pairing.shortCode)}</span>
-                  {codeCopied ? (
-                    <CheckIcon
-                      className="q-icon s14 text-muted-foreground"
-                      strokeWidth={2}
-                      aria-hidden
-                    />
-                  ) : (
-                    <CopyIcon
-                      className="q-icon s14 text-muted-foreground"
-                      strokeWidth={1.5}
-                      aria-hidden
-                    />
-                  )}
-                </button>
-              </Tip>
+              {stale ? (
+                <p className="q-muted m-0 mt-1 mb-0.5" role="status" data-pair-stale>
+                  {generating ? t("connect.busy.generatingCode") : t("devices.pairing.noCode")}
+                </p>
+              ) : (
+                <Tip label={codeCopied ? t("common:copied") : t("common:copy")}>
+                  <button
+                    type="button"
+                    className="q-code-big -mx-1 mt-1 mb-0.5 inline-flex items-center gap-2 rounded-sm px-1 text-left transition-colors hover:bg-hover"
+                    onClick={() => {
+                      const formatted = formatShortCode(pairing.shortCode);
+                      void navigator.clipboard?.writeText(formatted).then(() => {
+                        setCodeCopied(true);
+                        if (codeCopyTimer.current !== null) {
+                          window.clearTimeout(codeCopyTimer.current);
+                        }
+                        codeCopyTimer.current = window.setTimeout(
+                          () => setCodeCopied(false),
+                          1_500,
+                        );
+                      });
+                    }}
+                  >
+                    <span>{formatShortCode(pairing.shortCode)}</span>
+                    {codeCopied ? (
+                      <CheckIcon
+                        className="q-icon s14 text-muted-foreground"
+                        strokeWidth={2}
+                        aria-hidden
+                      />
+                    ) : (
+                      <CopyIcon
+                        className="q-icon s14 text-muted-foreground"
+                        strokeWidth={1.5}
+                        aria-hidden
+                      />
+                    )}
+                  </button>
+                </Tip>
+              )}
               <div className="q-faint" style={{ fontSize: 12, marginBottom: 14 }}>
                 {t("devices.pairing.worksOnce", {
                   machine: pairingMachine?.name ?? t("devices.pairing.thisMachine"),
@@ -907,6 +926,7 @@ function PairDeviceGroup({ onClose }: { onClose: () => void }) {
                 <button
                   type="button"
                   className="q-btn secondary"
+                  disabled={stale}
                   onClick={() => {
                     void navigator.clipboard?.writeText(pairing.qr).then(() => {
                       setCopied(true);

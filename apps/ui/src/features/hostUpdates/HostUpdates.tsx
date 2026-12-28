@@ -235,6 +235,7 @@ const RESTART_BLOCK_TEXT = {
   installs: "hostUpdate.harnessRun.restartInstalls",
   unknown: "hostUpdate.harnessRun.restartUnknown",
   turns: "hostUpdate.harnessRun.restartTurns",
+  terminals: "hostUpdate.harnessRun.restartTerminals",
 } as const;
 
 export function HarnessRunNotice() {

@@ -86,6 +86,8 @@ export function useIssueEdits({
   const draft = useFormDraft(parts);
   // Text brought back, or typed in another window, is not in here.
   const [typedHere, setTypedHere] = useState<Partial<Record<IssueField, string>>>({});
+  // What the tracker had when typing in a field began: the edit is made from it.
+  const [startedFrom, setStartedFrom] = useState<Partial<Record<IssueField, string>>>({});
   const [pane] = useState(() => ({}));
   const [savedElsewhere, setSavedElsewhere] = useState(0);
 
@@ -141,7 +143,19 @@ export function useIssueEdits({
       change = { ...change, ...asked };
       sent[field] = text;
     }
-    return Object.keys(sent).length > 0 ? { change, sent } : null;
+    if (Object.keys(sent).length === 0) return null;
+    // The tracker refuses the edit when somebody changed the field meanwhile,
+    // rather than have their words replaced. People are left out: a tracker
+    // names them in more than one way.
+    const from = (field: IssueField): string | null =>
+      sent[field] === undefined ? null : (startedFrom[field] ?? tracker?.[field] ?? null);
+    const labels = from("labels");
+    const expect = {
+      title: from("title"),
+      body: from("body"),
+      labels: labels === null ? null : nameList(labels),
+    };
+    return { change: { ...change, expect }, sent };
   };
 
   return {
@@ -150,6 +164,9 @@ export function useIssueEdits({
     type: (field: IssueField, text: string): void => {
       const before: string | undefined = draft.read()[field];
       draft.type({ [field]: text === tracker?.[field] ? undefined : text });
+      if (before === undefined && tracker !== null) {
+        setStartedFrom((current) => ({ ...current, [field]: tracker[field] }));
+      }
       // Text that waits for Save still does after a correction.
       if (before === undefined || before === typedHere[field]) {
         setTypedHere((current) => ({ ...current, [field]: text }));
@@ -182,6 +199,15 @@ export function useIssueEdits({
       const done = Object.keys(sent).filter((field) => now[field] === sent[field]);
       if (done.length > 0) draft.type(Object.fromEntries(done.map((field) => [field, undefined])));
       for (const listener of [...panes]) listener(place, pane);
+    },
+    /**
+     * The tracker had something newer, so nothing was saved. The issue is read
+     * again, and what was typed waits beside it for Save or Reset.
+     */
+    refused: (): void => {
+      setStartedFrom({});
+      setTypedHere({});
+      setSavedElsewhere((count) => count + 1);
     },
     /** Grows each time another pane saved this issue, which is then read again. */
     savedElsewhere,

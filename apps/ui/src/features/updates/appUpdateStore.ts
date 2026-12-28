@@ -39,6 +39,8 @@ export type AppUpdateView = {
    * resume (ADR-161); 0 when none, `null` when it could not say.
    */
   runningInstalls: number | null;
+  /** Terminals open on this computer when the question was asked. */
+  openTerminals: number;
   /**
    * "Update all" is updating other machines: this app's own restart waits
    * for it, because it would end the batch halfway (ADR-095).
@@ -53,6 +55,7 @@ const initialView: AppUpdateView = {
   confirming: false,
   runningCount: null,
   runningInstalls: null,
+  openTerminals: 0,
   restartHeld: false,
 };
 
@@ -236,12 +239,32 @@ export async function localRunningTurnCount(): Promise<number | null> {
   }
 }
 
+/**
+ * Terminals open on this computer, whose shell or command the restart ends. 0
+ * when the daemon does not say: the turns were counted by the same daemon, and
+ * an unknown there already asks.
+ */
+async function localOpenTerminalCount(): Promise<number> {
+  try {
+    const response = await getClient().request(
+      { type: "terminal_list", thread_id: null },
+      { timeoutMs: RUNNING_QUERY_TIMEOUT_MS },
+    );
+    if (response.type !== "terminals") return 0;
+    return response.terminals.filter((terminal) => terminal.alive).length;
+  } catch {
+    return 0;
+  }
+}
+
 /** Why this app's restart waits for the person (ADR-161). */
 export type RestartBlock =
   /** Turns run on this computer. */
   | "turns"
   /** Agent installs or updates run or wait on this computer. */
   | "installs"
+  /** Terminals are open on this computer (ADR-258). */
+  | "terminals"
   /** Neither could be ruled out: no answer, or a daemon too old to hold installs. */
   | "unknown";
 
@@ -387,9 +410,11 @@ async function restartIfFree(ask: boolean, valid: () => boolean): Promise<Restar
   }
   checkingRestart = true;
   let turns: number | null = null;
+  let terminals = 0;
   let hold: InstallHold | null = null;
   try {
     turns = await localRunningTurnCount();
+    if (turns !== null) terminals = await localOpenTerminalCount();
     // Taken whatever the turns are: with turns running it still counts the
     // installs, so the question can name both (and is given back below).
     if (bridge && !view.pending && !view.restartHeld && valid()) hold = await holdLocalInstalls();
@@ -403,16 +428,38 @@ async function restartIfFree(ask: boolean, valid: () => boolean): Promise<Restar
   }
   // A refusal that counts nothing is no answer.
   const installs = hold.held ? 0 : hold.running || null;
-  if (turns !== 0 || !hold.held) {
+  if (turns !== 0 || !hold.held || terminals > 0) {
     // Nothing restarts: installs may start again.
     release();
     const reason: RestartBlock =
-      turns === null ? "unknown" : turns > 0 ? "turns" : installs === null ? "unknown" : "installs";
-    if (ask) patch({ confirming: true, runningCount: turns, runningInstalls: installs });
+      turns === null
+        ? "unknown"
+        : turns > 0
+          ? "turns"
+          : installs === null
+            ? "unknown"
+            : installs > 0
+              ? "installs"
+              : "terminals";
+    if (ask) {
+      patch({
+        confirming: true,
+        runningCount: turns,
+        runningInstalls: installs,
+        openTerminals: terminals,
+      });
+    }
     return {
       kind: "blocked",
       reason,
-      count: reason === "installs" ? installs : reason === "turns" ? turns : null,
+      count:
+        reason === "installs"
+          ? installs
+          : reason === "turns"
+            ? turns
+            : reason === "terminals"
+              ? terminals
+              : null,
     };
   }
   // The shell may check and download a newer release before it stops reind:

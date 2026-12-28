@@ -168,6 +168,61 @@ fn a_restack_moves_every_layer_and_leaves_the_checkout_alone() {
     assert_eq!(again.heads, done.heads);
 }
 
+/// The push must not make this checkout look as if it had seen a colleague's
+/// commit: a later `--force-with-lease` from here would then delete it.
+#[test]
+fn a_restack_does_not_vouch_for_commits_this_checkout_never_fetched() {
+    let fixture = Fixture::two_layers();
+    git(&fixture.work, &["fetch", "-q", "origin"]);
+    let seen = git(&fixture.work, &["rev-parse", "refs/remotes/origin/b"]);
+    // A colleague pushes to `b` from elsewhere.
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let theirs = elsewhere.path().join("clone");
+    git(
+        elsewhere.path(),
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "b",
+            &fixture.bare.display().to_string(),
+            "clone",
+        ],
+    );
+    std::fs::write(theirs.join("theirs.txt"), "theirs\n").expect("write");
+    git(&theirs, &["add", "theirs.txt"]);
+    git(
+        &theirs,
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@rein.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "Theirs",
+        ],
+    );
+    git(&theirs, &["push", "-q", "origin", "b"]);
+    fixture.advance_main("main.txt", "new\n");
+
+    let done = fixture.restack(&fixture.plan(&["a", "b"])).unwrap();
+    assert_eq!(done.published, [Published::Moved, Published::Moved]);
+    assert_eq!(
+        git(&fixture.work, &["rev-parse", "refs/remotes/origin/b"]),
+        seen
+    );
+    let stale = Command::new("git")
+        .arg("-C")
+        .arg(&fixture.work)
+        .args(["push", "-q", "--force-with-lease", "origin", "b:b"])
+        .output()
+        .expect("run git");
+    assert!(!stale.status.success(), "the lease must not hold");
+    assert_eq!(fixture.subjects("main..b"), ["Add a", "Add b", "Theirs"]);
+}
+
 #[test]
 fn a_moved_branch_stops_the_restack_before_any_push() {
     let fixture = Fixture::two_layers();

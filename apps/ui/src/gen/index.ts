@@ -188,6 +188,7 @@ export type * from "./ForgeIssueCapabilities";
 export type * from "./ForgeIssueCloseReason";
 export type * from "./ForgeIssueComment";
 export type * from "./ForgeIssueCommentPage";
+export type * from "./ForgeIssueExpect";
 export type * from "./ForgeIssueFilter";
 export type * from "./ForgeIssueLinkedPr";
 export type * from "./ForgeIssuePerson";

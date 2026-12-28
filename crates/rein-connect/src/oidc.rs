@@ -219,8 +219,17 @@ struct UserInfoJson {
 pub struct OidcRegistry {
     config: Arc<Config>,
     http: reqwest::Client,
-    cache: Arc<RwLock<HashMap<String, Arc<ProviderRuntime>>>>,
+    /// Each provider as discovered, and when.
+    cache: Arc<RwLock<HashMap<String, DiscoveredProvider>>>,
 }
+
+/// A provider as discovered, and when.
+type DiscoveredProvider = (Arc<ProviderRuntime>, std::time::Instant);
+
+/// How long a provider's keys are used before they are read again. A provider
+/// that changed its signing key would otherwise refuse every new sign-in until
+/// the relay restarted.
+const PROVIDER_FRESH: Duration = Duration::from_secs(60 * 60);
 
 impl std::fmt::Debug for OidcRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -257,14 +266,25 @@ impl OidcRegistry {
                 )
             })?
             .clone();
-        if let Some(provider) = self.cache.read().await.get(id).cloned() {
-            return Ok(provider);
+        let cached = self.cache.read().await.get(id).cloned();
+        if let Some((provider, at)) = &cached
+            && at.elapsed() < PROVIDER_FRESH
+        {
+            return Ok(provider.clone());
         }
-        let provider = Arc::new(self.discover(config).await?);
-        self.cache
-            .write()
-            .await
-            .insert(id.to_string(), provider.clone());
+        let provider = match (self.discover(config).await, cached) {
+            (Ok(provider), _) => Arc::new(provider),
+            // What it last said still signs people in while it is away.
+            (Err(error), Some((provider, _))) => {
+                tracing::warn!(provider = id, %error, "could not refresh a sign-in provider's keys");
+                provider
+            }
+            (Err(error), None) => return Err(error),
+        };
+        self.cache.write().await.insert(
+            id.to_string(),
+            (provider.clone(), std::time::Instant::now()),
+        );
         Ok(provider)
     }
 

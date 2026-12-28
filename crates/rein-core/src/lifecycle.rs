@@ -1692,7 +1692,68 @@ pub enum ThreadEvent {
     },
 }
 
+/// What a stored event that 2.9.1 does not know is written as, so that it can
+/// still open the journal after a rollback. It ignores the extra field: an
+/// archived thread is settled there, and one marked unread is only visited.
+const ARCHIVED: &str = "archived";
+const UNARCHIVED: &str = "unarchived";
+const MARKED_UNREAD: &str = "marked_unread";
+
 impl ThreadEvent {
+    /// The event as the journal stores it. Read it with [`Self::from_stored`].
+    ///
+    /// 2.9.1 refuses to start over a single event type it does not know, so the
+    /// three added since are written as one it does, plus a field that says
+    /// what they are.
+    pub fn to_stored(&self) -> serde_json::Result<String> {
+        let (flag, stand_in) = match self {
+            Self::Archived { at } => (
+                ARCHIVED,
+                Self::Settled {
+                    settled_at: *at,
+                    auto: true,
+                    migrated: false,
+                    at: *at,
+                },
+            ),
+            Self::Unarchived { at } => (
+                UNARCHIVED,
+                Self::Unsettled {
+                    restore: false,
+                    restore_unsettled_at: None,
+                    at: *at,
+                },
+            ),
+            Self::MarkedUnread { at } => (MARKED_UNREAD, Self::Visited { at: *at }),
+            other => return serde_json::to_string(other),
+        };
+        let mut value = serde_json::to_value(&stand_in)?;
+        value[flag] = true.into();
+        serde_json::to_string(&value)
+    }
+
+    /// Reads what [`Self::to_stored`] wrote, and the plain form that builds
+    /// between 2.9.1 and it stored.
+    pub fn from_stored(json: &str) -> serde_json::Result<Self> {
+        let event: Self = serde_json::from_str(json)?;
+        // The flags are only ever on these, and nearly every event is another.
+        if !matches!(
+            event,
+            Self::Settled { .. } | Self::Unsettled { .. } | Self::Visited { .. }
+        ) {
+            return Ok(event);
+        }
+        let value: serde_json::Value = serde_json::from_str(json)?;
+        let is = |flag: &str| value[flag].as_bool() == Some(true);
+        let at = event.at();
+        Ok(match event {
+            Self::Settled { .. } if is(ARCHIVED) => Self::Archived { at },
+            Self::Unsettled { .. } if is(UNARCHIVED) => Self::Unarchived { at },
+            Self::Visited { .. } if is(MARKED_UNREAD) => Self::MarkedUnread { at },
+            other => other,
+        })
+    }
+
     /// The event's timestamp.
     pub fn at(&self) -> DateTime<Utc> {
         match self {
@@ -1805,4 +1866,40 @@ pub fn apply_all(state: ThreadState, events: &[ThreadEvent]) -> ThreadState {
 }
 
 #[cfg(test)]
-mod tests;
+mod stored_tests {
+    use super::*;
+
+    /// 2.9.1 opens a journal only when it knows every event type in it, and a
+    /// rollback is what somebody reaches for when an update goes wrong.
+    #[test]
+    fn events_newer_than_2_9_1_are_stored_as_ones_it_knows() {
+        let at = Utc::now();
+        for (event, known_as) in [
+            (ThreadEvent::Archived { at }, "settled"),
+            (ThreadEvent::Unarchived { at }, "unsettled"),
+            (ThreadEvent::MarkedUnread { at }, "visited"),
+        ] {
+            let stored = event.to_stored().expect("stored");
+            let value: serde_json::Value = serde_json::from_str(&stored).expect("json");
+            assert_eq!(value["type"], known_as);
+            assert_eq!(ThreadEvent::from_stored(&stored).expect("read"), event);
+            // What builds between 2.9.1 and this wrote still reads.
+            let plain = serde_json::to_string(&event).expect("plain");
+            assert_eq!(ThreadEvent::from_stored(&plain).expect("read"), event);
+        }
+        let settled = ThreadEvent::Settled {
+            settled_at: at,
+            auto: true,
+            migrated: false,
+            at,
+        };
+        for event in [
+            settled,
+            ThreadEvent::Visited { at },
+            ThreadEvent::TurnStarted { at },
+        ] {
+            let stored = event.to_stored().expect("stored");
+            assert_eq!(ThreadEvent::from_stored(&stored).expect("read"), event);
+        }
+    }
+}

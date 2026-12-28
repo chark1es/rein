@@ -5,8 +5,10 @@
 //! branch changes and no agent is disturbed. The only visible write is one
 //! push. It is atomic, and it carries for every branch the commit the forge
 //! must still have (`--force-with-lease`), so it either moves all of them from
-//! exactly what the person saw, or none. As after any push, git then notes the
-//! new commits in the checkout's remote-tracking branches.
+//! exactly what the person saw, or none. Git then notes the new commits in the
+//! checkout's remote-tracking branches, as after any push; they are put back.
+//! They say what this checkout has seen, and a later `--force-with-lease` from
+//! it would otherwise overwrite a colleague's commit nobody here fetched.
 //!
 //! This is the one place rein forces a push (ADR-281).
 
@@ -404,6 +406,21 @@ impl Git<'_> {
             .map_err(failed)
     }
 
+    /// Puts the remote-tracking branches back to what this checkout had seen
+    /// before the push. Each only from the commit the push wrote there, so a
+    /// fetch that ran meanwhile wins. Best effort: the push itself is done.
+    fn unsee(&self, seen: &[(String, Option<String>)], moves: &[(&Branch, &String)]) {
+        for ((tracking, before), (_, head)) in seen.iter().zip(moves) {
+            let undone = match before {
+                Some(before) => self.text(&["update-ref", tracking, before, head]),
+                None => self.text(&["update-ref", "-d", tracking, head]),
+            };
+            if let Err(error) = undone {
+                tracing::debug!(%error, tracking, "could not put a remote-tracking branch back");
+            }
+        }
+    }
+
     /// Moves every changed branch at once, then says what the remote has.
     fn publish(&self, plan: &Plan, heads: Vec<String>) -> Result<Restacked> {
         let moves: Vec<(&Branch, &String)> = plan
@@ -433,6 +450,18 @@ impl Git<'_> {
                 doubt: None,
             });
         }
+        let seen: Vec<(String, Option<String>)> = moves
+            .iter()
+            .map(|(branch, _)| {
+                let tracking = format!("refs/remotes/{}/{}", self.remote, branch.name);
+                let at = self
+                    .text(&["rev-parse", "--verify", "--quiet", &tracking])
+                    .ok()
+                    .map(|sha| sha.trim().to_owned())
+                    .filter(|sha| !sha.is_empty());
+                (tracking, at)
+            })
+            .collect();
         let args = push_args(self.remote, &moves);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         // Time to look at the branches again is kept back before the push, so
@@ -447,6 +476,7 @@ impl Git<'_> {
         // `Err` is a push nobody saw the end of.
         let answer = match git::run_network_once(self.dir, &args, limit) {
             Ok((status, _, _)) if status.success() => {
+                self.unsee(&seen, &moves);
                 let published = report(&|_, _| Published::Moved);
                 return Ok(Restacked {
                     heads,

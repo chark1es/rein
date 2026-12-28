@@ -156,9 +156,9 @@ pub trait Installer: Send + Sync {
     /// Puts the new binary in place.
     fn replace(&self, current: &Path, binary: &[u8]) -> anyhow::Result<()>;
 
-    /// Checks that the binary now at `current` starts and is `version`,
-    /// before a restart in place: nothing would bring the machine back from
-    /// one that does not ([`in_place::verify`]).
+    /// Checks that the binary now at `current` starts and is `version`, before
+    /// the restart: nothing would bring the machine back from one that does
+    /// not, and a service would only try it again ([`in_place::verify`]).
     fn verify(&self, current: &Path, version: &str) -> anyhow::Result<()> {
         in_place::verify(current, version)
     }
@@ -576,6 +576,21 @@ impl Backend for StandaloneBackend {
             // back, and this daemon keeps serving.
             // A stop that came meanwhile (the person, the unit) wins: nothing
             // more starts, and the install is undone before this returns.
+            //
+            // A service starts the new binary itself and would keep trying one
+            // that cannot run here, so it is run once for a service too.
+            if result.is_ok()
+                && mode == RestartMode::Service
+                && let Err(error) = installer.verify(&current, &prepared.version)
+            {
+                let error = error.context("the new reind did not start");
+                result = Err(match installer.rollback(&current) {
+                    Ok(()) => error.context("the previous version was put back"),
+                    Err(rollback) => error.context(format!(
+                        "the previous version could not be put back: {rollback:#}"
+                    )),
+                });
+            }
             if result.is_ok() && mode == RestartMode::InPlace {
                 let checked = installer
                     .verify(&current, &prepared.version)
@@ -803,6 +818,11 @@ mod tests {
 
         fn replace(&self, current: &Path, binary: &[u8]) -> anyhow::Result<()> {
             (self.replace)(current, binary)
+        }
+
+        /// There is no program to run in these tests.
+        fn verify(&self, _current: &Path, _version: &str) -> anyhow::Result<()> {
+            Ok(())
         }
     }
 
@@ -1205,8 +1225,56 @@ mod tests {
         }
     }
 
-    /// A service that restarts this daemon keeps the restart exit, with no
-    /// extra start of the new binary.
+    /// A new version that cannot run on this machine is undone, and the service
+    /// keeps the daemon it has.
+    #[tokio::test]
+    async fn a_service_never_restarts_into_a_binary_that_does_not_start() {
+        #[derive(Default)]
+        struct Broken(Arc<Mutex<Vec<&'static str>>>);
+        impl Installer for Broken {
+            fn begin(&self, _current: &Path) -> Result<Box<dyn Send>, Failure> {
+                Ok(Box::new(()))
+            }
+            fn replace(&self, _current: &Path, _binary: &[u8]) -> anyhow::Result<()> {
+                self.0.lock().unwrap().push("replace");
+                Ok(())
+            }
+            fn verify(&self, _current: &Path, _version: &str) -> anyhow::Result<()> {
+                self.0.lock().unwrap().push("verify");
+                anyhow::bail!("GLIBC_2.99 not found")
+            }
+            fn rollback(&self, _current: &Path) -> anyhow::Result<()> {
+                self.0.lock().unwrap().push("rollback");
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let restart = Arc::new(RestartSignal::default());
+        let backend = StandaloneBackend::new(
+            decide(true, Supervision::Started { restarts: true }),
+            Some(Arc::new(FakeReleases {
+                latest: newer(),
+                fail_download: false,
+                unsigned: false,
+            })),
+            dir.path().join("reind"),
+            dir.path(),
+            Arc::new(Broken(Arc::clone(&steps))),
+            Arc::clone(&restart),
+        );
+        backend.prepare("r1", quiet()).await;
+        let (failure, detail) = backend.commit("r1", quiet()).await.unwrap_err();
+        assert_eq!(failure, HostUpdateFailure::InstallFailed);
+        let detail = detail.unwrap();
+        assert!(detail.contains("GLIBC_2.99"), "{detail}");
+        assert!(detail.contains("was put back"), "{detail}");
+        assert_eq!(*steps.lock().unwrap(), ["replace", "verify", "rollback"]);
+        assert!(!restart.requested());
+        assert!(!dir.path().join(RECORD_FILE).exists());
+    }
+
+    /// A service that restarts this daemon keeps the restart exit.
     #[tokio::test]
     async fn a_service_restart_is_not_in_place() {
         let dir = tempfile::tempdir().unwrap();

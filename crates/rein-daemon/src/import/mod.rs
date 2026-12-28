@@ -671,6 +671,10 @@ impl ImportService {
                 ImportedSources::default()
             }
         };
+        let imported = ImportedSources {
+            owned: owned_keys(self.journal.as_ref()).await,
+            ..imported
+        };
         let registered: HashSet<PathBuf> = self
             .projects
             .list()
@@ -775,6 +779,7 @@ impl ImportService {
             progress: progress.clone(),
         });
         let service = ImportRunner {
+            journal: Arc::clone(&self.journal),
             projects: Arc::clone(&self.projects),
             threads: Arc::clone(&self.threads),
             host: self.host.clone(),
@@ -792,7 +797,19 @@ impl ImportService {
 }
 
 /// The work of one import run.
+/// The source keys of the conversations rein's threads run.
+async fn owned_keys(journal: &dyn Journal) -> HashSet<String> {
+    match journal.owned_sessions().await {
+        Ok(sessions) => session::owned_keys(sessions),
+        Err(error) => {
+            tracing::warn!(%error, "could not read which conversations rein runs");
+            HashSet::new()
+        }
+    }
+}
+
 struct ImportRunner {
+    journal: Arc<dyn Journal>,
     projects: Arc<ProjectService>,
     threads: Arc<ThreadManager>,
     host: HostId,
@@ -874,6 +891,14 @@ impl ImportRunner {
         let Some(request) = prepare(file, &self.host, &self.home).await? else {
             return Ok(Imported::Nothing);
         };
+        // The whole file can name another conversation than its head did, and
+        // a thread may have picked it up since the scan.
+        if owned_keys(self.journal.as_ref())
+            .await
+            .contains(&request.source_key)
+        {
+            return Ok(Imported::AlreadyClaimed);
+        }
         self.threads
             .import_thread(request)
             .await
@@ -1036,6 +1061,9 @@ pub(crate) struct ImportedSources {
     by_path: HashMap<String, Vec<String>>,
     /// The thread each claimed source became.
     threads: HashMap<String, ThreadId>,
+    /// The conversations rein's own threads run. Importing one would make a
+    /// second thread write to it.
+    owned: HashSet<String>,
 }
 
 impl ImportedSources {
@@ -1192,6 +1220,11 @@ fn scan_blocking(
                 continue;
             }
         };
+        // A conversation a rein thread runs already is not offered, and does not
+        // take a place from one that is.
+        if located.claim.is_none() && imported.owned.contains(&located.head_key) {
+            continue;
+        }
         let already_imported = located.claim.is_some();
         let Located {
             key,
@@ -2235,6 +2268,56 @@ mod tests {
         assert_eq!(
             parsed.messages.first().expect("first message").text,
             "read from the pipe"
+        );
+    }
+
+    /// rein's own agents save their conversations where a terminal's do.
+    /// Importing one would make a second thread write to it.
+    #[test]
+    fn a_conversation_a_thread_already_runs_is_not_offered() {
+        let home = tempfile::tempdir().expect("home");
+        let workspace = home.path().join("code").join("api");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let project = home.path().join(".claude/projects/-code-api");
+        std::fs::create_dir_all(&project).expect("project dir");
+        for session in ["mine", "terminal"] {
+            std::fs::write(
+                project.join(format!("{session}.jsonl")),
+                claude_transcript(&workspace, session, "fix the parser"),
+            )
+            .expect("transcript");
+        }
+        let offered = |sessions: Vec<(rein_protocol::HarnessKind, String)>| {
+            let imported = ImportedSources {
+                owned: session::owned_keys(sessions),
+                ..ImportedSources::default()
+            };
+            let outcome = scan_blocking(
+                home.path(),
+                &home.path().join(".claude"),
+                &home.path().join(".codex"),
+                &imported,
+                &HashSet::new(),
+            );
+            outcome
+                .scan
+                .projects
+                .iter()
+                .map(|p| p.importable)
+                .sum::<u32>()
+        };
+        assert_eq!(offered(Vec::new()), 2);
+        assert_eq!(
+            offered(vec![(
+                rein_protocol::HarnessKind::ClaudeCode,
+                "mine".into()
+            )]),
+            1
+        );
+        // The same id under another harness is another conversation.
+        assert_eq!(
+            offered(vec![(rein_protocol::HarnessKind::Codex, "mine".into())]),
+            2
         );
     }
 

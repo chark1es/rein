@@ -584,6 +584,11 @@ impl std::fmt::Debug for AgentAlertService {
     }
 }
 
+/// The many events of a turn at work, none of which an alert is made from.
+fn is_stream_detail(event: &Event) -> bool {
+    matches!(event, Event::MessageDelta { .. } | Event::ToolCall { .. })
+}
+
 impl AgentAlertService {
     /// Builds the service; call [`Self::start`] to observe events.
     pub fn new(
@@ -643,15 +648,33 @@ impl AgentAlertService {
         let service = Arc::clone(self);
         *slot = Some(tokio::spawn(async move {
             let mut events = manager.subscribe();
-            loop {
-                match events.recv().await {
-                    Ok(event) => service.observe(event).await,
-                    Err(broadcast::error::RecvError::Lagged(missed)) => {
-                        tracing::debug!(missed, "agent alert watcher skipped thread events");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return,
+            // Handling one event can wait for a thread's lock or the disk, and
+            // the channel holds only so many: an approval that fell out of it
+            // never reached a phone. So it is emptied here at once, and only
+            // what can matter waits its turn.
+            let (matters, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+            let handle = async {
+                while let Some(event) = waiting.recv().await {
+                    service.observe(event).await;
                 }
-            }
+            };
+            let sort = async move {
+                loop {
+                    match events.recv().await {
+                        Ok(event) if is_stream_detail(&event.event) => {}
+                        Ok(event) => {
+                            if matters.send(event).is_err() {
+                                return;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(missed)) => {
+                            tracing::warn!(missed, "agent alert watcher skipped thread events");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    }
+                }
+            };
+            tokio::join!(sort, handle);
         }));
     }
 

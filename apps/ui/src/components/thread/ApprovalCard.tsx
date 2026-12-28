@@ -80,7 +80,10 @@ function ApprovalCardBody({
   const hostName = place.host;
   const harness = place.harness;
   const hostOnline = hosts[summary?.host ?? ""]?.online ?? false;
-  const blocked = connection !== "online" || !hostOnline;
+  // A copy saved on this device leaves the command out. Until the thread is
+  // read, nobody can say what they would be approving.
+  const unread = log?.cached === true && first.prompt.trim() === "";
+  const blocked = connection !== "online" || !hostOnline || unread;
   const sending = status === "sending";
   const waiting = blocked || sending;
   // An answer that went out may have arrived: "Nothing runs until you do"
@@ -178,7 +181,7 @@ function ApprovalCardBody({
           >
             {t("approval.mayNotHaveSent")}
           </span>
-        ) : blocked ? (
+        ) : blocked && !unread ? (
           <span className="q-faint" style={{ fontSize: 12 }}>
             {t("approval.reconnect")}
           </span>

@@ -154,11 +154,13 @@ import {
   useStashes,
 } from "@/lib/promptStash";
 import { type PullRequestStart, samePullStart } from "@/lib/pullStart";
+import { settingsPath } from "@/lib/settings";
 import {
   clientFor,
   closeNewThread,
   getState,
   machineRef,
+  navigate,
   newStartId,
   pushToast,
   startIdsSupported,
@@ -2028,8 +2030,12 @@ export function NewThreadView() {
 
   // What T3 Code shows as banners: under the composer on a desktop, out of
   // the composer's way; over the controls on a phone.
+  // Nothing here can run a thread: say so where a phone shows it too, with the
+  // way on, instead of only on the button that stays off.
+  const nothingToRun = boundHost !== "" && noBuiltIn && !firstAgent && !harnessReady;
   const notes =
     !selectedHost ||
+    nothingToRun ||
     originError ||
     pull ||
     draftGroup ||
@@ -2041,6 +2047,26 @@ export function NewThreadView() {
     starting ? (
       <div className="q-draft-notes">
         {!selectedHost ? <p className="q-hero-hint">{t("newThread.pairHost")}</p> : null}
+        {nothingToRun ? (
+          <div
+            role="status"
+            className="flex flex-col gap-2 rounded-lg bg-warn-soft px-3 py-2.5 text-sm text-fg sm:flex-row sm:items-center"
+          >
+            <p className="m-0 min-w-0 flex-1">{t("newThread.installHarnessFirst")}</p>
+            <Button
+              size="sm"
+              onClick={() =>
+                navigate({
+                  kind: "placeholder",
+                  surface: "settings",
+                  path: settingsPath("harnesses"),
+                })
+              }
+            >
+              {t("newThread.setUpHarness")}
+            </Button>
+          </div>
+        ) : null}
         {originError ? (
           <div
             role="alert"

@@ -70,6 +70,7 @@
     "modeFallback": "この harness は「{{requested}}」に対応していません。このスレッドでは「{{actual}}」を使います。",
     "agentMode": "このエージェントは権限を自分で管理します。rein では「{{requested}}」の代わりに「{{actual}}」を使います。",
     "installHarnessFirst": "スレッドを開始するには harness をインストールしてください。",
+    "setUpHarness": "harness を設定",
     "harnesses": "Harness",
     "acpAgents": "エージェント",
     "agentFixedNoChat": "専用のフォルダーで動作するため、チャットは開始できません",

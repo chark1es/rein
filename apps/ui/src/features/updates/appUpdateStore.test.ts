@@ -206,11 +206,36 @@ describe("app update store", () => {
     expect(await requestAppRestart()).toEqual({ kind: "failed" });
     expect(active.install).toHaveBeenCalledWith("1.1.0");
     const types = daemon.request.mock.calls.map(([body]) => (body as { type: string }).type);
-    expect(types).toEqual(["list_threads", "hold_installs_for_restart", "release_install_hold"]);
+    expect(types).toEqual([
+      "list_threads",
+      "terminal_list",
+      "hold_installs_for_restart",
+      "release_install_hold",
+    ]);
     // The shell answered: the restart did not happen, so the same hold ends.
     expect(sent("release_install_hold")[0]?.hold_id).toBe(
       sent("hold_installs_for_restart")[0]?.hold_id,
     );
+  });
+
+  it("asks first while a terminal is open, whose command the restart would end", async () => {
+    const active = bridge();
+    connectAppUpdateBridgeForTests(active);
+    applyUpdateState(downloaded);
+    daemon.request.mockImplementation(async (body: { type: string }) => {
+      if (body.type === "terminal_list") {
+        return { type: "terminals", terminals: [{ alive: true }, { alive: false }] };
+      }
+      if (body.type === "hold_installs_for_restart") {
+        return { type: "install_hold", held: true, installs_running: 0 };
+      }
+      return body.type === "list_threads" ? { type: "threads", threads: [] } : { type: "ack" };
+    });
+    expect(await requestAppRestart()).toEqual({ kind: "blocked", reason: "terminals", count: 1 });
+    expect(getAppUpdateView()).toMatchObject({ confirming: true, openTerminals: 1 });
+    expect(active.install).not.toHaveBeenCalled();
+    // The installs were only held for the question.
+    expect(sent("release_install_hold")).toHaveLength(1);
   });
 
   /**

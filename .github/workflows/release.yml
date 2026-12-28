@@ -176,6 +176,14 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
           echo "version ${version}, prerelease ${prerelease}, publishing $([[ "${EVENT}" == "push" ]] && echo yes || echo 'no (dry run)')"
+      # The archives and the manifests are named after the tag, but the daemon and
+      # the apps say the version they were built with. A daemon that says another
+      # one looks to its own updater like an update that did not apply.
+      - name: The tag matches the versions in the tree
+        if: github.event_name == 'push'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: packaging/scripts/check-version.sh "${VERSION}"
       - name: Require the signing key when the updater key is configured
         env:
           REIN_UPDATER_PUBKEY: ${{ github.event_name == 'push' && (secrets.REIN_UPDATER_PUBKEY || secrets.H4RN_UPDATER_PUBKEY) || '' }}

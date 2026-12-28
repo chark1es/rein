@@ -2119,6 +2119,7 @@
       "stillRunning": "Agent work was still running on {{machines}} when Update all stopped waiting.",
       "restartWaiting": "This app's update is ready. Restart it once you've read this.",
       "hostFailed": "rein didn't update on {{machines}}; the table says why.",
+      "restartTerminals": "Terminals are open on this computer. Restart when you are done with them.",
       "restartInstalls": "An agent install is still running on this computer, and restarting stops it.",
       "restartUnknown": "rein couldn't tell what's running on this computer. Restarting stops any thread or agent install that is.",
       "restartTurns": "Threads are running on this computer. Restarting asks before it stops them.",

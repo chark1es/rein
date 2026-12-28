@@ -678,6 +678,18 @@ fn tool_failed(error: String) -> ProtoError {
     )
 }
 
+/// How long stopping the daemon waits for agents' device sessions to end.
+const SESSIONS_END_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Ends the `agent-device` sessions of `gone`, side by side.
+async fn end_all(gone: Vec<(ThreadId, Opened)>) {
+    futures::future::join_all(gone.iter().filter_map(|(_, open)| {
+        let launcher = open.launcher.as_ref()?;
+        Some(launcher.end_session())
+    }))
+    .await;
+}
+
 impl DeviceService {
     /// Opens the hub with the settings in `data_dir`.
     pub fn new(data_dir: &Path, env: ToolEnv, timing: Timing) -> Arc<Self> {
@@ -786,8 +798,12 @@ impl DeviceService {
             self.hang_up();
         }
         if !next.enabled || !next.agent_tools {
-            // The commands agents were given go with their access.
-            self.drop_opened(|_| true);
+            // The commands agents were given go with their access, and so do
+            // their sessions, which would keep other threads off the devices.
+            let gone = self.drop_opened(|_| true);
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(end_all(gone));
+            }
         }
         Ok((next, revision))
     }
@@ -1080,6 +1096,18 @@ impl DeviceService {
                 launcher.end_session().await;
             }
         });
+    }
+
+    /// Ends every agent's device session before the daemon stops, within
+    /// [`SESSIONS_END_WAIT`]: the next daemon knows nothing of them.
+    pub async fn shutdown(&self) {
+        let gone = self.drop_opened(|_| true);
+        if tokio::time::timeout(SESSIONS_END_WAIT, end_all(gone))
+            .await
+            .is_err()
+        {
+            tracing::warn!("some agents' device sessions did not end in time");
+        }
     }
 
     fn has_open(&self, thread: &ThreadId, which: impl Fn(&Opened) -> bool) -> bool {

@@ -525,7 +525,13 @@ impl DaemonBuilder {
                 self.config.blob_gc_grace(),
             )
             .await
-            .map_err(|error| anyhow::anyhow!("open attachment store: {error}"))?,
+            .map_err(|error| {
+                store_open_error(
+                    "The attachment store",
+                    self.config.blob_dir().join("meta.db"),
+                    &error,
+                )
+            })?,
         );
         crate::blobs::spawn_gc(&blobs, self.config.blob_gc_interval());
         let resolver: Arc<dyn AttachmentResolver> =
@@ -735,7 +741,9 @@ impl DaemonBuilder {
         let meter = Arc::new(
             rein_meter::MeterHub::open(self.config.meter_db_path())
                 .await
-                .map_err(|error| anyhow::anyhow!("open usage ledger: {error}"))?,
+                .map_err(|error| {
+                    store_open_error("The usage ledger", self.config.meter_db_path(), &error)
+                })?,
         );
         manager.set_meter(Arc::clone(&meter));
         manager.resync_meter_state().await;
@@ -1140,7 +1148,7 @@ impl DaemonBuilder {
                             store: "Memory (memory.db)",
                             version,
                         }),
-                        None => anyhow::anyhow!("open memory: {error}"),
+                        None => store_open_error("Memory", path.clone(), &error),
                     },
                 );
             }
@@ -1357,7 +1365,13 @@ impl DaemonBuilder {
                 Arc::new(crate::threads::SystemClock),
             )
             .await
-            .map_err(|error| anyhow::anyhow!("open workflows: {error}"))?,
+            .map_err(|error| {
+                store_open_error(
+                    "The workflow store",
+                    self.config.data_dir.join("workflows.db"),
+                    &error,
+                )
+            })?,
         );
         mcp.hub().register_provider(Arc::new(
             crate::mcp_server::AgentToolsProvider::new(
@@ -2400,6 +2414,9 @@ impl BoundDaemon {
         // Before the thread manager: a driver aborted here records nothing,
         // so its run resumes on the next start.
         state.workflows.shutdown().await;
+        // Agents' device sessions would outlive this process and keep other
+        // threads off the devices.
+        state.device_hub.shutdown().await;
         // Its profiles are written whole before the process goes.
         state.server_browser.shutdown().await;
         forge.shutdown();
@@ -3090,6 +3107,21 @@ pub(crate) fn journal_open_error(
         }),
         None if crate::data_compat::is_damaged(&error) => damaged_journal(path),
         None => anyhow::anyhow!("open event journal: {error}"),
+    }
+}
+
+/// Why another of the daemon's databases did not open. A damaged one is named
+/// with its file, as the journal is (ADR-263): starting again would not help.
+fn store_open_error(
+    store: &'static str,
+    path: std::path::PathBuf,
+    error: &dyn std::fmt::Display,
+) -> anyhow::Error {
+    let message = error.to_string();
+    if crate::data_compat::says_damaged(&message) {
+        anyhow::Error::new(crate::data_compat::DamagedData { store, path })
+    } else {
+        anyhow::anyhow!("open {store}: {message}")
     }
 }
 

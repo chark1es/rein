@@ -1,7 +1,6 @@
 import { ExternalLinkIcon, LinkIcon, MessageSquareIcon, UnlinkIcon } from "lucide-react";
 import { type ReactNode, useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ForgeMarkdown } from "@/components/thread/ForgeMarkdown";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
@@ -13,6 +12,7 @@ import type {
   JiraIssue,
   JiraIssueComment,
 } from "@/gen";
+import { toProtoError } from "@/lib/client/errors";
 import { formatList } from "@/lib/i18n";
 import type { FormDraft } from "@/lib/sideDrafts";
 import { getClient, pushToast } from "@/lib/store/appStore";
@@ -169,7 +169,13 @@ export function JiraIssueDetail({
   // A field shows what Jira saved, unless it holds an edit that was not sent.
   const update = (change: Partial<ForgeIssueUpdate>, sent: FormDraft) =>
     run(async () => {
-      setIssue(await api().update(row.accountId, row.id, change));
+      const updated = await api()
+        .update(row.accountId, row.id, change)
+        .catch((cause: unknown) => {
+          if (toProtoError(cause).code === "conflict") edits.refused();
+          throw cause;
+        });
+      setIssue(updated);
       edits.saved(sent);
       onChanged();
     });

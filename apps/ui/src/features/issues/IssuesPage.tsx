@@ -1,3 +1,4 @@
+import { toProtoError } from "@/lib/client/errors";
 import "./issues.css";
 import {
   CircleDotIcon,
@@ -1574,16 +1575,21 @@ function IssueDetail({
   const update = (change: Partial<ForgeIssueUpdate>, sent: FormDraft = {}) =>
     run(async () => {
       if (!repo) return;
-      const result = await api().updateForgeIssue(row.accountId, repo, number, {
-        title: null,
-        body: null,
-        state: null,
-        close_reason: null,
-        duplicate_issue_id: null,
-        labels: null,
-        assignees: null,
-        ...change,
-      });
+      const result = await api()
+        .updateForgeIssue(row.accountId, repo, number, {
+          title: null,
+          body: null,
+          state: null,
+          close_reason: null,
+          duplicate_issue_id: null,
+          labels: null,
+          assignees: null,
+          ...change,
+        })
+        .catch((cause: unknown) => {
+          if (toProtoError(cause).code === "conflict") edits.refused();
+          throw cause;
+        });
       setForge(result.issue);
       setReadOnly(result.readOnly);
       // A field shows what the tracker saved, unless it holds an edit this

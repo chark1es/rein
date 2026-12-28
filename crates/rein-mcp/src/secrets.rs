@@ -291,6 +291,40 @@ pub enum OpenSecretStore {
     Keychain(KeychainSecretStore),
     /// The encrypted file fallback was selected.
     File(EncryptedFileSecretStore),
+    /// The OS keychain, over values an earlier start without one kept in the
+    /// file.
+    KeychainOverFile(KeychainOverFile),
+}
+
+/// The keychain, reading what it lacks from the encrypted file. A daemon that
+/// once started without a keychain (over SSH, say) kept its values there.
+pub struct KeychainOverFile {
+    keychain: KeychainSecretStore,
+    file: EncryptedFileSecretStore,
+}
+
+impl SecretStore for KeychainOverFile {
+    fn put(&self, id: &str, value: &str) -> Result<(), SecretError> {
+        self.keychain.put(id, value)?;
+        // The older value must not come back once this one is deleted.
+        self.file.delete(id)
+    }
+
+    fn get(&self, id: &str) -> Result<Option<String>, SecretError> {
+        match self.keychain.get(id)? {
+            Some(value) => Ok(Some(value)),
+            None => self.file.get(id),
+        }
+    }
+
+    fn delete(&self, id: &str) -> Result<(), SecretError> {
+        self.keychain.delete(id)?;
+        self.file.delete(id)
+    }
+
+    fn backend(&self) -> &'static str {
+        self.keychain.backend()
+    }
 }
 
 impl OpenSecretStore {
@@ -300,9 +334,13 @@ impl OpenSecretStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, SecretError> {
         let path = path.into();
         if keyring::Entry::store_status().is_ok() {
-            Ok(Self::Keychain(
-                KeychainSecretStore::new("rein-mcp").with_legacy_service(LEGACY_KEYCHAIN_SERVICE),
-            ))
+            let keychain =
+                KeychainSecretStore::new("rein-mcp").with_legacy_service(LEGACY_KEYCHAIN_SERVICE);
+            if path.exists() {
+                let file = EncryptedFileSecretStore::open(path)?;
+                return Ok(Self::KeychainOverFile(KeychainOverFile { keychain, file }));
+            }
+            Ok(Self::Keychain(keychain))
         } else {
             Ok(Self::File(EncryptedFileSecretStore::open(path)?))
         }
@@ -313,6 +351,7 @@ impl OpenSecretStore {
         match self {
             Self::Keychain(store) => Box::new(store),
             Self::File(store) => Box::new(store),
+            Self::KeychainOverFile(store) => Box::new(store),
         }
     }
 }

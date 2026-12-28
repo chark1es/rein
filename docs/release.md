@@ -120,9 +120,11 @@ relies on them compiles from nothing.
 
 ## 2. Versioning and tagging
 
-1. Bump `version` in `Cargo.toml` (workspace), `apps/desktop/src-tauri/Cargo.toml`,
-   `apps/desktop/src-tauri/tauri.conf.json`, `apps/mobile/src-tauri/tauri.conf.json`
-   and the chart `version`/`appVersion` in `packaging/helm/rein-connect/Chart.yaml`.
+1. Bump the version in every file the last release commit changed
+   (`git show --stat <commit of the last chore(release)>`), refresh the lock files, and rebuild
+   the browser transport (`scripts/wasm.sh build`). `packaging/scripts/check-version.sh <version>`
+   checks the files whose version reaches a person or the updater; the release workflow runs it
+   for the tag before it builds or uploads anything.
 2. Add a `CHANGELOG.md` section for the version and update `deploy/.env.example`,
    `deploy/docker-compose.yml` and the Helm `image.tag` default only if the
    default image tag should move.
@@ -139,7 +141,12 @@ from `Cargo.toml`, so the two must still agree for the desktop bundles.
 
 ### Pre-release tags
 
-A tag with a semver pre-release suffix (`v1.2.1-rc.1`) is a safe end-to-end
+**To rehearse a release, use Run workflow, not a pre-release tag.** No pre-release tag has been
+published this way yet, and two steps are expected to fail: the Windows installer (MSI) takes only
+numeric pre-release parts, and the package manifests look for the version the bundles were built with.
+The phone builds may already have been uploaded to the stores' test tracks by then.
+
+A tag with a semver pre-release suffix (`v1.2.1-rc.1`) is meant as an end-to-end
 test of the real pipeline. It builds and signs everything a release does and
 publishes a GitHub **pre-release** that is never marked latest, so:
 

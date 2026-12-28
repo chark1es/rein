@@ -367,6 +367,20 @@ impl Inner {
         attempt: &ComputerMove,
         bytes: &[u8],
     ) -> Result<(), Failure> {
+        // One link for the whole transfer: between two chunks nothing waits for
+        // an answer, and an idle link closes, so each chunk would dial again.
+        self.followers.hold_for_workflow(&attempt.computer);
+        let sent = self.upload_chunks(id, attempt, bytes).await;
+        self.followers.release_from_workflow(&attempt.computer);
+        sent
+    }
+
+    async fn upload_chunks(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        attempt: &ComputerMove,
+        bytes: &[u8],
+    ) -> Result<(), Failure> {
         for (index, chunk) in bytes.chunks(CHUNK).enumerate() {
             let request = Request::Chunk {
                 id: attempt.id.clone(),

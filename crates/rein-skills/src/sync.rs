@@ -164,6 +164,14 @@ pub async fn build_entries(registry: &Registry, machine_id: &str) -> Result<Buil
             }
             (bundle.manifest.clone(), bundle.wire_files())
         };
+        if wire_size(&files) > MAX_ENTRY_BYTES {
+            built.blocked.push(BlockedSkill {
+                name: record.name.clone(),
+                message: "This skill is too large to sync".to_owned(),
+                hint: Some("A skill may hold about 10 MB of files to sync".to_owned()),
+            });
+            continue;
+        }
         let mut vector = SkillVersionVector::default();
         vector.clocks.insert(machine_id.to_owned(), record.revision);
         built.entries.push(SkillSyncEntry {
@@ -185,6 +193,51 @@ pub async fn build_entries(registry: &Registry, machine_id: &str) -> Result<Buil
         });
     }
     Ok(built)
+}
+
+/// The largest skill a sync sends, as its files are written in the request:
+/// rein-connect takes 16 MiB, everything around them included.
+const MAX_ENTRY_BYTES: usize = 14 * 1024 * 1024;
+
+/// The most one push carries, unless a single skill is larger. Everything went
+/// in one request, so past the relay's limit nothing synced at all.
+const MAX_PUSH_BYTES: usize = 4 * 1024 * 1024;
+
+fn wire_size(files: &[rein_protocol::SkillBundleFile]) -> usize {
+    files
+        .iter()
+        .map(|file| file.path.len() + file.content.len() + 64)
+        .sum()
+}
+
+/// The answer to a push that did not go out.
+fn nothing_pushed() -> SkillSyncPushResponse {
+    SkillSyncPushResponse {
+        accepted: Vec::new(),
+        rejected: Vec::new(),
+        conflicts: Vec::new(),
+        etag: None,
+        server_time: Utc::now(),
+        enablement: false,
+    }
+}
+
+/// Splits `entries` into pushes of at most [`MAX_PUSH_BYTES`], in order.
+fn batches(entries: &[SkillSyncEntry]) -> Vec<Vec<SkillSyncEntry>> {
+    let mut out: Vec<Vec<SkillSyncEntry>> = vec![Vec::new()];
+    let mut size = 0;
+    for entry in entries {
+        let own = wire_size(&entry.files) + 1024;
+        if size + own > MAX_PUSH_BYTES && !out.last().is_some_and(Vec::is_empty) {
+            out.push(Vec::new());
+            size = 0;
+        }
+        size += own;
+        if let Some(batch) = out.last_mut() {
+            batch.push(entry.clone());
+        }
+    }
+    out
 }
 
 /// When a sync pushes.
@@ -494,20 +547,28 @@ pub async fn exchange(
         }
     };
     let answer = if prepared.push {
-        let request = SkillSyncPush {
-            entries: prepared.entries.clone(),
-        };
-        go()?;
-        api.push(session, request, revision).await?
-    } else {
-        SkillSyncPushResponse {
-            accepted: Vec::new(),
-            rejected: Vec::new(),
-            conflicts: Vec::new(),
-            etag: None,
-            server_time: Utc::now(),
-            enablement: false,
+        let mut whole: Option<SkillSyncPushResponse> = None;
+        for entries in batches(&prepared.entries) {
+            go()?;
+            let answer = api
+                .push(session, SkillSyncPush { entries }, revision)
+                .await?;
+            whole = Some(match whole {
+                None => answer,
+                Some(mut whole) => {
+                    whole.accepted.extend(answer.accepted);
+                    whole.rejected.extend(answer.rejected);
+                    whole.conflicts.extend(answer.conflicts);
+                    whole.etag = answer.etag.or(whole.etag);
+                    whole.server_time = answer.server_time;
+                    whole.enablement &= answer.enablement;
+                    whole
+                }
+            });
         }
+        whole.unwrap_or_else(nothing_pushed)
+    } else {
+        nothing_pushed()
     };
     let pull = match go() {
         Ok(()) => {
@@ -956,6 +1017,55 @@ mod tests {
         ) -> Result<SkillSyncPullResponse, SkillError> {
             Ok(self.pull.lock().unwrap().clone())
         }
+    }
+
+    /// Everything used to go in one request, and past the relay's limit nothing
+    /// synced at all, in either direction.
+    #[test]
+    fn a_large_library_goes_in_several_pushes() {
+        let entry = |name: &str, bytes: usize| SkillSyncEntry {
+            skill_id: name.into(),
+            name: name.into(),
+            description: String::new(),
+            version: "v".into(),
+            manifest: rein_protocol::SkillManifest {
+                name: name.into(),
+                description: String::new(),
+                total_bytes: 0,
+                files: Vec::new(),
+            },
+            files: vec![rein_protocol::SkillBundleFile {
+                path: "SKILL.md".into(),
+                content: "x".repeat(bytes),
+            }],
+            vector: SkillVersionVector::default(),
+            updated_at: Utc::now(),
+            deleted: false,
+            expected_etag: None,
+            enabled: None,
+        };
+        let mb = 1024 * 1024;
+        let entries: Vec<_> = (0..10)
+            .map(|n| entry(&format!("s{n}"), 3 * mb / 2))
+            .collect();
+        let pushes = batches(&entries);
+        assert!(pushes.len() > 1);
+        assert!(
+            pushes.iter().all(
+                |push| push.iter().map(|e| wire_size(&e.files)).sum::<usize>() <= MAX_PUSH_BYTES
+            )
+        );
+        let order: Vec<_> = pushes.iter().flatten().map(|e| e.name.clone()).collect();
+        assert_eq!(order, (0..10).map(|n| format!("s{n}")).collect::<Vec<_>>());
+        // One larger than a push goes alone, and an empty library is one push.
+        let sizes = |entries: &[SkillSyncEntry]| -> Vec<usize> {
+            batches(entries).iter().map(Vec::len).collect()
+        };
+        assert_eq!(
+            sizes(&[entry("a", 10), entry("b", 6 * mb), entry("c", 10)]),
+            [1, 1, 1]
+        );
+        assert_eq!(sizes(&[]), [0]);
     }
 
     async fn registry() -> (tempfile::TempDir, Registry) {
