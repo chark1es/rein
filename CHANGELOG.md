@@ -5,6 +5,8 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+## 2.10.0 — 2026-12-28
+
 ### Added
 
 - **Council review.** Choose a panel of coding agents and text generators under Settings →
