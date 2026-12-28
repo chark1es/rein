@@ -102,34 +102,23 @@ impl ProviderConfig {
         scopes.into_iter().collect()
     }
 
-    /// The callback this relay serves for the provider at `relay_url`.
-    pub fn relay_callback(&self, relay_url: &str) -> String {
-        format!("{}/v1/auth/{}/callback", relay_url, self.id)
-    }
-
     /// Whether `redirect_uri` is acceptable for this provider.
     ///
-    /// Exact match, plus the relay callback under any of `relay_urls` (the
-    /// public base URL and its aliases, [`Config::relay_urls`]). The login
-    /// flow lives in the database, so a callback on either domain finishes it,
-    /// but the identity provider must list each callback the relay is reached
-    /// by. OrbitID's TS build matches exactly (quirk 19), so the deployment
-    /// must register the apps' `rein://callback` and, when it serves the web
-    /// UI, that origin's `/auth/callback`.
+    /// Exact match. OrbitID's TS build matches exactly too (quirk 19), so the
+    /// deployment must register the apps' `rein://callback` and, when it serves
+    /// the web UI, that origin's `/auth/callback`.
+    ///
+    /// A sign-in only ever ends in the app that started it (ADR-291).
     ///
     /// An app redirect listed under the pre-rename `h4rn://` scheme also
     /// allows the same `rein://` redirect, and the reverse, so a provider
     /// configured for 1.x keeps working for 2.x apps (ADR-066). The identity
     /// provider's own client must still list the redirect the app sends.
-    pub fn allows_redirect(&self, redirect_uri: &str, relay_urls: &[&str]) -> bool {
+    pub fn allows_redirect(&self, redirect_uri: &str) -> bool {
         let wanted = rein_protocol::legacy::with_current_scheme(redirect_uri);
-        relay_urls
+        self.redirect_uris
             .iter()
-            .any(|url| redirect_uri == self.relay_callback(url))
-            || self
-                .redirect_uris
-                .iter()
-                .any(|uri| rein_protocol::legacy::with_current_scheme(uri) == wanted)
+            .any(|uri| rein_protocol::legacy::with_current_scheme(uri) == wanted)
     }
 }
 
@@ -188,7 +177,7 @@ pub struct Config {
     /// Further URLs that reach this same relay
     /// (`REIN_CONNECT_PUBLIC_BASE_URL_ALIASES`, comma-separated), such as the
     /// domain it had before a rename. A pairing made for one of them, and the
-    /// relay's login callback under it, are accepted as this relay's own.
+    /// hosted web app's callback under it, are accepted as this relay's own.
     pub public_base_url_aliases: Vec<String>,
     /// Listen address (`REIN_CONNECT_BIND`).
     pub bind: SocketAddr,
@@ -1188,7 +1177,7 @@ mod tests {
     }
 
     #[test]
-    fn redirect_allowlist_includes_relay_callback() {
+    fn only_a_listed_redirect_is_allowed() {
         let provider = ProviderConfig {
             id: "orbitid".to_string(),
             display_name: "OrbitID".to_string(),
@@ -1199,37 +1188,10 @@ mod tests {
             redirect_uris: vec!["rein://callback".to_string()],
             device_grant: true,
         };
-        let relay = ["https://connect.example.com"];
-        assert!(provider.allows_redirect("rein://callback", &relay));
-        assert!(provider.allows_redirect(
-            "https://connect.example.com/v1/auth/orbitid/callback",
-            &relay
-        ));
-        assert!(!provider.allows_redirect("https://evil.test/cb", &relay));
-    }
-
-    #[test]
-    fn the_relay_callback_is_allowed_on_every_domain_of_the_relay() {
-        let provider = ProviderConfig {
-            id: "orbitid".to_string(),
-            display_name: "OrbitID".to_string(),
-            issuer: "https://auth.example.com".to_string(),
-            client_id: "oa_x".to_string(),
-            client_secret: None,
-            scopes: Vec::new(),
-            redirect_uris: Vec::new(),
-            device_grant: true,
-        };
-        let mut config = base();
-        config.public_base_url = "https://rein.example".to_string();
-        config.public_base_url_aliases = vec!["https://h4rn.example/".to_string()];
-        config.normalise().unwrap();
-        let relay = config.relay_urls();
-        assert!(provider.allows_redirect("https://rein.example/v1/auth/orbitid/callback", &relay));
-        assert!(provider.allows_redirect("https://h4rn.example/v1/auth/orbitid/callback", &relay));
-        assert!(
-            !provider.allows_redirect("https://other.example/v1/auth/orbitid/callback", &relay)
-        );
+        assert!(provider.allows_redirect("rein://callback"));
+        // The relay's own callback is gone (ADR-291).
+        assert!(!provider.allows_redirect("https://connect.example.com/v1/auth/orbitid/callback"));
+        assert!(!provider.allows_redirect("https://evil.test/cb"));
     }
 
     #[test]
@@ -1350,12 +1312,11 @@ mod tests {
             redirect_uris: vec!["h4rn://callback".to_string()],
             device_grant: true,
         };
-        let base = ["https://connect.example.com"];
-        assert!(provider.allows_redirect("rein://callback", &base));
-        assert!(provider.allows_redirect("h4rn://callback", &base));
-        assert!(!provider.allows_redirect("rein://elsewhere", &base));
+        assert!(provider.allows_redirect("rein://callback"));
+        assert!(provider.allows_redirect("h4rn://callback"));
+        assert!(!provider.allows_redirect("rein://elsewhere"));
         provider.redirect_uris = vec!["rein://callback".to_string()];
-        assert!(provider.allows_redirect("h4rn://callback", &base));
+        assert!(provider.allows_redirect("h4rn://callback"));
     }
 
     #[test]

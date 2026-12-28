@@ -688,6 +688,9 @@ All notable changes to rein are recorded here. The format follows
   restart. It now spreads their return out when there are many, writes only what changed, and uses less
   memory for each connection. It also logs a warning when a proxy setting makes all clients share one rate
   limit. Update the relay and your computers to get all of it (ADR-290).
+- **A rein-connect relay finishes a sign-in only in the app that started it.** The relay's own callback,
+  `/v1/auth/<provider>/callback`, is gone. No rein app used it. If you run a relay, update it and take that
+  address off your sign-in provider's list (ADR-291).
 
 ## 2.9.1 — 2026-12-25
 

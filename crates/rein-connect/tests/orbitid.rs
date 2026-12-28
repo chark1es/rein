@@ -9,7 +9,7 @@
 //! Covered here:
 //!
 //! 1. authorization code + S256 PKCE through `/v1/auth/:provider/start` and
-//!    `/v1/auth/:provider/callback`, headless, with a real session JWT;
+//!    `/v1/auth/:provider/complete`, headless, with a real session JWT;
 //! 2. refresh rotation, the replay window, and family revocation on reuse;
 //! 3. local logout plus revocation at OrbitID (the TS build has no
 //!    `end_session_endpoint`);
@@ -190,14 +190,6 @@ fn json_request(method: Method, path: &str, body: Value) -> Request<Body> {
         .unwrap()
 }
 
-fn empty_request(method: Method, path: &str) -> Request<Body> {
-    Request::builder()
-        .method(method)
-        .uri(path)
-        .body(Body::empty())
-        .unwrap()
-}
-
 fn authed_request(
     method: Method,
     path: &str,
@@ -305,40 +297,22 @@ async fn login(
     )
     .await;
 
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("code", &code)
-        .append_pair("state", &flow_state)
-        .finish();
-    let callback_path = format!("/v1/auth/{provider_id}/callback?{query}");
-    let (status, headers, body) =
-        send_full(state, empty_request(Method::GET, &callback_path)).await;
-    assert!(status.is_redirection(), "callback failed: {status} {body}");
-    let location = headers
-        .get("location")
-        .and_then(|value| value.to_str().ok())
-        .expect("callback Location")
-        .to_string();
-    assert!(
-        location.starts_with(&settings.redirect),
-        "callback did not return to the app: {location}"
-    );
-    let parsed = Url::parse(&location).expect("callback URL");
-    let fragment: HashMap<String, String> =
-        url::form_urlencoded::parse(parsed.fragment().unwrap_or_default().as_bytes())
-            .into_owned()
-            .collect();
-    assert_eq!(
-        fragment.get("token_type").map(String::as_str),
-        Some("Bearer")
-    );
+    let complete_path = format!("/v1/auth/{provider_id}/complete");
+    let complete_body =
+        json!({"state": flow_state, "code": code, "redirect_uri": settings.redirect});
+    let (status, _, body) = send_full(
+        state,
+        json_request(Method::POST, &complete_path, complete_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "complete failed: {body}");
+    assert_eq!(body["tokens"]["token_type"], "Bearer");
+    let text = |value: &serde_json::Value| value.as_str().expect("text").to_owned();
     Login {
-        access: fragment.get("access_token").expect("access_token").clone(),
-        refresh: fragment
-            .get("refresh_token")
-            .expect("refresh_token")
-            .clone(),
-        user_id: fragment.get("user_id").expect("user_id").clone(),
-        device_id: fragment.get("device_id").expect("device_id").clone(),
+        access: text(&body["tokens"]["access_token"]),
+        refresh: text(&body["tokens"]["refresh_token"]),
+        user_id: text(&body["user"]["id"]),
+        device_id: text(&body["device"]["id"]),
         seed,
     }
 }
@@ -554,7 +528,7 @@ async fn authorization_code_pkce_creates_user_identity_session_and_refresh_token
         .expect("read stored provider refresh token");
     assert!(stored.is_some());
 
-    // The confidential client works through the same start/callback surface
+    // The confidential client works through the same start/complete surface
     // and reuses the identity by `iss` + `sub` instead of creating a user.
     let confidential = login(
         &state,

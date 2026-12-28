@@ -6580,7 +6580,6 @@ Every other HTML response on the relay's origin:
 | --- | --- | --- |
 | `/guest/{machine}/{token}` | Connect's fixed guest page (ADR-044) | Hash-based CSP for its one script and style, `nosniff`, `no-referrer`, `no-store` |
 | `/guest/{machine}/{token}/state`, `/messages`, `/blob/{id}` | A daemon's answers, proxied | `sandbox; default-src 'none'` whatever the daemon says; types allow-listed; PDFs and opaque files as `attachment` |
-| `/v1/auth/{provider}/callback` | The OIDC callback | A redirect with no body to the stored `redirect_uri` |
 | `/v1/...`, `/healthz`, `/readyz` | The API | JSON or plain text, never HTML; API misses are a plain 404 even with a web directory |
 | `/relay` | The relay socket | A WebSocket upgrade |
 
@@ -21901,3 +21900,23 @@ minute.
 After a restart, a phone may wait up to a minute for a computer on a very large relay. A relay that
 crashes sends no reason, and daemons then use their ordinary backoff. The relay stays a single process.
 None of this was measured under load: the numbers come from the code, and a load test should confirm them.
+
+## ADR-291: A sign-in ends in the app that started it
+
+**Status:** accepted. Removes the relay's own OIDC callback, `GET /v1/auth/{provider}/callback`.
+
+### Context
+
+Every rein app takes the provider's answer itself and calls `/complete`. The relay also had a callback
+of its own that finished a sign-in on the server. No released app used it; one test did. A route nobody
+uses is one more to keep safe.
+
+### Decision
+
+The route is gone, and `redirect_uri` must be one the provider's configuration lists, or the hosted web
+app's (ADR-098).
+
+### Consequences
+
+A client that let the relay exchange the code has to call `/complete` itself. An operator can take
+`/v1/auth/<id>/callback` off the provider's list.

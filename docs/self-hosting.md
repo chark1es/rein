@@ -132,10 +132,8 @@ REIN_CONNECT_PUBLIC_BASE_URL_ALIASES=https://h4rn.example
   that the domain new apps use (2.0 apps default to it). A 2.0 app compares a QR's relay with
   the one it is signed in to before claiming it, so an app signed in on the old domain asks to
   sign in on the new one when it scans such a QR.
-- Sign-in through the relay's own callback works on both domains: the flow is kept in the
-  database, so it finishes on whichever domain the provider redirects to. Register
-  `https://<each domain>/v1/auth/<id>/callback` on the provider for every domain a client may
-  sign in through.
+- Sign-in works on both domains. For the hosted web app, register
+  `https://<each domain>/app/auth/callback` on the provider for every domain people open it on.
 - Everything else (sessions, guest links, the relay socket) already works on any domain that
   reaches the relay. Aliases must use the same scheme as the base URL (https in hosted mode).
   A browser that loads a web UI from both domains needs both in `REIN_CONNECT_CORS_ORIGINS`.
@@ -236,11 +234,11 @@ frame sizes), never payloads or secrets.
 - `device_grant` only enables the local policy; the provider must also advertise
   `device_authorization_endpoint` (OrbitID has it off by default).
 
-The relay also accepts its own callback `${PUBLIC_BASE_URL}/v1/auth/<id>/callback` for
-server-side code exchange, and the same path under each of
-`REIN_CONNECT_PUBLIC_BASE_URL_ALIASES`. While its web directory holds the web app
-(`app/index.html`), it also accepts `${PUBLIC_BASE_URL}/app/auth/callback` and the same path
-under each alias, exactly (ADR-098). Register each one the provider should redirect to.
+While the relay's web directory holds the web app (`app/index.html`), it also accepts
+`${PUBLIC_BASE_URL}/app/auth/callback` and the same path under each of
+`REIN_CONNECT_PUBLIC_BASE_URL_ALIASES`, exactly (ADR-098). Register each one the provider should
+redirect to. Relays up to 2.9.1 also had a callback of their own, `/v1/auth/<id>/callback`. It is
+gone (ADR-291): take it off the provider's list.
 
 ### OrbitID
 

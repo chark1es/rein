@@ -374,9 +374,7 @@ impl OidcRegistry {
         nonce: &str,
     ) -> Result<(String, String)> {
         let provider = self.provider(provider_id).await?;
-        let allowed = provider
-            .config
-            .allows_redirect(redirect_uri, &self.config.relay_urls())
+        let allowed = provider.config.allows_redirect(redirect_uri)
             || self.config.is_web_app_callback(redirect_uri);
         if !allowed {
             return Err(AppError::bad_request_hint(
