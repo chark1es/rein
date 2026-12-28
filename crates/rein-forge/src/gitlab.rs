@@ -737,7 +737,12 @@ impl Forge for GitLabClient {
             head_repo: (source != mr["target_project_id"].as_u64())
                 .then(|| source.map_or_else(|| "unknown".to_owned(), |id| format!("project {id}"))),
             merge_methods: merge_methods(&project),
-            merge: account.or(may_not_merge).or(merge_block(&mr)),
+            merge: account.or(may_not_merge).or(merge_block(&mr)).or(
+                // A direct merge would jump the merge train; the header offers
+                // to join it.
+                (project["merge_trains_enabled"].as_bool() == Some(true))
+                    .then_some(ForgeActionBlock::MergeQueue),
+            ),
             approve: account.or(approve),
             // The REST API has approvals and no way to request changes.
             request_changes: Some(ForgeActionBlock::Unsupported),

@@ -39,7 +39,7 @@ pub struct NewerData {
 /// systemd unit lists both codes as ones not to restart after.
 pub const DAMAGED_DATA_EXIT_CODE: i32 = 65;
 
-/// SQLite cannot read the event journal's file.
+/// SQLite cannot read the file of one of the daemon's databases.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "{store} is damaged and cannot be read: {}. rein left the file as it is. Restore it from a \

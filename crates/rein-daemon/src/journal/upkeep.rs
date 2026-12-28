@@ -59,7 +59,7 @@ impl LifecycleFold {
         rows: impl IntoIterator<Item = (i64, String)>,
     ) -> Result<Self, JournalError> {
         for (seq, json) in rows {
-            let event: ThreadEvent = serde_json::from_str(&json)?;
+            let event = ThreadEvent::from_stored(&json)?;
             self.state = self.state.apply(&event);
             self.through = seq;
             self.last = json;

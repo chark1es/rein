@@ -15,13 +15,18 @@ export function AppUpdateRestartDialog() {
   const confirming = useAppUpdate((view) => view.confirming);
   const count = useAppUpdate((view) => view.runningCount);
   const installs = useAppUpdate((view) => view.runningInstalls);
+  const terminals = useAppUpdate((view) => view.openTerminals);
   const version = useAppUpdate((view) => view.update?.downloadedVersion ?? null);
   // The count comes from this computer's daemon, which then also says
   // whether its turns pause and continue rather than stop (ADR-117).
   const continues = useApp((state) => state.continueAfterRestart === true);
   if (!version) return null;
   let description: string;
-  if (count === 0 && installs !== null && installs > 0) {
+  // Japanese and Chinese run sentences together without a space.
+  const gap = /^(ja|zh)/.test(i18n.resolvedLanguage ?? i18n.language) ? "" : " ";
+  if (count === 0 && installs === 0 && terminals > 0) {
+    description = t("update.confirmBodyTerminals", { count: terminals, version });
+  } else if (count === 0 && installs !== null && installs > 0) {
     // No turn runs, but an agent install does: it stops too.
     description = t("update.confirmBodyInstalls", { count: installs, version });
   } else {
@@ -37,9 +42,10 @@ export function AppUpdateRestartDialog() {
         : installs > 0
           ? t("update.confirmAlsoInstalls", { count: installs })
           : null;
-    // Japanese and Chinese run sentences together without a space.
-    const gap = /^(ja|zh)/.test(i18n.resolvedLanguage ?? i18n.language) ? "" : " ";
     description = alsoInstalls ? `${turns}${gap}${alsoInstalls}` : turns;
+  }
+  if (terminals > 0 && !(count === 0 && installs === 0)) {
+    description += `${gap}${t("update.confirmAlsoTerminals", { count: terminals })}`;
   }
   return (
     <ConfirmDialog

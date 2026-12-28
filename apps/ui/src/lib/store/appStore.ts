@@ -4777,9 +4777,10 @@ export async function loadThread(
       if (!page.more || pages > 10_000) {
         const current = getState();
         const onScreen = current.logs[threadId];
-        // A fresh log keeps the sends this device still has in flight, but
-        // not one its pages already carried: that would show it twice.
-        if (fresh && onScreen) log = withoutDeliveredPending({ ...log, pending: onScreen.pending });
+        // The sends this device has in flight are the ones on screen now: one
+        // may have been sent, refused or queued since this read began. One its
+        // pages already carried is left out: that would show it twice.
+        if (onScreen) log = withoutDeliveredPending({ ...log, pending: onScreen.pending });
         // A tail's own rewinds are placed by the daemon's cut; one it could
         // not place a full read could not place either. Anything after it
         // (a catch-up page, a held event) that a partial log cannot place
@@ -8567,8 +8568,10 @@ export function openWhereStarted(
 
 export async function refreshHosts(): Promise<void> {
   try {
-    const response = await getClient().request({ type: "list_hosts" });
-    if (response.type !== "hosts") return;
+    const asked = getClient();
+    const response = await asked.request({ type: "list_hosts" });
+    // Another computer came to the front meanwhile: these are the last one's.
+    if (response.type !== "hosts" || asked !== client) return;
     const state = getState();
     setState({ ...state, ...hostsFrom(state, response.hosts, state.daemonMachineId) });
   } catch {

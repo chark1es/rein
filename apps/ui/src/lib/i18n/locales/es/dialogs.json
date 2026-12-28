@@ -70,6 +70,7 @@
     "modeFallback": "Este harness no ofrece «{{requested}}». Este hilo usará «{{actual}}».",
     "agentMode": "Este agente gestiona sus propios permisos. rein usará «{{actual}}» en lugar de «{{requested}}».",
     "installHarnessFirst": "Instala un harness para iniciar un hilo.",
+    "setUpHarness": "Configurar un harness",
     "harnesses": "Harnesses",
     "acpAgents": "Agentes",
     "agentFixedNoChat": "Se ejecuta en su propia carpeta, así que no puede iniciar un chat",

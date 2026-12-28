@@ -343,6 +343,20 @@ fn is_device_revoked(error: &anyhow::Error) -> bool {
         == Some(DEVICE_REVOKED)
 }
 
+/// Whether a failed call may work in a moment: the network, a rate limit or a
+/// relay that is restarting.
+fn is_passing(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if let Some(status) = cause.downcast_ref::<ConnectStatusError>() {
+            let status = status.status().as_u16();
+            return status == 429 || (500..600).contains(&status);
+        }
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|error| error.is_connect() || error.is_timeout() || error.is_request())
+    })
+}
+
 /// The key this daemon proves itself to rein-connect with.
 ///
 /// It is separate from the transport identity. Every client paired with this
@@ -1049,6 +1063,13 @@ impl ConnectClient {
                         self.proof_key.rotate()?;
                     }
                     return Err(GrantFailure::Revoked.into());
+                }
+                // The person may be typing the code right now: a dropped
+                // connection or a busy relay is asked again until it expires.
+                Err(error) if is_passing(&error) => {
+                    tracing::debug!(%error, "could not ask whether the sign-in was approved; asking again");
+                    tokio::time::sleep(interval.max(Duration::from_secs(5))).await;
+                    continue;
                 }
                 other => other?,
             };

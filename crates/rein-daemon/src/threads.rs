@@ -7490,14 +7490,15 @@ impl ThreadRecord {
     /// after it produced output): the caller then settles it as usual.
     async fn requeue_promoted_turn(&mut self, turn_id: &TurnId, why: RequeueReason) -> bool {
         let promoted = self.promoted_turn_is(turn_id);
-        // A prompt an earlier pause held was already proven unwritten, and a
-        // refused start wrote nothing since: it waits for the new reset.
-        let released = matches!(why, RequeueReason::StartRefused)
+        // A refused start wrote nothing, whoever sent the prompt: it waits for
+        // the reset. Settled instead, the person's message would be dropped and
+        // the thread resumed later with a "continue" that names no work.
+        let unwritten = matches!(why, RequeueReason::StartRefused)
             && self
                 .active
                 .as_ref()
-                .is_some_and(|active| &active.turn_id == turn_id && active.released);
-        if !promoted && !released {
+                .is_some_and(|active| &active.turn_id == turn_id);
+        if !promoted && !unwritten {
             return false;
         }
         // A write that may already have reached the adapter is never sent
@@ -18042,13 +18043,23 @@ impl ThreadManager {
         // A turn that is already running under a ceiling keeps it: the person's
         // new mode is for their next turn, not for the agent's approval-required
         // turn that is halfway through. Raising the mode here used to lift the
-        // cap on the live session immediately.
-        let active_ceiling = handle
-            .lock()
-            .await
-            .active
-            .as_ref()
-            .and_then(|active| active.dispatch.ceiling());
+        // cap on the live session immediately. Work a capped turn left running
+        // keeps the session's own ceiling the same way; an idle session has
+        // nothing left to hold back.
+        let active_ceiling = {
+            let record = handle.lock().await;
+            record
+                .active
+                .as_ref()
+                .and_then(|active| active.dispatch.ceiling())
+                .or_else(|| {
+                    record
+                        .session
+                        .generation()
+                        .filter(|generation| record.waits.runs_waited_work(*generation))
+                        .and_then(|generation| record.session.ceiling_for(generation))
+                })
+        };
         if let Some(session) = session {
             let switched_handle = Arc::clone(&session);
             let mut session = session.lock().await;
@@ -23556,9 +23567,13 @@ impl Inner {
                     Some("Send the message again once the rewind finishes.".into()),
                     true,
                 );
+                // This startup is over: a slot left "starting" would hold every
+                // later message back until rein restarts.
+                record.session = SessionSlot::None;
                 self.settle_turn_locked(&mut record, &turn.turn_id, end)
                     .await;
                 drop(record);
+                self.release_fork_copy(&thread_id, generation).await;
                 self.spawn_advance(handle);
                 return;
             }

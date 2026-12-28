@@ -70,6 +70,7 @@
     "modeFallback": "此 harness 不支持“{{requested}}”。此线程将使用“{{actual}}”。",
     "agentMode": "此智能体自行管理权限。rein 将使用“{{actual}}”而非“{{requested}}”。",
     "installHarnessFirst": "请先安装一个 harness 再开始对话。",
+    "setUpHarness": "设置 harness",
     "harnesses": "Harness",
     "acpAgents": "代理",
     "agentFixedNoChat": "它在自己的文件夹中运行，因此无法开始对话",

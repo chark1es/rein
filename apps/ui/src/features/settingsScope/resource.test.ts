@@ -298,4 +298,38 @@ describe("saveScoped on every computer", () => {
     await expect(answer).resolves.toBe(true);
     expect(desk.stored).toEqual({ enabled: true });
   });
+
+  it("keeps both of two changes made on one page at the same time", async () => {
+    type Pair = { settle: boolean; carryOn: boolean };
+    let stored: Pair = { settle: true, carryOn: false };
+    // A few turns of the event loop, whatever the clock of these tests does.
+    const later = async () => {
+      for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    };
+    const pair: ScopedResource<Pair> = {
+      id: "test-pair",
+      supported: () => true,
+      read: async () => {
+        await later();
+        return { ...stored };
+      },
+      write: async (_client, next) => {
+        await later();
+        stored = { ...next };
+        return stored;
+      },
+    };
+    fake.clients.both = {
+      getSnapshot: () => ({ status: "online" }),
+      reachableWithin: async () => true,
+      onStatus: () => () => undefined,
+    };
+    const computer = [{ key: "both", name: "atlas", online: true, front: true }] as never;
+    const saved = await Promise.all([
+      saveScoped(pair, computer, { settle: false }),
+      saveScoped(pair, computer, { carryOn: true }),
+    ]);
+    expect(saved).toEqual([true, true]);
+    expect(stored).toEqual({ settle: false, carryOn: true });
+  });
 });

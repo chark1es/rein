@@ -17,6 +17,21 @@ use rein_protocol::HarnessKind;
 use super::*;
 use crate::threads::AGENT_LAUNCH_PREFIX;
 
+/// The source keys of the saved conversations `sessions` names.
+pub(super) fn owned_keys(sessions: Vec<(HarnessKind, String)>) -> HashSet<String> {
+    sessions
+        .into_iter()
+        .filter_map(|(harness, id)| {
+            let source = match harness {
+                HarnessKind::ClaudeCode => ImportSource::ClaudeCode,
+                HarnessKind::Codex => ImportSource::Codex,
+                _ => return None,
+            };
+            Some(session_key(source, &id))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -461,17 +476,7 @@ impl ImportService {
     /// The source keys of the conversations rein's threads run.
     async fn owned(&self) -> Result<HashSet<String>, ProtoError> {
         let sessions = self.journal.owned_sessions().await.map_err(internal)?;
-        Ok(sessions
-            .into_iter()
-            .filter_map(|(harness, id)| {
-                let source = match harness {
-                    HarnessKind::ClaudeCode => ImportSource::ClaudeCode,
-                    HarnessKind::Codex => ImportSource::Codex,
-                    _ => return None,
-                };
-                Some(session_key(source, &id))
-            })
-            .collect())
+        Ok(owned_keys(sessions))
     }
 
     async fn lookup(&self) -> Result<Lookup, ProtoError> {

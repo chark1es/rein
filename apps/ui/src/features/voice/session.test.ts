@@ -51,6 +51,7 @@ import { MAX_DICTATION_BYTES } from "./dictationStore";
 import {
   type DictationCallbacks,
   FINAL_DATA_MS,
+  MAX_LOCAL_RECORDING_MS,
   MAX_RECORDING_MS,
   microphoneFailure,
   retryTranscription,
@@ -239,6 +240,22 @@ describe("a recording in the making", () => {
     await settle();
     expect(out.onCut).toHaveBeenCalledExactlyOnceWith("limit");
     expect(mocks.uploads).toHaveLength(1);
+  });
+
+  it("stops a recording for a local model before its WAV is too large to send", async () => {
+    vi.useFakeTimers();
+    resetLocalSpeechForTests({ view: { selected: "small" } as never });
+    mocks.toSpeechWav.mockResolvedValueOnce(new Blob(["wav"], { type: "audio/wav" }));
+    // 16 kHz, 16 bits, one channel, as the WAV is sent.
+    expect((MAX_LOCAL_RECORDING_MS / 1000) * 32_000).toBeLessThan(MAX_DICTATION_BYTES);
+    const out = { ...callbacks(), onCut: vi.fn() };
+    startDictation("host", "en", out);
+    await settle();
+    vi.advanceTimersByTime(MAX_LOCAL_RECORDING_MS - 1);
+    expect(out.onCut).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    await settle();
+    expect(out.onCut).toHaveBeenCalledExactlyOnceWith("limit");
   });
 
   it("stops just under the size the host takes", async () => {

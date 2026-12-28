@@ -194,6 +194,59 @@ pub struct ForgeIssueUpdate {
     /// Replacement assignee logins.
     #[serde(default)]
     pub assignees: Option<Vec<String>>,
+    /// What the edit started from. When the tracker has something else by now,
+    /// nothing is written: somebody changed it meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expect: Option<ForgeIssueExpect>,
+}
+
+/// The fields an issue edit started from; `None` for one that is not checked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ForgeIssueExpect {
+    /// The title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The markdown body.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Label names, in any order.
+    #[serde(default)]
+    pub labels: Option<Vec<String>>,
+}
+
+impl ForgeIssueExpect {
+    /// The first field that differs from what the tracker has now, in words.
+    pub fn changed(&self, title: &str, body: &str, labels: &[String]) -> Option<&'static str> {
+        let text = |text: &str| text.replace("\r\n", "\n").trim_end().to_owned();
+        let names = |names: &[String]| {
+            let mut names: Vec<String> = names.iter().map(|name| name.to_lowercase()).collect();
+            names.sort();
+            names.dedup();
+            names
+        };
+        if self
+            .title
+            .as_deref()
+            .is_some_and(|was| text(was) != text(title))
+        {
+            Some("The title")
+        } else if self
+            .body
+            .as_deref()
+            .is_some_and(|was| text(was) != text(body))
+        {
+            Some("The description")
+        } else if self
+            .labels
+            .as_deref()
+            .is_some_and(|was| names(was) != names(labels))
+        {
+            Some("The label list")
+        } else {
+            None
+        }
+    }
 }
 
 impl ForgeIssueUpdate {
@@ -560,5 +613,36 @@ mod tests {
             }
             .is_empty()
         );
+    }
+
+    #[test]
+    fn an_edit_notices_what_changed_since_it_began() {
+        let expect = ForgeIssueExpect {
+            title: Some("Flicker".into()),
+            body: Some("One\nTwo".into()),
+            labels: Some(vec!["Bug".into(), "ui".into()]),
+        };
+        let labels = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        // A tracker's own line ends, and the order of labels, are no change.
+        assert_eq!(
+            expect.changed("Flicker", "One\r\nTwo\n", &labels(&["ui", "bug"])),
+            None
+        );
+        assert!(
+            expect
+                .changed("Other", "One\nTwo", &labels(&["bug", "ui"]))
+                .is_some()
+        );
+        assert!(
+            expect
+                .changed("Flicker", "Three", &labels(&["bug", "ui"]))
+                .is_some()
+        );
+        assert!(
+            expect
+                .changed("Flicker", "One\nTwo", &labels(&["bug"]))
+                .is_some()
+        );
+        assert_eq!(ForgeIssueExpect::default().changed("a", "b", &[]), None);
     }
 }

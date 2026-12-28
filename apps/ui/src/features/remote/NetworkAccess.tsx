@@ -44,7 +44,7 @@ import {
 import { useOwnDaemon } from "./ownDaemon";
 import { PairPermissions } from "./PairPermissions";
 import { scopesLabel } from "./pairingScopeLabels";
-import { DEFAULT_PAIR_SCOPES } from "./pairingScopes";
+import { DEFAULT_PAIR_SCOPES, orderedScopes } from "./pairingScopes";
 import { QrCode } from "./QrCode";
 import { shellKind, useRemote } from "./remoteStore";
 
@@ -98,6 +98,10 @@ export function DirectPairingBlock({
   const [copied, setCopied] = useState(false);
   const remaining = offer.expiresAt - now;
   const expired = remaining <= 0;
+  // The code on hand grants something else than what is ticked: a new one is on
+  // its way, or could not be made. Showing it would hand out what the person
+  // just took away.
+  const stale = orderedScopes(offer.scopes).join(",") !== orderedScopes(scopes).join(",");
 
   return (
     <div
@@ -110,14 +114,20 @@ export function DirectPairingBlock({
       }}
     >
       <div className="q-qr">
-        <QrCode
-          value={offer.uri}
-          label={hostName ? t("network.qrLabelFor", { host: hostName }) : t("network.qrLabel")}
-          size={148}
-        />
+        {stale ? (
+          <div style={{ width: 148, height: 148 }} aria-hidden />
+        ) : (
+          <QrCode
+            value={offer.uri}
+            label={hostName ? t("network.qrLabelFor", { host: hostName }) : t("network.qrLabel")}
+            size={148}
+          />
+        )}
       </div>
       <div className="flex-1 min-w-0">
-        <div className="q-muted text-xs">{expired ? t("network.expired") : t("network.scan")}</div>
+        <div className="q-muted text-xs">
+          {stale ? t("devices.pairing.noCode") : expired ? t("network.expired") : t("network.scan")}
+        </div>
         <div className="q-faint q-num" style={{ fontSize: 12, marginTop: 4 }}>
           {expired ? (
             t("network.generateNew")
@@ -140,6 +150,7 @@ export function DirectPairingBlock({
           <button
             type="button"
             className="q-btn secondary"
+            disabled={stale}
             onClick={() => {
               void navigator.clipboard?.writeText(offer.uri).then(() => {
                 setCopied(true);

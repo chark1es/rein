@@ -391,6 +391,39 @@ All notable changes to rein are recorded here. The format follows
 - **New attachments can be saved on Windows,** and rein no longer risks failing to start there within
   30 seconds of a boot.
 - **A damaged Jira settings file no longer keeps rein from starting.**
+- **Going back to 2.9.1 works after you archived a thread.** 2.9.1 refused to start. There, an archived
+  thread shows as settled.
+- **A damaged attachment, usage, memory or workflow database is named** when it keeps rein from starting,
+  with its file and what to do. The app no longer restarts rein over and over.
+- **A pairing code disappears while it grants more than you ticked.** After you chose **Read only**, the
+  full-access code stayed up until the new one came, or for good when it could not be made.
+- **A saved approval waits until its command is there to read.** Right after a start it could be approved
+  while the command was still blank.
+- **Restart to update asks before it closes open terminals.** Quit asks only about running agents, as before.
+- **A new thread says when no agent is installed,** also on a phone, with a button to set one up.
+- **A long dictation with a model on your computer is no longer thrown away.** It stops after about 13
+  minutes, the most that can be sent, and transcribes what you said.
+- **Messages you send while a thread loads stay on screen,** and a refused one offers Retry again.
+- **Two settings changed quickly on one page both stay.**
+- **An issue edit no longer replaces what somebody changed meanwhile.** Nothing is saved, and your text
+  waits beside the new version. People assigned to it are not checked.
+- **An agent that edits an attached file no longer changes the original,** which other threads use too.
+- **A usage limit while an agent starts keeps your message** and sends it once the limit resets.
+- **A thread no longer hangs after it met another thread's file rewind.**
+- **Raising a thread's permission mode no longer lifts the limit** of work an outside agent left running.
+- **Restacking pull requests can no longer make a later forced push delete a colleague's commit.**
+- **Import leaves out conversations rein already runs.** Importing one made two threads write to it.
+- **Moving a thread to another computer uses one connection** instead of a new one for every piece.
+- **Phone alerts are not lost while many agents are busy.**
+- **Large skill libraries sync again.** Everything went in one request, and past 16 MB nothing synced. A
+  single skill that is too large is named and left out.
+- **Saved keys and MCP secrets are found again** when a computer without a keychain gets one later.
+- **Merge on GitLab leaves a merge train alone,** a deleted SQL file keeps its name on Gitea and Bitbucket,
+  and a tag can be removed from an Azure work item.
+- **Agents' device sessions end** when you turn off their access to devices or stop rein.
+- **An update of a computer that runs rein as a service is undone** when the new version cannot start there.
+- **Signing in a computer survives a dropped connection** while it waits for your approval.
+- **A rein-connect relay picks up its sign-in provider's new keys** within an hour instead of after a restart.
 - **The daemon encrypts and decrypts traffic with your other devices faster.** Since 2.6.0, released
   builds did this about 11 times slower than they should, measured on x86-64 Linux.
 - **Back works on every phone screen.** Swipe from the left edge in the iPhone and iPad app. On Android,

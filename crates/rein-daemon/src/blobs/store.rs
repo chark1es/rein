@@ -1161,11 +1161,11 @@ impl BlobStore {
             let destination = directory.join(file_name);
             if !destination.exists() {
                 created.push(destination.clone());
-                // A hard link keeps the per-thread copy free; filesystems that
-                // do not allow links (or cross-device roots) fall back to copy.
-                if std::fs::hard_link(&source, &destination).is_err() {
-                    std::fs::copy(&source, &destination)?;
-                }
+                // A copy, never a hard link: an agent that edits the file in
+                // place would change the stored original under its hash, and
+                // every other thread that uses it. Filesystems that can share
+                // the blocks (APFS, Btrfs, XFS) do so for a copy.
+                std::fs::copy(&source, &destination)?;
             }
             resolved.push(Attachment {
                 id: id.clone(),
@@ -2317,6 +2317,31 @@ mod tests {
         assert_eq!(store.refcount(&good).await.unwrap(), 0);
         assert_eq!(copies(dir.path(), &thread), 0);
         assert_eq!(hold_rows(&store).await, 0);
+    }
+
+    /// An agent may edit the file it was given in place. The stored original is
+    /// other threads' too, so theirs must stay as it was sent.
+    #[tokio::test]
+    async fn an_agent_editing_its_copy_leaves_the_original_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_with_grace(dir.path(), Duration::from_secs(60)).await;
+        let id = upload(&store, "table.csv", b"a,b\n1,2\n").await.id;
+        let mut paths = Vec::new();
+        for thread in ["th_one", "th_two"] {
+            let copy = store
+                .resolve_for(
+                    &ThreadId::new(thread),
+                    std::slice::from_ref(&id),
+                    &new_send_holder(),
+                )
+                .await
+                .unwrap();
+            paths.push(copy[0].local_path.clone());
+        }
+        // Truncated and written again, as an editor or a script does.
+        std::fs::write(&paths[0], b"gone").unwrap();
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), b"a,b\n1,2\n");
+        assert_eq!(std::fs::read(store.blob_path(&id)).unwrap(), b"a,b\n1,2\n");
     }
 
     #[tokio::test]

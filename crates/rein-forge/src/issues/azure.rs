@@ -595,7 +595,8 @@ pub(crate) async fn update(
     }
     if let Some(labels) = &update.labels {
         patch.push(json!({
-            "op": "add",
+            // `add` merges with the tags that are there, so none could be removed.
+            "op": "replace",
             "path": "/fields/System.Tags",
             "value": labels.join("; "),
         }));

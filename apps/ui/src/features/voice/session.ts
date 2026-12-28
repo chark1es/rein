@@ -19,11 +19,22 @@ import {
  */
 export const MAX_RECORDING_MS = 20 * 60 * 1000;
 
+/** What a second of the WAV a local speech model reads takes: 16 kHz, 16 bits, one channel. */
+const LOCAL_SPEECH_BYTES_PER_SECOND = 32_000;
+
 /** Plenty for speech, and far under the host's size limit at the longest length. */
 const AUDIO_BITS_PER_SECOND = 32_000;
 
 /** Stops this far under the host's limit: the last second and the file's end still come. */
 const SIZE_MARGIN = 512 * 1024;
+
+/**
+ * Longest a recording for a local speech model may run. It is sent as WAV,
+ * which is not compressed, so it meets the host's size limit sooner: past it
+ * everything that was said would be refused.
+ */
+export const MAX_LOCAL_RECORDING_MS =
+  Math.floor((MAX_DICTATION_BYTES - SIZE_MARGIN) / LOCAL_SPEECH_BYTES_PER_SECOND) * 1000;
 
 /**
  * How long the microphone may be muted before the recording ends. Systems mute
@@ -533,7 +544,10 @@ function startHostSession(callbacks: DictationCallbacks, path: string | null): D
       return;
     }
     out.phase("listening");
-    timer = setTimeout(() => cut("limit"), MAX_RECORDING_MS);
+    timer = setTimeout(
+      () => cut("limit"),
+      getLocalSpeech().view?.selected ? MAX_LOCAL_RECORDING_MS : MAX_RECORDING_MS,
+    );
     heard = stream.getTracks().some((track) => !track.muted);
     for (const track of stream.getTracks()) {
       track.onmute = () => {

@@ -1820,6 +1820,16 @@ impl ForgeService {
         update: &rein_protocol::ForgeIssueUpdate,
     ) -> Result<rein_protocol::ForgeIssue, ForgeServiceError> {
         let (account, client) = self.resolve_client(account_id, repo)?;
+        if let Some(expect) = &update.expect {
+            let now = client.get_issue(repo, number).await?;
+            let labels: Vec<String> = now
+                .summary
+                .labels
+                .iter()
+                .map(|label| label.name.clone())
+                .collect();
+            refuse_newer(expect.changed(&now.summary.title, &now.body, &labels))?;
+        }
         let issue = client.update_issue(repo, number, update).await?;
         self.audit.record(
             "issue.updated",
@@ -2719,6 +2729,17 @@ fn checks_signature(checks: &ForgeChecks) -> String {
         signature.push_str(&format!("{:?}:{:?}", check.status, check.expected));
     }
     signature
+}
+
+/// Refuses an issue edit over something newer: `changed` names the field.
+pub(crate) fn refuse_newer(changed: Option<&'static str>) -> Result<(), ForgeServiceError> {
+    match changed {
+        None => Ok(()),
+        Some(what) => Err(rein_forge::ForgeError::Conflict(format!(
+            "{what} was changed on the tracker after you started editing, so nothing was saved"
+        ))
+        .into()),
+    }
 }
 
 #[cfg(test)]

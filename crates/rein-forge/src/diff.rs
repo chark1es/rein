@@ -36,10 +36,14 @@ pub fn parse_unified_diff(text: &str) -> Vec<ForgeFileDiff> {
         let mut binary = false;
         let mut old_header = old_path.clone();
         let mut new_header = new_path.clone();
+        // Inside a hunk `--- x` is a deleted line that reads `-- x`.
+        let mut in_hunk = false;
 
         while index < lines.len() && !lines[index].starts_with("diff --git ") {
             let current = lines[index];
-            if current.starts_with("new file mode") {
+            in_hunk |= current.starts_with("@@");
+            if in_hunk {
+            } else if current.starts_with("new file mode") {
                 status = ForgeFileStatus::Added;
             } else if current.starts_with("deleted file mode") {
                 status = ForgeFileStatus::Deleted;
@@ -136,9 +140,9 @@ fn count_changes(lines: &[&str]) -> (u32, u32) {
         if !in_hunk {
             continue;
         }
-        if line.starts_with('+') && !line.starts_with("+++") {
+        if line.starts_with('+') {
             additions += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
+        } else if line.starts_with('-') {
             deletions += 1;
         }
     }
@@ -643,5 +647,16 @@ Binary files a/logo.png and b/logo.png differ\n";
     fn binary_and_unchanged_content_have_no_patch() {
         assert!(unified_diff("a.bin", "a.bin", Some("a\0b"), Some("a\0c")).is_none());
         assert!(unified_diff("a.txt", "a.txt", Some("same\n"), Some("same\n")).is_none());
+    }
+
+    #[test]
+    fn a_deleted_sql_comment_is_a_line_not_a_file_name() {
+        let patch = "diff --git a/db/old.sql b/db/old.sql\ndeleted file mode 100644\n\
+                     --- a/db/old.sql\n+++ /dev/null\n@@ -1,3 +0,0 @@\n\
+                     -select 1;\n--- drop audit\n--- end of file\n";
+        let files = parse_unified_diff(patch);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "db/old.sql");
+        assert_eq!((files[0].additions, files[0].deletions), (0, 3));
     }
 }
