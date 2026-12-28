@@ -1047,6 +1047,20 @@ impl DeviceRegistry {
             .collect()
     }
 
+    /// Every key connect let in: the account's devices and its other computers.
+    fn connect_keys(&self) -> Vec<[u8; KEY_LEN]> {
+        self.read()
+            .iter()
+            .filter(|(_, entry)| entry.provenance == Provenance::Connect)
+            .map(|(key, _)| *key)
+            .collect()
+    }
+
+    /// The session the connect grants belong to now.
+    pub fn connect_owner(&self) -> Option<super::SessionIdentity> {
+        self.owner().clone()
+    }
+
     fn owner(&self) -> std::sync::MutexGuard<'_, Option<super::SessionIdentity>> {
         self.owner
             .lock()
@@ -1066,7 +1080,8 @@ impl DeviceRegistry {
     /// enrolment, a sign-out, a session rein-connect refused), every connect
     /// grant leaves at once, persisted: the old account's devices must not
     /// reach this computer, over the relay or the LAN, while the new session
-    /// has not listed its own yet (its relay may be unreachable). Direct
+    /// has not listed its own yet (its relay may be unreachable). The
+    /// account's other computers go with them: they can start agents here. Direct
     /// pairings stay. Returns what the dropped keys could do, for
     /// [`super::settle_grants`].
     pub fn set_connect_owner(&self, owner: Option<super::SessionIdentity>) -> super::GrantsBefore {
@@ -1075,7 +1090,7 @@ impl DeviceRegistry {
             return Vec::new();
         }
         *current = owner;
-        let keys = self.connect_client_keys();
+        let keys = self.connect_keys();
         if keys.is_empty() {
             return Vec::new();
         }
@@ -1485,6 +1500,31 @@ mod tests {
             devices.scopes_for_key(&[7u8; KEY_LEN]),
             Some(vec![PairScope::View])
         );
+    }
+
+    /// A sign-out ends what the account's other computers may do here, not only
+    /// its devices: a peer computer can start agents. Direct pairings stay.
+    #[test]
+    fn a_sign_out_drops_the_accounts_other_computers_too() {
+        let devices = DeviceRegistry::in_memory();
+        devices.init_connect_owner(Some(super::super::SessionIdentity {
+            connect_url: "https://connect.example".into(),
+            user_id: "user".into(),
+            device_id: "device".into(),
+            machine_id: "machine".into(),
+            sign_in_id: "sign-in".into(),
+        }));
+        devices
+            .register_host(HostId::new("host_b"), [2u8; KEY_LEN], None)
+            .expect("persist");
+        devices
+            .insert_direct([3u8; KEY_LEN], vec![PairScope::View])
+            .expect("persist");
+        assert!(devices.authorization(&[2u8; KEY_LEN]).is_some());
+        let before = devices.set_connect_owner(None);
+        assert_eq!(before.len(), 1);
+        assert!(devices.authorization(&[2u8; KEY_LEN]).is_none());
+        assert!(devices.authorization(&[3u8; KEY_LEN]).is_some());
     }
 
     #[test]

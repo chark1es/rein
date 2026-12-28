@@ -3771,11 +3771,11 @@ async fn an_ssh_pairing_is_armed_for_loopback_only_and_pairs_through_the_forward
 }
 
 #[tokio::test]
-async fn a_device_that_revokes_itself_hears_the_answer_and_only_a_new_key_pairs_again() {
+async fn a_device_that_revokes_itself_hears_the_answer_and_pairs_again_only_with_a_new_code() {
     // Remove on a computer added over SSH (ADR-142): the desktop revokes its
     // own key for that computer over the session that key holds. The answer
     // arrives before the session ends, another device's pairing stays, the
-    // revoked key never pairs again, and a fresh key does.
+    // revoked key is refused, and it pairs again only with a new code.
     let removed = device_identity();
     let removed_key = removed.public().noise_public;
     let other = device_identity();
@@ -3822,14 +3822,15 @@ async fn a_device_that_revokes_itself_hears_the_answer_and_only_a_new_key_pairs_
     kept.hello().await;
     kept.close().await;
 
-    // Adding the computer again with the revoked key fails, a new key pairs.
+    // With no code armed the revoked key stays out, whatever it presents.
     let psk = [0x62u8; TOKEN_LEN];
+    expect_rejected(&daemon, removed.clone(), psk).await;
+    assert!(!service.is_allowed(&removed_key));
+    // Once somebody here makes a new code, the same device pairs with it.
     write_ssh_pairing(daemon.dir.as_ref().unwrap().path(), psk);
     wait_for_secret(&service, psk).await;
-    expect_rejected(&daemon, removed, psk).await;
-    let fresh = device_identity();
-    let fresh_key = fresh.public().noise_public;
-    assert_eq!(dial_outcome(&daemon, fresh, psk).await, Ok(()));
-    assert!(service.is_allowed(&fresh_key));
+    assert_eq!(dial_outcome(&daemon, removed, psk).await, Ok(()));
+    assert!(service.is_allowed(&removed_key));
+    assert_eq!(service.psk(), None, "a code works once");
     daemon.stop().await;
 }

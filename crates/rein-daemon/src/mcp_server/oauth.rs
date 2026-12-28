@@ -406,7 +406,8 @@ pub struct OAuthStore {
 
 struct StoreState {
     file: StoreFile,
-    last_use_write: Instant,
+    /// `None` until the first one, so it is due at once.
+    last_use_write: Option<Instant>,
 }
 
 impl OAuthStore {
@@ -424,7 +425,7 @@ impl OAuthStore {
             path,
             state: Mutex::new(StoreState {
                 file,
-                last_use_write: Instant::now() - LAST_USE_INTERVAL,
+                last_use_write: None,
             }),
             #[cfg(test)]
             hooks: TestHooks::default(),
@@ -1126,8 +1127,11 @@ impl OAuthStore {
         guard.file.tokens[index].last_used_at = Some(now);
         // Last-used is a convenience, so it is written lazily -- but always
         // from the state under this lock, never from a snapshot taken earlier.
-        if guard.last_use_write.elapsed() >= LAST_USE_INTERVAL {
-            guard.last_use_write = Instant::now();
+        if guard
+            .last_use_write
+            .is_none_or(|at| at.elapsed() >= LAST_USE_INTERVAL)
+        {
+            guard.last_use_write = Some(Instant::now());
             // The write happens under this same lock, so a revocation cannot
             // slip between the update and the file: the revoker waits, and the
             // file never gets a snapshot older than the revocation.
@@ -2927,8 +2931,7 @@ mod tests {
                     // persists outside the lock has a stale copy to land.
                     {
                         let mut state = use_store.lock();
-                        state.last_use_write =
-                            Instant::now() - LAST_USE_INTERVAL - Duration::from_secs(1);
+                        state.last_use_write = None;
                     }
                     let _ = use_store.verify_access(&use_token, None);
                     std::thread::yield_now();

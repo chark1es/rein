@@ -8,6 +8,8 @@
  * app after it was away for {@link OTA_APPLY_AWAY_MS}, and
  *
  * - no upload is under way ({@link holdBusy});
+ * - nothing unsaved lives only in this page ({@link addBusyCheck}), such as a
+ *   file edited in the IDE;
  * - no text field with something typed in it has the focus;
  * - the app was not left for a hand-off that comes back to this page: the
  *   sign-in browser ({@link noteHandOff}, called by `openExternalUrl`) or a
@@ -53,9 +55,23 @@ export function holdBusy(): () => void {
   };
 }
 
+const busyChecks = new Set<() => boolean>();
+
+/**
+ * Asks `check` whether a reload would lose something, each time that matters.
+ * For state that is easier to look at than to hold and release. Returns the
+ * removal.
+ */
+export function addBusyCheck(check: () => boolean): () => void {
+  busyChecks.add(check);
+  return () => {
+    busyChecks.delete(check);
+  };
+}
+
 /** Whether something holds the page busy. */
 export function isBusy(): boolean {
-  return busyHolds > 0;
+  return busyHolds > 0 || [...busyChecks].some((check) => check());
 }
 
 /**

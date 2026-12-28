@@ -34,9 +34,9 @@ use rein_mcp::provider::{ToolCallContext, ToolError, ToolProvider};
 use rein_mcp::session::McpScope;
 use rein_mcp::types::{CallToolResult, Content, ToolAnnotations, ToolDefinition};
 use rein_protocol::{
-    ForgePrFilter, ForgeRepoRef, HarnessKind, HostId, ScheduleDestination, ScheduleDraft,
-    ScheduleSpec, ScheduleTask, ScheduleTaskId, ThreadId, ThreadPullRequest, ThreadWait,
-    WaitTaskKind,
+    ForgePrFilter, ForgeRepoRef, HarnessKind, HostId, RuntimeMode, ScheduleDestination,
+    ScheduleDraft, ScheduleSpec, ScheduleTask, ScheduleTaskId, ThreadId, ThreadPullRequest,
+    ThreadWait, WaitTaskKind,
 };
 use serde_json::{Value, json};
 
@@ -933,6 +933,18 @@ impl ToolProvider for AgentToolsProvider {
                 Ok(structured(text, json!({"pull_requests": pulls})))
             }
             "watch_pull_request" => {
+                // A watch wakes the thread in its own mode long after this
+                // turn: a turn held below that mode cannot start one.
+                if let Some(limit) = context.admission.ceiling
+                    && context.admission.grant.is_none()
+                    && let Some(summary) = self.manager.thread_summary(&thread_id).await
+                    && summary.runtime_mode.clamped_to(limit) != summary.runtime_mode
+                {
+                    return Err(ToolError::tool(
+                        "this turn runs with less access than its thread, so it cannot watch a \
+                         pull request: the watch would wake the thread with full access",
+                    ));
+                }
                 let number = Self::number(&arguments)?;
                 let repository = arguments.get("repository").and_then(Value::as_str);
                 let repo = self.linked_repo(&thread_id, number, repository).await?;
@@ -1314,7 +1326,9 @@ impl ToolProvider for AgentToolsProvider {
                 let reason = optional_text(&arguments, "reason", 80)?;
                 let now = Utc::now();
                 let at = wakeup_time(&arguments, now)?;
-                let mut draft = self.thread_draft(&thread_id, prompt).await?;
+                let mut draft = self
+                    .thread_draft(&thread_id, prompt, context.admission.ceiling)
+                    .await?;
                 draft.name = format!(
                     "Wake-up: {}",
                     reason.unwrap_or_else(|| first_words(&draft.prompt, 60))
@@ -1359,7 +1373,9 @@ impl ToolProvider for AgentToolsProvider {
                 }
                 let name = optional_text(&arguments, "name", 80)?;
                 let timezone = optional_text(&arguments, "timezone", 64)?.unwrap_or_default();
-                let mut draft = self.thread_draft(&thread_id, prompt).await?;
+                let mut draft = self
+                    .thread_draft(&thread_id, prompt, context.admission.ceiling)
+                    .await?;
                 draft.name = name.unwrap_or_else(|| first_words(&draft.prompt, 60));
                 draft.schedule = schedule;
                 draft.timezone = timezone;
@@ -1452,6 +1468,7 @@ impl AgentToolsProvider {
         &self,
         thread_id: &ThreadId,
         prompt: String,
+        ceiling: Option<RuntimeMode>,
     ) -> Result<ScheduleDraft, ToolError> {
         let summary = self
             .manager
@@ -1471,7 +1488,11 @@ impl AgentToolsProvider {
             // apply to each run as they are then.
             reasoning_effort: None,
             fast: None,
-            runtime_mode: summary.runtime_mode,
+            // A turn held below the thread's mode cannot schedule more than
+            // it may do itself.
+            runtime_mode: ceiling.map_or(summary.runtime_mode, |limit| {
+                summary.runtime_mode.clamped_to(limit)
+            }),
             prompt,
             schedule: ScheduleSpec::Webhook,
             webhook_filters: None,

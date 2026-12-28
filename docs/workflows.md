@@ -144,7 +144,8 @@ prompt = "Now fix what you found."
 The step sends its prompt to a thread that exists and waits for the turn that answers it. The thread
 keeps its agent, model and folder, so `harness`, `agent`, `model`, `project` and `machine` do not
 apply. `mode` can only lower what the thread may do for this turn; without it the thread's own mode
-holds.
+holds. Subagents and scheduled tasks the turn starts keep to the lower mode too, and it cannot watch
+a pull request.
 
 `thread` is a thread id written in the file, or an earlier agent step's thread on this computer. It
 cannot come from the payload, so a webhook never chooses which thread is written to. A subagent, a

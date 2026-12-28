@@ -105,6 +105,7 @@ import { threadUrl } from "@/lib/router";
 import { pickSnoozePreset, resolveSnoozePresets } from "@/lib/snooze";
 import {
   type AppState,
+  answerableApprovalIn,
   closePalette,
   forkThread,
   getClient,
@@ -114,7 +115,6 @@ import {
   openNewThread,
   openShortcuts,
   openThread,
-  pendingApprovalIn,
   respondApproval,
   setPanelTab,
   setThreadAutoSettle,
@@ -294,7 +294,7 @@ export function CommandPalette() {
   const terminalOpen = useWhileOpen((state) => state.ui.layout.terminalOpen);
   const approvalId = useWhileOpen((state) =>
     state.ui.route.kind === "thread"
-      ? pendingApprovalIn(state.logs[state.ui.route.threadId])
+      ? answerableApprovalIn(state.logs[state.ui.route.threadId])
       : null,
   );
   const { t } = useTranslation("commands");

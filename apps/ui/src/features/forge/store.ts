@@ -840,19 +840,25 @@ export function parsePatch(patch: string | null): PatchRow[] {
   const rows: PatchRow[] = [];
   let oldLine = 0;
   let newLine = 0;
+  // Inside a hunk `--- x` is a deleted line that reads `-- x` (an SQL or Lua
+  // comment), and `+++ x` an added `++ x`: never a file header.
+  let inHunk = false;
   for (const line of patch.split("\n")) {
     if (line.startsWith("@@")) {
+      inHunk = true;
       const match = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
       oldLine = Number(match?.[1] ?? 0);
       newLine = Number(match?.[2] ?? 0);
       rows.push({ kind: "hunk", text: line, oldLine: null, newLine: null });
       continue;
     }
+    if (line.startsWith("diff --git")) {
+      inHunk = false;
+      continue;
+    }
     if (
-      line.startsWith("diff --git") ||
       line.startsWith("index ") ||
-      line.startsWith("--- ") ||
-      line.startsWith("+++ ") ||
+      (!inHunk && (line.startsWith("--- ") || line.startsWith("+++ "))) ||
       line.startsWith("new file") ||
       line.startsWith("deleted file") ||
       line.startsWith("similarity index") ||

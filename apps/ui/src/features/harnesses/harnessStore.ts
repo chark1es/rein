@@ -17,8 +17,8 @@ import type {
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors";
-import { onHarnessFrame } from "@/lib/client/frames";
-import { onClientChange } from "@/lib/store/appStore";
+import { onHarnessFrame, onHarnessSetupFrame } from "@/lib/client/frames";
+import { onClientChange, onMachineReady } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
 import { ensureHarnessActivity, followHarnessClient } from "./harnessActivity";
 
@@ -543,9 +543,31 @@ function ensureFrontEvents(): void {
     if (agentsWanted && !state.agentsLoading) void store.loadAcpAgents();
     for (const listener of [...frontListeners]) listener();
   });
+  // An install or a sign-in elsewhere (the Welcome page) changes what is
+  // installed; a new thread offers only the harnesses this list names.
+  const stopSetup = onHarnessSetupFrame((event) => {
+    if (event.type !== "finished") return;
+    const store = stores.front();
+    if (versionsWanted && store.getHarnessState().loaded) void store.loadHarnessVersions();
+  });
+  // A first read that failed because the computer was not connected yet is
+  // asked again once it is: nothing else would, short of opening Settings.
+  let stopReady: () => void = () => undefined;
+  try {
+    stopReady = onMachineReady(() => {
+      const store = stores.front();
+      const state = store.getHarnessState();
+      if (versionsWanted && state.error && !state.loading) void store.loadHarnessVersions();
+      if (agentsWanted && state.agentsError && !state.agentsLoading) void store.loadAcpAgents();
+    });
+  } catch {
+    // A test that replaces the app store has no handshakes to hear.
+  }
   stopFrontEvents = () => {
     stopFrames();
     stopClient();
+    stopSetup();
+    stopReady();
   };
 }
 

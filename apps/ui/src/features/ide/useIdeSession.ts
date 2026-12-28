@@ -21,6 +21,7 @@ import type {
 import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors";
 import { workspaceChanges } from "@/lib/client/fsChanges";
 import { retainWorkspaceWatch } from "@/lib/client/fsWatch";
+import { addBusyCheck } from "@/lib/platform/otaSafeApply";
 import { getClient, onAppEvent } from "@/lib/store/appStore";
 import { conflictFromWrite, keepMineBaseEtag } from "./conflict";
 import {
@@ -301,6 +302,8 @@ const PREFERRED_FILES = [
 
 /** Open tabs belong to a project, not to the editor component's lifetime. */
 const IDE_CACHE = new IdeWorkspaceCache();
+// Unsaved edits live only in this page: a phone's own update must not reload it.
+addBusyCheck(() => IDE_CACHE.holdsEdits());
 
 /** The IDE's remembered workspaces; for tests. */
 export function ideCacheForTests(): IdeWorkspaceCache {

@@ -2812,6 +2812,15 @@ pub(crate) const RESTART_CONTINUE_PROMPT: &str = "rein restarted while you were 
      repeat one that changes state, confirm it did not take effect and is not still \
      running; if you cannot tell, say so instead of repeating it.";
 
+/// What a continuation says ahead of the person's message when the restart came
+/// before the agent confirmed it. The agent may have it all the same: a prompt
+/// whose write had started is not known to have arrived.
+const RESTART_UNDELIVERED_PROMPT: &str = "rein restarted before it could confirm that you \
+     received the message below. If you already started on it, continue where you left \
+     off, and before you repeat a command or other action that changes state, confirm it \
+     did not take effect and is not still running. Otherwise the message is new to you: \
+     start on it now.";
+
 /// How many restarts in a row may cut the same work short before rein stops
 /// continuing it on its own (T3 Code's limit): a turn that crashes the daemon
 /// would otherwise restart it forever.
@@ -9334,6 +9343,37 @@ impl ThreadManager {
             .clone()
             .or_else(|| turn.and_then(|(_, grant)| grant));
         (turn_id, grant)
+    }
+
+    /// What a tool call on `thread_id` is admitted under, read under one lock:
+    /// [`Self::tool_admission`], and the most the running turn may do.
+    ///
+    /// A workflow step or a scheduled run can hold its turn below the thread's
+    /// own mode without any outside grant. Work the turn starts must keep to
+    /// that limit.
+    pub async fn admission(&self, thread_id: &ThreadId) -> rein_mcp::provider::ToolAdmission {
+        let Ok(handle) = self.inner.handle(thread_id).await else {
+            return rein_mcp::provider::ToolAdmission::default();
+        };
+        let record = handle.read().await;
+        let active = record.active.as_ref();
+        let ceiling = active
+            .and_then(|active| active.dispatch.ceiling())
+            .or_else(|| {
+                // Work a limited turn left running keeps its session's limit.
+                record
+                    .session
+                    .generation()
+                    .and_then(|generation| record.session.ceiling_for(generation))
+            });
+        rein_mcp::provider::ToolAdmission {
+            turn_id: active.map(|active| active.dispatch.turn_id.clone()),
+            grant: record
+                .peer_bound
+                .clone()
+                .or_else(|| active.and_then(|active| active.dispatch.grant().cloned())),
+            ceiling,
+        }
     }
 
     /// The running turn and its outside grant, read under one lock.
@@ -17456,21 +17496,29 @@ impl ThreadManager {
         {
             return Ok(accepted);
         }
-        let sent = self
-            .send_message_with_work(
-                thread_id,
-                RESTART_CONTINUE_PROMPT.to_owned(),
-                Vec::new(),
-                SendWork {
-                    mode: SendMode::Queue,
-                    item_id: Some(client_item_id(&client_message_id)),
-                    automatic,
-                    client_message_id: Some(client_message_id.clone()),
-                    restart_of: Some(turn_id.clone()),
-                    ..SendWork::default()
-                },
-            )
+        let work = || SendWork {
+            mode: SendMode::Queue,
+            item_id: Some(client_item_id(&client_message_id)),
+            automatic,
+            client_message_id: Some(client_message_id.clone()),
+            restart_of: Some(turn_id.clone()),
+            ..SendWork::default()
+        };
+        let (text, files) = self
+            .inner
+            .undelivered_prompt(thread_id, turn_id)
+            .await?
+            .unwrap_or_else(|| (RESTART_CONTINUE_PROMPT.to_owned(), Vec::new()));
+        let mut sent = self
+            .send_message_with_work(thread_id, text.clone(), files.clone(), work())
             .await;
+        // A file that is gone must not keep the words from the agent.
+        if !files.is_empty() && matches!(sent, Err(ManagerError::InvalidRequest(_))) {
+            tracing::warn!(%thread_id, "a continued message's files are gone; sending its text alone");
+            sent = self
+                .send_message_with_work(thread_id, text, Vec::new(), work())
+                .await;
+        }
         match sent {
             // Two asks raced: the other one's continuation is the answer.
             Err(ManagerError::Conflict(message)) => self
@@ -19457,6 +19505,15 @@ impl ThreadManager {
                     // with the same signal a quit sends it, which every
                     // adapter's CLI handles by saving its conversation.
                     let before = record.meta.restart.interrupted.clone();
+                    // A message from the queue that no agent was given yet has
+                    // no transcript row: it goes back to the queue, where a
+                    // crash here would have put it as well.
+                    if let Some(position) = record.promoted_claim_position(&turn_id) {
+                        let claim = &mut record.meta.claimed[position];
+                        if claim.from_queue && claim.state == QueuedClaimState::Claimed {
+                            claim.state = QueuedClaimState::Refused;
+                        }
+                    }
                     record.meta.restart.interrupted = restart_mark(
                         &record,
                         &turn_id,
@@ -21562,6 +21619,71 @@ impl Inner {
                 event: event.clone(),
             });
         }
+    }
+
+    /// What to send for `turn_id` when a restart cut it short before the agent
+    /// confirmed its prompt: the person's words, with their files. `None` when
+    /// the agent had them, so a plain "continue" is enough.
+    ///
+    /// The journal keeps a message's id as pending until a provider accepts
+    /// it, through a planned stop and a crash alike.
+    async fn undelivered_prompt(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<Option<(String, Vec<AttachmentId>)>, ManagerError> {
+        let unread = |error: crate::journal::JournalError| {
+            ManagerError::Internal(format!(
+                "could not read what the restart left undelivered: {error}"
+            ))
+        };
+        let pending = self
+            .journal
+            .pending_item_ids(thread_id)
+            .await
+            .map_err(unread)?;
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        let mut words = Vec::new();
+        let mut files = Vec::new();
+        for wire in self
+            .journal
+            .read_wire_since(thread_id, 0)
+            .await
+            .map_err(unread)?
+        {
+            if let Event::ItemCompleted {
+                turn_id: of,
+                item:
+                    Item::Message {
+                        item_id,
+                        role: MessageRole::User,
+                        text,
+                        attachments,
+                    },
+                ..
+            } = wire.event
+                && &of == turn_id
+                && pending.contains(&item_id)
+            {
+                words.push(text);
+                files.extend(attachments.into_iter().map(|file| file.id));
+            }
+        }
+        let words = words.join("\n\n");
+        if words.is_empty() && files.is_empty() {
+            return Ok(None);
+        }
+        // A continuation that was itself cut short already says what it is.
+        let text = if words.starts_with(RESTART_CONTINUE_PROMPT)
+            || words.starts_with(RESTART_UNDELIVERED_PROMPT)
+        {
+            words
+        } else {
+            format!("{RESTART_UNDELIVERED_PROMPT}\n\n{words}")
+        };
+        Ok(Some((text, files)))
     }
 
     /// The thread's visible messages, oldest first, read from the journal.
@@ -28510,6 +28632,15 @@ impl Inner {
             {
                 let _ = dead.lock().await.shutdown().await;
             }
+            return;
+        }
+
+        // The daemon is stopping, and its shutdown has not reached this thread
+        // yet (it ends one agent after another). The turn is still working:
+        // the shutdown settles it with the mark that continues it after the
+        // restart (ADR-117) and ends the session gently. Settling it here
+        // would call it failed and kill the agent.
+        if self.closed.load(Ordering::SeqCst) {
             return;
         }
 

@@ -1647,6 +1647,7 @@ async fn a_watch_binds_the_turn_that_called_the_tool() {
         ToolCallContext::new(scope, "rein", Duration::from_secs(5)).with_admission(ToolAdmission {
             turn_id: Some(rein_protocol::TurnId::new("turn-admitted")),
             grant: Some(admitted.clone()),
+            ceiling: None,
         });
     provider
         .call_tool("watch_pull_request", json!({"number": 7}), &context)
@@ -4185,6 +4186,7 @@ mod watch_grant {
             .map(|(turn_id, grant)| rein_mcp::provider::ToolAdmission {
                 turn_id: Some(turn_id),
                 grant,
+                ceiling: None,
             })
             .unwrap_or_default();
         let context =
@@ -4349,6 +4351,7 @@ mod watch_grant {
             .map(|(turn_id, grant)| rein_mcp::provider::ToolAdmission {
                 turn_id: Some(turn_id),
                 grant,
+                ceiling: None,
             })
             .unwrap_or_default();
         let context =
@@ -4576,6 +4579,7 @@ async fn a_delegation_binds_the_admitted_turn_not_the_live_one() {
             family: "family-supervised".into(),
             ceiling: Some(RuntimeMode::ApprovalRequired),
         }),
+        ceiling: None,
     });
     let spawned = provider
         .call_tool(
@@ -4958,6 +4962,7 @@ async fn an_agent_stops_a_claude_workflow_and_the_conversation_goes_on() {
         .with_admission(rein_mcp::provider::ToolAdmission {
             turn_id: Some(turn_id.clone()),
             grant: None,
+            ceiling: None,
         });
 
     let unknown = provider

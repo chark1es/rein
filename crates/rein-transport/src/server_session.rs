@@ -59,7 +59,7 @@ impl PairingPolicy {
         self.allow_psk_pairing = allow;
     }
 
-    /// Permanently rejects a device key.
+    /// Rejects a device key until it pairs again with a new one-time secret.
     pub fn revoke(&mut self, key: [u8; KEY_LEN]) {
         self.revoked.insert(key);
         self.allowed.remove(&key);
@@ -96,7 +96,14 @@ impl PairingPolicy {
     /// the device.
     pub fn authorize(&self, key: &[u8; KEY_LEN], used_psk: bool) -> Result<bool, RejectReason> {
         if self.revoked.contains(key) {
-            return Err(RejectReason::Revoked);
+            // While a one-time secret is armed, a removed device may pair
+            // again like a new one: it is asked for the secret, which it only
+            // has when somebody here showed it a new code.
+            return match (self.allow_psk_pairing, used_psk) {
+                (true, true) => Ok(true),
+                (true, false) => Err(RejectReason::NotPaired),
+                (false, _) => Err(RejectReason::Revoked),
+            };
         }
         if self.allowed.contains(key) {
             return Ok(false);
@@ -761,7 +768,18 @@ mod tests {
         );
         let mut revoked = policy.clone();
         revoked.revoke(known);
+        // Removed, then paired again with a new code: asked for the secret
+        // first, and let in only with it.
+        assert_eq!(
+            revoked.authorize(&known, false),
+            Err(RejectReason::NotPaired)
+        );
+        assert_eq!(revoked.authorize(&known, true), Ok(true));
+        revoked.set_psk_pairing(false);
         assert_eq!(revoked.authorize(&known, true), Err(RejectReason::Revoked));
+        assert_eq!(revoked.authorize(&known, false), Err(RejectReason::Revoked));
+        revoked.allow(known);
+        assert_eq!(revoked.authorize(&known, false), Ok(false));
     }
 
     #[test]

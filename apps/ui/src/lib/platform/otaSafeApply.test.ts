@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  addBusyCheck,
   composing,
   holdBusy,
   noteHandOff,
@@ -89,6 +90,18 @@ describe("applying a downloaded interface at a safe return", () => {
     release();
     away(OTA_APPLY_AWAY_MS);
     expect(applied()).toBe(1);
+  });
+
+  it("waits while something unsaved lives only in this page", () => {
+    const { away, applied } = setup();
+    let unsaved = true;
+    const remove = addBusyCheck(() => unsaved);
+    away(OTA_APPLY_AWAY_MS);
+    expect(applied()).toBe(0);
+    unsaved = false;
+    away(OTA_APPLY_AWAY_MS);
+    expect(applied()).toBe(1);
+    remove();
   });
 
   it("waits while the person has something typed in a focused field", () => {

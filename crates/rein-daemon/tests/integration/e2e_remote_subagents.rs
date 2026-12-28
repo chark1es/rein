@@ -290,6 +290,7 @@ fn under(grant: &rein_protocol::WorkGrant) -> rein_mcp::provider::ToolAdmission 
     rein_mcp::provider::ToolAdmission {
         turn_id: None,
         grant: Some(grant.clone()),
+        ceiling: None,
     }
 }
 
@@ -1825,6 +1826,7 @@ async fn a_revoked_grant_sends_nothing_to_another_computer() {
             family: "no-such-family".into(),
             ceiling: None,
         }),
+        ceiling: None,
     };
     let error = b
         .subagents

@@ -609,9 +609,9 @@ OpenCode's `subagent`) cannot be resumed by rein; message the thread instead.
   `git worktree add`. If it fails, the start fails and leaves neither the worktree nor its
   branch, unless the hook made files git does not ignore: then **Settings → Worktrees** lists it.
   Removing it there names what is in it, such as a clone your build tool made, and
-  **Remove anyway** then removes all of it. The same holds for a cancel, a Stop or a budget overrun once
+  **Remove anyway** then removes all of it. The same holds for a budget overrun, and for a cancel or a Stop once
   a turn of the child has completed, in this run or an earlier one. Before that,
-  they delete the worktree and its branch, unless something still runs there,
+  a cancel or a Stop deletes the worktree and its branch, unless something still runs there,
   another repository is in it, or a ref only it has (`refs/worktree`, a bisect).
   A Stop or a cancel ends the wait for the child's background work, not always
   the work itself, so rein looks at what really runs: tasks the harness reports,

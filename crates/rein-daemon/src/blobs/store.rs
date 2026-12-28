@@ -1709,7 +1709,13 @@ fn place_upload(
             .join("pending")
             .join(format!("{}.place.part", new_upload_id()));
         let placed = std::fs::copy(source, &staged)
-            .and_then(|_| std::fs::File::open(&staged)?.sync_all())
+            // Opened to write: Windows refuses to sync a read-only handle.
+            .and_then(|_| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&staged)?
+                    .sync_all()
+            })
             .and_then(|()| std::fs::rename(&staged, &blob_path));
         if let Err(error) = placed {
             let _ = std::fs::remove_file(&staged);

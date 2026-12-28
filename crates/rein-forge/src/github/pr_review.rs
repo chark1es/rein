@@ -57,6 +57,9 @@ query($owner: String!, $repo: String!, $number: Int!) {
   }
 }"#;
 
+/// The part of [`TOOLS`] GitHub answers only for a token with `read:org`.
+const TEAM_FIELDS: &str = "            ... on Team { slug name }\n";
+
 const COMMENTS: &str = r#"
 query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $repo) {
@@ -119,11 +122,25 @@ impl GitHubClient {
         validate_repo(repo)?;
         let variables = json!({"owner": repo.owner, "repo": repo.repo, "number": number});
         let (data, comments, threads) = tokio::try_join!(
-            self.action_data(TOOLS, variables),
+            self.tools_data(variables),
             self.tool_pages(COMMENTS, repo, number, "comments"),
             self.tool_pages(THREADS, repo, number, "reviewThreads"),
         )?;
         map_tools(repo, number, &data["repository"], &comments, &threads)
+    }
+
+    /// Reads [`TOOLS`]. GitHub refuses the whole query when the token may not
+    /// read a team's name (`read:org`, which rein's own sign-in does not ask
+    /// for), so it is asked again without the teams: a requested team is then
+    /// missing from the list, and everything else works.
+    async fn tools_data(&self, variables: Value) -> Result<Value> {
+        match self.action_data(TOOLS, variables.clone()).await {
+            Err(ForgeError::Forbidden { .. }) => {
+                self.action_data(&TOOLS.replace(TEAM_FIELDS, ""), variables)
+                    .await
+            }
+            answer => answer,
+        }
     }
 
     /// Every node of one paged connection of the pull request.

@@ -1568,6 +1568,47 @@ async fn stopping_a_follow_up_keeps_the_earlier_runs_branch() {
     daemon.stop().await;
 }
 
+/// A child cut off by its time limit in its very first turn keeps its branch and
+/// what it committed: nobody chose to throw that away.
+#[tokio::test]
+async fn a_child_over_its_time_limit_keeps_what_it_committed() {
+    let repo = git_repo();
+    let child = FakeHarness::with_events(vec![HarnessEvent::TextDelta {
+        text: "working".into(),
+    }])
+    .with_kind(HarnessKind::Codex);
+    let daemon = boot_with_catalog(catalog_with_child(child)).await;
+    let root = create_parent(&daemon, repo.path()).await;
+    let mut request = worktree_request(&root, "write it");
+    request.budget.max_wall_time_secs = Some(3);
+    let child = daemon.subagents.spawn(request).await.expect("child");
+    let checkout = std::path::PathBuf::from(&child.workspace_path);
+    std::fs::write(checkout.join("work.txt"), "an hour of work").expect("work");
+    assert!(git_ok(&checkout, &["add", "work.txt"]));
+    assert!(git_ok(
+        &checkout,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@rein.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "work"
+        ]
+    ));
+    let done = daemon
+        .subagents
+        .wait(&child.subagent_id, Duration::from_secs(20))
+        .await
+        .expect("record");
+    assert_eq!(done.state, SubagentState::BudgetExceeded, "{done:?}");
+    let file = format!("refs/heads/{}:work.txt", child.branch.expect("branch"));
+    assert!(git_ok(repo.path(), &["cat-file", "-e", &file]));
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn a_wall_time_budget_interrupts_the_child() {
     let daemon = boot().await;

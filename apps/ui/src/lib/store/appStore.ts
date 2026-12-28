@@ -5216,7 +5216,13 @@ export function applyEvent(state: AppState, envelope: EventEnvelope): AppState {
       held.length >= HELD_EVENTS_MAX
         ? { ...currentLog, heldOverflow: true }
         : { ...currentLog, held: [...held, { seq: envelope.seq, event }] };
-  } else if (currentLog.loaded && !currentLog.cached) {
+  } else if (
+    currentLog.loaded &&
+    !currentLog.cached &&
+    // A read of the thread can overtake events still waiting for their frame:
+    // the log already holds those.
+    envelope.seq > currentLog.nextSeq
+  ) {
     folded = foldEvent(currentLog, event, { seq: envelope.seq });
     if (envelope.seq > folded.nextSeq) folded = { ...folded, nextSeq: envelope.seq };
     if (folded.needsTail) {
@@ -6462,6 +6468,26 @@ export function pendingApprovalIn(log: ThreadLog | undefined): string | null {
     for (const item of turn.items) {
       if (item.kind !== "approval") continue;
       const status = log.approvals[item.approvalId]?.status ?? "pending";
+      if (status === "pending" || status === "error" || status === "unclear")
+        return item.approvalId;
+    }
+  }
+  return null;
+}
+
+/**
+ * The approval a shortcut or the palette may answer: only the one whose card
+ * is on screen. While its answer is on the way the card stays, so the next
+ * request behind it is not offered: nobody has seen it yet. A saved copy
+ * leaves the command out of its card, so it is not answerable either.
+ */
+export function answerableApprovalIn(log: ThreadLog | undefined): string | null {
+  if (!log || log.cached) return null;
+  for (const turn of log.turns) {
+    for (const item of turn.items) {
+      if (item.kind !== "approval") continue;
+      const status = log.approvals[item.approvalId]?.status ?? "pending";
+      if (status === "sending") return null;
       if (status === "pending" || status === "error" || status === "unclear")
         return item.approvalId;
     }

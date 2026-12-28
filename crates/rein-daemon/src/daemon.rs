@@ -1697,8 +1697,7 @@ impl rein_mcp::provider::ToolAdmissionSource for ThreadToolAdmission {
         };
         // A thread another computer's work started reads that computer's
         // grant between turns too (ADR-157).
-        let (turn_id, grant) = self.0.tool_admission(thread_id).await;
-        rein_mcp::provider::ToolAdmission { turn_id, grant }
+        self.0.admission(thread_id).await
     }
 }
 
@@ -3375,6 +3374,8 @@ mod tests {
                 "forge-hosts.json",
                 "linear-accounts.json",
                 "linear-projects.json",
+                "jira-accounts.json",
+                "jira-projects.json",
                 "connect-credentials.json",
                 "devices.json",
                 "projects.json",

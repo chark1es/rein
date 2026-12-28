@@ -218,6 +218,44 @@ async fn github_offers_what_its_own_flags_allow() {
     );
 }
 
+/// rein's own GitHub sign-in has no `read:org`, and GitHub refuses a whole query
+/// that names a team without it. Everything else still loads.
+#[tokio::test]
+async fn github_tools_load_with_a_token_that_may_not_read_teams() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .and(body_string_contains("on Team"))
+        .respond_with(ok(json!({"errors": [{
+            "type": "INSUFFICIENT_SCOPES",
+            "message": "Your token has not been granted the required scopes: read:org"
+        }]})))
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    github_tools(
+        &server,
+        json!({
+            "state": "OPEN", "headRefOid": "a".repeat(40), "viewerCanUpdate": true,
+            "viewerCanReact": true, "viewerDidAuthor": false, "reactionGroups": [],
+            "reviewRequests": {"nodes": [
+                {"requestedReviewer": {"__typename": "User", "login": "bob", "name": null}},
+                {"requestedReviewer": {"__typename": "Team"}}
+            ]}
+        }),
+    )
+    .await;
+    let (client, repo) = github(&server);
+    let tools = client.pr_review_tools(&repo, 42).await.expect("tools");
+    let asked: Vec<_> = tools
+        .requested_reviewers
+        .iter()
+        .map(|reviewer| reviewer.id.as_str())
+        .collect();
+    assert_eq!(asked, ["bob"]);
+}
+
 #[tokio::test]
 async fn an_edit_over_a_newer_text_sends_nothing() {
     let server = MockServer::start().await;

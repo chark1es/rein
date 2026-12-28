@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { HarnessVersionInfo } from "@/gen";
 import { ReinRequestError } from "@/lib/client/errors";
+import { emitHarnessSetupFrame } from "@/lib/client/frames";
 
 const { request, front, noClient } = vi.hoisted(() => {
   const request = vi.fn();
@@ -13,6 +14,8 @@ const { request, front, noClient } = vi.hoisted(() => {
       /** Which computer is in front: each has its own store (ADR-159). */
       key: "local",
       changes: new Set<() => void>(),
+      /** Who hears a computer's completed handshake. */
+      ready: new Set<() => void>(),
     },
     /** `getClient` throws, as before any client exists. */
     noClient: { on: false },
@@ -27,6 +30,10 @@ vi.mock("@/lib/store/appStore", () => ({
   onClientChange: (listener: () => void) => {
     front.changes.add(listener);
     return () => front.changes.delete(listener);
+  },
+  onMachineReady: (listener: () => void) => {
+    front.ready.add(listener);
+    return () => front.ready.delete(listener);
   },
   getState: () => ({ focus: front.key }),
   // A computer behind the front has no connection in these tests.
@@ -68,6 +75,36 @@ describe("harness versions store", () => {
     request.mockReset();
     front.current = { request };
     noClient.on = false;
+  });
+
+  it("reads the list again when an install elsewhere finished", async () => {
+    request.mockResolvedValue({ type: "harness_versions", harnesses: [row({ installed: null })] });
+    ensureHarnessEvents();
+    await loadHarnessVersions();
+    request.mockResolvedValue({ type: "harness_versions", harnesses: [row()] });
+    emitHarnessSetupFrame(
+      front.current as never,
+      {
+        type: "finished",
+        harness: "codex",
+        step: "install",
+        outcome: "done",
+        message: "ok",
+      } as never,
+    );
+    await vi.waitFor(() => expect(getHarnessState().rows[0]?.installed).toBe("0.168.0"));
+  });
+
+  it("reads the list again after a handshake only when the last read failed", async () => {
+    request.mockRejectedValueOnce(new Error("not connected in time"));
+    ensureHarnessEvents();
+    expect(await loadHarnessVersions()).toBe(false);
+    request.mockResolvedValue({ type: "harness_versions", harnesses: [row()] });
+    for (const listener of [...front.ready]) listener();
+    await vi.waitFor(() => expect(getHarnessState().rows).toHaveLength(1));
+    const reads = request.mock.calls.length;
+    for (const listener of [...front.ready]) listener();
+    expect(request.mock.calls.length).toBe(reads);
   });
 
   it("loads rows and counts the ones with an update", async () => {

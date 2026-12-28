@@ -32,6 +32,15 @@ describe("IdeWorkspaceCache", () => {
     expect(cache.get("w0")).toBeUndefined();
   });
 
+  it("says whether any workspace holds an unsaved edit", () => {
+    const cache = new IdeWorkspaceCache(1, 3);
+    cache.set("a", stateWith("mine", "disk"));
+    cache.set("b", stateWith("x"));
+    expect(cache.holdsEdits()).toBe(true);
+    cache.set("a", stateWith("mine"));
+    expect(cache.holdsEdits()).toBe(false);
+  });
+
   it("does no eviction work while the same workspace keeps changing", () => {
     const cache = new IdeWorkspaceCache(1, 3);
     cache.set("old", stateWith("x"));

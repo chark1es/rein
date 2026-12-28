@@ -105,7 +105,9 @@ impl SubagentManager {
                     "the parent thread {parent} of subagent {subagent_id} no longer exists"
                 ))
             })?;
-        let grant = admission.and_then(|admission| admission.grant);
+        let (grant, ceiling) = admission.map_or((None, None), |admission| {
+            (admission.grant, admission.ceiling)
+        });
         if !self.inner.threads.grant_allows(grant.as_ref()) {
             return Err(SubagentError::Conflict(
                 if super::is_peer_grant(grant.as_ref()) {
@@ -118,7 +120,7 @@ impl SubagentManager {
         }
         let authority = RunAuthority {
             mode: super::launch::later_mode(
-                super::inherited_mode(parent.runtime_mode, grant.as_ref()),
+                super::inherited_mode(parent.runtime_mode, grant.as_ref(), ceiling),
                 &launch,
             ),
             grant,
@@ -258,10 +260,7 @@ impl Inner {
                 // Unless something still ran in it then: both were kept.
                 if !previous.answered
                     && std::fs::symlink_metadata(dest).is_err()
-                    && matches!(
-                        previous.view.state,
-                        SubagentState::Cancelled | SubagentState::BudgetExceeded
-                    )
+                    && previous.view.state == SubagentState::Cancelled
                 {
                     return Err(SubagentError::Conflict(format!(
                         "the subagent was stopped, and its worktree and branch {branch} were \

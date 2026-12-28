@@ -115,6 +115,11 @@ export class IdeWorkspaceCache {
     }
   }
 
+  /** Whether any workspace holds an edit not yet saved. */
+  holdsEdits(): boolean {
+    return [...this.entries.values()].some(holdsEdits);
+  }
+
   /** Workspaces remembered, and how many keep their contents; for tests. */
   sizes(): { total: number; full: number } {
     return { total: this.entries.size, full: this.entries.size - this.slim.size };

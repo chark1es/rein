@@ -26,13 +26,13 @@ import { recentThreads } from "@/lib/recentThreads";
 import { isSettingsRoute } from "@/lib/router";
 import { canSnooze, firstSnoozePreset } from "@/lib/snooze";
 import {
+  answerableApprovalIn,
   getState,
   interruptThread,
   navigate,
   openNewThread,
   openShortcuts,
   openThread,
-  pendingApprovalIn,
   pendingApprovalKind,
   pushToast,
   requestComposerFocus,
@@ -179,7 +179,7 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
     case "approval.approve":
     case "approval.deny": {
       if (!openId) return false;
-      const approvalId = pendingApprovalIn(state.logs[openId]);
+      const approvalId = answerableApprovalIn(state.logs[openId]);
       if (!approvalId) return false;
       // A question is answered in its own fields (ADR-156); the approve
       // chord has nothing to send for it.
@@ -379,6 +379,11 @@ export function useKeyboardShortcuts(): void {
       if (chord && claimsBrowserChord(formatChord(chord))) event.preventDefault();
       if (isTypingTarget(event.target) && !commandSpec(id).inInputs) return;
       if (id === "thread.undo" && isTypingTarget(event.target) && !undoClaimsShortcut()) return;
+      // A held key answers one request, never the ones that come after it.
+      if (event.repeat && (id === "approval.approve" || id === "approval.deny")) {
+        event.preventDefault();
+        return;
+      }
       if (runCommand(id, state)) {
         event.preventDefault();
         if (id === "thread.undo") heldUndoKey = event.code;

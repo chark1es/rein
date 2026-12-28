@@ -2569,6 +2569,7 @@ mod tests {
         let admission = |grant: &rein_protocol::WorkGrant| rein_mcp::provider::ToolAdmission {
             turn_id: None,
             grant: Some(grant.clone()),
+            ceiling: None,
         };
         let error = manager
             .spawn_admitted(helper_request(&parent, Some("host_nas")), admission(&grant))
@@ -2599,6 +2600,7 @@ mod tests {
         let admission = || rein_mcp::provider::ToolAdmission {
             turn_id: None,
             grant: Some(grant.clone()),
+            ceiling: None,
         };
         let helper = manager
             .spawn_admitted(helper_request(&parent, None), admission())
@@ -2897,5 +2899,54 @@ mod tests {
             peer_mode(RuntimeMode::ApprovalRequired, limit),
             RuntimeMode::ApprovalRequired
         );
+    }
+
+    /// A workflow step held below its thread's own mode starts a helper: the
+    /// helper gets no more than the step has.
+    #[tokio::test]
+    async fn a_helper_of_a_limited_turn_keeps_its_limit() {
+        let completed = vec![rein_harness::HarnessEvent::TurnCompleted {
+            status: rein_protocol::TurnStatus::Completed,
+            usage: rein_protocol::Usage::default(),
+        }];
+        // The first turn ends, every later one keeps running.
+        let claude = rein_harness::FakeHarness::with_session_scripts(vec![completed, Vec::new()]);
+        let (manager, _data, _home, project) =
+            peer_host_with(super::super::SubagentOptions::default(), claude).await;
+        let threads = Arc::clone(&manager.inner.threads);
+        let parent = local_parent(&manager, &project).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while threads.turn_in_flight(&parent).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first turn ends");
+        threads
+            .send_workflow_message(
+                &parent,
+                "workflow-1-0",
+                "go on".into(),
+                RuntimeMode::ApprovalRequired,
+            )
+            .await
+            .expect("the step");
+        let admission = threads.admission(&parent).await;
+        assert!(admission.turn_id.is_some(), "the step's turn runs");
+        assert_eq!(admission.ceiling, Some(RuntimeMode::ApprovalRequired));
+        let helper = manager
+            .spawn_admitted(helper_request(&parent, None), admission)
+            .await
+            .expect("a helper");
+        let child = helper.child_thread_id.expect("child thread");
+        let mode = threads
+            .thread_summary(&child)
+            .await
+            .expect("child")
+            .runtime_mode;
+        assert_eq!(mode, RuntimeMode::ApprovalRequired);
+        let parent = threads.thread_summary(&parent).await.expect("parent");
+        assert_eq!(parent.runtime_mode, RuntimeMode::FullAccess);
+        threads.shutdown().await;
     }
 }
