@@ -62,7 +62,9 @@ const STABLE_AFTER: Duration = Duration::from_secs(30);
 
 /// The spread of reconnects after the relay announces a restart.
 ///
-/// Close code 1012 means the relay is restarting on purpose: every daemon
+/// Close code 1012 means the relay is restarting on purpose. A relay with many
+/// daemons names a longer spread in the close reason
+/// ([`rein_protocol::relay_restart`]); without one every daemon
 /// comes back within this window, spread so they do not arrive at once, and
 /// ahead of client reconnect jitter so clients find the daemon already online
 /// (ADR-127, ADR-178). The first restart since the link was last stable is not
@@ -1289,8 +1291,9 @@ fn session_failure(client: &ConnectClient, error: &anyhow::Error) -> DialFailure
 /// How one connection or attempt ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinkEnd {
-    /// The relay is restarting (close code 1012).
-    Restarting,
+    /// The relay is restarting (close code 1012); its daemons come back spread
+    /// over this long.
+    Restarting(Duration),
     /// Another process changed the stored session; reconnect at once with it.
     CredentialsChanged,
     /// The stored session is gone.
@@ -1309,7 +1312,7 @@ impl From<DialFailure> for LinkEnd {
         match failure {
             DialFailure::NotSignedIn => Self::NotSignedIn,
             DialFailure::SignedOut => Self::SignedOut,
-            DialFailure::Restarting => Self::Restarting,
+            DialFailure::Restarting => Self::Restarting(RESTART_JITTER),
             DialFailure::SessionChanged => Self::CredentialsChanged,
             DialFailure::Unauthorized => Self::Failed(RelayLinkError::Refused, Some(401)),
             DialFailure::Failed {
@@ -1318,6 +1321,14 @@ impl From<DialFailure> for LinkEnd {
             } => Self::Failed(reason, http_status),
         }
     }
+}
+
+/// How long a restarting relay's daemons take to come back: what its close
+/// reason asks for, and never less than [`RESTART_JITTER`].
+fn restart_spread(reason: &str) -> Duration {
+    rein_protocol::relay_restart::relay_restart_spread(reason).map_or(RESTART_JITTER, |secs| {
+        Duration::from_secs(u64::from(secs)).max(RESTART_JITTER)
+    })
 }
 
 /// The reconnect delay policy: half-jitter exponential backoff.
@@ -1340,15 +1351,15 @@ impl Backoff {
             self.restarts = 0;
         }
         match end {
-            LinkEnd::Restarting if self.restarts == 0 => {
+            LinkEnd::Restarting(spread) if self.restarts == 0 => {
                 self.restarts = 1;
-                RESTART_JITTER.mul_f64(unit)
+                spread.mul_f64(unit)
             }
             // A relay that is still restarting: back off like any failure,
             // but never sooner than a first restart could have been.
-            LinkEnd::Restarting => {
+            LinkEnd::Restarting(spread) => {
                 self.restarts = self.restarts.saturating_add(1);
-                self.failure_delay(unit).max(RESTART_JITTER.mul_f64(unit))
+                self.failure_delay(unit).max(spread.mul_f64(unit))
             }
             LinkEnd::CredentialsChanged
             | LinkEnd::NotSignedIn
@@ -1472,7 +1483,7 @@ async fn supervise(context: &RelayContext, dial: &dyn RelayDial) {
                 last_error = None;
                 continue;
             }
-            LinkEnd::Restarting => {
+            LinkEnd::Restarting(_) => {
                 tracing::info!("the relay is restarting; reconnecting shortly");
                 last_error = Some((RelayLinkError::Restarting, None));
             }
@@ -1865,13 +1876,12 @@ async fn serve_socket(
                         }
                     }
                     Some(Ok(Message::Close(frame))) => {
-                        let restarting = frame
+                        let restart = frame
                             .as_ref()
-                            .is_some_and(|frame| u16::from(frame.code) == CLOSE_SERVICE_RESTART);
-                        break if restarting {
-                            LinkEnd::Restarting
-                        } else {
-                            LinkEnd::Failed(RelayLinkError::Closed, None)
+                            .filter(|frame| u16::from(frame.code) == CLOSE_SERVICE_RESTART);
+                        break match restart {
+                            Some(frame) => LinkEnd::Restarting(restart_spread(&frame.reason)),
+                            None => LinkEnd::Failed(RelayLinkError::Closed, None),
                         };
                     }
                     Some(Err(_)) | None => break LinkEnd::Failed(RelayLinkError::Closed, None),
@@ -4032,9 +4042,28 @@ mod tests {
                 failures: 4,
                 restarts: 0,
             };
-            let delay = backoff.next_delay(LinkEnd::Restarting, Some(Duration::from_secs(1)), unit);
+            let delay = backoff.next_delay(
+                LinkEnd::Restarting(RESTART_JITTER),
+                Some(Duration::from_secs(1)),
+                unit,
+            );
             assert!(delay <= RESTART_JITTER, "{delay:?}");
             assert_eq!(backoff.failures, 4, "a restart is not a failure");
+        }
+    }
+
+    /// A relay with thousands of daemons asks them to return over a longer time.
+    #[test]
+    fn a_large_relay_spreads_its_daemons_out() {
+        assert_eq!(restart_spread("relay_restarting"), RESTART_JITTER);
+        assert_eq!(restart_spread("relay_restarting spread=1"), RESTART_JITTER);
+        let spread = restart_spread("relay_restarting spread=50");
+        assert_eq!(spread, Duration::from_secs(50));
+        for (unit, wait) in [(0.0, 0), (0.5, 25)] {
+            let mut backoff = Backoff::default();
+            let delay = backoff.next_delay(LinkEnd::Restarting(spread), Some(STABLE_AFTER), unit);
+            assert_eq!(delay, Duration::from_secs(wait));
+            assert_eq!(backoff.failures, 0, "a restart is not a failure");
         }
     }
 
@@ -4045,7 +4074,7 @@ mod tests {
         // The relay closes with 1012, then answers every redial with a 503
         // "restarting" for a while.
         for _ in 0..8 {
-            delays.push(backoff.next_delay(LinkEnd::Restarting, None, 0.999_999));
+            delays.push(backoff.next_delay(LinkEnd::Restarting(RESTART_JITTER), None, 0.999_999));
         }
         assert!(delays[0] <= RESTART_JITTER);
         assert!(
@@ -4057,7 +4086,8 @@ mod tests {
             "{delays:?}"
         );
         // A stable connection starts over: the next restart is a restart.
-        let after = backoff.next_delay(LinkEnd::Restarting, Some(STABLE_AFTER), 0.0);
+        let after =
+            backoff.next_delay(LinkEnd::Restarting(RESTART_JITTER), Some(STABLE_AFTER), 0.0);
         assert_eq!(after, Duration::ZERO);
         assert_eq!(backoff.failures, 0);
     }
@@ -4154,7 +4184,7 @@ mod tests {
         assert_eq!(upgrade_failure(&restarting), DialFailure::Restarting);
         assert_eq!(
             LinkEnd::from(DialFailure::Restarting),
-            LinkEnd::Restarting,
+            LinkEnd::Restarting(RESTART_JITTER),
             "a restarting relay's 503 reconnects like close code 1012"
         );
         assert_eq!(

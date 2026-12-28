@@ -345,7 +345,7 @@ impl Default for Config {
             pairing_ttl_secs: 300,
             auth_flow_ttl_secs: 600,
             refresh_grace_secs: 30,
-            dpop_max_skew_secs: 60,
+            dpop_max_skew_secs: crate::dpop::DEFAULT_SKEW_SECS,
             allow_insecure: false,
             trust_forwarded_for: false,
             forwarded_for_hops: 1,

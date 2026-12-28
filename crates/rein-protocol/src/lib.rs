@@ -108,6 +108,7 @@ mod ts {
     #[ignore = "needs the `ts` feature: run scripts/check-bindings.sh"]
     fn the_typescript_bindings_are_current() {}
 }
+pub mod relay_restart;
 mod usage;
 pub mod vault_status;
 pub mod vault_sync;

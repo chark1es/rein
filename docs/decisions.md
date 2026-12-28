@@ -21860,3 +21860,43 @@ screens, and "Require approval for new devices" (ADR-121) still holds new accoun
 
 A relay or daemon from before this keeps its own default. The app names the scopes it wants, so a
 new app gets the same result from either.
+
+## ADR-290: A relay for tens of thousands of computers
+
+**Status:** accepted. Changes the restart jitter of ADR-178, the replay cache of ADR-218 and what
+`PUT /v1/machines/{id}/hosts` and `/addresses` write.
+
+### Context
+
+Reading the relay for a larger release found limits that a few hundred computers never reach. An idle
+computer sends about 16 signed requests in five minutes and reports its hosts and addresses once a
+minute.
+
+- The replay cache remembered each proof for five minutes and held 294,912, which about 18,000
+  computers fill. It then refused every signed request, from everyone.
+- Each report wrote an audit row, changed or not: 2,880 a day for each computer, kept for 90 days.
+- Every daemon came back within 1.5 s of a restart, sized for about 1,500 of them.
+- An idle socket held a 128 KiB read buffer.
+- Every phone alert read the whole `devices` table, because the join compares `id::text`.
+
+### Decision
+
+- **A proof is remembered while its timestamp would be accepted,** plus ten seconds, instead of five
+  minutes. That is all a replay cache is for. The cache holds up to 1.2 million proofs, and a device's
+  own limits shrink with the time, so the rate they allow stays the same.
+- **A report that says nothing new writes nothing,** neither the rows nor an audit entry.
+- **The relay says how far to spread out.** It knows how many computers it has. Above 200 it adds
+  ` spread=<seconds>` to the close reason of code 1012, one second for every 200 and at most 60. A daemon
+  waits a random part of that, and never more than two minutes whatever a relay asks. Older daemons
+  read only the code. A small relay keeps the quick return of ADR-178.
+- **A relay socket reads 16 KiB at a time.** Larger frames still get the room they need.
+- **`devices` has an index on `id::text`** (migration 0026).
+- **The relay warns once** when it ignores `X-Forwarded-For`, or when the header has fewer entries than
+  the configured hops. In both cases all clients behind the proxy share one rate limit, and nothing
+  said so.
+
+### Consequences
+
+After a restart, a phone may wait up to a minute for a computer on a very large relay. A relay that
+crashes sends no reason, and daemons then use their ordinary backoff. The relay stays a single process.
+None of this was measured under load: the numbers come from the code, and a load test should confirm them.

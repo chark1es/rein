@@ -524,8 +524,9 @@ pub struct RelayHub {
     heartbeats: AtomicU64,
     /// Heartbeats waiting for the background writer.
     heartbeat_queue: Arc<HeartbeatQueue>,
-    /// Becomes true once the relay starts shutting down.
-    shutdown: watch::Sender<bool>,
+    /// Set once the relay starts shutting down, to the seconds its daemons
+    /// should spread their return over (0 leaves it to them).
+    shutdown: watch::Sender<Option<u32>>,
     /// How many socket tasks are still running, for the drain.
     sockets: Arc<watch::Sender<usize>>,
     /// The sign-in each live socket was opened with (ADR-218).
@@ -627,7 +628,7 @@ impl Default for RelayHub {
             dropped: AtomicU64::new(0),
             heartbeats: AtomicU64::new(0),
             heartbeat_queue: Arc::default(),
-            shutdown: watch::Sender::new(false),
+            shutdown: watch::Sender::new(None),
             sockets: Arc::new(watch::Sender::new(0)),
             credentials: credentials::CredentialBook::default(),
             activity: activity::ActivityHub::default(),
@@ -1675,17 +1676,26 @@ impl RelayHub {
 
     /// Starts the shutdown: every socket closes with code 1012 and new relay
     /// connections are refused (ADR-089).
+    ///
+    /// The close says how far apart the daemons should come back, by how many
+    /// there are now.
     pub fn begin_shutdown(&self) {
-        self.shutdown.send_replace(true);
+        let daemons = self
+            .peers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .by_machine
+            .len();
+        self.shutdown.send_replace(Some(restart_spread(daemons)));
     }
 
     /// Whether the relay is shutting down.
     pub fn shutting_down(&self) -> bool {
-        *self.shutdown.borrow()
+        self.shutdown.borrow().is_some()
     }
 
-    /// A receiver that turns true when the relay starts shutting down.
-    pub fn shutdown_signal(&self) -> watch::Receiver<bool> {
+    /// A receiver that is set when the relay starts shutting down.
+    pub fn shutdown_signal(&self) -> watch::Receiver<Option<u32>> {
         self.shutdown.subscribe()
     }
 
@@ -1927,13 +1937,23 @@ pub fn max_message_bytes(max_frame_bytes: usize) -> usize {
         .saturating_add(64 * 1024)
 }
 
-/// Applies the relay's message size limit to an upgrade (ADR-089).
+/// How much one relay socket reads at once.
+///
+/// The WebSocket layer fills this buffer on the first read and keeps it, so it
+/// is what an idle socket costs: at the library's 128 KiB, ten thousand of
+/// them held over a gigabyte. A larger frame still gets the room it needs.
+const READ_BUFFER_BYTES: usize = 16 * 1024;
+
+/// Applies the relay's message size limit to an upgrade (ADR-089), and the
+/// read buffer an idle socket holds.
 ///
 /// A peer that sends a larger message has its socket closed by the WebSocket
 /// layer before the message is buffered whole.
 pub fn limit_upgrade(ws: WebSocketUpgrade, max_frame_bytes: usize) -> WebSocketUpgrade {
     let limit = max_message_bytes(max_frame_bytes);
-    ws.max_message_size(limit).max_frame_size(limit)
+    ws.max_message_size(limit)
+        .max_frame_size(limit)
+        .read_buffer_size(READ_BUFFER_BYTES)
 }
 
 /// `GET /relay`: authenticate, then upgrade.
@@ -2180,11 +2200,27 @@ impl SocketEnd {
     }
 }
 
+/// Daemons a relay takes back per second after a restart. Each costs some tens
+/// of small statements: the connect itself, its snapshot, its published hosts
+/// and addresses.
+const RESTART_RETURNS_PER_SEC: usize = 200;
+
+/// The longest spread a relay asks for: past it a phone waits too long for a
+/// computer that is fine.
+const RESTART_SPREAD_MAX_SECS: usize = 60;
+
+/// The seconds `daemons` should spread their return over; 0 for the few that
+/// may as well come back at once.
+fn restart_spread(daemons: usize) -> u32 {
+    let secs = daemons / RESTART_RETURNS_PER_SEC;
+    secs.min(RESTART_SPREAD_MAX_SECS) as u32
+}
+
 /// The close frame a restarting relay sends.
-fn restart_close() -> Message {
+fn restart_close(spread_secs: u32) -> Message {
     Message::Close(Some(CloseFrame {
         code: rein_protocol::RELAY_RESTART_CLOSE_CODE,
-        reason: Utf8Bytes::from_static(rein_protocol::RELAY_RESTART_CLOSE_REASON),
+        reason: rein_protocol::relay_restart::relay_restart_reason(spread_secs).into(),
     }))
 }
 
@@ -2197,8 +2233,8 @@ fn credential_close(why: CredentialEnd) -> Message {
 }
 
 /// Resolves once the relay starts shutting down; never if it cannot.
-async fn restarting(shutdown: &mut watch::Receiver<bool>) {
-    if shutdown.wait_for(|stop| *stop).await.is_err() {
+async fn restarting(shutdown: &mut watch::Receiver<Option<u32>>) {
+    if shutdown.wait_for(Option::is_some).await.is_err() {
         std::future::pending::<()>().await;
     }
 }
@@ -2216,7 +2252,7 @@ enum Written {
 async fn write_one<Si>(
     sink: &mut Si,
     message: Message,
-    shutdown: &mut watch::Receiver<bool>,
+    shutdown: &mut watch::Receiver<Option<u32>>,
 ) -> Written
 where
     Si: Sink<Message> + Unpin,
@@ -2242,7 +2278,7 @@ async fn write_loop<Si>(
     mut sink: Si,
     mut outbox: Outbox,
     ping_every: Duration,
-    mut shutdown: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<Option<u32>>,
     mut ended: watch::Receiver<Option<CredentialEnd>>,
 ) -> SocketEnd
 where
@@ -2287,8 +2323,9 @@ where
             Written::Restarting => break,
         }
     }
+    let spread = shutdown.borrow().unwrap_or_default();
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
-        let _ = sink.send(restart_close()).await;
+        let _ = sink.send(restart_close(spread)).await;
         let _ = sink.flush().await;
     })
     .await;
@@ -5874,7 +5911,7 @@ mod tests {
             let (tx, queues) = outbox(1 << 20, 8);
             assert_eq!(tx.try_send(data_event(1)), Enqueued::Queued);
             let (sink, mut written) = futures::channel::mpsc::unbounded();
-            let (_stop, shutdown) = watch::channel(false);
+            let (_stop, shutdown) = watch::channel(None);
             let writer = tokio::spawn(write_loop(
                 sink,
                 queues.with_binary_data(binary),
@@ -6282,6 +6319,20 @@ mod tests {
         assert!(ended.is_ok(), "an oversized message was accepted");
     }
 
+    #[test]
+    fn a_restart_spreads_out_only_as_many_daemons_as_need_it() {
+        assert_eq!(restart_spread(0), 0);
+        assert_eq!(restart_spread(150), 0);
+        assert_eq!(restart_spread(2_000), 10);
+        assert_eq!(restart_spread(10_000), 50);
+        assert_eq!(restart_spread(1_000_000), 60);
+        let Message::Close(Some(close)) = restart_close(50) else {
+            panic!("a close frame");
+        };
+        assert_eq!(close.code, rein_protocol::RELAY_RESTART_CLOSE_CODE);
+        assert_eq!(close.reason.as_str(), "relay_restarting spread=50");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_restart_closes_every_socket_with_1012() {
         let state = inert_state();
@@ -6527,7 +6578,7 @@ mod tests {
             assert_eq!(tx.try_send(data_event(n)), Enqueued::Queued);
         }
         let (sink, mut written) = futures::channel::mpsc::unbounded();
-        let (_stop, shutdown) = watch::channel(false);
+        let (_stop, shutdown) = watch::channel(None);
         let writer = tokio::spawn(write_loop(
             sink,
             queues,
@@ -6563,7 +6614,7 @@ mod tests {
     async fn a_stalled_write_still_sees_the_restart() {
         let (tx, queues) = outbox(1 << 20, 8);
         tx.try_send(data_event(1));
-        let (stop, shutdown) = watch::channel(false);
+        let (stop, shutdown) = watch::channel(None);
         let writer = tokio::spawn(write_loop(
             StalledSink,
             queues,
@@ -6574,7 +6625,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert!(!writer.is_finished(), "the stalled write finished");
         let started = Instant::now();
-        stop.send(true).unwrap();
+        stop.send(Some(0)).unwrap();
         assert_eq!(writer.await.unwrap(), SocketEnd::Restarting);
         assert!(
             started.elapsed() <= CLOSE_TIMEOUT,
@@ -6587,7 +6638,7 @@ mod tests {
     async fn a_write_that_never_finishes_breaks_the_socket() {
         let (tx, queues) = outbox(1 << 20, 8);
         tx.try_send(data_event(1));
-        let (_stop, shutdown) = watch::channel(false);
+        let (_stop, shutdown) = watch::channel(None);
         let started = Instant::now();
         let end = write_loop(
             StalledSink,
@@ -6834,7 +6885,7 @@ mod tests {
         }
         drop(tx);
         let (sink, mut written) = futures::channel::mpsc::unbounded();
-        let (_stop, shutdown) = watch::channel(false);
+        let (_stop, shutdown) = watch::channel(None);
         let end = write_loop(sink, queues, Duration::from_secs(15), shutdown, no_end()).await;
         assert_eq!(end, SocketEnd::Released);
         let messages: Vec<Message> = std::iter::from_fn(|| written.try_recv().ok()).collect();

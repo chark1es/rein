@@ -127,19 +127,33 @@ pub fn verify_proof(proof: &Proof<'_>, now: DateTime<Utc>, max_skew_secs: i64) -
 /// [`REPLAY_FAIR_SHARE`] are let in, from a reserve of
 /// [`REPLAY_QUIET_RESERVE`]; at [`REPLAY_CACHE_HARD_CAP`] every new proof is
 /// refused. The cache therefore never holds more than
-/// [`REPLAY_CACHE_HARD_CAP`] proofs, about 35 MB at roughly 120 bytes each
+/// [`REPLAY_CACHE_HARD_CAP`] proofs, about 140 MB at roughly 120 bytes each
 /// (a 64-byte signature, its key and the map's own overhead), plus one
 /// device id per partition, and a partition only exists while it holds a
 /// proof.
+///
+/// A proof is remembered for as long as its timestamp would still be accepted,
+/// and no longer: every second more takes room from devices that have done
+/// nothing wrong. A signed-in computer sends about 16 proofs in five minutes, so
+/// remembering each for five minutes filled the cache at some 18,000 computers
+/// and then refused everyone.
 ///
 /// Expired entries are swept at most once every [`REPLAY_SWEEP_SECS`], not on
 /// every request: a busy relay used to walk the whole map per request once it
 /// held a few thousand proofs (ADR-127). A full partition or cache refuses a
 /// proof rather than forgetting one, because forgetting one would let it be
 /// replayed.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ReplayCache {
     inner: Mutex<ReplayState>,
+    /// How long after its timestamp a proof is remembered, in seconds.
+    ttl: i64,
+}
+
+impl Default for ReplayCache {
+    fn default() -> Self {
+        Self::for_skew(DEFAULT_SKEW_SECS)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -153,25 +167,39 @@ struct ReplayState {
     sweeps: u64,
 }
 
-/// How long a proof is remembered: longer than any accepted clock skew.
-pub const REPLAY_TTL_SECS: i64 = 300;
+/// The clock skew a relay accepts by default (`dpop_max_skew_secs`).
+pub const DEFAULT_SKEW_SECS: i64 = 60;
+/// How much longer than the accepted skew a proof is remembered: the check and
+/// the cache read the clock one after the other.
+pub const REPLAY_MARGIN_SECS: i64 = 10;
+/// How long after its timestamp a proof is remembered at the default skew.
+pub const REPLAY_TTL_SECS: i64 = DEFAULT_SKEW_SECS + REPLAY_MARGIN_SECS;
 /// The shortest gap between two sweeps of expired proofs.
 pub const REPLAY_SWEEP_SECS: i64 = 10;
 /// Past this many proofs across every device, only quiet devices are let in.
-pub const REPLAY_CACHE_CAP: usize = 262_144;
+pub const REPLAY_CACHE_CAP: usize = 1_048_576;
 /// Room past [`REPLAY_CACHE_CAP`] kept for devices holding fewer than
 /// [`REPLAY_FAIR_SHARE`] proofs.
-pub const REPLAY_QUIET_RESERVE: usize = 32_768;
-/// The most proofs held at once, ever (about 35 MB).
+pub const REPLAY_QUIET_RESERVE: usize = 131_072;
+/// The most proofs held at once, ever (about 140 MB).
 pub const REPLAY_CACHE_HARD_CAP: usize = REPLAY_CACHE_CAP + REPLAY_QUIET_RESERVE;
 /// The most proofs one device may have remembered at once: over 13 signed
 /// requests a second, every second, for the whole TTL.
-pub const REPLAY_PARTITION_CAP: usize = 4_096;
+pub const REPLAY_PARTITION_CAP: usize = 1_024;
 /// Once the whole cache is full, a device holding fewer proofs than this is
 /// still let in.
-pub const REPLAY_FAIR_SHARE: usize = 256;
+pub const REPLAY_FAIR_SHARE: usize = 64;
 
 impl ReplayCache {
+    /// A cache for a relay that accepts proofs up to `max_skew_secs` old.
+    pub fn for_skew(max_skew_secs: i64) -> Self {
+        Self {
+            inner: Mutex::default(),
+            // `verify_proof` treats a skew below a second as one.
+            ttl: max_skew_secs.max(1).saturating_add(REPLAY_MARGIN_SECS),
+        }
+    }
+
     /// Records a proof made by `device` and returns `true` the first time it
     /// is seen.
     pub fn first_use(&self, device: &str, proof: &str, timestamp: i64, now: i64) -> bool {
@@ -183,7 +211,7 @@ impl ReplayCache {
             state.sweeps += 1;
             let mut total = 0;
             state.partitions.retain(|_, seen| {
-                seen.retain(|_, seen_at| *seen_at + REPLAY_TTL_SECS >= now);
+                seen.retain(|_, seen_at| seen_at.saturating_add(self.ttl) >= now);
                 total += seen.len();
                 !seen.is_empty()
             });
@@ -375,7 +403,7 @@ mod tests {
         let cache = ReplayCache::default();
         let start = 1_000_000;
         for index in 0..5_000 {
-            let device = format!("d{}", index % 3);
+            let device = format!("d{}", index % 8);
             assert!(cache.first_use(&device, &format!("old-{index}"), start, start));
         }
         // Well past the TTL, but within one sweep gap of the last sweep:
@@ -438,6 +466,41 @@ mod tests {
         let later = now + REPLAY_TTL_SECS + 1;
         assert!(cache.first_use("busy-0", "one-more", later, later));
         assert_eq!(cache.len(), 1);
+    }
+
+    /// Whatever the skew, a proof is remembered until its timestamp is refused.
+    #[test]
+    fn a_proof_is_remembered_for_as_long_as_it_would_be_accepted() {
+        for skew in [0, 1, 60, 600] {
+            let cache = ReplayCache::for_skew(skew);
+            // Signed by a clock as far ahead as the relay lets it be.
+            let signed = 1_000_000 + skew.max(1);
+            assert!(cache.first_use("d", "sig", signed, 1_000_000));
+            // Swept on every turn, up to the last second it is accepted.
+            let last = signed + skew.max(1);
+            cache.inner.lock().unwrap().last_sweep = 0;
+            assert!(!cache.first_use("d", "sig", signed, last), "skew {skew}");
+        }
+    }
+
+    /// A hundred thousand signed-in computers at rest: about 16 requests each in
+    /// five minutes. None of them is refused.
+    #[test]
+    fn a_hundred_thousand_idle_computers_fit() {
+        let cache = ReplayCache::default();
+        let (computers, start, minutes) = (100_000, 1_000_000, 3);
+        for second in 0..minutes * 60 {
+            let now = start + second;
+            for index in 0..computers * 16 / 300 {
+                let device = (second * 5_333 + index) % computers;
+                assert!(
+                    cache.first_use(&device.to_string(), &format!("{second}-{index}"), now, now),
+                    "refused after {second} s with {} held",
+                    cache.len()
+                );
+            }
+        }
+        assert!(cache.len() < REPLAY_CACHE_CAP / 2, "{}", cache.len());
     }
 
     #[test]

@@ -650,6 +650,85 @@ async fn pairing_is_single_use_and_scoped_to_the_machine_owner() {
 
 #[tokio::test]
 #[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_report_that_says_nothing_new_writes_nothing() {
+    let state = test_state().await;
+    let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("atlas")).await;
+    let machine_id = daemon.device.machine_id.expect("machine");
+    let pool = sqlx::PgPool::connect(&database_url()).await.expect("pool");
+    let audited = async |action: &str| -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action = $1 AND target_id = $2")
+            .bind(action)
+            .bind(machine_id.to_string())
+            .fetch_one(&pool)
+            .await
+            .expect("count")
+    };
+    let report = async |what: &str, body: serde_json::Value| {
+        let route = format!("/v1/machines/{machine_id}/{what}");
+        let (status, body) = send(
+            &state,
+            request(Method::PUT, &route, Some(&daemon), Some(body)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    };
+    let host = |name: &str| serde_json::json!({"name": name, "kind": "host", "distro": null});
+    let wsl = serde_json::json!({"name": "Ubuntu", "kind": "wsl", "distro": "Ubuntu"});
+
+    // A daemon reports every minute: the same list again is not news.
+    let hosts = serde_json::json!({"hosts": [host("atlas"), wsl]});
+    let first = report("hosts", hosts.clone()).await;
+    assert_eq!(audited("machine.hosts_updated").await, 1);
+    for _ in 0..3 {
+        assert_eq!(report("hosts", hosts.clone()).await, first);
+    }
+    assert_eq!(audited("machine.hosts_updated").await, 1);
+    let fewer = report("hosts", serde_json::json!({"hosts": [host("atlas")]})).await;
+    assert_eq!(fewer.as_array().map(Vec::len), Some(1));
+    assert_eq!(audited("machine.hosts_updated").await, 2);
+
+    let addresses = serde_json::json!({"addresses": [" 10.0.0.2:47800 ", "10.0.0.3:47800"]});
+    for _ in 0..3 {
+        assert_eq!(
+            report("addresses", addresses.clone()).await,
+            serde_json::json!(["10.0.0.2:47800", "10.0.0.3:47800"])
+        );
+    }
+    assert_eq!(audited("machine.addresses_updated").await, 1);
+    // The order is the daemon's preference, so a new one is a change.
+    let turned = serde_json::json!({"addresses": ["10.0.0.3:47800", "10.0.0.2:47800"]});
+    assert_eq!(
+        report("addresses", turned.clone()).await,
+        turned["addresses"]
+    );
+    assert_eq!(audited("machine.addresses_updated").await, 2);
+}
+
+/// Alerts find an account's phones by the text form of a device id; that must
+/// not read every device the relay knows.
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn a_phones_device_is_found_through_an_index() {
+    let _state = test_state().await;
+    let pool = sqlx::PgPool::connect(&database_url()).await.expect("pool");
+    let mut connection = pool.acquire().await.expect("connection");
+    // A handful of rows is always scanned; ask what the planner could do.
+    sqlx::query("SET enable_seqscan = off")
+        .execute(&mut *connection)
+        .await
+        .expect("set");
+    let plan: Vec<String> =
+        sqlx::query_scalar("EXPLAIN SELECT 1 FROM devices d WHERE d.id::text = 'x'")
+            .fetch_all(&mut *connection)
+            .await
+            .expect("plan");
+    let plan = plan.join("\n");
+    assert!(plan.contains("devices_id_text_idx"), "{plan}");
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
 async fn secrets_audit_hosts_and_device_revocation_work_through_the_store() {
     let state = test_state().await;
     let daemon = actor(&state, ConnectDeviceKind::Daemon, Some("host-machine")).await;

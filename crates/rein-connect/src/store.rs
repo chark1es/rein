@@ -3466,12 +3466,22 @@ impl Store {
         .await?)
     }
 
-    /// Replaces the address list for a machine, preserving order.
+    /// Replaces the address list for a machine, preserving order, and says
+    /// whether it changed. A daemon reports every minute and almost always the
+    /// same list, which writes nothing.
     pub async fn replace_addresses(
         &self,
         machine_id: Uuid,
         addresses: &[String],
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Vec<String>, bool)> {
+        let before = self.addresses(machine_id).await?;
+        let reported = addresses
+            .iter()
+            .map(|address| address.trim())
+            .filter(|address| !address.is_empty() && address.len() <= 512);
+        if reported.eq(before.iter().map(String::as_str)) {
+            return Ok((before, false));
+        }
         let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM machine_addresses WHERE machine_id = $1")
             .bind(machine_id)
@@ -3496,7 +3506,9 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
-        self.addresses(machine_id).await
+        let after = self.addresses(machine_id).await?;
+        let changed = after != before;
+        Ok((after, changed))
     }
 
     /// Hosts of a machine, in the order the daemon reported them.
@@ -3516,11 +3528,26 @@ impl Store {
     /// left are deleted. The on/off switch lives in `machine_host_settings`,
     /// keyed by name, so neither a report nor a host that leaves and returns
     /// touches it (ADR-057).
+    ///
+    /// Also says whether the list changed. A daemon reports every minute and
+    /// almost always the same hosts, which writes nothing.
     pub async fn replace_hosts(
         &self,
         machine_id: Uuid,
         hosts: &[(String, MachineHostKind, Option<String>)],
-    ) -> Result<Vec<HostRow>> {
+    ) -> Result<(Vec<HostRow>, bool)> {
+        let before = self.hosts(machine_id).await?;
+        let stored_as = |kind: &MachineHostKind| match kind {
+            MachineHostKind::Host => "host",
+            MachineHostKind::Wsl => "wsl",
+        };
+        if before.len() == hosts.len()
+            && before.iter().zip(hosts).all(|(row, (name, kind, distro))| {
+                row.name == *name && row.kind == stored_as(kind) && row.distro == *distro
+            })
+        {
+            return Ok((before, false));
+        }
         let names: Vec<String> = hosts.iter().map(|(name, _, _)| name.clone()).collect();
         let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM machine_hosts WHERE machine_id = $1 AND NOT (name = ANY($2))")
@@ -3529,10 +3556,7 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         for (ordinal, (name, kind, distro)) in hosts.iter().enumerate() {
-            let kind = match kind {
-                MachineHostKind::Host => "host",
-                MachineHostKind::Wsl => "wsl",
-            };
+            let kind = stored_as(kind);
             sqlx::query(
                 "INSERT INTO machine_hosts (id, machine_id, name, kind, distro, ordinal)
                  VALUES ($1, $2, $3, $4, $5, $6)
@@ -3550,7 +3574,7 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
-        self.hosts(machine_id).await
+        Ok((self.hosts(machine_id).await?, true))
     }
 
     /// Switches one host of a machine on or off (ADR-057).

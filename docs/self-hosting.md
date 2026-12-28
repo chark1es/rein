@@ -153,7 +153,7 @@ both, using the snake_case names shown below.
 | `REIN_CONNECT_PUBLIC_BASE_URL_ALIASES` | empty | Comma-separated further URLs that reach this relay, such as its domain before a rename. Pairings and login callbacks on them are accepted. Same scheme as the base URL. See "Renaming your relay's domain". |
 | `REIN_CONNECT_BIND` | `127.0.0.1:8787` | Listen address. Containers set `0.0.0.0:8787`. |
 | `REIN_CONNECT_DATABASE_URL` (or `DATABASE_URL`) | required | Postgres connection string. |
-| `REIN_CONNECT_DATABASE_MAX_CONNECTIONS` | `16` | Most Postgres connections the relay holds. |
+| `REIN_CONNECT_DATABASE_MAX_CONNECTIONS` | `16` | Most Postgres connections the relay holds. Raise it for thousands of computers, and keep it below Postgres's own `max_connections` (100 by default). |
 | `REIN_CONNECT_DATABASE_STATEMENT_TIMEOUT_SECS` | `30` | Postgres cancels a statement that runs longer, so a hung query gives its connection back. `0` turns the limit off. Migrations run without it, and the retention sweep deletes in batches of 5,000 rows to stay inside it. |
 | `REIN_CONNECT_KEK` | required | 32 bytes, base64 or hex. Envelope-encrypts provider refresh tokens, the refresh-successor window (ADR-016), synced skills, and phone alerts while they wait in `push_outbox` (ADR-219). |
 | `REIN_CONNECT_SIGNING_KEY` | generated per boot in self-hosted mode | 32-byte Ed25519 seed for rein access tokens. Required in hosted mode so sessions survive a restart. |
@@ -385,6 +385,12 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
   Docker's default of 10 s equals the drain, so without it Docker may kill the relay before the
   drain finishes. On Kubernetes the default 30 s termination grace period is already enough. A
   relay that is draining answers new `/relay` upgrades with `503 relay_restarting`.
+- **Many computers:** a relay with more than 200 computers online asks them, in the close reason, to
+  come back spread over a longer time: one second for every 200, a minute at most (ADR-290). Computers
+  on 2.9.1 or older still all return within 1.5 s. Every computer and app holds a socket, so the
+  container needs room for that many open files (the compose files set 524,288), and so does a proxy
+  in front of it. Run one relay: sockets, rate limits and the proof cache live in its memory, so a
+  second one does not share the load, it splits the computers from their devices.
 - **Dead connections:** the relay pings every socket every 15 s and drops one it has heard
   nothing from for 45 s, so a laptop that went to sleep shows offline within a minute and its
   open sessions end at the other side. A proxy in front of the relay must allow WebSocket
