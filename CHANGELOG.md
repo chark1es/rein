@@ -683,6 +683,11 @@ All notable changes to rein are recorded here. The format follows
   one side. All faces are also slightly smaller, so none crowds the ring.
 - **Search no longer finds messages you edited away.** After **Edit from here**, the removed messages
   could still show up in thread search and in the results agents get.
+- **A rein-connect relay holds many more computers.** It refused everyone's requests at roughly 18,000
+  computers online, wrote two audit rows a minute for each, and took them all back within 1.5 seconds of a
+  restart. It now spreads their return out when there are many, writes only what changed, and uses less
+  memory for each connection. It also logs a warning when a proxy setting makes all clients share one rate
+  limit. Update the relay and your computers to get all of it (ADR-290).
 
 ## 2.9.1 — 2026-12-25
 

@@ -780,7 +780,7 @@ async fn a_push_is_announced_to_the_other_machines_and_on_off_syncs() {
 
     // 4. B's machine is switched off (ADR-057): it is not told any more.
     let machine = b.actor.machine_id.expect("B's machine");
-    let hosts = state
+    let (hosts, _) = state
         .store
         .replace_hosts(
             machine,

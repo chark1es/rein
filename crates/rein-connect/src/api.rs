@@ -7,6 +7,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::WebSocketUpgrade;
@@ -142,6 +143,7 @@ pub async fn build_state(config: Config) -> Result<AppState> {
         Arc::clone(&relay),
         Duration::from_secs(config.relay_credential_recheck_secs),
     );
+    let replay = Arc::new(ReplayCache::for_skew(config.dpop_max_skew_secs));
     Ok(AppState {
         config,
         store,
@@ -150,7 +152,7 @@ pub async fn build_state(config: Config) -> Result<AppState> {
         oidc,
         relay,
         rate: Arc::new(RateLimiter::new()),
-        replay: Arc::new(ReplayCache::default()),
+        replay,
         http,
         push,
         apns,
@@ -582,11 +584,34 @@ impl FromRequestParts<AppState> for ClientIp {
     }
 }
 
+static SHORT_CHAIN_WARNED: AtomicBool = AtomicBool::new(false);
+static UNTRUSTED_CHAIN_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Logs `message` the first time only: what it is about holds for every request.
+fn warn_once(warned: &AtomicBool, message: &'static str) {
+    if !warned.swap(true, Ordering::Relaxed) {
+        tracing::warn!("{message}");
+    }
+}
+
 fn ip_from(headers: &HeaderMap, extensions: &axum::http::Extensions, state: &AppState) -> String {
-    if state.config.trust_forwarded_for
-        && let Some(forwarded) = forwarded_client(headers, state.config.forwarded_for_hops)
-    {
-        return forwarded.to_string();
+    if state.config.trust_forwarded_for {
+        if let Some(forwarded) = forwarded_client(headers, state.config.forwarded_for_hops) {
+            return forwarded.to_string();
+        }
+        warn_once(
+            &SHORT_CHAIN_WARNED,
+            "a request's X-Forwarded-For is shorter than REIN_CONNECT_FORWARDED_FOR_HOPS, so \
+             rate limits count it as its proxy's. If every client comes through that proxy, they \
+             all share one limit: check the hop count, and that the proxy trusts the one before it",
+        );
+    } else if headers.contains_key("x-forwarded-for") {
+        warn_once(
+            &UNTRUSTED_CHAIN_WARNED,
+            "a request came with X-Forwarded-For, which this relay ignores. If a proxy stands in \
+             front of it, all clients share that proxy's rate limits: set \
+             REIN_CONNECT_TRUST_FORWARDED_FOR=true and REIN_CONNECT_FORWARDED_FOR_HOPS",
+        );
     }
     extensions
         .get::<ConnectInfo<SocketAddr>>()
@@ -2438,19 +2463,23 @@ async fn update_hosts(
         })
         .filter(|(name, _, _)| !name.is_empty())
         .collect();
-    let rows = state.store.replace_hosts(machine_id, &hosts).await?;
-    state
-        .store
-        .audit(
-            Some(authed.user.id),
-            Some(authed.device.id),
-            "machine.hosts_updated",
-            Some("machine"),
-            Some(&machine_id.to_string()),
-            serde_json::json!({"hosts": rows.len()}),
-        )
-        .await
-        .ok();
+    let (rows, changed) = state.store.replace_hosts(machine_id, &hosts).await?;
+    // A daemon reports once a minute; only a report that says something new is
+    // worth an audit row (ADR-127).
+    if changed {
+        state
+            .store
+            .audit(
+                Some(authed.user.id),
+                Some(authed.device.id),
+                "machine.hosts_updated",
+                Some("machine"),
+                Some(&machine_id.to_string()),
+                serde_json::json!({"hosts": rows.len()}),
+            )
+            .await
+            .ok();
+    }
     Ok(Json(rows.iter().map(|row| row.to_wire()).collect()))
 }
 
@@ -2586,22 +2615,24 @@ async fn update_addresses(
         .filter(|address| !address.is_empty())
         .take(32)
         .collect();
-    let stored = state
+    let (stored, changed) = state
         .store
         .replace_addresses(machine_id, &addresses)
         .await?;
-    state
-        .store
-        .audit(
-            Some(authed.user.id),
-            Some(authed.device.id),
-            "machine.addresses_updated",
-            Some("machine"),
-            Some(&machine_id.to_string()),
-            serde_json::json!({"addresses": stored.len()}),
-        )
-        .await
-        .ok();
+    if changed {
+        state
+            .store
+            .audit(
+                Some(authed.user.id),
+                Some(authed.device.id),
+                "machine.addresses_updated",
+                Some("machine"),
+                Some(&machine_id.to_string()),
+                serde_json::json!({"addresses": stored.len()}),
+            )
+            .await
+            .ok();
+    }
     Ok(Json(stored))
 }
 

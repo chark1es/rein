@@ -55,6 +55,10 @@ services:
     restart: unless-stopped
     # The relay drains for up to 10 s on SIGTERM (ADR-089); leave it room.
     stop_grace_period: 15s
+    # Every computer and app holds a socket, and some Docker versions start a
+    # container with room for 1,024.
+    ulimits:
+      nofile: 524288
     depends_on:
       postgres:
         condition: service_healthy
@@ -81,6 +85,9 @@ services:
       REIN_CONNECT_RATE_ACTIVITY_PER_MINUTE: ${REIN_CONNECT_RATE_ACTIVITY_PER_MINUTE:-120}
       REIN_CONNECT_REVOKED_DEVICE_RETENTION_DAYS: ${REIN_CONNECT_REVOKED_DEVICE_RETENTION_DAYS:-30}
       REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS: ${REIN_CONNECT_PUSH_DEVICE_RETENTION_DAYS:-270}
+      # Most Postgres connections the relay holds. Postgres allows 100 unless
+      # its own max_connections is raised.
+      REIN_CONNECT_DATABASE_MAX_CONNECTIONS: ${REIN_CONNECT_DATABASE_MAX_CONNECTIONS:-16}
       REIN_CONNECT_RELAY_CREDENTIAL_RECHECK_SECS: ${REIN_CONNECT_RELAY_CREDENTIAL_RECHECK_SECS:-300}
       REIN_CONNECT_OIDC_PROVIDERS: ${REIN_CONNECT_OIDC_PROVIDERS:-${H4RN_CONNECT_OIDC_PROVIDERS:-[]}}
       RUST_LOG: ${RUST_LOG:-rein_connect=info,tower_http=info}
