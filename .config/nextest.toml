@@ -11,3 +11,18 @@ failure-output = "immediate-final"
 # a hung test fails the job in minutes instead of holding it for hours. The
 # slowest tests take ~15s.
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+# These tests look through every process of this user, and two of them start a
+# process that hides its environment. A scan that meets one of those reports it
+# as unreadable, so the two must not run beside the rest. The lock in
+# `agent_ledger::tests` covers `cargo test` only: nextest gives each test its
+# own process.
+[test-groups]
+process-scans = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = '''
+(package(rein-daemon) and test(/^agent_ledger::tests::/))
+or (package(rein-resources) and test(=launch::tests::a_live_process_that_hides_its_environment_is_listed_and_never_signalled))
+'''
+test-group = "process-scans"

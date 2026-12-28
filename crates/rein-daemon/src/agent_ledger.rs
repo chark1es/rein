@@ -574,7 +574,8 @@ pub(crate) mod tests {
 
     /// Real marker scans see every process of this user. Tests that expect
     /// a complete scan share this; the one that starts a process hiding its
-    /// environment takes it alone.
+    /// environment takes it alone. It works within one process (`cargo test`);
+    /// for nextest, the `process-scans` group in `.config/nextest.toml` does it.
     static SCANS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     fn scans() -> std::sync::RwLockReadGuard<'static, ()> {
