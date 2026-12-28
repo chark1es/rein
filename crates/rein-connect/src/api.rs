@@ -16,7 +16,7 @@ use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, ORIGIN};
 use axum::http::request::Parts;
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -168,7 +168,6 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/auth/providers", get(list_providers))
         .route("/v1/auth/{provider}/start", post(auth_start))
         .route("/v1/auth/{provider}/complete", post(auth_complete))
-        .route("/v1/auth/{provider}/callback", get(auth_callback))
         .route("/v1/auth/device/start", post(device_start))
         .route("/v1/auth/device/poll", post(device_poll))
         .route("/v1/auth/device/approve", post(device_approve))
@@ -1082,65 +1081,6 @@ async fn finish_login(
         user: user_to_wire(&user),
         device: device.to_wire(),
     })
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct CallbackQuery {
-    code: Option<String>,
-    state: Option<String>,
-    error: Option<String>,
-    error_description: Option<String>,
-}
-
-async fn auth_callback(
-    State(state): State<AppState>,
-    Path(provider): Path<String>,
-    Query(query): Query<CallbackQuery>,
-) -> Result<Redirect> {
-    let flow_state = query.state.as_deref().ok_or_else(|| {
-        AppError::bad_request("state_missing", "the provider did not return a state value")
-    })?;
-    let flow = state.store.consume_auth_flow(&provider, flow_state).await?;
-
-    if let Some(error) = query.error.as_deref() {
-        let mut url = url::Url::parse(&flow.redirect_uri).map_err(|_| {
-            AppError::bad_request("redirect_invalid", "stored redirect_uri is invalid")
-        })?;
-        let mut fragment = url::form_urlencoded::Serializer::new(String::new());
-        fragment.append_pair("error", error);
-        if let Some(description) = query.error_description.as_deref() {
-            fragment.append_pair("error_description", description);
-        }
-        url.set_fragment(Some(&fragment.finish()));
-        return Ok(Redirect::to(url.as_str()));
-    }
-
-    let code = query.code.as_deref().ok_or_else(|| {
-        AppError::bad_request("code_missing", "the provider did not return a code")
-    })?;
-    let login = state
-        .oidc
-        .complete_login(
-            &provider,
-            code,
-            &flow.pkce_verifier,
-            &flow.nonce,
-            &flow.redirect_uri,
-        )
-        .await?;
-    let complete = finish_login(&state, &flow, login).await?;
-
-    let mut url = url::Url::parse(&flow.redirect_uri)
-        .map_err(|_| AppError::bad_request("redirect_invalid", "stored redirect_uri is invalid"))?;
-    let mut fragment = url::form_urlencoded::Serializer::new(String::new());
-    fragment.append_pair("access_token", &complete.tokens.access_token);
-    fragment.append_pair("refresh_token", &complete.tokens.refresh_token);
-    fragment.append_pair("expires_in", &complete.tokens.expires_in.to_string());
-    fragment.append_pair("token_type", &complete.tokens.token_type);
-    fragment.append_pair("user_id", &complete.user.id);
-    fragment.append_pair("device_id", &complete.device.id);
-    url.set_fragment(Some(&fragment.finish()));
-    Ok(Redirect::to(url.as_str()))
 }
 
 // ---------------------------------------------------------------------------
