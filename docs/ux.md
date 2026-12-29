@@ -777,7 +777,7 @@ Every error can expand to: correlation ID, time, object IDs (host/thread/server)
 
 ## 10. Voice and content
 
-- **Status vocabulary is fixed.** The sections are Pinned, Active, Working, Snoozed and Settled (T3's words); the row states are Done, Unread, Limited, Queued, Needs you, Offline, Host unreachable. Do not substitute Archived, Finished, Pending, or Error. Section names are always capitalized as proper names; the orb’s state word is lowercase (`running`, `thinking`, `waiting for approval`) because it describes the turn.
+- **Status vocabulary is fixed.** The sections are Pinned, Active, Working, Snoozed and Settled (T3's words); the row states are Done, Unread, Limited, Queued, Needs you, Offline, Host unreachable. A row whose agent was running when this device lost its computer says **Reconnecting** after three seconds, and **Last seen running** once the app gives up on it, because Running may be long over; it stays in its section, and a waiting approval keeps its own word. Do not substitute Archived, Finished, Pending, or Error. Section names are always capitalized as proper names; the orb’s state word is lowercase (`running`, `thinking`, `waiting for approval`) because it describes the turn.
 - **Buttons are verb + object, sentence case.** “Start thread”, “Resume now”, “Cancel auto-resume”, “Hand to agent”, “Revoke device”. No “OK”, no “Submit”, no “Yes”.
 - **No anthropomorphism beyond the harness’s real state.** “Claude Code is waiting for approval on atlas,” not “Claude is thinking hard and needs your help.” `thinking` is a state label, not a personality.
 - **Numbers.** `18.4k tokens`, `$0.42`, `61 TPS`, `412 ms`, `2h 10m`, `3 files · +18 −4`. Tabular figures; unit after the number; no fake precision (`$0.42`, not `$0.4217`).

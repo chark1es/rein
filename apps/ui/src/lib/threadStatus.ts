@@ -8,14 +8,35 @@ import { isWaiting, threadWaits, waitsDetail, waitsPhrase } from "@/lib/waits";
 type StatusKey = keyof typeof enSidebar.row.status;
 
 /**
+ * This device's link to a thread's computer, as a row words it: `up` too while
+ * a drop is too short to mention.
+ */
+export type RowLink = "up" | "reconnecting" | "offline";
+
+const RUNNING: ReadonlySet<ThreadSummary["agent_state"]> = new Set<ThreadSummary["agent_state"]>([
+  "running_tool",
+  "thinking",
+  "searching",
+  "reading",
+  "editing",
+]);
+
+/** Whether the row says the agent is at work, which only its computer can still know. */
+export function saysRunning(thread: ThreadSummary): boolean {
+  return RUNNING.has(thread.agent_state);
+}
+
+/**
  * A thread's status as a catalogue key (`sidebar:row.status`) and tone; the
  * sidebar's row and the host map's panel word it. It is the
  * row's only word for its state, so a host that went away is said over work it
- * can no longer confirm, as the thread's glyph does (glyphForThread).
+ * can no longer confirm, as the thread's glyph does (glyphForThread). So is a
+ * computer this device lost: its last word was Running, which may be long over.
  */
 export function statusFor(
   thread: ThreadSummary,
   hostOnline: boolean,
+  link: RowLink = "up",
 ): {
   key: StatusKey;
   tone: string;
@@ -38,6 +59,9 @@ export function statusFor(
     if (!hostOnline) return { key: "unreachable", tone: "danger" };
     const waits = threadWaits(thread);
     return { key: "waiting", tone: "wait", what: waitsPhrase(waits), detail: waitsDetail(waits) };
+  }
+  if (link !== "up" && saysRunning(thread)) {
+    return { key: link === "offline" ? "lastSeenRunning" : "reconnecting", tone: "" };
   }
   switch (thread.agent_state) {
     case "awaiting_approval":

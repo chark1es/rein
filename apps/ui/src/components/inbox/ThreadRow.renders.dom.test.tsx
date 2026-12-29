@@ -6,7 +6,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { RowDragActions } from "@/components/inbox/ThreadRow";
 import { type SectionDrag, ThreadRows } from "@/components/inbox/ThreadSections";
 import { Sidebar } from "@/components/shell/Sidebar";
-import type { Event, ThreadSummary } from "@/gen";
+import type { Event, HostSummary, ThreadSummary } from "@/gen";
 import { ReinClient } from "@/lib/client/client";
 import type { TransportHandlers } from "@/lib/client/types";
 import { applyEvent, emptySlice, getState, store } from "@/lib/store/appStore";
@@ -276,6 +276,41 @@ describe("thread row render budget", () => {
       cleanup();
       vi.useRealTimers();
     }
+  });
+
+  it("stops saying Running for a computer it lost, on that computer's running rows only", () => {
+    seed();
+    const hosts = { host_b: { host_id: "host_b", name: "b", online: true } as HostSummary };
+    const link = (status: "online" | "offline") =>
+      act(() => {
+        const state = getState();
+        const slice = state.elsewhere["machine:b"];
+        const z = slice?.threads.z;
+        if (!slice || !z) throw new Error("missing slice");
+        store.setState({
+          ...state,
+          elsewhere: {
+            ...state.elsewhere,
+            "machine:b": {
+              ...slice,
+              hosts,
+              threads:
+                status === "online"
+                  ? { z: { ...z, agent_state: "thinking" }, y: { ...z, thread_id: "y" } }
+                  : slice.threads,
+              connection: { ...slice.connection, status },
+            },
+          },
+        });
+      });
+    link("online");
+    render(<Sidebar />);
+    expect(statusOf("z@@machine:b")).toBe("Thinking");
+    rowRenders.clear();
+    link("offline");
+    expect(statusOf("z@@machine:b")).toBe("Last seen running");
+    expect(rendersOf("y@@machine:b")).toBe(0);
+    for (const id of THREADS) expect(rendersOf(id)).toBe(0);
   });
 
   it("redraws only the rows whose selection changed", () => {

@@ -44,6 +44,7 @@ import {
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
 import type { RowMachine } from "@/hooks/use-inbox-input";
 import { useClockText } from "@/hooks/use-now";
+import { useRowLink } from "@/hooks/use-row-link";
 import { harnessLabel, machineSeed } from "@/lib/entities";
 import { moveRowFocus } from "@/lib/focusAreas";
 import { absoluteTime } from "@/lib/format";
@@ -63,7 +64,7 @@ import {
 import type { DropVerb } from "@/lib/threadDrop";
 import { threadRowAction } from "@/lib/threadMenu";
 import { useThreadRowLayout } from "@/lib/threadRowLayout";
-import { statusFor } from "@/lib/threadStatus";
+import { saysRunning, statusFor } from "@/lib/threadStatus";
 import { cn } from "@/lib/utils";
 
 /**
@@ -296,7 +297,9 @@ function ThreadRowView({
   );
   const selectMode = useSelectMode();
   const bulkMenu = useThreadInBulk(thread.thread_id);
-  const status = statusFor(thread, host?.online ?? false);
+  // Only a row that says its agent runs follows the link to its computer.
+  const link = useRowLink(thread.thread_id, saysRunning(thread));
+  const status = statusFor(thread, host?.online ?? false, link);
   const limited = thread.agent_state === "scheduled" || thread.agent_state === "rate_limited";
   // A host that went away is said over a snooze's wake time: nothing else on
   // the row says so.
