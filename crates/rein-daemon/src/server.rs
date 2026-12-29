@@ -1001,7 +1001,13 @@ async fn secure_mcp_handler(State(state): State<AppState>, ws: WebSocketUpgrade)
 }
 
 /// Unauthenticated liveness response.
-pub async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
+pub async fn healthz(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    if query.get("probe").is_some_and(|probe| probe == "1") {
+        return Json(json!({ "status": "ok", "version": crate::version() }));
+    }
     let threads = state.manager.list_threads(&Default::default()).await.len();
     let active_turns = state.manager.active_turn_count().await;
     let running_installs = state.harness_versions.machine_installs().in_flight();
@@ -7116,6 +7122,25 @@ mod tests {
         (data, state, thread.thread_id)
     }
 
+    #[tokio::test]
+    async fn ssh_probe_never_waits_for_a_thread_record() {
+        let (_data, state, thread) = replay_fixture().await;
+        let held = state.manager.hold_thread_record(&thread).await.unwrap();
+        let Json(probe) = within(
+            "SSH probe",
+            healthz(
+                State(state.clone()),
+                Query(HashMap::from([("probe".into(), "1".into())])),
+            ),
+        )
+        .await;
+        assert_eq!(probe, json!({"status":"ok", "version":crate::version()}));
+        drop(held);
+        let Json(diagnostics) = healthz(State(state), Query(HashMap::new())).await;
+        assert_eq!(diagnostics["threads"], 1);
+        assert!(diagnostics["active_turns"].is_number());
+    }
+
     /// A new thread on [`replay_fixture`]'s host.
     fn replay_thread(workspace: &std::path::Path, prompt: &str) -> crate::threads::NewThread {
         use rein_protocol::{HarnessKind, HostId, RuntimeMode};
@@ -7348,7 +7373,7 @@ mod tests {
             "the message waits"
         );
         tokio::time::timeout(Duration::from_secs(3), async {
-            let Json(health) = healthz(State(state.clone())).await;
+            let Json(health) = healthz(State(state.clone()), Query(HashMap::new())).await;
             assert_eq!(health["threads"], 1);
             let mut socket = LiveSocket::open(&state).await;
             socket.send(
