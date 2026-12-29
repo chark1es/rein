@@ -2735,6 +2735,68 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
     expect(listCount("laptop")).toBe(2);
   });
 
+  describe("a background computer's open log after a reconnect (ADR-297)", () => {
+    const later = {
+      type: "turn_started",
+      thread_id: "t_2",
+      started_at: "2026-01-02T00:00:00.000Z",
+    };
+
+    /** t_2 opened on the laptop, which then went to the back. */
+    async function leftOpen(): Promise<void> {
+      store.openThread(scopedThreadId(LAPTOP, "t_2"));
+      await settle();
+      store.focusMachine("local");
+      await settle();
+    }
+
+    function replay(seq: number, turnId: string): void {
+      const envelope = { seq, event: { ...later, turn_id: turnId }, replayed: true };
+      for (const listener of clientNamed("laptop").handlers.event) {
+        listener(envelope as unknown as EventEnvelope);
+      }
+    }
+
+    function log() {
+      return store.getState().elsewhere[LAPTOP]?.logs.t_2;
+    }
+
+    it("stays live when the subscribe replayed its gap", async () => {
+      await leftOpen();
+      replay(50, "u_gap");
+      connect(
+        "laptop",
+        { reconnected: true, resumedFrom: 49, journalId: "j_laptop", daemonBootId: "boot_l1" },
+        "host_laptop",
+        "m_laptop",
+      );
+      replay(51, "u_live");
+      await settle();
+      expect(log()?.cached).toBeUndefined();
+      expect(log()?.turns.map((turn) => turn.id)).toEqual(["u_gap", "u_live"]);
+    });
+
+    it("stops at its own cursor when the subscribe did not name it", async () => {
+      await leftOpen();
+      const before = log()?.nextSeq;
+      replay(50, "u_gap");
+      connect(
+        "laptop",
+        {
+          reconnected: true,
+          resumedFrom: 49,
+          journalId: "j_laptop",
+          daemonBootId: "boot_l1",
+          followedThreads: [],
+        },
+        "host_laptop",
+        "m_laptop",
+      );
+      await settle();
+      expect(log()).toMatchObject({ cached: true, nextSeq: before });
+    });
+  });
+
   describe("a thread started here whose computer then went to the back", () => {
     /** `get_thread` requests for `threadId` a client sent. */
     function reads(name: string, threadId: string): number {

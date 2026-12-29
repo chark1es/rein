@@ -1695,6 +1695,113 @@ describe("following only the threads on this device (ADR-114)", () => {
   });
 });
 
+describe("a reconnect that replayed the gap (ADR-297)", () => {
+  /** The thread's journal: `get_thread` answers what is after `since_seq`. */
+  const rows = [
+    { seq: 41, event: started("t1", "u1") },
+    { seq: 42, event: started("t1", "u2") },
+    { seq: 43, event: started("t1", "u3") },
+  ];
+  let head = 41;
+
+  /** t1 open and live at 41 on a daemon that filters, as `followed` says. */
+  async function openThread(): Promise<AppStore> {
+    head = 41;
+    fake.client.threadWatch = true;
+    fake.answers.set("get_thread", (body) => {
+      const events = rows.filter(({ seq }) => seq > Number(body.since_seq) && seq <= head);
+      return page("t1", events, events.at(-1)?.seq ?? Number(body.since_seq));
+    });
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null, followedThreads: [] }));
+    await flush();
+    app.openThread("t1");
+    await flush();
+    expect(app.getState().logs.t1).toMatchObject({ loaded: true, nextSeq: 41 });
+    fake.request.mockClear();
+    return app;
+  }
+
+  /** The replay lands in the event queue, then the handshake ends. */
+  function resume(app: AppStore, info: Partial<ReadyInfo>, replay: number[] = [42]): void {
+    head = 42;
+    for (const row of rows.filter(({ seq }) => replay.includes(seq))) {
+      app.enqueueEventForTests({ ...row, replayed: true });
+    }
+    connect(ready({ reconnected: true, resumedFrom: 41, followedThreads: ["t1"], ...info }));
+  }
+
+  function turns(app: AppStore): string[] {
+    return (app.getState().logs.t1?.turns ?? []).map((each) => each.id);
+  }
+
+  it("shows the replayed text at once and reads nothing", async () => {
+    const app = await openThread();
+    resume(app, {});
+    // Already folded when the handshake ends, before any answer.
+    expect(turns(app)).toEqual(["u1", "u2"]);
+    await flush();
+    expect(sent("get_thread")).toEqual([]);
+    expect(app.getState().logs.t1?.cached).toBeUndefined();
+
+    live(app, { seq: 43, event: started("t1", "u3") });
+    expect(turns(app)).toEqual(["u1", "u2", "u3"]);
+  });
+
+  it.each([
+    ["the daemon skipped the gap", { resumedFrom: null, snapshotRequired: true }, [], 0],
+    ["the subscribe was refused", { resumedFrom: null }, [], 41],
+    ["the subscribe did not name the thread", { followedThreads: [] }, [], 41],
+    ["the daemon restarted", { daemonBootId: "boot_b" }, [42], 42],
+    ["the daemon names no run", { daemonBootId: null }, [42], 42],
+  ] as Array<[string, Partial<ReadyInfo>, number[], number]>)(
+    "still reads the thread when %s",
+    async (_why, info, replay, since) => {
+      const app = await openThread();
+      resume(app, info, replay);
+      await flush();
+      expect(sent("get_thread")[0]).toMatchObject({ thread_id: "t1", since_seq: since });
+      expect(turns(app)).toEqual(["u1", "u2"]);
+      expect(app.getState().logs.t1?.cached).toBeUndefined();
+    },
+  );
+
+  it("reads from before the hole when the daemon never confirmed it followed the thread", async () => {
+    fake.answers.set("watch_threads", () => {
+      throw new Error("socket closed");
+    });
+    const app = await openThread();
+    // 42 was left out of the live stream, so the resume starts after it.
+    resume(app, { resumedFrom: 42 }, [43]);
+    head = 43;
+    // The replayed 43 is not folded over the missing 42.
+    expect(app.getState().logs.t1?.nextSeq).toBe(41);
+    await flush();
+    expect(sent("get_thread")[0]).toMatchObject({ thread_id: "t1", since_seq: 41 });
+    expect(turns(app)).toEqual(["u1", "u2", "u3"]);
+  });
+
+  it("reads a log that was already stale before the drop", async () => {
+    const app = await openThread();
+    const log = app.getState().logs.t1 as ThreadLog;
+    app.store.setState({ ...app.getState(), logs: { t1: { ...log, cached: true } } });
+    resume(app, {});
+    await flush();
+    expect(sent("get_thread")[0]).toMatchObject({ thread_id: "t1", since_seq: 41 });
+    expect(turns(app)).toEqual(["u1", "u2"]);
+  });
+
+  it("keeps the events of a log that was still loading for that load", async () => {
+    const app = await openThread();
+    const loading = app.loadThread("t1", 41);
+    resume(app, {});
+    await loading;
+    await flush();
+    expect(turns(app)).toEqual(["u1", "u2"]);
+    expect(app.getState().logs.t1).toMatchObject({ loaded: true, loading: false, nextSeq: 42 });
+  });
+});
+
 describe("kept logs by size, and memory pressure (WP39)", () => {
   /** Lists `count` threads, `w0`…, whose logs are all the same size. */
   function listMany(count: number): string[] {

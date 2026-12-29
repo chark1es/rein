@@ -686,6 +686,14 @@ change. A cold start, a skipped gap (`snapshot_required`), another computer, or 
 restarted since the list was read (`hello.daemon_boot_id` changed; a restart re-reads a thread's
 branch and worktree without journaling them) still reads it.
 
+Open threads follow the same idea (ADR-297). A log whose whole gap the subscribe replayed folds the
+replay before the handshake is announced and stays live: nothing is read again, in front or on a
+computer in the background. That needs every one of these to be certain: the same journal and daemon
+run, a resume from this client's own cursor, a thread named by the subscribe, a thread the daemon had
+already confirmed it followed before the drop, and a log that was live. A log that fails the filter's
+part of that stops at its own cursor before the replay is folded, so an event after a hole never hides
+it, and is read from there. Every other log is read again as before.
+
 ## Remote access glue
 
 `reind` owns the host side of remote access. Connect supplies identity,

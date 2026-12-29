@@ -2285,12 +2285,14 @@ export function onAppEvent(listener: (event: EventEnvelope) => void): () => void
  * them on a timer instead, and a queue past {@link EVENT_QUEUE_FLUSH_AT} is
  * folded at once either way.
  */
-function scheduleFlush(): void {
+function scheduleFlush(replayed = false): void {
   const hidden = documentHidden();
   const full = eventQueue.length >= EVENT_QUEUE_FLUSH_AT;
   // Put away: nothing is folded until the app is back, or the queue is full.
   if (appAway && !full) return;
-  if (hidden && full) {
+  // A replay arrives whole just before its ready, which first says which logs
+  // may fold it (ADR-297): the timer below runs after both.
+  if (hidden && full && !replayed) {
     // A background window's timers can be held back for a minute; nothing is
     // drawn while it is hidden, so the fold runs now and the queue stays short.
     cancelPendingFlush();
@@ -2460,7 +2462,7 @@ const staleTails: ThreadId[] = [];
 
 function enqueueEvent(envelope: EventEnvelope, app: ReinClient | null = null): void {
   eventQueue.push({ envelope, app });
-  scheduleFlush();
+  scheduleFlush(envelope.replayed === true);
 }
 
 /** Queues a live event as the client's listener does; for tests. */
@@ -2749,6 +2751,15 @@ let frontReady: ReadyInfo | null = null;
 const watchedKeys = new WeakMap<ReinClient, string>();
 
 /**
+ * The threads each connection's daemon certainly follows: those its last
+ * subscribe named, then each `watch_threads` it answered. `null` follows
+ * every thread. A thread leaves it as soon as a set without it is sent, and
+ * joins it only on the daemon's answer, so a log missing here may have been
+ * left out of the live stream ({@link unbrokenLogs}).
+ */
+const confirmedWatch = new WeakMap<ReinClient, ReadonlySet<ThreadId> | null>();
+
+/**
  * The threads whose transcripts `app`'s computer follows: exactly the logs
  * held for that computer (the store's own while it is in front, its copy in
  * `elsewhere` otherwise), by the daemon's own ids. A merged-list id scoped to
@@ -2803,10 +2814,119 @@ function syncWatchOf(app: ReinClient, status: ConnectionStatus | undefined, stat
   if (watchedKeys.get(app) === key) return;
   const threadIds = [...ids];
   watchedKeys.set(app, key);
-  void app.request({ type: "watch_threads", thread_ids: threadIds }).catch(() => {
-    // Not applied: the next change sends the set again.
-    if (watchedKeys.get(app) === key) watchedKeys.delete(app);
-  });
+  const before = confirmedWatch.get(app);
+  if (before !== undefined) {
+    confirmedWatch.set(app, new Set(threadIds.filter((id) => before === null || before.has(id))));
+  }
+  void app.request({ type: "watch_threads", thread_ids: threadIds }).then(
+    () => {
+      // A later set may have been sent since: its own answer confirms it.
+      if (watchedKeys.get(app) === key) confirmedWatch.set(app, new Set(threadIds));
+    },
+    () => {
+      // Not applied: the next change sends the set again.
+      if (watchedKeys.get(app) === key) watchedKeys.delete(app);
+    },
+  );
+}
+
+const NO_LOGS: ReadonlySet<ThreadId> = new Set();
+
+/** Takes events as they come: nothing in it is known to be missing. */
+function isLiveLog(log: ThreadLog): boolean {
+  return (
+    log.loaded &&
+    !log.loading &&
+    !log.cached &&
+    !log.saved &&
+    !log.truncated &&
+    !log.needsTail &&
+    !log.heldOverflow
+  );
+}
+
+/**
+ * The open logs a reconnect left without a gap, so nothing is read for them
+ * (ADR-297). A log is one only when every part is certain:
+ *
+ * - the subscribe resumed from this client's own cursor on the same journal
+ *   and the same daemon run, and skipped nothing;
+ * - it named the thread, so the replay carried the thread's transcript;
+ * - the daemon followed the thread until the drop, so nothing before the
+ *   cursor was left out either;
+ * - the log was live, not loading, saved or already stale.
+ *
+ * Call it before the new subscribe's set is recorded, and before the replayed
+ * events are folded. Anything else is read again, as before.
+ */
+function unbrokenLogs(
+  app: ReinClient,
+  info: ReadyInfo,
+  previous: ReadyInfo | null,
+  logs: Record<ThreadId, ThreadLog>,
+): ReadonlySet<ThreadId> {
+  const before = confirmedWatch.get(app);
+  if (
+    !info.reconnected ||
+    info.resumedFrom === null ||
+    info.snapshotRequired ||
+    info.followedThreads === null ||
+    before === undefined ||
+    previous === null ||
+    info.journalId === null ||
+    info.journalId !== previous.journalId ||
+    info.daemonBootId === null ||
+    info.daemonBootId !== previous.daemonBootId
+  ) {
+    return NO_LOGS;
+  }
+  const kept = new Set<ThreadId>();
+  for (const threadId of info.followedThreads) {
+    const log = logs[threadId];
+    if (log && isLiveLog(log) && (before === null || before.has(threadId))) kept.add(threadId);
+  }
+  return kept;
+}
+
+/**
+ * The open logs whose events may have been left out around a reconnect: the
+ * daemon filters, and it either replayed nothing or did not certainly follow
+ * the thread both before and after the drop. Folding an event into one would
+ * move its cursor past the hole, so each stops at its own cursor until it is
+ * read from there.
+ */
+function holdBrokenLogs(
+  app: ReinClient,
+  info: ReadyInfo,
+  logs: Record<ThreadId, ThreadLog>,
+): Record<ThreadId, ThreadLog> {
+  const before = confirmedWatch.get(app);
+  if (!info.reconnected || info.followedThreads === null || before === undefined) return logs;
+  const named = new Set(info.resumedFrom === null ? [] : info.followedThreads);
+  let next = logs;
+  for (const [threadId, log] of Object.entries(logs)) {
+    if (!isLiveLog(log)) continue;
+    if (named.has(threadId) && (before === null || before.has(threadId))) continue;
+    // A start still in flight has no thread on the daemon to read.
+    if (threadId.startsWith(LOCAL_THREAD_PREFIX) || splitThreadId(threadId).machine !== null) {
+      continue;
+    }
+    if (next === logs) next = { ...logs };
+    next[threadId] = { ...log, cached: true };
+  }
+  return next;
+}
+
+/** Records the set a new subscribe named: the connection follows exactly it. */
+function noteSubscribed(app: ReinClient, info: ReadyInfo): void {
+  // Every thread when none was named, until the daemon is told otherwise.
+  if (info.followedThreads) {
+    watchedKeys.set(app, info.followedThreads.join("\u0000"));
+    confirmedWatch.set(app, new Set(info.followedThreads));
+  } else {
+    watchedKeys.delete(app);
+    confirmedWatch.set(app, null);
+  }
 }
 
 /**
@@ -3060,14 +3180,18 @@ function wireClient(app: ReinClient): void {
     // too: the replayed hello's would undo a newer push (ADR-140).
     if (replayingReady) return;
     noteHostLoad(app, machineOfClient(app), info.hostLoad ?? null);
-    // The connection follows the set its subscribe named, or every thread
-    // until it is told otherwise.
-    if (info.followedThreads) watchedKeys.set(app, info.followedThreads.join("\u0000"));
-    else watchedKeys.delete(app);
     if (app !== client) {
       backgroundReady(app, info);
       return;
     }
+    // The subscribe already replayed the gap of the threads it named: those
+    // logs only fold it, before anything asks for a range again (ADR-297).
+    const shown = getState();
+    const unbroken = unbrokenLogs(app, info, frontReady, shown.logs);
+    const logs = holdBrokenLogs(app, info, shown.logs);
+    noteSubscribed(app, info);
+    if (logs !== shown.logs) setState({ ...shown, logs });
+    if (info.reconnected && info.resumedFrom !== null) flushEvents();
     // The list on screen is this daemon's own, read since it last started,
     // and the subscribe replayed every event since it was read, every summary
     // change included: a warm resume keeps it instead of reading up to 1,000
@@ -3118,6 +3242,8 @@ function wireClient(app: ReinClient): void {
         if (info.snapshotRequired && log.loaded) void loadThread(threadId, 0, { fresh: true });
         // A log that is not live catches up from a confirmed cursor, or whole.
         else if (log.cached) void catchUpLog(threadId, log);
+        // It has the whole gap already, and is still live.
+        else if (unbroken.has(threadId) && isLiveLog(log)) return;
         // A live log asks for the gap since its last event on this journal.
         else if (info.reconnected && log.loaded) void loadThread(threadId, log.nextSeq);
       };
@@ -3300,6 +3426,9 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
   const entry = key === undefined ? undefined : background.get(key);
   if (key === undefined || !entry || entry.client !== app) return;
   const state = getState();
+  // Logs the subscribe brought up to date stay live, as in front (ADR-297).
+  const unbroken = unbrokenLogs(app, info, entry.ready, state.elsewhere[key]?.logs ?? {});
+  noteSubscribed(app, info);
   // A warm resume keeps the list held for this computer, as the front does
   // (ADR-114), by this computer's own marks: the list was read from this
   // same daemon run, and the subscribe replayed every summary change since.
@@ -3341,18 +3470,22 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
     ...readyFields(state, info),
     connection: { ...slice.connection, error: null },
     queues: {},
-    // A log kept from when it was in front may stop short of what the
-    // daemon skipped or replayed: it catches up when it is in front again.
+    // Any other log kept from when it was in front may stop short of what
+    // the daemon skipped: it catches up when it is in front again. Marked
+    // before the replay is folded, so its cursor stays where it was.
     logs: Object.fromEntries(
       Object.entries(slice.logs).map(([threadId, log]) => [
         threadId,
-        info.snapshotRequired || info.reconnected ? { ...log, cached: log.loaded } : log,
+        (info.snapshotRequired || info.reconnected) && !unbroken.has(threadId)
+          ? { ...log, cached: log.loaded }
+          : log,
       ]),
     ),
     ...(keepList ? { loadingThreads: false, threadsError: null, lastSyncAt: Date.now() } : {}),
   }));
   noteMachineHello(app, info);
   syncThreadWatch();
+  if (unbroken.size > 0) flushEvents();
   if (keepList) prefetchedLists.delete(app);
   else void listBackground(key, app);
   noteMachineReady(key);
