@@ -617,6 +617,7 @@
     "inputNotSentHint": "La conexión estaba ocupada o caída. Vuelve a intentarlo cuando la terminal esté activa.",
     "addToChat": "Añadir al chat",
     "quoted": "De la terminal ({{name}}):",
+    "pasteCancelled": "Se canceló el pegado",
     "pasteFailed": "No se puede leer el portapapeles",
     "pasteFailedHint": "Permite que rein lo use o pega desde el portapapeles de tu teclado."
   },

@@ -20,6 +20,7 @@ import { ReinRequestError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { pushToast } from "@/lib/toast";
 import { leavesTerminal } from "./focus-controls";
+import { TerminalClipboard } from "./terminal-clipboard";
 import { controlCode, terminalKeyAction, terminalPlatform } from "./terminal-keys";
 import type { TerminalQueryReply } from "./terminal-reply";
 import { registerTerminalQueryHooks, TerminalQueryTracker } from "./terminal-reply";
@@ -114,8 +115,6 @@ const PASTE_END_RETRY_MS = 250;
 
 const PASTE_START = "\u001b[200~";
 const PASTE_END = "\u001b[201~";
-/** How long the browser's own paste may take to follow the paste chord. */
-const PASTE_EVENT_WAIT_MS = 150;
 const PASTE_END_BYTES = new TextEncoder().encode(PASTE_END);
 
 /**
@@ -231,6 +230,7 @@ function findColors() {
 }
 
 export class TerminalController {
+  readonly clipboard = new TerminalClipboard((text) => this.paste(text));
   private client: ReinClient | null = null;
   private term: Terminal | null = null;
   private fitAddon: FitAddon | null = null;
@@ -430,6 +430,7 @@ export class TerminalController {
    * the identity is the same for every viewer that parsed the starting chunk.
    */
   send(data: string, reply: TerminalQueryReply | null = null): void {
+    if (data === "\x03" && !reply) this.clipboard.cancel();
     if (!this.client || this.streamId === 0) return;
     const seq =
       reply === null
@@ -640,6 +641,7 @@ export class TerminalController {
   /** The person closed the terminal: ends it, here and on every other device. */
   close(): void {
     if (this.closed) return;
+    this.clipboard.cancel();
     this.closed = true;
     // One still opening is closed when the daemon answers.
     if (this.client && this.terminalId) closeTerminal(this.client, this.terminalId);
@@ -647,6 +649,7 @@ export class TerminalController {
 
   dispose(): void {
     if (this.disposed) return;
+    this.clipboard.cancel();
     this.disposed = true;
     for (const dispose of this.disposers) dispose();
     this.disposers = [];
@@ -732,7 +735,9 @@ export class TerminalController {
         case "paste":
           // Not prevented: the browser's paste event follows, and xterm's own
           // listener pastes it once, bracketed when the program asked.
-          if (platform !== "apple") this.awaitPaste(term);
+          if (platform !== "apple" && term.textarea && navigator.clipboard) {
+            this.clipboard.start(term.textarea, term.textarea);
+          }
           return false;
         case "find":
           event.preventDefault();
@@ -761,31 +766,6 @@ export class TerminalController {
     };
     if (navigator.clipboard) void navigator.clipboard.writeText(text).catch(command);
     else command();
-  }
-
-  /**
-   * Reads the clipboard when no paste event follows the paste chord: some
-   * webviews bind only the platform's first one. Never both, or a pasted
-   * command would run twice.
-   */
-  private awaitPaste(term: Terminal): void {
-    const input = term.textarea;
-    if (!input || !navigator.clipboard) return;
-    const stop = () => {
-      clearTimeout(timer);
-      input.removeEventListener("paste", stop);
-    };
-    const timer = setTimeout(() => {
-      stop();
-      if (this.disposed) return;
-      void navigator.clipboard
-        .readText()
-        .then((text) => {
-          if (text && !this.disposed) this.paste(text);
-        })
-        .catch(() => undefined);
-    }, PASTE_EVENT_WAIT_MS);
-    input.addEventListener("paste", stop);
   }
 
   /**
@@ -1191,6 +1171,7 @@ export class TerminalController {
   }
 
   private setStdin(enabled: boolean): void {
+    if (!enabled) this.clipboard.cancel();
     if (this.term) this.term.options.disableStdin = !enabled;
   }
 

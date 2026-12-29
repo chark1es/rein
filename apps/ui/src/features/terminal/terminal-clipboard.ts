@@ -1,0 +1,94 @@
+import { i18n } from "@/lib/i18n";
+import { pushToast } from "@/lib/toast";
+
+/** Some webviews send no paste event for the platform's second paste chord. */
+const PASTE_EVENT_WAIT_MS = 150;
+
+/** A clipboard read belongs to one gesture in one terminal, including its phone key row. */
+export class TerminalClipboard {
+  private finish: ((cancelled: boolean) => void) | null = null;
+
+  constructor(private readonly paste: (text: string) => void) {}
+
+  cancel(): void {
+    this.finish?.(true);
+  }
+
+  /** A keyboard paste gives the browser first chance. The key row reads immediately. */
+  start(area: HTMLElement, input?: HTMLTextAreaElement): void {
+    this.cancel();
+    if (document.hidden) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let sent: string | null = null;
+    let released = false;
+    const finish = (cancelled = false) => {
+      if (this.finish !== finish) return;
+      this.finish = null;
+      clearTimeout(timer);
+      input?.removeEventListener("paste", native, true);
+      window.removeEventListener("keyup", release, true);
+      window.removeEventListener("blur", cancel);
+      document.removeEventListener("visibilitychange", visibility);
+      document.removeEventListener("focusin", focus, true);
+      area.removeEventListener("blur", blur, true);
+      if (cancelled && sent === null) {
+        pushToast({ title: i18n.t("thread:terminal.pasteCancelled") });
+      }
+    };
+    const cancel = () => finish(true);
+    const visibility = () => {
+      if (document.hidden) cancel();
+    };
+    const focus = (event: FocusEvent) => {
+      if (!area.contains(event.target as Node)) cancel();
+    };
+    const blur = (event: FocusEvent) => {
+      if (!event.relatedTarget || !area.contains(event.relatedTarget as Node)) cancel();
+    };
+    const release = (event: KeyboardEvent) => {
+      if (!["v", "control", "shift", "meta"].includes(event.key.toLowerCase())) return;
+      released = true;
+      if (sent !== null) finish();
+    };
+    const native = (event: ClipboardEvent) => {
+      // xterm owns the native paste unless the fallback already sent this gesture.
+      if (sent !== null && event.clipboardData?.getData("text/plain") === sent) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      finish();
+    };
+    const read = async () => {
+      let text: string;
+      try {
+        text = await navigator.clipboard.readText();
+      } catch {
+        if (this.finish !== finish) return;
+        finish();
+        if (!input) {
+          pushToast({
+            title: i18n.t("thread:terminal.pasteFailed"),
+            description: i18n.t("thread:terminal.pasteFailedHint"),
+            variant: "error",
+          });
+        }
+        return;
+      }
+      if (this.finish !== finish) return;
+      if (document.hidden) return cancel();
+      sent = text;
+      if (!input || released || !text) finish();
+      if (text) this.paste(text);
+    };
+    this.finish = finish;
+    window.addEventListener("blur", cancel);
+    document.addEventListener("visibilitychange", visibility);
+    document.addEventListener("focusin", focus, true);
+    area.addEventListener("blur", blur, true);
+    if (input) {
+      input.addEventListener("paste", native, true);
+      window.addEventListener("keyup", release, true);
+      timer = setTimeout(read, PASTE_EVENT_WAIT_MS);
+    } else void read();
+  }
+}
