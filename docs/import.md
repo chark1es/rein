@@ -101,11 +101,17 @@ sharing a record with a multi-megabyte attachment is still offered. A conversati
 transcript is over 4 GiB, when the kept text and metadata need more than 32 MiB,
 when any single record is longer than 48 MiB — the person's text, a tool result
 or an attachment alike, not only user text — or when it has more than 100,000
-records. Retention stops the moment that limit is crossed: the kept window and a
+message records. Setup and accounting records do not use the message allowance.
+A separate ceiling of 1,000,000 lines bounds decoding work, including malformed
+lines and any inherited rollout history. Retention stops the moment the kept
+text limit is crossed: the kept window and a
 turn's pending text are released at once, so one oversized conversation cannot
 grow memory toward the size of its file. Each import attempt reads at most 100
 conversations and 4 GiB per project, newest first, and only counts conversations
-that are not already imported and whose head showed a visible message. Once a
+that are not already imported and show a visible request or reply. Discovery
+looks past the first 200 records when it has seen only setup or commands.
+Command-only files leave room for older requests and are checked again on
+the next scan. Once a
 project's quota is full, the rest of that project's Claude Code transcripts are
 not read at all; one already imported is still recognised and keeps its place in
 the project's count, including one that names no session id. A path-keyed

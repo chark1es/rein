@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use rein_protocol::{ImportSource, MessageRole};
 use serde::Deserialize;
 
-use super::record::{Content, RawText, Record, RecordReader};
+use super::record::{Content, RawText, RecordBudget, RecordReader};
 use super::{
     History, KeptMessage, ParsedConversation, Peek, SkipReason, derive_title, open_reader,
     parse_time,
@@ -27,24 +27,17 @@ use super::{
 /// Uses the same streaming record reader as the import, so a record with a
 /// multi-megabyte attachment beside a short prompt still shows its prompt; a
 /// fixed line cap would hide the conversation from discovery altogether.
-pub(crate) fn peek(path: &Path) -> Option<Peek> {
-    let mut records = RecordReader::new(open_reader(path).ok()?);
-    let mut count = 0;
+pub(crate) fn peek(path: &Path) -> Result<Peek, SkipReason> {
+    let mut records = RecordReader::new(open_reader(path)?);
+    let mut budget = RecordBudget::default();
     let mut cwd: Option<PathBuf> = None;
     let mut session_id: Option<String> = None;
     let mut has_visible = false;
+    let mut commands = false;
     let mut titles = Titles::default();
-    loop {
-        let outcome = records.next::<TranscriptRecord>();
-        count += 1;
-        if count > 200 {
+    while budget.need_head(has_visible) {
+        let Some(record) = budget.next::<TranscriptRecord>(&mut records)? else {
             break;
-        }
-        let record = match outcome {
-            Ok(Record::Parsed(record)) => record,
-            Ok(Record::End) => break,
-            Ok(Record::Blank | Record::Malformed | Record::OverLimit) => continue,
-            Err(_) => break,
         };
         if cwd.is_none()
             && let Some(value) = record
@@ -66,12 +59,19 @@ pub(crate) fn peek(path: &Path) -> Option<Peek> {
         titles.observe(&record);
         if let Some(turn) = record.turn() {
             titles.observe_request(&turn);
-            has_visible |= !matches!(turn, Turn::Local(_));
+            match turn {
+                Turn::User(user) if !user.is_prompt => commands = true,
+                Turn::Local(_) => {}
+                _ => has_visible = true,
+            }
         }
     }
-    let cwd = cwd?;
+    let cwd = cwd.ok_or(SkipReason::NoWorkingDirectory)?;
+    if commands && !has_visible {
+        return Err(SkipReason::OnlyCommands);
+    }
     let named_session = session_id.is_some();
-    Some(Peek {
+    Ok(Peek {
         cwd,
         session_id: session_id.or_else(|| file_session(path)),
         named_session,
@@ -237,7 +237,7 @@ pub(crate) fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
     let reader = open_reader(path)?;
     let fallback = file_time(path);
     let mut records = RecordReader::new(reader);
-    let mut count = 0usize;
+    let mut budget = RecordBudget::default();
     let mut cwd: Option<PathBuf> = None;
     // The transcript's own records name the conversation; the file name is only
     // a fallback for one that records no id.
@@ -249,18 +249,7 @@ pub(crate) fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
     let mut has_model_reply = false;
     let mut has_real_prompt = false;
 
-    loop {
-        let record = match records.next::<TranscriptRecord>() {
-            Ok(Record::Parsed(record)) => record,
-            Ok(Record::End) => break,
-            Ok(Record::Blank | Record::Malformed) => continue,
-            // A record too long to read cannot be kept whole; skipping the
-            // conversation with a warning beats silently dropping its turn.
-            Ok(Record::OverLimit) => return Err(SkipReason::TooMuchText),
-            Err(_) => return Err(SkipReason::Unreadable),
-        };
-        count += 1;
-        super::record_limit(count)?;
+    while let Some(record) = budget.next::<TranscriptRecord>(&mut records)? {
         if let Some(value) = record
             .cwd
             .as_deref()
@@ -288,6 +277,7 @@ pub(crate) fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
         let Some(turn) = record.turn() else {
             continue;
         };
+        budget.message()?;
         titles.observe_request(&turn);
         let at = parse_time(record.timestamp.as_deref()).unwrap_or(fallback);
         let (role, text) = match turn {
@@ -820,6 +810,22 @@ mod tests {
         );
         std::fs::write(&path, body).expect("transcript");
         assert_eq!(parse(&path).err(), Some(SkipReason::TooMuchText));
+    }
+
+    #[test]
+    fn progress_does_not_spend_the_message_allowance() {
+        let (_dir, path) = write_transcript(&[]);
+        let prompt = record("user", "Help", None);
+        let progress = "{\"type\":\"progress\"}\n".repeat(super::super::MAX_RECORDS + 1);
+        let reply = record("assistant", "OK", None);
+        std::fs::write(&path, format!("{progress}{prompt}\n{reply}\n")).unwrap();
+        assert!(peek(&path).unwrap().has_visible);
+        assert_eq!(parse(&path).unwrap().messages.len(), 2);
+
+        let extra = "{\"type\":\"user\",\"message\":{\"content\":\"go\"}}\n"
+            .repeat(super::super::MAX_RECORDS);
+        std::fs::write(&path, format!("{prompt}\n{extra}")).unwrap();
+        assert_eq!(parse(&path).unwrap_err(), SkipReason::TooManyRecords);
     }
 
     #[test]

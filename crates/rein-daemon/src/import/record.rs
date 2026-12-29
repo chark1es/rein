@@ -38,6 +38,50 @@ pub(crate) enum Record<T> {
     End,
 }
 
+/// Bound decoding work separately from the 100,000 message records. Even
+/// blank and malformed lines cost work. A rewind shares both counters with
+/// all its inherited prefixes.
+#[derive(Default)]
+pub(super) struct RecordBudget {
+    lines: usize,
+    messages: usize,
+}
+
+impl RecordBudget {
+    pub(super) fn next<T: for<'de> Deserialize<'de>>(
+        &mut self,
+        records: &mut RecordReader<impl BufRead>,
+    ) -> Result<Option<T>, super::SkipReason> {
+        use super::SkipReason;
+        loop {
+            let record = records.next().map_err(|_| SkipReason::Unreadable)?;
+            if matches!(record, Record::End) {
+                return Ok(None);
+            }
+            self.lines += 1;
+            if self.lines > 1_000_000 {
+                return Err(SkipReason::TooManyRecords);
+            }
+            match record {
+                Record::Parsed(value) => return Ok(Some(value)),
+                Record::OverLimit => return Err(SkipReason::TooMuchText),
+                Record::Blank | Record::Malformed | Record::End => continue,
+            }
+        }
+    }
+
+    pub(super) fn message(&mut self) -> Result<(), super::SkipReason> {
+        self.messages += 1;
+        super::record_limit(self.messages)
+    }
+
+    /// Ordinarily stop after the head. Setup and commands alone don't
+    /// establish that the rest of the file is empty.
+    pub(super) fn need_head(&self, visible: bool) -> bool {
+        self.lines < 200 || !visible
+    }
+}
+
 /// Reads JSON Lines one record at a time with bounded memory.
 pub(crate) struct RecordReader<R> {
     inner: R,
@@ -86,6 +130,13 @@ impl<R: BufRead> RecordReader<R> {
             deserializer.end()?;
             Ok(value)
         });
+        // A failed read (including a decoder's final status) is not a
+        // malformed JSON line. Retrying it could turn the error into EOF.
+        if let Err(error) = &parsed
+            && error.is_io()
+        {
+            return Err(io::Error::other("could not read a transcript record"));
+        }
         let content = self.finish_line()?;
         Ok(match content {
             Line::End => Record::End,

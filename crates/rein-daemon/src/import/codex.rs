@@ -39,7 +39,7 @@ use chrono::{DateTime, Utc};
 use rein_protocol::{ImportSource, MessageRole};
 use serde::Deserialize;
 
-use super::record::{Content, Record, RecordReader, maybe_text};
+use super::record::{Content, Record, RecordBudget, RecordReader, maybe_text};
 use super::{
     History, KeptMessage, MAX_FILE_BYTES, ParsedConversation, Peek, SkipReason, derive_title,
     open_reader, parse_time,
@@ -63,24 +63,16 @@ struct HistoryBase {
 ///
 /// Uses the same streaming record reader as the import, so a record with a
 /// multi-megabyte attachment beside a short prompt still shows its prompt.
-pub(crate) fn peek(path: &Path) -> Option<Peek> {
-    let mut records = RecordReader::new(open_reader(path).ok()?);
-    let mut count = 0;
+pub(crate) fn peek(path: &Path) -> Result<Peek, SkipReason> {
+    let mut records = RecordReader::new(open_reader(path)?);
+    let mut budget = RecordBudget::default();
     let mut cwd: Option<PathBuf> = None;
     let mut session_id: Option<String> = None;
     let mut has_visible = false;
     let mut first_prompt: Option<String> = None;
-    loop {
-        let outcome = records.next::<TranscriptRecord>();
-        count += 1;
-        if count > 200 {
+    while budget.need_head(has_visible) {
+        let Some(record) = budget.next::<TranscriptRecord>(&mut records)? else {
             break;
-        }
-        let record = match outcome {
-            Ok(Record::Parsed(record)) => record,
-            Ok(Record::End) => break,
-            Ok(Record::Blank | Record::Malformed | Record::OverLimit) => continue,
-            Err(_) => break,
         };
         if cwd.is_none()
             && let Some(value) = record.cwd()
@@ -97,8 +89,8 @@ pub(crate) fn peek(path: &Path) -> Option<Peek> {
             first_prompt = record.prompt_title();
         }
     }
-    let cwd = cwd?;
-    Some(Peek {
+    let cwd = cwd.ok_or(SkipReason::NoWorkingDirectory)?;
+    Ok(Peek {
         cwd,
         named_session: session_id.is_some(),
         session_id,
@@ -223,8 +215,11 @@ impl TranscriptRecord {
                 .as_deref()
                 .is_some_and(|text| !text.trim().is_empty()),
             Some("response_item") if payload.kind.as_deref() == Some("message") => {
-                payload.role.as_deref() == Some("user")
-                    || payload.role.as_deref() == Some("assistant")
+                matches!(payload.role.as_deref(), Some("user" | "assistant"))
+                    && payload
+                        .content
+                        .as_ref()
+                        .is_some_and(|content| !content.visible_text().is_empty())
             }
             _ => false,
         }
@@ -276,17 +271,10 @@ fn stream_records(
     take_session_id: bool,
 ) -> Result<(), SkipReason> {
     let mut records = RecordReader::new(reader);
-    loop {
-        match records.next::<TranscriptRecord>() {
-            Ok(Record::Parsed(record)) => parser.consume(record, take_session_id)?,
-            Ok(Record::End) => return Ok(()),
-            Ok(Record::Blank | Record::Malformed) => continue,
-            // A record too long to read cannot be kept whole; skipping the
-            // conversation with a warning beats silently dropping its turn.
-            Ok(Record::OverLimit) => return Err(SkipReason::TooMuchText),
-            Err(_) => return Err(SkipReason::Unreadable),
-        }
+    while let Some(record) = parser.budget.next(&mut records)? {
+        parser.consume(record, take_session_id)?;
     }
+    Ok(())
 }
 
 /// One rollout file whose first bytes a rewound rollout inherits.
@@ -403,7 +391,7 @@ fn find_rollout_in(
 /// The streaming state of one rollout read.
 struct RolloutParser {
     fallback: DateTime<Utc>,
-    count: usize,
+    budget: RecordBudget,
     cwd: Option<PathBuf>,
     session_id: Option<String>,
     model: Option<String>,
@@ -416,7 +404,7 @@ impl RolloutParser {
     fn new(fallback: DateTime<Utc>) -> Self {
         Self {
             fallback,
-            count: 0,
+            budget: RecordBudget::default(),
             cwd: None,
             session_id: None,
             model: None,
@@ -432,8 +420,6 @@ impl RolloutParser {
         record: TranscriptRecord,
         take_session_id: bool,
     ) -> Result<(), SkipReason> {
-        self.count += 1;
-        super::record_limit(self.count)?;
         if let Some(at) = parse_time(record.timestamp.as_deref()) {
             self.last_seen = Some(self.last_seen.map_or(at, |seen| seen.max(at)));
         }
@@ -487,6 +473,7 @@ impl RolloutParser {
                     if text.trim().is_empty() {
                         return Ok(());
                     }
+                    self.budget.message()?;
                     let turn_id = payload
                         .turn_id
                         .as_deref()
@@ -535,6 +522,9 @@ impl RolloutParser {
                 let text = content.visible_text();
                 if text.is_empty() {
                     return Ok(());
+                }
+                if matches!(role, "user" | "assistant") {
+                    self.budget.message()?;
                 }
                 match role {
                     "user" => {
@@ -1275,6 +1265,29 @@ mod tests {
         std::fs::write(&mixed, body).expect("mixed");
         let parsed = parse(&mixed).expect("parse");
         assert_eq!(parsed.messages.len(), 2);
+    }
+
+    #[test]
+    fn accounting_events_do_not_spend_the_message_allowance() {
+        let (_dir, path) = write_rollout(&[]);
+        let accounting = r#"{"type":"event_msg","payload":{"type":"token_count"}}
+"#
+        .repeat(super::super::MAX_RECORDS + 1);
+        let head = body_of(&[meta(), event_user("Help")]);
+        std::fs::write(&path, format!("{head}{accounting}{}\n", assistant("OK"))).unwrap();
+        let parsed = parse(&path).unwrap();
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(parsed.messages[1].text, "OK");
+
+        let mut parser = RolloutParser::new(Utc::now());
+        for _ in 0..super::super::MAX_RECORDS {
+            parser.budget.message().unwrap();
+        }
+        let line = body_of(&[assistant("one too many")]);
+        assert_eq!(
+            stream_records(line.as_bytes(), &mut parser, false),
+            Err(SkipReason::TooManyRecords)
+        );
     }
 
     #[test]

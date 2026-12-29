@@ -138,6 +138,13 @@ impl Lookup {
             let located = match examine(&candidate, &self.home, &self.imported, &mut identities) {
                 Examined::Located(located) => *located,
                 Examined::Hidden => continue,
+                Examined::Commands => {
+                    if named.is_some_and(|id| file_names_session(&candidate.path, id)) {
+                        walk.unusable
+                            .push((candidate.path, SkipReason::OnlyCommands.message().into()));
+                    }
+                    continue;
+                }
                 Examined::Unusable(warning) => {
                     walk.unusable.push((candidate.path, warning));
                     continue;

@@ -339,6 +339,33 @@ async fn an_id_past_the_head_and_a_copy_still_import_once() {
 }
 
 #[tokio::test]
+async fn command_only_files_leave_room_for_older_requests_and_are_rechecked() {
+    let fixture = Fixture::new().await;
+    fixture.claude("older", Some("older"), "Write the parser", 300);
+    for n in 0..MAX_CONVERSATIONS_PER_PROJECT {
+        let id = format!("clear-{n}");
+        write(
+            &fixture
+                .home
+                .join(format!(".claude/projects/api/{id}.jsonl")),
+            &[serde_json::json!({
+                "type": "user", "cwd": fixture.workspace, "sessionId": id,
+                "message": {"content": "<command-name>/clear</command-name>"},
+            })],
+            100,
+        );
+    }
+    assert_eq!(fixture.import.scan().await.projects[0].importable, 1);
+    fixture.import_project().await;
+    assert!(!fixture.import(Some("older")).await.created);
+    fixture.claude("clear-0", Some("clear-0"), "Follow up", 10);
+    assert_eq!(fixture.import.scan().await.projects[0].importable, 1);
+    fixture.import_project().await;
+    assert_eq!(fixture.threads().await, 2);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_conversation_beyond_the_project_quota_can_be_named() {
     let fixture = Fixture::new().await;
     for index in 0..=u64::from(MAX_CONVERSATIONS_PER_PROJECT) {
@@ -431,8 +458,7 @@ async fn the_project_imports_protections_hold_for_one_conversation() {
     let path = fixture.home.join(".claude/projects/api/clear.jsonl");
     let first = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, format!("{}\n", first.lines().next().unwrap())).unwrap();
-    let found = fixture.find(Some("clear")).await.expect("its head");
-    let error = fixture.import.import_session(found).await.unwrap_err();
+    let error = fixture.find(Some("clear")).await.unwrap_err();
     assert!(error.message.contains("only commands"), "{error:?}");
     assert_eq!(fixture.threads().await, 1);
     fixture.manager.shutdown().await;

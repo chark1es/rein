@@ -43,7 +43,7 @@ pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Kept text and metadata may not exceed this per conversation.
 pub const MAX_KEPT_BYTES: usize = 32 * 1024 * 1024;
 
-/// Records in one transcript before it is skipped entirely.
+/// Message records in one transcript before it is skipped entirely.
 pub const MAX_RECORDS: usize = 100_000;
 
 /// Most messages kept from one conversation.
@@ -118,7 +118,9 @@ impl SkipReason {
             Self::NoWorkingDirectory => "a transcript named no working folder",
             Self::Empty => "an empty conversation was skipped",
             Self::OnlyCommands => "a conversation with only commands was skipped",
-            Self::TooManyRecords => "a transcript had more than 100,000 records",
+            Self::TooManyRecords => {
+                "a transcript exceeded 100,000 message records or 1,000,000 lines"
+            }
             Self::TooMuchText => {
                 "a conversation needed more text than an import keeps (32 MiB kept, 48 MiB per record)"
             }
@@ -1291,7 +1293,7 @@ fn scan_blocking(
         }
         let located = match examine(&candidate, home, imported, &mut identities) {
             Examined::Located(located) => *located,
-            Examined::Hidden => continue,
+            Examined::Hidden | Examined::Commands => continue,
             Examined::Unusable(warning) => {
                 warnings.push(warning);
                 continue;
@@ -1485,6 +1487,7 @@ enum Examined {
     Located(Box<Located>),
     /// Nothing to offer, and nothing the person needs to hear about.
     Hidden,
+    Commands,
     /// Not importable, and why.
     Unusable(String),
 }
@@ -1500,8 +1503,17 @@ fn examine(
         ImportSource::ClaudeCode => claude::peek(&candidate.path),
         ImportSource::Codex => codex::peek(&candidate.path),
     };
-    let Some(peek) = peek else {
-        return Examined::Unusable(format!("Could not read {}.", candidate.path.display()));
+    let peek = match peek {
+        Ok(peek) => peek,
+        Err(SkipReason::Empty) => return Examined::Hidden,
+        Err(SkipReason::OnlyCommands) => return Examined::Commands,
+        Err(reason) => {
+            return Examined::Unusable(format!(
+                "{} ({})",
+                reason.message(),
+                candidate.path.display()
+            ));
+        }
     };
     // A session that only wrote setup metadata has no conversation to offer,
     // and must not use up the project's quota.
