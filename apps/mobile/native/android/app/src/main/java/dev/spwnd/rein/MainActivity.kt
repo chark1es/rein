@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
+import android.os.Build
 import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
@@ -167,8 +168,9 @@ class MainActivity : TauriActivity() {
           }
         }
 
-        /** Hands the press to the system, which puts the app away. */
         private fun leave() {
+          // Before Android 12 the default Back ends the launcher activity.
+          if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && moveTaskToBack(true)) return
           isEnabled = false
           onBackPressedDispatcher.onBackPressed()
           isEnabled = true

@@ -467,7 +467,9 @@ Hosts) → Relay → `demo.example.com` → Use.
   pull request or issue shown in place of its list, a thread selection or the QR scanner. One that
   refuses to close still takes the press. With nothing open it returns to the screen before, or goes to
   the screen above when an alert or a link opened this one. It answers false only at the root, or while
-  this device waits for approval, and the shell then leaves the app. The iPhone and iPad app calls the
+  this device waits for approval. Android 8 to 11 then move the task to the background, as Android 12
+  and later do by default. A change of display density, layout direction or navigation device also
+  keeps the same activity. The iPhone and iPad app calls the
   same function for a swipe from the left edge (`lib/platform/edgeSwipe.ts`).
   A new full-screen layer that is not one of the shared popups registers with `useBackLayer`; an
   on-screen back control uses `goUp` or `leavePage`, never `navigate`; a new route gets its place in
