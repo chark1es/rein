@@ -36,7 +36,8 @@ opens the journal. It cannot recover session IDs that had already been discarded
 - **Codex** reads `<CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl`, defaulting
   to `~/.codex/sessions`. `CODEX_HOME` is resolved the same way.
 
-Conversations are grouped by the folder they ran in. A git checkout groups all of
+rein scans both folders together and sorts the combined results by last write
+time, newest first. Conversations are grouped by the folder they ran in. A git checkout groups all of
 its conversations, including those in linked worktrees, under the main checkout;
 a GitHub `origin` names the group `owner/name`. Folders that are not git
 repositories are listed under "Other folders". Conversations under
@@ -62,6 +63,10 @@ Import is best effort and keeps the useful conversation without tool noise:
 - each kept message's timestamp;
 - the conversation's title and working folder, and its model when the transcript
   records one.
+
+If a conversation exceeds 200 visible messages, a notice at each gap names
+the omitted message numbers and the original total. These notices remain in
+the thread after a restart. Search and agent handoffs skip them.
 
 Tool calls, attachments, reasoning and harness setup context are left out. For
 Codex, a turn's canonical user event wins: when its text matches a response copy

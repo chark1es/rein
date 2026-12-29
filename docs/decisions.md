@@ -22032,3 +22032,40 @@ still sends copies after 250 ms and closes a path after 5 s without a packet, so
 update for most of the saving. A record is up to 64 KiB, and a small answer behind one waits
 for all of it. A link that cannot deliver even one record within the extended wait can still
 stall and reconnect repeatedly. The wire format is unchanged.
+
+## ADR-301: Slow reads leave the connection ready for Stop and typing
+
+**Status:** accepted. Extends ADR-099, ADR-125 and ADR-229.
+
+### Context
+
+Moving a file read to the blocking pool frees an async worker. The connection
+can still wait for the read before dispatching the next keystroke or Stop.
+Older history pages and independent pull request sections had the same effect.
+
+### Decision
+
+Admit work after the handshake, host and scope checks. A connection accepts
+up to 32 of these jobs, with separate 32 MiB budgets for requests and queued
+replies. At most three diff readers per connection can use Git at once.
+Ordinary file reads and changes run in arrival order because aliases and
+renames can refer to the same file. Older pages have a separate ordered queue
+and keep the requested cursor and the transport's paging and compression rules.
+
+Disconnect and engine replacement cancel outstanding reads. A save that was
+already accepted finishes in order and remains subject to authorization and
+audit. The old engine cannot install a new PR reader or reply through the new
+engine. A blocking system call already in progress can still finish.
+
+A hello with `workspace_updates` lets a client request late Git badges with a
+listing id and opt into status invalidations. The client matches badges to
+the current listing in that workspace. A successful Git action sends other
+interested viewers a hint to read fresh status, with each thread's own setup
+state. Older clients continue to get the single listing and no extra frames.
+
+### Consequences
+
+Replies for unrelated requests can arrive out of order. Request ids identify
+them. Overload can return a retryable refusal. Workspace hints are best effort,
+so focus and manual refresh remain available. The daemon need not poll idle
+workspaces to keep this feature running.
