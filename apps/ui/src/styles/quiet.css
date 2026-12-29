@@ -829,6 +829,9 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   overflow-anchor: none;
   min-height: 0;
   padding: 2px 8px 12px;
+  /* Filtering or folding a section never widens the rows under the pointer. */
+  scrollbar-gutter: stable;
+  padding-inline-end: max(0px, calc(8px - var(--bar-room)));
 }
 .q-side-list.setnav {
   display: flex;
@@ -1663,9 +1666,14 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   background: var(--line);
   margin: 0 6px;
 }
+/* The bar's room is kept on both sides, bar or no bar, so the text never
+   slides as a thread grows past the fold. The column gives that room back
+   from its own gutters (--bar-room), so it stays on the composer's edges at
+   every width. */
 .q-stream {
   flex: 1;
   overflow: auto;
+  scrollbar-gutter: stable both-edges;
   min-height: 0;
 }
 .q-col {
@@ -1675,6 +1683,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   padding: 0 32px;
 }
 .q-stream .q-col {
+  max-width: calc(784px - 2 * var(--bar-room));
+  padding-inline: calc(32px - var(--bar-room));
   padding-top: 28px;
   padding-bottom: 20px;
 }
@@ -1715,8 +1725,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-stream-earlier {
   position: absolute;
   top: 0;
-  left: 32px;
-  right: 32px;
+  left: calc(32px - var(--bar-room));
+  right: calc(32px - var(--bar-room));
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1750,8 +1760,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-vrow {
   position: absolute;
   top: 0;
-  left: 32px;
-  right: 32px;
+  left: calc(32px - var(--bar-room));
+  right: calc(32px - var(--bar-room));
 }
 .q-turn {
   margin-bottom: 24px;
@@ -4694,6 +4704,10 @@ textarea.q-ask-q-in {
 .q-page {
   flex: 1;
   overflow: auto;
+  /* As in the stream: the centred column never slides when a bar comes or
+     goes, and .q-wrap keeps the header's edges. */
+  scrollbar-gutter: stable both-edges;
+  --wrap-bar: var(--bar-room);
   min-height: 0;
   /* The scroller must be the containing block. Otherwise absolutely placed
      descendants (a switch's visually hidden input) resolve against .q-main,
@@ -4735,9 +4749,9 @@ textarea.q-ask-q-in {
   flex: 1;
 }
 .q-wrap {
-  max-width: 1080px;
+  max-width: calc(1080px - 2 * var(--wrap-bar, 0px));
   margin: 0 auto;
-  padding: 24px 32px 48px;
+  padding: 24px calc(32px - var(--wrap-bar, 0px)) 48px;
 }
 .q-sec {
   margin-bottom: 36px;
@@ -5433,6 +5447,7 @@ textarea.q-ask-q-in {
   flex-direction: column;
   overflow-x: hidden;
   overflow-y: auto;
+  scrollbar-gutter: stable both-edges;
 }
 .q-draft-stage::before {
   content: "";
@@ -7695,7 +7710,7 @@ textarea.q-ask-q-in {
     padding: 0 16px;
   }
   .q-stream {
-    padding: 0 16px;
+    padding: 0 max(0px, calc(16px - var(--bar-room)));
   }
   .q-stream .q-col {
     padding: 8px 0 20px;
@@ -11026,6 +11041,7 @@ button.q-upd-notes {
 .q-git-paths {
   max-height: 84px;
   overflow: auto;
+  scrollbar-gutter: stable;
   margin: 0;
   padding: 0;
   list-style: none;

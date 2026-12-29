@@ -214,7 +214,10 @@ function DialogBody({ className, ...props }: React.ComponentProps<"div">) {
       data-slot="dialog-body"
       className={cn(
         "flex min-h-0 flex-auto flex-col gap-4 overflow-y-auto overscroll-contain px-5 pt-1 pb-5",
-        sheet && "px-4 pb-4",
+        // The bar's room is kept, and taken from the padding, so fields end on
+        // the header's and footer's edge with or without a bar.
+        "[scrollbar-gutter:stable] pe-[max(0px,calc(1.25rem-var(--bar-room)))]",
+        sheet && "px-4 pe-[max(0px,calc(1rem-var(--bar-room)))] pb-4",
         className,
       )}
       {...props}

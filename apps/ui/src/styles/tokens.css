@@ -88,6 +88,10 @@
   --ease-enter: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-exit: cubic-bezier(0.4, 0, 1, 1);
 
+  /* What a reserved scrollbar gutter takes (scrollbarRoom.ts); nothing where
+     bars overlay or the webview reserves none. */
+  --bar-room: 0px;
+
   /*
    * shadcn names over the Quiet native palette. One clash: Quiet's --accent is
    * the blue that means "you're needed" and quiet.css reads it everywhere, so
@@ -120,6 +124,12 @@
 
 :root[data-palette="contrast"] {
   --input: var(--line-strong);
+}
+
+@supports (scrollbar-gutter: stable) {
+  :root {
+    --bar-room: var(--scrollbar, 0px);
+  }
 }
 
 @media (prefers-contrast: more) {

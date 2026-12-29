@@ -140,6 +140,8 @@ function CommandList({
         // `flex-auto`, not `flex-1`, as DialogBody explains: a guard, since WebKit sizes a
         // fit-content column from its items' bases.
         "min-h-0 flex-auto overflow-y-auto overscroll-contain p-1.5 outline-none",
+        // A search that shortens the list never widens its rows.
+        "[scrollbar-gutter:stable] pe-[max(0px,calc(0.375rem-var(--bar-room)))]",
         // Whole 32 px rows: ten rows and three headings fill the resting list exactly.
         "max-h-[calc(var(--spacing)*8*13+var(--spacing)*3)] phone:max-h-none",
         className,
