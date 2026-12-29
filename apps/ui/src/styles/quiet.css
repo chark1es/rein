@@ -1524,6 +1524,17 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   flex: 1 1 120px;
   min-width: 0;
 }
+/* A thread's title and its pull request, which follows the title's last word. */
+.q-th-lead {
+  flex: 1 1 120px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.q-th-lead > .q-th-titles {
+  flex: 0 1 auto;
+}
 .q-th-titles h1 {
   margin: 0;
   font-size: 16px;

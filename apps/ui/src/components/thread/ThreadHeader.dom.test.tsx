@@ -344,6 +344,22 @@ describe("the title bar tint (ADR-150)", () => {
   });
 });
 
+describe("ThreadHeader and what arrives late (ADR-299)", () => {
+  afterEach(cleanup);
+
+  it("keeps the pull request by the title, ahead of every button it must not move", () => {
+    renderHeader([turn()]);
+    const header = document.querySelector(".q-th-head") as HTMLElement;
+    const lead = header.querySelector(".q-th-lead") as HTMLElement;
+    // The title gives the room, so the lead holds it and nothing that is pressed by its place.
+    expect(lead.firstElementChild?.classList.contains("q-th-titles")).toBe(true);
+    for (const fixed of header.querySelectorAll(".q-th-state, .q-git-split, .q-th-actions")) {
+      expect(lead.contains(fixed)).toBe(false);
+      expect(lead.compareDocumentPosition(fixed) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+  });
+});
+
 describe("ThreadHeader while an approval waits (ADR-299)", () => {
   afterEach(cleanup);
 

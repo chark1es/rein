@@ -373,30 +373,32 @@ export function ThreadHeader({
     <header className={cn("q-th-head", tint && "q-tinted")} style={tint}>
       {renameDialog}
       <SidebarReveal />
-      <div className="q-th-titles">
-        {/* Like T3 Code: the project, then the thread, on one line. The
+      <div className="q-th-lead">
+        <div className="q-th-titles">
+          {/* Like T3 Code: the project, then the thread, on one line. The
             host, harness and branch sit under the composer, and the model and
             permission controls live in it. */}
-        <div className="q-th-crumb">
-          <span className="proj">
-            <TruncatedText>{project}</TruncatedText>
-          </span>
-          <span className="q-sep" aria-hidden>
-            /
-          </span>
-          <h1 className="q-th-name">
-            <TruncatedText>{summary.title}</TruncatedText>
-          </h1>
+          <div className="q-th-crumb">
+            <span className="proj">
+              <TruncatedText>{project}</TruncatedText>
+            </span>
+            <span className="q-sep" aria-hidden>
+              /
+            </span>
+            <h1 className="q-th-name">
+              <TruncatedText>{summary.title}</TruncatedText>
+            </h1>
+          </div>
+          <ThreadForkLine summary={summary} />
         </div>
-        <ThreadForkLine summary={summary} />
+        {/* Both arrive a moment after the header, the badge with the forge's
+          answer and the project's actions with `rein.json`. The badge stands
+          by the title and the actions at the other end of the free room
+          between them, so each takes its room from that, then from the title,
+          and the badge never moves a button (ADR-299). */}
+        <ThreadPullRequestBadge threadId={summary.thread_id} />
       </div>
-
-      {/* The project's actions and the badge arrive a moment after the header,
-          with `rein.json` and the forge's answer. Between the title and what
-          is always there, they take their room from the title and move no
-          button (ADR-299). */}
       <ProjectActionsMenu summary={summary} />
-      <ThreadPullRequestBadge threadId={summary.thread_id} />
 
       <CollapsedLabelTip label={stateLabel}>
         <div className={cn("q-th-state", summary.needs_attention && "q-accent")}>
