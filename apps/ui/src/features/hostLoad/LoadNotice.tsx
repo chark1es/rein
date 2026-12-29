@@ -1,6 +1,6 @@
 /**
- * The load notice (ADR-140): a calm note at the bottom of the sidebar, and a
- * pill at the bottom of the phone's inbox, while a computer is short of
+ * The load notice (ADR-140): a calm note at the bottom of the sidebar, and an
+ * icon in the phone inbox header, while a computer is short of
  * memory or disk space or is overloaded.
  *
  * Loaded on first use (`LoadGate.tsx`): the startup bundle only asks the
@@ -414,19 +414,19 @@ function SidebarNoticeBody({ shown }: { shown: Shown }) {
   );
 }
 
-/** How far a swipe goes before it hides the pill. */
+/** How far a swipe goes before it hides the icon. */
 const SWIPE_HIDE_PX = 72;
 /** A pointer that moved less than this between down and up is a tap. */
 const SWIPE_TAP_SLOP_PX = 6;
 
-/** The phone's pill at the bottom of the inbox; a tap opens the details. */
-export function PhoneLoadPill() {
+/** The phone inbox's warning icon; a tap opens the details. */
+export function PhoneLoadIcon() {
   const shown = useShown();
   if (!shown) return null;
-  return <PhonePillBody shown={shown} />;
+  return <PhoneLoadButton shown={shown} />;
 }
 
-function PhonePillBody({ shown }: { shown: Shown }) {
+function PhoneLoadButton({ shown }: { shown: Shown }) {
   const { t, titleOf } = useWords();
   const [open, setOpen] = useState(false);
   const subline = useSubline(shown);
@@ -458,40 +458,34 @@ function PhonePillBody({ shown }: { shown: Shown }) {
 
   return (
     <>
-      <div className="q-load-pill-row">
-        <button
-          type="button"
-          className={cn("q-load-pill", shown.title.level === "severe" && "severe")}
-          style={
-            offset
-              ? {
-                  transform: `translateX(${offset}px)`,
-                  opacity: Math.max(0.3, 1 - Math.abs(offset) / 200),
-                }
-              : undefined
-          }
-          aria-haspopup="dialog"
-          aria-label={t("load.pillLabel", {
-            title: titleOf(shown.title.kind, shown.title.level),
-            details: subline.join(" · "),
-          })}
-          onClick={() => {
-            // A swipe that stopped short is not a tap.
-            if (dragged.current < SWIPE_TAP_SLOP_PX) setOpen(true);
-            dragged.current = 0;
-          }}
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerEnd}
-          onPointerCancel={onPointerEnd}
-        >
-          <Icon className="q-icon s14 q-load-pill-ic" strokeWidth={1.5} aria-hidden />
-          <span className="q-load-pill-title">{titleOf(shown.title.kind, shown.title.level)}</span>
-          {subline.length > 0 ? (
-            <span className="q-load-pill-sub">{subline.join(" · ")}</span>
-          ) : null}
-        </button>
-      </div>
+      <button
+        type="button"
+        className={cn("q-load-icon", shown.title.level === "severe" && "severe")}
+        style={
+          offset
+            ? {
+                transform: `translateX(${offset}px)`,
+                opacity: Math.max(0.3, 1 - Math.abs(offset) / 200),
+              }
+            : undefined
+        }
+        aria-haspopup="dialog"
+        aria-label={t("load.pillLabel", {
+          title: titleOf(shown.title.kind, shown.title.level),
+          details: subline.join(" · "),
+        })}
+        onClick={() => {
+          // A swipe that stopped short is not a tap.
+          if (dragged.current < SWIPE_TAP_SLOP_PX) setOpen(true);
+          dragged.current = 0;
+        }}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerEnd}
+        onPointerCancel={onPointerEnd}
+      >
+        <Icon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+      </button>
       <Sheet open={open} onOpenChange={setOpen}>
         <SheetContent>
           <SheetHeader className="flex-col gap-1">

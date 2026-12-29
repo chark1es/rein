@@ -1,11 +1,4 @@
-import {
-  CircleAlertIcon,
-  CircleCheckIcon,
-  InfoIcon,
-  LoaderCircleIcon,
-  TriangleAlertIcon,
-  XIcon,
-} from "lucide-react";
+import { CircleAlertIcon, CircleCheckIcon, InfoIcon, TriangleAlertIcon, XIcon } from "lucide-react";
 import { useEffect, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { Toaster as Sonner, type ToastClassnames, type ToasterProps } from "sonner";
@@ -15,6 +8,7 @@ type ToastIcons = NonNullable<ToasterProps["icons"]>;
 import { buttonVariants } from "@/components/ui/button";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { tabbables } from "@/lib/focus";
+import { TOAST_DURATION } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
 type Theme = "light" | "dark";
@@ -39,18 +33,12 @@ const ICONS: ToastIcons = {
   error: <CircleAlertIcon className="size-4 text-danger" aria-hidden="true" />,
   info: <InfoIcon className="size-4 text-muted-foreground" aria-hidden="true" />,
   warning: <TriangleAlertIcon className="size-4 text-warn" aria-hidden="true" />,
-  loading: (
-    <LoaderCircleIcon
-      className="size-4 animate-spin text-muted-foreground motion-reduce:animate-none"
-      aria-hidden="true"
-    />
-  ),
   close: <XIcon className="size-3.5" aria-hidden="true" />,
 };
 
 const CLASS_NAMES: ToastClassnames = {
   toast: cn(
-    "group/toast flex w-(--width) items-start gap-2.5 rounded-lg border border-border bg-popover py-2.5 pe-10 ps-3 font-sans text-sm text-popover-foreground shadow-popup",
+    "group/toast flex w-(--width) items-start gap-2.5 rounded-lg border border-border bg-popover py-2.5 pe-10 ps-3 phone:min-h-11 phone:pe-11 font-sans text-sm text-popover-foreground shadow-popup",
     "focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
   ),
   icon: "relative flex h-4.5 w-4 shrink-0 items-center justify-center",
@@ -59,7 +47,12 @@ const CLASS_NAMES: ToastClassnames = {
   description: cn("text-sm text-pretty text-muted-foreground"),
   actionButton: cn(buttonVariants({ variant: "secondary", size: "sm" }), "self-center"),
   cancelButton: cn(buttonVariants({ variant: "ghost", size: "sm" }), "self-center"),
-  closeButton: cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "absolute top-2 end-2"),
+  // Sonner writes data-disabled="false" on enabled buttons. The button
+  // primitive's presence selector would otherwise disable taps on every X.
+  closeButton: cn(
+    buttonVariants({ variant: "ghost", size: "icon-sm" }),
+    "absolute top-2 end-2 data-[disabled=false]:pointer-events-auto data-[disabled=false]:opacity-100 phone:top-0 phone:end-0 phone:size-11",
+  ),
 };
 
 /**
@@ -173,7 +166,7 @@ function Toaster(props: ToasterProps) {
         right: "1rem",
       }}
       visibleToasts={2}
-      duration={4500}
+      duration={TOAST_DURATION}
       gap={6}
       closeButton
       icons={ICONS}

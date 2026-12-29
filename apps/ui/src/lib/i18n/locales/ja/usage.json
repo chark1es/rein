@@ -192,6 +192,8 @@
     }
   },
   "accountLimits": {
+    "unnamed": "アカウント {{number, number}}",
+    "count_other": "{{count, number}} 件のアカウント",
     "refresh": "上限を更新",
     "checked": "{{when}}に確認",
     "thisMachine": "このマシン",

@@ -12,6 +12,7 @@ import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControl
 import type { AccountLimitsInterval, AutoResumePolicy } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
 import { formatDuration, formatNumber } from "@/lib/i18n";
+import { setGroupLimitsByProvider, useGroupLimitsByProvider } from "./limitDisplay";
 import {
   accountLimitsSettingsResource,
   autoResumePolicyResource,
@@ -59,8 +60,7 @@ function AccountLimitsCheck() {
   const intervalMixed = mixed((value) => value.refresh_interval);
 
   return (
-    <div className="q-group">
-      <h2>{t("resume.accountLimits")}</h2>
+    <>
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("resume.checkLimits")}</div>
@@ -102,6 +102,30 @@ function AccountLimitsCheck() {
       {scoped.error ? (
         <p className="q-danger text-xs mt-2">{errorWords(scoped.error).message}</p>
       ) : null}
+    </>
+  );
+}
+
+function AccountLimitsPreferences() {
+  const { t } = useTranslation("settings");
+  const grouped = useGroupLimitsByProvider();
+  return (
+    <div className="q-group">
+      <h2>{t("resume.accountLimits")}</h2>
+      <div className="q-field">
+        <div className="lab">
+          <div className="t">{t("resume.groupLimits")}</div>
+          <div className="s">{t("resume.groupLimitsHint")}</div>
+        </div>
+        <div className="ctl">
+          <Toggle
+            checked={grouped}
+            label={t("resume.groupLimits")}
+            onChange={setGroupLimitsByProvider}
+          />
+        </div>
+      </div>
+      <AccountLimitsCheck />
     </div>
   );
 }
@@ -118,13 +142,18 @@ const ACCOUNT_LIMITS_FIELD: FieldSpec<ScopedAccountLimitsSettings> = {
  * each daemon is the only scheduler of its own threads.
  */
 export function AutoResumeSettings() {
+  const { t } = useTranslation("settings");
   const scoped = useScopedSettings(autoResumePolicyResource);
   // A new scope starts a new draft from the computers it names.
   return (
-    <PolicyForm
-      key={scoped.writable.map((computer) => computer.key).join("\u0000")}
-      scoped={scoped}
-    />
+    <div className="q-form">
+      <h1>{t("resume.title")}</h1>
+      <PolicyForm
+        key={scoped.writable.map((computer) => computer.key).join("\u0000")}
+        scoped={scoped}
+      />
+      <AccountLimitsPreferences />
+    </div>
   );
 }
 
@@ -138,18 +167,13 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
   const [edits, setEdits] = useState<Partial<AutoResumePolicy>>({});
 
   if (!policy) {
-    return (
-      <div className="q-form">
-        <h1>{t("resume.title")}</h1>
-        {error ? (
-          <p className="q-danger text-xs mt-2">{errorWords(error).message}</p>
-        ) : (
-          <LoadingState label={t("common:loading")}>
-            <Skeleton className="h-3 w-60 rounded-sm" />
-            <Skeleton className="mt-4 h-30 rounded-md" />
-          </LoadingState>
-        )}
-      </div>
+    return error ? (
+      <p className="q-danger text-xs mt-2">{errorWords(error).message}</p>
+    ) : (
+      <LoadingState label={t("common:loading")}>
+        <Skeleton className="h-3 w-60 rounded-sm" />
+        <Skeleton className="mt-4 h-30 rounded-md" />
+      </LoadingState>
     );
   }
 
@@ -178,8 +202,7 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
   const differs = (field: PolicyField) => mixed((value) => value[field]) && !(field in edits);
 
   return (
-    <div className="q-form">
-      <h1>{t("resume.title")}</h1>
+    <>
       <p className="lead">{t("resume.lead")}</p>
 
       <div className="q-group">
@@ -302,7 +325,6 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
           </button>
         </div>
       </div>
-      <AccountLimitsCheck />
-    </div>
+    </>
   );
 }

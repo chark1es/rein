@@ -21,7 +21,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 });
 
 import { resetHostLoadsForTests, setHostLoad } from "./hostLoadStore";
-import { PhoneLoadPill, SidebarLoadNotice } from "./LoadNotice";
+import { PhoneLoadIcon, SidebarLoadNotice } from "./LoadNotice";
 import { RowLoadMark } from "./RowLoadMark";
 
 const GIB = 1024 ** 3;
@@ -222,10 +222,10 @@ describe("SidebarLoadNotice", () => {
   });
 });
 
-describe("PhoneLoadPill", () => {
-  it("is a pill that a swipe hides until the problem clears", () => {
+describe("PhoneLoadIcon", () => {
+  it("hides the warning until the problem clears on swipe", () => {
     act(() => setHostLoad("local", shortMemory));
-    render(<PhoneLoadPill />);
+    render(<PhoneLoadIcon />);
     const pill = screen.getByRole("button", { name: /Almost out of memory/ });
     fireEvent.pointerDown(pill, { clientX: 10, pointerId: 1 });
     fireEvent.pointerMove(pill, { clientX: 120, pointerId: 1 });
@@ -236,7 +236,7 @@ describe("PhoneLoadPill", () => {
 
   it("opens its sheet on a tap, but not after a swipe that stopped short", () => {
     act(() => setHostLoad("local", shortMemory));
-    render(<PhoneLoadPill />);
+    render(<PhoneLoadIcon />);
     const pill = screen.getByRole("button", { name: /Almost out of memory/ });
     // 40 px: not far enough to hide it, too far to be a tap.
     fireEvent.pointerDown(pill, { clientX: 10, pointerId: 1 });

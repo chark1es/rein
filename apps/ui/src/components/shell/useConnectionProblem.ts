@@ -95,10 +95,10 @@ function useRemoteFacts(): { facts: RemoteConnectionFacts | null; name: string |
 export function useConnectionProblem(options: { effects?: boolean } = {}): {
   problem: ConnectionProblem | null;
   name: string | null;
+  waiting: boolean;
 } {
-  // Only the desktop banner and the phone's reconnect toast drive presence
-  // reads and wakes; a reader that just needs the answer (the sidebar, the
-  // phone's bar) passes `effects: false`.
+  // Only the desktop banner and the phone's status icon drive presence
+  // reads and wakes; a reader that just needs the answer (the sidebar) passes `effects: false`.
   const effects = options.effects !== false;
   const snapshot = useApp((state) => state.connection);
   const noComputer = useApp((state) => state.noComputer);
@@ -152,6 +152,7 @@ export function useConnectionProblem(options: { effects?: boolean } = {}): {
 
   return {
     problem: problem && !waiting ? problem : null,
+    waiting,
     name: remote.name ?? localName,
   };
 }

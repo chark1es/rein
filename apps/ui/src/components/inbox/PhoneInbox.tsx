@@ -4,20 +4,13 @@ import {
   MessageSquareDashedIcon,
   SquarePenIcon,
 } from "lucide-react";
-import { useId, useMemo, useState } from "react";
+import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { MachineMark } from "@/components/common/MachineMark";
 import { NoComputer } from "@/components/inbox/NoComputer";
 import { SavedDrafts } from "@/components/inbox/SavedDrafts";
 import { ThreadRows, ThreadSections } from "@/components/inbox/ThreadSections";
-import {
-  actionLabel,
-  ConnectionDetails,
-  runConnectionAction,
-} from "@/components/shell/ConnectionDetails";
-import { connectionHeadline, connectionSecondary } from "@/components/shell/connectionCopy";
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
-import { useConnectionProblem, useSavedAt } from "@/components/shell/useConnectionProblem";
 import { LoadingState } from "@/components/ui/skeleton";
 import { PhoneLoadGate } from "@/features/hostLoad/LoadGate";
 import { useGroupColors, useGroupPlace } from "@/features/projects/SidebarProjects";
@@ -38,81 +31,12 @@ import { useThreadSettings } from "@/features/threads/settings";
 import type { HostSummary } from "@/gen";
 import { useInboxInput } from "@/hooks/use-inbox-input";
 import { useInboxNow } from "@/hooks/use-now";
-import { problemAction, problemNeedsPerson } from "@/lib/client/connectionStatus";
 import { monogram } from "@/lib/grouping";
 import { formatNumber } from "@/lib/i18n";
 import { inboxForState, needsAttention, routeThreadId, shelfRows } from "@/lib/inbox";
 import { openNewThread, toggleProject, useApp } from "@/lib/store/appStore";
 import { groupOf } from "@/lib/threadGroups";
 import { cn } from "@/lib/utils";
-
-/**
- * A problem the person must fix (ADR-092), under the title: the problem in
- * words, the one action that helps, and a Details disclosure with the steps
- * and facts. One rein is still retrying is the reconnect toast's (ADR-160).
- */
-function HomeProblem() {
-  const { t } = useTranslation(["sidebar", "shell"]);
-  const { t: shell } = useTranslation("shell");
-  const status = useApp((state) => state.connection.status);
-  const lastSyncAt = useApp((state) => state.lastSyncAt);
-  const { problem, name } = useConnectionProblem({ effects: false });
-  const savedAt = useSavedAt();
-  const [open, setOpen] = useState(false);
-  const detailsId = useId();
-  if (status === "online" || !problem || !problemNeedsPerson(problem)) return null;
-  const secondary = connectionSecondary(problem, lastSyncAt, shell, savedAt);
-  const action = problemAction(problem);
-  const label = actionLabel(action, shell);
-  return (
-    <div className="q-ph-sub q-home-conn" data-reason={problem.reason}>
-      <p className="q-home-status">
-        <span className="q-home-status-text" role="status">
-          <span className="q-home-status-head">{connectionHeadline(problem, name, shell)}</span>
-          {secondary.length > 0 ? (
-            <>
-              <LineBreak />
-              <span className="q-home-status-sub">{secondary.join(" · ")}</span>
-            </>
-          ) : null}
-        </span>
-      </p>
-      <div className="q-home-status-acts">
-        {action && label ? (
-          <button
-            type="button"
-            className="q-btn ghost q-home-status-act"
-            onClick={() => runConnectionAction(action)}
-          >
-            {label}
-          </button>
-        ) : null}
-        <button
-          type="button"
-          className="q-btn ghost q-home-status-act q-home-status-more"
-          aria-expanded={open}
-          aria-controls={detailsId}
-          onClick={() => setOpen((value) => !value)}
-        >
-          {open ? t("shell:connection.hideDetails") : t("shell:connection.details")}
-        </button>
-      </div>
-      {open ? (
-        <ConnectionDetails id={detailsId} problem={problem} name={name} className="q-ph-conn" />
-      ) : null}
-    </div>
-  );
-}
-
-/**
- * The pause between the status line's two lines. They stack visually, so it
- * is hidden; a screen reader and a copied selection read it as a sentence
- * break instead of "atlasshowing".
- */
-function LineBreak() {
-  const { t } = useTranslation("shell");
-  return <span className="sr-only">{t("connection.lineBreak")}</span>;
-}
 
 /**
  * Phone inbox: the same sections as the desktop sidebar (T3's Pinned,
@@ -168,13 +92,13 @@ export function PhoneInbox() {
 
   return (
     <>
-      <PhoneLargeTitle title={t("inbox")}>{noComputer ? null : <HomeProblem />}</PhoneLargeTitle>
+      <PhoneLargeTitle title={t("inbox")} actions={noComputer ? null : <PhoneLoadGate />} />
       <div className="q-ph-fab-room">
         <div className="q-ph-body">
           {noComputer ? null : <SavedDrafts projectNames={projectNames} />}
           {noComputer ? (
             <NoComputer />
-          ) : (loading || (projectsLoading && !anyProject)) && all.length === 0 ? (
+          ) : (loading || projectsLoading) && !anyProject && all.length === 0 ? (
             <LoadingState label={t("loadingThreads")} bodyClassName="q-ph-pg">
               {[68, 52, 76, 60].map((width) => (
                 <div key={width} className="q-row">
@@ -248,9 +172,6 @@ export function PhoneInbox() {
         </div>
         {noComputer ? null : <NewThreadFab />}
       </div>
-      {/* Below the list, not over it: the pill's height comes out of the
-          list's, so the last section stays readable and tappable (ADR-140). */}
-      {noComputer ? null : <PhoneLoadGate />}
     </>
   );
 }

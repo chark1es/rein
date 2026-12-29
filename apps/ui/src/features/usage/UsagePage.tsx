@@ -999,6 +999,7 @@ export function UsagePage() {
     thread ? (state.hosts[thread.host]?.name ?? thread.host) : "",
   );
   const accountLimitsLoading = useUsage((state) => state.accountLimitsLoading);
+  const hasLimits = useUsage((state) => state.accountLimits !== null);
   const pricesUnsupported = useUsage((state) => state.pricesUnsupported);
   // The price editor, and the model it was opened for.
   const [pricing, setPricing] = useState<{ model: string | null } | null>(null);
@@ -1080,8 +1081,10 @@ export function UsagePage() {
               <RangePicker compact />
             </div>
           )}
+          {connection !== "online" && (limits ? hasLimits : report) ? (
+            <div className="q-faint px-4 pb-2 text-xs">{t("offline.title")}</div>
+          ) : null}
           {limits ? <AccountLimitsRemoteNote phone /> : null}
-          <OfflineNote />
           {limits ? null : <LoadingStatus loading={firstLoad || waiting} />}
           {limits ? (
             <>
@@ -1154,9 +1157,9 @@ export function UsagePage() {
       <div className="q-page">
         <div className="q-wrap">
           {limits ? (
-            <p className="q-faint -mt-2 mb-4 min-h-4 text-xs">
+            <div className="q-faint -mt-2 mb-4 min-h-4 text-xs">
               <AccountLimitsChecked />
-            </p>
+            </div>
           ) : null}
           <OfflineNote />
           {limits ? null : <LoadingStatus loading={firstLoad || waiting} />}

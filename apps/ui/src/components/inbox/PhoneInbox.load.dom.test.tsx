@@ -20,8 +20,8 @@ afterEach(() => {
   store.setState(initial);
 });
 
-describe("the phone inbox's load pill (ADR-140)", () => {
-  it("sits under the list, not over its last rows", async () => {
+describe("the phone inbox's load warning (ADR-140)", () => {
+  it("uses a labelled icon in the navigation row", async () => {
     store.setState({
       ...getState(),
       noComputer: false,
@@ -43,13 +43,9 @@ describe("the phone inbox's load pill (ADR-140)", () => {
     const pill = await screen.findByRole("button", { name: /Almost out of memory/ });
     const scroller = container.querySelector(".q-ph-body");
     expect(scroller).not.toBeNull();
-    // Outside the scrolling list, the pill takes its own height from it
-    // instead of floating over the Settled row. New thread floats in the
-    // list's box, so it is never over the pill either.
-    const room = container.querySelector(".q-ph-fab-room");
-    expect(room?.contains(scroller)).toBe(true);
-    expect(room?.contains(screen.getByRole("button", { name: "New thread" }))).toBe(true);
-    expect(room?.contains(pill)).toBe(false);
-    expect(pill.closest(".q-load-pill-row")?.previousElementSibling).toBe(room);
+    expect(pill.closest(".q-ph-nav-actions")).toBeTruthy();
+    expect(pill.textContent).toBe("");
+    expect(scroller?.contains(pill)).toBe(false);
+    expect(screen.getByRole("button", { name: "New thread" })).toBeTruthy();
   });
 });

@@ -6292,11 +6292,13 @@ textarea.q-ask-q-in {
 }
 .q-acct-h .meta {
   display: flex;
-  gap: 14px;
+  flex-wrap: wrap;
+  gap: 2px 14px;
   flex: none;
+  max-width: 100%;
   font-size: 12px;
   color: var(--fg-3);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
 }
 .q-acct-seen {
@@ -6431,17 +6433,28 @@ textarea.q-ask-q-in {
   font-size: 13px;
   line-height: 18px;
 }
-/* Phone: each source is an inset group; accounts are its rows. */
+/* Provider headings carry the mark, so grouped rows need no icon gutter. */
+.q-acct.grouped :is(.q-lw-list, .q-acct-note, .meta) {
+  padding-inline-start: 0;
+}
+.q-acct.grouped .label {
+  color: var(--fg);
+  font-weight: 500;
+}
+
 .q-acct-gh {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
 }
 .q-acct-gh h2 {
   margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+:where(.q-ph-gh).q-acct-gh h2 {
   font: inherit;
   color: var(--fg-2);
-  flex: none;
 }
 .q-acct-gh .aside {
   min-width: 0;
@@ -7825,6 +7838,27 @@ textarea.q-ask-q-in {
   font-weight: 600;
   box-shadow: 0 0 0 2px var(--bg-side);
 }
+/* Keep alerts in the nav row, inside the shell's safe area. */
+.q-ph-indicators {
+  position: absolute;
+  top: 0;
+  inset-inline-end: 8px;
+  z-index: 14;
+  display: flex;
+}
+.q-ph-device,
+.q-ph-connection {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  color: var(--warn);
+}
+.q-ph-connection .q-icon {
+  width: 20px;
+  height: 20px;
+}
 /* Back, title, actions: the side slots share what the title leaves, so the
    title sits on the screen's centre whatever the two sides hold. */
 .q-ph-nav {
@@ -7835,6 +7869,16 @@ textarea.q-ask-q-in {
   padding: 0 8px;
   flex: none;
 }
+/* Only the small controls container is inspected as alerts come and go. */
+.q-ph-indicators:not(:empty) ~ .q-ph-nav,
+.q-ph-indicators:not(:empty) ~ * .q-ph-nav {
+  padding-inline-end: 52px;
+}
+.q-ph-indicators:has(.q-ph-device):has(.q-ph-connection) ~ .q-ph-nav,
+.q-ph-indicators:has(.q-ph-device):has(.q-ph-connection) ~ * .q-ph-nav {
+  padding-inline-end: 96px;
+}
+
 .q-ph-nav > :first-child {
   justify-self: start;
 }
@@ -8715,26 +8759,6 @@ html.q-scanning #root {
 }
 .q-btn.q-scan-cancel:active {
   background: oklch(0.12 0.004 260 / 0.78);
-}
-
-/* "Reconnecting to atlas": the line under the large title, with Reconnect
-   at its end once the client stopped retrying. */
-.q-home-status {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 18px;
-}
-.q-home-status-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.q-btn.q-home-status-act {
-  height: 22px;
-  font-size: 13px;
-  color: var(--accent-tx);
 }
 
 /* ── Layout v2: main header view cluster, right panel, IDE ──────────────── */
@@ -12269,38 +12293,6 @@ button.q-upd-notes {
   display: flex;
   margin-left: -6px;
 }
-/* The phone's connection line (ADR-092): headline, a quiet second line,
-   then the action and Details as 44px text buttons in thumb reach. */
-.q-home-conn {
-  display: flex;
-  flex-direction: column;
-  padding-bottom: 4px;
-}
-.q-home-conn .q-home-status-text {
-  display: flex;
-  flex-direction: column;
-  white-space: normal;
-}
-.q-home-status-head {
-  color: var(--fg);
-  font-weight: 500;
-}
-.q-home-status-sub {
-  color: var(--fg-2);
-}
-.q-home-status-acts {
-  display: flex;
-  gap: 4px;
-  margin: 6px 0 0 -8px;
-}
-.q-home-conn .q-btn.q-home-status-act {
-  height: 44px;
-  padding: 0 8px;
-  font-size: 14px;
-}
-.q-home-conn .q-btn.q-home-status-more {
-  color: var(--fg-2);
-}
 .q-conn-details.q-ph-conn {
   margin-top: 0;
   padding: 10px 0 8px;
@@ -12573,6 +12565,7 @@ button.q-upd-notes {
 /* The harness switch and the phone's sheets open inside the pane, in its
    stacking context, under this card whatever their z-index: it steps aside
    while one is open (`useRootFlag("pane-modal")`). */
+:root[data-pane-modal] .q-ph-indicators,
 :root[data-pane-modal] .q-notice-float {
   display: none;
 }

@@ -10,6 +10,8 @@ import type {
   LimitWindow,
 } from "@/gen";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
+import { stubPhoneLayout } from "@/test/popups";
+import { setGroupLimitsByProvider } from "./limitDisplay";
 
 const NOW = Date.parse("2026-03-10T12:00:00Z");
 const at = (ms: number) => new Date(NOW + ms).toISOString();
@@ -252,6 +254,7 @@ beforeAll(async () => {
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW);
+  mock.app.connection.status = "online";
   mock.app.hosts = {};
   mock.app.hostSwitches = {};
   mock.requests = [];
@@ -268,6 +271,8 @@ beforeEach(() => {
 
 afterEach(async () => {
   cleanup();
+  stubPhoneLayout(false);
+  setGroupLimitsByProvider(true);
   vi.useRealTimers();
   await act(() => setLocalePreference("en"));
 });
@@ -277,7 +282,7 @@ async function openLimits() {
   await act(async () => {
     fireEvent.click(screen.getByRole("radio", { name: "Limits" }));
   });
-  await screen.findByRole("heading", { name: "This machine" });
+  await screen.findByText("Checked 2 minutes ago");
 }
 
 function section(name: string): HTMLElement {
@@ -294,7 +299,7 @@ describe("the Limits view", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("radio", { name: "Limits" }));
     });
-    await screen.findByRole("heading", { name: "This machine" });
+    await screen.findByRole("heading", { name: "Codex" });
     expect(screen.queryByRole("radiogroup", { name: "Range" })).toBeNull();
     expect(screen.getByRole("radio", { name: "Limits", checked: true })).toBeTruthy();
     expect(screen.getByText("Checked 2 minutes ago")).toBeTruthy();
@@ -306,9 +311,12 @@ describe("the Limits view", () => {
 
   it("shows what is left on each local account", async () => {
     await openLimits();
-    const local = section("This machine");
-    expect(within(local).getByText("Claude Code, Codex")).toBeTruthy();
-    expect(within(local).getByText("Codex")).toBeTruthy();
+    const local = section("Codex");
+    expect(within(local).getByText("2 accounts")).toBeTruthy();
+    expect(within(local).getByText(email("dev"))).toBeTruthy();
+    expect(within(local).getByText(email("ci"))).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "This machine" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "home" })).toBeNull();
     expect(within(local).getByText("Plus")).toBeTruthy();
     expect(within(local).getByText("2 reset credits")).toBeTruthy();
     expect(within(local).getByText("62% left")).toBeTruthy();
@@ -321,7 +329,7 @@ describe("the Limits view", () => {
     expect(opus.className).toContain("q-danger");
     expect(within(local).getByText("Weekly · Opus")).toBeTruthy();
     // An API-key login is not an error: it has no plan limits.
-    expect(within(local).getByText("No plan limits — billed per use")).toBeTruthy();
+    expect(within(section("Claude")).getByText("No plan limits — billed per use")).toBeTruthy();
   });
 
   it("shows nothing left in the 5-hour window once the week is used up", async () => {
@@ -360,7 +368,7 @@ describe("the Limits view", () => {
       },
     };
     await openLimits();
-    const local = section("This machine");
+    const local = section("Claude");
     expect(within(local).queryByText("100% left")).toBeNull();
     expect(within(local).getAllByText("0% left")).toHaveLength(3);
     // The 5-hour window opens again when the week does, and says why.
@@ -404,7 +412,7 @@ describe("the Limits view", () => {
       },
     };
     await openLimits();
-    const local = section("This machine");
+    const local = section("Claude");
     expect(within(local).getAllByText("0% left")).toHaveLength(2);
     // The 5-hour window's own reset would promise too early a reopening.
     expect(within(local).queryByText(/Resets in/)).toBeNull();
@@ -412,21 +420,18 @@ describe("the Limits view", () => {
 
   it("names a proxy's cooldowns, passive readings, credits and disabled credentials", async () => {
     await openLimits();
-    const home = section("home");
-    expect(home.querySelector(".aside")?.textContent).toBe("CLIProxyAPI·OpenCode");
+    const home = section("Claude");
     expect(within(home).getByText(/^Cooling down until /)).toBeTruthy();
     expect(within(home).getByText("8% left").className).toContain("q-warn");
-    expect(within(home).getByText("8-hour")).toBeTruthy();
-    expect(within(home).getByText("as of 12 minutes ago")).toBeTruthy();
-    expect(within(home).getByText("Synthetic")).toBeTruthy();
-    expect(within(home).getByText("$12.40 of $20 left")).toBeTruthy();
+    expect(within(section("Codex")).getByText("8-hour")).toBeTruthy();
+    expect(within(section("Codex")).getByText("as of 12 minutes ago")).toBeTruthy();
+    expect(within(section("Synthetic")).getByText("$12.40 of $20 left")).toBeTruthy();
     expect(within(home).getByText("Disabled")).toBeTruthy();
   });
 
   it("says why a proxy could not be read and where to fix it", async () => {
     await openLimits();
-    const lab = section("lab");
-    expect(lab.querySelector(".aside")?.textContent).toBe("CLIProxyAPI·No harness routes here");
+    const lab = screen.getByText("lab").closest(".q-acct-src-note") as HTMLElement;
     expect(
       within(lab).getByText("Add the management key to read this proxy's accounts."),
     ).toBeTruthy();
@@ -437,9 +442,42 @@ describe("the Limits view", () => {
       path: "/settings/providers",
     });
 
-    const far = section("far");
+    const far = screen.getByText("far").closest(".q-acct-src-note") as HTMLElement;
     expect(within(far).getByText("Couldn't reach this proxy.")).toBeTruthy();
     expect(within(far).queryByRole("button")).toBeNull();
+  });
+
+  it("distinguishes failed proxies with the same name on different machines", async () => {
+    const home = source({
+      id: "home",
+      label: "home",
+      kind: "proxy",
+      state: "management_key_missing",
+    });
+    mock.responses.get_account_limits = {
+      type: "account_limits",
+      report: {
+        ...report,
+        sources: [home, { ...home, machine: orion }],
+      },
+    };
+    await openLimits();
+    const notes = screen
+      .getAllByText("home")
+      .map((label) => label.closest(".q-acct-src-note")?.textContent);
+    expect(notes[0]).not.toContain("orion");
+    expect(notes[1]).toContain("home · orion");
+  });
+
+  it("quietly identifies saved phone limits while disconnected", async () => {
+    stubPhoneLayout(true);
+    const page = render(<UsagePage />);
+    fireEvent.click(screen.getByRole("radio", { name: "Limits" }));
+    await screen.findByText(email("ci"));
+    mock.app.connection.status = "offline";
+    page.rerender(<UsagePage />);
+    expect(screen.getByText("Showing the last report")).toBeTruthy();
+    expect(screen.queryByText(/daemon is offline/)).toBeNull();
   });
 
   it("says when there are no accounts to show", async () => {
@@ -460,7 +498,7 @@ describe("the Limits view", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("radio", { name: "上限" }));
     });
-    await screen.findByRole("heading", { name: "このマシン" });
+    await screen.findByRole("heading", { name: "Codex" });
     expect(screen.getByText("残り 62%")).toBeTruthy();
     expect(screen.getByText("あと 2時間14分 でリセット")).toBeTruthy();
     expect(screen.getByText("リセットクレジット 2 件")).toBeTruthy();
@@ -565,27 +603,84 @@ const merged: AccountLimitsReport = {
 };
 
 describe("the Limits view across machines", () => {
-  it("lists another machine's accounts under its name, once per account", async () => {
+  it("groups all machines and proxies under providers, once per linked account", async () => {
     mock.responses.get_account_limits = { type: "account_limits", report: merged };
     await openLimits();
-    const local = section("This machine");
-    expect(within(local).getByText("Also on orion")).toBeTruthy();
-    // OpenCode Go is named once, with its harness's mark.
-    expect(within(local).getAllByText("OpenCode Go")).toHaveLength(1);
-    expect(within(local).getByText("Monthly")).toBeTruthy();
+    expect(within(section("Codex")).getAllByText(email("dev"))).toHaveLength(1);
+    expect(within(section("Codex")).getByText("Also on orion")).toBeTruthy();
+    expect(screen.getAllByText("OpenCode Go")).toHaveLength(1);
+    expect(within(section("OpenCode Go")).getByText("Monthly")).toBeTruthy();
     expect(
-      within(local).getByText("Sign-in expired — run a turn in Antigravity to renew it"),
+      within(section("Antigravity")).getByText(
+        "Sign-in expired — run a turn in Antigravity to renew it",
+      ),
     ).toBeTruthy();
+    const claude = section("Claude");
+    expect(within(claude).getByText("as of 20 minutes ago")).toBeTruthy();
+    expect(within(claude).getByText(email("orion"))).toBeTruthy();
+    expect(within(claude).getByText(email("lab"))).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "orion" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "lab" })).toBeNull();
+  });
 
-    const remote = section("orion");
-    const aside = remote.querySelector(".aside") as HTMLElement;
-    expect(within(aside).getByText("as of 20 minutes ago")).toBeTruthy();
-    expect(aside.textContent?.endsWith("·Claude Code")).toBe(true);
-    expect(within(remote).getByText(email("orion"))).toBeTruthy();
-    expect(within(remote).queryByText("Also on orion")).toBeNull();
+  it("groups aliases while keeping distinct workspaces with identical labels and ids", async () => {
+    const same = { id: "1", label: email("same") };
+    mock.responses.get_account_limits = {
+      type: "account_limits",
+      report: {
+        ...merged,
+        sources: [
+          source({
+            id: "local",
+            accounts: [account({ ...same, provider: "codex", identity: "workspace-a" })],
+          }),
+          source({
+            id: "proxy",
+            label: "Office",
+            kind: "proxy",
+            accounts: [account({ ...same, provider: "OpenAI", identity: "workspace-b" })],
+          }),
+          source({
+            id: "local",
+            machine: orion,
+            accounts: [account({ ...same, provider: "chatgpt" })],
+          }),
+        ],
+      },
+    };
+    await openLimits();
+    expect(within(section("Codex")).getAllByText(email("same"))).toHaveLength(3);
+    expect(screen.getByText("3 accounts")).toBeTruthy();
+    for (const grouped of [true, false]) {
+      act(() => setGroupLimitsByProvider(grouped));
+      expect(
+        screen
+          .getAllByText(email("same"))
+          .map((label) => label.closest(".q-acct-h")?.querySelector(".meta")?.textContent),
+      ).toEqual(["This machine", "Office", "orion"]);
+    }
+  });
 
-    // A proxy profile read by another machine says whose it is.
-    expect(section("lab").querySelector(".aside")?.textContent).toBe("orion·CLIProxyAPI·OpenCode");
+  it("numbers otherwise identical workspaces from one source", async () => {
+    mock.responses.get_account_limits = {
+      type: "account_limits",
+      report: {
+        ...merged,
+        sources: [
+          source({
+            id: "proxy",
+            kind: "proxy",
+            accounts: [
+              account({ id: "1", label: email("same") }),
+              account({ id: "2", label: email("same") }),
+            ],
+          }),
+        ],
+      },
+    };
+    await openLimits();
+    expect(screen.getByText("Account 1")).toBeTruthy();
+    expect(screen.getByText("Account 2")).toBeTruthy();
   });
 
   it("says quietly when other machines are missing, only if there are others", async () => {
@@ -704,7 +799,7 @@ describe("the Limits view across machines", () => {
     expect(screen.queryByText(/showing this machine only/i)).toBeNull();
   });
 
-  it("dates a proxy section folded from another machine's old snapshot", async () => {
+  it("dates a reading folded from another machine's old snapshot", async () => {
     mock.responses.get_account_limits = {
       type: "account_limits",
       report: {
@@ -723,8 +818,7 @@ describe("the Limits view across machines", () => {
       },
     };
     await openLimits();
-    const aside = section("home").querySelector(".aside") as HTMLElement;
-    expect(within(aside).getByText("as of 20 minutes ago")).toBeTruthy();
+    expect(within(section("Claude")).getByText("as of 20 minutes ago")).toBeTruthy();
   });
 
   it("dates an account whose reading came from another machine's old snapshot", async () => {
@@ -753,7 +847,7 @@ describe("the Limits view across machines", () => {
       },
     };
     await openLimits();
-    const home = section("home");
+    const home = section("Claude");
     expect(within(home.querySelector(".aside") as HTMLElement).queryByText(/as of/)).toBeNull();
     expect(within(home).getByText("as of 20 minutes ago")).toBeTruthy();
   });
@@ -772,7 +866,7 @@ describe("the Limits view across machines", () => {
       report: { ...report, sources: [{ ...local, accounts: [standIn] }] },
     };
     await openLimits();
-    expect(within(section("This machine")).getByText("as of 5 minutes ago")).toBeTruthy();
+    expect(within(section("Codex")).getByText("as of 5 minutes ago")).toBeTruthy();
     const tips = screen
       .getAllByRole("tooltip", { hidden: true })
       .map((tip) => tip.textContent ?? "");
@@ -824,16 +918,18 @@ describe("failures only the person can fix", () => {
       },
     };
     await openLimits();
-    const here = section("This machine");
+    const here = section("Claude");
     expect(within(here).getByText("Update Claude Code to see its limits")).toBeTruthy();
     expect(
-      within(here).getByText("The key was rejected — update it to read this account"),
+      within(section("OpenCode Go")).getByText(
+        "The key was rejected — update it to read this account",
+      ),
     ).toBeTruthy();
   });
 });
 
-describe("a stale section of readings of different ages", () => {
-  it("dates the accounts whose reading is not as old as the section says", async () => {
+describe("a provider with readings of different ages", () => {
+  it("dates each stale reading separately", async () => {
     mock.responses.get_account_limits = {
       type: "account_limits",
       report: {
@@ -867,10 +963,7 @@ describe("a stale section of readings of different ages", () => {
       },
     };
     await openLimits();
-    const home = section("home");
-    const aside = home.querySelector(".aside") as HTMLElement;
-    expect(within(aside).getByText("as of 20 minutes ago")).toBeTruthy();
-    // Only the section says 20 minutes; the older reading says its own age.
+    const home = section("Claude");
     expect(within(home).getAllByText("as of 20 minutes ago")).toHaveLength(1);
     expect(within(home).getByText("as of 45 minutes ago")).toBeTruthy();
   });
@@ -930,6 +1023,40 @@ describe("the background check setting", () => {
       settings: { refresh_interval: "five_minutes" },
     };
   });
+
+  it.each([false, true])(
+    "switches to one list of separate accounts on this device (phone %s)",
+    async (phone) => {
+      stubPhoneLayout(phone);
+      const settings = render(<AutoResumeSettings />);
+      const toggle = await screen.findByRole("switch", {
+        name: "Group accounts by provider",
+        checked: true,
+      });
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-checked")).toBe("false");
+      expect(window.localStorage.getItem("rein.usage.groupLimitsByProvider")).toBe("false");
+      expect(mock.requests.some((request) => request.type.startsWith("set_"))).toBe(false);
+      settings.unmount();
+      render(<UsagePage />);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("radio", { name: "Limits" }));
+      });
+      await screen.findByText(email("ci"));
+      expect(screen.queryByRole("heading", { name: "Codex" })).toBeNull();
+      expect(screen.getAllByText("Codex")).toHaveLength(2);
+      expect(document.querySelectorAll(".q-acct-list")).toHaveLength(1);
+      expect(document.querySelectorAll(".q-acct")).toHaveLength(6);
+      expect(screen.getByText("62% left")).toBeTruthy();
+      expect(screen.getByText("78% left")).toBeTruthy();
+      act(() => setGroupLimitsByProvider(true));
+      const codex = section("Codex");
+      expect(codex.querySelectorAll(".q-acct")).toHaveLength(2);
+      expect(codex.querySelector(".q-ph-group") !== null).toBe(phone);
+      expect(within(codex).getByText("62% left")).toBeTruthy();
+      expect(within(codex).getByText("78% left")).toBeTruthy();
+    },
+  );
 
   it("shows the daemon's interval beside the auto-resume policy", async () => {
     render(<AutoResumeSettings />);

@@ -570,6 +570,8 @@
     "savedThreads": "showing saved threads",
     "savedThreadsAt": "showing threads from {{time}}",
     "savedFrom": "showing saved threads from {{time}}",
+    "refreshing": "Refreshing threads",
+    "refreshFailed": "Couldn’t refresh threads",
     "savedFromLine": "Showing saved threads from {{time}}",
     "retrying": "retrying",
     "lineBreak": ", ",
@@ -577,10 +579,7 @@
       "connecting": "Connecting to {{name}}",
       "connectingUnnamed": "Connecting to your computer",
       "reconnecting": "Reconnecting to {{name}}",
-      "reconnectingUnnamed": "Reconnecting to your computer",
-      "title": "Can't reconnect to {{name}}",
-      "titleUnnamed": "Can't reconnect to your computer",
-      "stillTrying": "rein keeps trying"
+      "reconnectingUnnamed": "Reconnecting to your computer"
     },
     "actions": {
       "retry": "Retry now",

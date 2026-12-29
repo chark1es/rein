@@ -2,7 +2,7 @@ import { ChevronDownIcon } from "lucide-react";
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { problemAction, problemNeedsPerson } from "@/lib/client/connectionStatus";
+import { problemAction } from "@/lib/client/connectionStatus";
 import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import {
@@ -31,21 +31,15 @@ import {
  * `beside` names where it sits: next to the thread list, a stopped
  * connection retrying could fix is the sidebar notice's to say; a blocked
  * reason is always said here (`sidebarSpeaksFor`).
- *
- * `needsPersonOnly` is the phone's: it shows only a problem the person must
- * fix, and the reconnect toast speaks for the rest (ADR-160).
  */
 export function OfflineBanner({
   inline = false,
   beside = "surface",
-  needsPersonOnly = false,
 }: {
   inline?: boolean;
   beside?: "surface" | "threads";
-  needsPersonOnly?: boolean;
 }) {
-  // On the phone the reconnect toast runs the hook's effects.
-  const { problem, name } = useConnectionProblem({ effects: !needsPersonOnly });
+  const { problem, name } = useConnectionProblem();
   // Saved threads are worth a word only where threads are on screen, not
   // above Settings, Usage or Pull requests.
   const cachedAt = useSavedAt();
@@ -59,7 +53,6 @@ export function OfflineBanner({
   const detailsId = useId();
 
   if (beside === "threads" && sidebarOpen && sidebarSpeaksFor(problem, status)) return null;
-  if (needsPersonOnly && !(problem && problemNeedsPerson(problem))) return null;
   if (!problem || reconnecting) return null;
 
   const secondary = connectionSecondary(problem, lastSyncAt, t, savedAt, beside === "threads");

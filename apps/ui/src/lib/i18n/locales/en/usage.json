@@ -197,6 +197,9 @@
     }
   },
   "accountLimits": {
+    "unnamed": "Account {{number, number}}",
+    "count_one": "{{count, number}} account",
+    "count_other": "{{count, number}} accounts",
     "refresh": "Refresh limits",
     "checked": "Checked {{when}}",
     "thisMachine": "This machine",

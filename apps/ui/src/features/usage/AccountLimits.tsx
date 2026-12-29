@@ -1,15 +1,9 @@
-import { Fragment } from "react";
+import { useId } from "react";
 import { useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
-import type {
-  AccountLimit,
-  AccountLimitDetailCode,
-  AccountLimitMachine,
-  AccountLimitSource,
-  LimitWindow,
-} from "@/gen";
+import type { AccountLimit, AccountLimitDetailCode, AccountLimitSource, LimitWindow } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteDateTime, absoluteTime } from "@/lib/format";
@@ -17,6 +11,7 @@ import { formatList, formatRelativeTime } from "@/lib/i18n";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
+import { useGroupLimitsByProvider } from "./limitDisplay";
 import {
   alsoOnText,
   blockingWindows,
@@ -33,9 +28,7 @@ import { loadAccountLimits, useUsage } from "./usageStore";
 /** Providers named the way their makers write them; anything else keeps its id, capitalised. */
 const PROVIDER_NAMES: Record<string, string> = {
   claude: "Claude",
-  anthropic: "Anthropic",
   codex: "Codex",
-  openai: "OpenAI",
   antigravity: "Antigravity",
   gemini: "Gemini",
   "opencode-go": "OpenCode Go",
@@ -50,23 +43,43 @@ function providerName(provider: string): string {
   return provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : provider;
 }
 
-/** Subscriptions sold apart from their harness, named themselves rather than by the harness. */
-const OWN_NAME = new Set(["opencode-go"]);
-
-/**
- * A local account is its harness; a proxy credential is its provider. A
- * subscription sold apart from its harness (OpenCode Go) is named itself.
- */
-function accountName(source: AccountLimitSource, account: AccountLimit): string {
-  if (source.kind === "local" && account.harness && !OWN_NAME.has(account.provider)) {
-    return harnessLabel(account.harness);
+/** Match the daemon's provider_family aliases. It already folds duplicate
+ * sightings by identity, including workspaces. Never merge by email or id. */
+function providerFamily(provider: string): string {
+  const key = provider.trim().toLowerCase();
+  switch (key) {
+    case "claude-code":
+    case "claude_code":
+    case "anthropic":
+      return "claude";
+    case "openai":
+    case "chatgpt":
+      return "codex";
+    case "opencode_go":
+      return "opencode-go";
+    default:
+      return key;
   }
-  return providerName(account.provider);
 }
 
-/** Sections are per machine and source; the same source id recurs on every machine. */
+type Reading = { source: AccountLimitSource; account: AccountLimit };
+
+function byProvider(sources: AccountLimitSource[]) {
+  const providers = new Map<string, Reading[]>();
+  for (const source of sources) {
+    for (const account of source.accounts) {
+      const key = providerFamily(account.provider);
+      const group = providers.get(key) ?? [];
+      group.push({ source, account });
+      providers.set(key, group);
+    }
+  }
+  return providers;
+}
+
+// Credential ids are only unique within a source on one machine.
 function sourceKey(source: AccountLimitSource): string {
-  return `${source.machine?.id ?? ""}:${source.kind}:${source.id}`;
+  return JSON.stringify([source.machine?.id, source.kind, source.id]);
 }
 
 function openProxySettings(): void {
@@ -136,9 +149,10 @@ export function AccountLimitsRemoteNote({ phone = false }: { phone?: boolean }) 
   );
 }
 
-/** How much is left on every account a harness here uses, one section per source. */
+/** How much is left on every account a harness here uses, across every machine and proxy. */
 export function AccountLimits({ phone = false }: { phone?: boolean }) {
   const { t } = useTranslation(["usage", "common", "shell"]);
+  const grouped = useGroupLimitsByProvider();
   const report = useUsage((state) => state.accountLimits);
   const loading = useUsage((state) => state.accountLimitsLoading);
   const error = useUsage((state) => state.accountLimitsError);
@@ -177,7 +191,9 @@ export function AccountLimits({ phone = false }: { phone?: boolean }) {
     return <AccountLimitsSkeleton phone={phone} />;
   }
 
-  if (report.sources.length === 0) {
+  const providers = byProvider(report.sources);
+  const failures = report.sources.filter((source) => source.state !== "ok");
+  if (providers.size === 0 && failures.length === 0) {
     const body = (
       <div className="q-empty" style={{ padding: phone ? "20px 16px" : "28px 0" }}>
         <h3>{t("accountLimits.empty.title")}</h3>
@@ -187,119 +203,89 @@ export function AccountLimits({ phone = false }: { phone?: boolean }) {
     return phone ? <div className="q-ph-group">{body}</div> : <div className="q-sec">{body}</div>;
   }
 
-  return (
-    <>
-      {report.sources.map((source) => (
-        <Source key={sourceKey(source)} source={source} now={now} phone={phone} />
-      ))}
-    </>
-  );
-}
-
-const LOCAL_MACHINE: AccountLimitMachine = { id: "", label: "", local: true, observed_at: "" };
-
-/**
- * What a section is called: "This machine" and other machines by name for
- * their own CLIs, a proxy profile by its name.
- */
-function sourceHeading(source: AccountLimitSource): string {
-  if (source.kind === "proxy") return source.label || source.id;
-  return machineName(source.machine ?? LOCAL_MACHINE, true);
-}
-
-function SourceAside({ source, now }: { source: AccountLimitSource; now: number }) {
-  const { t } = useTranslation("usage");
-  const harnesses =
-    source.harnesses.length > 0
-      ? formatList(source.harnesses.map(harnessLabel), "conjunction", "narrow")
-      : t("accountLimits.noHarness");
-  const parts: Array<{ key: string; node: React.ReactNode }> = [];
-  // A stale section is shown as of its read, whether another machine's or
-  // this machine's proxy folded from another machine's old snapshot.
-  if (source.stale) {
-    // The section's own read time: a folded hub's is the reading machine's.
-    const seen = source.checked_at;
-    parts.push({
-      key: "stale",
-      node: (
-        <Tip
-          label={t("accountLimits.staleHint", { time: absoluteDateTime(seen) })}
-          type="description"
-        >
-          <span>{t("accountLimits.observed", { when: formatRelativeTime(seen, now) })}</span>
-        </Tip>
-      ),
+  const groups = Array.from(providers, ([provider, readings]) => {
+    const name = providerName(provider);
+    // A single email can belong to several workspaces. Give only colliding
+    // labels a small origin hint, falling back to a number on the same source.
+    const byLabel = new Map<string, Map<string, number>>();
+    const labeled = readings.map(({ source, account }, index) => {
+      const raw = account.label?.trim() || (source.kind === "proxy" ? account.id : null);
+      const label = raw && raw !== name ? raw : t("accountLimits.unnamed", { number: index + 1 });
+      const origin =
+        source.kind === "proxy"
+          ? source.label || source.id
+          : source.machine
+            ? machineName(source.machine, true)
+            : t("accountLimits.thisMachine");
+      const origins = byLabel.get(label) ?? new Map<string, number>();
+      origins.set(origin, (origins.get(origin) ?? 0) + 1);
+      byLabel.set(label, origins);
+      return { source, account, label, origin, origins };
     });
-  }
-  // A proxy profile read by another machine says whose it is.
-  if (source.kind === "proxy" && source.machine && !source.machine.local) {
-    parts.push({ key: "machine", node: machineName(source.machine, true) });
-  }
-  if (source.kind === "proxy") parts.push({ key: "proxy", node: "CLIProxyAPI" });
-  parts.push({ key: "harnesses", node: harnesses });
+    const rows = labeled.map(({ source, account, label, origin, origins }, index) => {
+      const hint =
+        (origins.get(origin) ?? 0) > 1
+          ? t("accountLimits.unnamed", { number: index + 1 })
+          : origins.size > 1
+            ? origin
+            : null;
+      return (
+        <Account
+          key={`${sourceKey(source)}:${account.id}`}
+          source={source}
+          account={account}
+          name={name}
+          label={label}
+          origin={hint}
+          grouped={grouped}
+          now={now}
+        />
+      );
+    });
+    if (!grouped) return rows;
+    return (
+      <Provider key={provider} name={name} readings={readings} phone={phone}>
+        {rows}
+      </Provider>
+    );
+  });
+
   return (
     <>
-      {parts.map((part, index) => (
-        <Fragment key={part.key}>
-          {index > 0 ? <span className="q-sep">·</span> : null}
-          {part.node}
-        </Fragment>
+      {grouped ? (
+        groups
+      ) : providers.size > 0 ? (
+        <div className={cn("q-acct-list", phone ? "q-ph-group" : "q-list q-sec")}>{groups}</div>
+      ) : null}
+      {failures.map((source) => (
+        <SourceUnavailable key={sourceKey(source)} source={source} phone={phone} />
       ))}
     </>
   );
 }
 
-function Source({
-  source,
-  now,
+function Provider({
+  name,
+  readings,
   phone,
+  children,
 }: {
-  source: AccountLimitSource;
-  now: number;
+  name: string;
+  readings: Reading[];
   phone: boolean;
+  children: React.ReactNode;
 }) {
   const { t } = useTranslation("usage");
-  const heading = sourceHeading(source);
-  const headingId = `q-acct-src-${sourceKey(source).replace(/[^\w-]/g, "-")}`;
-
-  const body =
-    source.state !== "ok" ? (
-      <SourceUnavailable source={source} phone={phone} />
-    ) : source.accounts.length === 0 ? (
-      <p className={cn("q-faint q-acct-src-note", phone && "phone")}>
-        {t("accountLimits.noAccounts")}
-      </p>
-    ) : (
-      <div className={cn("q-acct-list", !phone && "q-list")}>
-        {source.accounts.map((account) => (
-          <Account key={account.id} source={source} account={account} now={now} />
-        ))}
-      </div>
-    );
-
-  if (phone) {
-    return (
-      <section aria-labelledby={headingId}>
-        <div className="q-ph-gh q-acct-gh">
-          <h2 id={headingId}>{heading}</h2>
-          <span className="aside">
-            <SourceAside source={source} now={now} />
-          </span>
-        </div>
-        <div className="q-ph-group">{body}</div>
-      </section>
-    );
-  }
-
+  const headingId = useId();
+  const mark = readings.find(({ account }) => account.harness) ?? readings[0];
   return (
-    <section className="q-sec" aria-labelledby={headingId}>
-      <div className="q-sec-h">
-        <h2 id={headingId}>{heading}</h2>
-        <span className="aside">
-          <SourceAside source={source} now={now} />
-        </span>
+    <section className={phone ? undefined : "q-sec"} aria-labelledby={headingId}>
+      <div className={cn("q-acct-gh", phone ? "q-ph-gh" : "q-sec-h")}>
+        {mark ? <AccountMark account={mark.account} name={name} /> : null}
+        <h2 id={headingId}>{name}</h2>
+        <span className="aside">{t("accountLimits.count", { count: readings.length })}</span>
       </div>
-      {body}
+      <div className={cn("q-acct-list", phone ? "q-ph-group" : "q-list")}>{children}</div>
     </section>
   );
 }
@@ -312,13 +298,16 @@ function SourceUnavailable({ source, phone }: { source: AccountLimitSource; phon
     `accountLimits.sourceState.${source.state as Exclude<typeof source.state, "ok">}`,
   );
   return (
-    <p className={cn("q-faint q-acct-src-note", phone && "phone")}>
+    <div className={cn("q-faint q-acct-src-note", phone && "phone")}>
+      <strong>{source.label || source.id}</strong>
+      {source.machine && !source.machine.local ? ` · ${machineName(source.machine, true)}` : null}
+      {" · "}
       {source.detail ? (
         <Tip label={source.detail} type="description">
           <span>{reason}</span>
         </Tip>
       ) : (
-        reason
+        <span>{reason}</span>
       )}
       {keyProblem ? (
         <>
@@ -328,7 +317,7 @@ function SourceUnavailable({ source, phone }: { source: AccountLimitSource; phon
           </button>
         </>
       ) : null}
-    </p>
+    </div>
   );
 }
 
@@ -354,37 +343,32 @@ function AccountMark({ account, name }: { account: AccountLimit; name: string })
 function Account({
   source,
   account,
+  name,
+  grouped,
+  label,
+  origin,
   now,
-}: {
-  source: AccountLimitSource;
-  account: AccountLimit;
+}: Reading & {
+  name: string;
+  grouped: boolean;
+  label: string;
+  origin: string | null;
   now: number;
 }) {
-  const name = accountName(source, account);
-  const raw = account.label ?? (source.kind === "proxy" ? account.id : null);
-  // OpenCode Go has no email; its label is its name.
-  const label = raw === name ? null : raw;
   const disabled = account.state === "disabled";
 
   return (
-    <div className={cn("q-acct", disabled && "off")}>
+    <div className={cn("q-acct", disabled && "off", grouped && "grouped")}>
       <div className="q-acct-h">
-        <AccountMark account={account} name={name} />
+        {!grouped ? <AccountMark account={account} name={name} /> : null}
         <span className="who">
-          <span className="name">{name}</span>
-          {label ? (
-            <span className="label" title={label}>
-              {label}
-            </span>
-          ) : null}
+          {!grouped ? <span className="name">{name}</span> : null}
+          <span className="label" title={label}>
+            {label}
+          </span>
           {account.plan ? <span className="plan">{account.plan}</span> : null}
         </span>
-        <AccountMeta
-          account={account}
-          sourceStale={source.stale}
-          sourceAt={source.checked_at}
-          now={now}
-        />
+        <AccountMeta account={account} source={source} origin={origin} now={now} />
       </div>
       {account.windows.length > 0 && !disabled ? (
         <div className="q-lw-list">
@@ -399,7 +383,10 @@ function Account({
           ))}
         </div>
       ) : (
-        <AccountNote account={account} name={name} />
+        <AccountNote
+          account={account}
+          name={account.harness ? harnessLabel(account.harness) : name}
+        />
       )}
     </div>
   );
@@ -442,17 +429,19 @@ function AlsoOn({ account, now }: { account: AccountLimit; now: number }) {
  */
 function AccountMeta({
   account,
-  sourceStale,
-  sourceAt,
+  source,
+  origin,
   now,
 }: {
   account: AccountLimit;
-  sourceStale: boolean;
-  sourceAt: string;
+  source: AccountLimitSource;
+  origin: string | null;
   now: number;
 }) {
   const { t } = useTranslation("usage");
-  const staleAt = rowStaleAt(account, sourceStale, sourceAt);
+  // The provider may mix fresh and saved readings, so each row dates its own.
+  const staleAt =
+    account.stale || source.stale ? (account.read_on?.observed_at ?? source.checked_at) : null;
   const cooling =
     account.cooling_until && Date.parse(account.cooling_until) > now ? account.cooling_until : null;
   const observedAt = account.windows
@@ -460,6 +449,12 @@ function AccountMeta({
     .map((window) => window.observed_at as string)
     .sort()[0];
   const items: React.ReactNode[] = [];
+  if (origin)
+    items.push(
+      <span key="origin" className="wrap-anywhere">
+        {origin}
+      </span>,
+    );
   if (account.also_in.length > 0) items.push(<AlsoOn key="also" account={account} now={now} />);
   if (cooling) {
     items.push(
@@ -522,30 +517,6 @@ export function isLocalStandIn(account: AccountLimit): boolean {
   return account.stale && account.state === "ok" && account.read_on?.local === true;
 }
 
-/** Readings this far apart are dated separately. */
-const SAME_MOMENT_MS = 60_000;
-
-/**
- * When a row's reading is old and the section's date does not already say
- * so: a reading folded in from another machine's old snapshot is dated by
- * that reading, unless the section is stale and dated (within a minute) to
- * the same moment. A section put together from readings of different ages
- * dates each row that differs.
- */
-export function rowStaleAt(
-  account: AccountLimit,
-  sourceStale: boolean,
-  sourceAt: string,
-): string | null {
-  const readAt = account.read_on?.observed_at ?? null;
-  if (!account.stale || !readAt) return null;
-  if (!sourceStale) return readAt;
-  const row = Date.parse(readAt);
-  const section = Date.parse(sourceAt);
-  if (!Number.isFinite(row) || !Number.isFinite(section)) return readAt;
-  return Math.abs(row - section) > SAME_MOMENT_MS ? readAt : null;
-}
-
 /** The words for each detail code this client knows. */
 const DETAIL_TEXT = {
   sign_in_expired: "accountLimits.signInExpired",
@@ -566,7 +537,7 @@ function AccountNote({ account, name }: { account: AccountLimit; name: string })
       ? t("accountLimits.noWindows")
       : t(`accountLimits.accountState.${account.state}`);
   return (
-    <p className="q-acct-note">
+    <div className="q-acct-note">
       {account.state === "error" && account.detail ? (
         <Tip label={account.detail} type="description">
           <span>{text}</span>
@@ -574,7 +545,7 @@ function AccountNote({ account, name }: { account: AccountLimit; name: string })
       ) : (
         text
       )}
-    </p>
+    </div>
   );
 }
 

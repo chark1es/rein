@@ -60,7 +60,7 @@ const openPanelTab = async (page, name) => {
 /** Switch the Usage page to its Limits view and wait for the accounts. */
 const showLimits = async (page) => {
   await page.getByRole("radio", { name: "Limits" }).click();
-  await page.getByText("This machine").first().waitFor({ timeout: 10_000 });
+  await page.locator(".q-acct").first().waitFor({ timeout: 10_000 });
   await page.waitForTimeout(400);
 };
 

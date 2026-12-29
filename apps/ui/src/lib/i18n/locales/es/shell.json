@@ -587,6 +587,8 @@
     "savedThreads": "mostrando hilos guardados",
     "savedThreadsAt": "mostrando hilos de las {{time}}",
     "savedFrom": "mostrando hilos guardados de las {{time}}",
+    "refreshing": "Actualizando hilos",
+    "refreshFailed": "No se pudieron actualizar los hilos",
     "savedFromLine": "Mostrando hilos guardados de las {{time}}",
     "retrying": "reintentando",
     "lineBreak": ", ",
@@ -594,10 +596,7 @@
       "connecting": "Conectando con {{name}}",
       "connectingUnnamed": "Conectando con tu ordenador",
       "reconnecting": "Reconectando con {{name}}",
-      "reconnectingUnnamed": "Reconectando con tu ordenador",
-      "title": "No se puede volver a conectar con {{name}}",
-      "titleUnnamed": "No se puede volver a conectar con tu ordenador",
-      "stillTrying": "rein sigue intentándolo"
+      "reconnectingUnnamed": "Reconectando con tu ordenador"
     },
     "actions": {
       "retry": "Reintentar ahora",

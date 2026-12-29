@@ -553,6 +553,8 @@
     "savedThreads": "正在显示已保存的对话",
     "savedThreadsAt": "正在显示 {{time}} 的对话",
     "savedFrom": "正在显示 {{time}} 保存的对话",
+    "refreshing": "正在刷新对话",
+    "refreshFailed": "无法刷新对话",
     "savedFromLine": "正在显示 {{time}} 保存的对话",
     "retrying": "正在重试",
     "lineBreak": "，",
@@ -560,10 +562,7 @@
       "connecting": "正在连接 {{name}}",
       "connectingUnnamed": "正在连接你的电脑",
       "reconnecting": "正在重新连接 {{name}}",
-      "reconnectingUnnamed": "正在重新连接你的电脑",
-      "title": "无法重新连接 {{name}}",
-      "titleUnnamed": "无法重新连接你的电脑",
-      "stillTrying": "rein 会继续重试"
+      "reconnectingUnnamed": "正在重新连接你的电脑"
     },
     "actions": {
       "retry": "立即重试",

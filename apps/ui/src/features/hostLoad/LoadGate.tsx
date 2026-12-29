@@ -14,8 +14,8 @@ import { useAnyHostLoad } from "./hostLoadStore";
 const SidebarLoadNotice = lazy(() =>
   import("./LoadNotice").then((module) => ({ default: module.SidebarLoadNotice })),
 );
-const PhoneLoadPill = lazy(() =>
-  import("./LoadNotice").then((module) => ({ default: module.PhoneLoadPill })),
+const PhoneLoadIcon = lazy(() =>
+  import("./LoadNotice").then((module) => ({ default: module.PhoneLoadIcon })),
 );
 
 /** Renders nothing in place of a notice that failed to load or draw. */
@@ -50,11 +50,11 @@ export function SidebarLoadGate() {
   );
 }
 
-/** The phone inbox's place for the pill. */
+/** The phone inbox's place for the load icon. */
 export function PhoneLoadGate() {
   return (
     <Gate>
-      <PhoneLoadPill />
+      <PhoneLoadIcon />
     </Gate>
   );
 }

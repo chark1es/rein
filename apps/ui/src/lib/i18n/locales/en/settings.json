@@ -1672,6 +1672,8 @@
     "failoverOff": "failover off",
     "savePolicy": "Save policy",
     "accountLimits": "Account limits",
+    "groupLimits": "Group accounts by provider",
+    "groupLimitsHint": "Show linked accounts under one provider on this device. Turn off to list each account separately.",
     "checkLimits": "Check account limits",
     "checkLimitsHint": "How often rein reads each account in the background",
     "checkLimitsAdminOnly": "Only a device with admin access can change this",

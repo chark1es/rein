@@ -4,6 +4,7 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { getState, store } from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
+import { threadSummary } from "@/test/threadSummary";
 import { PhoneInbox } from "./PhoneInbox";
 
 const initial = getState();
@@ -42,7 +43,7 @@ describe("the phone home with no computer (ADR-083)", () => {
     expect(getState().ui.route).toEqual({ kind: "placeholder", surface: "add", path: "/add" });
   });
 
-  it("leaves a reconnect rein is still trying to the toast, not a bar (ADR-160)", () => {
+  it("leaves an automatic reconnect to the shell icon", () => {
     store.setState({
       ...getState(),
       noComputer: false,
@@ -69,20 +70,7 @@ describe("the phone home with no computer (ADR-083)", () => {
     expect(screen.queryByRole("heading", { name: "No computer connected" })).toBeNull();
   });
 
-  it("offers Retry now under the title once the client stopped retrying", () => {
-    store.setState({
-      ...getState(),
-      noComputer: false,
-      loadingThreads: false,
-      connection: { ...getState().connection, status: "offline" },
-      ui: { ...getState().ui, route: { kind: "inbox" } },
-    });
-    render(<PhoneInbox />);
-    expect(screen.getByRole("status").textContent).toBe("Can't reach your computer");
-    expect(screen.getByRole("button", { name: "Retry now" })).toBeTruthy();
-  });
-
-  it("leaves a first connect over saved threads to the loading toast", () => {
+  it("keeps saved threads visible during the first connection", () => {
     store.setState({
       ...getState(),
       noComputer: false,
@@ -96,13 +84,18 @@ describe("the phone home with no computer (ADR-083)", () => {
       },
       connection: { ...getState().connection, status: "connecting", attempt: 0, downSince: null },
       ui: { ...getState().ui, route: { kind: "inbox" } },
-      // P6's field (ADR-094); absent from stores that predate it.
-      ...({
-        savedData: { savedAt: new Date(2026, 11, 6, 13, 58).getTime(), hostKey: "h" },
-      } as object),
+      threads: {
+        saved: threadSummary({
+          thread_id: "saved",
+          title: "Cached conversation",
+          host: "host_atlas",
+          pinned: true,
+        }),
+      },
+      savedData: { savedAt: new Date(2026, 11, 6, 13, 58).getTime(), hostKey: "h" },
     });
     render(<PhoneInbox />);
     expect(screen.queryByRole("status")).toBeNull();
-    expect(screen.queryByText(/Showing saved threads/)).toBeNull();
+    expect(screen.getByText("Cached conversation")).toBeTruthy();
   });
 });

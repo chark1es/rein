@@ -553,6 +553,8 @@
     "savedThreads": "保存済みのスレッドを表示中",
     "savedThreadsAt": "{{time}} 時点のスレッドを表示中",
     "savedFrom": "{{time}} に保存したスレッドを表示中",
+    "refreshing": "スレッドを更新中",
+    "refreshFailed": "スレッドを更新できませんでした",
     "savedFromLine": "{{time}} に保存したスレッドを表示中",
     "retrying": "再試行中",
     "lineBreak": "、",
@@ -560,10 +562,7 @@
       "connecting": "{{name}} に接続しています",
       "connectingUnnamed": "コンピューターに接続しています",
       "reconnecting": "{{name}} に再接続しています",
-      "reconnectingUnnamed": "コンピューターに再接続しています",
-      "title": "{{name}} に再接続できません",
-      "titleUnnamed": "コンピューターに再接続できません",
-      "stillTrying": "rein は再試行を続けています"
+      "reconnectingUnnamed": "コンピューターに再接続しています"
     },
     "actions": {
       "retry": "今すぐ再試行",

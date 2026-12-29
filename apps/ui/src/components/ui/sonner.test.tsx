@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setLocalePreference } from "@/lib/i18n";
-import { promiseToast, pushToast } from "@/lib/toast";
+import { dismissToast, progressToast, promiseToast, pushToast } from "@/lib/toast";
 import { Toaster, toastClearance } from "./sonner";
 
 function stubViewport(phone: boolean) {
@@ -73,6 +73,45 @@ describe("Toaster", () => {
     });
     fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
     expect(undo).toHaveBeenCalledTimes(1);
+  });
+
+  it("dismisses progress without cancelling or reopening it on the next update", async () => {
+    stubViewport(true);
+    render(<Toaster />);
+    const action = { label: "Cancel", onClick: vi.fn() };
+    act(() => {
+      progressToast("copy", { title: "Copying", action });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(screen.queryByText("Copying")).toBeNull());
+    act(() => {
+      progressToast("copy", { title: "Copying again", action });
+    });
+    expect(
+      toast.getToasts().some((item) => "title" in item && item.title === "Copying again"),
+    ).toBe(false);
+    expect(action.onClick).not.toHaveBeenCalled();
+    act(() => {
+      dismissToast("copy");
+    });
+  });
+
+  it("can dismiss a pending promise without interrupting it", async () => {
+    render(<Toaster />);
+    let finish!: (value: string) => void;
+    const operation = new Promise<string>((resolve) => {
+      finish = resolve;
+    });
+    const result = promiseToast(operation, {
+      loading: "Sending",
+      success: "Sent",
+      error: "Failed",
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(screen.queryByText("Sending")).toBeNull());
+    finish("done");
+    await expect(result).resolves.toBe("done");
+    expect(toast.getToasts().some((item) => "title" in item && item.title === "Sent")).toBe(false);
   });
 
   it("turns a loading toast into the outcome of the operation", async () => {
