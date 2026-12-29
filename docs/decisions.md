@@ -22032,3 +22032,33 @@ still sends copies after 250 ms and closes a path after 5 s without a packet, so
 update for most of the saving. A record is up to 64 KiB, and a small answer behind one waits
 for all of it. A link that cannot deliver even one record within the extended wait can still
 stall and reconnect repeatedly. The wire format is unchanged.
+
+## ADR-304: The shells bound the wait for a usable first screen
+
+**Status** Accepted. Extends ADR-120, ADR-221 and ADR-261.
+
+### Context
+
+A Linux link helper can wait forever. A login shell can take seconds to repeat the answer
+the desktop already has. On a phone, the native window can appear before the page has any
+content, and a broken interface update may never draw at all.
+
+### Decision
+
+- Linux registers link schemes on its own thread after scheduling bootstrap. The listener for
+  incoming links stays in setup. A link opened very early may still reach a previous handler.
+- On desktop a saved environment for the same shell is usable immediately unless shell capture
+  was disabled. Drop temporary AppImage paths before saving and when reading earlier files.
+  Refresh once with the longer deadline. A change to any effective override may restart a ready,
+  idle sidecar. A busy daemon keeps its environment until the next start.
+- One wall-clock watcher serves every desktop window running rein and all SSH forwards. A clock
+  adjustment can cause an extra connection check. Embedded browser pages receive no wake event.
+- The phone starts in the system appearance. A page that has painted its first screen can release
+  the native cover early with `ui_drawn`. Each shell independently limits the wait to 1.5 seconds.
+  A slow page may still show loading placeholders. OTA probation still requires the thread code
+  and the full quiet period before `ota_mark_healthy`.
+- Touch feedback uses the system controls. Both new commands are optional for older interfaces
+  and shells. The native changes require a new store build and OTA fingerprint.
+- Keyboard motion stays in debug builds until the device checks in [mobile.md](mobile.md) cover
+  interactive dismissal and floating keyboards. The existing inset and viewport rules remain
+  the fallback and own the settled layout.
