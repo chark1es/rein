@@ -1084,11 +1084,17 @@ impl Inner {
             {
                 // A missing summary is not evidence that this run ended.
                 // Keep its record unchanged and refuse peer retries of the id.
-                self.records
-                    .lock()
-                    .await
+                let mut records = self.records.lock().await;
+                records
                     .quarantined
                     .insert(stored.view.subagent_id.as_str().to_owned());
+                if stored.origin.is_none()
+                    && let Some(request) = stored.view.launch.request_id
+                {
+                    records
+                        .reserved_requests
+                        .insert((stored.view.parent_thread_id, request));
+                }
                 continue;
             }
             // A follow-up started a new run, and its clock, after creation.

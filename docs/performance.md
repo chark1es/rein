@@ -184,12 +184,16 @@ otherwise load it lazily (see below).
   when they change; summaries a newer one replaced are compacted (ADR-124); and once a reply's
   whole text is journaled, its streamed pieces are folded down to the first (ADR-229). A finished tool call keeps its first
   and last row, and an agent that reports the same running call again writes nothing (ADR-263). The tick checks a
-  settled, idle thread every 4 seconds instead of four times a second.
+  settled, idle thread every 4 seconds instead of four times a second. Between those passes,
+  the tick visits active threads and their ancestors. Finished children leave the supervisor’s
+  tick once their results have been delivered. A periodic pass rebuilds both sets.
 - **A start does not replay the past (ADR-263).** The background pass stores the state each long
   thread's lifecycle log folds to, and a start reads that and the events after it. The log itself
   is kept whole: a stored state that is missing, damaged, behind another version of the rules or
   does not fit the log is ignored, and the log is replayed. After a crash, the turn that was running
-  is read from the end of its thread, once.
+  is read from the end of its thread, once. Startup reads lifecycle snapshots and their tails
+  in groups of 64. A thread whose recovery data cannot be decoded stays offline until repair
+  (ADR-302). The supervisor saves changed children in batches and retries failed writes.
 - **Storage and file work stay bounded (ADR-209).** Every SQLite store shares one set of settings
   (`rein_core::wal_store_options`): write-ahead log, no disk wait per commit, the log cut back to
   128 MB after a checkpoint, and `checkpoint_fullfsync` so a checkpoint really reaches a Mac's
