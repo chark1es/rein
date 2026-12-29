@@ -7,10 +7,14 @@
  * keyed by a `key` field on the row.
  */
 
-/** The cache's stores: one index row and one list per host, one row per saved log. */
-export type CacheStoreName = "hosts" | "lists" | "logs" | "targets";
+/**
+ * The caches' stores: one index row and one list per host, one row per saved
+ * log; and, in the images' own database, one row per image and its index.
+ */
+export type CacheStoreName = "hosts" | "lists" | "logs" | "targets" | "images" | "imageIndex";
 
 const STORES: readonly CacheStoreName[] = ["hosts", "lists", "logs", "targets"];
+const IMAGE_STORES: readonly CacheStoreName[] = ["images", "imageIndex"];
 
 /** A row in any cache store. */
 export type CacheRow = { key: string };
@@ -25,7 +29,7 @@ export interface CacheBackend {
 /** A backend kept in memory: tests, and browsers without IndexedDB. */
 export function memoryBackend(): CacheBackend {
   const stores = new Map<CacheStoreName, Map<string, CacheRow>>(
-    STORES.map((name) => [name, new Map()]),
+    [...STORES, ...IMAGE_STORES].map((name) => [name, new Map()]),
   );
   const rows = (store: CacheStoreName) => stores.get(store) ?? new Map<string, CacheRow>();
   // Rows are copied in and out, as IndexedDB's structured clone does, so a
@@ -58,7 +62,24 @@ function storageError(kind: string): Error {
 
 /** The IndexedDB database that holds saved threads. Never holds a secret. */
 export const THREAD_CACHE_DB = "rein-thread-cache";
+/** The one that holds chat images (ADR-297). */
+export const IMAGE_CACHE_DB = "rein-image-cache";
 const DB_VERSION = 1;
+
+/** Which database a backend is, and whether it goes on in memory without it. */
+type DatabaseOptions = {
+  name: string;
+  stores: readonly CacheStoreName[];
+  memoryFallback: boolean;
+};
+
+const THREADS: DatabaseOptions = { name: THREAD_CACHE_DB, stores: STORES, memoryFallback: true };
+/** Images held in memory are the session cache's (`blobCache.ts`), never this one's too. */
+export const IMAGES: DatabaseOptions = {
+  name: IMAGE_CACHE_DB,
+  stores: IMAGE_STORES,
+  memoryFallback: false,
+};
 
 /** Whether a storage call failed because its connection is closed. */
 function isClosedConnection(error: unknown): boolean {
@@ -85,6 +106,7 @@ function isClosedConnection(error: unknown): boolean {
  */
 export function indexedDbBackend(
   factory: IDBFactory | undefined = typeof indexedDB === "undefined" ? undefined : indexedDB,
+  { name, stores, memoryFallback }: DatabaseOptions = THREADS,
 ): CacheBackend | null {
   if (!factory) return null;
   let opening: Promise<IDBDatabase> | null = null;
@@ -94,10 +116,10 @@ export function indexedDbBackend(
     if (opening) return opening;
     const attempt: Promise<IDBDatabase> = new Promise<IDBDatabase>((resolve, reject) => {
       try {
-        const request = factory.open(THREAD_CACHE_DB, DB_VERSION);
+        const request = factory.open(name, DB_VERSION);
         request.onupgradeneeded = () => {
           const db = request.result;
-          for (const store of STORES) {
+          for (const store of stores) {
             if (!db.objectStoreNames.contains(store)) {
               db.createObjectStore(store, { keyPath: "key" });
             }
@@ -168,7 +190,8 @@ export function indexedDbBackend(
       let reopened: IDBDatabase;
       try {
         reopened = await database();
-      } catch {
+      } catch (openError) {
+        if (!memoryFallback) throw openError;
         // IndexedDB will not open again: the rest of this page keeps rows in memory.
         fallback ??= memoryBackend();
         return inMemory(fallback);
@@ -178,7 +201,7 @@ export function indexedDbBackend(
       } catch (retryError) {
         // Any other failure (a full quota, an abort) is this one request's,
         // reported as before; only a connection closed again gives up on it.
-        if (!isClosedConnection(retryError)) throw retryError;
+        if (!isClosedConnection(retryError) || !memoryFallback) throw retryError;
         fallback ??= memoryBackend();
         return inMemory(fallback);
       }

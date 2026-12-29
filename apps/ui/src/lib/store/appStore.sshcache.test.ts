@@ -384,6 +384,21 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
     expect(shown("one")).toBe("Saved on one");
   });
 
+  it("keeps chat images only for a computer whose threads are saved here (ADR-297)", async () => {
+    const { savedImageHost } = await import("./cache/instance");
+    expect(savedImageHost(clientNamed("laptop"))).toBe("journal:jrn_laptop");
+    // Added over SSH, and this device's own daemon.
+    expect(savedImageHost(clientNamed("box"))).toBeNull();
+    expect(savedImageHost(clientNamed("local"))).toBeNull();
+    // In front as in the background.
+    store.focusMachine(LAPTOP);
+    expect(savedImageHost(clientNamed("laptop"))).toBe("journal:jrn_laptop");
+    store.focusMachine(BOX);
+    expect(savedImageHost(clientNamed("box"))).toBeNull();
+    // Another client of nobody's.
+    expect(savedImageHost({})).toBeNull();
+  });
+
   it("writes every computer at once when the page is hidden, and nothing after a sign-out", async () => {
     await vi.waitFor(async () =>
       expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),

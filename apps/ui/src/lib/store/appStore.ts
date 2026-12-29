@@ -135,6 +135,7 @@ import {
   replaceSavedThreads,
   savedThreads,
   savedThreadsEpoch,
+  setImageHost,
 } from "./cache/instance";
 import { hostKeyFor, type SavedLog, type ThreadCache } from "./cache/threadCache";
 import { type HeldStatus, readAllHeldReplies, removeHeldReply, saveHeldReply } from "./heldReplies";
@@ -3806,6 +3807,26 @@ export async function forgetSavedThreadsOf(key: MachineKey): Promise<void> {
   const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
   if (hostKey !== null) await cache.clearHost(hostKey).catch(() => undefined);
 }
+
+/**
+ * The saved host a client's chat images are kept under (ADR-297): the journal
+ * its threads are saved by, known from its hello or, before one, from the saved
+ * list on screen. None for a computer added over SSH, for the demo, and for
+ * this device's own daemon, whose files are already here.
+ */
+function imageHostOf(app: object): string | null {
+  const key = clientKeys.get(app as ReinClient);
+  if (key === undefined || !cacheFor(key) || cacheTargetFor(key) === null) return null;
+  if (app === client) return liveHostKey ?? viewHostKey;
+  const entry = background.get(key);
+  if (entry?.client !== app) return null;
+  const info = entry.ready;
+  return info
+    ? hostKeyFor(info.journalId ?? null, info.daemonMachineId)
+    : (getState().elsewhere[key]?.savedData?.hostKey ?? null);
+}
+
+setImageHost(imageHostOf);
 
 /** Where a computer's threads are saved on this device (ADR-094). */
 function cacheTargetFor(key: MachineKey): string | null {

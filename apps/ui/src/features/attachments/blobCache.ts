@@ -10,12 +10,22 @@
  * bytes against a budget: the least recently used entries go first. Two
  * viewers asking for the same entry at once share one download, which stops
  * once nobody waits for it any more.
+ *
+ * Images of a computer whose threads this device saves are kept on the device
+ * too (ADR-297, `lib/store/cache/imageCache.ts`), so one is not downloaded
+ * again after a restart and draws without a connection.
  */
 
 import type { AttachmentId } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { i18n } from "@/lib/i18n";
 import { MEMORY_PRESSURE_EVENT } from "@/lib/platform/memoryPressure";
+import {
+  loadSavedImage,
+  savedImageHost,
+  savedThreadsEpoch,
+  saveImage,
+} from "@/lib/store/cache/instance";
 
 import { downloadBlob } from "./download";
 
@@ -44,14 +54,21 @@ const flights = new Map<string, Flight>();
 const clientNumbers = new WeakMap<ReinClient, number>();
 let nextClientNumber = 0;
 
+/**
+ * An entry's key: by its computer where that is known, so a rebuilt client (a
+ * computer switched, a pairing renewed) finds what the last one downloaded.
+ */
 function cacheKey(client: ReinClient, id: AttachmentId, thumbnail: boolean): string {
+  const variant = `${id}:${thumbnail ? "t" : "f"}`;
+  const host = savedImageHost(client);
+  if (host !== null) return `${host}:${variant}`;
   let number = clientNumbers.get(client);
   if (number === undefined) {
     nextClientNumber += 1;
     number = nextClientNumber;
     clientNumbers.set(client, number);
   }
-  return `${number}:${id}:${thumbnail ? "t" : "f"}`;
+  return `${number}:${variant}`;
 }
 
 function keep(key: string, blob: Blob): void {
@@ -86,6 +103,33 @@ export function peekBlob(
   return blob;
 }
 
+/** How long the device's copy may take before the download starts anyway. */
+const SAVED_IMAGE_WAIT_MS = 500;
+
+/** The entry's bytes: this device's copy, else downloaded, and then kept here. */
+async function readBlob(
+  client: ReinClient,
+  id: AttachmentId,
+  thumbnail: boolean,
+  hostKey: string,
+  signal: AbortSignal,
+): Promise<Blob> {
+  const image = { hostKey, id, thumbnail };
+  // Taken before the download: a sign-out during it stores nothing.
+  const epoch = savedThreadsEpoch();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), SAVED_IMAGE_WAIT_MS);
+  });
+  const saved = await Promise.race([loadSavedImage(image), late]);
+  clearTimeout(timer);
+  if (signal.aborted) throw aborted();
+  if (saved) return new Blob([new Uint8Array(saved.bytes).buffer], { type: saved.mime });
+  const { bytes, mime } = await downloadBlob(client, id, { thumbnail, signal });
+  if (mime.startsWith("image/")) void saveImage(image, { bytes, mime }, epoch);
+  return new Blob([new Uint8Array(bytes).buffer], { type: mime });
+}
+
 function aborted(): Error {
   return Object.assign(new Error(i18n.t("thread:attachments.cancelled")), { name: "AbortError" });
 }
@@ -109,9 +153,15 @@ export function cachedBlob(
   let flight = flights.get(key);
   if (!flight) {
     const controller = new AbortController();
-    const promise = downloadBlob(client, id, { thumbnail, signal: controller.signal })
-      .then((download) => {
-        const blob = new Blob([new Uint8Array(download.bytes).buffer], { type: download.mime });
+    const hostKey = savedImageHost(client);
+    const reading =
+      hostKey !== null
+        ? readBlob(client, id, thumbnail, hostKey, controller.signal)
+        : downloadBlob(client, id, { thumbnail, signal: controller.signal }).then(
+            ({ bytes, mime }) => new Blob([new Uint8Array(bytes).buffer], { type: mime }),
+          );
+    const promise = reading
+      .then((blob) => {
         keep(key, blob);
         return blob;
       })

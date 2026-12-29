@@ -421,6 +421,11 @@ function newestThreads(threads: ThreadSummary[], limit: number): ThreadSummary[]
 export class ThreadCache {
   /** Writes run one at a time, so an eviction never races the save it follows. */
   private queue: Promise<unknown> = Promise.resolve();
+  /**
+   * Told each host whose saved threads go, however they go, so what is kept
+   * beside them goes too (`imageCache.ts`).
+   */
+  onHostGone: ((hostKey: string) => Promise<void>) | null = null;
 
   constructor(
     private readonly backend: CacheBackend,
@@ -630,11 +635,19 @@ export class ThreadCache {
     return built;
   }
 
+  /** The hosts with something saved. */
+  hostKeys(): Promise<string[]> {
+    return this.serial(async () =>
+      (await this.backend.getAll<HostRow>("hosts")).map((row) => row.key),
+    );
+  }
+
   /** Forgets one host and every target that points at it. */
   clearHost(hostKey: string): Promise<void> {
     return this.serial(async () => {
       const row = await this.backend.get<HostRow>("hosts", hostKey);
       if (row) await this.dropHost(row);
+      else await this.onHostGone?.(hostKey);
       await this.dropTargets((pointer) => pointer.hostKey === hostKey);
     });
   }
@@ -699,6 +712,7 @@ export class ThreadCache {
   }
 
   private async dropHost(row: HostRow): Promise<void> {
+    await this.onHostGone?.(row.key);
     for (const threadId of Object.keys(row.logs)) {
       await this.backend.delete("logs", logKey(row.key, threadId));
     }

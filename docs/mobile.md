@@ -101,6 +101,12 @@ the 50 most recently opened threads per computer, 2 MB each and 50 MB in all, an
 (ADR-094). Computers behind the one in front are saved too, by the same rules: at most every 30 s while
 something changes on them, and at once when the app is hidden or closed.
 
+The images looked at in those threads are kept beside them (`lib/store/cache/imageCache.ts`, ADR-297), by
+content address, so they draw after a restart and offline: 64 MB on a phone, 128 MB elsewhere, 8 MB each,
+full images dropped before thumbnails and the least recently used first. They go in every way the saved
+threads go, and a download that a sign-out overtakes stores nothing. Nothing is kept for a computer added
+over SSH, for the device's own daemon or in the demo.
+
 Opening a thread asks the computer for it at once, at the same time as the saved copy is looked
 up, and asks for the transcript only: the copies of the thread's summary that make up most of a
 long history are left out (`skip_summaries`, ADR-101). Pressing a thread in the list starts that
