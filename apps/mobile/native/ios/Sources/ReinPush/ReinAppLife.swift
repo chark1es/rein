@@ -30,6 +30,7 @@ final class ReinAppLife {
   /// A handoff reports several paths in a row; the page hears of the last.
   private static let networkSettles: TimeInterval = 0.5
 
+  private weak var launchCover: UIView?
   private weak var webView: WKWebView?
   private var observers: [NSObjectProtocol] = []
   private var shortTrip: UIBackgroundTaskIdentifier = .invalid
@@ -46,6 +47,7 @@ final class ReinAppLife {
     DispatchQueue.main.async {
       self.webView = webView
       guard self.observers.isEmpty else { return }
+      self.coverLaunch(webView)
       let center = NotificationCenter.default
       self.observers = [
         center.addObserver(
@@ -71,6 +73,31 @@ final class ReinAppLife {
       }
       self.pathMonitor.start(queue: .main)
     }
+  }
+
+  /// Use the launch screen's dynamic colour until WebKit has its own page.
+  /// Never wait on the page to release a failed or stalled start.
+  private func coverLaunch(_ view: WKWebView) {
+    let ground = UIColor(named: "ReinGround") ?? .systemBackground
+    view.window?.backgroundColor = ground
+    view.superview?.backgroundColor = ground
+    view.backgroundColor = ground
+    view.underPageBackgroundColor = ground
+    view.scrollView.backgroundColor = ground
+    let cover = UIView(frame: view.bounds)
+    cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    cover.backgroundColor = ground
+    cover.isUserInteractionEnabled = false
+    view.addSubview(cover)
+    launchCover = cover
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+      self?.uiDrawn()
+    }
+  }
+
+  func uiDrawn() {
+    launchCover?.removeFromSuperview()
+    launchCover = nil
   }
 
   private func networkPath(_ path: NWPath) {

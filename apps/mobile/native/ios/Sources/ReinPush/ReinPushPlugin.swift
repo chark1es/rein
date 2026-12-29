@@ -26,6 +26,13 @@ class ReinPushPlugin: Plugin {
     ReinAppLife.shared.attach(webView: webview)
   }
 
+  @objc public func uiDrawn(_ invoke: Invoke) {
+    DispatchQueue.main.async {
+      ReinAppLife.shared.uiDrawn()
+      invoke.resolve()
+    }
+  }
+
   @objc public func pushStatus(_ invoke: Invoke) {
     ReinPushCenter.shared.status { payload in
       invoke.resolve(payload)

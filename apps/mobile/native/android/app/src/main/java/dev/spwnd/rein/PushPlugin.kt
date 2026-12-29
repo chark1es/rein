@@ -93,6 +93,14 @@ class PushPlugin(private val activity: android.app.Activity) : Plugin(activity) 
   }
 
   @Command
+  fun uiDrawn(invoke: Invoke) {
+    activity.runOnUiThread {
+      (activity as? MainActivity)?.uiDrawn()
+      invoke.resolve()
+    }
+  }
+
+  @Command
   fun pushStatus(invoke: Invoke) {
     AlertChannel.ensure(activity)
     val result = JSObject()
