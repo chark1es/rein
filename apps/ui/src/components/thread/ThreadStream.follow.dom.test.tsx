@@ -244,6 +244,30 @@ describe("ThreadStream leaves the end on the reader's intent", () => {
     expect(virtual.scrollToEnd).toHaveBeenCalledTimes(1);
   });
 
+  it("leaves on a slow drag too, a pixel at a time", () => {
+    const { scroller, rerender } = mount();
+    vi.spyOn(performance, "now").mockReturnValue(performance.now());
+    rerender(stream("Hello, and more"));
+    runFrames();
+    for (let top = 4_499; top >= 4_485; top -= 1) {
+      layout(scroller, { top });
+      fireEvent.scroll(scroller);
+    }
+    expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+  });
+
+  it("goes on following when content shrank and grew again under it", () => {
+    const { scroller, rerender } = mount();
+    vi.spyOn(performance, "now").mockReturnValue(performance.now());
+    rerender(stream("Hello, and more"));
+    runFrames();
+    layout(scroller, { top: 3_500, height: 4_000 });
+    fireEvent.scroll(scroller);
+    layout(scroller, { top: 3_500, height: 5_400 });
+    fireEvent.scroll(scroller);
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+  });
+
   it("does not take a scroller inside the thread for its own scroll", () => {
     const { scroller, column } = mount();
     const well = document.createElement("div");

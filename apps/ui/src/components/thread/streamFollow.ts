@@ -298,12 +298,16 @@ export class StreamFollow {
     if (!element) return;
     const top = element.scrollTop;
     const end = element.scrollHeight - element.clientHeight;
+    // The end moved up past the last pin (content that shrank): where that pin
+    // left the scroller says nothing any more.
+    if (this.pinned && end < this.pinned.top - 1) this.pinned = null;
     if (end - top <= AT_END_PX) this.set(true);
     // An upward scroll the stream did not make (a scrollbar drag, focus
-    // moving to an earlier row, assistive technology) is the reader's.
+    // moving to an earlier row, assistive technology) is the reader's. A slow
+    // drag moves a pixel at a time, so its place counts and not its step.
     else if (
-      top < this.lastTop - 1 &&
-      (this.now() >= this.settleUntil || this.abovePin(top, end))
+      (top < this.lastTop - 1 && this.now() >= this.settleUntil) ||
+      (this.following && this.abovePin(top, end))
     ) {
       this.release({ cancel: true });
     }
