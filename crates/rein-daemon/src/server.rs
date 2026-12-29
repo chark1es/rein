@@ -8398,6 +8398,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_folder_read_cannot_pass_the_creation_it_is_about_to_show() {
+        let (_data, state, _thread_id) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 4);
+        let root = tempfile::tempdir().unwrap();
+        let workspace = state
+            .fs
+            .allow_root(root.path())
+            .unwrap()
+            .display()
+            .to_string();
+        let host = rein_protocol::HostId::new("host_replay_test");
+        let (gate, wait) = oneshot::channel();
+        connection.reads.files = Some(wait);
+        let save = ClientRequest::FsWrite {
+            host: host.clone(),
+            workspace: workspace.clone(),
+            path: "added.txt".into(),
+            content: "new".into(),
+            revert: None,
+            base_etag: None,
+        };
+        let list = ClientRequest::FsList {
+            host,
+            workspace,
+            path: String::new(),
+            listing_id: Some("fresh".into()),
+        };
+        for (id, body) in [(1, save), (2, list)] {
+            let request = serde_json::to_string(&ClientFrame { id, body }).unwrap();
+            assert!(connection.handle_text(&request).await.is_none());
+        }
+        drop(gate);
+        for expected in [1, 2] {
+            let Some(Outbound::Reply { text, .. }) = within("reply", rx.recv()).await else {
+                panic!("missing reply")
+            };
+            let ServerFrame::Response {
+                id,
+                result: Ok(body),
+            } = serde_json::from_str(&text).unwrap()
+            else {
+                panic!("{text}")
+            };
+            assert_eq!(id, expected);
+            if id == 2 {
+                let ResponseBody::FsListing { listing } = body else {
+                    panic!("{text}")
+                };
+                assert!(
+                    listing
+                        .entries
+                        .iter()
+                        .any(|entry| entry.name == "added.txt")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_full_read_queue_refuses_more_work_without_holding_stop() {
         let (_data, state, thread_id) = replay_fixture().await;
         let (mut connection, mut rx) = replay_connection(&state, 4);

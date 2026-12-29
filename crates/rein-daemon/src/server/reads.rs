@@ -163,8 +163,9 @@ impl<'a> Job<'a> {
 }
 
 // File names can alias each other through symlinks, moves and directory
-// operations. Chain these in arrival order, with an independent chain for
-// older pages. Never wait for a permit on the interactive lane.
+// operations. Enter the file lock in arrival order so reads can overlap
+// each other but never cross a write. Older pages have an independent
+// chain. Never wait for a permit on the interactive lane.
 type Tail = Option<oneshot::Receiver<()>>;
 
 fn append(tail: &mut Tail) -> (Tail, Option<oneshot::Sender<()>>) {
@@ -176,6 +177,7 @@ const BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) struct Work {
     pub(super) files: Tail,
+    access: Arc<tokio::sync::RwLock<()>>,
     pub(super) pages: Tail,
     slots: Arc<Semaphore>,
     requests: Arc<Semaphore>,
@@ -188,6 +190,7 @@ impl Default for Work {
     fn default() -> Self {
         Self {
             files: None,
+            access: Default::default(),
             pages: None,
             slots: Arc::new(Semaphore::new(32)),
             requests: Arc::new(Semaphore::new(BYTES)),
@@ -235,11 +238,12 @@ impl Connection {
         else {
             return Some(busy(id));
         };
-        let (previous, done) = match kind {
-            Kind::Read | Kind::Write => append(&mut work.files),
+        let (previous, mut done) = match kind {
+            Kind::Read | Kind::Write | Kind::Review | Kind::Listing => append(&mut work.files),
             Kind::History => append(&mut work.pages),
             _ => (None, None),
         };
+        let access = work.access.clone();
         let mut cancel = work.generation.subscribe();
         let reviews = work.reviews.clone();
         let replies = work.replies.clone();
@@ -255,6 +259,24 @@ impl Connection {
             if let Some(previous) = previous {
                 let _ = previous.await;
             }
+            // Hand the next request its turn only once this one owns
+            // the lock. Keep the lock until its reply has been enqueued.
+            // Holding it across an accepted save also protects a reader
+            // on a replacement engine while the save finishes.
+            let write = matches!(kind, Kind::Write);
+            let exclusive = if write {
+                Some(access.write().await)
+            } else {
+                None
+            };
+            let shared = if matches!(kind, Kind::Read | Kind::Review | Kind::Listing) {
+                Some(access.read().await)
+            } else {
+                None
+            };
+            if exclusive.is_some() || shared.is_some() {
+                drop(done.take());
+            }
             let generation = cancel.clone();
             let current = || {
                 matches!(generation.has_changed(), Ok(false))
@@ -264,7 +286,6 @@ impl Connection {
                         .as_ref()
                         .is_none_or(|sender| sender.check_engine().is_ok())
             };
-            let write = matches!(kind, Kind::Write);
             // Accepted saves still finish and are audited if the socket goes away.
             let mut pending = None;
             let execute = async {
@@ -384,7 +405,7 @@ impl Connection {
                 _ = cancel.changed() => return,
                 _ = tx.tx.send(reply) => {}
             }
-            drop(done);
+            drop((exclusive, shared, done));
             // Hold the charge through the actual write, including a
             // fragmented reply. A replacement drops the old writer.
             tokio::select! {
