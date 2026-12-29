@@ -93,8 +93,7 @@ pub(crate) async fn refresh(
     // Taken before asking, so an answer that began before the name last
     // changed here is not taken as a rename (ADR-141).
     let names_at = names.generation();
-    let me = client.me().await?;
-    let machines = client.machines().await?;
+    let (machines, keys) = client.peer_machines().await?;
     let own = client.machine_id();
     if let Some(mine) = own
         .as_deref()
@@ -108,7 +107,27 @@ pub(crate) async fn refresh(
         // now, and one made here is pushed (ADR-141).
         names.relay_name_read(&mine.name, names_at);
     }
-    Ok(peers_from(&me, &machines, own.as_deref()))
+    Ok(peers_with_keys(&keys, &machines, own.as_deref()))
+}
+
+/// Machine id to approved daemon device id and pinned public key.
+pub(super) type PeerKeys = std::collections::HashMap<String, (String, String)>;
+
+pub(super) fn legacy_keys(me: &rein_protocol::ConnectMeResponse) -> PeerKeys {
+    me.devices
+        .iter()
+        .filter(|device| {
+            device.kind == ConnectDeviceKind::Daemon
+                && device.revoked_at.is_none()
+                && !me.pending_approval.contains(&device.id)
+        })
+        .filter_map(|device| {
+            Some((
+                device.machine_id.clone()?,
+                (device.id.clone(), device.noise_static_public_key.clone()?),
+            ))
+        })
+        .collect()
 }
 
 /// Maps connect's device and machine lists onto the peer directory.
@@ -119,8 +138,8 @@ pub(crate) async fn refresh(
 /// out of the address list: the daemon opens relay sessions through its own
 /// authenticated socket, so it needs the connect base URL, not a `ws://`
 /// candidate.
-fn peers_from(
-    me: &rein_protocol::ConnectMeResponse,
+fn peers_with_keys(
+    keys: &PeerKeys,
     machines: &[rein_protocol::MachineSummary],
     own: Option<&str>,
 ) -> Vec<Peer> {
@@ -133,33 +152,24 @@ fn peers_from(
         return Vec::new();
     }
     let mut peers = Vec::new();
-    for device in &me.devices {
-        // A computer nobody approved yet is no peer (ADR-121).
-        if device.kind != ConnectDeviceKind::Daemon
-            || device.revoked_at.is_some()
-            || me.pending_approval.contains(&device.id)
+    for machine in machines {
+        if own == Some(machine.id.as_str()) || !machine.main_host_enabled() {
+            continue;
+        }
+        let Some((device, encoded)) = keys.get(&machine.id) else {
+            continue;
+        };
+        if machine
+            .daemon_device_id
+            .as_ref()
+            .is_some_and(|id| id != device)
         {
+            // A replacement between the two legacy reads.
             continue;
         }
-        let Some(machine_id) = device.machine_id.clone() else {
+        let Some(key) = decode_key(encoded) else {
             continue;
         };
-        if own == Some(machine_id.as_str()) {
-            continue;
-        }
-        let Some(key) = device
-            .noise_static_public_key
-            .as_deref()
-            .and_then(decode_key)
-        else {
-            continue;
-        };
-        let Some(machine) = machines.iter().find(|machine| machine.id == machine_id) else {
-            continue;
-        };
-        if !machine.main_host_enabled() {
-            continue;
-        }
         let relay = machine
             .addresses
             .iter()
@@ -174,9 +184,9 @@ fn peers_from(
                 .filter(|address| !address.starts_with("relay:"))
                 .cloned()
                 .collect(),
-            machine_id: Some(machine_id),
+            machine_id: Some(machine.id.clone()),
             relay,
-            device_id: Some(device.id.clone()),
+            device_id: Some(device.clone()),
             online: machine.online,
         });
     }
@@ -204,6 +214,14 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use rein_protocol::{ConnectDevice, ConnectMeResponse, ConnectUser};
+
+    fn peers_from(
+        me: &ConnectMeResponse,
+        machines: &[MachineSummary],
+        own: Option<&str>,
+    ) -> Vec<Peer> {
+        peers_with_keys(&legacy_keys(me), machines, own)
+    }
 
     fn device(
         id: &str,

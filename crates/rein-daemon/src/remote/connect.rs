@@ -1313,6 +1313,42 @@ impl ConnectClient {
         Ok(lenient_machines(machines))
     }
 
+    /// Old relays ignore the query and return the ordinary machine array.
+    /// Reuse it, fetching just the missing device keys from /me.
+    pub(super) async fn peer_machines(
+        &self,
+    ) -> Result<(Vec<rein_protocol::MachineSummary>, super::peers::PeerKeys)> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Listing {
+            Scoped {
+                machines: Vec<serde_json::Value>,
+                keys: std::collections::HashMap<String, String>,
+            },
+            Legacy(Vec<serde_json::Value>),
+        }
+        let listing = self
+            .authorized_json(Method::GET, "/v1/machines?peers=true", None::<&()>)
+            .await?;
+        match listing {
+            Listing::Scoped { machines, keys } => {
+                let machines = lenient_machines(machines);
+                let by_machine = machines
+                    .iter()
+                    .filter_map(|machine| {
+                        let id = machine.daemon_device_id.as_ref()?;
+                        Some((machine.id.clone(), (id.clone(), keys.get(id)?.clone())))
+                    })
+                    .collect();
+                Ok((machines, by_machine))
+            }
+            Listing::Legacy(machines) => Ok((
+                lenient_machines(machines),
+                super::peers::legacy_keys(&self.me().await?),
+            )),
+        }
+    }
+
     /// Builds the authenticated `/relay` WebSocket URL for a client that
     /// reads only JSON frames.
     ///
@@ -1585,7 +1621,9 @@ impl ConnectClient {
         headers: &[(&'static str, String)],
         access_token: &str,
     ) -> Result<reqwest::Response> {
-        let (proof, timestamp, nonce) = self.proof_headers(&method, path);
+        // As on the relay, the proof covers the URI path without its query.
+        let signed_path = path.split_once('?').map_or(path, |(path, _)| path);
+        let (proof, timestamp, nonce) = self.proof_headers(&method, signed_path);
         let mut request = self
             .http
             .request(method, format!("{base}{path}"))
@@ -2293,6 +2331,38 @@ mod tests {
             ConnectClient::new(dir.path(), identity.clone(), ProofKey::ephemeral(identity))
                 .unwrap();
         (dir, client)
+    }
+
+    #[tokio::test]
+    async fn discovery_uses_one_request_or_reuses_the_old_relays_machine_list() {
+        use axum::{Json, Router, routing::get};
+        use serde_json::json;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        for legacy in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let router = Router::new().route("/v1/machines", get(move |uri: axum::http::Uri| async move {
+                assert_eq!(uri.query(), Some("peers=true"));
+                let machines = json!([{"id":"m", "name":"renamed","online":true,"hosts":[],"daemon_device_id":"d"}]);
+                Json(if legacy { machines } else { json!({"machines":machines,"keys":{"d":"key"}}) })
+            })).route("/v1/me", get(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                async {
+                    Json(json!({"user":{"id":"u"},"devices":[{
+                        "id":"d","name":"daemon","kind":"daemon","machine_id":"m",
+                        "noise_static_public_key":"key","proof_public_key":"proof","created_at":Utc::now()
+                    }]}))
+                }
+            }));
+            let (_dir, client) = client_of(router).await;
+            let (machines, keys) = client.peer_machines().await.unwrap();
+            assert_eq!(machines[0].name, "renamed");
+            assert_eq!(keys["m"], ("d".into(), "key".into()));
+            assert_eq!(calls.load(Ordering::Relaxed), usize::from(legacy));
+        }
     }
 
     // ADR-135 round 3: right before a push the daemon reads the switch and

@@ -39,8 +39,9 @@ use tokio::sync::{Notify, RwLock, mpsc, oneshot, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::api::{AppState, Authed, ClientIp};
+use crate::api::{AppState, ClientIp};
 use crate::error::{AppError, Result};
+use crate::store::Authenticated;
 
 pub mod activity;
 pub mod credentials;
@@ -2046,12 +2047,10 @@ async fn upgrade_inner(
         .ok_or_else(|| AppError::unauthorized("proof_required", "the relay needs a proof nonce"))?;
 
     let claims = crate::jwt::verify_access_token(&state.keystore, &token, Utc::now())?;
-    let crate::store::Authenticated {
-        user,
-        device,
-        session,
-        approval,
-    } = state.store.authenticate(&claims).await?;
+    // Opens check their own machine's permissions. The union of all
+    // pairing scopes has no bearing on a socket upgrade.
+    let authed = state.store.authenticate(&claims).await?;
+    let device = &authed.device;
     let public_key = crate::crypto::b64(&device.proof_public_key);
     crate::dpop::verify_proof(
         &crate::dpop::Proof {
@@ -2068,7 +2067,7 @@ async fn upgrade_inner(
     // A device waiting for approval (ADR-121) reaches no computer. Checked
     // before its proof is remembered, so it takes no room in the replay
     // cache (ADR-218).
-    if approval.is_some() {
+    if authed.approval.is_some() {
         return Err(crate::api::approval_pending_error());
     }
     if !state.replay.first_use(
@@ -2082,15 +2081,6 @@ async fn upgrade_inner(
             "this proof was already used",
         ));
     }
-    let scopes = state.store.device_scopes(device.id).await?;
-    let authed = Authed {
-        claims,
-        user,
-        device,
-        session,
-        scopes,
-        approval: None,
-    };
     // A current daemon promises a hello on this socket. The marker is part of
     // the connection, so a build that predates hellos (no marker) keeps the
     // legacy upload path while a current one can never be mistaken for it.
@@ -2510,7 +2500,7 @@ async fn serve_peer<Si, St, E>(
     state: AppState,
     sink: Si,
     stream: St,
-    authed: Authed,
+    authed: Authenticated,
     announces_hello: bool,
     binary_data: bool,
     liveness: Liveness,
@@ -3001,7 +2991,7 @@ enum Begun {
 }
 
 impl SocketWork {
-    fn new(authed: &Authed, log_tx: mpsc::Sender<RelayLogOp>) -> Self {
+    fn new(authed: &Authenticated, log_tx: mpsc::Sender<RelayLogOp>) -> Self {
         let activity_key = (authed.device.kind == "daemon").then(|| {
             authed
                 .device
@@ -3273,7 +3263,7 @@ async fn route_or_answer(state: &AppState, connection: Uuid, frame: RelayFrame) 
 /// fails that relay path at once instead of waiting out its open timeout.
 async fn handle_text(
     state: &AppState,
-    authed: &Authed,
+    authed: &Authenticated,
     connection: Uuid,
     work: &mut SocketWork,
     text: &str,
@@ -3298,7 +3288,7 @@ async fn handle_text(
 /// anything else in binary is told so, unechoed.
 async fn handle_binary(
     state: &AppState,
-    authed: &Authed,
+    authed: &Authenticated,
     connection: Uuid,
     work: &mut SocketWork,
     bytes: &[u8],
@@ -3316,7 +3306,7 @@ async fn handle_binary(
 
 async fn handle_frame(
     state: &AppState,
-    authed: &Authed,
+    authed: &Authenticated,
     connection: Uuid,
     work: &mut SocketWork,
     frame: RelayFrame,
@@ -3393,7 +3383,7 @@ fn activity_payload(
 
 async fn dispatch(
     state: &AppState,
-    authed: &Authed,
+    authed: &Authenticated,
     frame: RelayFrame,
     connection: Uuid,
     work: &mut SocketWork,
@@ -3779,7 +3769,6 @@ mod tests {
     use crate::config::Config;
     use crate::crypto::{Envelope, Keystore, b64, random_bytes};
     use crate::dpop::ReplayCache;
-    use crate::jwt::AccessClaims;
     use crate::oidc::OidcRegistry;
     use crate::push::FcmClient;
     use crate::rate_limit::RateLimiter;
@@ -3907,7 +3896,7 @@ mod tests {
         }
     }
 
-    fn authed(kind: &str) -> Authed {
+    fn authed(kind: &str) -> Authenticated {
         let user = UserRow {
             id: Uuid::now_v7(),
             email: None,
@@ -3947,25 +3936,10 @@ mod tests {
             revoked_at: None,
             revoke_reason: None,
         };
-        let claims = AccessClaims {
-            iss: "rein-connect".to_string(),
-            sub: user.id.to_string(),
-            aud: "rein".to_string(),
-            iat: Utc::now().timestamp(),
-            exp: Utc::now().timestamp() + 60,
-            jti: Uuid::now_v7().to_string(),
-            device_id: device.id.to_string(),
-            session_id: session.id.to_string(),
-            family_id: session.family_id.to_string(),
-            typ: "access".to_string(),
-            scp: Vec::new(),
-        };
-        Authed {
-            claims,
+        Authenticated {
             user,
             device,
             session,
-            scopes: Vec::new(),
             approval: None,
         }
     }
@@ -5251,7 +5225,7 @@ mod tests {
 
     fn spawn_peer(
         state: &AppState,
-        authed: Authed,
+        authed: Authenticated,
     ) -> (FakeSocket, tokio::task::JoinHandle<SocketEnd>) {
         spawn_peer_framed(state, authed, false)
     }
@@ -5259,7 +5233,7 @@ mod tests {
     /// [`spawn_peer`] for a socket that asked for binary data frames or not.
     fn spawn_peer_framed(
         state: &AppState,
-        authed: Authed,
+        authed: Authenticated,
         binary_data: bool,
     ) -> (FakeSocket, tokio::task::JoinHandle<SocketEnd>) {
         let (inbound, stream) = futures::channel::mpsc::unbounded();
@@ -5976,7 +5950,7 @@ mod tests {
     /// Feeds one frame to `handle_text` as the socket's read loop would.
     async fn feed(
         state: &AppState,
-        authed: &Authed,
+        authed: &Authenticated,
         connection: Uuid,
         work: &mut SocketWork,
         frame: RelayFrame,

@@ -3520,6 +3520,64 @@ impl Store {
         Ok(out)
     }
 
+    /// One statement keeps a daemon's identity, key, switches and addresses
+    /// together even during a replacement. Aggregate each child list separately
+    /// so addresses never multiply host rows.
+    pub(crate) async fn peer_machines(
+        &self,
+        user_id: Uuid,
+        online: &std::collections::HashMap<Uuid, DateTime<Utc>>,
+    ) -> Result<(Vec<MachineSummary>, std::collections::HashMap<Uuid, String>)> {
+        #[derive(FromRow)]
+        struct PeerRow {
+            id: Uuid,
+            name: String,
+            device_id: Uuid,
+            noise_static_public_key: Option<Vec<u8>>,
+            hosts: sqlx::types::Json<Vec<MachineHost>>,
+            addresses: Vec<String>,
+        }
+        let rows = sqlx::query_as::<_, PeerRow>(
+            "SELECT m.id, m.name, d.id AS device_id, d.noise_static_public_key,
+                COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                    'id', h.id, 'name', h.name, 'kind', h.kind, 'distro', h.distro,
+                    'enabled', COALESCE(s.enabled, TRUE)) ORDER BY h.ordinal, h.created_at, h.id)
+                    FROM machine_hosts h LEFT JOIN machine_host_settings s
+                      ON s.machine_id = h.machine_id AND s.name = h.name
+                    WHERE h.machine_id = m.id), '[]'::jsonb) AS hosts,
+                ARRAY(SELECT address FROM machine_addresses WHERE machine_id = m.id
+                      ORDER BY ordinal, address) AS addresses
+             FROM machines m JOIN devices d ON d.id = m.daemon_device_id
+             WHERE m.user_id = $1 AND d.user_id = $1 AND d.machine_id = m.id
+               AND d.kind = 'daemon' AND d.revoked_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM device_approvals a WHERE a.device_id = d.id)
+             ORDER BY m.created_at",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut machines = Vec::with_capacity(rows.len());
+        let mut keys = std::collections::HashMap::new();
+        for row in rows {
+            if let Some(key) = row.noise_static_public_key {
+                keys.insert(row.device_id, b64(&key));
+            }
+            machines.push(MachineSummary {
+                id: row.id.to_string(),
+                name: row.name,
+                online: online.contains_key(&row.id),
+                last_seen: None,
+                last_seen_at: None,
+                online_since: None,
+                daemon_device_id: Some(row.device_id.to_string()),
+                hosts: row.hosts.0,
+                addresses: row.addresses,
+                account_trusted: false,
+            });
+        }
+        Ok((machines, keys))
+    }
+
     /// Advertised connection candidates for a machine, preferred first.
     pub async fn addresses(&self, machine_id: Uuid) -> Result<Vec<String>> {
         Ok(sqlx::query_scalar::<_, String>(

@@ -1465,6 +1465,76 @@ fn limits_snapshot(identity: &str, used: f64) -> serde_json::Value {
 
 #[tokio::test]
 #[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn peer_discovery_is_daemon_only_and_omits_unapproved_or_revoked_keys() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let one = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("one"), &subject).await;
+    let two = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("two"), &subject).await;
+    let app = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let machine = two.device.machine_id.unwrap();
+    report_hosts(
+        &state,
+        &two,
+        serde_json::json!([{"name":"two","kind":"host"}]),
+    )
+    .await;
+    state
+        .store
+        .replace_addresses(machine, &["relay:example".into(), "10.0.0.1".into()])
+        .await
+        .unwrap();
+    let discover =
+        |actor: &Actor| request(Method::GET, "/v1/machines?peers=true", Some(actor), None);
+    assert_eq!(send(&state, discover(&app)).await.0, StatusCode::FORBIDDEN);
+    let (status, answer) = send(&state, discover(&one)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["keys"].as_object().unwrap().len(), 2);
+    assert_eq!(
+        answer["keys"][two.device.id.to_string()],
+        b64(two.device.noise_static_public_key.as_ref().unwrap())
+    );
+    let peer = answer["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == machine.to_string())
+        .unwrap();
+    assert_eq!(peer["hosts"][0]["enabled"], true);
+    assert_eq!(
+        peer["addresses"],
+        serde_json::json!(["relay:example", "10.0.0.1"])
+    );
+    assert!(answer.get("devices").is_none());
+    sqlx::query(
+        "INSERT INTO device_approvals (device_id, user_id, code, expires_at)
+                 VALUES ($1, $2, '123456', now() + interval '10 minutes')",
+    )
+    .bind(two.device.id)
+    .bind(one.user.id)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(send(&state, discover(&two)).await.0, StatusCode::FORBIDDEN);
+    let (_, pending) = send(&state, discover(&one)).await;
+    assert_eq!(pending["machines"].as_array().unwrap().len(), 1);
+    assert!(pending["keys"].get(two.device.id.to_string()).is_none());
+    state
+        .store
+        .approve_waiting_device(one.user.id, two.device.id)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE devices SET revoked_at = now() WHERE id = $1")
+        .bind(two.device.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    let (_, revoked) = send(&state, discover(&one)).await;
+    assert_eq!(revoked["machines"].as_array().unwrap().len(), 1);
+    assert!(revoked["keys"].get(two.device.id.to_string()).is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
 async fn account_limit_snapshots_are_per_machine_replaced_and_aged_out() {
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();
