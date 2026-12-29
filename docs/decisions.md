@@ -22032,3 +22032,48 @@ still sends copies after 250 ms and closes a path after 5 s without a packet, so
 update for most of the saving. A record is up to 64 KiB, and a small answer behind one waits
 for all of it. A link that cannot deliver even one record within the extended wait can still
 stall and reconnect repeatedly. The wire format is unchanged.
+
+## ADR-298: Pull requests and Issues show what they last read, and act only on what they read now
+
+**Status:** Accepted (2026-12-29). Extends ADR-266 (nothing is done to a state nobody confirmed) and ADR-260
+(what Back closes).
+
+**Problem.** Both pages kept everything in component state. Each visit began with placeholders, then read the
+accounts, then every workspace's remotes one after another, and only then the list. Opening a row replaced a title
+that was already on screen with bars. A refresh or a reconnect emptied loaded tabs, and closing a pull request lost
+the loaded pages and the scroll position. Turning a phone started the page again.
+
+### Decision
+
+- **One bounded memory per client** (`features/forge/pageMemory.ts`, `features/issues/pageMemory.ts`). It is a
+  `WeakMap` by client, so a sign-in, a pairing or another computer starts empty and the old copy goes with its
+  client. The computer's key and its daemon's host id are compared as well. Rows and details are keyed by account.
+  For pull requests it holds 12 lists of up to 500 rows, 20 pull requests and 3 million characters of patches. For
+  issues it holds the last listing, up to 300 rows per tracker, and 20 issues.
+- **It is cleared when access may have changed:** the account list or a capability differs, the person picks another
+  account, or a read is answered with `unauthorized`, `forbidden` or `not_found`.
+- **Nothing remembered carries an action.** A `fresh` flag turns true only with a read of this visit. Before that
+  there are no row actions, no composer, no merge or review buttons and no editable fields. A row's summary that opens
+  a pull request counts as remembered. An action that ends also drops what was remembered of its pull request.
+- **Old files never stand under a new commit's actions.** Showing newer commits starts a new round. Files of an earlier
+  round stay on screen so the page does not jump, but until the diff of the current round is there every action, line
+  comment and viewed mark waits. If that diff cannot be read, the old files go.
+- **A read ahead is the page's first read, not a second one.** A press or a rested pointer starts it, one at a time, and
+  the page takes it over if it began less than 10 seconds before. A write to that pull request discards it.
+- **The list stays mounted under the pull request.** It is not read while hidden. When the pull request closes, it reads
+  as many pages as it had and replaces them at once.
+- **The open pull request or issue is kept for a change of layout only.** The page remembers it while the route is still
+  its own. A visit from elsewhere starts at the list.
+
+### Consequences
+
+- A remembered row can be out of date for as long as the read takes. The page says **Refreshing…** when that takes
+  more than a moment.
+- Closing a pull request after several **Load more** presses costs one request per loaded page.
+- A refresh to newer commits holds Merge and Approve until the diff has arrived, where before they were offered as soon
+  as the pull request had been read.
+- Issues are not read ahead: the row fills the pane's header, and the read starts with the press.
+
+**Rejected.** Saving the copy on the device (private code would outlive the session, and rows would be older); showing
+actions on remembered rows and relying on the daemon's head check (it protects a merge, not a close or a comment
+made on a state that has changed); blanking the files on every refresh (it loses the reader's place).

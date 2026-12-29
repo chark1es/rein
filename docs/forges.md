@@ -1232,6 +1232,30 @@ changes branch or goes, Open waits until the person picks a thread again. The
 title, base and description are kept by repository and thread until the request
 is open, through a closed dialog, a failed open and a dropped connection.
 
+The page draws what it knows while it reads ([ADR-298](decisions.md)):
+
+- **A second visit** shows the last repository, filter, rows and place at once and reads them again behind
+  them. This is kept in memory only, per computer. It goes when the app closes, when the client is replaced,
+  when an account or what it may do changes, and when the forge refuses the read.
+- **Remembered rows and pull requests offer no action.** Actions appear once this visit has read the list, or
+  the pull request, itself.
+- **Opening a row** shows its title, state, branches and author in the page's final frame. A mouse resting on
+  a row for 120 ms, or a finger held on it for 50 ms, starts reading that pull request early, one at a time.
+  A slow or metered connection skips this, as it does for threads.
+- **A refresh or reconnect keeps what is shown.** Rows, checks, commits and files stay until their
+  replacement arrives. An error stays until the next answer, and Retry shows that one is on its way. A count is
+  blank until it is known. A connection that resumes the same session reads nothing.
+- **When the page moves to newer commits**, the earlier files stay until the new diff arrives. Until then
+  nothing can be merged, reviewed, commented on by line or marked as viewed.
+- **Closing a pull request** returns to the list with every page from **Load more** and its place, and reads
+  as many pages again.
+- **Workspace remotes** are read four at a time. The first repository in order is chosen as soon as it is
+  known, with the open thread's workspace first.
+- **A long file** in Files shows 2,000 lines, then **Show more**. A line with a drafted comment is always there.
+
+Turning a phone, or resizing the window past the phone layout, keeps the open pull request and its tab. The
+Issues page keeps its rows, filter, search, place and open issue in the same way.
+
 Writes (`reply`, `comment`, `open_pr`, pull request actions and discussion changes, and follow-up
 messages from `hand_pr_to_agent`) are appended to `<data-dir>/forge-audit.jsonl` with time,
 action, account, forge, repository, PR number and non-secret metadata. The file
