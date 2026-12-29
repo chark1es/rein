@@ -7,16 +7,7 @@ import { accountName, forgeLabel } from "../store";
 import type { PrRoute, RouteComputer } from "./usePrRoute";
 
 /** Picks the computer this repository's pull requests go through. */
-export function RoutePicker({
-  route,
-  repo,
-  onChosen,
-}: {
-  route: PrRoute;
-  repo: ForgeRepoRef;
-  /** The rows on screen came from the computer before. */
-  onChosen: () => void;
-}) {
+export function RoutePicker({ route, repo }: { route: PrRoute; repo: ForgeRepoRef }) {
   const { t } = useTranslation("pullRequests");
   if (!route.choosable) return null;
   const current = route.machine ?? route.front;
@@ -42,24 +33,14 @@ export function RoutePicker({
           !(computer.online && computer.account),
       }))}
       onChange={(key) => {
-        if (key === current) return;
-        route.choose(key);
-        onChosen();
+        if (key !== current) route.choose(key);
       }}
     />
   );
 }
 
 /** Shown when the computer in front has no account and another one does. */
-export function RouteOffer({
-  route,
-  repo,
-  onChosen,
-}: {
-  route: PrRoute;
-  repo: ForgeRepoRef;
-  onChosen: () => void;
-}) {
+export function RouteOffer({ route, repo }: { route: PrRoute; repo: ForgeRepoRef }) {
   const { t } = useTranslation("pullRequests");
   return (
     <div className="q-center-empty">
@@ -78,10 +59,7 @@ export function RouteOffer({
               key={computer.key}
               type="button"
               className="q-btn secondary"
-              onClick={() => {
-                route.choose(computer.key);
-                onChosen();
-              }}
+              onClick={() => route.choose(computer.key)}
             >
               {t("route.offerUse", {
                 computer: computer.name,

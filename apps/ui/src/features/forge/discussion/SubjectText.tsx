@@ -8,6 +8,8 @@ import type { ForgePrSubject, ForgePrWrite, ForgeReaction, ForgeTextEdit } from 
 import { formatNumber } from "@/lib/i18n";
 import { pushToast } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
+import { ActButton, SwapLabel } from "../SwapLabel";
+import { useReturnFocus } from "../useReturnFocus";
 import { errorText, isConflict, type PrDiscussion } from "./usePrDiscussion";
 import "./discussion.css";
 
@@ -58,7 +60,8 @@ function TextEditor({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const errorId = useId();
-  const ready = !busy && (mayBeEmpty || draft.trim() !== "");
+  const filled = mayBeEmpty || draft.trim() !== "";
+  const ready = !busy && filled;
 
   const submit = async () => {
     if (!ready) return;
@@ -138,21 +141,23 @@ function TextEditor({
         </blockquote>
       ) : null}
       <div className="q-cmt-a">
-        <button
-          type="button"
+        <ActButton
           className="q-btn primary"
-          disabled={!ready}
+          busy={busy}
+          disabled={!filled}
           onClick={() => void submit()}
         >
-          {busy
-            ? t("discussion.saving")
-            : theirs === null
-              ? t("common:save")
-              : t("discussion.replace")}
-        </button>
-        <button type="button" className="q-btn ghost" disabled={busy} onClick={onClose}>
+          <SwapLabel
+            on={busy ? 1 : 0}
+            labels={[
+              theirs === null ? t("common:save") : t("discussion.replace"),
+              t("discussion.saving"),
+            ]}
+          />
+        </ActButton>
+        <ActButton className="q-btn ghost" disabled={busy} onClick={onClose}>
           {t("common:cancel")}
-        </button>
+        </ActButton>
       </div>
     </div>
   );
@@ -186,22 +191,21 @@ function Reactions({ discussion, subject }: { discussion: PrDiscussion; subject:
   return (
     <>
       {tools.reactions.map(({ reaction, count, mine }) => (
-        <button
+        <ActButton
           key={reaction}
-          type="button"
           className={cn("q-dsc-reaction", mine && "mine")}
           aria-pressed={mine}
           aria-label={t("discussion.reactionCount", {
             name: t(`discussion.reactions.${reaction}`),
             total: formatNumber(count),
           })}
-          aria-busy={busy === reaction || undefined}
+          busy={busy === reaction}
           disabled={!tools.can_react || busy !== null}
           onClick={() => void toggle(reaction)}
         >
           <span aria-hidden>{EMOJI[reaction]}</span>
           <span className="q-num">{formatNumber(count)}</span>
-        </button>
+        </ActButton>
       ))}
       {tools.can_react ? (
         <Menu>
@@ -246,6 +250,7 @@ export function SubjectText({
 }) {
   const { t } = useTranslation("pullRequests");
   const [editing, setEditing] = useState(false);
+  const opener = useReturnFocus(editing);
   const tools = discussion.subject(subject);
   const pullRequest = subject.type === "pull_request";
 
@@ -273,6 +278,7 @@ export function SubjectText({
           <Reactions discussion={discussion} subject={subject} />
           {tools.can_edit ? (
             <button
+              ref={opener}
               type="button"
               className="q-ibtn"
               aria-label={t(pullRequest ? "discussion.editDescription" : "discussion.editComment")}
@@ -301,6 +307,7 @@ export function SubjectTitle({
 }) {
   const { t } = useTranslation("pullRequests");
   const [editing, setEditing] = useState(false);
+  const opener = useReturnFocus(editing);
   if (editing) {
     return (
       <TextEditor
@@ -320,6 +327,7 @@ export function SubjectTitle({
       </h1>
       {discussion.subject(PULL_REQUEST)?.can_edit ? (
         <button
+          ref={opener}
           type="button"
           className="q-ibtn"
           aria-label={t("discussion.editTitle")}

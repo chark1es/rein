@@ -1,0 +1,158 @@
+import type {
+  ForgeChecks,
+  ForgeCommentPage,
+  ForgeCommits,
+  ForgeDiffPage,
+  ForgeFileDiff,
+  ForgePrSummary,
+  ForgePullRequest,
+  ForgeRepoRef,
+} from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
+import { toProtoError } from "@/lib/client/errors";
+import type { PrList, PrRefine } from "./list/listView";
+import { ReadAhead } from "./readAhead";
+import { Recent } from "./recent";
+import type { Access } from "./route/account";
+import type { WorkspaceRemotes } from "./route/useWorkspaceRemotes";
+
+/** Whose memory it is: the computer's key, and its daemon's own host id. Null while not known. */
+export type Owner = { machine: string | null; host: string | null };
+
+const NOBODY: Owner = { machine: null, host: null };
+
+/** Whether both can be the same computer: what one of them does not say decides nothing. */
+export function sameOwner(a: Owner, b: Owner): boolean {
+  return (["machine", "host"] as const).every(
+    (part) => a[part] === null || b[part] === null || a[part] === b[part],
+  );
+}
+
+/** The loaded pages of one list. */
+export type ListMemory = { prs: ForgePrSummary[]; pages: number; hasMore: boolean };
+
+/** The changed files loaded so far, with the last page's own fields. */
+export type DiffMemory = { page: ForgeDiffPage; files: ForgeFileDiff[] };
+
+/** What one pull request's page had on screen. */
+export type DetailMemory = {
+  pr: ForgePullRequest;
+  comments: ForgeCommentPage | null;
+  checks: ForgeChecks | null;
+  commits: ForgeCommits | null;
+  diff: DiffMemory | null;
+};
+
+export type PrTab = "conversation" | "guide" | "commits" | "checks" | "artifacts" | "files";
+
+const MAX_LISTS = 12;
+export const MAX_ROWS = 500;
+export const MAX_DETAILS = 20;
+/** Characters of patches kept over all pull requests: most of what a page weighs. */
+export const MAX_PATCH_CHARS = 3_000_000;
+
+/**
+ * What the Pull requests page last read through one computer (ADR-298). It is
+ * drawn while the same is read again, says nothing about what can be done now,
+ * and lives in memory only.
+ */
+export class PrMemory {
+  access: Access | null = null;
+  remotes: WorkspaceRemotes = new Map();
+  repo: ForgeRepoRef | null = null;
+  /** The default branch of `of`: a repository as one account on one computer sees it. */
+  base: { of: string; branch: string | null } | null = null;
+  list: PrList = "open";
+  refine: PrRefine | null = null;
+  /** How far one list was scrolled. */
+  place: { list: string; top: number } | null = null;
+  /** The pull request on screen, for a layout that mounts the page again. */
+  open: { summary: ForgePrSummary | null; number: number; tab: PrTab } | null = null;
+  readonly lists = new Recent<ListMemory>(MAX_LISTS);
+  readonly ahead = new ReadAhead<ForgePullRequest>();
+  private readonly details = new Recent<DetailMemory>(MAX_DETAILS);
+
+  constructor(public owner: Owner) {}
+
+  /**
+   * Takes the accounts just read. The ones known before are returned when
+   * nothing changed, so nothing is read again; otherwise what an account saw
+   * goes, since it may not be allowed to see it now.
+   */
+  keepAccess({ accounts, capabilities }: Access): Access {
+    if (this.access && JSON.stringify(this.access) === JSON.stringify({ accounts, capabilities })) {
+      return this.access;
+    }
+    if (this.access) this.forgetRead();
+    this.access = { accounts, capabilities };
+    return this.access;
+  }
+
+  keepList(key: string, { prs, pages, hasMore }: ListMemory): void {
+    this.lists.set(
+      key,
+      prs.length <= MAX_ROWS
+        ? { prs, pages, hasMore }
+        : {
+            prs: prs.slice(0, MAX_ROWS),
+            pages: Math.max(1, Math.floor((pages * MAX_ROWS) / prs.length)),
+            hasMore: true,
+          },
+    );
+  }
+
+  detail(place: string): DetailMemory | null {
+    return this.details.get(place) ?? null;
+  }
+
+  keepDetail(place: string, detail: DetailMemory): void {
+    this.details.set(place, detail);
+    let left = MAX_PATCH_CHARS;
+    for (const [, kept] of this.details.newest()) {
+      if (!kept.diff) continue;
+      left -= kept.diff.files.reduce((sum, file) => sum + (file.patch?.length ?? 0), 0);
+      if (left < 0) kept.diff = null;
+    }
+  }
+
+  forgetDetail(place: string): void {
+    this.details.delete(place);
+    this.ahead.forget(place);
+  }
+
+  /** Everything an account read: rows, pull requests and reads on their way. */
+  forgetRead(): void {
+    this.lists.clear();
+    this.details.clear();
+    this.ahead.clear();
+  }
+}
+
+// By client: a sign-in, a pairing or another computer in front has a client of
+// its own, and what an old one read goes with it.
+let memories = new WeakMap<ReinClient, PrMemory>();
+
+/**
+ * What was read through `client`. Another `owner` than before is another
+ * computer, or another daemon at the same address: it starts empty.
+ */
+export function prMemory(client: ReinClient, owner: Owner = NOBODY): PrMemory {
+  const known = memories.get(client);
+  if (known && sameOwner(known.owner, owner)) {
+    if (owner.host !== null) known.owner = owner;
+    return known;
+  }
+  const memory = new PrMemory(owner);
+  memories.set(client, memory);
+  return memory;
+}
+
+/** Test hook. */
+export function resetPrMemory(): void {
+  memories = new WeakMap();
+}
+
+/** The forge or the daemon says this may not be read, so nothing old is shown for it either. */
+export function mayNotRead(cause: unknown): boolean {
+  return ["unauthorized", "forbidden", "not_found"].includes(toProtoError(cause).code);
+}

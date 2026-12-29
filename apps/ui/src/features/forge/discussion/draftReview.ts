@@ -110,11 +110,17 @@ function subscribe(listener: () => void) {
   };
 }
 
-export type ReviewDraft = {
-  review: DraftReview;
+/** What a line of the diff does with the comments on it. */
+export type DraftLines = {
   add: (comment: Omit<DraftComment, "id">) => void;
   edit: (id: string, body: string) => void;
   remove: (id: string) => void;
+};
+
+export type ReviewDraft = DraftLines & {
+  review: DraftReview;
+  /** The same functions as one object that stays while the pull request does. */
+  lines: DraftLines;
   setSummary: (summary: string) => void;
   clear: () => void;
 };
@@ -125,9 +131,8 @@ export function useDraftReview(key: string): ReviewDraft {
     subscribe,
     useCallback(() => setting.get()[key] ?? EMPTY, [key]),
   );
-  return useMemo(
+  const lines = useMemo<DraftLines>(
     () => ({
-      review,
       add: (comment) =>
         change(key, (before) => ({
           ...before,
@@ -143,10 +148,18 @@ export function useDraftReview(key: string): ReviewDraft {
           ...before,
           comments: before.comments.filter((item) => item.id !== id),
         })),
+    }),
+    [key],
+  );
+  return useMemo(
+    () => ({
+      review,
+      ...lines,
+      lines,
       setSummary: (summary) => change(key, (before) => ({ ...before, summary })),
       clear: () => change(key, () => EMPTY),
     }),
-    [key, review],
+    [key, review, lines],
   );
 }
 

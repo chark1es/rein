@@ -33,7 +33,13 @@ const mock = vi.hoisted(() => {
     machines: {},
     elsewhere: {},
     hosts: {},
-    ui: { theme: "light", selectedThreadId: null as string | null },
+    ui: {
+      theme: "light",
+      selectedThreadId: null as string | null,
+      route: { kind: "inbox" } as { kind: string; surface?: string },
+    },
+    /** The link has no room for a read nobody asked for yet. */
+    slow: false,
     listeners: [] as Array<(payload: { event: unknown }) => void>,
     readyListeners: [] as Array<(info: { reconnected: boolean }) => void>,
   };
@@ -165,6 +171,8 @@ const mock = vi.hoisted(() => {
   };
   const client = {
     prActions: false,
+    getSnapshot: () => ({ status: "online" }),
+    onSessionEnd: () => () => undefined,
     request: vi.fn(defaultRequest),
     onReady: vi.fn((listener: (info: { reconnected: boolean }) => void) => {
       state.readyListeners.push(listener);
@@ -192,6 +200,10 @@ vi.mock("@/lib/store/appStore", async () => ({
       useSyncExternalStore(subscribe, () => selector(mock.state));
   }),
   getClient: () => mock.client,
+  getState: () => mock.state,
+  clientFor: () => null,
+  onClientChange: () => () => undefined,
+  limitThreadReads: () => mock.state.slow,
   connectedMachines: () => ["local"],
   resolvedTheme: () => "light",
   pushToast: vi.fn(),
@@ -200,14 +212,21 @@ vi.mock("@/lib/store/appStore", async () => ({
   openNewThread: vi.fn(),
 }));
 
+vi.mock("./store", async (load) => {
+  const real = await load<typeof import("./store")>();
+  return { ...real, parsePatch: vi.fn(real.parsePatch) };
+});
+
 import { openNewThread, openThread, pushToast } from "@/lib/store/appStore";
 import { pauseBeforeConfirming } from "@/test/twoStep";
 import { forgetAccountDrafts } from "./commentDrafts";
+import { ROW_HOVER_MS } from "./list/useRowIntent";
 import { PullRequestsPage } from "./PullRequestsPage";
+import { resetPrMemory } from "./pageMemory";
 import { beginPrWrite, endPrWrite, resetPrWrites } from "./prWrites";
 import { reloadGuides } from "./review/guideStore";
 import { ACCOUNTS_KEY, accountChoiceKey, parseAccountChoices } from "./route/account";
-import { PR_ACTION_TIMEOUT_MS } from "./store";
+import { PR_ACTION_TIMEOUT_MS, parsePatch } from "./store";
 
 // The screen's own production preload list, not a hand-written superset.
 await ensureNamespaces(PANE_NAMESPACES.pullRequests);
@@ -226,22 +245,27 @@ afterEach(() => {
   mock.state.readyListeners = [];
   mock.state.threads = {};
   mock.state.ui.selectedThreadId = null;
+  mock.state.ui.route = { kind: "inbox" };
+  mock.state.slow = false;
+  resetPrMemory();
   for (const id of ["acct_1", "acct_2", "acct_3"]) forgetAccountDrafts(id);
   resetPrWrites();
   mock.client.prActions = false;
   vi.mocked(pushToast).mockClear();
   vi.mocked(openNewThread).mockClear();
   vi.mocked(openThread).mockClear();
+  vi.mocked(parsePatch).mockClear();
   mock.client.request.mockReset();
   mock.client.request.mockImplementation(mock.defaultRequest);
   window.history.replaceState({}, "", "/");
 });
 
-/** Renders the list, opens #7 and waits for its header. */
+/** Renders the list, opens #7 and waits until it was read. */
 async function openPr() {
   render(<PullRequestsPage />);
   fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
-  await screen.findByRole("heading", { name: /Fix the widget/ });
+  // The row already gave the title; only the pull request itself says this.
+  await screen.findByText(/1 commit ·/);
 }
 
 function requestsOfType(type: string): number {
@@ -515,8 +539,12 @@ describe("PR detail tabs", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
-    // While the tab loads again, the header and the checks stay on screen.
-    expect(await screen.findByText("Loading commits…")).toBeTruthy();
+    // While the tab loads again, the header and the checks stay on screen, and
+    // so does the error: its button says that an answer is on its way.
+    await waitFor(() => expect(counts.get("forge_list_pr_commits")).toBe(2));
+    expect(screen.getByText("Commits did not load")).toBeTruthy();
+    expect(screen.queryByText("Loading commits…")).toBeNull();
+    expect(screen.getByRole("button", { name: "Retry" }).getAttribute("aria-busy")).toBe("true");
     expect(screen.getByRole("heading", { name: /Fix the widget/ })).toBeTruthy();
     expect(screen.getAllByText("1 of 1 passed").length).toBeGreaterThan(0);
     expect(counts.get("forge_get_pr")).toBe(1);
@@ -1841,7 +1869,10 @@ describe("acting on a pull request", () => {
     expect(await screen.findByText(/New commits were pushed/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Show them" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    // The button is there and waits until the new commits are on screen.
+    const approve = () => screen.getByRole<HTMLButtonElement>("button", { name: "Approve" });
+    await waitFor(() => expect(approve().disabled).toBe(false));
+    fireEvent.click(approve());
     await waitFor(() => expect(sent().at(-1)).toMatchObject({ head_sha: "def456" }));
   });
 
@@ -2021,8 +2052,7 @@ describe("the pull requests page in another language", () => {
     render(<PullRequestsPage />);
 
     fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
-    await screen.findByRole("heading", { name: /Fix the widget/ });
-    expect(screen.getByText(/alice が作成（3 時間前）/)).toBeTruthy();
+    expect(await screen.findByText(/alice が作成（3 時間前）/)).toBeTruthy();
     expect(screen.queryByText(/3h前/)).toBeNull();
   });
 
@@ -2030,17 +2060,16 @@ describe("the pull requests page in another language", () => {
     await setLocalePreference("es");
     render(<PullRequestsPage />);
 
-    expect(await screen.findByRole("heading", { name: "Pull requests" })).toBeTruthy();
+    expect(await screen.findByText("Abierto")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Pull requests" })).toBeTruthy();
     expect(screen.getByRole("radio", { name: "Abiertos" })).toBeTruthy();
     expect(screen.getByRole("radio", { name: "Por revisar" })).toBeTruthy();
-    expect(await screen.findByText("Abierto")).toBeTruthy();
     expect(screen.getByText("Todas las comprobaciones superadas")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Actualizar pull requests" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /Fix the widget/ }));
-    await screen.findByRole("heading", { name: /Fix the widget/ });
+    expect(await screen.findByText(/1 commit ·/)).toBeTruthy();
     expect(screen.getByRole("tab", { name: /Conversación/ })).toBeTruthy();
-    expect(screen.getByText(/1 commit ·/)).toBeTruthy();
     expect(screen.getByText(/abierto por alice hace \d+ (días|meses|semanas)/)).toBeTruthy();
     expect(screen.getByText("1 de 1 superadas")).toBeTruthy();
     expect(screen.getByText("Sin conflictos")).toBeTruthy();
@@ -2051,5 +2080,278 @@ describe("the pull requests page in another language", () => {
     // The forge's own error is shown as it was sent.
     expect(screen.getByText(/the diff failed/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Reintentar" })).toBeTruthy();
+  });
+});
+
+describe("what stays on screen", () => {
+  /** Answers one request type with `answer`, and the rest as before. */
+  function answering(
+    type: ClientRequest["type"],
+    answer: (request: ClientRequest) => Promise<ResponseBody>,
+  ) {
+    const before = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.client.request.mockImplementation(async (request: ClientRequest) =>
+      request.type === type ? answer(request) : before(request),
+    );
+  }
+  /** Holds one request type until it is let go. */
+  function hold(type: ClientRequest["type"]) {
+    const waiting: Array<() => void> = [];
+    const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    answering(type, async (request) => {
+      await new Promise<void>((resolve) => waiting.push(resolve));
+      return served(request);
+    });
+    return () =>
+      act(async () => {
+        for (const go of waiting.splice(0)) go();
+      });
+  }
+  const rowActions = () =>
+    answering("forge_list_accounts", async (request) => {
+      const body = await mock.defaultRequest(request);
+      return body.type === "forge_accounts" ? { ...body, capabilities: [withActions] } : body;
+    });
+  const row = () => screen.getByRole("button", { name: /Fix the widget/ });
+  const back = () => fireEvent.click(screen.getByRole("button", { name: "Pull requests" }));
+  const tab = (name: RegExp) => screen.getByRole("tab", { name });
+  const store = (state: Partial<typeof mock.state>) =>
+    act(async () => {
+      Object.assign(mock.state, state);
+      for (const listener of [...mock.storeListeners]) listener();
+    });
+
+  afterEach(() => {
+    mock.state.connection = { status: "ready" };
+  });
+
+  it("draws the last rows on a second visit, with no action until they are read again", async () => {
+    rowActions();
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: "Close #7" });
+    cleanup();
+
+    const accounts = hold("forge_list_accounts");
+    const list = hold("forge_list_prs");
+    render(<PullRequestsPage />);
+    expect(row()).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Close #7" })).toBeNull();
+    await accounts();
+    expect(screen.queryByRole("button", { name: "Close #7" })).toBeNull();
+    await list();
+    expect(await screen.findByRole("button", { name: "Close #7" })).toBeTruthy();
+  });
+
+  it("forgets what an account read once that account may do something else", async () => {
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    cleanup();
+
+    rowActions();
+    hold("forge_list_prs");
+    render(<PullRequestsPage />);
+    expect(row()).toBeTruthy();
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /Fix the widget/ })).toBeNull(),
+    );
+  });
+
+  it("shows no old rows for a repository that may not be read any more", async () => {
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    cleanup();
+    answering("forge_list_prs", async () => {
+      throw new ReinRequestError(protoError("forbidden", "no access"));
+    });
+    render(<PullRequestsPage />);
+    expect(await screen.findByText("no access")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Fix the widget/ })).toBeNull();
+  });
+
+  it("opens with the row's title and state in the final frame, and claims nothing else", async () => {
+    mock.client.prActions = true;
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    hold("forge_get_pr");
+    hold("forge_list_checks");
+    hold("forge_list_pr_comments");
+    hold("forge_list_pr_commits");
+    fireEvent.click(row());
+
+    expect(screen.getByRole("heading", { name: /Fix the widget/ })).toBeTruthy();
+    expect(document.querySelector(".q-pr-meta .q-badge")?.textContent).toBe("Open");
+    expect(document.querySelector(".q-pr-meta")?.textContent).toContain("alice/fix");
+    expect(document.querySelector(".q-cmt-h b")?.textContent).toBe("alice");
+    // Not known yet is not zero.
+    for (const name of [/^Conversation/, /^Checks/, /^Commits/, /^Files/]) {
+      expect(tab(name).querySelector("[data-slot=tabs-count]")?.textContent).not.toBe("0");
+    }
+    expect(screen.queryByText("No reviews yet.")).toBeNull();
+    for (const name of ["Comment", "Approve", "Squash and merge"]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
+    const hand = screen.getByRole<HTMLButtonElement>("button", { name: "Hand PR to agent" });
+    expect(hand.disabled).toBe(true);
+  });
+
+  it("keeps the checks on screen while a reconnect reads them again", async () => {
+    await openPr();
+    fireEvent.click(tab(/Checks/));
+    await screen.findAllByText("build");
+    hold("forge_list_checks");
+    act(() => {
+      for (const listener of [...mock.state.readyListeners]) listener({ reconnected: true });
+    });
+    await waitFor(() => expect(requestsOfType("forge_list_checks")).toBe(2));
+    expect(screen.getAllByText("build").length).toBeGreaterThan(0);
+    expect(screen.queryByText("Loading checks…")).toBeNull();
+  });
+
+  it("reads nothing again when the same session resumes", async () => {
+    withThreads([thread("Widget fix", { branch: "alice/fix" })]);
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    await waitFor(() => expect(requestsOfType("forge_repo_info")).toBe(1));
+    await act(async () => undefined);
+    const before = mock.client.request.mock.calls.length;
+    await store({ connection: { status: "degraded" } });
+    await store({ connection: { status: "ready" } });
+    expect(mock.client.request.mock.calls).toHaveLength(before);
+  });
+
+  it("comes back to every loaded page, and reads as many again in place", async () => {
+    answering("forge_list_prs", async (request) => {
+      const body = await mock.defaultRequest(request);
+      if (request.type !== "forge_list_prs" || body.type !== "forge_prs") return body;
+      const page = request.page ?? 1;
+      return {
+        ...body,
+        page,
+        has_more: page === 1,
+        prs: body.prs.map((pr) => ({ ...pr, number: page * 7 + 14, title: `PR on page ${page}` })),
+      };
+    });
+    render(<PullRequestsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    fireEvent.click(await screen.findByRole("button", { name: /PR on page 2/ }));
+    mock.client.request.mockClear();
+    back();
+    expect(screen.getByRole("button", { name: /PR on page 1/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /PR on page 2/ })).toBeTruthy();
+    await waitFor(() => expect(sent("forge_list_prs").map(({ page }) => page)).toEqual([1, 2]));
+    // Only the list: neither the accounts nor any workspace's remotes.
+    expect(requestsOfType("forge_list_accounts")).toBe(0);
+    expect(screen.getAllByRole("button", { name: /PR on page 2/ })).toHaveLength(1);
+  });
+
+  it("puts the focus back on the row that was opened", async () => {
+    render(<PullRequestsPage />);
+    const pressed = await screen.findByRole("button", { name: /Fix the widget/ });
+    pressed.focus();
+    fireEvent.click(pressed);
+    // A browser takes the focus from what it hides; jsdom does not.
+    act(() => pressed.blur());
+    act(() => screen.getByRole("button", { name: "Pull requests" }).focus());
+    back();
+    expect(document.activeElement).toBe(pressed);
+  });
+
+  it.each([
+    ["keeps the pull request and its tab when only the layout changes", "pulls", true],
+    ["starts at the list after a visit elsewhere", "usage", false],
+  ])("%s", async (_what, surface, kept) => {
+    await openPr();
+    fireEvent.click(tab(/Commits/));
+    mock.state.ui.route = { kind: "placeholder", surface };
+    cleanup();
+    render(<PullRequestsPage />);
+    if (kept) {
+      expect(tab(/Commits/).getAttribute("aria-selected")).toBe("true");
+    } else {
+      expect(screen.queryByRole("tab")).toBeNull();
+      expect(row()).toBeTruthy();
+    }
+  });
+
+  it("lists the open thread's repository while another workspace still answers", async () => {
+    window.history.replaceState({}, "", "/");
+    const workspaces = Array.from({ length: 9 }, (_, index) =>
+      thread(`Slow ${index}`, { workspace_path: `/code/slow-${index}` }),
+    );
+    withThreads([...workspaces, thread("Open", { workspace_path: "/code/widget" })], (request) =>
+      request.type === "forge_detect_repo" && request.workspace !== "/code/widget"
+        ? new Promise<ResponseBody>(() => undefined)
+        : null,
+    );
+    mock.state.ui.selectedThreadId = "Open";
+    render(<PullRequestsPage />);
+    expect(await screen.findByRole("button", { name: /Fix the widget/ })).toBeTruthy();
+    // The open thread's own answered, and four others are being asked.
+    expect(requestsOfType("forge_detect_repo")).toBe(5);
+  });
+
+  it("reads a pull request once when the pointer rested on its row before the press", async () => {
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.pointerEnter(row(), { pointerType: "mouse" });
+      fireEvent.pointerLeave(row(), { pointerType: "mouse" });
+      await act(async () => vi.advanceTimersByTime(ROW_HOVER_MS * 2));
+      expect(requestsOfType("forge_get_pr")).toBe(0);
+      mock.state.slow = true;
+      fireEvent.pointerEnter(row(), { pointerType: "mouse" });
+      await act(async () => vi.advanceTimersByTime(ROW_HOVER_MS));
+      expect(requestsOfType("forge_get_pr")).toBe(0);
+      mock.state.slow = false;
+      fireEvent.pointerEnter(row(), { pointerType: "mouse" });
+      await act(async () => vi.advanceTimersByTime(ROW_HOVER_MS));
+      expect(requestsOfType("forge_get_pr")).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+    fireEvent.click(row());
+    await screen.findByText(/1 commit ·/);
+    expect(requestsOfType("forge_get_pr")).toBe(1);
+  });
+
+  it("reads no patch again when an unrelated thread changes, and none of a folded file", async () => {
+    const files = ["a.ts", "b.ts"].map((path) => ({
+      path,
+      previous_path: null,
+      status: "modified" as const,
+      additions: 1,
+      deletions: 0,
+      patch: `@@ -1 +1,2 @@\n keep\n+added to ${path}`,
+      binary: false,
+      truncated: false,
+    }));
+    withThreads([thread("Elsewhere", { workspace_path: "/code/gadget" })], (request) =>
+      request.type === "forge_get_pr_diff"
+        ? {
+            type: "forge_diff",
+            diff: { repo, number: 7, files, page: 1, per_page: 30, has_more: false },
+          }
+        : null,
+    );
+    await openPr();
+    expect(parsePatch).not.toHaveBeenCalled();
+    fireEvent.click(tab(/Files/));
+    await screen.findByText("added to a.ts");
+    vi.mocked(parsePatch).mockClear();
+    await store({
+      threads: {
+        Elsewhere: thread("Elsewhere", {
+          workspace_path: "/code/gadget",
+          agent_state: "running_tool",
+          last_activity: "2026-01-05T00:00:00Z",
+        }),
+      },
+    });
+    expect(parsePatch).not.toHaveBeenCalled();
+    // Marking one file folds it, and reads neither.
+    fireEvent.click(screen.getByRole("checkbox", { name: "Viewed: a.ts" }));
+    expect(screen.queryByText("added to a.ts")).toBeNull();
+    expect(parsePatch).not.toHaveBeenCalled();
   });
 });

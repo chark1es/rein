@@ -30,6 +30,7 @@ vi.mock("../route/usePrRoute", async () => {
 import { parsePatch } from "../store";
 import { DiffLines } from "./DiffLines";
 import { reloadReviews, useDraftReview } from "./draftReview";
+import { LINE_PAGE } from "./linePages";
 import { ResolveThread } from "./ResolveThread";
 import { ReviewButton } from "./ReviewForm";
 import { LabelPicker, ReviewerPicker } from "./SidePickers";
@@ -157,7 +158,13 @@ function Page({ head = HEAD }: { head?: string }) {
       <ResolveThread discussion={discussion} threadId="T3" />
       <ReviewerPicker {...target} reviews={[]} />
       <LabelPicker {...target} labels={[{ name: "bug", color: null }]} />
-      <DiffLines file={file} rows={parsePatch(file.patch)} draft={draft} head={head} />
+      <DiffLines
+        file={file}
+        rows={parsePatch(file.patch)}
+        drafted={draft.review.comments}
+        draft={draft.lines}
+        head={head}
+      />
       <ReviewButton
         discussion={discussion}
         draft={draft}
@@ -351,4 +358,64 @@ it("draws no controls on a forge that has none of this", async () => {
   for (const name of ["Edit title", "Edit comment", "Resolve", "Change labels", "Review"]) {
     expect(screen.queryByRole("button", { name })).toBeNull();
   }
+});
+
+describe("a long diff", () => {
+  const long: ForgeFileDiff = {
+    ...file,
+    path: "long.txt",
+    patch: `@@ -0,0 +1,10000 @@\n${Array.from({ length: 10_000 }, (_, n) => `+line ${n + 1}`).join("\n")}`,
+  };
+  const rows = parsePatch(long.patch);
+  const lines = () => document.querySelectorAll(".q-ln").length;
+  const drafts = { add: vi.fn(), edit: vi.fn(), remove: vi.fn() };
+
+  it("mounts one page of lines, and the next one from a button that keeps the focus", () => {
+    render(<DiffLines file={long} rows={rows} drafted={[]} draft={drafts} head={HEAD} />);
+    // The hunk's own header is a row, too.
+    expect(lines()).toBe(LINE_PAGE - 1);
+    const more = screen.getByText(/^Show more/);
+    more.focus();
+    fireEvent.click(more);
+    expect(lines()).toBe(2 * LINE_PAGE - 1);
+    expect(document.activeElement).toBe(screen.getByText(/^Show more/));
+  });
+
+  it("mounts a drafted comment past the page, with the lines around it", () => {
+    const comment = {
+      id: "c",
+      path: "long.txt",
+      previousPath: null,
+      oldLine: null,
+      newLine: 9_000,
+      line: "line 9000",
+      head: HEAD,
+      body: "Look here",
+    };
+    render(<DiffLines file={long} rows={rows} drafted={[comment]} draft={drafts} head={HEAD} />);
+    expect(screen.getByText("Look here")).toBeTruthy();
+    expect(screen.getByText("line 9001")).toBeTruthy();
+    expect(screen.queryByText("line 5000")).toBeNull();
+    expect(lines()).toBeLessThan(LINE_PAGE + 50);
+    expect(screen.getAllByText(/^Show more/)).toHaveLength(2);
+  });
+});
+
+describe("the keyboard's place", () => {
+  it("goes back to the pencil when a title edit closes", async () => {
+    serve();
+    render(<Page />);
+    await press("Edit title");
+    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Title" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Title" }), { key: "Escape" });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit title" }));
+  });
+
+  it("goes back to the line when its comment is written", async () => {
+    serve();
+    render(<Page />);
+    await press("Comment on line 2");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Comment on line 2" }));
+  });
 });

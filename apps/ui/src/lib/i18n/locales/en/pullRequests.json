@@ -23,6 +23,7 @@
   },
   "accountsFailed": "Forge accounts did not load",
   "listFailed": "The pull requests did not load",
+  "notReadAgain": "This could not be read again, so it may be out of date.",
   "empty": {
     "open": "No pull requests",
     "review": "No reviews waiting",
@@ -89,7 +90,6 @@
   "detail": {
     "label": "Pull request",
     "failed": "This pull request did not load",
-    "noDetail": "The forge returned no detail.",
     "notRead": "#{{number}} could not be read again, so this page may be out of date.",
     "back": "Back to list",
     "breadcrumb": "Breadcrumb",
@@ -312,7 +312,9 @@
     "binary": "Binary file",
     "truncated": "Patch truncated by the forge",
     "noPatch": "No inline patch",
-    "loadMore": "Load more files"
+    "loadMore": "Load more files",
+    "showMore_one": "Show the last line",
+    "showMore_other": "Show more · {{count, number}} lines not shown"
   },
   "side": {
     "merge": "Merge",

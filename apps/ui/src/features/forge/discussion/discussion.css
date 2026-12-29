@@ -141,3 +141,11 @@
     min-height: 44px;
   }
 }
+/* Lines of a long diff that are not mounted yet. */
+.q-dsc-more {
+  padding: 4px 8px;
+  font: 13px / 18px var(--font);
+}
+.q-dsc-lines:focus {
+  outline: none;
+}
