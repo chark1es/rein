@@ -11435,7 +11435,10 @@ impl ThreadManager {
             (None, Some(imported)) => !imported.native_resume,
             _ => true,
         };
+        // A pending edit has changed the journal but the saved provider
+        // session still contains the turns the person took back.
         let native_fork = owns_session
+            && meta.pending_rewind.is_none()
             && meta.resume_id.is_some()
             && match harness.native_fork_scope() {
                 None => false,
@@ -24428,7 +24431,15 @@ impl Inner {
         };
         let bound = match harness.native_fork_scope() {
             None => false,
-            Some(rein_harness::NativeFork::ThroughTurn) => provider_turn_id.is_some(),
+            Some(rein_harness::NativeFork::ThroughTurn) => {
+                let source = self.threads.lock().await.get(source_id.as_str()).cloned();
+                match source {
+                    Some(source) if provider_turn_id.is_some() => {
+                        source.read().await.meta.pending_rewind.is_none()
+                    }
+                    _ => false,
+                }
+            }
             Some(rein_harness::NativeFork::LatestOnly) => {
                 self.source_tip_is(
                     &source_id,
@@ -24443,29 +24454,25 @@ impl Inner {
         if bound {
             return;
         }
-        let cleared = {
-            let mut record = handle.lock().await;
-            if !record
+        let mut record = handle.lock().await;
+        if !record.session.is_starting(generation)
+            || !record
                 .meta
                 .forked_from
                 .as_ref()
                 .is_some_and(|forked| forked.native_fork)
-            {
-                return;
-            }
-            record.meta.resume_id = None;
-            // The turn's prompt was written without its copied history, because
-            // the fork expected a native copy. It starts with the handoff now,
-            // so the person's request is still the request and the conversation
-            // up to the chosen turn is still in front of it. The claim builds
-            // that one block for this prompt.
-            record.meta.handoff_pending = true;
-            if let Some(forked) = record.meta.forked_from.as_mut() {
-                forked.native_fork = false;
-            }
-            record.meta.clone()
-        };
-        if let Err(error) = self.journal.upsert_thread(&cleared).await {
+        {
+            return;
+        }
+        // Keep the fallback live even if the journal is unavailable. A
+        // restart rechecks any native intent that survived on disk. Hold
+        // the record so this save cannot overwrite a newer startup.
+        record.meta.resume_id = None;
+        record.meta.handoff_pending = true;
+        if let Some(forked) = record.meta.forked_from.as_mut() {
+            forked.native_fork = false;
+        }
+        if let Err(error) = self.journal.upsert_thread(&record.meta).await {
             tracing::warn!(%error, "could not clear an unbounded native fork");
         }
     }
@@ -24493,6 +24500,7 @@ impl Inner {
             || record.active.is_some()
             || !record.meta.queued.is_empty()
             || !record.meta.claimed.is_empty()
+            || record.meta.pending_rewind.is_some()
             || record.meta.resume_id.as_deref() != resume_id
         {
             return false;
@@ -62275,6 +62283,80 @@ mod tests {
             source_session.as_deref(),
             "the fork runs its own session, not the source's"
         );
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_pending_native_rewind_blocks_both_new_and_unstarted_native_forks() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (harness, starts) = FakeHarness::new()
+            .with_native_rewind()
+            .with_session_starts();
+        let (harness, prompts) = harness.with_sent_prompts();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let source = manager
+            .create_thread(new_thread(host, workspace.path(), "kept"))
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let early = manager
+            .fork_thread(&source.thread_id, &source.turn_id)
+            .await
+            .unwrap();
+        assert!(
+            manager
+                .thread_meta(&early.thread_id)
+                .await
+                .unwrap()
+                .forked_from
+                .unwrap()
+                .native_fork
+        );
+
+        let b = manager
+            .send_message(&source.thread_id, "taken back".into(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            settled_turn(&mut events, &b.turn_id).await,
+            TurnStatus::Completed
+        );
+        let cut = manager
+            .rewind_thread(&source.thread_id, &user_item_id(&b.turn_id), false)
+            .await
+            .unwrap();
+        assert_eq!(cut.method, rein_protocol::RewindMethod::Native);
+        let late = manager
+            .fork_thread(&source.thread_id, &source.turn_id)
+            .await
+            .unwrap();
+        let meta = manager.thread_meta(&late.thread_id).await.unwrap();
+        assert!(!meta.forked_from.unwrap().native_fork);
+        assert!(meta.handoff_pending && meta.resume_id.is_none());
+
+        // A is the tip again and still has the same session id. Even the
+        // fork created before B must use just the visible history.
+        for fork in [early, late] {
+            let sent = manager
+                .send_message(&fork.thread_id, "continue".into(), vec![])
+                .await
+                .unwrap();
+            assert_eq!(
+                settled_turn(&mut events, &sent.turn_id).await,
+                TurnStatus::Completed
+            );
+            let starts = starts.get();
+            let start = starts.last().unwrap();
+            assert!(!start.native_fork && start.resume_id.is_none());
+            let prompts = prompts.get();
+            let prompt = prompts.last().unwrap();
+            assert!(
+                prompt.contains("echo: kept") && !prompt.contains("taken back"),
+                "{prompt}"
+            );
+        }
         manager.shutdown().await;
     }
 
