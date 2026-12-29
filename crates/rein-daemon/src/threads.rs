@@ -4771,11 +4771,11 @@ impl Inner {
         };
         let mut facts = Vec::with_capacity(handles.len());
         for handle in handles {
-            let thread_id = handle.lock().await.meta.thread_id.clone();
-            // Read outside the record lock: the watch registry is another
-            // service.
-            let background = self.link_facts(&thread_id).await.watched;
-            let record = handle.lock().await;
+            let record = handle.read().await;
+            let background = self
+                .link_facts
+                .get()
+                .is_some_and(|source| source.is_watched(&record.meta.thread_id));
             facts.push(ThreadFact {
                 thread_id: record.meta.thread_id.clone(),
                 parent_thread_id: record.meta.parent_thread_id.clone(),
@@ -11317,7 +11317,7 @@ impl ThreadManager {
         let turns = self
             .inner
             .journal
-            .read_journaled_turns(thread_id)
+            .read_turns_for(thread_id, crate::journal::TurnRead::Through(turn_id))
             .await
             .map_err(|error| ManagerError::Internal(error.to_string()))?;
         let position = match turns.iter().position(|turn| &turn.turn_id == turn_id) {
@@ -11330,11 +11330,10 @@ impl ThreadManager {
                 let removed = self
                     .inner
                     .journal
-                    .read_wire_since(thread_id, 0)
+                    .prompt_was_removed(thread_id, turn_id)
                     .await
-                    .map(|events| crate::rewind::removed_turn_ids(&events))
-                    .unwrap_or_default();
-                if removed.contains(turn_id) {
+                    .map_err(|error| ManagerError::Internal(error.to_string()))?;
+                if removed {
                     return Err(ManagerError::Refused {
                         message:
                             "This message was removed by an edit, so there is nothing to fork."
@@ -12010,22 +12009,17 @@ impl ThreadManager {
             });
         }
 
-        let events = self
+        let Some(crate::journal::RewindCut { target, removed }) = self
             .inner
             .journal
-            .read_wire_since(thread_id, 0)
+            .rewind_cut(thread_id, before_item_id)
             .await
-            .map_err(|error| ManagerError::Internal(error.to_string()))?;
-        let prompts = crate::rewind::live_prompts(&events);
-        let Some(index) = prompts
-            .iter()
-            .position(|prompt| prompt.item_id == before_item_id)
+            .map_err(|error| ManagerError::Internal(error.to_string()))?
         else {
             return Err(ManagerError::InvalidRequest(
                 "that message is not in the thread's current history".into(),
             ));
         };
-        let target = prompts[index].clone();
         // A steer is journaled as another user item inside its turn, so editing
         // it would remove the cue that came before it — a message the person
         // did not choose. Only a turn's first prompt can be edited.
@@ -12035,10 +12029,6 @@ impl ThreadManager {
                     .into(),
             ));
         }
-        // Only turns that are still part of this conversation are restored: a
-        // prompt an earlier rewind removed (and whose files were kept) must not
-        // be reverted by a later edit.
-        let removed = crate::rewind::removed_turns(&prompts, index);
         if !record.pending_approvals.is_empty() {
             return Err(ManagerError::Conflict(
                 "an approval is waiting; answer it before editing an earlier prompt".into(),
@@ -12427,22 +12417,18 @@ impl ThreadManager {
                 left_alone: Vec::new(),
             });
         }
-        let events = self
+        let Some(crate::journal::RewindCut { target, removed }) = self
             .inner
             .journal
-            .read_wire_since(thread_id, 0)
+            .rewind_cut(thread_id, before_item_id)
             .await
-            .map_err(|error| ManagerError::Internal(error.to_string()))?;
-        let prompts = crate::rewind::live_prompts(&events);
-        let Some(index) = prompts
-            .iter()
-            .position(|prompt| prompt.item_id == before_item_id)
+            .map_err(|error| ManagerError::Internal(error.to_string()))?
         else {
             return Err(ManagerError::InvalidRequest(
                 "that message is not in the thread's current history".into(),
             ));
         };
-        if !prompts[index].cue {
+        if !target.cue {
             return Err(ManagerError::InvalidRequest(
                 "only the first message of a turn can be edited; this message was steered into a turn that already started"
                     .into(),
@@ -12451,7 +12437,7 @@ impl ThreadManager {
         let method = match native_rewind(
             self.inner.journal.as_ref(),
             &record,
-            &prompts[index].turn_id,
+            &target.turn_id,
             advertised,
         )
         .await?
@@ -12459,7 +12445,6 @@ impl ThreadManager {
             Some(_) => rein_protocol::RewindMethod::Native,
             None => rein_protocol::RewindMethod::Handoff,
         };
-        let removed = crate::rewind::removed_turns(&prompts, index);
         let mut files_available = self.file_rewind_enabled() && record.linked_worktree;
         // Ignored paths the removed turns touched. The dialog says plainly
         // that they will stay as they are, because a restore never rewinds an
@@ -24476,7 +24461,11 @@ impl Inner {
         {
             return false;
         }
-        match self.journal.read_journaled_turns(source_id).await {
+        match self
+            .journal
+            .read_turns_for(source_id, crate::journal::TurnRead::Outline)
+            .await
+        {
             Ok(turns) => {
                 if !turns.last().is_some_and(|last| &last.turn_id == turn_id) {
                     return false;

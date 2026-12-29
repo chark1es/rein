@@ -1516,6 +1516,24 @@ pub(crate) fn running_compactions<'a>(events: impl IntoIterator<Item = &'a Event
         .collect()
 }
 
+/// The live prompt named by an edit and the distinct turns it would cut.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RewindCut {
+    pub(crate) target: crate::rewind::LivePrompt,
+    pub(crate) removed: Vec<TurnId>,
+}
+
+/// Which turns need their complete transcript for a journal read.
+#[derive(Clone, Copy)]
+pub enum TurnRead<'a> {
+    /// Every turn and item.
+    All,
+    /// A fork needs every item through this turn, including late updates.
+    Through(&'a TurnId),
+    /// Only turn order and evidence of completion, for tip checks.
+    Outline,
+}
+
 /// Durable log of domain and projected events.
 #[async_trait]
 pub trait Journal: Send + Sync {
@@ -2044,6 +2062,44 @@ pub trait Journal: Send + Sync {
         &self,
         thread_id: &ThreadId,
     ) -> Result<Vec<JournaledTurn>, JournalError>;
+
+    /// For a fork or tip check. Only the requested prefix has complete
+    /// items. Every turn keeps its place and forkability.
+    async fn read_turns_for(
+        &self,
+        thread_id: &ThreadId,
+        _read: TurnRead<'_>,
+    ) -> Result<Vec<JournaledTurn>, JournalError> {
+        self.read_journaled_turns(thread_id).await
+    }
+
+    /// Locate an editable prompt and the turns after it. Non-SQL journals
+    /// use the complete replay as the reference fold.
+    async fn rewind_cut(
+        &self,
+        thread_id: &ThreadId,
+        item: &str,
+    ) -> Result<Option<RewindCut>, JournalError> {
+        let events = self.read_wire_since(thread_id, 0).await?;
+        let prompts = crate::rewind::live_prompts(&events);
+        Ok(prompts
+            .iter()
+            .position(|prompt| prompt.item_id == item)
+            .map(|index| RewindCut {
+                target: prompts[index].clone(),
+                removed: crate::rewind::removed_turns(&prompts, index),
+            }))
+    }
+
+    /// Whether an edit removed the prompt for a missing fork target.
+    async fn prompt_was_removed(
+        &self,
+        thread_id: &ThreadId,
+        turn: &TurnId,
+    ) -> Result<bool, JournalError> {
+        let events = self.read_wire_since(thread_id, 0).await?;
+        Ok(crate::rewind::removed_turn_ids(&events).contains(turn))
+    }
 
     /// Records the provider's own id for one turn.
     ///
@@ -4018,10 +4074,15 @@ fn fold_subagent(turns: &mut [JournaledTurn], view: &rein_protocol::SubagentView
 
 /// The index of `turn_id` in `turns`, appending an empty turn when this event
 /// is the first one the journal holds for it.
-fn turn_index(turns: &mut Vec<JournaledTurn>, turn_id: &rein_protocol::TurnId) -> usize {
-    match turns.iter().position(|turn| &turn.turn_id == turn_id) {
-        Some(index) => index,
+fn turn_index(
+    positions: &mut HashMap<TurnId, usize>,
+    turns: &mut Vec<JournaledTurn>,
+    turn_id: &rein_protocol::TurnId,
+) -> usize {
+    match positions.get(turn_id) {
+        Some(index) => *index,
         None => {
+            positions.insert(turn_id.clone(), turns.len());
             turns.push(JournaledTurn {
                 turn_id: turn_id.clone(),
                 started_at: None,
@@ -5271,16 +5332,36 @@ impl Journal for SqliteJournal {
         &self,
         thread_id: &ThreadId,
     ) -> Result<Vec<JournaledTurn>, JournalError> {
+        self.read_turns_for(thread_id, TurnRead::All).await
+    }
+
+    async fn rewind_cut(
+        &self,
+        thread_id: &ThreadId,
+        item: &str,
+    ) -> Result<Option<RewindCut>, JournalError> {
+        Ok(self.prompt_history(thread_id, Some(item)).await?.0)
+    }
+
+    async fn prompt_was_removed(
+        &self,
+        thread_id: &ThreadId,
+        turn: &TurnId,
+    ) -> Result<bool, JournalError> {
+        Ok(self.prompt_history(thread_id, None).await?.1.contains(turn))
+    }
+
+    async fn read_turns_for(
+        &self,
+        thread_id: &ThreadId,
+        read: TurnRead<'_>,
+    ) -> Result<Vec<JournaledTurn>, JournalError> {
         #[cfg(test)]
-        self.whole_reads
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let rows = sqlx::query(
-            "SELECT seq, event_json, recorded_at FROM daemon_wire_events
-             WHERE thread_id = ? ORDER BY seq ASC",
-        )
-        .bind(thread_id.as_str())
-        .fetch_all(&self.reader)
-        .await?;
+        if matches!(read, TurnRead::All) {
+            self.whole_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let rows = self.turn_rows(thread_id, read).await?;
         let native_rows = sqlx::query(
             "SELECT turn_id, native_turn_id FROM daemon_turn_native_ids WHERE thread_id = ?",
         )
@@ -5297,6 +5378,9 @@ impl Journal for SqliteJournal {
                 .collect();
 
         let mut turns: Vec<JournaledTurn> = Vec::new();
+        let mut positions = HashMap::new();
+        let mut running = std::collections::BTreeSet::new();
+        let mut prompt_positions = HashMap::new();
         // The turn whose `TurnStarted` has no `TurnCompleted` yet. A queued
         // prompt is journaled under its own turn id while an earlier turn runs,
         // so a row that names only the thread belongs to this turn, not to the
@@ -5307,7 +5391,7 @@ impl Journal for SqliteJournal {
         // one is given to the next turn that starts and has no prompt of its
         // own; a turn that already has its own prompt keeps it, and the held
         // prompt never became a turn.
-        let mut held_prompts: Vec<(u64, JournaledItem)> = Vec::new();
+        let mut held_prompts = std::collections::VecDeque::<(u64, JournaledItem)>::new();
         // Set once a held prompt could not be recovered. It is a message the
         // source showed and no turn owns, so every turn from here on is an
         // ambiguous fork point: copying one would drop a row the source had.
@@ -5324,7 +5408,16 @@ impl Journal for SqliteJournal {
         for row in rows {
             let seq: i64 = row.try_get("seq")?;
             let seq = u64::try_from(seq).unwrap_or(0);
-            let event_json: String = row.try_get("event_json")?;
+            let Some(event_json) = row.try_get::<Option<String>, _>("event_json")? else {
+                // A detail outside the prefix can be the first row naming
+                // a turn. It still establishes order and copied history.
+                let turn_id = TurnId::new(row.try_get::<String, _>("turn_id")?);
+                if !removed_turns.contains(&turn_id) {
+                    let index = turn_index(&mut positions, &mut turns, &turn_id);
+                    turns[index].copied |= row.try_get::<bool, _>("copied")?;
+                }
+                continue;
+            };
             let recorded_at: String = row.try_get("recorded_at")?;
             let recorded_at = DateTime::parse_from_rfc3339(&recorded_at)
                 .map(|value| value.with_timezone(&Utc))
@@ -5340,7 +5433,10 @@ impl Journal for SqliteJournal {
                         continue;
                     }
                     let previous_open = open_turn;
-                    let index = turn_index(&mut turns, &turn_id);
+                    let index = turn_index(&mut positions, &mut turns, &turn_id);
+                    if turns[index].status.is_none() {
+                        running.insert(index);
+                    }
                     turns[index].started_at = Some(started_at);
                     turns[index].started_seq = Some(seq);
                     // An older journal wrote a queued prompt under the turn it
@@ -5355,7 +5451,17 @@ impl Journal for SqliteJournal {
                         if has_own_prompt {
                             lost_prompt = true;
                         } else {
-                            let (prompt_seq, prompt) = held_prompts.remove(0);
+                            let (prompt_seq, prompt) =
+                                held_prompts.pop_front().expect("held prompt");
+                            if let JournaledItem::Item {
+                                item: Item::Message { item_id, .. },
+                                ..
+                            } = &prompt
+                            {
+                                prompt_positions
+                                    .entry(item_id.clone())
+                                    .or_insert((index, prompt_seq));
+                            }
                             turns[index].insert_item(0, prompt_seq, prompt);
                         }
                     }
@@ -5370,7 +5476,7 @@ impl Journal for SqliteJournal {
                     if removed_turns.contains(&turn_id) {
                         continue;
                     }
-                    let index = turn_index(&mut turns, &turn_id);
+                    let index = turn_index(&mut positions, &mut turns, &turn_id);
                     // An explicit authoring time marks a copied record: a live
                     // turn's items carry none and fall back to the journal's.
                     if at.is_some() {
@@ -5395,7 +5501,7 @@ impl Journal for SqliteJournal {
                         && open_turn == Some(index)
                         && turns[index].items.iter().any(is_user_prompt)
                     {
-                        held_prompts.push((seq, JournaledItem::Item { item, at }));
+                        held_prompts.push_back((seq, JournaledItem::Item { item, at }));
                         continue;
                     }
                     // The daemon finishes a streamed reply with one item that
@@ -5427,6 +5533,16 @@ impl Journal for SqliteJournal {
                         }
                         continue;
                     }
+                    if let Item::Message {
+                        item_id,
+                        role: rein_protocol::MessageRole::User,
+                        ..
+                    } = &item
+                    {
+                        prompt_positions
+                            .entry(item_id.clone())
+                            .or_insert((index, seq));
+                    }
                     turns[index].push_item(seq, JournaledItem::Item { item, at });
                 }
                 Event::MessageDelta {
@@ -5438,7 +5554,7 @@ impl Journal for SqliteJournal {
                     if removed_turns.contains(&turn_id) {
                         continue;
                     }
-                    let index = turn_index(&mut turns, &turn_id);
+                    let index = turn_index(&mut positions, &mut turns, &turn_id);
                     if let Some((turn, position)) = streaming.get(&item_id) {
                         if let JournaledItem::Item {
                             item: Item::Message { text: current, .. },
@@ -5470,7 +5586,7 @@ impl Journal for SqliteJournal {
                     if removed_turns.contains(&turn_id) {
                         continue;
                     }
-                    let index = turn_index(&mut turns, &turn_id);
+                    let index = turn_index(&mut positions, &mut turns, &turn_id);
                     turns[index].push_item(seq, JournaledItem::ToolCall { tool_call });
                 }
                 Event::Plan {
@@ -5479,7 +5595,7 @@ impl Journal for SqliteJournal {
                     if removed_turns.contains(&turn_id) {
                         continue;
                     }
-                    let index = turn_index(&mut turns, &turn_id);
+                    let index = turn_index(&mut positions, &mut turns, &turn_id);
                     match turns[index]
                         .items
                         .iter_mut()
@@ -5558,15 +5674,14 @@ impl Journal for SqliteJournal {
                     if removed_turns.contains(&turn_id) {
                         continue;
                     }
-                    let index = turn_index(&mut turns, &turn_id);
+                    let index = turn_index(&mut positions, &mut turns, &turn_id);
                     turns[index].status = Some(status);
                     turns[index].usage = Some(usage);
                     turns[index].changes = changes;
                     turns[index].completed_seq = Some(seq);
+                    running.remove(&index);
                     if open_turn == Some(index) {
-                        open_turn = turns
-                            .iter()
-                            .rposition(|turn| turn.started_at.is_some() && turn.status.is_none());
+                        open_turn = running.last().copied();
                     }
                 }
                 Event::ThreadRewound { before_item_id, .. } => {
@@ -5574,40 +5689,38 @@ impl Journal for SqliteJournal {
                     // prompt and everything after it left the conversation. A
                     // fork must never copy them back, so they leave this reader
                     // too, and any later row that still names one is ignored.
-                    let named = |item: &JournaledItem| {
-                        matches!(
-                            item,
-                            JournaledItem::Item {
-                                item: Item::Message {
-                                    item_id,
-                                    role: rein_protocol::MessageRole::User,
-                                    ..
-                                },
-                                ..
-                            } if item_id.as_str() == before_item_id.as_str()
-                        )
-                    };
-                    let Some(cut) = turns.iter().position(|turn| turn.items.iter().any(named))
-                    else {
+                    let Some(&(cut, cut_seq)) = prompt_positions.get(&before_item_id) else {
                         continue;
                     };
-                    let cut_seq = turns[cut]
-                        .items
-                        .iter()
-                        .position(named)
-                        .and_then(|position| turns[cut].item_seqs.get(position).copied());
+                    drop(running.split_off(&cut));
                     for turn in turns.drain(cut..) {
+                        positions.remove(&turn.turn_id);
+                        for item in turn.items {
+                            if let JournaledItem::Item {
+                                item:
+                                    Item::Message {
+                                        item_id,
+                                        role: rein_protocol::MessageRole::User,
+                                        ..
+                                    },
+                                ..
+                            } = item
+                                && prompt_positions
+                                    .get(&item_id)
+                                    .is_some_and(|(index, _)| *index >= cut)
+                            {
+                                prompt_positions.remove(&item_id);
+                            }
+                        }
                         removed_turns.insert(turn.turn_id);
                     }
                     // A prompt an older journal held without a turn of its own
                     // stays held when it was shown before the cut item, and
                     // leaves with the cut when it was shown after it.
-                    held_prompts.retain(|(seq, _)| cut_seq.is_some_and(|cut_seq| *seq < cut_seq));
+                    held_prompts.retain(|(seq, _)| *seq < cut_seq);
                     // Streamed text still refers to turn indexes the cut dropped.
                     streaming.retain(|_, (turn, _)| *turn < cut);
-                    open_turn = turns
-                        .iter()
-                        .rposition(|turn| turn.started_at.is_some() && turn.status.is_none());
+                    open_turn = running.last().copied();
                 }
                 _ => {}
             }
@@ -7958,6 +8071,119 @@ mod tests {
             goal_continues: false,
         });
         events
+    }
+
+    #[tokio::test]
+    async fn narrow_fork_and_edit_reads_match_replay_across_steers_cuts_and_late_updates() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_prefix");
+        let row = meta("th_prefix");
+        let first = long_turn(&thread, 0, 4, "first");
+        journal.append(&row, &[], &first[..2]).await.unwrap();
+        let steer = Event::ItemCompleted {
+            thread_id: thread.clone(),
+            turn_id: TurnId::new("turn_0"),
+            item: Item::Message {
+                role: rein_protocol::MessageRole::User,
+                item_id: "steer".into(),
+                text: "one more thing".into(),
+                attachments: vec![],
+            },
+            at: None,
+        };
+        journal
+            .append_steer(&row, &[], &[steer], "steer")
+            .await
+            .unwrap();
+        let mut rest = first[2..].to_vec();
+        for turn in 1..=40 {
+            rest.extend(long_turn(&thread, turn, 4, &format!("reply_{turn}")));
+        }
+        rest.push(Event::ThreadRewound {
+            thread_id: thread.clone(),
+            before_item_id: "prompt_2".into(),
+            files_restored: false,
+            restore_id: None,
+            at: Utc::now(),
+        });
+        rest.extend(long_turn(&thread, 41, 4, "last"));
+        for turn in [0, 2] {
+            let mut update = long_turn(&thread, turn, 2, "unused")
+                .into_iter()
+                .find(|e| matches!(e, Event::ToolCall { .. }))
+                .unwrap();
+            if let Event::ToolCall { tool_call, .. } = &mut update {
+                tool_call.output = Some("late update".into());
+            }
+            rest.push(update);
+        }
+        journal.append(&row, &[], &rest).await.unwrap();
+        let full = journal.read_journaled_turns(&thread).await.unwrap();
+        assert_eq!(full.len(), 3);
+        assert_eq!(full[0].steers, ["steer"]);
+        let events = journal.read_wire_since(&thread, 0).await.unwrap();
+        let prompts = crate::rewind::live_prompts(&events);
+        let reads = journal.whole_thread_reads();
+        for mixed in [false, true] {
+            if mixed {
+                sqlx::query("DELETE FROM daemon_event_headers WHERE seq % 2 = 0")
+                    .execute(&journal.pool)
+                    .await
+                    .unwrap();
+            }
+            let through = TurnRead::Through(&full[0].turn_id);
+            let prefix = journal.read_turns_for(&thread, through).await.unwrap();
+            assert_eq!(prefix[..1], full[..1]);
+            assert_eq!(prefix.len(), full.len());
+            let rows = journal.turn_rows(&thread, through).await.unwrap();
+            assert!(
+                rows.iter()
+                    .filter(|row| row
+                        .try_get::<Option<String>, _>("event_json")
+                        .unwrap()
+                        .is_none())
+                    .count()
+                    >= 40 * 4
+            );
+            let outline = journal
+                .read_turns_for(&thread, TurnRead::Outline)
+                .await
+                .unwrap();
+            assert_eq!(outline.len(), full.len());
+            for (turn, expected) in outline.iter().zip(&full) {
+                assert_eq!(turn.turn_id, expected.turn_id);
+                assert_eq!(turn.forkable(), expected.forkable());
+            }
+            for (i, prompt) in prompts.iter().enumerate() {
+                let cut = journal
+                    .rewind_cut(&thread, &prompt.item_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&cut.target, prompt);
+                assert_eq!(cut.removed, crate::rewind::removed_turns(&prompts, i));
+            }
+            assert!(
+                journal
+                    .rewind_cut(&thread, "prompt_2")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                journal
+                    .prompt_was_removed(&thread, &TurnId::new("turn_2"))
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !journal
+                    .prompt_was_removed(&thread, &full[0].turn_id)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(journal.whole_thread_reads(), reads);
     }
 
     /// The streamed deltas of `item_id` in `turn` the journal still holds.

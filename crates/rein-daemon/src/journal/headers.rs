@@ -4,7 +4,9 @@
 //! so a backwards walk can read just that index and these small rows. No
 //! index build over the wire log or rewrite of old tool output at startup.
 
-use super::{JournalError, SqliteJournal};
+use std::collections::{HashMap, HashSet};
+
+use super::{Event, Item, JournalError, RewindCut, SqliteJournal, ThreadId, TurnId, TurnRead};
 
 /// Project the same fields for a new insert, an older row read before the
 /// backfill reaches it, and the backfill itself. The detail thread comes
@@ -120,7 +122,7 @@ impl SqliteJournal {
             "INSERT OR IGNORE INTO daemon_event_headers (seq, kind, turn_id, rewound, prompt, timed, other_thread)
              SELECT e.seq, j.value ->> 1, j.value ->> 2, j.value ->> 3,
                     j.value ->> 4, j.value ->> 5, j.value ->> 6
-             FROM json_each(?) j JOIN daemon_wire_events e ON e.seq = (j.value ->> 0)",
+             FROM json_each(?) j CROSS JOIN daemon_wire_events e ON e.seq = (j.value ->> 0)",
         ).bind(batch).execute(&mut *tx).await?;
         sqlx::query(
             "UPDATE daemon_journal_meta SET value = ?
@@ -132,5 +134,176 @@ impl SqliteJournal {
         .await?;
         tx.commit().await?;
         Ok(next > 0)
+    }
+
+    /// Only the requested prompt needs its text and attachments. Its body
+    /// and the order of prompts and cuts come from the same snapshot.
+    pub(super) async fn prompt_history(
+        &self,
+        thread: &ThreadId,
+        item: Option<&str>,
+    ) -> Result<(Option<RewindCut>, HashSet<TurnId>), JournalError> {
+        type Row = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT prompt, turn_id, rewound, CASE WHEN prompt = ?2 THEN event_json END
+             FROM daemon_wire_with_headers
+             WHERE thread_id = ?1 AND (kind = 'thread_rewound' OR
+                 (kind = 'item_completed' AND prompt IS NOT NULL))
+             ORDER BY seq",
+        )
+        .bind(thread.as_str())
+        .bind(item)
+        .fetch_all(&self.reader)
+        .await?;
+        let mut positions = HashMap::new();
+        let mut cues = HashSet::new();
+        let mut removed = HashSet::new();
+        let mut live: Vec<(String, TurnId, bool, Option<String>)> = Vec::new();
+        for (prompt, turn, rewound, body) in rows {
+            if let (Some(id), Some(turn)) = (prompt, turn) {
+                let turn = TurnId::new(turn);
+                let cue = cues.insert(turn.clone());
+                positions.entry(id.clone()).or_insert(live.len());
+                live.push((id, turn, cue, body));
+            } else if let Some(id) = rewound
+                && let Some(&cut) = positions.get(&id)
+            {
+                for (id, turn, cue, _) in live.drain(cut..) {
+                    positions.remove(&id);
+                    if cue {
+                        cues.remove(&turn);
+                        removed.insert(turn);
+                    }
+                }
+            }
+        }
+        let Some(&index) = item.and_then(|item| positions.get(item)) else {
+            removed.retain(|turn| !cues.contains(turn));
+            return Ok((None, removed));
+        };
+        let (id, turn, cue, body) = &live[index];
+        let Some(body) = body else {
+            return Ok((None, removed));
+        };
+        let Event::ItemCompleted {
+            item:
+                Item::Message {
+                    item_id,
+                    text,
+                    attachments,
+                    role: rein_protocol::MessageRole::User,
+                },
+            turn_id,
+            at,
+            ..
+        } = serde_json::from_str(body)?
+        else {
+            return Ok((None, removed));
+        };
+        if &turn_id != turn || &item_id != id {
+            return Ok((None, removed));
+        }
+        let target = crate::rewind::LivePrompt {
+            item_id,
+            turn_id,
+            cue: *cue,
+            text,
+            attachments,
+            imported: at.is_some(),
+        };
+        let mut seen = HashSet::new();
+        let turns = live
+            .into_iter()
+            .skip(index)
+            .filter_map(|(_, turn, _, _)| seen.insert(turn.clone()).then_some(turn))
+            .collect();
+        Ok((
+            Some(RewindCut {
+                target,
+                removed: turns,
+            }),
+            removed,
+        ))
+    }
+
+    /// Pick the prefix by first appearance, not by completion. A queued
+    /// prompt can precede the running turn's last reply, and a late update
+    /// can still belong to an earlier turn. Read prompts, cuts, starts and
+    /// ends on both sides for the same visibility and legacy queue fold.
+    pub(super) async fn turn_rows(
+        &self,
+        thread: &ThreadId,
+        read: TurnRead<'_>,
+    ) -> Result<Vec<sqlx::sqlite::SqliteRow>, JournalError> {
+        let through = match read {
+            TurnRead::All => {
+                return Ok(sqlx::query(
+                    "SELECT seq, event_json, recorded_at FROM daemon_wire_events
+                     WHERE thread_id = ? ORDER BY seq",
+                )
+                .bind(thread.as_str())
+                .fetch_all(&self.reader)
+                .await?);
+            }
+            TurnRead::Outline => {
+                // Only the first detail and the first copied item can
+                // affect turn order or forkability. Keep all the control
+                // rows so an edit or an older queued prompt still wins.
+                return Ok(sqlx::query(
+                    "WITH tags AS MATERIALIZED (
+                         SELECT seq, kind, turn_id, prompt, timed
+                           FROM daemon_wire_with_headers WHERE thread_id = ?1
+                     ), wanted AS (
+                         SELECT seq FROM tags
+                          WHERE kind IN ('turn_started','turn_completed','thread_rewound')
+                             OR prompt IS NOT NULL
+                         UNION
+                         SELECT MIN(seq) FROM tags
+                          WHERE kind IN ('message_delta','item_completed','tool_call','plan')
+                          GROUP BY turn_id, kind = 'item_completed' AND timed
+                     )
+                     SELECT seq, recorded_at, turn_id, kind = 'item_completed' AND timed AS copied,
+                            CASE WHEN kind IN ('turn_started','turn_completed','thread_rewound')
+                                      OR prompt IS NOT NULL THEN event_json END AS event_json
+                       FROM daemon_wire_with_headers WHERE seq IN (SELECT seq FROM wanted)
+                      ORDER BY seq",
+                )
+                .bind(thread.as_str())
+                .fetch_all(&self.reader)
+                .await?);
+            }
+            TurnRead::Through(id) => id.as_str(),
+        };
+        let rows = sqlx::query(
+            "WITH prefix AS (
+                 SELECT DISTINCT turn_id FROM daemon_wire_with_headers
+                  WHERE thread_id = ?1
+                    AND seq <= (SELECT MIN(seq) FROM daemon_wire_with_headers
+                                  WHERE thread_id = ?1 AND turn_id = ?2
+                                    AND kind IN ('turn_started','turn_completed','message_delta',
+                                                 'item_completed','tool_call','plan'))
+                    AND turn_id IS NOT NULL
+             )
+             SELECT seq, recorded_at, turn_id, kind = 'item_completed' AND timed AS copied,
+                    CASE WHEN kind IN ('turn_started','turn_completed','thread_rewound')
+                               OR prompt IS NOT NULL
+                               OR turn_id IN (SELECT turn_id FROM prefix)
+                               OR kind IN ('system_notice','error','usage_limit_hit',
+                                           'subagent_spawned','subagent_updated','subagent_finished')
+                         THEN event_json END AS event_json
+               FROM daemon_wire_with_headers
+              WHERE thread_id = ?1 AND kind IN (
+                    'turn_started','turn_completed','thread_rewound',
+                    'message_delta','item_completed','tool_call','plan',
+                    'system_notice','error','usage_limit_hit',
+                    'subagent_spawned','subagent_updated','subagent_finished')
+              ORDER BY seq",
+        ).bind(thread.as_str()).bind(through).fetch_all(&self.reader).await?;
+        Ok(rows)
     }
 }
