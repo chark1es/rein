@@ -82,6 +82,15 @@ pub use lifecycle::Quitting;
 pub use settings::{ShellSettings, ShellSettingsState, TrayAvailability};
 pub use updates::UpdateState;
 
+fn register_schemes(app: &tauri::AppHandle) {
+    use tauri_plugin_deep_link::DeepLinkExt;
+    if let Err(error) = app.deep_link().register_all() {
+        diagnostics::warn(&format!(
+            "could not register the rein:// deep link: {error}"
+        ));
+    }
+}
+
 /// Stops the daemon on its own thread and then exits with `code`. Returns
 /// `false` when the thread could not start: the stop has then run here,
 /// bounded, and the exit can go ahead.
@@ -482,11 +491,8 @@ pub fn run() {
                 use tauri::Emitter;
                 use tauri_plugin_deep_link::DeepLinkExt;
 
-                if let Err(error) = app.deep_link().register_all() {
-                    diagnostics::warn(&format!(
-                        "could not register the rein:// deep link: {error}"
-                    ));
-                }
+                #[cfg(not(target_os = "linux"))]
+                register_schemes(&handle);
 
                 let deep_link_handle = app.handle().clone();
                 app.deep_link().on_open_url(move |event| {
@@ -556,6 +562,20 @@ pub fn run() {
                 }
             });
 
+            // On Linux the plugin waits for xdg-mime and update-desktop-database.
+            // Neither has a deadline. Keep both off the event loop and the
+            // runtime's worker pool, even if registration never finishes.
+            #[cfg(target_os = "linux")]
+            {
+                let app = app.handle().clone();
+                if let Err(error) = std::thread::Builder::new()
+                    .name("rein-deep-link".to_owned())
+                    .spawn(move || register_schemes(&app))
+                {
+                    diagnostics::warn(&format!("could not start deep link registration: {error}"));
+                }
+            }
+
             Ok(())
         })
         .build(context)
@@ -620,4 +640,21 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[test]
+fn linux_scheme_registration_runs_off_the_startup_path() {
+    let setup = include_str!("lib.rs")
+        .split_once(".setup(move |app|")
+        .unwrap()
+        .1
+        .split_once(".build(context)")
+        .unwrap()
+        .0;
+    assert!(!setup.contains("register_all("));
+    let compact = setup.split_whitespace().collect::<String>();
+    assert!(compact.contains(r#"#[cfg(not(target_os="linux"))]register_schemes(&handle)"#));
+    assert_eq!(setup.matches("register_schemes(").count(), 2);
+    let (_, after) = setup.split_once("daemon::bootstrap(handle)").unwrap();
+    assert!(after.contains(".spawn(move || register_schemes(&app))"));
 }
