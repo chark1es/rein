@@ -2241,7 +2241,8 @@ let appAway = false;
  * Away, the computer in front probes at the background rate like every other
  * computer, events wait in the queue (still folded at once past
  * {@link EVENT_QUEUE_FLUSH_AT}, so it stays bounded) and the periodic cache
- * save stops: the save on hide already ran. Pushes reach the phone through
+ * save stops: the save on hide already ran. A computer that is out of reach is
+ * not dialed again until the app is back ({@link holdWhileAway}). Pushes reach the phone through
  * FCM whatever the page does. Back, everything resumes at once: the queue
  * folds, a save is scheduled and the front client returns to the
  * foreground rate, probing a link that went quiet.
@@ -2250,6 +2251,8 @@ export function setAppAway(on: boolean): void {
   if (appAway === on) return;
   appAway = on;
   client?.setBackground(on);
+  if (client) holdWhileAway(client);
+  for (const entry of background.values()) holdWhileAway(entry.client);
   if (on) {
     cancelPendingFlush();
     if (saveTimer !== null) {
@@ -2262,6 +2265,21 @@ export function setAppAway(on: boolean): void {
   if (eventQueue.length > 0) flushEvents();
   scheduleCacheSave();
   scheduleBackgroundSave();
+}
+
+/**
+ * Tells a connection whether the app is put away (ADR-297): away, it is not
+ * dialed again after a drop unless a reply of the person's or a start still
+ * waits for that computer (or an upload runs, which the client knows).
+ */
+function holdWhileAway(app: ReinClient): void {
+  app.holdRetries?.(
+    appAway
+      ? () =>
+          outbox.some((entry) => outboxClient(entry.machine) === app) ||
+          (sliceFor(clientKeys.get(app) ?? null)?.pendingCreates.length ?? 0) > 0
+      : null,
+  );
 }
 
 /** Whether the store is in its put-away mode, for tests. */
@@ -3056,6 +3074,7 @@ function shouldPrefetchList(app: ReinClient): boolean {
 function wireClient(app: ReinClient): void {
   if (wiredClients.has(app)) return;
   wiredClients.add(app);
+  if (appAway) holdWhileAway(app);
 
   // Every subscribe on this connection names the threads its own computer
   // follows, read at that moment, so a reconnect after sleep is not replayed

@@ -1568,6 +1568,30 @@ describe("every computer at once (ADR-115)", () => {
     expect(laptop.background).toBe(true);
   });
 
+  it("stops every computer's redials while put away, except where a reply waits (ADR-297)", async () => {
+    const holds: Record<string, (() => boolean) | null> = {};
+    for (const name of ["local", "laptop"]) {
+      clientNamed(name).holdRetries = (needed: (() => boolean) | null) => {
+        holds[name] = needed;
+      };
+    }
+    // A reply written while the laptop was out of reach.
+    for (const listener of clientNamed("laptop").handlers.status) {
+      listener({ ...online(), status: "degraded" });
+    }
+    void store.sendMessage(scopedThreadId(LAPTOP, "t_1"), "On my way");
+    store.setAppAway(true);
+    expect(holds.local?.()).toBe(false);
+    expect(holds.laptop?.()).toBe(true);
+
+    // Sent: nothing waits for the laptop any more.
+    for (const listener of clientNamed("laptop").handlers.status) listener(online());
+    await vi.waitFor(() => expect(holds.laptop?.()).toBe(false));
+
+    store.setAppAway(false);
+    expect(holds).toEqual({ local: null, laptop: null });
+  });
+
   it("keeps a computer brought to the front at the background rate while put away", () => {
     store.setAppAway(true);
     store.focusMachine(LAPTOP);

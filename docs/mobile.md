@@ -70,6 +70,8 @@ setup screen in front of it:
   the app counts as put away: the computer in front probes at the background rate (every 60 s)
   like every other computer, thread changes wait in a bounded queue instead of being folded every
   250 ms, and the periodic save of threads to the phone stops (the save on hide already ran).
+  A computer whose connection drops meanwhile is not dialed again, whatever the network does, unless a
+  reply, a new thread or an upload of yours still waits for it (ADR-297).
   Alerts still arrive through FCM. The page shown again, or the shell's resume event, brings it all
   back at once (ADR-221).
 - Android also tells the app when the default network changes or when a background block on it
