@@ -14,6 +14,7 @@ import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { useTitlebarTint } from "@/components/common/MachineMark";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
 import { RenameThreadDialog } from "@/components/shell/lazyDialogs";
 import { SidebarReveal } from "@/components/shell/Sidebar";
@@ -68,6 +69,18 @@ import { isWaiting, threadWaits, waitsPhrase } from "@/lib/waits";
 import { HarnessSwitch } from "./HarnessSwitch";
 
 const NO_TURNS: StreamTurn[] = [];
+
+/** The words a turn goes through: the state keeps the longest one's room. */
+const STATE_WORDS = [
+  "thinking",
+  "searching",
+  "reading",
+  "editing",
+  "runningTool",
+  "needsApproval",
+  "queued",
+  "doneUnread",
+] as const;
 
 /**
  * The thread and IDE views each mount their own view switch, so choosing a
@@ -273,6 +286,7 @@ export function ThreadHeader({
       <GitActions
         summary={summary}
         showButton={showButton}
+        paused={summary.agent_state === "awaiting_approval"}
         panelOpen={gitOpen}
         onPanelOpenChange={setGitOpen}
       />
@@ -367,24 +381,26 @@ export function ThreadHeader({
         <ThreadForkLine summary={summary} />
       </div>
 
-      {/* Before the state, not among the actions: the badge arrives with the
-          forge's answer, a moment after the header, and from here it takes
-          its room from the title instead of shoving the state sideways. */}
+      {/* The project's actions and the badge arrive a moment after the header,
+          with `rein.json` and the forge's answer. Between the title and what
+          is always there, they take their room from the title and move no
+          button (ADR-299). */}
+      <ProjectActionsMenu summary={summary} />
       <ThreadPullRequestBadge threadId={summary.thread_id} />
 
-      {summary.agent_state !== "awaiting_approval" || stale || unreachable ? (
-        <CollapsedLabelTip label={stateLabel}>
-          <div className={cn("q-th-state", summary.needs_attention && "q-accent")}>
-            <AgentGlyph glyph={glyph} size={14} />
-            <span className="q-clabel">{stateLabel}</span>
-          </div>
-        </CollapsedLabelTip>
-      ) : null}
+      <CollapsedLabelTip label={stateLabel}>
+        <div className={cn("q-th-state", summary.needs_attention && "q-accent")}>
+          <AgentGlyph glyph={glyph} size={14} />
+          <SwapLabel
+            className="q-clabel"
+            labels={[stateLabel, ...STATE_WORDS.map((word) => t(`glyph.${word}`))]}
+          />
+        </div>
+      </CollapsedLabelTip>
 
       <div className="q-th-actions">
-        {gitActions(summary.agent_state !== "awaiting_approval")}
         {/* Stop lives in the composer, in Send's place (Composer.tsx). */}
-        <ProjectActionsMenu summary={summary} />
+        {gitActions(true)}
         {threadMenu}
         <span className="q-vsep" />
         <ViewCluster terminalOpen={terminalOpen} onToggleTerminal={onToggleTerminal} />

@@ -252,16 +252,17 @@
       "createPr": "向 {{repo}} 创建 PR"
     },
     "phase": {
-      "generating_message": "正在撰写提交信息…",
+      "generating_message": "正在撰写信息…",
       "committing": "正在提交…",
       "pushing": "正在推送…",
       "pulling": "正在拉取…",
       "creating_branch": "正在创建分支…",
-      "generating_pr": "正在撰写拉取请求…",
-      "opening_pr": "正在创建拉取请求…",
-      "checking_pr": "正在检查是否已有拉取请求…"
+      "generating_pr": "正在撰写 PR…",
+      "opening_pr": "正在创建 PR…",
+      "checking_pr": "正在检查 PR…"
     },
     "hint": {
+      "approval": "请先处理审批。",
       "loading": "正在读取 git 状态…",
       "unavailable": "无法读取 git 状态。",
       "unavailableBecause": "无法读取 git 状态：{{error}}",

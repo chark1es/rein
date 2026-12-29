@@ -344,6 +344,50 @@ describe("the title bar tint (ADR-150)", () => {
   });
 });
 
+describe("ThreadHeader while an approval waits (ADR-299)", () => {
+  afterEach(cleanup);
+
+  /** What stands in the header, in order: its buttons, and the state word. */
+  function row(): string[] {
+    const header = document.querySelector(".q-th-head") as HTMLElement;
+    return [...header.querySelectorAll<HTMLElement>("button, .q-th-state")].map((node) =>
+      node.classList.contains("q-th-state")
+        ? "state"
+        : (node.getAttribute("aria-label") ??
+            (node.classList.contains("main") ? "git" : node.textContent)) ||
+          "button",
+    );
+  }
+
+  it("keeps every button and the state in place, and the git button idle", () => {
+    renderHeader([turn({ status: "running" })], { ...summary, agent_state: "thinking" });
+    const before = row();
+    expect(before).toContain("git");
+    expect(before).toContain("state");
+    cleanup();
+
+    renderHeader([turn({ status: "running" })], { ...summary, agent_state: "awaiting_approval" });
+    expect(row()).toEqual(before);
+    const git = document.querySelector(".q-git-part.main") as HTMLElement;
+    expect(git.getAttribute("aria-disabled")).toBe("true");
+    expect(
+      (document.querySelector(".q-git-part.menu") as HTMLElement).matches(
+        "[disabled], [data-disabled]",
+      ),
+    ).toBe(true);
+    // The word says what the thread waits for.
+    expect(document.querySelector(".q-th-state")?.textContent).toBe("Needs approval");
+  });
+
+  it("holds the room of every common state word, so they change in place", () => {
+    renderHeader([turn({ status: "running" })], { ...summary, agent_state: "thinking" });
+    const room = [...document.querySelectorAll<HTMLElement>(".q-th-state [data-text]")].map(
+      (node) => node.dataset.text,
+    );
+    expect(room).toEqual(expect.arrayContaining(["Reading", "Running tool", "Needs approval"]));
+  });
+});
+
 describe("ThreadHeader without Stop", () => {
   afterEach(() => {
     cleanup();
