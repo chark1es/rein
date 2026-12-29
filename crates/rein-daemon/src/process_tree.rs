@@ -350,6 +350,12 @@ impl ChildTree {
     /// Windows keeps its job (and the child's handle) until the tree is
     /// dropped, so looking reaps nothing that matters there.
     pub(crate) fn exited(&mut self) -> io::Result<bool> {
+        if self.child.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "child is still being reaped",
+            ));
+        }
         #[cfg(unix)]
         {
             if self.reaped {
@@ -624,6 +630,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// that repository fails until someone deletes them by hand.
 #[cfg(unix)]
 const TERM_GRACE: Duration = Duration::from_secs(1);
+#[cfg(not(unix))]
+const TERM_GRACE: Duration = Duration::ZERO;
 
 /// How long output may still be arriving after the child is gone.
 const OUTPUT_GRACE: Duration = Duration::from_secs(1);

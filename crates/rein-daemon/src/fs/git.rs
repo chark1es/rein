@@ -94,8 +94,18 @@ pub(super) fn may_have_repo(workspace: &Path) -> bool {
         return true;
     }
     workspace.ancestors().any(|dir| {
-        dir.symlink_metadata().map_or(true,|m|m.is_symlink()) ||
-        [".git","HEAD"].iter().any(|name| !matches!(dir.join(name).symlink_metadata(),Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+        if dir
+            .symlink_metadata()
+            .map_or(true, |meta| meta.is_symlink())
+        {
+            return true;
+        }
+        [".git", "HEAD"]
+            .iter()
+            .any(|name| match dir.join(name).symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                _ => true,
+            })
     })
 }
 
@@ -167,7 +177,7 @@ pub fn status_map(workspace: &Path) -> StatusMap {
 pub fn repository_root(workspace: &Path) -> Option<PathBuf> {
     let stdout = run_git(workspace, &["rev-parse", "--show-toplevel"])?;
     let stdout = stdout.strip_suffix(b"\n").unwrap_or(&stdout);
-    let root = String::from_utf8_lossy(stdout).into_owned();
+    let root = std::str::from_utf8(stdout).ok()?;
     if root.is_empty() {
         None
     } else {

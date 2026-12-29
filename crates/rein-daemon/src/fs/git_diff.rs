@@ -915,7 +915,6 @@ struct BlobStream {
     _deadline: Watchdog,
     tree: ChildTree,
     reader: std::io::BufReader<std::process::ChildStdout>,
-    writer: Option<std::thread::JoinHandle<()>>,
     broken: bool,
 }
 
@@ -941,14 +940,14 @@ impl BlobStream {
         let stdout = child.stdout.take()?;
         let input: String = specs.iter().map(|spec| format!("{spec}\0")).collect();
         // Written from another thread: git answers while it reads.
-        let writer = std::thread::spawn(move || {
+        // A helper may inherit stdin. Never wait for its reader on drop.
+        std::thread::spawn(move || {
             let _ = stdin.write_all(input.as_bytes());
         });
         Some(Self {
             _deadline: deadline,
             tree,
             reader: std::io::BufReader::new(stdout),
-            writer: Some(writer),
             broken: false,
         })
     }
@@ -1039,9 +1038,6 @@ impl BlobStream {
 impl Drop for BlobStream {
     fn drop(&mut self) {
         self.tree.kill();
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
-        }
     }
 }
 
@@ -1380,7 +1376,9 @@ pub(super) fn head(repo: &Path) -> Result<Option<String>, FsError> {
 /// A shallow boundary also prints no parents, so inspect its stored object.
 pub(super) fn commit_range(repo: &Path, sha: &str) -> Result<(String, String, String), FsError> {
     if !valid_sha(sha) {
-        return Err(FsError::Invalid("Expected a hexadecimal commit id.".into()));
+        return Err(FsError::Invalid(format!(
+            "`{sha}` is not a commit object id. Use a hex sha of at least 4 characters."
+        )));
     }
     let [log, no_signatures, utf8] = git::LOG;
     let out = run_git(
@@ -1415,6 +1413,7 @@ pub(super) fn blobs<const N: usize>(
     specs: [(&str, &str); N],
 ) -> Result<[Blob; N], FsError> {
     let mut result = std::array::from_fn(|_| Blob::Missing);
+    let requested = specs;
     let specs = specs.map(|(rev, path)| format!("{rev}:{path}"));
     let mut offset = 0;
     while offset < N {
@@ -1430,9 +1429,44 @@ pub(super) fn blobs<const N: usize>(
             }
         }
         if result[offset - 1] != Blob::TooLarge {
-            let status = stream.tree.wait().map_err(|e| FsError::Io(e.to_string()))?;
-            if stream._deadline.fired() || !status.success() {
+            let status = loop {
+                if stream._deadline.fired() {
+                    return Err(FsError::Io("git cat-file timed out".into()));
+                }
+                if let Some(status) = stream
+                    .tree
+                    .try_wait()
+                    .map_err(|e| FsError::Io(e.to_string()))?
+                {
+                    break status;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            if !status.success() {
                 return Err(FsError::Io("git cat-file failed or timed out".into()));
+            }
+        }
+    }
+    // Batch mode also prints "missing" for an unknown revision or a
+    // missing object in a damaged checkout, even if Git exits successfully.
+    // Confirm only negative answers against the pinned tree.
+    for (blob, (rev, path)) in result.iter().zip(requested) {
+        if *blob == Blob::Missing && rev != EMPTY_TREE {
+            let entry = run_git(
+                repo,
+                &[
+                    "ls-tree",
+                    "-z",
+                    "--full-tree",
+                    rev,
+                    "--",
+                    &format!(":(literal){path}"),
+                ],
+            )?;
+            if !entry.is_empty() {
+                return Err(FsError::Io(
+                    "git could not read a blob named by the tree".into(),
+                ));
             }
         }
     }
@@ -1885,7 +1919,7 @@ mod tests {
         assert_eq!(git::spawns_under(repo) - before, 1);
         assert_eq!(blob_at(repo, "HEAD", "big").unwrap(), Blob::TooLarge);
         assert_eq!(blob_at(repo, "HEAD", "missing").unwrap(), Blob::Missing);
-        assert!(blob_at(repo.parent().unwrap(), "HEAD", "small").is_err());
+        assert!(blob_at(repo, "1234567890abcdef", "small").is_err());
     }
 
     fn review_repo() -> tempfile::TempDir {
