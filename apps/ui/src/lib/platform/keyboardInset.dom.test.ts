@@ -138,6 +138,86 @@ describe("bootKeyboardInset", () => {
     vi.unstubAllGlobals();
   });
 
+  function withDock() {
+    const dock = document.createElement("div");
+    dock.className = "q-dock";
+    dock.append(input);
+    document.body.append(dock);
+    const cancel = vi.fn();
+    const animate = vi.fn().mockReturnValue({ cancel });
+    dock.animate = animate;
+    input.focus();
+    return { animate, cancel };
+  }
+
+  function willChange(height: number, durationMs = 250) {
+    const detail = { height, durationMs, curve: 2 };
+    window.dispatchEvent(new CustomEvent("rein-keyboard-will-change", { detail }));
+    return frame();
+  }
+
+  it("lays out the dock once and slides it from its old place on show and hide", async () => {
+    boot();
+    const { animate, cancel } = withDock();
+    await willChange(340);
+    expect(inset()).toBe("340px");
+    expect(animate).toHaveBeenCalledWith(
+      [{ transform: "translateY(340px)" }, { transform: "translateY(0)" }],
+      { duration: 200, easing: "ease-out" },
+    );
+    await viewportHeight(620);
+    await viewportHeight(460);
+    expect(animate).toHaveBeenCalledTimes(1);
+    await willChange(0);
+    expect(inset()).toBe("");
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(animate.mock.calls[1]?.[0][0].transform).toBe("translateY(-340px)");
+  });
+
+  it("stops moving a dock that left the screen", async () => {
+    boot();
+    const { cancel } = withDock();
+    await willChange(340);
+    input.parentElement?.remove();
+    await viewportHeight(800);
+    expect(inset()).toBe("");
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns to the measured viewport if the change never comes", async () => {
+    vi.useFakeTimers();
+    try {
+      boot();
+      withDock();
+      const shown = willChange(340, 100);
+      vi.advanceTimersToNextFrame();
+      await shown;
+      expect(inset()).toBe("340px");
+      vi.advanceTimersByTime(180);
+      expect(inset()).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("falls back for a toolbar, zero duration, reduced motion and interactive dismissal", async () => {
+    boot();
+    const { animate } = withDock();
+    await willChange(60);
+    await willChange(340, 0);
+    expect(inset()).toBe("");
+    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    await willChange(340);
+    expect(inset()).toBe("");
+    await viewportHeight(460);
+    expect(inset()).toBe("340px");
+    vi.stubGlobal("matchMedia", () => ({ matches: false }));
+    document.dispatchEvent(new Event("touchstart"));
+    await willChange(0);
+    expect(inset()).toBe("340px");
+    expect(animate).not.toHaveBeenCalled();
+  });
+
   it("does nothing on a desktop", async () => {
     boot(false);
     input.focus();

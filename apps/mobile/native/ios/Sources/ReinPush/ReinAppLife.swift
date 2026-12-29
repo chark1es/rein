@@ -68,6 +68,15 @@ final class ReinAppLife {
           self?.settleNetwork()
         },
       ]
+      #if DEBUG
+      // Exercise interactive dismissal on devices before enabling in store builds.
+      for name in [UIResponder.keyboardWillShowNotification, UIResponder.keyboardWillHideNotification] {
+        self.observers.append(
+          center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+            self?.keyboardWillChange(note)
+          })
+      }
+      #endif
       self.pathMonitor.pathUpdateHandler = { [weak self] path in
         self?.networkPath(path)
       }
@@ -98,6 +107,30 @@ final class ReinAppLife {
   func uiDrawn() {
     launchCover?.removeFromSuperview()
     launchCover = nil
+  }
+
+  /// Only a full-width keyboard docked to this window can predict its
+  /// covered height. Floating keyboards leave the visual viewport in charge.
+  private func keyboardWillChange(_ note: Notification) {
+    guard let view = webView, let window = view.window,
+      let screen = window.windowScene?.screen,
+      let info = note.userInfo,
+      let frame = info[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+      let duration = info[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double,
+      duration.isFinite, duration > 0, !UIAccessibility.isReduceMotionEnabled,
+      info[UIResponder.keyboardIsLocalUserInfoKey] as? Bool != false
+    else { return }
+    let hiding = note.name == UIResponder.keyboardWillHideNotification
+    let local = view.convert(frame, from: screen.coordinateSpace)
+    let covered = view.bounds.intersection(local)
+    guard hiding || (!covered.isNull && covered.width >= view.bounds.width - 1
+      && covered.maxY >= view.bounds.maxY - 1) else { return }
+    let height = hiding ? 0 : Int(covered.height.rounded())
+    let milliseconds = Int((duration * 1_000).rounded())
+    let curve = info[UIResponder.keyboardAnimationCurveUserInfoKey] as? Int ?? 0
+    view.evaluateJavaScript(
+      "window.dispatchEvent(new CustomEvent('rein-keyboard-will-change', " +
+        "{ detail: { height: \(height), durationMs: \(milliseconds), curve: \(curve) } }));")
   }
 
   private func networkPath(_ path: NWPath) {

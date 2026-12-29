@@ -8,6 +8,10 @@ object ActivityRules {
   /** A stalled page must never hold the starting window indefinitely. */
   fun keepSplash(drawn: Boolean, elapsedMs: Long): Boolean = !drawn && elapsedMs < 1_500L
 
+  /** Distance back from the final layout. The last frame always rests at zero. */
+  fun keyboardTranslation(start: Int, end: Int, progress: Float): Float =
+    (end - start) * (1f - progress.coerceIn(0f, 1f))
+
   /** `Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`. */
   const val FLAG_LAUNCHED_FROM_HISTORY = 0x00100000
 
