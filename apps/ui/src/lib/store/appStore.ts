@@ -3228,8 +3228,9 @@ function wireClient(app: ReinClient): void {
     }
     noteMachineReady(getState().focus ?? LOCAL_MACHINE);
     // Queue rows are keyed by the daemon's revision counter, which starts over
-    // with a new daemon: a reconnect refetches them from scratch.
-    setState({ ...getState(), queues: {} });
+    // with a new daemon: a reconnect reads them again, and any answer replaces
+    // the ones kept on screen meanwhile (ADR-297).
+    setState({ ...getState(), queues: outdatedQueues(getState().queues) });
     // An Undo offered before the connection dropped was planned from the old
     // list; the list is re-seeded now, so it is withdrawn rather than replayed
     // over whatever the daemon says the threads look like.
@@ -3265,6 +3266,44 @@ function wireClient(app: ReinClient): void {
       }
     });
   });
+}
+
+/**
+ * Queue rows from before a reconnect: still shown, and older than any answer.
+ * An edit or a removal pressed on one is the daemon's to refuse.
+ */
+function outdatedQueues(queues: Record<ThreadId, ThreadQueue>): Record<ThreadId, ThreadQueue> {
+  return Object.fromEntries(
+    Object.entries(queues).map(([threadId, queue]) => [threadId, { ...queue, revision: -1 }]),
+  );
+}
+
+/**
+ * Brings a computer's queue rows in step with its list, once it has it again
+ * after a (re)connect: rows of threads with nothing waiting go, and the rest
+ * are read. In the background only the threads held there have rows to show.
+ */
+function refreshQueues(key: MachineKey | null): void {
+  const slice = sliceFor(key);
+  if (!slice) return;
+  const front = key === getState().focus;
+  const waiting = (threadId: ThreadId) => (slice.threads[threadId]?.queued_count ?? 0) > 0;
+  const gone = Object.entries(slice.queues).filter(
+    ([threadId, queue]) => queue.revision < 0 && !waiting(threadId),
+  );
+  if (gone.length > 0) {
+    patchMachine(key, (current) => {
+      const queues = { ...current.queues };
+      for (const [threadId] of gone) delete queues[threadId];
+      return { queues };
+    });
+  }
+  for (const threadId of Object.keys(slice.threads)) {
+    if (!waiting(threadId)) continue;
+    if (front || slice.logs[threadId] || slice.queues[threadId]) {
+      void loadThreadQueue(idOn(key, threadId));
+    }
+  }
 }
 
 /** What a hello says about the daemon, as connection fields. */
@@ -3475,7 +3514,7 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
   patchBackground(app, (slice) => ({
     ...readyFields(state, info),
     connection: { ...slice.connection, error: null },
-    queues: {},
+    queues: outdatedQueues(slice.queues),
     // Any other log kept from when it was in front may stop short of what
     // the daemon skipped: it catches up when it is in front again. Marked
     // before the replay is folded, so its cursor stays where it was.
@@ -3492,8 +3531,10 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
   noteMachineHello(app, info);
   syncThreadWatch();
   if (unbroken.size > 0) flushEvents();
-  if (keepList) prefetchedLists.delete(app);
-  else void listBackground(key, app);
+  if (keepList) {
+    prefetchedLists.delete(app);
+    refreshQueues(key);
+  } else void listBackground(key, app);
   noteMachineReady(key);
 }
 
@@ -3590,6 +3631,7 @@ function applyBackgroundList(
   // Read from the daemon run now live; otherwise the next resume reads it again.
   entry.listedBoot = forBoot !== null && forBoot === entry.ready?.daemonBootId ? forBoot : null;
   entry.savedEpoch = epoch;
+  refreshQueues(key);
   void saveBackground(key, entry);
   return true;
 }
@@ -4017,6 +4059,8 @@ export function focusMachine(
       replayingReady = false;
     }
   }
+  // Queue rows a reconnect left unread there are read now.
+  if (Object.values(incoming.queues).some(({ revision }) => revision < 0)) refreshQueues(key);
   // New threads adopted while it was in the back are read whole now.
   for (const threadId of entry.reread.splice(0)) {
     if (getState().logs[threadId]) void loadThread(threadId, 0, { fresh: true });
@@ -4884,9 +4928,7 @@ async function keepThreadList(): Promise<void> {
   listedHostKey = liveHostKey;
   listedBootId = liveBootId;
   viewHostKey = liveHostKey;
-  for (const summary of Object.values(state.threads)) {
-    if (summary.queued_count > 0) void loadThreadQueue(summary.thread_id);
-  }
+  refreshQueues(state.focus);
 }
 
 export async function loadThreads(): Promise<void> {
@@ -4944,13 +4986,10 @@ export async function loadThreads(): Promise<void> {
       listedBootId = forBoot === liveBootId ? forBoot : null;
       viewHostKey = forHost;
     }
-    // A reload clears the cached rows (the daemon's revision counter starts
-    // over), so every thread that still has queued messages fetches them now.
-    // Waiting for an unrelated event would hide the queue for as long as a
-    // rate-limit pause lasts.
-    for (const summary of Object.values(threads)) {
-      if (summary.queued_count > 0) void loadThreadQueue(summary.thread_id);
-    }
+    // Every thread that still has queued messages reads them now: waiting for
+    // an unrelated event would leave the rows as they were, or none, for as
+    // long as a rate-limit pause lasts.
+    refreshQueues(getState().focus);
   } catch (error) {
     if (target !== client) {
       if (target) {

@@ -897,7 +897,9 @@ const UNKNOWN_OUTCOME_KINDS = new Set([
  *
  * A permission mode change is not here: it is never resent. A copy of a
  * raise that never arrived would still land after a change made meanwhile
- * on another device, so its outcome is left unknown instead.
+ * on another device, so its outcome is left unknown instead. Nor is `snooze`:
+ * the daemon takes no snooze inside `once`, and a bare second copy would put
+ * a thread back to sleep that was woken elsewhere since.
  */
 const ONCE_ACTIONS = new Set<ClientRequest["type"]>([
   "pin_thread",
@@ -933,7 +935,10 @@ function onceRequestType(body: ClientRequest): ClientRequest["type"] {
 /** Reads that can wait behind a large, partially reassembled reply. */
 function bulkRead(type: ClientRequest["type"]): boolean {
   return (
-    type === "get_thread" || type === "list_threads" || type === "get_blob" || type === "fs_download"
+    type === "get_thread" ||
+    type === "list_threads" ||
+    type === "get_blob" ||
+    type === "fs_download"
   );
 }
 

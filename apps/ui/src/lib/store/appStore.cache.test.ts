@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ClientRequest, Event, ResponseBody, ThreadSummary } from "@/gen";
+import type { ClientRequest, Event, QueuedMessage, ResponseBody, ThreadSummary } from "@/gen";
 import type { CursorSeed, EventEnvelope, ReadyInfo } from "@/lib/client/types";
 
 import { memoryBackend } from "./cache/backend";
@@ -1799,6 +1799,66 @@ describe("a reconnect that replayed the gap (ADR-297)", () => {
     await flush();
     expect(turns(app)).toEqual(["u1", "u2"]);
     expect(app.getState().logs.t1).toMatchObject({ loaded: true, loading: false, nextSeq: 42 });
+  });
+});
+
+describe("queued messages across a new session (ADR-297)", () => {
+  const row = (id: string) =>
+    ({ message_id: id, text: id, attachments: [] }) as unknown as QueuedMessage;
+  const listed = (queued: number, revision: number) => {
+    fake.answers.set("list_threads", () => ({
+      type: "threads",
+      threads: [{ ...summary("t1"), queued_count: queued, queue_revision: revision }],
+    }));
+  };
+  const ids = (app: AppStore) => app.getState().queues.t1?.queued.map((each) => each.message_id);
+
+  /** t1 with one queued row at revision 9. */
+  async function waiting(): Promise<AppStore> {
+    listed(1, 9);
+    fake.answers.set("get_thread_queue", () => ({
+      type: "thread_queue",
+      queued: [row("q_old")],
+      total: 1,
+      next_offset: 1,
+      revision: 9,
+    }));
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    expect(ids(app)).toEqual(["q_old"]);
+    return app;
+  }
+
+  it("keeps the rows until the restarted daemon answers, whose revisions start lower", async () => {
+    const app = await waiting();
+    const empty = vi.fn();
+    const stop = app.store.subscribe(() => {
+      if (!ids(app)?.length) empty();
+    });
+    listed(1, 1);
+    fake.answers.set("get_thread_queue", () => ({
+      type: "thread_queue",
+      queued: [row("q_new")],
+      total: 1,
+      next_offset: 1,
+      revision: 1,
+    }));
+    connect(ready({ reconnected: true, resumedFrom: 41, daemonBootId: "boot_b" }));
+    expect(ids(app)).toEqual(["q_old"]);
+    await flush();
+    expect(ids(app)).toEqual(["q_new"]);
+    expect(app.getState().queues.t1?.revision).toBe(1);
+    expect(empty).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("drops the rows of a thread with nothing waiting any more", async () => {
+    const app = await waiting();
+    listed(0, 1);
+    connect(ready({ reconnected: true, resumedFrom: 41, daemonBootId: "boot_b" }));
+    await flush();
+    expect(app.getState().queues.t1).toBeUndefined();
   });
 });
 
