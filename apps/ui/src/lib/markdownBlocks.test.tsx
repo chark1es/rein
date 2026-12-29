@@ -46,6 +46,12 @@ const SAMPLES = [
   "* item\n\n  ```\n  code in item\n\n  more\n  ```\n\nafter",
   "Line one  \nhard break\n\n**bold** and _it_ and `code`.",
   "```\nunclosed fence\n\nstill code",
+  // In a fence these are only code.
+  "Intro\n\n```html\n<div>\n\n  <p>hi</p>\n</div>\n```\n\nAfter the code.",
+  "Intro\n\n```tsx\nreturn (\n<App>\n\n</App>\n);\n```\n\nAfter the code.",
+  'Intro\n\n~~~js\nconst quoted = /[^"]+/;\n\n[ref]: not a link\n~~~\n\nAfter the code.',
+  // A footnote's mark with no footnote is text.
+  "One [^x] mark.\n\nTwo.\n\nThree.",
 ];
 
 /** Texts whose next characters change how a line already seen is read. */
@@ -64,6 +70,9 @@ const TRICKY = [
   "one\n\ntwo\n\n[ref]: https://example.com\n\nthree",
   "one\n\n<div>\n\nthree",
   "one\n\ntwo\r\n\r\nthree",
+  "one\n\n```html\n<b>\n```\n\n<div>\n\nthree",
+  // Past the point where cutting stops, a definition still reaches back.
+  "see [ref]\n\n* item\n\n  ```\n  code\nout\n\n[ref]: https://example.com\n\nend",
 ];
 
 describe("splitMarkdownBlocks", () => {
@@ -86,6 +95,17 @@ describe("splitMarkdownBlocks", () => {
       "Two.\n\n",
       "Three.",
     ]);
+  });
+
+  it("cuts around a fence whose code looks like HTML, a definition or a footnote", () => {
+    for (const code of ["<div>\n\n</div>", "<App />", 'x.match(/[^"]/)', "[ref]: x"]) {
+      const fence = `\`\`\`tsx\n${code}\n\`\`\`\n\n`;
+      expect(splitMarkdownBlocks(`One.\n\n${fence}Two.`), code).toEqual([
+        "One.\n\n",
+        fence,
+        "Two.",
+      ]);
+    }
   });
 
   it("keeps text with document-wide syntax whole", () => {

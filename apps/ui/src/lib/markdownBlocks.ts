@@ -13,10 +13,11 @@
  * When the text uses syntax that ties distant blocks together, it is not cut.
  */
 
-// Footnotes, an HTML block (which may run past a blank line), and link
-// definitions (which apply document-wide, also inside quotes and list items).
+// An HTML block (which may run past a blank line), and the definition of a
+// link or a footnote (which applies document-wide, also inside quotes and list
+// items). A footnote's mark alone does nothing: with no definition it is text.
 const DOCUMENT_WIDE =
-  /\[\^|^ {0,3}<[A-Za-z!?/]|^[ \t]*(?:(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t]))[ \t]*)*\[[^\]\n]+\]:/m;
+  /^ {0,3}<[A-Za-z!?/]|^[ \t]*(?:(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t]))[ \t]*)*\[[^\]\n]+\]:/m;
 // A backtick fence's info string cannot hold a backtick.
 const FENCE = /^ {0,3}(`{3,}(?![^`\n]*`)|~{3,})/;
 const BLANK = /^[ \t]*$/;
@@ -115,14 +116,7 @@ function scan(text: string, base: Checkpoint | null): string[] | null {
   const from = base?.prefix.length ?? 0;
   // Every rule below reads one line at a time, and the checkpoint ends on a
   // line break, so testing the new lines alone matches testing all of them.
-  const tail = from === 0 ? text : text.slice(from);
-  if (
-    tail.includes("\r") ||
-    (from === 0 && text.startsWith("\uFEFF")) ||
-    DOCUMENT_WIDE.test(tail)
-  ) {
-    return null;
-  }
+  if (text.indexOf("\r", from) >= 0 || (from === 0 && text.startsWith("\uFEFF"))) return null;
   const blocks = base ? base.blocks.slice() : [];
   let blockStart = base?.blockStart ?? 0;
   let fence = base?.fence ?? null;
@@ -147,6 +141,8 @@ function scan(text: string, base: Checkpoint | null): string[] | null {
     }
     const line = text.slice(lineStart, newline < 0 ? text.length : newline);
     linesRead += 1;
+    // Not in a fence, where HTML, JSX and `[a]:` are only code.
+    if (fence === null && DOCUMENT_WIDE.test(line)) return null;
     const opener = FENCE.exec(line)?.[1];
     if (fence !== null) {
       // A line left of an indented fence may close the list item holding it,
@@ -178,6 +174,9 @@ function scan(text: string, base: Checkpoint | null): string[] | null {
     lineStart = newline + 1;
   }
   if (stopped) {
+    // The rest may be code or not, which is not followed: any of it that would
+    // reach back into the blocks already cut keeps the text whole.
+    if (DOCUMENT_WIDE.test(text.slice(lineStart))) return null;
     // Nothing more is cut, whatever comes later.
     checkpoint = {
       prefix: text.slice(0, text.lastIndexOf("\n") + 1),
