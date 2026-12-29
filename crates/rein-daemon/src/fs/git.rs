@@ -85,7 +85,7 @@ fn priority(status: GitFileStatus) -> u8 {
 
 // Only skip discovery on a definite miss. Check again on every listing so
 // git init, nested checkouts and .git files take effect immediately.
-fn may_have_repo(workspace: &Path) -> bool {
+pub(super) fn may_have_repo(workspace: &Path) -> bool {
     if !workspace.is_absolute()
         || ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]
             .iter()
@@ -166,7 +166,8 @@ pub fn status_map(workspace: &Path) -> StatusMap {
 /// The repository root that contains `workspace`, if any.
 pub fn repository_root(workspace: &Path) -> Option<PathBuf> {
     let stdout = run_git(workspace, &["rev-parse", "--show-toplevel"])?;
-    let root = String::from_utf8_lossy(&stdout).trim().to_owned();
+    let stdout = stdout.strip_suffix(b"\n").unwrap_or(&stdout);
+    let root = String::from_utf8_lossy(stdout).into_owned();
     if root.is_empty() {
         None
     } else {
@@ -346,6 +347,16 @@ mod tests {
             status_map(&child).for_path("new"),
             Some(GitFileStatus::Untracked)
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn checkout_names_keep_trailing_spaces() {
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("project ");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        assert_eq!(repository_root(&repo), Some(repo.canonicalize().unwrap()));
     }
 
     /// The files answer what `git` answers, with no git run.

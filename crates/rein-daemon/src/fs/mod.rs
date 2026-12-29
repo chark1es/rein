@@ -1049,18 +1049,28 @@ impl FsService {
                 // past git's similarity threshold after the move, the index
                 // still records the rename, so it is asked next.
                 let earlier = match git::repository_root(&root) {
-                    Some(repo) => {
-                        let repo_rel = git_diff::repo_path(&root, &repo, &rel_path);
-                        earlier_side(
-                            &root,
-                            &repo,
-                            "HEAD",
-                            &[&["HEAD"], &["--cached", "HEAD"]],
-                            &repo_rel,
-                            &mut too_large,
-                        )?
+                    Some(repo) => match git_diff::head(&repo)? {
+                        Some(head) => {
+                            let repo_rel = git_diff::repo_path(&root, &repo, &rel_path);
+                            let blob = git_diff::blob_at(&repo, &head, &repo_rel)?;
+                            earlier_side(
+                                &root,
+                                &repo,
+                                &head,
+                                &[&[&head], &["--cached", &head]],
+                                &repo_rel,
+                                blob,
+                                &mut too_large,
+                            )?
+                        }
+                        None => EarlierSide::absent(),
+                    },
+                    None if !git::may_have_repo(&root) => EarlierSide::absent(),
+                    None => {
+                        return Err(FsError::Io(
+                            "could not determine the repository root".into(),
+                        ));
                     }
-                    None => EarlierSide::absent(),
                 };
                 let before = earlier.bytes;
                 let before_text = before.as_deref().and_then(text::decode);
@@ -1162,7 +1172,7 @@ impl FsService {
                 let repo = git::repository_root(&root).ok_or_else(|| {
                     FsError::NotFound("This workspace is not a git repository.".into())
                 })?;
-                let info = git_diff::resolve_base(&root, base.as_deref())?;
+                let info = git_diff::resolve_base_in_repo(&repo, base.as_deref())?;
                 let repo_rel = git_diff::repo_path(&root, &repo, &rel_path);
                 let mut too_large = working.too_large;
                 let earlier = earlier_side(
@@ -1171,6 +1181,7 @@ impl FsService {
                     &info.merge_base,
                     &[&[&info.merge_base[..]]],
                     &repo_rel,
+                    git_diff::blob_at(&repo, &info.merge_base, &repo_rel)?,
                     &mut too_large,
                 )?;
                 let before = earlier.bytes;
@@ -1206,10 +1217,10 @@ impl FsService {
                 let repo = git::repository_root(&root).ok_or_else(|| {
                     FsError::NotFound("This workspace is not a git repository.".into())
                 })?;
-                let full = git_diff::resolve_commit(&repo, sha)?;
-                let short = git_diff::short_sha(&repo, &full);
+                let (full, short, parent) = git_diff::commit_range(&repo, sha)?;
                 let repo_rel = git_diff::repo_path(&root, &repo, &rel_path);
-                let parent = git_diff::first_parent(&repo, &full)?;
+                let [old, new] =
+                    git_diff::blobs(&repo, [(&parent, &repo_rel), (&full, &repo_rel)])?;
                 // A commit review shows the commit's own blobs. The working
                 // tree may be any size; it is not part of this answer.
                 let mut too_large = false;
@@ -1219,10 +1230,11 @@ impl FsService {
                     &parent,
                     &[&[&parent[..], &full[..]]],
                     &repo_rel,
+                    old,
                     &mut too_large,
                 )?;
                 let before = earlier.bytes;
-                let committed = match git_diff::blob_at(&repo, &full, &repo_rel)? {
+                let committed = match new {
                     git_diff::Blob::Bytes(bytes) => Some(bytes),
                     git_diff::Blob::TooLarge => {
                         too_large = true;
@@ -1699,6 +1711,7 @@ fn earlier_side(
     rev: &str,
     ranges: &[&[&str]],
     repo_rel: &str,
+    blob: git_diff::Blob,
     too_large: &mut bool,
 ) -> Result<EarlierSide, FsError> {
     let present = |blob: git_diff::Blob, too_large: &mut bool, old_path: Option<String>| match blob
@@ -1718,11 +1731,11 @@ fn earlier_side(
         }
         git_diff::Blob::Missing => None,
     };
-    if let Some(side) = present(git_diff::blob_at(repo, rev, repo_rel)?, too_large, None) {
+    if let Some(side) = present(blob, too_large, None) {
         return Ok(side);
     }
     for range in ranges {
-        let Some(old) = git_diff::renamed_from_range(repo, range, repo_rel) else {
+        let Some(old) = git_diff::renamed_from_range(repo, range, repo_rel)? else {
             continue;
         };
         let Some(shown) = git_diff::bounded_rename(workspace, repo, &old) else {
