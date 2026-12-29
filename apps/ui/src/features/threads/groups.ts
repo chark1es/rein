@@ -21,13 +21,16 @@ import {
   type AppState,
   claimThreadUndo,
   clientFor,
+  endPatch,
   getState,
+  layPatches,
   type NewThreadPlace,
   type NewThreadTarget,
   openNewChat,
   openNewThreadOn,
+  type PatchPlan,
   patchMachine,
-  pinThread,
+  pinThreadsQuietly,
   store,
   threadTarget,
   unpinThreadsQuietly,
@@ -40,6 +43,7 @@ import {
   mergedRows,
   scopedThreadId,
 } from "@/lib/store/machines";
+import { shownThread } from "@/lib/store/pendingPatches";
 import {
   asGroup,
   type InGroups,
@@ -161,18 +165,29 @@ export async function setThreadsGroup(
 ): Promise<boolean> {
   let error: unknown = null;
   let ok = true;
-  for (const id of ids) {
-    const { key, threadId, client } = threadTarget(id);
-    if (!client || !groupsOnMachine(key)) {
-      ok = false;
-      continue;
+  const now = Date.now();
+  const asked = ids.map((id) => ({ ...threadTarget(id), id }));
+  // Every row moves now (ADR-296), though a group lists its threads in the
+  // order they joined, so the requests still go one by one.
+  const patches = layPatches(
+    asked.map(({ id, key }, index) => ({
+      changes: groupsOnMachine(key)
+        ? [{ threadId: id, change: joining(group, new Date(now + index).toISOString()) }]
+        : [],
+    })),
+  );
+  for (const [index, { key, threadId, client }] of asked.entries()) {
+    let accepted = false;
+    if (client && groupsOnMachine(key)) {
+      try {
+        await client.request({ type: "set_thread_group", thread_id: threadId, group });
+        accepted = true;
+      } catch (caught) {
+        error ??= caught;
+      }
     }
-    try {
-      await client.request({ type: "set_thread_group", thread_id: threadId, group });
-    } catch (caught) {
-      ok = false;
-      error ??= caught;
-    }
+    endPatch(patches[index] ?? null, accepted);
+    if (!accepted) ok = false;
   }
   if (error !== null) {
     failed(
@@ -181,6 +196,16 @@ export async function setThreadsGroup(
     );
   }
   return ok;
+}
+
+/** A thread as it reads in `group` (in none with `null`), joined at `at` if it was not in it. */
+function joining(group: ThreadGroup | null, at: string): PatchPlan["changes"][number]["change"] {
+  return (thread) => {
+    const { group: current, ...rest } = thread;
+    if (group === null) return rest;
+    const joinedAt = current?.id === group.id ? current.joined_at : at;
+    return { ...rest, group: { ...group, joined_at: joinedAt } };
+  };
 }
 
 /** The computers that hold a group's members, each once. */
@@ -198,9 +223,12 @@ function memberMachines(group: MergedGroup, state: AppState = getState()): Machi
  * computer is asked on its own, and a failure there never stops the next;
  * a computer that is not online, or whose request failed, is remembered as
  * pending and asked again once it is back (`syncThreadGroups`). A failure
- * raises one notice. Answers whether every online computer took it.
+ * raises one notice. Answers whether every online computer took it. The
+ * members on online computers read as `next` at once (ADR-296).
  */
 async function eachComputer(
+  group: MergedGroup,
+  next: ThreadGroup | null,
   machines: readonly MachineKey[],
   later: (key: MachineKey) => PendingWrite,
   send: (key: MachineKey) => Promise<boolean>,
@@ -208,14 +236,28 @@ async function eachComputer(
 ): Promise<boolean> {
   let error: unknown = null;
   let ok = true;
-  for (const key of machines) {
+  const front = getState().focus;
+  const patches = layPatches(
+    machines.map((key) => ({
+      changes: group.members
+        .filter((member) => machineOfRow(member.thread_id, front) === key)
+        .map((member) => ({
+          threadId: member.thread_id,
+          change: joining(next, member.group?.joined_at ?? ""),
+        })),
+    })),
+  );
+  for (const [index, key] of machines.entries()) {
+    const patch = patches[index] ?? null;
     const write = later(key);
     if (!reachable(key)) {
+      endPatch(patch, false);
       remember(write);
       continue;
     }
     try {
       if (await send(key)) {
+        endPatch(patch, true);
         // Anything older still waiting for this computer is covered now.
         forget(write);
         continue;
@@ -225,6 +267,7 @@ async function eachComputer(
       ok = false;
       error ??= caught;
     }
+    endPatch(patch, false);
     rememberFailed(write);
   }
   if (error !== null) failed(failure, error);
@@ -238,6 +281,8 @@ async function eachComputer(
 export async function renameThreadGroup(group: MergedGroup, name: string): Promise<boolean> {
   const renamed: ThreadGroup = { id: group.id, name, named_at: new Date().toISOString() };
   return eachComputer(
+    group,
+    renamed,
     memberMachines(group),
     (machine) => ({ kind: "rename", machine, group: renamed }),
     async (key) => {
@@ -268,7 +313,10 @@ export function newestJoin(group: MergedGroup, key: MachineKey, state: AppState)
   let newest: string | null = null;
   for (const member of group.members) {
     if (machineOfRow(member.thread_id, state.focus) !== key || !member.group) continue;
-    const at = member.group.joined_at;
+    // The daemon's own time, not the one a join still on its way shows (ADR-296).
+    const { threadId } = threadTarget(member.thread_id, state);
+    const listed = sliceIn(key, state)?.threads[threadId]?.group;
+    const at = listed?.id === group.id ? listed.joined_at : member.group.joined_at;
     if (newest === null || joinOrder(at) > joinOrder(newest)) newest = at;
   }
   return newest;
@@ -292,6 +340,8 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
     };
   };
   return eachComputer(
+    group,
+    null,
     machines,
     (machine) => ({
       kind: "ungroup",
@@ -375,8 +425,7 @@ export async function pinThreadGroup(
   let done: Set<string>;
   let undos: UndoEntry[] = [];
   if (pin) {
-    done = new Set();
-    for (const { id } of now) if (await pinThread(id)) done.add(id);
+    done = await pinThreadsQuietly(now.map(({ id }) => id));
   } else {
     ({ unpinned: done, undos } = await unpinThreadsQuietly(now.map(({ id }) => id)));
   }
@@ -1118,7 +1167,8 @@ export function groupOfRow(id: string, state: AppState = getState()): string | n
   const key = machineOfRow(id, state.focus);
   if (!groupsOnMachine(key, state)) return null;
   const { threadId } = threadTarget(id, state);
-  return sliceIn(key, state)?.threads[threadId]?.group?.id ?? null;
+  const slice = sliceIn(key, state);
+  return (slice && shownThread(slice, threadId))?.group?.id ?? null;
 }
 
 /** A group as every connected computer's rows make it up now, outside React. */

@@ -282,9 +282,10 @@ export function CommandPalette() {
   const localThreads = useWhileOpen((state) => state.threads);
   const localHosts = useWhileOpen((state) => state.hosts);
   const elsewhere = useWhileOpen((state) => state.elsewhere);
+  const pendingPatches = useWhileOpen((state) => state.pendingPatches);
   const { threads, hosts } = useMemo(
-    () => mergedRows({ threads: localThreads, hosts: localHosts, elsewhere }),
-    [localThreads, localHosts, elsewhere],
+    () => mergedRows({ threads: localThreads, hosts: localHosts, elsewhere, pendingPatches }),
+    [localThreads, localHosts, elsewhere, pendingPatches],
   );
   const focus = useWhileOpen((state) => state.focus);
   const memoryOn = useMemoryOn();

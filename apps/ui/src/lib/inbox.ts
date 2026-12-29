@@ -19,8 +19,7 @@
 import type { HarnessKind, HostId, ThreadSection, ThreadSummary } from "@/gen";
 import { hostEnabled } from "@/lib/host-switch";
 import type { Route } from "@/lib/router";
-import type { AppState, DropOverlay, ThreadFilterState, UiState } from "@/lib/store/appStore";
-import { withPlacement } from "@/lib/threadDrop";
+import type { AppState, ThreadFilterState, UiState } from "@/lib/store/appStore";
 import { parseSearchQuery, threadMatches } from "@/lib/threadSearch";
 
 /** The five sections, in the order the list shows them. */
@@ -285,19 +284,6 @@ export function partitionThreads(
   };
 }
 
-/**
- * Shows a thread where a drag or move put it while the daemon applies it
- * (the store's `dropOverlay`); only its placement fields change.
- */
-export function withDrop(
-  overlay: DropOverlay | null | undefined,
-): (thread: ThreadSummary) => ThreadSummary {
-  return (thread) => {
-    const dropped = overlay?.threads[thread.thread_id];
-    return dropped ? withPlacement(thread, dropped) : thread;
-  };
-}
-
 /** The sidebar's layout preferences that change the partition. */
 export type InboxLayout = {
   workingSection: boolean;
@@ -314,20 +300,19 @@ export type InboxLayout = {
 /**
  * The parts of the app state the inbox is built from. A component reads these
  * fields one by one (`useInboxInput`), never the whole state, so a streamed
- * token, which changes only a thread's log, does not rebuild the list (ADR-114).
+ * token, which changes only a thread's log, does not rebuild the list
+ * (ADR-114). `threads` are the merged rows, pending actions included.
  */
-export type InboxInput = Pick<AppState, "threads" | "dropOverlay" | "hosts"> & {
+export type InboxInput = Pick<AppState, "threads" | "hosts"> & {
   ui: Pick<UiState, "query" | "filter">;
 };
 
 export function inboxForState(state: InboxInput, now: number, layout: InboxLayout): InboxPartition {
-  const visible = Object.values(state.threads)
-    .map(withDrop(state.dropOverlay))
-    .filter(
-      (thread) =>
-        matchesQuery(thread, state.ui.query, state.hosts[thread.host]?.name) &&
-        matchesFilter(thread, state.ui.filter, now, state.hosts[thread.host]?.name),
-    );
+  const visible = Object.values(state.threads).filter(
+    (thread) =>
+      matchesQuery(thread, state.ui.query, state.hosts[thread.host]?.name) &&
+      matchesFilter(thread, state.ui.filter, now, state.hosts[thread.host]?.name),
+  );
   return partitionThreads(visible, {
     now,
     workingSection: layout.workingSection && !layout.groupByProject,

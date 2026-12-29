@@ -822,7 +822,7 @@ describe("every computer at once (ADR-115)", () => {
       hosts: slice.hosts,
     }));
     const merged = mergeMachineRows({ threads: state.threads, hosts: state.hosts }, others);
-    const parts = inboxForState({ ...merged, dropOverlay: null, ui: state.ui }, Date.now(), {
+    const parts = inboxForState({ ...merged, ui: state.ui }, Date.now(), {
       workingSection: false,
       groupByProject: false,
     });
@@ -999,8 +999,8 @@ describe("every computer at once (ADR-115)", () => {
     const { ReinRequestError } = await import("@/lib/client/errors");
     const local = clientNamed("local");
     const laptop = clientNamed("laptop");
-    // The desktop holds its first answer: the laptop is asked meanwhile, and
-    // the desktop's second thread waits for its first.
+    // The desktop holds its first answer: the laptop and the desktop's second
+    // thread are asked meanwhile.
     let answerFirst: (value: unknown) => void = () => undefined;
     local.request = vi.fn((body: Body) => {
       local.requests.push(body);
@@ -1031,7 +1031,8 @@ describe("every computer at once (ADR-115)", () => {
     await settle();
     const settles = (client: FakeClient) =>
       client.requests.filter((body) => body.type === "settle_thread").map((body) => body.thread_id);
-    expect(settles(local)).toEqual(["t_1"]);
+    // Neither the desktop's slow first answer nor the laptop holds up the rest.
+    expect(settles(local)).toEqual(["t_1", "t_2"]);
     expect(settles(laptop)).toEqual(["t_1"]);
     answerFirst({ type: "ok" });
     const done = await settling;

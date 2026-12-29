@@ -45,6 +45,7 @@ import {
   toggleTerminal,
   useApp,
 } from "@/lib/store/appStore";
+import { shownThread } from "@/lib/store/pendingPatches";
 import type { ApprovalItem, MessageItem, ThreadLog } from "@/lib/store/projection";
 import { cn } from "@/lib/utils";
 import { ApprovalCard } from "./ApprovalCard";
@@ -145,7 +146,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   "use memo";
   const format = useFormat();
   const { t } = useTranslation(["thread", "common"]);
-  const summary = useApp((state) => state.threads[threadId]);
+  const summary = useApp((state) => shownThread(state, threadId));
   const host = useApp((state) => state.hosts[summary?.host ?? ""]);
   const log = useApp((state) => state.logs[threadId]);
   const queued = useApp((state) => state.queues[threadId]?.queued);
@@ -194,7 +195,10 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   // under the person's eyes, or a thread reached by a link or a reload, is
   // recorded as visited instead of reading Unread in the list, while its
   // window is shown and focused (`VisitWhileViewed`).
-  const unread = summary ? isUnread(summary) : false;
+  // Read from the daemon's own summary: a refused visit puts the mark back
+  // on `summary`, and that must not ask again.
+  const listed = useApp((state) => state.threads[threadId]);
+  const unread = listed ? isUnread(listed) : false;
 
   // The delegated row in the stream opens the right panel's Subagents tab on
   // desktop, or the sheet's Subagents segment on a phone.

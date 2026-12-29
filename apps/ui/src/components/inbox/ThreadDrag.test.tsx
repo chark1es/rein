@@ -140,7 +140,7 @@ function renderList(options: { lifecycle?: number; query?: string; grouped?: boo
   store.setState({
     ...state,
     threadLifecycle: options.lifecycle ?? 3,
-    dropOverlay: null,
+    pendingPatches: {},
     threads: Object.fromEntries(threads.map((row) => [row.thread_id, row])),
     ui: { ...state.ui, query: options.query ?? "" },
   });
@@ -517,7 +517,7 @@ describe("dragging with no pins", () => {
     store.setState({
       ...state,
       threadLifecycle: 3,
-      dropOverlay: null,
+      pendingPatches: {},
       threads: Object.fromEntries(unpinned.map((entry) => [entry.thread_id, entry])),
     });
     const parts = partitionThreads(unpinned, { now: Date.now(), workingSection: false });

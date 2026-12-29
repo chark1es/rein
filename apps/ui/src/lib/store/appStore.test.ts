@@ -122,6 +122,7 @@ import {
   WORKTREE_START_TIMEOUT_MS,
 } from "./appStore";
 import { setHeldReplyStorageForTests } from "./heldReplies";
+import { mergedRows } from "./machines";
 import { createThreadLog, foldEvents } from "./projection";
 
 function hostSummary(hostId: string): HostSummary {
@@ -2561,14 +2562,17 @@ describe("dragging and moving threads (T3's drop and Move up/down)", () => {
     fake.request.mock.calls.map((call) => call[0] as { type: string; [key: string]: unknown });
   const flat = { workingSection: false, groupByProject: false };
   const order = (section: "pinned" | "active") =>
-    inboxForState(getState(), Date.now(), flat)[section].map((thread) => thread.thread_id);
+    inboxForState({ ...getState(), ...mergedRows(getState()) }, Date.now(), flat)[section].map(
+      (thread) => thread.thread_id,
+    );
 
   function seed(rows: Array<[string, Partial<ThreadSummary>]>, lifecycle = 3) {
     const state = getState();
     store.setState({
       ...state,
       threadLifecycle: lifecycle,
-      dropOverlay: null,
+      pendingPatches: {},
+      connection: { ...state.connection, status: "online" },
       ui: {
         ...state.ui,
         query: "",
@@ -2600,7 +2604,12 @@ describe("dragging and moving threads (T3's drop and Move up/down)", () => {
   });
 
   afterEach(() => {
-    store.setState({ ...getState(), threadLifecycle: 1, dropOverlay: null });
+    store.setState({
+      ...getState(),
+      threadLifecycle: 1,
+      pendingPatches: {},
+      connection: { ...getState().connection, status: "offline" },
+    });
     resetThreadUndo();
     vi.unstubAllGlobals();
   });
@@ -2625,8 +2634,8 @@ describe("dragging and moving threads (T3's drop and Move up/down)", () => {
     expect(key > "f" && key < "m").toBe(true);
     (answer as unknown as () => void)();
     expect(await done).toBe(true);
-    // Answered, but the summary still has the old key: the overlay holds.
-    expect(getState().dropOverlay?.done).toBe(true);
+    // Answered, but the summary still has the old key: the patch holds.
+    expect(getState().pendingPatches.c?.[0]?.done).toBe(true);
     expect(order("active")).toEqual(["a", "c", "b"]);
     const state = getState();
     store.setState({
@@ -2636,7 +2645,7 @@ describe("dragging and moving threads (T3's drop and Move up/down)", () => {
         c: { ...(state.threads.c as ThreadSummary), active_order_key: key },
       },
     });
-    expect(getState().dropOverlay).toBeNull();
+    expect(getState().pendingPatches).toEqual({});
     expect(order("active")).toEqual(["a", "c", "b"]);
   });
 
@@ -2649,7 +2658,7 @@ describe("dragging and moving threads (T3's drop and Move up/down)", () => {
       throw new ReinRequestError(protoError("invalid_request", "no"));
     });
     expect(await moveThread("b", "up", flat)).toBe(false);
-    expect(getState().dropOverlay).toBeNull();
+    expect(getState().pendingPatches).toEqual({});
     expect(order("active")).toEqual(["a", "b"]);
   });
 
@@ -2778,7 +2787,7 @@ describe("dragging and moving threads (T3's drop and Move up/down)", () => {
     expect(placement.order_key).toBeTruthy();
     expect(placement.section_keys).toHaveLength(2);
     // The list shows every thread where it was.
-    expect(getState().dropOverlay).toBeNull();
+    expect(getState().pendingPatches).toEqual({});
     expect(order("pinned")).toEqual(["p"]);
     expect(order("active")).toEqual(before);
     expect(getState().threads.p?.pinned).toBe(true);

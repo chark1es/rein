@@ -187,15 +187,23 @@ export type BulkOutcome = {
 };
 
 /**
+ * How many requests of one bulk action wait on a computer at once, where the
+ * order they land in does not matter: enough that a slow link costs a few
+ * round trips instead of one per thread.
+ */
+export const BULK_AT_ONCE = 4;
+
+/**
  * Sends one request per thread, a queue per computer: each computer gets its
- * own threads in the order given, one at a time, and the computers run side
- * by side, so a slow or offline computer never holds up another. A failure
- * stops nothing; every thread is tried and its answer kept.
+ * own threads in the order given, `atOnce` at a time, and the computers run
+ * side by side, so a slow or offline computer never holds up another. A
+ * failure stops nothing; every thread is tried and its answer kept.
  */
 export async function runPerComputer(
   ids: readonly string[],
   machineOf: (id: string) => string | null,
   run: (id: string) => Promise<{ ok: boolean; message?: string; unclear?: boolean }>,
+  atOnce = 1,
 ): Promise<BulkOutcome> {
   const queues = new Map<string | null, string[]>();
   for (const id of ids) {
@@ -208,8 +216,10 @@ export async function runPerComputer(
   const failed: BulkFailure[] = [];
   const unclear: BulkFailure[] = [];
   await Promise.all(
-    [...queues].map(async ([machine, queue]) => {
-      for (const id of queue) {
+    [...queues].flatMap(([machine, queue]) => {
+      const work = async () => {
+        const id = queue.shift();
+        if (id === undefined) return;
         let answer: { ok: boolean; message?: string; unclear?: boolean };
         try {
           answer = await run(id);
@@ -219,7 +229,9 @@ export async function runPerComputer(
         if (answer.ok) accepted.add(id);
         else
           (answer.unclear ? unclear : failed).push({ id, machine, message: answer.message ?? "" });
-      }
+        await work();
+      };
+      return Array.from({ length: Math.min(atOnce, queue.length) }, work);
     }),
   );
   const order = new Map(ids.map((id, index) => [id, index]));

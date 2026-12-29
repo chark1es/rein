@@ -22032,3 +22032,40 @@ still sends copies after 250 ms and closes a path after 5 s without a packet, so
 update for most of the saving. A record is up to 64 KiB, and a small answer behind one waits
 for all of it. A link that cannot deliver even one record within the extended wait can still
 stall and reconnect repeatedly. The wire format is unchanged.
+
+## ADR-296: Thread actions show at the press
+
+**Status:** accepted. Extends ADR-056, ADR-110, ADR-115 and ADR-146.
+
+### Context
+
+Settle, pin, snooze, rename and archive changed the list only when the daemon's new summary arrived, a
+full round trip after the press. On a relay every triage step waited, "settle and next" waited before it
+moved on, and a bulk action moved its rows one round trip at a time. Dragging already showed its result
+early, through one overlay for the whole list.
+
+### Decision
+
+- **A pending patch replaces the drag overlay.** Each computer's copy of the store holds patches by
+  thread (`pendingPatches`). A patch names only the fields its action changes. `threads` stays exactly
+  what the daemon said, so saving, watching and replaying never see a guess. Readers that draw a thread's
+  place, name, group or unread mark go through `shownThreads`, `mergedRows` or `summaryOf`.
+- **A patch ends in one of four ways:** the summary shows the change, the summary changes one of the same
+  fields to something else (the newer word wins), the request is refused, or four seconds pass after the
+  answer with no summary.
+- **Nothing shows early where it could be a lie.** The computer must be online, and a settle, archive or
+  snooze the daemon may refuse waits for the answer. A settle that shows early gives way if the agent
+  starts to work.
+- **"Settle and next" moves on at the press.** A refusal comes back to the thread, unless the person has
+  gone somewhere else.
+- **Undo comes with the action.** It shows the old place at once and sends its requests after the action's
+  own answer. A patch over a field an earlier patch still holds is not judged until that one ends, so an
+  Undo never reads as done before the action it undoes was seen.
+- **Bulk actions show together,** with at most four requests waiting on each computer. Pins carry order
+  keys picked at the press, so the order they land in does not matter. Joining a group still goes one by
+  one, because a group lists its threads in the order they joined.
+
+### Consequences
+
+A row can move and come back when a daemon refuses for a reason its summary does not show. The daemon
+needs no change, and one from before ADR-056 shows its answer as before.

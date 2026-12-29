@@ -33,6 +33,7 @@ import {
   navigate,
   openNewThread,
   openThread,
+  screenMark,
   settleThread,
   settleThreads,
   summaryOf,
@@ -147,7 +148,7 @@ export function planForward(
     ...options,
     now,
   });
-  const source = state.threads[threadId];
+  const source = summaryOf(threadId, state);
   return () => {
     const latest = getState();
     const at = Date.now();
@@ -195,7 +196,7 @@ export function planSendAndNext(threadId: string): ForwardPlan | null {
 
 /**
  * Settles a thread; when it is the one on screen, moves on to the next thread
- * once the settle lands (T3's settle-then-next). A failed settle stays put.
+ * (T3's settle-then-next). A failed settle ends on the thread it was about.
  */
 export function settleAndAdvance(threadId: string): Promise<boolean> {
   return putAwayAndAdvance(threadId, settleThread);
@@ -212,9 +213,36 @@ async function putAwayAndAdvance(
 ): Promise<boolean> {
   const plan =
     isOpenThread(threadId) && advancesHere() ? planForward(threadId, { wrap: true }) : null;
-  const ok = await putAway(threadId);
+  return advanceWith(threadId, plan, () => putAway(threadId));
+}
+
+/**
+ * Puts the open thread away and moves on: at the press when the list already
+ * shows it put away (ADR-296), else once the daemon took it. A refusal comes
+ * back to the thread, unless the person opened something else meanwhile.
+ */
+async function advanceWith(
+  openId: string,
+  plan: ForwardPlan | null,
+  putAway: () => Promise<boolean>,
+): Promise<boolean> {
+  // The next thread may be another computer's; the way back names this one.
+  const back = fixedThreadId(openId);
+  const before = summaryOf(openId);
+  const sent = putAway();
+  if (!plan) return sent;
+  // Only a change made just now: a settled thread being archived was put away already.
+  const thread = summaryOf(openId);
+  if (thread && thread !== before && isSettled(thread) && isOpenThread(openId)) {
+    plan();
+    const moved = screenMark();
+    const ok = await sent;
+    if (!ok && screenMark() === moved) openThread(back);
+    return ok;
+  }
+  const ok = await sent;
   // The person may have opened something else while it was on its way.
-  if (ok && plan && isOpenThread(threadId)) plan();
+  if (ok && isOpenThread(openId)) plan();
   return ok;
 }
 
@@ -236,11 +264,13 @@ export async function settleManyAndAdvance(threadIds: readonly string[]): Promis
           state,
         )
       : null;
-  const settled = await settleThreads(threadIds);
+  if (!openId || openAsked === undefined) {
+    await settleThreads(threadIds);
+    return;
+  }
   // The daemon accepting the open thread's settle is what counts: its new
   // projection comes in a separate frame, possibly after this resolves.
-  if (plan && openId && openAsked !== undefined && settled.has(openAsked) && isOpenThread(openId))
-    plan();
+  await advanceWith(openId, plan, async () => (await settleThreads(threadIds)).has(openAsked));
 }
 
 /** A thread's id as the list names it: plain for the computer in front's own. */

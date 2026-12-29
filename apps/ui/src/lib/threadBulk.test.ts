@@ -216,6 +216,25 @@ describe("runPerComputer", () => {
     expect((await done).done).toEqual(["a:1", "b:1", "a:2", "b:2"]);
   });
 
+  it("keeps no more than the given number of requests waiting on one computer", async () => {
+    const { started, run, release } = gate();
+    const ids = ["a:1", "a:2", "a:3", "a:4", "a:5", "a:6", "b:1"];
+    const done = runPerComputer(ids, machineOf, run, 4);
+    await flush();
+    expect(started).toEqual(["a:1", "a:2", "a:3", "a:4", "b:1"]);
+    // Whichever answers first makes room for the next one, in order.
+    release("a:3");
+    await flush();
+    expect(started.slice(5)).toEqual(["a:5"]);
+    release("a:1", { ok: false, message: "refused" });
+    await flush();
+    expect(started.slice(6)).toEqual(["a:6"]);
+    for (const id of ids) release(id);
+    const outcome = await done;
+    expect(outcome.done).toEqual(["a:2", "a:3", "a:4", "a:5", "a:6", "b:1"]);
+    expect(outcome.failed.map((failure) => failure.id)).toEqual(["a:1"]);
+  });
+
   it("keeps going after a failure and reports each one with its computer", async () => {
     const outcome = await runPerComputer(
       ["a:1", "b:1", "a:2", "b:2", "b:3"],
