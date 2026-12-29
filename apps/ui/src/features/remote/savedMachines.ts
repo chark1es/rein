@@ -131,6 +131,14 @@ export function savedMachines(
   });
 }
 
+/**
+ * Every computer in the record, whoever it is for and whatever its trust: for
+ * what must be cleaned up with it, never for dialing.
+ */
+export function savedMachineIds(): string[] {
+  return read()?.machines.map(({ descriptor }) => descriptor.machineId) ?? [];
+}
+
 /** Drops one computer: it was removed here or from the account. */
 export function forgetSavedMachine(machineId: string): void {
   const record = read();

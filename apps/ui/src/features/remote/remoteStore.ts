@@ -133,8 +133,13 @@ import { connectionOf, keyForMachine, ownMachineIdOf } from "./machineStatus";
 import { mockOffer, offerFromCreate, type PairingOffer } from "./pairingOffer";
 import { DEFAULT_PAIR_SCOPES, orderedScopes } from "./pairingScopes";
 import { type RemoteError, RemoteFailure, remoteErrorText, toRemoteError } from "./remoteError";
-import { addMachineBack, clearRemovedMachines, removeMachineHere } from "./removedMachines";
-import { clearSavedMachines, forgetSavedMachine } from "./savedMachines";
+import {
+  addMachineBack,
+  clearRemovedMachines,
+  removedMachines,
+  removeMachineHere,
+} from "./removedMachines";
+import { clearSavedMachines, forgetSavedMachine, savedMachineIds } from "./savedMachines";
 import { CREDENTIALS_SECRET } from "./secretStore";
 import {
   currentConnectClient,
@@ -969,10 +974,15 @@ async function consumePendingDeepLinks(): Promise<void> {
   if (oidc) await finishCallback(new URLSearchParams(oidc), { deepLink: true });
 }
 
-/** Connect machines whose resume tickets were issued to the current key. */
+/**
+ * Connect machines whose resume tickets were issued to the current key, also
+ * before the account was read: the ones dialed from the last launch's record,
+ * and the ones removed here since.
+ */
 function knownMachineIds(): string[] {
   const state = remoteStore.getState();
   const ids = new Set([...state.machines, ...state.linkedMachines].map((machine) => machine.id));
+  for (const id of [...savedMachineIds(), ...removedMachines()]) ids.add(id);
   const active = readActiveRemote();
   if (active) ids.add(active.machineId);
   return [...ids];
