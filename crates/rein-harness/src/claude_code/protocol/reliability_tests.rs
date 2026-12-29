@@ -1017,7 +1017,13 @@ fn only_a_new_root_init_changes_the_resume_id() {
         r#"{"type":"system","subtype":"init","session_id":"child","parent_tool_use_id":"tool"}"#
             .to_owned(),
     ] {
-        assert!(parser.push_line(&line).is_empty(), "{line}");
+        assert!(
+            parser
+                .push_line(&line)
+                .iter()
+                .all(|event| matches!(event, HarnessEvent::Progress)),
+            "{line}"
+        );
         assert_eq!(parser.session_id(), Some("two"));
     }
 }

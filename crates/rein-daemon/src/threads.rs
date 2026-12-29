@@ -26988,6 +26988,22 @@ impl Inner {
                 }
                 continue;
             }
+            // A session switch belongs to the live process even if a queued
+            // prompt's write later fails. Persist it before the hold below.
+            // Only the original SessionStarted spends a fork, import or rewind.
+            if let HarnessEvent::SessionChanged { session_id } = event {
+                if record.started_generation == Some(generation)
+                    && record.history_rejected != Some(generation)
+                    && record.handoff_satisfied_by != Some(generation)
+                    && record.meta.resume_id.as_ref() != Some(&session_id)
+                {
+                    record.meta.resume_id = Some(session_id);
+                    if let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await {
+                        tracing::warn!(thread_id = %record.meta.thread_id, %error, "failed to save a changed session id");
+                    }
+                }
+                continue;
+            }
             // The harness's own goal changed (ADR-144): a thread fact, kept
             // on its row, not a turn event.
             if let HarnessEvent::Goal { report } = event {
@@ -27401,7 +27417,8 @@ impl Inner {
 
             match event {
                 // Taken out above, before any turn bookkeeping.
-                HarnessEvent::CommandsAdvertised { .. }
+                HarnessEvent::SessionChanged { .. }
+                | HarnessEvent::CommandsAdvertised { .. }
                 | HarnessEvent::SteerReceipt { .. }
                 | HarnessEvent::PromptSuggestion { .. }
                 | HarnessEvent::Goal { .. } => {}
@@ -27446,19 +27463,6 @@ impl Inner {
                     if !self.store_reported_controls(&mut record, controls) {
                         continue;
                     }
-                }
-                HarnessEvent::SessionChanged { session_id } => {
-                    // This pump still owns the live generation. Only change
-                    // where the next launch resumes. The initial start spent
-                    // any native fork, import and rewind exactly once.
-                    if record.started_generation != Some(generation)
-                        || record.history_rejected == Some(generation)
-                        || record.handoff_satisfied_by == Some(generation)
-                        || record.meta.resume_id.as_ref() == Some(&session_id)
-                    {
-                        continue;
-                    }
-                    record.meta.resume_id = Some(session_id);
                 }
                 HarnessEvent::SessionStarted { session_id } => {
                     let fork_id = record.meta.thread_id.clone();
