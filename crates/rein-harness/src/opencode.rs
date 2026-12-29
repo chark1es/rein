@@ -327,15 +327,7 @@ impl Harness for OpenCodeHarness {
             }
         };
         let program = self.program(&install);
-        if !spec.workspace.is_dir() {
-            return Err(HarnessError::Spawn {
-                harness: self.kind(),
-                message: format!(
-                    "workspace {} is not a directory on this host",
-                    spec.workspace.display()
-                ),
-            });
-        }
+        crate::agent_process::check_workspace(self.kind(), &spec.workspace).await?;
         if let Some(version) = parse_semver(&install.version) {
             if version < parse_semver(MINIMUM_OPENCODE_VERSION).unwrap_or_default() {
                 return Err(HarnessError::Spawn {
@@ -1639,12 +1631,14 @@ async fn launch(program: &HarnessProgram, spec: &SessionSpec) -> Result<Launched
         command.envs(NO_PROJECT_CONFIG);
     }
 
-    let mut child = crate::agent_process::spawn(command).map_err(|error| {
-        LaunchError::Other(HarnessError::Spawn {
-            harness: kind,
-            message: format!("failed to spawn {}: {error}", program.path().display()),
-        })
-    })?;
+    let mut child = crate::agent_process::on_worker(move || crate::agent_process::spawn(command))
+        .await
+        .map_err(|error| {
+            LaunchError::Other(HarnessError::Spawn {
+                harness: kind,
+                message: format!("failed to spawn {}: {error}", program.path().display()),
+            })
+        })?;
     let pid = child.id().ok_or_else(|| {
         LaunchError::Other(HarnessError::Spawn {
             harness: kind,

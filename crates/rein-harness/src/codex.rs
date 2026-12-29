@@ -262,15 +262,7 @@ impl Harness for CodexHarness {
             }
         };
         let program = self.program(&install);
-        if !spec.workspace.is_dir() {
-            return Err(HarnessError::Spawn {
-                harness: self.kind(),
-                message: format!(
-                    "workspace {} is not a directory on this host",
-                    spec.workspace.display()
-                ),
-            });
-        }
+        crate::agent_process::check_workspace(self.kind(), &spec.workspace).await?;
 
         let mut command = program.command();
         command
@@ -303,10 +295,12 @@ impl Harness for CodexHarness {
         program.apply_env(&mut command);
 
         let mut child =
-            crate::agent_process::spawn(command).map_err(|error| HarnessError::Spawn {
-                harness: self.kind(),
-                message: format!("failed to spawn {}: {error}", install.path.display()),
-            })?;
+            crate::agent_process::on_worker(move || crate::agent_process::spawn(command))
+                .await
+                .map_err(|error| HarnessError::Spawn {
+                    harness: self.kind(),
+                    message: format!("failed to spawn {}: {error}", install.path.display()),
+                })?;
         let pid = child.id().ok_or_else(|| HarnessError::Spawn {
             harness: self.kind(),
             message: "codex exited before it reported a process id".into(),

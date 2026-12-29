@@ -22032,3 +22032,30 @@ still sends copies after 250 ms and closes a path after 5 s without a packet, so
 update for most of the saving. A record is up to 64 KiB, and a small answer behind one waits
 for all of it. A link that cannot deliver even one record within the extended wait can still
 stall and reconnect repeatedly. The wire format is unchanged.
+
+## ADR-305: A launch owns its permit while the system starts the process
+
+**Status:** accepted. Extends ADR-140 and ADR-227.
+
+### Context
+
+Checking a working directory and starting a child can wait on a disconnected
+mount. Cancelling the async task cannot interrupt a system call already in
+progress. Releasing its launch permit at that point would let a CLI update
+replace the executable during the launch.
+
+### Decision
+
+Run these operations on Tokio's blocking pool, with eight slots shared by
+agent launches. Pass the thread family into the worker and keep a reference
+to the update permit while the worker can still launch the child. Native
+fork startup already holds its permit in a separate task through the copy
+deadline. Keep handshakes and retry waits outside the slots.
+
+### Consequences
+
+A blocked launch occupies a slot until the call returns. Cancelling its
+caller closes the result channel. A late child loses its owner and is
+terminated under the usual process supervision. For ACP, a guard explicitly
+kills the client until a session takes over because the reader and supervisor
+also hold the transport.

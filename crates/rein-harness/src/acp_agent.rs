@@ -160,24 +160,29 @@ impl Harness for GenericAcpHarness {
                 message: format!("no ACP agent `{agent_id}` is configured on this host"),
             });
         };
-        let Some(program) = resolve_acp_command(&agent.command) else {
-            return Err(HarnessError::Spawn {
-                harness: HarnessKind::Acp,
-                message: format!(
-                    "ACP agent `{}` command `{}` was not found or is not executable",
-                    agent.name, agent.command
-                ),
-            });
-        };
-        let workspace = agent_workspace(&agent, &spec)?;
-        // rein cannot know what a configured agent reads from the folder it
-        // works in, or how to stop it (ADR-266).
-        if spec.foreign && in_folder(&workspace, &spec.workspace) {
-            return Err(HarnessError::HeldCode {
-                harness: HarnessKind::Acp,
-                agent: agent.name,
-            });
-        }
+        let (agent, spec, program, workspace) = crate::agent_process::on_worker(move || {
+            let Some(program) = resolve_acp_command(&agent.command) else {
+                return Err(HarnessError::Spawn {
+                    harness: HarnessKind::Acp,
+                    message: format!(
+                        "ACP agent `{}` command `{}` was not found or is not executable",
+                        agent.name, agent.command
+                    ),
+                });
+            };
+            let workspace = agent_workspace(&agent, &spec)?;
+            // rein cannot know what a configured agent reads from the folder it
+            // works in, or how to stop it (ADR-266).
+            if spec.foreign && in_folder(&workspace, &spec.workspace) {
+                return Err(HarnessError::HeldCode {
+                    harness: HarnessKind::Acp,
+                    agent: agent.name,
+                });
+            }
+
+            Ok::<_, HarnessError>((agent, spec, program, workspace))
+        })
+        .await?;
 
         let permissions = permissions_for(&agent);
         let mut args = agent.args.clone();
@@ -200,8 +205,7 @@ impl Harness for GenericAcpHarness {
         }
         config.extra_dirs = crate::extra_dirs::read(&spec.env_overrides);
 
-        let client =
-            AcpClient::spawn(config).map_err(|error| map_acp_error(error, HarnessKind::Acp))?;
+        let client = StartingClient::launch(config, HarnessKind::Acp).await?;
         let policy = AcpSessionPolicy {
             harness: HarnessKind::Acp,
             label: agent.name.clone(),
@@ -229,12 +233,43 @@ impl Harness for GenericAcpHarness {
             // A configured agent's `refusal` is a failed turn.
             refusal_limit: None,
         };
-        match crate::acp::session_start(&client, &spec, policy, &workspace).await {
-            Ok(session) => Ok(session.into_session()),
-            Err(error) => {
-                client.kill();
-                Err(error)
-            }
+        let session = crate::acp::session_start(client.client(), &spec, policy, &workspace).await?;
+        client.handed_over();
+        Ok(session.into_session())
+    }
+}
+
+/// The reader and supervisor also hold the ACP transport. Dropping a
+/// client handle alone leaves the process running, so keep a kill guard
+/// until the session owns it, including the handoff from the worker.
+pub(crate) struct StartingClient(Option<AcpClient>);
+
+impl StartingClient {
+    pub(crate) async fn launch(
+        config: AcpClientConfig,
+        kind: HarnessKind,
+    ) -> Result<Self, HarnessError> {
+        crate::agent_process::on_worker(move || {
+            AcpClient::spawn(config)
+                .map(|client| Self(Some(client)))
+                .map_err(|error| map_acp_error(error, kind))
+        })
+        .await
+    }
+
+    pub(crate) fn client(&self) -> &AcpClient {
+        self.0.as_ref().expect("still starting")
+    }
+
+    pub(crate) fn handed_over(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for StartingClient {
+    fn drop(&mut self) {
+        if let Some(client) = &self.0 {
+            client.kill();
         }
     }
 }

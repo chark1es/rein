@@ -23883,15 +23883,13 @@ impl Inner {
                     fork_confirmed = Some(confirmed);
                 })
         } else {
-            let started = rein_harness::agent_process::in_family(
+            rein_harness::agent_process::in_launch(
                 family,
+                launch,
                 harness.start_session_with(spec, snapshot),
             )
             .await
-            .map_err(StartFailure::Failed);
-            // Launched, or failed to: an update may replace the CLI now.
-            drop(launch);
-            started
+            .map_err(StartFailure::Failed)
         };
         let channel_applied = started
             .as_ref()

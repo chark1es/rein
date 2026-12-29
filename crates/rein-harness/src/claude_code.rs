@@ -482,15 +482,7 @@ impl Harness for ClaudeCodeHarness {
         {
             spec.prompt_suggestions = None;
         }
-        if !spec.workspace.is_dir() {
-            return Err(HarnessError::Spawn {
-                harness: self.kind(),
-                message: format!(
-                    "workspace {} is not a directory on this host",
-                    spec.workspace.display()
-                ),
-            });
-        }
+        crate::agent_process::check_workspace(self.kind(), &spec.workspace).await?;
 
         // A CLI stopped between its `init` and saving the first prompt leaves
         // a transcript with no message. Claude can neither resume that id nor
@@ -601,10 +593,12 @@ impl Harness for ClaudeCodeHarness {
         program.apply_env(&mut command);
 
         let mut child =
-            crate::agent_process::spawn(command).map_err(|error| HarnessError::Spawn {
-                harness: self.kind(),
-                message: format!("failed to spawn {}: {error}", install.path.display()),
-            })?;
+            crate::agent_process::on_worker(move || crate::agent_process::spawn(command))
+                .await
+                .map_err(|error| HarnessError::Spawn {
+                    harness: self.kind(),
+                    message: format!("failed to spawn {}: {error}", install.path.display()),
+                })?;
         let pid = child.id().ok_or_else(|| HarnessError::Spawn {
             harness: self.kind(),
             message: "claude exited before it reported a process id".into(),

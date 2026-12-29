@@ -133,7 +133,7 @@ pub(crate) async fn start(
         harness: HARNESS,
         message,
     })?;
-    let (pi, events_tx, events_rx) = Pi::spawn(&config, &args, &agent.name)?;
+    let (pi, events_tx, events_rx) = Pi::launch(&config, args, agent.name.clone()).await?;
     let (version, opened) = tokio::join!(read_version(&config), Opened::read(&pi.link));
     refuse_old(version.as_deref())?;
     let mut opened = opened?;
@@ -229,7 +229,7 @@ pub(crate) async fn probe(
             return;
         }
     };
-    let mut pi = match Pi::spawn(&config, &args, &agent.name) {
+    let mut pi = match Pi::launch(&config, args, agent.name.clone()).await {
         Ok((pi, _, _)) => pi,
         Err(error) => {
             probe.error = Some(error.to_string());
@@ -337,13 +337,17 @@ fn mode_position(args: &[String]) -> usize {
 async fn read_version(config: &AcpClientConfig) -> Option<String> {
     let mut args = config.args[..mode_position(&config.args)].to_vec();
     args.push("--version".into());
-    let mut child = spawn_agent(
-        &config.program,
-        &args,
-        &config.workspace,
-        &config.env,
-        &scrubbed(config),
-    )
+    let config = config.clone();
+    let mut child = crate::agent_process::on_worker(move || {
+        spawn_agent(
+            &config.program,
+            &args,
+            &config.workspace,
+            &config.env,
+            &scrubbed(&config),
+        )
+    })
+    .await
     .ok()?;
     drop(child.stdin.take());
     let stdout = child.stdout.take()?;
@@ -898,6 +902,15 @@ struct Pi {
 type Spawned = (Pi, mpsc::Sender<HarnessEvent>, mpsc::Receiver<HarnessEvent>);
 
 impl Pi {
+    async fn launch(
+        config: &AcpClientConfig,
+        args: Vec<String>,
+        label: String,
+    ) -> Result<Spawned, HarnessError> {
+        let config = config.clone();
+        crate::agent_process::on_worker(move || Self::spawn(&config, &args, &label)).await
+    }
+
     fn spawn(
         config: &AcpClientConfig,
         args: &[String],
