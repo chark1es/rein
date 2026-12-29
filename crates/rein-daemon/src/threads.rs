@@ -9532,6 +9532,19 @@ impl ThreadManager {
         Ok(())
     }
 
+    /// Check the handle and wait out a pending creation, as get_thread does,
+    /// before a workflow reads its turn from the journal.
+    pub(crate) async fn workflow_journal(
+        &self,
+        id: &ThreadId,
+    ) -> Result<&dyn Journal, ManagerError> {
+        let handle = self.inner.handle(id).await?;
+        if handle.read().await.closed {
+            return Err(ManagerError::NotFound(format!("thread {id} is closed")));
+        }
+        Ok(self.inner.journal.as_ref())
+    }
+
     /// The thread a client start id created, when one did.
     ///
     /// Covers every thread created with a start id since the journal began,
@@ -21741,12 +21754,38 @@ impl Inner {
         }
         let mut words = Vec::new();
         let mut files = Vec::new();
-        for wire in self
-            .journal
-            .read_wire_since(thread_id, 0)
+        let events = if let Some(reader) = self.journal.recovery_reader() {
+            let rows: Vec<String> = sqlx::query_scalar(
+                "SELECT event_json FROM json_each(?) AS ids
+                 CROSS JOIN daemon_wire_events AS e INDEXED BY idx_daemon_wire_events_item
+                 WHERE json_extract(event_json, '$.type') = 'item_completed'
+                   AND json_extract(event_json, '$.item.item_id') = ids.value
+                   AND e.thread_id = ?
+                   AND json_extract(event_json, '$.turn_id') = ?
+                   AND json_extract(event_json, '$.item.role') = 'user'
+                 ORDER BY e.seq",
+            )
+            .bind(serde_json::to_string(&pending).map_err(|error| unread(error.into()))?)
+            .bind(thread_id.as_str())
+            .bind(turn_id.as_str())
+            .fetch_all(reader)
             .await
-            .map_err(unread)?
-        {
+            .map_err(|error| unread(error.into()))?;
+            rows.into_iter()
+                .map(|json| serde_json::from_str(&json))
+                .collect::<Result<Vec<Event>, _>>()
+                .map_err(|error| unread(error.into()))?
+        } else {
+            self.journal
+                .read_wire_since(thread_id, 0)
+                .await
+                .map_err(unread)?
+                .into_iter()
+                .map(|wire| wire.event)
+                .collect()
+        };
+        let pending: HashSet<_> = pending.into_iter().collect();
+        for event in events {
             if let Event::ItemCompleted {
                 turn_id: of,
                 item:
@@ -21757,7 +21796,7 @@ impl Inner {
                         attachments,
                     },
                 ..
-            } = wire.event
+            } = event
                 && &of == turn_id
                 && pending.contains(&item_id)
             {
@@ -32821,6 +32860,62 @@ mod tests {
         drop(held);
         manager.unsettle_thread(&id, false, None).await.unwrap();
         assert!(manager.inner.tick_set().active.contains(&id));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn restart_reads_only_pending_user_items_of_the_interrupted_turn_in_sequence() {
+        let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        let id = ThreadId::new("pending");
+        let host = HostId::new("host");
+        let meta = ThreadMeta::for_tests(
+            id.clone(),
+            host.clone(),
+            HarnessKind::ClaudeCode,
+            Utc::now(),
+        );
+        journal.upsert_thread(&meta).await.unwrap();
+        let manager =
+            open_test_manager_with_journal(FakeHarness::new(), host, journal.clone()).await;
+        let message = |turn: &str, item: &str| Event::ItemCompleted {
+            thread_id: id.clone(),
+            turn_id: TurnId::new(turn),
+            item: Item::Message {
+                item_id: item.into(),
+                role: MessageRole::User,
+                text: item.into(),
+                attachments: Vec::new(),
+            },
+            at: None,
+        };
+        journal
+            .append_wire(
+                &id,
+                &[
+                    message("mine", "z"),
+                    message("other", "b"),
+                    message("mine", "a"),
+                ],
+            )
+            .await
+            .unwrap();
+        for item in ["a", "b", "z"] {
+            sqlx::query("INSERT INTO daemon_pending_items (thread_id, item_id) VALUES (?, ?)")
+                .bind(id.as_str())
+                .bind(item)
+                .execute(journal.sql_pool().unwrap())
+                .await
+                .unwrap();
+        }
+        let before = journal.whole_thread_reads();
+        let (text, _) = manager
+            .inner
+            .undelivered_prompt(&id, &TurnId::new("mine"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(text.ends_with("z\n\na"));
+        assert_eq!(before, journal.whole_thread_reads());
         manager.shutdown().await;
     }
 
