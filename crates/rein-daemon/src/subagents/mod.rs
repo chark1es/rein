@@ -1075,6 +1075,22 @@ impl Inner {
         let now_ms = Utc::now().timestamp_millis();
         let mut restored = Vec::with_capacity(stored.len());
         for stored in stored {
+            if stored.view.remote.is_none()
+                && stored
+                    .view
+                    .child_thread_id
+                    .as_ref()
+                    .is_some_and(|child| self.threads.quarantined(child))
+            {
+                // A missing summary is not evidence that this run ended.
+                // Keep its record unchanged and refuse peer retries of the id.
+                self.records
+                    .lock()
+                    .await
+                    .quarantined
+                    .insert(stored.view.subagent_id.as_str().to_owned());
+                continue;
+            }
             // A follow-up started a new run, and its clock, after creation.
             let since = stored
                 .run_since_ms
@@ -2442,6 +2458,9 @@ impl Inner {
     /// dropped once that grant is revoked: a child is never a way out from
     /// under a supervised grant (ADR-225).
     async fn wake_parent(&self, parent: &ThreadId) {
+        if self.threads.quarantined(parent) {
+            return;
+        }
         let summary = self.threads.thread_summary(parent).await;
         let over = match &summary {
             None => true,

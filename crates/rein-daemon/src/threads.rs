@@ -30779,14 +30779,13 @@ impl Inner {
             set.epoch = Some(epoch);
             return threads.values().cloned().collect();
         }
-        let parents = self
-            .family_parents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut ids = set.active.clone();
         for id in &set.active {
             let mut child = id;
-            while let Some(parent) = parents.get(child) {
+            while let Some(parent) = threads
+                .get(child.as_str())
+                .and_then(|cell| cell.membership.owner.as_ref())
+            {
                 if !ids.insert(parent.clone()) {
                     break;
                 }
@@ -30896,7 +30895,13 @@ impl Inner {
                 // A child settles with its parent (or once its parent is
                 // gone), never on its own clock.
                 Some(parent) => {
-                    if !settled_ids.contains(parent.as_str()) && known.contains(parent.as_str()) {
+                    if self
+                        .quarantined
+                        .get()
+                        .is_some_and(|ids| ids.contains(parent))
+                        || (!settled_ids.contains(parent.as_str())
+                            && known.contains(parent.as_str()))
+                    {
                         continue;
                     }
                     true

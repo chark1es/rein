@@ -418,7 +418,10 @@ impl Drop for record_lock::RecordGuard<'_> {
         if facts.workspace != meta.workspace_path {
             facts.workspace.clone_from(&meta.workspace_path);
         }
-        facts.project = meta.project_path();
+        let project = meta.project_path_ref();
+        if facts.project.as_deref() != project {
+            facts.project = project.map(str::to_owned);
+        }
     }
 }
 

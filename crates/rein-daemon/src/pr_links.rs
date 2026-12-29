@@ -481,6 +481,11 @@ pub trait PrWakeSink: Send + Sync {
         false
     }
 
+    /// An unavailable thread whose durable watches must survive recovery.
+    fn quarantined(&self, _id: &ThreadId) -> bool {
+        false
+    }
+
     /// The threads' live events, or `None` for a sink without any (a test
     /// double).
     fn events(&self) -> Option<broadcast::Receiver<Arc<WireEvent>>> {
@@ -583,6 +588,10 @@ impl PrWakeSink for ThreadWakeSink {
 
     fn events(&self) -> Option<broadcast::Receiver<Arc<WireEvent>>> {
         Some(self.manager.subscribe_shared())
+    }
+
+    fn quarantined(&self, id: &ThreadId) -> bool {
+        self.manager.quarantined(id)
     }
 
     async fn pull_request_state(
@@ -1015,13 +1024,17 @@ impl PrLinkService {
             }
         };
         let mut active = Vec::new();
+        let mut quarantined = Vec::new();
         for row in rows {
-            if self.sink.is_active(&row.thread_id).await {
+            if self.sink.quarantined(&row.thread_id) {
+                quarantined.push(row);
+            } else if self.sink.is_active(&row.thread_id).await {
                 active.push(row);
             }
         }
         {
             let mut watches = self.lock_watches();
+            watches.quarantined = quarantined;
             for row in active {
                 let key = PrKey {
                     account_id: row.account_id,
@@ -1106,6 +1119,7 @@ impl PrLinkService {
                                 .and_then(|seen| serde_json::to_string(seen).ok()),
                         })
                 })
+                .chain(watches.quarantined.iter().cloned())
                 .collect()
         };
         #[cfg(test)]
@@ -1775,6 +1789,7 @@ impl PrLinkService {
                 let WatchRegistry {
                     prs,
                     next_generation,
+                    ..
                 } = &mut *watches;
                 if let Some(watched) = prs.get_mut(&key)
                     && let Some(watch) = watched.watchers.get_mut(thread_id.as_str())
@@ -2177,6 +2192,7 @@ impl PrLinkService {
             let WatchRegistry {
                 prs,
                 next_generation,
+                ..
             } = &mut *watches;
             let Some(watched) = prs.get_mut(key) else {
                 return;
@@ -2352,6 +2368,7 @@ impl PrLinkService {
         let WatchRegistry {
             prs,
             next_generation,
+            ..
         } = &mut *watches;
         let Some(watched) = prs.get_mut(key) else {
             return;
@@ -2502,6 +2519,7 @@ impl PrKey {
 #[derive(Default)]
 struct WatchRegistry {
     prs: HashMap<PrKey, WatchedPr>,
+    quarantined: Vec<StoredPrWatch>,
     /// Every watcher generation, and every bump to one, is drawn from this one
     /// service-wide counter. A generation therefore identifies one watcher's
     /// state at one moment and is never handed to another watcher: an

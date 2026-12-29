@@ -22,6 +22,7 @@ impl Book {
 #[derive(Default)]
 pub(super) struct Records {
     all: HashMap<String, Record>,
+    pub(super) quarantined: BTreeSet<String>,
     changed: BTreeSet<String>,
     parents: HashMap<ThreadId, BTreeSet<String>>,
     holders: HashMap<ThreadId, BTreeSet<String>>,

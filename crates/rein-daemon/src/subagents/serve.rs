@@ -1026,6 +1026,11 @@ impl Inner {
         // one is taken from another computer.
         worktree::canonical_id(spawn.subagent_id.as_str()).map_err(SubagentError::Invalid)?;
         let id = spawn.subagent_id.clone();
+        if self.records.lock().await.quarantined.contains(id.as_str()) {
+            return Err(SubagentError::Conflict(format!(
+                "subagent {id} already exists here"
+            )));
+        }
         // The record decides, inside the run below, where no other start of
         // this id can be under way; a kept outcome could be stale.
         self.peer_spawns.forget_finished(id.as_str());

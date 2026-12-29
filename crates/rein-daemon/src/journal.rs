@@ -499,14 +499,18 @@ impl ThreadMeta {
 
     /// The original project when this conversation runs in a separate checkout.
     pub(crate) fn project_path(&self) -> Option<String> {
+        self.project_path_ref().map(str::to_owned)
+    }
+
+    pub(crate) fn project_path_ref(&self) -> Option<&str> {
         self.imported
             .as_ref()
-            .and_then(|imported| imported.project_path.clone())
-            .or_else(|| self.moves.project.clone())
+            .and_then(|imported| imported.project_path.as_deref())
+            .or(self.moves.project.as_deref())
             .or_else(|| {
                 self.forked_from
                     .as_ref()
-                    .and_then(|forked| forked.project_path.clone())
+                    .and_then(|forked| forked.project_path.as_deref())
             })
     }
 
@@ -4432,18 +4436,11 @@ impl Journal for SqliteJournal {
         .fetch_all(&self.pool)
         .await?;
 
-        let mut metas = Vec::with_capacity(rows.len());
-        for row in rows {
-            let thread_id: String = row.try_get("thread_id")?;
-            let recovery = match upkeep::Recovery::decode(&row) {
-                Ok(recovery) => recovery,
-                Err(error) if error.is_damaged_row() => {
-                    tracing::error!(%thread_id, "thread quarantined during recovery (ADR-302)");
-                    damaged.push((ThreadId::new(thread_id), row.try_get("start_id")?));
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+        fn decode(
+            row: &sqlx::sqlite::SqliteRow,
+            thread_id: &str,
+        ) -> Result<ThreadMeta, JournalError> {
+            let recovery = upkeep::Recovery::decode(row)?;
             let host: String = row.try_get("host")?;
             let harness: String = row.try_get("harness")?;
             let usage_json: String = row.try_get("usage_json")?;
@@ -4463,7 +4460,7 @@ impl Journal for SqliteJournal {
             let created_at = DateTime::parse_from_rfc3339(&created_at)
                 .map(|value| value.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-            metas.push(ThreadMeta {
+            Ok(ThreadMeta {
                 thread_id: ThreadId::new(thread_id),
                 parent_thread_id: row
                     .try_get::<Option<String>, _>("parent_thread_id")?
@@ -4574,7 +4571,19 @@ impl Journal for SqliteJournal {
                     .unwrap_or_default(),
                 checkout,
                 on_pull_request: row.try_get::<i64, _>("on_pull_request")? != 0 && !left,
-            });
+            })
+        }
+        let mut metas = Vec::with_capacity(rows.len());
+        for row in rows {
+            let thread_id: String = row.try_get("thread_id")?;
+            match decode(&row, &thread_id) {
+                Ok(meta) => metas.push(meta),
+                Err(error) if error.is_damaged_row() => {
+                    tracing::error!(%thread_id, "thread quarantined during recovery (ADR-302)");
+                    damaged.push((ThreadId::new(thread_id), row.try_get("start_id")?));
+                }
+                Err(error) => return Err(error),
+            }
         }
         // The table's rows are the current ones; an older daemon's map in the
         // row only fills in turns the table does not have yet.
