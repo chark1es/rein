@@ -214,7 +214,7 @@ pub(super) async fn fetch(
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
     options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let mut out = options.open(to).await.map_err(disk)?;
+    let out = options.open(to).await.map_err(disk)?;
     let metadata = out.metadata().await.map_err(disk)?;
     if !metadata.is_file() {
         return Err(LocalSpeechError::Local(
