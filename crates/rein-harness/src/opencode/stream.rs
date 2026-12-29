@@ -39,7 +39,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::forms::{DeclinedForm, Declining, GLOBAL_OWNER, is_form_id};
 use super::permissions::SessionRules;
-use super::protocol::HistoryEnd;
+use super::protocol::{HistoryEnd, HistoryPart};
 use super::subagents::OpenCodeSubagentTracker;
 use super::{DIAGNOSTIC_CHARS, OpenCodeParser, SseLines, lock, route_line, route_value, truncate};
 use crate::HarnessEvent;
@@ -160,6 +160,7 @@ impl EventStream {
         let mut failures = 0u32;
         let mut reported = false;
         let mut delay = timing.retry;
+        let mut reconnect = false;
         loop {
             if self.stopped() {
                 return;
@@ -174,13 +175,14 @@ impl EventStream {
                     // (after `SUBSCRIBE_WAIT`), and a turn sent meanwhile can
                     // have started and ended unseen. With no open turn and no
                     // approvals the reconcile is a couple of cheap reads.
-                    match self.follow(response).await {
+                    match self.follow(response, reconnect).await {
                         Followed::Ended(reason) => {
                             tracing::info!(
                                 target: "rein_harness::opencode",
                                 reason,
                                 "opencode event stream ended; resubscribing"
                             );
+                            reconnect = true;
                             false
                         }
                         Followed::Stop => return,
@@ -290,10 +292,18 @@ impl EventStream {
         true
     }
 
-    async fn follow(&mut self, response: reqwest::Response) -> Followed {
+    async fn follow(&mut self, response: reqwest::Response, reconnect: bool) -> Followed {
         let silence = self.ctx.timing.silence;
         let mut stream = response.bytes_stream();
         let mut lines = SseLines::default();
+        // A reconnect can find the execution still active. Its live end
+        // then wins the race with reconciliation, even if tool results or
+        // whole text blocks were lost during the gap.
+        let gap = if reconnect {
+            lock(&self.ctx.parser).turn_probe()
+        } else {
+            None
+        };
         let mut finished = false;
         let mut deadline = tokio::time::Instant::now() + silence;
         // Subscribed first, then read: anything newer than the reads arrives
@@ -367,6 +377,35 @@ impl EventStream {
                 let _ = subscribed.send(());
             }
             for line in complete {
+                if let Some(probe) = &gap
+                    && line.contains("session.execution.")
+                    && let Ok(value) = serde_json::from_str::<Value>(
+                        line.trim().strip_prefix("data:").unwrap_or(&line),
+                    )
+                    && matches!(
+                        value["type"].as_str(),
+                        Some(
+                            "session.execution.succeeded"
+                                | "session.execution.failed"
+                                | "session.execution.interrupted"
+                        )
+                    )
+                    && let Some(session) = value["data"]["sessionID"].as_str()
+                    && {
+                        let parser = lock(&self.ctx.parser);
+                        parser.session_id() == Some(session)
+                            && parser.turn_probe().as_ref() == Some(probe)
+                    }
+                    && let Ok(Some(end)) = self.ctx.history_end(session, Some(probe.since_ms)).await
+                    && value["created"]
+                        .as_f64()
+                        .is_none_or(|time| end.created_ms <= time)
+                {
+                    let recovered = lock(&self.ctx.parser).recover_before_end(probe, &end);
+                    if !self.send_all(recovered).await {
+                        return Followed::Stop;
+                    }
+                }
                 let events = route_line(&self.ctx.parser, &self.ctx.subagents, &line);
                 self.decline_forms();
                 self.ctx.follow_rules();
@@ -786,26 +825,37 @@ pub(super) fn history_end(messages: &[Value], since_ms: Option<i64>) -> Option<H
     let outcome = idle["outcome"].as_str()?.to_owned();
     let mut parts = Vec::new();
     // Older than the end, newer than the turn's start; oldest first.
-    for message in messages[index + 1..].iter().rev() {
+    let current = &messages[index + 1..];
+    let count = current
+        .iter()
+        .take_while(|message| message["type"] != "idle")
+        .count();
+    for message in current[..count].iter().rev() {
         if message["type"] != "assistant" || since.is_some_and(|since| created(message) < since) {
             continue;
         }
-        let text: String = message["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|part| part["type"] == "text")
-            .filter_map(|part| part["text"].as_str())
-            .collect();
-        if !text.trim().is_empty() {
-            parts.push(text);
+        let id = message["id"].as_str().unwrap_or_default();
+        let mut ordinal = 0;
+        for part in message["content"].as_array().into_iter().flatten() {
+            match part["type"].as_str() {
+                Some("text") => {
+                    parts.push(HistoryPart::Text {
+                        message: id.to_owned(),
+                        ordinal,
+                        text: part["text"].as_str().unwrap_or_default().to_owned(),
+                    });
+                    ordinal += 1;
+                }
+                Some("tool") => parts.push(HistoryPart::Tool(part.clone())),
+                _ => {}
+            }
         }
     }
     Some(HistoryEnd {
         outcome,
         error: idle["error"].clone(),
         created_ms: created(idle),
-        text: parts.join("\n\n"),
+        parts,
     })
 }
 
@@ -1693,6 +1743,107 @@ mod tests {
     }
 
     #[test]
+    fn history_only_appends_the_verified_tail_and_finishes_open_tools_once() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        let probe = parser.turn_probe().unwrap();
+        let event = |kind: &str, data: Value| json!({"type":kind, "data":data});
+        let first = json!({"assistantMessageID":"a","ordinal":0,"delta":""});
+        assert!(
+            parser
+                .push_value(&event("session.text.delta", first))
+                .is_empty()
+        );
+        let ended = event(
+            "session.text.ended",
+            json!({"assistantMessageID":"a","ordinal":0,"text":"one"}),
+        );
+        assert!(
+            matches!(parser.push_value(&ended).as_slice(), [HarnessEvent::TextDelta { text }] if text == "one")
+        );
+        assert!(parser.push_value(&ended).is_empty());
+        let delta = event(
+            "session.text.delta",
+            json!({"assistantMessageID":"a","ordinal":1,"delta":"二"}),
+        );
+        parser.push_value(&delta);
+        for id in ["abort", "fail", "ok"] {
+            parser.push_value(&event(
+                "session.tool.input.started",
+                json!({"id":id,"name":"webfetch"}),
+            ));
+            parser.push_value(&event("session.tool.called", json!({"id":id})));
+        }
+        parser.push_value(&event("session.tool.success", json!({"id":"ok"})));
+        let end = history_end(&[
+            idle("succeeded", 300),
+            json!({"id":"b","type":"assistant","time":{"created":250},"content":[{"type":"text","text":"four"}]}),
+            json!({"id":"a","type":"assistant","time":{"created":200},"content":[
+                {"type":"text","text":"one"},{"type":"reasoning"},{"type":"text","text":"二🚀"},
+                {"type":"tool","id":"ok","state":{"status":"completed"}},
+                {"type":"tool","id":"abort","state":{"status":"error","error":{"type":"aborted","message":"cancelled"}}},
+                {"type":"tool","id":"fail","state":{"status":"error","error":{"type":"other","message":"aborted"}}}
+            ]}),
+        ], Some(100)).unwrap();
+        let events = parser.settle_from_history(&probe, &end);
+        assert!(
+            matches!(events.as_slice(), [
+            HarnessEvent::TextDelta { text: tail },
+            HarnessEvent::ToolCall { tool_call: abort },
+            HarnessEvent::ToolCall { tool_call: fail },
+            HarnessEvent::TextDelta { text: next },
+            HarnessEvent::TurnCompleted { .. }
+        ] if tail == "🚀" && next == "four" && abort.name == "webfetch"
+            && abort.output.as_deref() == Some("Interrupted: cancelled")
+            && abort.status == rein_protocol::ToolCallStatus::Completed
+            && fail.status == rein_protocol::ToolCallStatus::Failed),
+            "{events:?}"
+        );
+        assert!(parser.settle_from_history(&probe, &end).is_empty());
+        assert!(parser.push_value(&delta).is_empty());
+        parser.begin_send(400);
+        assert!(
+            parser
+                .push_value(
+                    &json!({"type":"session.text.ended","created":250,"data":{"text":"late"}})
+                )
+                .is_empty()
+        );
+        assert_eq!(parser.push_value(&delta).len(), 1);
+        let live = parser.push_value(&event(
+            "session.tool.failed",
+            json!({"id":"abort","error":{"type":"aborted"}}),
+        ));
+        assert!(
+            matches!(live.as_slice(), [HarnessEvent::ToolCall{tool_call}] if tool_call.output.as_deref() == Some("Interrupted"))
+        );
+    }
+
+    #[test]
+    fn live_and_saved_endings_must_extend_the_same_block() {
+        for (id, full, expected) in [("a", "écho", "cho"), ("a", "echo", ""), ("b", "écho", "")] {
+            let mut parser = OpenCodeParser::new();
+            parser.adopt_session(OWN);
+            parser.begin_send(100);
+            parser.push_value(
+                &json!({"type":"session.text.delta","data":{"assistantMessageID":"a","delta":"é"}}),
+            );
+            let mut events = parser.push_value(&json!({"type":"session.text.ended","data":{"assistantMessageID":"a","text":if id == "a" { full } else { "" }}}));
+            let end = history_end(&[idle("succeeded",300),json!({"id":id,"type":"assistant","time":{"created":200},"content":[{"type":"text","text":full}]})],Some(100)).unwrap();
+            events.extend(parser.settle_from_history(&parser.turn_probe().unwrap(), &end));
+            let tail: String = events
+                .iter()
+                .filter_map(|event| match event {
+                    HarnessEvent::TextDelta { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tail, expected);
+        }
+    }
+
+    #[test]
     fn history_end_reads_the_newest_idle_and_this_turns_reply() {
         let messages = vec![
             idle("interrupted", 300),
@@ -1706,7 +1857,9 @@ mod tests {
         ];
         let end = history_end(&messages, Some(100)).expect("an end");
         assert_eq!(end.outcome, "interrupted");
-        assert_eq!(end.text, "first\n\nsecond");
+        assert!(matches!(end.parts.as_slice(),
+            [HistoryPart::Text { text: first, .. }, HistoryPart::Text { text: second, .. }]
+                if first == "first" && second == "second"));
         assert_eq!(history_end(&messages, Some(400)), None);
         assert_eq!(history_end(&messages[2..4], None), None);
     }

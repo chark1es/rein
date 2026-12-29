@@ -41,8 +41,10 @@ a turn's end, a permission question or reply text. rein handles that like this:
 - **rein catches up each time the stream opens**, the first time too. It asks OpenCode which sessions are running
   (`/api/session/active`). If the thread's turn is no longer running, it reads the end from the
   session's history (`/api/session/{id}/message`) and finishes the turn the way the live event would
-  have: completed, failed with OpenCode's error, or stopped. If the stream carried no reply text for
-  that turn, the saved reply is shown. rein also lists each session's waiting permission requests
+  have: completed, failed with OpenCode's error, or stopped. rein restores tool results and appends
+  saved text only where the reply already shown matches the start of the saved blocks. A tool
+  OpenCode explicitly aborted closes with the interruption reason in its output.
+  rein also lists each session's waiting permission requests
   (`/api/session/{id}/permission`) and questions (`/api/session/{id}/form`). It shows the ones it
   never saw and removes cards OpenCode has dropped. Subagent sessions are caught up the same way.
 - **An idle session with no end is caught up too.** If OpenCode reports the session idle after a
