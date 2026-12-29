@@ -96,7 +96,8 @@ calls without their arguments or output, a built-in file tool with its path or p
 replaces the saved copy once it has arrived. The copy is bounded to
 the 50 most recently opened threads per computer, 2 MB each and 50 MB in all, and forgotten after
 30 days, on sign-out or account deletion, and when the computer or pairing is removed or replaced
-(ADR-094).
+(ADR-094). Computers behind the one in front are saved too, by the same rules: at most every 30 s while
+something changes on them, and at once when the app is hidden or closed.
 
 Opening a thread asks the computer for it at once, at the same time as the saved copy is looked
 up, and asks for the transcript only: the copies of the thread's summary that make up most of a

@@ -316,6 +316,59 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
     expect(await cache.loadHost("journal:jrn_box")).toBeNull();
   });
 
+  /** A thread's summary as the computer sends it live. */
+  function upsert(name: string, seq: number, summary: ThreadSummary): void {
+    for (const listener of clientNamed(name).handlers.event) {
+      listener({ seq, event: { type: "thread_upserted", ...summary } } as unknown as EventEnvelope);
+    }
+  }
+
+  const savedTitles = async (journal: string) =>
+    (await cache.loadHost(`journal:${journal}`))?.threads.map((row) => row.title) ?? null;
+
+  it("keeps the saved copy of a computer in the background current while it changes (ADR-297)", async () => {
+    await vi.waitFor(async () =>
+      expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
+    );
+    vi.useFakeTimers();
+    try {
+      upsert("laptop", 5, thread("t_2", "host_laptop", "Finished"));
+      upsert("box", 5, thread("t_3", "host_box", "Finished"));
+      await flush();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]);
+      await vi.advanceTimersByTimeAsync(11_000);
+      await flush();
+      expect(await savedTitles("jrn_laptop")).toEqual(["Finished"]);
+      expect(await savedTitles("jrn_box")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("writes every computer at once when the page is hidden, and nothing after a sign-out", async () => {
+    await vi.waitFor(async () =>
+      expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
+    );
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      // Still in the queue: it is folded before anything is written.
+      upsert("laptop", 6, thread("t_2", "host_laptop", "Hidden now"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.waitFor(async () => expect(await savedTitles("jrn_laptop")).toEqual(["Hidden now"]));
+      expect(await savedTitles("jrn_box")).toBeNull();
+
+      const { forgetSavedThreads } = await import("./cache/instance");
+      await forgetSavedThreads();
+      upsert("laptop", 7, thread("t_2", "host_laptop", "After"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      await flush();
+      expect(await savedTitles("jrn_laptop")).toBeNull();
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
   it("neither shows nor writes anything saved while it is in front", async () => {
     // An older build saved this daemon's list under its journal.
     await cache.saveHost(null, {

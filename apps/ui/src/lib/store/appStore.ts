@@ -1170,7 +1170,7 @@ function trimOpened(): void {
     if (!log || logPinned(state, threadId, log)) continue;
     delete logs[threadId];
     savedLogLookups.delete(threadId);
-    savedLogRefs.delete(threadId);
+    frontSaved.logs.delete(threadId);
     const index = openedOrder.indexOf(threadId);
     if (index >= 0) openedOrder.splice(index, 1);
     count -= 1;
@@ -1206,7 +1206,7 @@ function trimWarm(limit = WARM_PREFETCH_MAX): void {
     if (log && logPinned(state, threadId, log)) continue;
     delete logs[threadId];
     savedLogLookups.delete(threadId);
-    savedLogRefs.delete(threadId);
+    frontSaved.logs.delete(threadId);
     forgetWarm(threadId);
     dropped = true;
   }
@@ -1223,7 +1223,7 @@ function dropSpeculativeRead(threadId: ThreadId, failed = false): boolean {
   if (log && logPinned(state, threadId, { ...log, loading: false })) return false;
   forgetWarm(threadId);
   savedLogLookups.delete(threadId);
-  savedLogRefs.delete(threadId);
+  frontSaved.logs.delete(threadId);
   setState({ ...state, logs: omitKey(state.logs, threadId) });
   return true;
 }
@@ -1314,7 +1314,7 @@ function trimBytes(): void {
     if (!log || logPinned(state, threadId, log)) continue;
     delete logs[threadId];
     savedLogLookups.delete(threadId);
-    savedLogRefs.delete(threadId);
+    frontSaved.logs.delete(threadId);
     forgetWarm(threadId);
     const index = openedOrder.indexOf(threadId);
     if (index >= 0) openedOrder.splice(index, 1);
@@ -1375,7 +1375,7 @@ export function trimKeptLogs(): void {
     savedLogLookups.delete(threadId);
     if (log) {
       delete logs[threadId];
-      savedLogRefs.delete(threadId);
+      frontSaved.logs.delete(threadId);
       changed = true;
     }
     forgetWarm(threadId);
@@ -1409,7 +1409,7 @@ export function releaseKeptLogs(): void {
     if (logPinned(state, threadId, log)) continue;
     delete logs[threadId];
     savedLogLookups.delete(threadId);
-    savedLogRefs.delete(threadId);
+    frontSaved.logs.delete(threadId);
     changed = true;
   }
   for (let index = openedOrder.length - 1; index >= 0; index -= 1) {
@@ -2256,10 +2256,12 @@ export function setAppAway(on: boolean): void {
       clearTimeout(saveTimer);
       saveTimer = null;
     }
+    cancelBackgroundSave();
     return;
   }
   if (eventQueue.length > 0) flushEvents();
   scheduleCacheSave();
+  scheduleBackgroundSave();
 }
 
 /** Whether the store is in its put-away mode, for tests. */
@@ -2732,6 +2734,9 @@ type BackgroundMachine = {
    * front (ADR-114).
    */
   reread: ThreadId[];
+  /** What was last written of it, and the forget epoch its saves belong to. */
+  saved: SavedMarks;
+  savedEpoch: number;
 };
 
 /** The computers kept connected behind the one in front. */
@@ -3456,6 +3461,7 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
     info.daemonBootId !== null &&
     entry.listedBoot === info.daemonBootId;
   entry.ready = info;
+  entry.savedEpoch = savedThreadsEpoch();
   if (!keepList) {
     entry.listed = false;
     entry.listedBoot = null;
@@ -3529,6 +3535,7 @@ export function retryThreadList(key: MachineKey | null): void {
 /** Reads a background computer's thread list into its copy. */
 async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
   const forBoot = background.get(key)?.ready?.daemonBootId ?? null;
+  const epoch = savedThreadsEpoch();
   patchBackground(app, (slice) =>
     slice.threadsError ? { threadsError: null, loadingThreads: true } : null,
   );
@@ -3541,7 +3548,7 @@ async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
         filter: defaultListThreadsFilter(),
       }));
     if (response.type !== "threads") return;
-    applyBackgroundList(app, response, forBoot);
+    applyBackgroundList(app, response, forBoot, epoch);
   } catch (error) {
     patchBackground(app, () => ({ loadingThreads: false, threadsError: toProtoError(error) }));
   }
@@ -3556,6 +3563,8 @@ function applyBackgroundList(
   app: ReinClient,
   response: ResponseOf<"list_threads">,
   forBoot: string | null,
+  /** The forget epoch it was asked in: a sign-out since then saves nothing. */
+  epoch = savedThreadsEpoch(),
 ): boolean {
   if (response.type !== "threads") return false;
   const key = clientKeys.get(app);
@@ -3580,41 +3589,43 @@ function applyBackgroundList(
   entry.listed = true;
   // Read from the daemon run now live; otherwise the next resume reads it again.
   entry.listedBoot = forBoot !== null && forBoot === entry.ready?.daemonBootId ? forBoot : null;
-  void saveBackgroundList(key, entry);
+  entry.savedEpoch = epoch;
+  void saveBackground(key, entry);
   return true;
 }
 
 /**
- * Saves a background computer's list, so the next start shows it at once
- * (ADR-094). Its logs are saved by the usual path while it is in front.
+ * Saves a background computer's list and open logs, so the next start shows
+ * them at once (ADR-094): when its list is read, every so often while it
+ * changes, and when the page is hidden ({@link saveBackgrounds}). Only its own
+ * live list is written, and never for a computer added over SSH.
  */
-async function saveBackgroundList(key: MachineKey, entry: BackgroundMachine): Promise<void> {
+async function saveBackground(
+  key: MachineKey,
+  entry: BackgroundMachine,
+  { periodic = false }: { periodic?: boolean } = {},
+): Promise<void> {
   const cache = cacheFor(key);
   const info = entry.ready;
   const slice = getState().elsewhere[key];
-  if (!cache || !info || !slice) return;
+  if (!cache || !info || !slice || !entry.listed) return;
+  if (entry.savedEpoch !== savedThreadsEpoch()) return;
   const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
   if (hostKey === null) return;
-  const epoch = savedThreadsEpoch();
-  const cursor = entry.client.cursor();
-  try {
-    await cache.saveHost(
-      cacheTargetFor(key),
-      {
-        hostKey,
-        journalId: cursor.journalId,
-        machineId: info.daemonMachineId ?? machineIdOf(key),
-        cursor: cursor.seq,
-        threads: Object.values(slice.threads),
-        threadSeqs: slice.threadSeqs,
-        hosts: slice.daemonHosts,
-        localHostId: slice.localHostId,
-      },
-      () => epoch === savedThreadsEpoch(),
-    );
-  } catch {
-    // A full or refused store keeps what it had.
-  }
+  await writeSaved(
+    cache,
+    entry.saved,
+    {
+      target: cacheTargetFor(key),
+      hostKey,
+      machineId: info.daemonMachineId ?? machineIdOf(key),
+      epoch: entry.savedEpoch,
+      cursor: entry.client.cursor(),
+      slice,
+      warm: entry.warm,
+    },
+    periodic,
+  );
 }
 
 /** A background computer's saved list, shown while it connects; its cursor seeds the subscribe. */
@@ -3721,6 +3732,8 @@ export function keepMachine(key: MachineKey, info: { name: string }, make: () =>
     opened: [],
     warm: [],
     reread: [],
+    saved: newSavedMarks(),
+    savedEpoch: -1,
   });
   const current = getState();
   // Replies held for it since the start show on its own log (ADR-093).
@@ -3942,6 +3955,8 @@ export function focusMachine(
       opened: [...openedOrder],
       warm,
       reread: [],
+      saved: frontSaved,
+      savedEpoch: liveEpoch,
     });
     previous.setBackground(true);
   }
@@ -4265,6 +4280,8 @@ export function resetMachinesForTests(): void {
   for (const key of [...background.keys()]) dropBackground(key);
   frontReady = null;
   frontSettled = false;
+  cancelBackgroundSave();
+  savedElsewhere = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -4315,24 +4332,32 @@ let lastLiveHostKey: string | null = null;
 let viewGeneration = 0;
 /** Threads whose saved log this connection already looked for. */
 const savedLogLookups = new Map<ThreadId, symbol>();
-/** What was last written, by identity: unchanged state is never rewritten. */
-let savedThreadsRef: Record<ThreadId, ThreadSummary> | null = null;
-/** The rest of the saved list, by identity, beside the threads. */
-let savedListParts: readonly unknown[] = [];
-let savedCursor = -1;
-/**
- * The log last written per thread, by identity. Only threads whose log is
- * still in memory are named: a dropped log is forgotten here too, so this
- * never keeps a log alive the trims let go.
- */
-const savedLogRefs = new Map<ThreadId, ThreadLog>();
+/** What was last written of one computer, by identity: unchanged state is never rewritten. */
+type SavedMarks = {
+  threads: Record<ThreadId, ThreadSummary> | null;
+  /** The rest of the saved list, beside the threads. */
+  listParts: readonly unknown[];
+  cursor: number;
+  /**
+   * The log last written per thread. Only threads whose log is still in
+   * memory are named: a dropped log is forgotten here too, so this never keeps
+   * a log alive the trims let go.
+   */
+  logs: Map<ThreadId, ThreadLog>;
+  /**
+   * When each thread's log was last written, or first held back by a timed
+   * save while its turn ran. A running log is still written once this is older
+   * than `RUNNING_LOG_SAVE_MS`.
+   */
+  logAt: Map<ThreadId, number>;
+};
 
-/**
- * When each thread's log was last written, or first held back by a timed save
- * while its turn ran. A running log is still written once this is older than
- * `RUNNING_LOG_SAVE_MS`.
- */
-const savedLogAt = new Map<ThreadId, number>();
+function newSavedMarks(): SavedMarks {
+  return { threads: null, listParts: [], cursor: -1, logs: new Map(), logAt: new Map() };
+}
+
+/** The marks of the computer in front; each one behind it keeps its own. */
+let frontSaved = newSavedMarks();
 
 /**
  * How stale the saved copy of a running turn may get. A desktop quit tells
@@ -4343,7 +4368,7 @@ const RUNNING_LOG_SAVE_MS = 60_000;
 
 /** Saved-log marks still held; for tests. */
 export function savedLogRefCountForTests(): number {
-  return savedLogRefs.size;
+  return frontSaved.logs.size;
 }
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let cacheSavingInstalled = false;
@@ -4370,11 +4395,7 @@ function resetCacheSession(): void {
   listedBootId = null;
   liveBootId = null;
   savedLogLookups.clear();
-  savedThreadsRef = null;
-  savedListParts = [];
-  savedCursor = -1;
-  savedLogRefs.clear();
-  savedLogAt.clear();
+  frontSaved = newSavedMarks();
   if (saveTimer !== null) clearTimeout(saveTimer);
   saveTimer = null;
 }
@@ -4655,25 +4676,58 @@ async function saveToCache({ periodic = false }: { periodic?: boolean } = {}): P
   // Only the daemon's own list, sent on this connection, is written: never
   // a saved list, and never rows left from another identity.
   if (listedHostKey !== hostKey) return;
-  const state = getState();
+  await writeSaved(
+    cache,
+    frontSaved,
+    {
+      // The target this host was reached through, recorded at its hello (a
+      // pairing that finished before it already has its new pin). Never the
+      // one active now: a switch to another computer writes that before this
+      // runs.
+      target: liveTarget,
+      hostKey,
+      machineId: liveMachineId,
+      epoch: liveEpoch,
+      cursor: app.cursor(),
+      slice: getState(),
+      warm: warmOnly,
+    },
+    periodic,
+  );
+}
+
+/** One computer's live view, as it is written. */
+type SavedView = {
+  target: string | null;
+  hostKey: string;
+  machineId: string | null;
+  /** The forget epoch its host was adopted in: a later forget stops the write. */
+  epoch: number;
+  cursor: { journalId: string | null; seq: number };
+  slice: MachineSlice;
+  /** Threads read ahead and never opened. */
+  warm: readonly ThreadId[];
+};
+
+/** Writes what changed in one computer's view since `marks`. */
+async function writeSaved(
+  cache: ThreadCache,
+  marks: SavedMarks,
+  { target, hostKey, machineId, epoch, cursor, slice: state, warm }: SavedView,
+  periodic: boolean,
+): Promise<void> {
   // Logs dropped some other way (a computer switched, a thread deleted) let
   // go of their mark here.
-  for (const threadId of savedLogRefs.keys()) {
-    if (state.logs[threadId] === undefined) savedLogRefs.delete(threadId);
+  for (const threadId of marks.logs.keys()) {
+    if (state.logs[threadId] === undefined) marks.logs.delete(threadId);
   }
-  for (const threadId of savedLogAt.keys()) {
-    if (state.logs[threadId] === undefined) savedLogAt.delete(threadId);
+  for (const threadId of marks.logAt.keys()) {
+    if (state.logs[threadId] === undefined) marks.logAt.delete(threadId);
   }
   if (state.savedData !== null || state.lastSyncAt === null) return;
-  const cursor = app.cursor();
   const pendingIds = new Set(state.pendingCreates.map((pending) => pending.tempId));
-  // The target this host was reached through, recorded at its hello (a
-  // pairing that finished before it already has its new pin). Never the one
-  // active now: a switch to another computer writes that before this runs.
-  const target = liveTarget;
   const writes: Array<Promise<void>> = [];
   // Every write checks, when it runs, that no forget came in between.
-  const epoch = liveEpoch;
   const stillWanted = () => epoch === savedThreadsEpoch();
   // What the saved list is made of besides the threads; when none of it
   // changed, a moved cursor is all there is to write.
@@ -4684,26 +4738,26 @@ async function saveToCache({ periodic = false }: { periodic?: boolean } = {}): P
     state.pendingCreates,
     target,
     cursor.journalId,
-    liveMachineId,
+    machineId,
   ];
   const listChanged =
-    state.threads !== savedThreadsRef ||
-    listParts.length !== savedListParts.length ||
-    listParts.some((part, index) => part !== savedListParts[index]);
-  if (!listChanged && cursor.seq !== savedCursor) {
-    savedCursor = cursor.seq;
+    state.threads !== marks.threads ||
+    listParts.length !== marks.listParts.length ||
+    listParts.some((part, index) => part !== marks.listParts[index]);
+  if (!listChanged && cursor.seq !== marks.cursor) {
+    marks.cursor = cursor.seq;
     writes.push(cache.saveCursor(hostKey, cursor.seq, stillWanted));
   } else if (listChanged) {
-    savedThreadsRef = state.threads;
-    savedListParts = listParts;
-    savedCursor = cursor.seq;
+    marks.threads = state.threads;
+    marks.listParts = listParts;
+    marks.cursor = cursor.seq;
     writes.push(
       cache.saveHost(
         target,
         {
           hostKey,
           journalId: cursor.journalId,
-          machineId: liveMachineId,
+          machineId,
           cursor: cursor.seq,
           threads: Object.values(state.threads).filter(
             (summary) => !pendingIds.has(summary.thread_id),
@@ -4725,18 +4779,18 @@ async function saveToCache({ periodic = false }: { periodic?: boolean } = {}): P
     if (!state.threads[threadId]) continue;
     // Read ahead but never opened: it must not take the place of a thread
     // the person did open in the device's bounded copy (ADR-101).
-    if (warmOnly.includes(threadId)) continue;
-    if (savedLogRefs.get(threadId) === log) continue;
+    if (warm.includes(threadId)) continue;
+    if (marks.logs.get(threadId) === log) continue;
     if (periodic && log.turns.at(-1)?.status === "running") {
-      const at = savedLogAt.get(threadId);
+      const at = marks.logAt.get(threadId);
       if (at === undefined) {
-        savedLogAt.set(threadId, now);
+        marks.logAt.set(threadId, now);
         continue;
       }
       if (now - at < RUNNING_LOG_SAVE_MS) continue;
     }
-    savedLogRefs.set(threadId, log);
-    savedLogAt.set(threadId, now);
+    marks.logs.set(threadId, log);
+    marks.logAt.set(threadId, now);
     logs.push({ threadId, log });
   }
   if (logs.length > 0) writes.push(cache.saveLogs(hostKey, logs, stillWanted));
@@ -4745,6 +4799,39 @@ async function saveToCache({ periodic = false }: { periodic?: boolean } = {}): P
   } catch {
     // A full or refused store keeps what it had; the next change tries again.
   }
+}
+
+/**
+ * How often a computer in the background is written while it changes
+ * (ADR-297): less often than the one in front, whose threads are being read.
+ */
+const BACKGROUND_SAVE_INTERVAL_MS = 30_000;
+let backgroundSaveTimer: ReturnType<typeof setTimeout> | null = null;
+/** The copies as of the last write: a change of any starts the timer. */
+let savedElsewhere: AppState["elsewhere"] | null = null;
+
+/**
+ * Writes what changed on every computer in the background, so the next start
+ * shows each as it last was and not as it was when it connected. The same
+ * rules as in front, per computer; see {@link saveBackground}.
+ */
+function saveBackgrounds(options: { periodic?: boolean } = {}): void {
+  savedElsewhere = getState().elsewhere;
+  for (const [key, entry] of background) void saveBackground(key, entry, options);
+}
+
+function scheduleBackgroundSave(): void {
+  if (backgroundSaveTimer !== null || appAway || background.size === 0) return;
+  if (getState().elsewhere === savedElsewhere) return;
+  backgroundSaveTimer = setTimeout(() => {
+    backgroundSaveTimer = null;
+    saveBackgrounds({ periodic: true });
+  }, BACKGROUND_SAVE_INTERVAL_MS);
+}
+
+function cancelBackgroundSave(): void {
+  if (backgroundSaveTimer !== null) clearTimeout(backgroundSaveTimer);
+  backgroundSaveTimer = null;
 }
 
 function scheduleCacheSave(): void {
@@ -4764,13 +4851,20 @@ function installCacheSaving(): void {
   if (cacheSavingInstalled) return;
   cacheSavingInstalled = true;
   store.subscribe(scheduleCacheSave);
+  store.subscribe(scheduleBackgroundSave);
+  // Events in hand first: the cursor written with the threads covers them.
+  const saveAll = () => {
+    flushEvents();
+    void saveToCache();
+    saveBackgrounds();
+  };
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden") void saveToCache();
+      if (document.visibilityState === "hidden") saveAll();
     });
   }
   if (typeof window !== "undefined") {
-    window.addEventListener("pagehide", () => void saveToCache());
+    window.addEventListener("pagehide", saveAll);
   }
 }
 
