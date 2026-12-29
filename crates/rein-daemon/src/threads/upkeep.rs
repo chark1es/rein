@@ -250,6 +250,9 @@ impl Inner {
         }
         {
             let _index = self.index_build(0).await;
+            if let Err(error) = self.journal.ensure_receipt_index().await {
+                tracing::warn!(%error, "could not index send receipt expiry");
+            }
             if let Err(error) = self.journal.ensure_rewind_index().await {
                 tracing::warn!(%error, "could not index the journal's rewinds");
             }

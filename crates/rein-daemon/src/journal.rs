@@ -1527,6 +1527,11 @@ pub trait Journal: Send + Sync {
         Ok(())
     }
 
+    /// Build the receipt expiry index on an older populated file during upkeep.
+    async fn ensure_receipt_index(&self) -> Result<(), JournalError> {
+        Ok(())
+    }
+
     /// All thread metadata, oldest first.
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError>;
 
@@ -2944,6 +2949,16 @@ impl SqliteJournal {
         .execute(&self.pool)
         .await?;
 
+        // Index an empty store now. Upkeep handles existing receipts so
+        // upgrading a busy machine never sorts a day's sends at startup.
+        if sqlx::query_scalar::<_, i64>("SELECT 1 FROM daemon_send_receipts LIMIT 1")
+            .fetch_optional(&self.pool)
+            .await?
+            .is_none()
+        {
+            self.ensure_receipt_index().await?;
+        }
+
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS daemon_steer_items (
                 thread_id TEXT NOT NULL,
@@ -4128,6 +4143,12 @@ const REPLACED_SUMMARIES: &str = "SELECT old.seq FROM daemon_wire_events AS old
 
 #[async_trait]
 impl Journal for SqliteJournal {
+    async fn ensure_receipt_index(&self) -> Result<(), JournalError> {
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_daemon_receipts_expiry ON daemon_send_receipts(recorded_at)")
+            .execute(&self.pool).await?;
+        Ok(())
+    }
+
     async fn compact_summaries(&self, through: u64, limit: usize) -> Result<u64, JournalError> {
         self.ensure_summary_index().await?;
         let removed = sqlx::query(&format!(
@@ -4946,7 +4967,7 @@ impl Journal for SqliteJournal {
                 "SELECT COUNT(*) AS scanned,
                         COALESCE(SUM(CASE WHEN followed THEN 1 ELSE 0 END), 0) AS events,
                         COALESCE(SUM(CASE WHEN followed THEN size ELSE 0 END), 0) AS bytes
-                   FROM (SELECT LENGTH(CAST(event_json AS BLOB)) AS size,
+                   FROM (SELECT octet_length(event_json) AS size,
                                 {} AS followed
                            FROM daemon_wire_events
                           WHERE seq > ? AND seq <= ?
@@ -4974,7 +4995,7 @@ impl Journal for SqliteJournal {
         // past the cap, so the scan is bounded whatever the gap.
         let row = sqlx::query(
             "SELECT COUNT(*) AS events, COALESCE(SUM(size), 0) AS bytes
-               FROM (SELECT LENGTH(CAST(event_json AS BLOB)) AS size
+               FROM (SELECT octet_length(event_json) AS size
                        FROM daemon_wire_events
                       WHERE seq > ? AND seq <= ?
                       ORDER BY seq ASC
@@ -7204,6 +7225,33 @@ pub fn thread_meta_json(meta: &ThreadMeta) -> serde_json::Value {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[tokio::test]
+    async fn expiry_seeks_by_time_after_upkeep_on_an_old_file() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        sqlx::query("DROP INDEX idx_daemon_receipts_expiry")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        sqlx::query("WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n < 100000)
+            INSERT INTO daemon_send_receipts (thread_id, client_message_id, turn_id, seq, unrecorded, recorded_at)
+            SELECT 'thread', n, 'turn', n, 0, ? FROM ids")
+            .bind(receipt_time(Utc::now())).execute(&journal.pool).await.unwrap();
+        let reopened = SqliteJournal::from_store(journal.store.clone())
+            .await
+            .unwrap();
+        let plan = || async {
+            sqlx::query("EXPLAIN QUERY PLAN DELETE FROM daemon_send_receipts WHERE recorded_at < ?")
+                .bind(receipt_time(Utc::now() - SEND_RECEIPT_TTL))
+                .fetch_one(&reopened.pool)
+                .await
+                .unwrap()
+                .get::<String, _>("detail")
+        };
+        assert!(!plan().await.contains("idx_daemon_receipts_expiry"));
+        reopened.ensure_receipt_index().await.unwrap();
+        assert!(plan().await.contains("idx_daemon_receipts_expiry"));
+    }
+
     /// A send receipt answers for a day on the daemon's clock, then expires
     /// (ADR-093). The time is the one the caller passes, never the wall clock.
     #[tokio::test]
@@ -8611,7 +8659,7 @@ mod tests {
         };
         for index in 0..5 {
             journal
-                .append_wire(&one, &[event(&format!("one {index}"), &one)])
+                .append_wire(&one, &[event(&format!("一 💬 {index}"), &one)])
                 .await
                 .unwrap();
             journal
@@ -8677,7 +8725,7 @@ mod tests {
             thread_id: thread.clone(),
             turn_id: turn.clone(),
             item_id: "item".into(),
-            text: "token".into(),
+            text: "字 💬".into(),
         };
         let completed = |thread: &ThreadId| Event::ItemCompleted {
             thread_id: thread.clone(),
