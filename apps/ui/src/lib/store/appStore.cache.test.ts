@@ -1835,6 +1835,16 @@ describe("a reconnect that replayed the gap (ADR-297)", () => {
     expect(turns(app)).toEqual(["u1", "u2", "u3"]);
   });
 
+  it("reads an open thread again when its connection was replaced", async () => {
+    const app = await openThread();
+    app.restartConnection();
+    head = 42;
+    connect(ready({ resumedFrom: null, followedThreads: ["t1"] }));
+    await flush();
+    expect(sent("get_thread")[0]).toMatchObject({ thread_id: "t1", since_seq: 41 });
+    expect(turns(app)).toEqual(["u1", "u2"]);
+  });
+
   it("reads a log that was already stale before the drop", async () => {
     const app = await openThread();
     const log = app.getState().logs.t1 as ThreadLog;

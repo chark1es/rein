@@ -2150,7 +2150,9 @@ export function getClient(): ReinClient {
 export function restartConnection(): void {
   const previous = client;
   // What the old connection showed is saved before it goes, so switching
-  // back opens on it.
+  // back opens on it. Its last events are folded first: nothing takes them
+  // once it is replaced.
+  flushEvents();
   void saveToCache();
   // The computer the configuration now names may be kept in the background
   // already (ADR-115). A restart means its way in changed (a new pairing, a
@@ -2166,6 +2168,7 @@ export function restartConnection(): void {
   // belongs; the new connection saves only once its own hello and list arrive.
   const next = cacheTarget();
   if (before === null || next === null || before !== next) dropShownView();
+  else staleOpenLogs();
   client = null;
   started = false;
   try {
@@ -2174,6 +2177,21 @@ export function restartConnection(): void {
     // A client that never started has nothing to stop.
   }
   startConnection();
+}
+
+/**
+ * The open logs a replaced connection leaves: nothing says the new one starts
+ * where it stopped, so each is read from its own cursor once connected.
+ */
+function staleOpenLogs(): void {
+  const state = getState();
+  const logs = Object.fromEntries(
+    Object.entries(state.logs).map(([threadId, log]) => [
+      threadId,
+      isLiveLog(log) && !threadId.startsWith(LOCAL_THREAD_PREFIX) ? { ...log, cached: true } : log,
+    ]),
+  );
+  setState({ ...state, logs });
 }
 
 /**
