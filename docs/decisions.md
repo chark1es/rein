@@ -22052,6 +22052,12 @@ change on a copy for one transaction with its thread row and any events, marks a
 Read the requested turn by key and check its session before offering a native rewind. On the
 first write to an older row, move its inline map in the same transaction. Existing keyed rows win.
 
+A provider can still hold turns an edit removed from the journal. Check for a pending rewind
+both when creating a fork and at its first start. If one is pending, give the fork the visible
+history as a handoff. A delivery clears only the edit it carried, before releasing its completion.
+If saving a provider boundary fails, retry the journal write while the attempt owns the turn.
+The provider receives the prompt once.
+
 Compare summary inputs, including time-dependent fields, against the last published summary
 before copying the model catalogue and other large fields. Update that snapshot only after
 the write and the publication it authorises succeed.

@@ -81,7 +81,8 @@ otherwise load it lazily (see below).
   replies ready for compaction use a separate reader on disk. Each compaction batch checks
   the cursor again on the writer before deleting any streamed pieces. A fork reads the
   retained replies, including late updates to earlier turns. An edit reads prompt order and
-  earlier cuts and loads the selected message with its attachments.
+  earlier cuts and loads the selected message with its attachments. While an edit is waiting
+  to reach the provider, forks start with the history still visible in rein.
 - **Rows redraw only when they change.** Each turn row is memoised and the store keeps the thread
   map's identity for events that only change a log, so a streamed token redraws its own turn and
   nothing else. Components read the fields they draw (`useApp((state) => state.threads)`, never the
