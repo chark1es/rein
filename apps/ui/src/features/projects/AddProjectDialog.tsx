@@ -324,7 +324,8 @@ export function AddProjectDialog() {
   const [name, setName] = useState("");
   const [gitInit, setGitInit] = useState(true);
   const [url, setUrl] = useState("");
-  const [folderName, setFolderName] = useState("");
+  // An untouched name follows the URL and leaves collision handling to the host.
+  const [folderName, setFolderName] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   // The import pane's selection and run are the dialog's computer's only.
@@ -359,7 +360,7 @@ export function AddProjectDialog() {
     setName("");
     setGitInit(true);
     setUrl("");
-    setFolderName("");
+    setFolderName(null);
     setAdvanced(false);
     setBusy(false);
     setProblem(null);
@@ -408,37 +409,36 @@ export function AddProjectDialog() {
 
   const listing = browser.listing;
   const home = listing?.home ?? knownHome;
-  const current = listing ? shortPath(listing.path, home) : "";
-  const cloneName = folderName.trim() || cloneFolderName(url);
-  const managed = managedRoot ? shortPath(managedRoot, home) : null;
+  const suggestedName = cloneFolderName(url);
+  const customFolder = folderName?.trim() || null;
+  const cloneName = customFolder ?? suggestedName;
   // Only a clone this opening of the dialog started is ever watched (ADR-134).
   const showingClone = watched !== null && watched.state !== "done";
 
   const summary = useMemo(() => {
+    // Join before shortening to ~ so the host's drive or UNC prefix determines the separator.
+    if (mode === "clone") {
+      const parent = advanced ? listing?.path : managedRoot;
+      if (!parent) return null;
+      return cloneName
+        ? t("addProject.summary.clone", { path: shortPath(joinPath(parent, cloneName), home) })
+        : t("addProject.summary.cloneIn", { path: shortPath(parent, home) });
+    }
     if (!listing) return null;
     if (mode === "open") {
       return t(listing.git ? "addProject.summary.openGit" : "addProject.summary.open", {
-        path: current,
+        path: shortPath(listing.path, home),
       });
     }
     if (mode === "new") {
       return name.trim()
         ? t(gitInit ? "addProject.summary.newGit" : "addProject.summary.new", {
-            path: joinPath(current, name.trim()),
+            path: shortPath(joinPath(listing.path, name.trim()), home),
           })
-        : t("addProject.summary.newIn", { path: current });
+        : t("addProject.summary.newIn", { path: shortPath(listing.path, home) });
     }
-    return cloneName
-      ? t("addProject.summary.clone", { path: joinPath(current, cloneName) })
-      : t("addProject.summary.cloneIn", { path: current });
-  }, [listing, mode, current, name, gitInit, cloneName, t]);
-  const cloneSummary = advanced
-    ? summary
-    : managed
-      ? cloneFolderName(url)
-        ? t("addProject.summary.clone", { path: joinPath(managed, cloneFolderName(url)) })
-        : t("addProject.summary.cloneIn", { path: managed })
-      : null;
+    return null;
+  }, [listing, mode, advanced, managedRoot, home, name, gitInit, cloneName, t]);
 
   const offline = connection !== "online" || !localHostId;
   // The dialog's own work, from its submit until it ends or is detached
@@ -482,7 +482,7 @@ export function AddProjectDialog() {
         {
           url,
           parent: advanced && listing ? listing.path : null,
-          folder: advanced ? folderName : null,
+          folder: customFolder,
         },
         focus,
       );
@@ -511,7 +511,7 @@ export function AddProjectDialog() {
               type: "clone",
               url: url.trim(),
               parent: listing.path,
-              name: folderName.trim() || null,
+              name: customFolder,
             };
     const sent = opening.current;
     setBusy(true);
@@ -545,6 +545,13 @@ export function AddProjectDialog() {
       description: t("addProject.addedBody", { path: shortPath(project.path, home) }),
       variant: "success",
     });
+  };
+
+  const submitOnEnter = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void submit();
+    }
   };
 
   const openName = listing?.path.split(/[\\/]/).filter(Boolean).pop();
@@ -641,15 +648,27 @@ export function AddProjectDialog() {
                   autoCorrect="off"
                   autoComplete="off"
                   onChange={(event) => setUrl(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") {
-                      event.preventDefault();
-                      void submit();
-                    }
-                  }}
+                  onKeyDown={submitOnEnter}
                 />
               </label>
-              {cloneSummary ? <p className="q-addp-sum q-mono">{cloneSummary}</p> : null}
+              <label className="q-addp-field">
+                <span className="lab">{t("addProject.folderName")}</span>
+                <input
+                  className="q-input q-mono"
+                  value={folderName ?? suggestedName}
+                  placeholder={suggestedName || "repo"}
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  autoComplete="off"
+                  onChange={(event) => setFolderName(event.target.value)}
+                  onBlur={() => {
+                    if (!customFolder) setFolderName(null);
+                  }}
+                  onKeyDown={submitOnEnter}
+                />
+              </label>
+              {summary ? <p className="q-addp-sum q-mono">{summary}</p> : null}
               <Collapsible open={advanced} onOpenChange={setAdvanced}>
                 <CollapsibleTrigger className="text-xs">
                   {t("addProject.clone.advanced")}
@@ -665,19 +684,6 @@ export function AddProjectDialog() {
                       onOpen={(path) => void browser.go(path)}
                     />
                   </div>
-                  <label className="q-addp-field">
-                    <span className="lab">{t("addProject.folderName")}</span>
-                    <input
-                      className="q-input q-mono"
-                      value={folderName}
-                      placeholder={cloneFolderName(url) || "repo"}
-                      spellCheck={false}
-                      autoCapitalize="none"
-                      autoCorrect="off"
-                      autoComplete="off"
-                      onChange={(event) => setFolderName(event.target.value)}
-                    />
-                  </label>
                 </CollapsiblePanel>
               </Collapsible>
               {problem ? (
@@ -700,12 +706,7 @@ export function AddProjectDialog() {
                     autoCorrect="off"
                     autoComplete="off"
                     onChange={(event) => setName(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") {
-                        event.preventDefault();
-                        void submit();
-                      }
-                    }}
+                    onKeyDown={submitOnEnter}
                   />
                 </label>
               ) : null}
