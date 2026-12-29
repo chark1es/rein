@@ -256,6 +256,28 @@ describe("thread row render budget", () => {
     expect(document.querySelector(".q-row.lifted")).toBeNull();
   });
 
+  it("draws no row when half a minute passes, and still says its new age", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(Date.parse("2026-11-20T10:05:20Z"));
+      seed();
+      render(<Sidebar />);
+      const age = (id: string) =>
+        document.querySelector(`[data-thread-id="${id}"]`)?.querySelector(".q-row-time")
+          ?.textContent;
+      expect(age("b")).toBe("4m");
+      rowRenders.clear();
+      act(() => vi.advanceTimersByTime(30_000));
+      expect(totalRenders()).toBe(0);
+      act(() => vi.advanceTimersByTime(30_000));
+      expect(age("b")).toBe("5m");
+      expect(totalRenders()).toBe(0);
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
   it("redraws only the rows whose selection changed", () => {
     seed();
     render(<Sidebar />);

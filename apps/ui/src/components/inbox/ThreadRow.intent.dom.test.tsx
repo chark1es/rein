@@ -37,7 +37,6 @@ function renderRow(onIntent: () => void) {
       thread={thread}
       host={undefined}
       selected={false}
-      now={Date.parse("2026-01-01T00:01:00Z")}
       onOpen={() => undefined}
       onIntent={onIntent}
     />,
