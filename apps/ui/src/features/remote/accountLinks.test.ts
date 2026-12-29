@@ -62,7 +62,12 @@ const ATLAS: MachineSummary = {
 
 /** A computer on a relay that predates account links: no word on trust. */
 const { account_trusted: _trusted, ...UNMARKED } = ATLAS;
-const ORION: MachineSummary = { ...UNMARKED, id: "machine-2", name: "orion" };
+const ORION: MachineSummary = {
+  ...UNMARKED,
+  id: "machine-2",
+  name: "orion",
+  daemon_device_id: "daemon-2",
+};
 
 const PAIRING: PairingInfo = {
   id: "pairing-1",
@@ -87,7 +92,7 @@ function keyHex(byte: number): string {
 
 function daemon(machine: MachineSummary, byte: number) {
   return {
-    id: `daemon-${machine.id}`,
+    id: machine.daemon_device_id,
     kind: "daemon",
     machine_id: machine.id,
     noise_static_public_key: keyB64(byte),
@@ -102,6 +107,10 @@ function fakeRelay() {
     client: {
       connectUrl: "http://relay.test",
       device: { id: "phone" },
+      removeMachine: vi.fn(async () => ({
+        machine_id: ATLAS.id,
+        revoked_device_ids: [ATLAS.daemon_device_id],
+      })),
       claimPairingCode: vi.fn(
         async (): Promise<unknown> => ({
           pairing: PAIRING,
@@ -165,6 +174,34 @@ afterEach(() => {
 });
 
 describe("a computer the account vouches for", () => {
+  it.each(["seeding", "connecting"])(
+    "does not restore a removed computer while %s",
+    async (stage) => {
+      if (stage === "seeding") window.localStorage.clear();
+      const relay = fakeRelay();
+      const store = await startApp(relay);
+      const snapshot = await relay.client.me();
+      const response = Promise.withResolvers<typeof snapshot>();
+      const started = Promise.withResolvers<void>();
+      relay.client.me.mockImplementationOnce(() => {
+        started.resolve();
+        return response.promise;
+      });
+      const pick = store.pickMachine(ATLAS.id);
+      await started.promise;
+      expect(await store.removeMachineFromAccount(ATLAS)).toBe(true);
+      expect(store.getRemoteState().busy).toBeNull();
+      relay.client.linkedMachines.mockResolvedValue({ supported: true, machines: [ORION] });
+      response.resolve(snapshot);
+      expect(await pick).toBe("failed");
+      expect(store.getRemoteState().activeMachineId).toBeNull();
+      expect(stored(ACTIVE_KEY)).toBeNull();
+      expect(stored(VERIFIED_KEY)?.machines).not.toHaveProperty(ATLAS.id);
+      expect(host.fronted).toEqual([]);
+      expect(host.restarts).toBe(0);
+    },
+  );
+
   it("is used on a tap, with no code, and its published key is pinned", async () => {
     const store = await startApp(fakeRelay());
 
@@ -222,6 +259,39 @@ describe("a computer the account vouches for", () => {
     await store.refresh();
     expect(store.getRemoteState().activeMachineId).toBeNull();
     expect(host.restarts).toBe(0);
+  });
+
+  it("ignores old daemon keys when picking and refreshing a reinstalled computer", async () => {
+    const relay = fakeRelay();
+    const store = await startApp(relay);
+    const me = await relay.client.me();
+    const old = {
+      ...daemon(ATLAS, 0x11),
+      id: "old",
+      revoked_at: new Date().toISOString(),
+    };
+    const previous = { ...daemon(ATLAS, 0x22), id: "previous" };
+    relay.client.me.mockResolvedValue({ ...me, devices: [old, previous, ...me.devices] });
+    expect(await store.pickMachine(ATLAS.id)).toBe("connected");
+    expect(stored(ACTIVE_KEY)?.daemonNoiseKey).toBe(keyHex(0xaa));
+    relay.client.me.mockResolvedValue({
+      ...me,
+      devices: [old, previous, daemon(ATLAS, 0xbb), { id: "phone" }],
+    });
+    await store.refresh();
+    expect(stored(VERIFIED_KEY)?.machines).toEqual({ [ATLAS.id]: keyHex(0xbb) });
+    expect(store.getRemoteState().active?.daemonNoiseKey).toBe(keyHex(0xbb));
+  });
+
+  it("refuses a revoked daemon even when the machine still names it", async () => {
+    const relay = fakeRelay();
+    const store = await startApp(relay);
+    const me = await relay.client.me();
+    const revoked = { ...daemon(ATLAS, 0x11), revoked_at: new Date().toISOString() };
+    relay.client.me.mockResolvedValue({ ...me, devices: [revoked, { id: "phone" }] });
+    expect(await store.pickMachine(ATLAS.id)).toBe("failed");
+    expect(stored(ACTIVE_KEY)).toBeNull();
+    expect(stored(VERIFIED_KEY)?.machines).toEqual({});
   });
 
   it("follows a new daemon key the account publishes (the computer signed in again)", async () => {

@@ -37,7 +37,7 @@ import { harnessLabel, hostPlatformLabel } from "@/lib/entities";
 import { hostEnabled, mainHost } from "@/lib/host-switch";
 import { formatList, formatNumber } from "@/lib/i18n";
 import { hasLocalDaemon, isPhoneApp } from "@/lib/platform/phoneStart";
-import { getState as getAppState, openThread, useApp } from "@/lib/store/appStore";
+import { getState as getAppState, openThread, sliceFor, useApp } from "@/lib/store/appStore";
 import { mergedRows, sshIdOf } from "@/lib/store/machines";
 import { MACHINE_COLORS } from "@/lib/theme/machineColors";
 import { statusFor } from "@/lib/threadStatus";
@@ -59,6 +59,7 @@ import {
   type RemoteBusy,
   refresh,
   removeMachine,
+  removeMachineFromAccount,
   setHostEnabled,
   useRemote,
 } from "./remoteStore";
@@ -240,6 +241,8 @@ function HostPanel({
   target,
   threads,
   removable,
+  removing,
+  onRemoveAccount,
   colorRow,
   onToggle,
   onRename,
@@ -252,6 +255,8 @@ function HostPanel({
   /** Null where this device cannot see its threads. */
   threads: readonly ThreadSummary[] | null;
   removable: boolean;
+  removing: boolean;
+  onRemoveAccount: (machine: MachineSummary) => void;
   colorRow: ColorRow | undefined;
   onToggle: (enabled: boolean) => void;
   onRename: () => void;
@@ -262,6 +267,16 @@ function HostPanel({
   const machineId = node.machine?.id ?? null;
   const inside = parent !== null;
   const host = node.host;
+  // SSH twins are drawn only as SSH connections. Match the daemon's account
+  // ID, never its SSH alias. A distribution sharing its parent's machine
+  // must not offer to remove that parent.
+  const sshMachineId = useApp((state) =>
+    sshIdOf(node.key) === null ? null : sliceFor(node.key, state)?.daemonMachineId,
+  );
+  const sshMachine = useRemote((state) =>
+    sshMachineId ? state.machines.find((machine) => machine.id === sshMachineId) : null,
+  );
+  const accountMachine = node.id === machineId ? node.machine : sshMachine;
   return (
     <section id={id} className="q-hm-panel" aria-labelledby={headingId}>
       <header>
@@ -380,6 +395,18 @@ function HostPanel({
           </div>
         ) : null}
       </dl>
+      {accountMachine ? (
+        <footer className="q-hm-conn">
+          <button
+            type="button"
+            className="q-btn ghost danger"
+            disabled={removing}
+            onClick={() => onRemoveAccount(accountMachine)}
+          >
+            {t("hosts.removeAccount")}
+          </button>
+        </footer>
+      ) : null}
     </section>
   );
 }
@@ -449,6 +476,8 @@ export function HostMap({
   const parentOf = (node: HostNode) =>
     [model.hub, ...model.away].find((entry) => entry?.children.includes(node)) ?? null;
   const [confirming, setConfirming] = useState<HostNode | null>(null);
+  const [removal, setRemoval] = useState<MachineSummary | null>(null);
+  const [removing, setRemoving] = useState(false);
   const [renaming, setRenaming] = useState<RenameComputerTarget | null>(null);
   const [asking, setAsking] = useState(false);
 
@@ -658,6 +687,8 @@ export function HostMap({
           colorRow={
             linkUp(selected.link) ? colorRows.find((row) => row.key === selected.key) : undefined
           }
+          removing={removing}
+          onRemoveAccount={setRemoval}
           onToggle={(enabled) => toggle(selected, enabled)}
           onRename={() =>
             setRenaming({
@@ -681,6 +712,20 @@ export function HostMap({
           if (confirming?.machine && confirming.switchHost) {
             void setHostEnabled(confirming.machine.id, confirming.switchHost.id, false);
           }
+        }}
+      />
+      <ConfirmDialog
+        open={removal !== null}
+        title={t("hosts.confirmRemoveAccount", { name: removal?.name ?? "" })}
+        description={t("devices.confirmDescription.removeComputer", { name: removal?.name ?? "" })}
+        confirmLabel={t("hosts.removeAccount")}
+        onOpenChange={(open) => {
+          if (!open) setRemoval(null);
+        }}
+        onConfirm={() => {
+          if (!removal) return;
+          setRemoving(true);
+          void removeMachineFromAccount(removal).finally(() => setRemoving(false));
         }}
       />
       <HostUpdateConfirm />

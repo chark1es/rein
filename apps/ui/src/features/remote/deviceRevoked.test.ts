@@ -94,6 +94,7 @@ import {
   initializeRemote,
   refresh,
   remoteStore,
+  removeMachineFromAccount,
   revokeDevice,
   signIn,
   signInWithDeviceCode,
@@ -301,6 +302,36 @@ describe("revoking this device", () => {
       deviceId: null,
       machines: {},
     });
+  });
+
+  it("signs out a newly linked desktop before its device row has refreshed", async () => {
+    const machine = {
+      id: "mac_1",
+      name: "atlas",
+      daemon_device_id: "daemon",
+      hosts: [],
+      addresses: [],
+      online: true,
+      last_seen: null,
+    };
+    const device = { id: "self", kind: "desktop", host_machine_id: null } as const;
+    remoteStore.setState({
+      ...remoteStore.getState(),
+      phase: "signed_in",
+      device: device as never,
+      devices: [device as never],
+      machines: [machine],
+    });
+    setConnectClient({
+      removeMachine: vi.fn(async () => ({
+        machine_id: machine.id,
+        revoked_device_ids: ["daemon", "self"],
+      })),
+      revokeSession: vi.fn(async () => undefined),
+    } as never);
+    expect(await removeMachineFromAccount(machine)).toBe(true);
+    expect(getRemoteState().phase).toBe("signed_out");
+    expect(keys.rotations).toEqual([["mac_1"]]);
   });
 
   it("keeps the key when another device is revoked", async () => {

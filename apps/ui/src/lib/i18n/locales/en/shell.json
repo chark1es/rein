@@ -671,6 +671,7 @@
       "signInNotSaved": "rein couldn't save your sign-in on this device. You may be signed out when you restart rein."
     },
     "removeDeviceRefused": "This rein-connect is too old to manage devices from here. Use the rein app on your computer, or update rein-connect.",
+    "removeMachineUnsupported": "Update rein-connect to remove computers from your account.",
     "deleteSignedOut": "This device is not signed in. Sign in again to delete your account.",
     "cantReach": "Can’t reach {{target}}.",
     "renameSignedOut": "Sign in to rein-connect to rename a computer that isn't connected.",
@@ -681,6 +682,8 @@
     "renameFailed": "Could not rename the device.",
     "revoked": "Device revoked. Its next request fails.",
     "revokeFailed": "Could not revoke the device.",
+    "machineRemoved": "Removed {{name}} from your account.",
+    "removeMachineFailed": "Couldn’t remove {{name}} from your account.",
     "approved": "Device approved.",
     "approveFailed": "Could not approve the device.",
     "settingFailed": "Could not change the setting.",

@@ -307,6 +307,11 @@
 .q-hm-panel .note.q-danger {
   color: var(--danger);
 }
+.q-hm-panel > footer {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
 .q-hm-conn {
   display: flex;
   flex-wrap: wrap;

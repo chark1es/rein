@@ -27,9 +27,17 @@ vi.mock("@/lib/store/appStore", () => ({
   }),
 }));
 
-import type { ConnectDevice } from "@/gen";
+import type { ConnectDevice, MachineSummary } from "@/gen";
 import { setLocalePreference } from "@/lib/i18n";
-import { getRemoteState, refresh, remoteStore, revokeDevice } from "./remoteStore";
+import { mockOffer } from "./pairingOffer";
+import {
+  getRemoteState,
+  refresh,
+  remoteStore,
+  removeMachineFromAccount,
+  renameDevice,
+  revokeDevice,
+} from "./remoteStore";
 import { setConnectClient } from "./session";
 
 function device(id: string, kind: ConnectDevice["kind"], extra: Partial<ConnectDevice> = {}) {
@@ -53,6 +61,18 @@ const phone = device("phone", "mobile");
 const computer = device("daemon", "daemon", { name: "STUDIO-PC", machine_id: "machine-1" });
 const app = device("app", "desktop", { host_machine_id: "machine-1" });
 
+const machine: MachineSummary = {
+  id: "machine-1",
+  name: "rein-testing",
+  daemon_device_id: computer.id,
+  online: false,
+  last_seen: null,
+  hosts: [],
+  addresses: [],
+};
+
+const computerRemoved = { machine_id: machine.id, revoked_device_ids: [computer.id, app.id] };
+
 function relayError(code: string, status: number, hint: string | null = null) {
   return Object.assign(new Error(`relay said ${code}`), { code, status, hint });
 }
@@ -70,6 +90,9 @@ function signedInPhone(client: Record<string, unknown>) {
     user: { id: "user-1", email: null, display_name: "Dev", avatar_url: null },
     device: phone,
     devices: [phone, computer, app],
+    machines: [machine],
+    linkedMachines: [machine],
+    activeMachineId: null,
     error: null,
   });
 }
@@ -86,19 +109,155 @@ afterEach(async () => {
 
 describe("removing a device from the phone", () => {
   it("goes to rein-connect with the phone's own session, and takes the computer's app with it", async () => {
-    const revoke = vi.fn(async () => undefined);
+    const revoke = vi.fn(async () => computerRemoved);
     signedInPhone({ revokeDevice: revoke });
 
     const pending = revokeDevice("daemon");
-    // Both of the computer's credentials leave the list at once.
-    expect(getRemoteState().devices.map((candidate) => candidate.id)).toEqual(["phone"]);
+    // A stale device row might refer to an old install. Wait for the relay.
+    expect(getRemoteState().devices).toEqual([phone, computer, app]);
     await expect(pending).resolves.toBe(true);
+    expect(getRemoteState().devices).toEqual([phone]);
 
     // One account request for the computer; no request to any daemon, which
     // would want `admin` the phone never holds.
     expect(revoke).toHaveBeenCalledTimes(1);
     expect(revoke).toHaveBeenCalledWith("daemon");
+    expect(getRemoteState().machines).toEqual([]);
+    expect(getRemoteState().linkedMachines).toEqual([]);
     expect(getRemoteState().phase).toBe("signed_in");
+  });
+
+  it("removes a machine everywhere and ignores an older refresh that lists it", async () => {
+    const remove = vi.fn(async () => computerRemoved);
+    const { promise, resolve } = Promise.withResolvers<MachineSummary[]>();
+    signedInPhone({
+      removeMachine: remove,
+      me: async () => ({ user: { id: "user-1" }, devices: [phone, computer, app] }),
+      machines: () => promise,
+      linkedMachines: async () => ({ supported: true, machines: [machine] }),
+      listPairings: async () => [],
+    });
+    remoteStore.setState({
+      ...getRemoteState(),
+      activeMachineId: machine.id,
+      pairing: mockOffer(machine.id, "https://relay.test", ["view"], 300_000),
+    });
+    const pending = refresh();
+    await expect(removeMachineFromAccount(machine)).resolves.toBe(true);
+    expect(remove).toHaveBeenCalledWith(machine.id, computer.id);
+    resolve([machine]);
+    await pending;
+    expect(getRemoteState()).toMatchObject({
+      phase: "signed_in",
+      machines: [],
+      linkedMachines: [],
+      activeMachineId: null,
+      pairing: null,
+      devices: [phone],
+    });
+  });
+
+  it("can remove an orphan with no device row, and keeps it on failure", async () => {
+    const orphan = { ...machine, daemon_device_id: null };
+    const remove = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Failed to fetch"))
+      .mockResolvedValueOnce({ machine_id: machine.id, revoked_device_ids: [] });
+    signedInPhone({ removeMachine: remove });
+    remoteStore.setState({
+      ...getRemoteState(),
+      devices: [phone],
+      machines: [orphan],
+      linkedMachines: [],
+    });
+    await expect(removeMachineFromAccount(orphan)).resolves.toBe(false);
+    expect(getRemoteState().machines).toEqual([orphan]);
+    expect(host.toasts.at(-1)?.variant).toBe("error");
+    await expect(removeMachineFromAccount(orphan)).resolves.toBe(true);
+    expect(remove).toHaveBeenCalledWith(machine.id, null);
+    expect(getRemoteState().machines).toEqual([]);
+    expect(getRemoteState().devices).toEqual([phone]);
+  });
+
+  it("leaves the replacement computer and its desktop app when revoking an old install", async () => {
+    signedInPhone({
+      revokePreviousInstallation: vi.fn(async () => ({
+        machine_id: null,
+        revoked_device_ids: ["previous"],
+      })),
+    });
+    const old = { ...computer, id: "previous" };
+    remoteStore.setState({ ...getRemoteState(), devices: [phone, old, computer, app] });
+    await expect(revokeDevice(old.id, "previous-installation")).resolves.toBe(true);
+    expect(getRemoteState().devices).toEqual([phone, computer, app]);
+    expect(getRemoteState().machines).toEqual([machine]);
+  });
+
+  it("never retries a stale installation removal as a computer removal", async () => {
+    const revoke = vi.fn();
+    const guarded = vi.fn().mockRejectedValue(relayError("machine_changed", 409));
+    signedInPhone({ revokeDevice: revoke, revokePreviousInstallation: guarded });
+    expect(await revokeDevice(computer.id, "previous-installation")).toBe(false);
+    expect(guarded).toHaveBeenCalledWith(computer.id);
+    expect(revoke).not.toHaveBeenCalled();
+    expect(getRemoteState().machines).toEqual([machine]);
+    expect(getRemoteState().devices).toEqual([phone, computer, app]);
+  });
+
+  it("keeps a replacement that claims the computer during a device revocation", async () => {
+    const request = Promise.withResolvers<{ machine_id: null; revoked_device_ids: string[] }>();
+    const revoke = vi.fn(() => request.promise);
+    signedInPhone({ revokeDevice: revoke });
+    const pending = revokeDevice(computer.id);
+    await vi.waitFor(() => expect(revoke).toHaveBeenCalled());
+    const replacement = { ...computer, id: "replacement" };
+    const current = { ...machine, daemon_device_id: replacement.id };
+    remoteStore.setState({
+      ...getRemoteState(),
+      devices: [phone, computer, replacement, app],
+      machines: [current],
+      linkedMachines: [current],
+      activeMachineId: current.id,
+    });
+    request.resolve({ machine_id: null, revoked_device_ids: [computer.id] });
+    await expect(pending).resolves.toBe(true);
+    expect(getRemoteState()).toMatchObject({
+      devices: [phone, replacement, app],
+      machines: [current],
+      linkedMachines: [current],
+      activeMachineId: current.id,
+    });
+  });
+
+  it.each(["revoke", "rename"])(
+    "does not restore a removed machine when a concurrent %s fails",
+    async (action) => {
+      const request = Promise.withResolvers<never>();
+      const send = vi.fn(() => request.promise);
+      signedInPhone({
+        revokeDevice: send,
+        renameDevice: send,
+        removeMachine: async () => computerRemoved,
+      });
+      const other = device("other", "mobile");
+      remoteStore.setState({ ...getRemoteState(), devices: [phone, computer, app, other] });
+      const pending =
+        action === "revoke" ? revokeDevice(other.id) : renameDevice(other.id, "renamed");
+      await vi.waitFor(() => expect(send).toHaveBeenCalled());
+      await removeMachineFromAccount(machine);
+      request.reject(new Error("offline"));
+      await expect(pending).resolves.toBe(false);
+      expect(getRemoteState().devices).toEqual([phone, other]);
+      expect(getRemoteState().machines).toEqual([]);
+    },
+  );
+
+  it("explains when the relay needs an update and keeps the computer", async () => {
+    signedInPhone({ removeMachine: vi.fn().mockRejectedValue(relayError("connect_error", 404)) });
+    await expect(removeMachineFromAccount(machine)).resolves.toBe(false);
+    expect(host.toasts.at(-1)?.description).toMatch(/update rein-connect/i);
+    expect(getRemoteState().machines).toEqual([machine]);
+    expect(getRemoteState().devices).toEqual([phone, computer, app]);
   });
 
   it("never tells a signed-in person to pair again when a relay refuses", async () => {

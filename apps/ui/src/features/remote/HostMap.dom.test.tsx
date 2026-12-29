@@ -8,6 +8,7 @@ const store = vi.hoisted(() => ({
   setHostEnabled: vi.fn(async () => true),
   activateMachine: vi.fn(async () => true),
   removeMachine: vi.fn(),
+  removeMachineFromAccount: vi.fn(async () => true),
 }));
 
 vi.mock("./remoteStore", async (importOriginal) => {
@@ -17,6 +18,7 @@ vi.mock("./remoteStore", async (importOriginal) => {
     setHostEnabled: store.setHostEnabled,
     activateMachine: store.activateMachine,
     removeMachine: store.removeMachine,
+    removeMachineFromAccount: store.removeMachineFromAccount,
   };
 });
 
@@ -26,6 +28,8 @@ import { store as appStore, getState } from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
 import { threadSummary } from "@/test/threadSummary";
 import { HostMap } from "./HostMap";
+import { remoteStore } from "./remoteStore";
+import { clearRemovedMachines, removeMachineHere } from "./removedMachines";
 
 await ensureNamespaces(["settings", "sidebar"]);
 
@@ -71,13 +75,17 @@ const host = (name: string) => screen.getByRole("button", { name: new RegExp(`^$
 const panel = (name: string) => within(screen.getByRole("region", { name }));
 
 const initialApp = getState();
+const initialRemote = remoteStore.getState();
 beforeAll(installPopupStubs);
 afterEach(() => {
   cleanup();
   appStore.setState(initialApp);
+  remoteStore.setState(initialRemote);
+  clearRemovedMachines();
   store.setHostEnabled.mockClear();
   store.activateMachine.mockClear();
   store.removeMachine.mockClear();
+  store.removeMachineFromAccount.mockClear();
 });
 
 describe("Settings → Hosts & devices, the host map", () => {
@@ -166,6 +174,7 @@ describe("Settings → Hosts & devices, the host map", () => {
     fireEvent.click(host("Ubuntu"));
     // A distribution is renamed and removed with its computer, not on its own.
     expect(panel("Ubuntu").queryByRole("button", { name: /Rename/ })).toBeNull();
+    expect(panel("Ubuntu").queryByRole("button", { name: /Remove/ })).toBeNull();
     fireEvent.click(panel("Ubuntu").getByRole("switch", { name: "Ubuntu enabled" }));
     expect(store.setHostEnabled).toHaveBeenCalledWith("m-atlas", "h-ubuntu", true);
   });
@@ -189,6 +198,55 @@ describe("Settings → Hosts & devices, the host map", () => {
     expect(host("atlas").textContent).toContain("12 ms");
     fireEvent.click(panel("atlas").getByRole("button", { name: "Remove from this device" }));
     expect(store.removeMachine).toHaveBeenCalledWith("m-atlas");
+  });
+
+  it.each([ORION, { ...ATLAS, name: "rein-testing", online: false, daemon_device_id: null }])(
+    "confirms account removal even for a disabled or orphaned computer ($name)",
+    async (machine) => {
+      renderMap(null, [machine]);
+      const open = () =>
+        fireEvent.click(panel(machine.name).getByRole("button", { name: "Remove from account" }));
+      open();
+      const dialog = await screen.findByRole("alertdialog");
+      expect(within(dialog).getByText(`Remove ${machine.name} from your account?`)).toBeTruthy();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      expect(store.removeMachineFromAccount).not.toHaveBeenCalled();
+      open();
+      const confirm = within(await screen.findByRole("alertdialog"));
+      await act(async () => {
+        fireEvent.click(confirm.getByRole("button", { name: "Remove from account" }));
+      });
+      expect(store.removeMachineFromAccount).toHaveBeenCalledWith(machine);
+      expect(store.removeMachine).not.toHaveBeenCalled();
+      expect(store.setHostEnabled).not.toHaveBeenCalled();
+    },
+  );
+
+  it("still offers account removal after removing the computer on this device", () => {
+    removeMachineHere(ATLAS.id);
+    renderMap();
+    expect(host("atlas").textContent).toContain("Removed on this device");
+    expect(panel("atlas").getByRole("button", { name: "Remove from account" })).toBeTruthy();
+  });
+
+  it("matches an SSH connection to the account by machine ID, without removing the SSH entry", async () => {
+    const key = "ssh:1";
+    appStore.setState({
+      ...initialApp,
+      focus: key,
+      daemonMachineId: ATLAS.id,
+      machines: { [key]: { key, name: "alias", kind: "ssh", machineId: null, alwaysOn: null } },
+    });
+    remoteStore.setState({ ...initialRemote, machines: [ATLAS] });
+    renderMap(null, []);
+    fireEvent.click(panel("alias").getByRole("button", { name: "Remove from account" }));
+    const dialog = within(await screen.findByRole("alertdialog"));
+    expect(dialog.getByText("Remove atlas from your account?")).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(dialog.getByRole("button", { name: "Remove from account" }));
+    });
+    expect(store.removeMachineFromAccount).toHaveBeenCalledWith(ATLAS);
+    expect(store.removeMachine).not.toHaveBeenCalled();
   });
 
   it("moves on when the chosen computer leaves the account", () => {

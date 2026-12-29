@@ -828,6 +828,8 @@
     "removedHere": "已在此设备上移除",
     "addBack": "重新添加",
     "removeHere": "从此设备移除",
+    "removeAccount": "从账户移除",
+    "confirmRemoveAccount": "要从你的账户中移除 {{name}} 吗？",
     "thisComputer": "这台电脑",
     "asleep": "休眠中",
     "rename": {
@@ -913,6 +915,7 @@
     "confirmDescription": {
       "direct": "{{name}} 将无法再连接到这台电脑。需重新配对才能使用。",
       "revoke": "{{name}} 将失去对你账户的访问权限，直到再次登录。",
+      "previousInstall": "只有 {{name}} 的旧安装会失去访问权限。",
       "disconnect": "{{name}} 将离开你的账户。在它再次登录之前，其对话不会显示在这里。",
       "signOut": "在你再次登录之前，此设备将无法连接你的主机。",
       "signOutDesktop": "在你再次登录之前，此应用将无法连接你的主机。其他设备仍可连接这台电脑。",
@@ -973,6 +976,7 @@
       "terminalNote": "命令以那台电脑的用户身份运行，因此也能更改其中的文件",
       "adminNote": "已配对的设备可以更改 {{host}} 的设置，并添加或移除其他设备。"
     },
+    "previousInstall": "旧安装",
     "includesApp": "包含 rein 应用",
     "approval": {
       "require": "新设备需要批准",

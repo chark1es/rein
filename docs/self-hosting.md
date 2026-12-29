@@ -398,8 +398,19 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
   (`last_seen_at`, refreshed about once a minute while it is connected, and set to its last
   frame when it disconnects). `GET /v1/machines` and presence pushes return it with
   `online_since`, so apps can say "offline since 14:02".
-- **Revocation:** `DELETE /v1/devices/{id}` revokes the device's sessions and tells the relay
-  peer to disconnect; it does not require the daemon to be online.
+- **Revocation** works offline. `DELETE /v1/devices/{id}` revokes the device's sessions and
+  disconnects its relay sockets. Revoking a computer’s current daemon also removes its machine,
+  hosts, pairings and account links and revokes the linked desktop apps.
+- **Machine removal** uses `DELETE /v1/machines/{id}?daemon_device_id={daemon_device_id}` from
+  a signed-in app. Use the daemon ID returned by `GET /v1/machines`, even when that device was
+  already revoked. Omit the query parameter when the ID is null. A mismatch returns
+  `409 machine_changed` so a stale request cannot remove a replacement installation.
+  The response lists the deleted `machine_id` and `revoked_device_ids`. Device removal also
+  returns these fields with `?receipt=true`, with a null machine ID when only a device left.
+  Without this parameter the device endpoint retains its empty 204 response.
+- For a previous installation, use `DELETE /v1/devices/{id}/previous-installation`.
+  It returns a removal receipt or `409 machine_changed` if the installation now owns a computer.
+  Older relays do not support this path. Never retry it as an unconditional device removal.
 - **Sign-ins that end:** a relay socket closes when the sign-in it was opened with ends, not
   only when the device is removed or signs out (ADR-218). A refresh token presented twice
   (a copied token) revokes its session family, and every socket opened under that family closes

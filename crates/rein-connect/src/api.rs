@@ -57,7 +57,7 @@ use crate::relay::RelayHub;
 use crate::store::Authenticated;
 use crate::store::{
     AuthFlowRow, ComputerRenamed, DeviceGrantRow, DeviceRow, NewDevice, NewDeviceGrant,
-    NewSkillEntry, RenameTarget, SessionRow, Store, UserRow, user_to_wire,
+    NewSkillEntry, RemovalTarget, RenameTarget, SessionRow, Store, UserRow, user_to_wire,
 };
 
 /// Shared process state.
@@ -178,6 +178,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/devices", get(list_devices))
         .route("/v1/devices/{id}", patch(rename_device))
         .route("/v1/devices/{id}", delete(revoke_device))
+        .route(
+            "/v1/devices/{id}/previous-installation",
+            delete(revoke_previous_installation),
+        )
         .route("/v1/devices/{id}/approve", post(approve_waiting_device))
         .route("/v1/account/settings", put(put_account_settings))
         .route(
@@ -188,6 +192,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/push/devices/{id}", delete(deregister_push_device))
         .route("/v1/push/status", get(push_status))
         .route("/v1/machines", get(list_machines))
+        .route("/v1/machines/{id}", delete(remove_machine))
         .route("/v1/machines/{id}/hosts", put(update_hosts))
         .route(
             "/v1/machines/{id}/hosts/{host_id}/enabled",
@@ -2007,25 +2012,112 @@ async fn rename_device(
     Ok(Json(device.to_wire()))
 }
 
+/// Device revocation predates receipts. Keep the empty 204 for older apps.
+#[derive(serde::Deserialize)]
+struct RevokeDeviceQuery {
+    #[serde(default)]
+    receipt: bool,
+}
+
 async fn revoke_device(
     State(state): State<AppState>,
     authed: Authed,
     Path(id): Path<String>,
-) -> Result<StatusCode> {
+    Query(query): Query<RevokeDeviceQuery>,
+) -> Result<Response> {
     let device_id = Uuid::parse_str(&id)
         .map_err(|_| AppError::bad_request("device_invalid", "device id is not a UUID"))?;
     authed
         .require_account_device_action(&state, device_id)
         .await?;
-    // Removing a computer removes the desktop app on it too (ADR-100).
-    let revoked = state
-        .store
-        .revoke_computer(authed.user.id, device_id)
+    let receipt = remove_from_account(&state, &authed, RemovalTarget::Device(device_id)).await?;
+    Ok(if query.receipt {
+        receipt.into_response()
+    } else {
+        StatusCode::NO_CONTENT.into_response()
+    })
+}
+
+// A separate path makes older relays fail closed. They would silently ignore
+// a new query flag on the unconditional device deletion route.
+async fn revoke_previous_installation(
+    State(state): State<AppState>,
+    authed: Authed,
+    Path(id): Path<String>,
+) -> Result<Json<RemovalReceipt>> {
+    let device_id = Uuid::parse_str(&id)
+        .map_err(|_| AppError::bad_request("device_invalid", "device id is not a UUID"))?;
+    authed
+        .require_account_device_action(&state, device_id)
         .await?;
+    remove_from_account(
+        &state,
+        &authed,
+        RemovalTarget::PreviousInstallation(device_id),
+    )
+    .await
+}
+
+#[derive(serde::Deserialize)]
+struct RemoveMachineQuery {
+    daemon_device_id: Option<Uuid>,
+}
+
+async fn remove_machine(
+    State(state): State<AppState>,
+    authed: Authed,
+    Path(id): Path<String>,
+    Query(query): Query<RemoveMachineQuery>,
+) -> Result<Json<RemovalReceipt>> {
+    if !authed.is_person_app() {
+        return Err(AppError::forbidden(
+            "app_required",
+            "only a signed-in app may remove a computer",
+        ));
+    }
+    let machine_id = Uuid::parse_str(&id)
+        .map_err(|_| AppError::not_found("machine_not_found", "machine does not exist"))?;
+    remove_from_account(
+        &state,
+        &authed,
+        RemovalTarget::Machine(machine_id, query.daemon_device_id),
+    )
+    .await
+}
+
+/// Clients must use the committed outcome, not their possibly stale idea of
+/// which computer or desktop apps a credential belongs to.
+#[derive(serde::Serialize)]
+struct RemovalReceipt {
+    machine_id: Option<Uuid>,
+    revoked_device_ids: Vec<Uuid>,
+}
+
+async fn remove_from_account(
+    state: &AppState,
+    authed: &Authed,
+    target: RemovalTarget,
+) -> Result<Json<RemovalReceipt>> {
+    let removal = state.store.revoke_computer(authed.user.id, target).await?;
+    let revoked = removal.revoked;
     // Every revoked device's open relay sockets close now, a computer's
     // desktop app with its daemon (ADR-127).
     let revoked_ids: Vec<Uuid> = revoked.iter().map(|(id, _)| *id).collect();
-    disconnect_revoked(&state, &revoked_ids).await;
+    disconnect_revoked(state, &revoked_ids).await;
+    if let Some(id) = removal.machine_id {
+        state
+            .store
+            .audit(
+                Some(authed.user.id),
+                Some(authed.device.id),
+                "machine.removed",
+                Some("machine"),
+                Some(&id.to_string()),
+                serde_json::json!({}),
+            )
+            .await
+            .ok();
+    }
     for (revoked_id, machines) in &revoked {
         for machine_id in machines {
             publish_devices(
@@ -2045,16 +2137,21 @@ async fn revoke_device(
                 "device.revoked",
                 Some("device"),
                 Some(&revoked_id.to_string()),
-                if *revoked_id == device_id {
-                    serde_json::json!({})
-                } else {
-                    serde_json::json!({"with_computer": device_id.to_string()})
+                match target {
+                    RemovalTarget::Device(id) if id != *revoked_id => {
+                        serde_json::json!({"with_computer": id})
+                    }
+                    RemovalTarget::Machine(id, _) => serde_json::json!({"machine_id": id}),
+                    _ => serde_json::json!({}),
                 },
             )
             .await
             .ok();
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(RemovalReceipt {
+        machine_id: removal.machine_id,
+        revoked_device_ids: revoked_ids,
+    }))
 }
 
 /// Closes the relay sockets and sessions of devices whose credentials were

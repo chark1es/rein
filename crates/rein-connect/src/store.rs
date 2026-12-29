@@ -95,6 +95,26 @@ pub enum RenameTarget {
     Device(Uuid),
 }
 
+/// A removal from the device list or the host map.
+#[derive(Clone, Copy, Debug)]
+pub enum RemovalTarget {
+    /// A device, including its computer if it is the current daemon.
+    Device(Uuid),
+    /// Only this installation. Refuse if it now owns a computer.
+    PreviousInstallation(Uuid),
+    /// The machine and the daemon the person saw when confirming removal.
+    Machine(Uuid, Option<Uuid>),
+}
+
+/// The removal committed under the account lock. An old daemon can be
+/// revoked without removing the machine that now runs its replacement.
+pub struct AccountRemoval {
+    /// Machine deleted, if any.
+    pub machine_id: Option<Uuid>,
+    /// Devices revoked and the machines to tell about each one.
+    pub revoked: Vec<(Uuid, Vec<Uuid>)>,
+}
+
 /// A computer renamed by [`Store::rename_computer`].
 #[derive(Clone, Debug)]
 pub struct ComputerRenamed {
@@ -1718,10 +1738,6 @@ impl Store {
         let mut removed = Vec::new();
         for (user_id, device_id) in lapsed {
             let machines = self.revoke_device(user_id, device_id).await?;
-            sqlx::query("DELETE FROM device_approvals WHERE device_id = $1")
-                .bind(device_id)
-                .execute(&self.pool)
-                .await?;
             removed.push((device_id, machines));
         }
         Ok(removed)
@@ -2023,8 +2039,9 @@ impl Store {
     /// titles at once, not at its next sign-out.
     pub async fn revoke_device(&self, user_id: Uuid, device_id: Uuid) -> Result<Vec<Uuid>> {
         Ok(self
-            .revoke_computer(user_id, device_id)
+            .revoke_computer(user_id, RemovalTarget::Device(device_id))
             .await?
+            .revoked
             .into_iter()
             .flat_map(|(_, machines)| machines)
             .collect())
@@ -2042,22 +2059,60 @@ impl Store {
     pub async fn revoke_computer(
         &self,
         user_id: Uuid,
-        device_id: Uuid,
-    ) -> Result<Vec<(Uuid, Vec<Uuid>)>> {
+        target: RemovalTarget,
+    ) -> Result<AccountRemoval> {
         let mut tx = self.pool.begin().await?;
         // The account-link lock comes before any row lock, as everywhere.
         lock_account_links(&mut tx, user_id).await?;
-        let mut revoked = vec![(
-            device_id,
-            revoke_device_in(&mut tx, user_id, device_id).await?,
-        )];
-        let host_machine: Option<Uuid> = sqlx::query_scalar(
-            "SELECT m.id FROM machines m WHERE m.daemon_device_id = $1 AND m.user_id = $2",
-        )
-        .bind(device_id)
-        .bind(user_id)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let mut revoked = Vec::new();
+        let host_machine = match target {
+            RemovalTarget::Device(device_id) | RemovalTarget::PreviousInstallation(device_id) => {
+                // Lock the machine before the device, as a rename does. An
+                // old install can still name a machine with a new daemon.
+                let machine = sqlx::query_scalar::<_, Uuid>(
+                    "SELECT id FROM machines WHERE daemon_device_id = $1 AND user_id = $2 FOR UPDATE",
+                )
+                .bind(device_id)
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if machine.is_some() && matches!(target, RemovalTarget::PreviousInstallation(_)) {
+                    return Err(AppError::conflict(
+                        "machine_changed",
+                        "This installation is current again. Refresh the list before removing it.",
+                    ));
+                }
+                revoked.push((
+                    device_id,
+                    revoke_device_in(&mut tx, user_id, device_id).await?,
+                ));
+                machine
+            }
+            RemovalTarget::Machine(machine_id, expected) => {
+                // Older removals left machines with a revoked or missing daemon.
+                // Lock against a reinstall reclaiming the name during removal.
+                let daemon: Option<Uuid> = sqlx::query_scalar(
+                    "SELECT daemon_device_id FROM machines WHERE id = $1 AND user_id = $2 FOR UPDATE",
+                )
+                .bind(machine_id)
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| AppError::not_found("machine_not_found", "machine does not exist"))?;
+                if daemon != expected {
+                    return Err(AppError::conflict(
+                        "machine_changed",
+                        "This computer has changed. Refresh the list before removing it.",
+                    ));
+                }
+                if let Some(id) = daemon
+                    && !device_revoked_in(&mut *tx, id).await?
+                {
+                    revoked.push((id, revoke_device_in(&mut tx, user_id, id).await?));
+                }
+                Some(machine_id)
+            }
+        };
         if let Some(machine_id) = host_machine {
             let apps: Vec<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM devices
@@ -2071,11 +2126,21 @@ impl Store {
             for app in apps {
                 revoked.push((app, revoke_device_in(&mut tx, user_id, app).await?));
             }
+            // Hosts, addresses, pairings and account links cascade with the
+            // machine. Revoked device rows remain for the normal retention period.
+            sqlx::query("DELETE FROM machines WHERE id = $1 AND user_id = $2")
+                .bind(machine_id)
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
         }
         let relinked = reconcile_account_links_in(&mut tx, user_id).await?;
         tx.commit().await?;
         self.relinked.mark(relinked);
-        Ok(revoked)
+        Ok(AccountRemoval {
+            machine_id: host_machine,
+            revoked,
+        })
     }
 
     /// Whether a device and the session it signed in with are both still
@@ -4488,10 +4553,6 @@ impl Store {
             // Nobody approved it in time: it is removed, as a person
             // removing it would (ADR-121).
             self.revoke_device(user_id, device_id).await?;
-            sqlx::query("DELETE FROM device_approvals WHERE device_id = $1")
-                .bind(device_id)
-                .execute(&self.pool)
-                .await?;
             return Err(revoked_device_session_error());
         }
         let user = UserRow {
@@ -5685,6 +5746,10 @@ async fn revoke_device_in(
     machine_ids.dedup();
 
     sqlx::query("UPDATE devices SET revoked_at = now() WHERE id = $1")
+        .bind(device_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM device_approvals WHERE device_id = $1")
         .bind(device_id)
         .execute(&mut **tx)
         .await?;

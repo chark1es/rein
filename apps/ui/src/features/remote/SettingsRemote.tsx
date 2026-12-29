@@ -386,6 +386,7 @@ export function DeviceRow({
   onRename,
   onRevoke,
   computer = false,
+  previousInstall = false,
 }: {
   device: ConnectDevice;
   /**
@@ -402,6 +403,8 @@ export function DeviceRow({
   onRevoke: () => Promise<boolean>;
   /** Only the current daemon's row can reset the computer's name (ADR-141). */
   computer?: boolean;
+  /** The machine now names a different daemon. Only this old device will leave. */
+  previousInstall?: boolean;
 }) {
   const withApp = apps.length > 0;
   const { t } = useTranslation(["settings", "common"]);
@@ -514,6 +517,9 @@ export function DeviceRow({
             <span>
               <span className="font-medium">{device.name}</span>
               {current ? <span className="q-faint"> · {t("devices.thisDevice")}</span> : null}
+              {previousInstall ? (
+                <span className="q-faint block text-xs">{t("devices.previousInstall")}</span>
+              ) : null}
               {withApp ? (
                 <span className="q-faint block text-xs">{t("devices.includesApp")}</span>
               ) : null}
@@ -570,7 +576,7 @@ export function DeviceRow({
           title={
             current
               ? t("devices.confirmSignOut")
-              : device.kind === "daemon"
+              : device.kind === "daemon" && !previousInstall
                 ? t("devices.confirmDisconnect")
                 : t("devices.confirmRevoke", { name: device.name })
           }
@@ -581,11 +587,13 @@ export function DeviceRow({
                     ? "devices.confirmDescription.signOutDesktop"
                     : "devices.confirmDescription.signOut",
                 )
-              : withApp
-                ? t("devices.confirmDescription.removeComputer", { name: device.name })
-                : device.kind === "daemon"
-                  ? t("devices.confirmDescription.disconnect", { name: device.name })
-                  : t("devices.confirmDescription.revoke", { name: device.name })
+              : previousInstall
+                ? t("devices.confirmDescription.previousInstall", { name: device.name })
+                : withApp
+                  ? t("devices.confirmDescription.removeComputer", { name: device.name })
+                  : device.kind === "daemon"
+                    ? t("devices.confirmDescription.disconnect", { name: device.name })
+                    : t("devices.confirmDescription.revoke", { name: device.name })
           }
           confirmLabel={current ? t("devices.signOut") : t("common:revoke")}
           onOpenChange={setConfirming}
@@ -725,7 +733,7 @@ function PairDeviceGroup({ onClose }: { onClose: () => void }) {
   const user = useRemote((state) => state.user);
   const machines = useRemote((state) => state.machines);
   const activeId = useRemote((state) => state.activeMachineId);
-  const pairing = useRemote((state) => state.pairing);
+  const offer = useRemote((state) => state.pairing);
   const phase = useRemote((state) => state.phase);
   const now = useNow(1_000);
   const isSignedIn = user !== null;
@@ -740,6 +748,9 @@ function PairDeviceGroup({ onClose }: { onClose: () => void }) {
     () =>
       activeId ?? available.find((machine) => machine.id === local)?.id ?? available[0]?.id ?? "",
   );
+  const pairingMachine = available.find((machine) => machine.id === machineId);
+  const pairingMachineId = pairingMachine?.id;
+  const pairing = offer?.machineId === pairingMachineId ? offer : null;
   const [copied, setCopied] = useState(false);
   // This device hands out only what it holds itself, as the relay lists it.
   // A string, so a refresh that changes nothing does not ask for a new code.
@@ -761,14 +772,16 @@ function PairDeviceGroup({ onClose }: { onClose: () => void }) {
   // A computer that joined the list since (this one, just signed in) is
   // picked as soon as the list has it.
   useEffect(() => {
-    if (machineId || !available[0]) return;
-    setMachineId(available.find((machine) => machine.id === local)?.id ?? available[0].id);
-  }, [available, machineId, local]);
+    if (pairingMachineId) return;
+    // Removing the selected computer also invalidates its pairing code.
+    if (machineId) dismissPairing();
+    setMachineId(available.find((machine) => machine.id === local)?.id ?? available[0]?.id ?? "");
+  }, [available, machineId, local, pairingMachineId]);
 
   useEffect(() => {
-    if (!isSignedIn || pairing || !machineId) return;
-    void createPairing(machineId, scopes);
-  }, [isSignedIn, pairing, machineId, scopes]);
+    if (!isSignedIn || pairing || !pairingMachineId) return;
+    void createPairing(pairingMachineId, scopes);
+  }, [isSignedIn, pairing, pairingMachineId, scopes]);
 
   // The scopes are baked into the pairing when connect creates it, so changing
   // a checkbox asks for a new code. The wait keeps a run of clicks to one call.
@@ -805,7 +818,6 @@ function PairDeviceGroup({ onClose }: { onClose: () => void }) {
     void createPairing(machineId, scopes);
   }, [pairing, pairingExpired, machineId, scopes]);
 
-  const pairingMachine = available.find((machine) => machine.id === machineId);
   const remaining = pairing ? Math.max(0, pairing.expiresAt - now) : 0;
   const remainingText = `${Math.floor(remaining / 60_000)}:${String(
     Math.floor((remaining % 60_000) / 1_000),
@@ -987,7 +999,7 @@ function PairedDevicesGroup() {
   const machines = useRemote((state) => state.machines);
   const now = useNow();
   // One entry per computer: its daemon and the rein app on it (ADR-100).
-  const entries = useMemo(() => groupDevices(devices), [devices]);
+  const entries = useMemo(() => groupDevices(devices, machines), [devices, machines]);
   return (
     <div className="q-group">
       <h2>
@@ -1015,9 +1027,15 @@ function PairedDevicesGroup() {
           {entries.map((entry) => {
             const current = entryHolds(entry, device?.id);
             const computer = computerOfRow(entry.device, machines);
+            const previousInstall =
+              entry.device.kind === "daemon" &&
+              computer === null &&
+              machines.some((machine) => machine.id === entry.device.machine_id);
+            const revokeId = current && device ? device.id : entry.device.id;
+            // Close an open confirmation if a refresh changes what it would remove.
             return (
               <DeviceRow
-                key={entry.device.id}
+                key={`${entry.device.id}:${revokeId}:${previousInstall}`}
                 device={entry.device}
                 apps={entry.apps}
                 lastSeen={entryLastSeen(entry)}
@@ -1036,10 +1054,13 @@ function PairedDevicesGroup() {
                     : renameDevice(entry.device.id, name)
                 }
                 computer={computer !== null}
+                previousInstall={previousInstall}
                 // On the computer itself the row signs this app out and keeps
                 // the computer reachable (ADR-096); elsewhere it removes the
                 // computer, and the relay takes its app with it.
-                onRevoke={() => revokeDevice(current && device ? device.id : entry.device.id)}
+                onRevoke={() =>
+                  revokeDevice(revokeId, previousInstall ? "previous-installation" : "device")
+                }
               />
             );
           })}

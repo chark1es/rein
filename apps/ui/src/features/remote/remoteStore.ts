@@ -97,6 +97,7 @@ import { LOCAL_MACHINE, machineIdOf as machineIdOfKey, machineKeyFor } from "@/l
 import {
   type ActiveRemote,
   clearActiveRemote,
+  forgetRemoteDescriptor,
   forgetRemoteDescriptors,
   onActiveRemoteChange,
   pathsFor,
@@ -107,7 +108,9 @@ import {
 } from "./active";
 import {
   base64UrlToHex,
+  CONNECT_ERROR_NO_CODE,
   ConnectClient,
+  type ConnectError,
   clearCredentials,
   completeLogin,
   deviceRegistration,
@@ -119,11 +122,12 @@ import {
   onDeviceRevoked,
   pollDeviceGrant,
   type RemoteCredentials,
+  type RemovalReceipt,
   startDeviceGrant,
   startLogin,
   writeCredentials,
 } from "./connect";
-import { computerOfRow, removedWith } from "./deviceGroups";
+import { computerOfRow, devicesOnMachine, removedWith } from "./deviceGroups";
 import { browserDeviceName, deviceLabel } from "./deviceName";
 import { connectionOf, keyForMachine, ownMachineIdOf } from "./machineStatus";
 import { mockOffer, offerFromCreate, type PairingOffer } from "./pairingOffer";
@@ -147,6 +151,7 @@ import {
 import {
   addVerified,
   clearVerified,
+  forgetVerifiedMachine,
   isVerified,
   onVerifiedChange,
   seedVerified,
@@ -1191,6 +1196,7 @@ export async function refresh(): Promise<boolean> {
     // one of them, or a sign-out). Writing this answer now would put a
     // signed-out store back to signed in with no credentials behind it.
     if (currentConnectClient() !== client) return false;
+    if (read.seq <= lastRemovalRead) return true;
     const device =
       me.devices.find((candidate) => candidate.id === client.device.id) ?? client.device;
     const waiting = me.waiting ?? [];
@@ -1215,6 +1221,7 @@ export async function refresh(): Promise<boolean> {
     }
     const [machines, linked, pairings] = await rest;
     if (currentConnectClient() !== client) return false;
+    if (read.seq <= lastRemovalRead) return true;
     const fresh = machineReadIsFresh(read);
     if (fresh) {
       noteMachines(machines);
@@ -1287,6 +1294,9 @@ const pendingSwitches = new Map<string, boolean>();
  */
 let machineReadsStarted = 0;
 let machineReadApplied = 0;
+// A full refresh also carries devices and pairings. Discard the whole answer
+// if it predates a confirmed removal, even if its machine list is ignored.
+let lastRemovalRead = 0;
 let switchChanges = 0;
 
 /**
@@ -1429,7 +1439,12 @@ export function applyComputerName(machineId: string, name: string): void {
 }
 
 function machineReadIsFresh(read: MachineRead): boolean {
-  if (read.seq < machineReadApplied || read.switchChanges !== switchChanges) return false;
+  if (
+    read.seq <= lastRemovalRead ||
+    read.seq < machineReadApplied ||
+    read.switchChanges !== switchChanges
+  )
+    return false;
   machineReadApplied = read.seq;
   return true;
 }
@@ -1683,7 +1698,7 @@ function followTrustedKey(
   if (!active || !sameConnectUrl(active.connectUrl, client.connectUrl)) return;
   const machine = machines.find((candidate) => candidate.id === active.machineId);
   if (machine?.account_trusted !== true) return;
-  const key = publishedKey(devices, active.machineId);
+  const key = publishedKey(devices, machine);
   if (!key || key === active.daemonNoiseKey) return;
   const next = { ...active, daemonNoiseKey: key };
   addVerified(client.device.id, active.machineId, key);
@@ -2182,14 +2197,11 @@ export async function deleteAccount(): Promise<AccountDeletion> {
 // ---------------------------------------------------------------------------
 
 function daemonKeyFor(machine: MachineSummary, devices: ConnectDevice[]): string {
-  const daemon = devices.find(
-    (device) => device.kind === "daemon" && device.machine_id === machine.id,
-  );
-  const key = daemon?.noise_static_public_key;
+  const key = publishedKey(devices, machine);
   if (!key) {
     throw new RemoteFailure({ kind: "noNoiseKey", params: { name: machine.name } });
   }
-  return base64UrlToHex(key);
+  return key;
 }
 
 /** Builds and persists the descriptor for one machine. */
@@ -2375,9 +2387,14 @@ function compareFirstToast(name: string): void {
 }
 
 /** The daemon key rein-connect publishes for a machine, or null. */
-function publishedKey(devices: ConnectDevice[], machineId: string): string | null {
+function publishedKey(devices: ConnectDevice[], machine: MachineSummary): string | null {
+  // Reinstalls keep the machine ID, and /me can still list the old daemon first.
   const key = devices.find(
-    (device) => device.kind === "daemon" && device.machine_id === machineId,
+    (device) =>
+      device.kind === "daemon" &&
+      device.machine_id === machine.id &&
+      device.id === machine.daemon_device_id &&
+      !device.revoked_at,
   )?.noise_static_public_key;
   if (!key) return null;
   try {
@@ -2404,14 +2421,17 @@ let beginning: Promise<void> | null = null;
  */
 function ensureVerifiedBegun(client: ConnectClient): Promise<void> {
   if (mockFixtures || verifiedMachines() !== null) return Promise.resolve();
-  beginning ??= (async () => {
+  beginning ??= (async function seed(): Promise<void> {
+    const read = startMachineRead();
     const [linked, me] = await Promise.all([client.linkedMachines(), client.me()]);
     if (verifiedMachines() !== null) return;
     if (currentConnectClient() !== client) throw new RemoteFailure({ kind: "deviceRemoved" });
+    // A removal can finish before this first read. Never seed the deleted key.
+    if (read.seq <= lastRemovalRead) return seed();
     const machines: Record<string, string> = {};
     if (linked.supported) {
       for (const machine of linked.machines) {
-        const key = publishedKey(me.devices, machine.id);
+        const key = publishedKey(me.devices, machine);
         if (key) machines[machine.id] = key;
       }
     }
@@ -2492,7 +2512,31 @@ export async function pickMachine(
     if (!quiet) notPairedToast(machine.name);
     return "unpaired";
   }
-  patch({ busy: { kind: "connecting", machineId, machineName: machine.name } });
+  const busy: RemoteBusy = { kind: "connecting", machineId, machineName: machine.name };
+  patch({ busy });
+  // A removal cancels this pick even if a new installation takes the same ID.
+  const resumePick = (): MachineSummary | "failed" | "codeCheck" => {
+    const state = getRemoteState();
+    // A pairing started while this waited takes precedence over the pick.
+    if (currentConnectClient() === client && returnToCodeCheck(machineId)) {
+      if (state.busy === busy) patch({ busy: null });
+      return "codeCheck";
+    }
+    if (state.busy !== busy) return "failed";
+    const latest = state.machines.find((candidate) => candidate.id === machineId);
+    if (
+      currentConnectClient() !== client ||
+      !latest ||
+      latest.daemon_device_id !== machine.daemon_device_id ||
+      latest.account_trusted !== machine.account_trusted ||
+      !machineEnabled(latest) ||
+      machineLink(state, machineId) === "unlinked"
+    ) {
+      patch({ busy: null });
+      return "failed";
+    }
+    return latest;
+  };
   // A computer this device reaches through its account needs no code
   // comparison: rein-connect vouches for its key (ADR-097).
   const trusted = machine.account_trusted === true;
@@ -2500,6 +2544,8 @@ export async function pickMachine(
     () => true,
     () => false,
   );
+  const ready = resumePick();
+  if (typeof ready === "string") return ready;
   if (!begun && !trusted) {
     patch({ busy: null });
     if (!quiet) {
@@ -2513,12 +2559,9 @@ export async function pickMachine(
   }
   try {
     const me = await client.me();
-    const active = activeFor(client.connectUrl, machine, me.devices);
-    // A check opened while this waited is the person's now.
-    if (returnToCodeCheck(machineId)) {
-      patch({ busy: null });
-      return "codeCheck";
-    }
+    const latest = resumePick();
+    if (typeof latest === "string") return latest;
+    const active = activeFor(client.connectUrl, latest, me.devices);
     if (trusted) {
       // The key rein-connect publishes is pinned for this computer; a later
       // change of key, through the account, is followed (`followTrustedKey`).
@@ -2542,7 +2585,7 @@ export async function pickMachine(
     // Already connected in the background: it comes to the front as it is,
     // with no new handshake. Otherwise it is connected now and brought there.
     const key = machineKeyFor(machineId);
-    keepMachine(key, { name: machine.name }, () => createMachineClient(machineId));
+    keepMachine(key, { name: latest.name }, () => createMachineClient(machineId));
     const brought = bringMachineToFront(key);
     if (!brought) {
       writeActiveRemote(active);
@@ -2555,6 +2598,7 @@ export async function pickMachine(
     );
     return "connected";
   } catch (error) {
+    if (currentConnectClient() !== client || getRemoteState().busy !== busy) return "failed";
     patch({ busy: null, error: describe(error) });
     pushToast({
       variant: "error",
@@ -2797,7 +2841,7 @@ export async function pairMachine(raw: string): Promise<boolean> {
   const attempt = beginAttempt();
   const client = await loadConnectClient();
   if (!client) return false;
-  const done = claimBusy();
+  const claim = claimBusy(client);
   try {
     // Nothing is claimed before the allowlist is begun (`ensureVerifiedBegun`):
     // its seed must never see a link this claim made.
@@ -2819,6 +2863,7 @@ export async function pairMachine(raw: string): Promise<boolean> {
     // pending until a person compares the code. Derive it from the key the QR
     // pinned, not from anything connect could have substituted.
     const sas = await client.pairingSas(payload.daemonNoiseKey);
+    if (!claim.accepts(machine.id)) return false;
     claimed({ active, method: "qr", sas, attempt, deviceId: client.device.id });
     return false;
   } catch (error) {
@@ -2831,28 +2876,26 @@ export async function pairMachine(raw: string): Promise<boolean> {
     });
     return false;
   } finally {
-    done();
+    claim.done();
   }
 }
 
-let claimsBusy = 0;
+// A typed claim learns its machine ID only from the answer. Remember removals
+// for the lifetime of each request so unrelated claims can still finish.
+const pendingClaims = new Set<Set<string>>();
 
-/**
- * Shows the claim's spinner until every claim begun has ended, so a claim
- * that a newer one superseded neither leaves it spinning nor stops the newer
- * one's. Returns the end of this claim.
- */
-function claimBusy(): () => void {
-  claimsBusy += 1;
+function claimBusy(client: ConnectClient) {
+  const removed = new Set<string>();
+  pendingClaims.add(removed);
   patch({ busy: { kind: "claimingPairing" }, error: null });
-  let ended = false;
-  return () => {
-    if (ended) return;
-    ended = true;
-    claimsBusy -= 1;
-    if (claimsBusy === 0 && remoteStore.getState().busy?.kind === "claimingPairing") {
-      patch({ busy: null });
-    }
+  return {
+    accepts: (machineId: string) => currentConnectClient() === client && !removed.has(machineId),
+    done() {
+      pendingClaims.delete(removed);
+      if (pendingClaims.size === 0 && getRemoteState().busy?.kind === "claimingPairing") {
+        patch({ busy: null });
+      }
+    },
   };
 }
 
@@ -2911,6 +2954,11 @@ export async function createPairing(
   patch({ busy: { kind: "generatingCode" } });
   try {
     const created = await client.createPairing(machineId, orderedScopes(scopes));
+    if (currentConnectClient() !== client) return;
+    if (!getRemoteState().machines.some((machine) => machine.id === machineId)) {
+      patch({ busy: null });
+      return;
+    }
     patch({ pairing: offerFromCreate(created, ttlMs), busy: null });
     if (previous) void client.revokePairing(previous.id).catch(() => undefined);
   } catch (error) {
@@ -2958,7 +3006,7 @@ export async function pairByCode(code: string): Promise<boolean> {
     patch({ error: { kind: "signInToType" } });
     return false;
   }
-  const done = claimBusy();
+  const claim = claimBusy(client);
   try {
     // Nothing is claimed before the allowlist is begun (`ensureVerifiedBegun`):
     // its seed must never see a link this claim made.
@@ -2977,6 +3025,7 @@ export async function pairByCode(code: string): Promise<boolean> {
     };
     // A claim is never vouched for (ADR-097): the code is compared.
     const sas = await client.pairingSas(daemonNoiseKey);
+    if (!claim.accepts(machine.id)) return false;
     claimed({ active, method: "code", sas, attempt, deviceId: client.device.id });
     return false;
   } catch (error) {
@@ -2984,7 +3033,7 @@ export async function pairByCode(code: string): Promise<boolean> {
     patch({ error: describe(error) });
     return false;
   } finally {
-    done();
+    claim.done();
   }
 }
 
@@ -3280,15 +3329,18 @@ export async function renameMachineOnRelay(
 export async function renameDevice(id: string, name: string): Promise<boolean> {
   const trimmed = name.trim();
   if (!trimmed) return false;
-  const before = getRemoteState().devices;
+  const client = mockFixtures ? null : await loadConnectClient();
+  if (!mockFixtures && !client) return false;
+  const before = getRemoteState().devices.find((device) => device.id === id);
+  if (!before) return false;
+  const pending = { ...before, name: trimmed };
   patch({
-    devices: before.map((device) => (device.id === id ? { ...device, name: trimmed } : device)),
+    devices: getRemoteState().devices.map((device) => (device === before ? pending : device)),
   });
-  if (mockFixtures) return true;
-  const client = await loadConnectClient();
-  if (!client) return false;
+  if (!client) return true;
   try {
     const updated = await client.renameDevice(id, trimmed);
+    if (currentConnectClient() !== client) return false;
     patch({
       devices: getRemoteState().devices.map((device) => (device.id === id ? updated : device)),
       device: getRemoteState().device?.id === id ? updated : getRemoteState().device,
@@ -3299,8 +3351,12 @@ export async function renameDevice(id: string, name: string): Promise<boolean> {
     );
     return true;
   } catch (error) {
+    if (currentConnectClient() !== client) return false;
     const remote = deviceActionError(error);
-    patch({ devices: before, error: remote });
+    patch({
+      devices: getRemoteState().devices.map((device) => (device === pending ? before : device)),
+      error: remote,
+    });
     pushToast({
       variant: "error",
       title: i18n.t("shell:remoteToasts.renameFailed"),
@@ -3323,45 +3379,143 @@ function deviceActionError(error: unknown): RemoteError {
   return describe(error);
 }
 
-/**
- * Removes an account device through rein-connect, with this app's own
- * session (ADR-100): removing devices is an account action, so the phone
- * and the browser can do it as well as the desktop. A computer goes with
- * the desktop app that runs on it. Optimistic; a failure puts the rows
- * back. Devices paired directly with a computer (no account) are removed
- * on that computer instead (`revokeDirectDevice`).
- */
-export async function revokeDevice(id: string): Promise<boolean> {
-  const before = getRemoteState().devices;
-  const removed = removedWith(before, id);
-  patch({ devices: before.filter((device) => !removed.has(device.id)) });
-  if (mockFixtures) return true;
-  const client = await loadConnectClient();
-  if (!client) return false;
-  try {
-    await client.revokeDevice(id);
-    // This app goes too when the computer it runs on is removed.
-    const self = getRemoteState().device?.id;
-    const revokedSelf = self !== undefined && removed.has(self);
-    pushToast({ variant: "success", title: i18n.t("shell:remoteToasts.revoked") });
-    if (revokedSelf) {
-      // These credentials are the device that was just revoked. Keeping them
-      // would only produce endless 401s, so drop them and return to a local
-      // session; the relay already ended the live session. The key goes too:
-      // connect refuses it for good, so signing in again needs a new one.
-      await forgetRevokedDevice();
-    }
+/** Only the relay knows which computer and apps belonged to the device
+ * when it committed the removal. A reinstall can change that while we wait. */
+async function applyRemoval(receipt: RemovalReceipt): Promise<void> {
+  lastRemovalRead = machineReadsStarted;
+  const state = getRemoteState();
+  const removed = new Set(receipt.revoked_device_ids);
+  const machineId = receipt.machine_id;
+  if (machineId) {
+    for (const claim of pendingClaims) claim.add(machineId);
+    if (pendingPairing()?.payload.machineId === machineId) pendingPairingRaw = null;
+  }
+  if (!mockFixtures && state.device && removed.has(state.device.id)) {
+    // The relay also revoked this app. Replace its key before signing out.
+    await forgetRevokedDevice();
+    return;
+  }
+  const devices = state.devices.filter((device) => !removed.has(device.id));
+  const waiting = state.waiting.filter((entry) => !removed.has(entry.device_id));
+  if (!machineId) {
+    patch({ devices, waiting });
+    return;
+  }
+  // Drop both lists before releasing the connection so sync cannot redial it.
+  const machines = state.machines.filter((machine) => machine.id !== machineId);
+  const { [machineId]: _removed, ...codeChecks } = state.codeChecks;
+  patch({
+    machines,
+    devices,
+    waiting,
+    linkedMachines: state.linkedMachines.filter((machine) => machine.id !== machineId),
+    pairings: state.pairings.filter((pairing) => pairing.machine_id !== machineId),
+    ...(state.busy?.kind === "connecting" && state.busy.machineId === machineId
+      ? { busy: null }
+      : {}),
+    ...(state.pairing?.machineId === machineId ? { pairing: null } : {}),
+    codeChecks,
+    ...(state.sasConfirm?.active.machineId === machineId ? { sasConfirm: null } : {}),
+    ...(state.activeMachineId === machineId ? { active: null, activeMachineId: null } : {}),
+  });
+  noteMachines(machines);
+  releaseMachine(machineKeyFor(machineId));
+  forgetRemoteDescriptor(machineId);
+  forgetMachineSessions([machineId]);
+  forgetVerifiedMachine(machineId);
+  void forgetSavedTarget(`machine:${machineId}`);
+  addMachineBack(machineId);
+  publishHostListStale();
+}
+
+/** The host map can also remove a computer with no live device row. */
+export function removeMachineFromAccount(machine: MachineSummary): Promise<boolean> {
+  return removeFromAccount(machine);
+}
+
+/** Account devices are managed with the app's session (ADR-100). Direct
+ * pairings are managed on their computer instead (revokeDirectDevice). */
+export function revokeDevice(
+  id: string,
+  scope: "device" | "previous-installation" = "device",
+): Promise<boolean> {
+  return removeFromAccount(id, scope === "previous-installation");
+}
+
+async function removeFromAccount(
+  target: MachineSummary | string,
+  previousInstall = false,
+): Promise<boolean> {
+  const { devices, machines } = getRemoteState();
+  if (mockFixtures) {
+    const machine =
+      typeof target === "string"
+        ? machines.find((entry) => entry.daemon_device_id === target)
+        : target;
+    if (previousInstall && machine) return false;
+    const removed =
+      typeof target === "string"
+        ? removedWith(devices, target, machines)
+        : devicesOnMachine(devices, target.id, target.daemon_device_id);
+    await applyRemoval({ machine_id: machine?.id ?? null, revoked_device_ids: [...removed] });
     return true;
+  }
+
+  // Wait for confirmation. Rolling back a snapshot of all the devices would
+  // resurrect a computer removed by another request while this one was out.
+  let receipt: RemovalReceipt | undefined;
+  let client: ConnectClient | null = null;
+  try {
+    client = await loadConnectClient();
+    if (!client) throw new RemoteFailure({ kind: "sessionEnded" });
+    if (typeof target !== "string") {
+      receipt = await client.removeMachine(target.id, target.daemon_device_id);
+    } else if (previousInstall) {
+      receipt = await client.revokePreviousInstallation(target);
+    } else {
+      receipt = await client.revokeDevice(target);
+    }
+    if (currentConnectClient() !== client) return false;
   } catch (error) {
-    const remote = deviceActionError(error);
-    patch({ devices: before, error: remote });
+    if (client && currentConnectClient() !== client) return false;
+    const failure = error as ConnectError;
+    const oldRelay =
+      (typeof target !== "string" || previousInstall) &&
+      failure?.code === CONNECT_ERROR_NO_CODE &&
+      (failure.status === 404 || failure.status === 405);
     pushToast({
       variant: "error",
-      title: i18n.t("shell:remoteToasts.revokeFailed"),
-      description: remoteErrorText(remote),
+      title:
+        typeof target === "string"
+          ? i18n.t("shell:remoteToasts.revokeFailed")
+          : i18n.t("shell:remoteToasts.removeMachineFailed", { name: target.name }),
+      description: oldRelay
+        ? i18n.t("shell:remoteErrors.removeMachineUnsupported")
+        : remoteErrorText(deviceActionError(error)),
     });
     return false;
   }
+  pushToast({
+    variant: "success",
+    title:
+      typeof target === "string"
+        ? i18n.t("shell:remoteToasts.revoked")
+        : i18n.t("shell:remoteToasts.machineRemoved", { name: target.name }),
+  });
+  if (receipt) {
+    await applyRemoval(receipt);
+  } else if (typeof target === "string") {
+    // A 204 from an older relay confirms the credential only. Re-read the
+    // account rather than discarding a replacement computer's saved data.
+    await applyRemoval({ machine_id: null, revoked_device_ids: [target] });
+    if (
+      currentConnectClient() === client &&
+      devices.some((device) => device.id === target && device.kind === "daemon")
+    ) {
+      await refresh();
+    }
+  }
+  return true;
 }
 
 /** Lets a device waiting for approval in (ADR-121). */

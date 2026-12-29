@@ -654,6 +654,7 @@
       "signInNotSaved": "このデバイスにサインイン情報を保存できませんでした。rein を再起動するとサインアウトされる可能性があります。"
     },
     "removeDeviceRefused": "この rein-connect は古いため、ここからデバイスを管理できません。コンピューターの rein アプリを使うか、rein-connect を更新してください。",
+    "removeMachineUnsupported": "アカウントからコンピューターを削除するには、rein-connect を更新してください。",
     "deleteSignedOut": "このデバイスはサインインしていません。もう一度サインインしてからアカウントを削除してください。",
     "cantReach": "{{target}} に接続できません。",
     "renameSignedOut": "接続していないコンピューターの名前を変更するには、rein-connect にサインインしてください。",
@@ -664,6 +665,8 @@
     "renameFailed": "デバイスの名前を変更できませんでした。",
     "revoked": "デバイスを取り消しました。次のリクエストから失敗します。",
     "revokeFailed": "デバイスを取り消せませんでした。",
+    "machineRemoved": "{{name}} をアカウントから削除しました。",
+    "removeMachineFailed": "{{name}} をアカウントから削除できませんでした。",
     "approved": "デバイスを承認しました。",
     "approveFailed": "デバイスを承認できませんでした。",
     "settingFailed": "設定を変更できませんでした。",

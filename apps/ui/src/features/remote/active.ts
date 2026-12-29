@@ -135,6 +135,12 @@ export function onRemoteDescriptorChange(
   return () => descriptorListeners.delete(wrapped);
 }
 
+/** Stop using an account machine's saved address and key after removal. */
+export function forgetRemoteDescriptor(machineId: string): void {
+  known.delete(machineId);
+  if (readActiveRemote()?.machineId === machineId) clearActiveRemote();
+}
+
 /** Forgets every remembered descriptor (sign-out, tests). */
 export function forgetRemoteDescriptors(): void {
   known.clear();

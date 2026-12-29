@@ -208,6 +208,39 @@ describe("signed request path", () => {
     expect(String(fetchMock.mock.calls[0]?.[0])).toBe("https://relay.test/v1/machines?linked=true");
   });
 
+  it("removes the selected machine with its expected daemon, including a missing one", async () => {
+    const receipt = { machine_id: "machine-1", revoked_device_ids: ["daemon-1", "app"] };
+    const orphan = { machine_id: "machine-2", revoked_device_ids: [] };
+    const previous = { machine_id: null, revoked_device_ids: ["old"] };
+    const fetchMock = vi
+      .fn(async (_input: RequestInfo | URL) => new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(Response.json(receipt))
+      .mockResolvedValueOnce(Response.json(orphan))
+      .mockResolvedValueOnce(Response.json(previous))
+      .mockResolvedValueOnce(Response.json(receipt));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ConnectClient(credentials());
+    await expect(client.removeMachine("machine-1", "daemon-1")).resolves.toEqual(receipt);
+    await expect(client.removeMachine("machine-2", null)).resolves.toEqual(orphan);
+    await expect(client.revokePreviousInstallation("old")).resolves.toEqual(previous);
+    await expect(client.revokeDevice("daemon-1")).resolves.toEqual(receipt);
+    await expect(client.revokeDevice("older")).resolves.toBeUndefined();
+    expect(signed).toEqual([
+      { method: "DELETE", path: "/v1/machines/machine-1" },
+      { method: "DELETE", path: "/v1/machines/machine-2" },
+      { method: "DELETE", path: "/v1/devices/old/previous-installation" },
+      { method: "DELETE", path: "/v1/devices/daemon-1" },
+      { method: "DELETE", path: "/v1/devices/older" },
+    ]);
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      "https://relay.test/v1/machines/machine-1?daemon_device_id=daemon-1",
+      "https://relay.test/v1/machines/machine-2",
+      "https://relay.test/v1/devices/old/previous-installation",
+      "https://relay.test/v1/devices/daemon-1?receipt=true",
+      "https://relay.test/v1/devices/older?receipt=true",
+    ]);
+  });
+
   it("deletes the account with a signed DELETE /v1/me carrying the confirmation", async () => {
     const fetchMock = vi.fn(
       async (_input: RequestInfo | URL, _init?: RequestInit): Promise<Response> =>
