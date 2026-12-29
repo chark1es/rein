@@ -14,6 +14,8 @@ const mock = vi.hoisted(() => ({
   etags: {} as Record<string, string>,
   /** Holds every diff's answer until it resolves. */
   hold: null as Promise<void> | null,
+  /** Holds the next list's answer, which says what was so when it was asked for. */
+  holdList: null as Promise<void> | null,
   /** Makes the next requests of this type fail. */
   fail: null as string | null,
   ready: new Set<() => void>(),
@@ -58,7 +60,13 @@ vi.mock("@/lib/store/appStore", () => {
         ...("path" in request ? { path: request.path as string } : {}),
       });
       if (mock.fail === request.type) throw new Error("offline");
-      if (request.type === "fs_turn_changes") return { type: request.type, changes: changes() };
+      if (request.type === "fs_turn_changes") {
+        const answer = { type: request.type, changes: changes() };
+        const held = mock.holdList;
+        mock.holdList = null;
+        await held;
+        return answer;
+      }
       const path = (request as { path: string }).path;
       const after = `${path} at ${mock.etags[path]}\n`;
       await mock.hold;
@@ -104,6 +112,7 @@ beforeEach(() => {
   mock.seen = [];
   mock.etags = { "a.ts": "1", "b.ts": "1", "c.ts": "1" };
   mock.hold = null;
+  mock.holdList = null;
   mock.fail = null;
   Object.assign(turn(), { items: [], status: "completed", changes: null });
 });
@@ -304,6 +313,28 @@ describe("the Changes tab beside a working agent (ADR-294)", () => {
     await waitFor(() => expect(listRequests()).toBe(1));
     await settle();
     expect(listRequests()).toBe(1);
+  });
+
+  it("keeps the ended turn's own list over an older one still on its way", async () => {
+    turn().status = "running";
+    const { "a.ts": only } = mock.etags;
+    mock.etags = {};
+    let answer: () => void = () => undefined;
+    mock.holdList = new Promise((resolve) => {
+      answer = resolve;
+    });
+    const { result, rerender } = renderHook(() => usePanelChanges(thread, "none"));
+    expect(result.current.loading).toBe(true);
+    mock.etags = { "a.ts": only as string };
+    turn().status = "completed";
+    turn().changes = changes();
+    rerender();
+    expect(result.current.changes?.files).toHaveLength(1);
+    expect(result.current.loading).toBe(false);
+    await act(async () => answer());
+    await settle();
+    expect(result.current.changes?.files).toHaveLength(1);
+    expect(result.current.error).toBeNull();
   });
 
   it("keeps what is on screen when a refresh fails, and reads again on reconnect", async () => {

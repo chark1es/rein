@@ -344,6 +344,10 @@ export function usePanelChanges(
     if (asked.current.work === work) return;
     const source = machineRef(machine);
     if (!source) return;
+    // A list still on its way was asked for before this and says less.
+    run.current += 1;
+    setReading(null);
+    setError(null);
     setLoaded((current) => landed(current, { changes: reported, owner: source, thread: place }));
   }, [live, place, reported, turnId, work, machine]);
 
