@@ -454,9 +454,10 @@ export function CodeEditor({
       selection: { anchor: position },
       effects: EditorView.scrollIntoView(position, { y: "center" }),
     });
-    instance.focus();
   }, [revealLine, revealNonce]);
 
+  // The one place that takes the focus. A line revealed late, after the person
+  // moved on, only scrolls.
   // biome-ignore lint/correctness/useExhaustiveDependencies: another buffer or another opening is the trigger.
   useEffect(() => {
     if (callbacks.current.takesFocus?.(pathRef.current)) view.current?.focus();
