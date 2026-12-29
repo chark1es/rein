@@ -82,6 +82,27 @@ pub use lifecycle::Quitting;
 pub use settings::{ShellSettings, ShellSettingsState, TrayAvailability};
 pub use updates::UpdateState;
 
+/// Only rein's own pages have connections to resume. The main view can
+/// share its window with browser tabs, so address that view directly.
+fn resume_pages(app: &tauri::AppHandle, paused: std::time::Duration) {
+    let script = app_resumed_script(paused);
+    if let Some(view) = main_view::webview(app) {
+        let _ = view.eval(&script);
+    }
+    for (label, window) in app.webview_windows() {
+        if conversation_windows::is_conversation(&label) {
+            let _ = window.eval(&script);
+        }
+    }
+}
+
+fn app_resumed_script(paused: std::time::Duration) -> String {
+    format!(
+        "window.dispatchEvent(new CustomEvent('rein-app-resumed', {{ detail: {{ pausedMs: {} }} }}));",
+        paused.as_millis()
+    )
+}
+
 fn register_schemes(app: &tauri::AppHandle) {
     use tauri_plugin_deep_link::DeepLinkExt;
     if let Err(error) = app.deep_link().register_all() {
@@ -548,9 +569,14 @@ pub fn run() {
 
             updates::spawn_background_checks(handle.clone());
 
-            // The forwards of computers added over SSH (ADR-142) start only
-            // when the normal session asks (`ssh_forwards_run`), never in
-            // demo mode.
+            let waking = handle.clone();
+            if let Err(error) = ssh::wake::spawn(move |paused| {
+                resume_pages(&waking, paused);
+                // Only checks forwards the normal session already started.
+                ssh::wake_forwards(&waking);
+            }) {
+                diagnostics::warn(&format!("could not watch for sleep: {error}"));
+            }
 
             tauri::async_runtime::spawn(async move {
                 // The same decision as the "did not apply" notice: while a
@@ -657,4 +683,12 @@ fn linux_scheme_registration_runs_off_the_startup_path() {
     assert_eq!(setup.matches("register_schemes(").count(), 2);
     let (_, after) = setup.split_once("daemon::bootstrap(handle)").unwrap();
     assert!(after.contains(".spawn(move || register_schemes(&app))"));
+}
+
+#[test]
+fn a_desktop_wake_reports_the_pause_in_milliseconds_like_the_phone() {
+    assert_eq!(
+        app_resumed_script(std::time::Duration::from_secs(23)),
+        "window.dispatchEvent(new CustomEvent('rein-app-resumed', { detail: { pausedMs: 23000 } }));"
+    );
 }

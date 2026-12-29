@@ -63,7 +63,10 @@ once with the new environment. Otherwise the next start uses it. A launchd
 service (`reind service install`) reads the shell at start too, and waits for the second try. Set
 `REIN_NO_SHELL_ENV=1` to turn it off.
 
-The window opens at once and says that rein is starting until the daemon answers.
+The window opens at once and says that rein is starting until the daemon answers. On Linux,
+registering the app's links runs separately so a stuck system helper cannot hold up the window.
+After sleep, a gap of more than ten seconds beyond a one-second clock tick tells the main window
+and each separate conversation window to check their connections, even without a network change.
 
 If the window's page crashes, it reloads after a second; if it keeps crashing, it waits up to a
 minute between reloads and shows a short note meanwhile.
