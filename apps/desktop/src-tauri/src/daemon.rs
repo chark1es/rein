@@ -152,19 +152,21 @@ struct LateAnswer {
 /// AppImage mount points are private to one run. Clean older saved answers
 /// too, before merging with this launch's environment.
 fn strip_mounts(vars: &mut Vec<(String, String)>, appdir: Option<&std::path::Path>) {
+    let mounted = |entry: &str| {
+        entry.starts_with("/tmp/.mount_")
+            || appdir.is_some_and(|dir| {
+                dir.is_absolute() && std::path::Path::new(entry).starts_with(dir)
+            })
+    };
     vars.retain_mut(|(name, value)| {
-        if name != "PATH" {
-            return true;
+        // Only search lists split at colons. A socket or a certificate
+        // filename may itself contain one.
+        if !matches!(name.as_str(), "PATH" | "GOPATH" | "SSL_CERT_DIR") {
+            return !mounted(value);
         }
         *value = value
             .split(':')
-            .filter(|entry| {
-                !entry.is_empty()
-                    && !entry.starts_with("/tmp/.mount_")
-                    && !appdir.is_some_and(|dir| {
-                        dir.is_absolute() && std::path::Path::new(entry).starts_with(dir)
-                    })
-            })
+            .filter(|entry| !entry.is_empty() && !mounted(entry))
             .collect::<Vec<_>>()
             .join(":");
         !value.is_empty()
@@ -2183,12 +2185,29 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn appimage_paths_do_not_survive_a_launch() {
-        let mut vars = vec![(
-            "PATH".into(),
-            "/tmp/.mount_old/usr/bin:/run/app:/run/app/bin:/run/apple:/usr/bin".into(),
-        )];
+        let mut vars = vec![
+            (
+                "PATH".into(),
+                "/tmp/.mount_old/usr/bin:/run/app:/run/app/bin:/run/apple:/usr/bin".into(),
+            ),
+            ("SSL_CERT_DIR".into(), "/etc/certs:/run/app/certs".into()),
+            ("GOPATH".into(), "/tmp/.mount_old/go:/home/go".into()),
+            ("SSH_AUTH_SOCK".into(), "/run/app/agent".into()),
+            ("GH_CONFIG_DIR".into(), "/tmp/.mount_old/gh".into()),
+            ("NODE_EXTRA_CA_CERTS".into(), "/etc/ca:one.pem".into()),
+            ("LANG".into(), "en_GB.UTF-8".into()),
+        ];
         strip_mounts(&mut vars, Some(std::path::Path::new("/run/app")));
-        assert_eq!(path_of(&vars), "/run/apple:/usr/bin");
+        assert_eq!(
+            vars,
+            [
+                ("PATH".into(), "/run/apple:/usr/bin".into()),
+                ("SSL_CERT_DIR".into(), "/etc/certs".into()),
+                ("GOPATH".into(), "/home/go".into()),
+                ("NODE_EXTRA_CA_CERTS".into(), "/etc/ca:one.pem".into()),
+                ("LANG".into(), "en_GB.UTF-8".into()),
+            ]
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -2197,13 +2216,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("login-env");
         let shell = std::path::Path::new("/bin/zsh");
-        let old = "/tmp/.mount_old/bin:/rein-test/one";
-        rein_shell_env::save(&file, shell, &[("PATH".into(), old.into())]).unwrap();
-        let (first, late, _) = login_session(&file, vec![Ok("/tmp/.mount_new/bin:/rein-test/one")]);
-        assert!(!path_of(&first).contains("/tmp/.mount_old"));
+        let captured = |mount: &str| {
+            vec![
+                ("PATH".into(), format!("{mount}/bin:/rein-test/one")),
+                ("SSL_CERT_FILE".into(), format!("{mount}/ca.crt")),
+                ("SSL_CERT_DIR".into(), format!("/etc/certs:{mount}/certs")),
+            ]
+        };
+        rein_shell_env::save(&file, shell, &captured("/tmp/.mount_old")).unwrap();
+        let late = read_login_env(
+            Some(&file),
+            Some(shell),
+            |_| Ok(captured("/tmp/.mount_new")),
+            |first| {
+                assert!(first.iter().all(|(_, v)| !v.contains("/tmp/.mount_old")));
+            },
+        );
         assert!(!late.unwrap().changed);
         let saved = rein_shell_env::load(&file, shell).unwrap();
-        assert_eq!(path_of(&saved), "/rein-test/one");
+        assert_eq!(
+            saved,
+            [
+                ("PATH".into(), "/rein-test/one".into()),
+                ("SSL_CERT_DIR".into(), "/etc/certs".into()),
+            ]
+        );
     }
 
     #[test]
