@@ -1,83 +1,154 @@
 // @vitest-environment jsdom
 
-import { renderHook, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ClientRequest, ThreadSummary } from "@/gen";
-import { type DiffsWanted, usePanelChanges } from "./usePanelChanges";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { forgetTurnDiffs } from "@/features/changes/diffCache";
+import type { ClientRequest, FsTurnChanges, ThreadSummary } from "@/gen";
+import { type DiffsWanted, REFRESH_MS, usePanelChanges } from "./usePanelChanges";
+
+type Tool = { kind: "tool"; toolCall: { status: string } };
 
 const mock = vi.hoisted(() => ({
   seen: [] as Array<{ type: string; path?: string }>,
+  /** Each file's etag now; the daemon lists and answers with it. */
+  etags: {} as Record<string, string>,
+  /** Holds every diff's answer until it resolves. */
+  hold: null as Promise<void> | null,
+  /** Makes the next requests of this type fail. */
+  fail: null as string | null,
+  ready: new Set<() => void>(),
   state: {
     logs: {
-      th_1: { turns: [{ id: "turn_a", divider: false, items: [], status: "completed" }] },
+      th_1: {
+        turns: [
+          {
+            id: "turn_a",
+            divider: false,
+            items: [] as unknown[],
+            status: "completed",
+            changes: null as unknown,
+          },
+        ],
+      },
     },
   },
 }));
 
-const files = ["a.ts", "b.ts", "c.ts"].map((path) => ({
-  path,
-  added: 1,
-  removed: 0,
-  before_etag: "x",
-  after_etag: "y",
-}));
+function changes(): FsTurnChanges {
+  return {
+    thread_id: "th_1",
+    turn_id: "turn_a",
+    files: Object.entries(mock.etags).map(([path, etag]) => ({
+      path,
+      added: 1,
+      removed: 0,
+      before_etag: "x",
+      after_etag: etag,
+    })),
+    complete: true,
+    note: null,
+  };
+}
 
-vi.mock("@/lib/store/appStore", () => ({
-  useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
-  frontMachine: () => "A",
-  machineRef: () => ({
-    machine: "A",
-    client: {
-      request: async (request: ClientRequest) => {
-        mock.seen.push({
-          type: request.type,
-          ...("path" in request ? { path: request.path as string } : {}),
-        });
-        if (request.type === "fs_turn_changes") {
-          return {
-            type: "fs_turn_changes",
-            changes: { thread_id: "th_1", turn_id: "turn_a", files, complete: true, note: null },
-          };
-        }
-        const path = (request as { path: string }).path;
-        return {
-          type: "fs_diff",
-          diff: {
-            path,
-            against: { kind: "head" },
-            label: "HEAD",
-            before: "",
-            after: "x\n",
-            binary: false,
-            too_large: false,
-            note: null,
-          },
-        };
-      },
+vi.mock("@/lib/store/appStore", () => {
+  const client = {
+    request: async (request: ClientRequest) => {
+      mock.seen.push({
+        type: request.type,
+        ...("path" in request ? { path: request.path as string } : {}),
+      });
+      if (mock.fail === request.type) throw new Error("offline");
+      if (request.type === "fs_turn_changes") return { type: request.type, changes: changes() };
+      const path = (request as { path: string }).path;
+      const after = `${path} at ${mock.etags[path]}\n`;
+      await mock.hold;
+      return {
+        type: "fs_diff",
+        diff: {
+          path,
+          against: { kind: "head" },
+          label: "HEAD",
+          before: "",
+          after,
+          binary: false,
+          too_large: false,
+          note: null,
+        },
+      };
     },
-  }),
-  pushToast: vi.fn(),
-}));
+  };
+  return {
+    useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
+    frontMachine: () => "A",
+    machineRef: () => ({ machine: "A", client }),
+    onConnectionReady: (listener: () => void) => {
+      mock.ready.add(listener);
+      return () => mock.ready.delete(listener);
+    },
+    pushToast: vi.fn(),
+  };
+});
 
-const thread = { thread_id: "th_1", host: "h", workspace_path: "/w" } as ThreadSummary;
+const thread = {
+  thread_id: "th_1",
+  host: "h",
+  workspace_path: "/w",
+  agent_state: "thinking",
+} as ThreadSummary;
+
+const turn = () => mock.state.logs.th_1.turns[0] as (typeof mock.state.logs.th_1.turns)[number];
+const tool = (status: string): Tool => ({ kind: "tool", toolCall: { status } });
+
+beforeEach(() => {
+  forgetTurnDiffs();
+  mock.seen = [];
+  mock.etags = { "a.ts": "1", "b.ts": "1", "c.ts": "1" };
+  mock.hold = null;
+  mock.fail = null;
+  Object.assign(turn(), { items: [], status: "completed", changes: null });
+});
 
 afterEach(() => {
-  mock.seen = [];
+  cleanup();
+  vi.useRealTimers();
 });
 
 function diffRequests(): string[] {
   return mock.seen.filter((request) => request.type === "fs_diff").map((r) => r.path ?? "");
 }
 
+function listRequests(): number {
+  return mock.seen.filter((request) => request.type === "fs_turn_changes").length;
+}
+
+type Props = { of?: ThreadSummary; wanted?: DiffsWanted; live?: boolean };
+
+/** The hook with every diff on screen, and what was asked for so far forgotten. */
+async function shown(initial: Props = {}) {
+  const hook = renderHook(
+    ({ of = thread, wanted = "all", live }: Props) => usePanelChanges(of, wanted, live),
+    { initialProps: initial },
+  );
+  await waitFor(() => expect(hook.result.current.changes?.files).toHaveLength(3));
+  if ((initial.wanted ?? "all") === "all") {
+    await waitFor(() => expect(Object.keys(hook.result.current.diffs)).toHaveLength(3));
+    await waitFor(() => expect(hook.result.current.diffsLoading).toBe(false));
+  }
+  mock.seen = [];
+  return hook;
+}
+
+const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+
 describe("usePanelChanges diff loading", () => {
   it("asks for no diff while nothing draws one", async () => {
     const { result } = renderHook(() => usePanelChanges(thread, "none"));
     await waitFor(() => expect(result.current.changes?.files).toHaveLength(3));
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await settle();
     expect(diffRequests()).toEqual([]);
   });
 
-  it("asks only for the file the phone sheet shows", async () => {
+  it("asks only for the file the phone sheet shows, once", async () => {
     const { result, rerender } = renderHook(
       ({ wanted }: { wanted: DiffsWanted }) => usePanelChanges(thread, wanted),
       { initialProps: { wanted: { path: null } as DiffsWanted } },
@@ -86,13 +157,171 @@ describe("usePanelChanges diff loading", () => {
     expect(diffRequests()).toEqual(["a.ts"]);
     rerender({ wanted: { path: "c.ts" } });
     await waitFor(() => expect(result.current.diffs["c.ts"]).toBeTruthy());
+    rerender({ wanted: { path: "a.ts" } });
+    expect(result.current.diffs["a.ts"]).toBeTruthy();
+    await settle();
     expect(diffRequests()).toEqual(["a.ts", "c.ts"]);
   });
 
   it("loads every file's diff for the desktop stream", async () => {
     const { result } = renderHook(() => usePanelChanges(thread, "all"));
-    await waitFor(() => expect(result.current.diffsLoading).toBe(false));
     await waitFor(() => expect(Object.keys(result.current.diffs)).toHaveLength(3));
+    await waitFor(() => expect(result.current.diffsLoading).toBe(false));
     expect(diffRequests().sort()).toEqual(["a.ts", "b.ts", "c.ts"]);
+  });
+});
+
+describe("a long list of diffs", () => {
+  it("reads a file once it nears the view, and one already on its way only once", async () => {
+    let answer: () => void = () => undefined;
+    mock.hold = new Promise((resolve) => {
+      answer = resolve;
+    });
+    const { result } = renderHook(() => usePanelChanges(thread, "near"));
+    await waitFor(() => expect(result.current.changes?.files).toHaveLength(3));
+    await settle();
+    expect(diffRequests()).toEqual([]);
+    act(() => result.current.showNear(["b.ts"]));
+    await waitFor(() => expect(diffRequests()).toEqual(["b.ts"]));
+    act(() => result.current.showNear(["b.ts", "a.ts"]));
+    await waitFor(() => expect(diffRequests()).toEqual(["b.ts", "a.ts"]));
+    await act(async () => answer());
+    await waitFor(() => expect(Object.keys(result.current.diffs).sort()).toEqual(["a.ts", "b.ts"]));
+    await settle();
+    expect(diffRequests()).toEqual(["b.ts", "a.ts"]);
+  });
+
+  it("starts from the diffs shown last time, and still reads them again", async () => {
+    const first = await shown();
+    first.unmount();
+    let answer: () => void = () => undefined;
+    mock.hold = new Promise((resolve) => {
+      answer = resolve;
+    });
+    const { result } = renderHook(() => usePanelChanges(thread, "all"));
+    await waitFor(() => expect(Object.keys(result.current.diffs)).toHaveLength(3));
+    expect(diffRequests()).toEqual(["a.ts", "b.ts", "c.ts"]);
+    await act(async () => answer());
+  });
+});
+
+describe("the Changes tab beside a working agent (ADR-294)", () => {
+  it("asks for nothing and keeps its diffs when only the thread's summary changes", async () => {
+    const { result, rerender } = await shown();
+    const { changes: list, diffs } = result.current;
+    rerender({ of: { ...thread, agent_state: "running_tool" } as ThreadSummary });
+    expect(result.current.changes).toBe(list);
+    expect(result.current.diffs).toBe(diffs);
+    expect(result.current.loading).toBe(false);
+    await settle();
+    expect(mock.seen).toEqual([]);
+    expect(result.current.diffs).toBe(diffs);
+  });
+
+  it("reads again when the turn ends: only the file that moved, whose old diff stays", async () => {
+    turn().status = "running";
+    const { result, rerender } = await shown();
+    const before = result.current.diffs;
+    mock.etags["b.ts"] = "2";
+    let answer: () => void = () => undefined;
+    mock.hold = new Promise((resolve) => {
+      answer = resolve;
+    });
+    turn().status = "completed";
+    rerender({});
+    await waitFor(() => expect(diffRequests()).toEqual(["b.ts"]));
+    expect(result.current.diffs).toEqual(before);
+    await act(async () => answer());
+    await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 2\n"));
+    expect(result.current.diffs["a.ts"]).toBe(before["a.ts"]);
+    expect(listRequests()).toBe(1);
+  });
+
+  it("drops only the diff of a file that left the list", async () => {
+    turn().status = "running";
+    const { result, rerender } = await shown();
+    delete mock.etags["a.ts"];
+    turn().status = "completed";
+    rerender({});
+    await waitFor(() => expect(Object.keys(result.current.diffs)).toEqual(["b.ts", "c.ts"]));
+    expect(diffRequests()).toEqual([]);
+  });
+
+  it("reads once for a burst of tool calls, no sooner than the interval allows", async () => {
+    turn().status = "running";
+    turn().items = [tool("running")];
+    const { rerender } = await shown();
+    vi.useFakeTimers();
+    for (let ended = 1; ended <= 5; ended += 1) {
+      turn().items = [...Array.from({ length: ended }, () => tool("completed")), tool("running")];
+      rerender({});
+    }
+    await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS));
+    expect(listRequests()).toBe(1);
+    await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS * 3));
+    expect(listRequests()).toBe(1);
+  });
+
+  it("sends nothing while hidden, takes the ended turn's own count, and reads when opened", async () => {
+    turn().status = "running";
+    const { result, rerender } = await shown({ wanted: "none" });
+    mock.etags["d.ts"] = "1";
+    turn().items = [tool("completed")];
+    rerender({ wanted: "none" });
+    turn().status = "completed";
+    turn().changes = changes();
+    rerender({ wanted: "none" });
+    await settle();
+    expect(mock.seen).toEqual([]);
+    expect(result.current.changes?.files).toHaveLength(4);
+    rerender({ wanted: "all" });
+    await waitFor(() => expect(Object.keys(result.current.diffs)).toHaveLength(4));
+    await waitFor(() => expect(listRequests()).toBe(1));
+    await settle();
+    expect(listRequests()).toBe(1);
+  });
+
+  it("keeps what is on screen when a refresh fails, and reads again on reconnect", async () => {
+    turn().status = "running";
+    const { result, rerender } = await shown();
+    const { changes: list, diffs } = result.current;
+    mock.fail = "fs_turn_changes";
+    turn().status = "completed";
+    rerender({});
+    await waitFor(() => expect(listRequests()).toBe(1));
+    await settle();
+    expect(result.current.error).toBeNull();
+    expect(result.current.changes).toBe(list);
+    expect(result.current.diffs).toBe(diffs);
+    mock.fail = null;
+    act(() => {
+      for (const listener of mock.ready) listener();
+    });
+    await waitFor(() => expect(listRequests()).toBe(2));
+  });
+
+  it("recovers from a first load that failed once the connection is back", async () => {
+    mock.fail = "fs_turn_changes";
+    const { result } = renderHook(() => usePanelChanges(thread, "all"));
+    await waitFor(() => expect(result.current.error).not.toBeNull());
+    mock.fail = null;
+    act(() => {
+      for (const listener of mock.ready) listener();
+    });
+    await waitFor(() => expect(result.current.changes?.files).toHaveLength(3));
+    expect(result.current.error).toBeNull();
+  });
+
+  it("reads every diff against HEAD again, since a commit moves them and no etag", async () => {
+    turn().status = "running";
+    const { result, rerender } = await shown();
+    act(() => result.current.setMode("head"));
+    await waitFor(() => expect(Object.keys(result.current.diffs)).toHaveLength(3));
+    await waitFor(() => expect(result.current.diffsLoading).toBe(false));
+    mock.seen = [];
+    turn().status = "completed";
+    rerender({});
+    await waitFor(() => expect(diffRequests()).toEqual(["a.ts", "b.ts", "c.ts"]));
+    expect(Object.keys(result.current.diffs)).toHaveLength(3);
   });
 });

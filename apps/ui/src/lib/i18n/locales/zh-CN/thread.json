@@ -363,7 +363,9 @@
     "card": {
       "changed_other": "更改了 {{count, number}} 个文件",
       "review": "查看",
-      "openPanel": "在“更改”面板中打开"
+      "openPanel": "在“更改”面板中打开",
+      "showAll_other": "显示全部 {{count, number}} 个文件",
+      "showLess": "收起"
     },
     "diff": {
       "open": "在 IDE 中打开 {{name}}",

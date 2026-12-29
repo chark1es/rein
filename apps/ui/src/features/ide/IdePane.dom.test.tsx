@@ -60,6 +60,7 @@ const mock = vi.hoisted(() => {
       path: string;
       revealLine: number | null | undefined;
       type?: (content: string) => void;
+      takesFocus?: ((path: string) => boolean) | undefined;
     } | null,
     /** The next save finds this on disk instead of what the tab was read from. */
     conflict: null as string | null,
@@ -224,8 +225,14 @@ vi.mock("./CodeEditor", () => ({
     path: string;
     revealLine?: number | null;
     onChange: (content: string) => void;
+    takesFocus?: (path: string) => boolean;
   }) => {
-    mock.editor = { path: props.path, revealLine: props.revealLine, type: props.onChange };
+    mock.editor = {
+      path: props.path,
+      revealLine: props.revealLine,
+      type: props.onChange,
+      takesFocus: props.takesFocus,
+    };
     return null;
   },
 }));
@@ -672,6 +679,35 @@ describe("a file reference opened before the workspace is ready (ADR-128)", () =
     expect(mock.state.ui.ideActivePath).toBe("b.ts");
     expect(screen.queryByRole("tab", { name: "a.ts" })).toBeNull();
     expect(mock.state.ui.pendingIdePath).toBeNull();
+  });
+});
+
+describe("the focus after a file is opened from the panel", () => {
+  const request = (path: string) =>
+    act(() => {
+      mock.state.ui.pendingIdePath = path;
+      mock.notify();
+    });
+
+  it("goes to that file's editor once, however long the file took", async () => {
+    await mount();
+    await waitFor(() => expect(mock.editor?.path).toBe("a.ts"));
+    // The tab the pane opened by itself is nobody's request.
+    expect(mock.editor?.takesFocus?.("a.ts")).toBe(false);
+    request("b.ts");
+    await waitFor(() => expect(mock.editor?.path).toBe("b.ts"));
+    expect(mock.editor?.takesFocus?.("a.ts")).toBe(false);
+    expect(mock.editor?.takesFocus?.("b.ts")).toBe(true);
+    expect(mock.editor?.takesFocus?.("b.ts")).toBe(false);
+  });
+
+  it("is left alone when the person moved on while the file loaded", async () => {
+    await mount();
+    await waitFor(() => expect(mock.editor?.path).toBe("a.ts"));
+    request("b.ts");
+    await waitFor(() => expect(mock.editor?.path).toBe("b.ts"));
+    act(() => screen.getByRole("tab", { name: "a.ts" }).focus());
+    expect(mock.editor?.takesFocus?.("b.ts")).toBe(false);
   });
 });
 

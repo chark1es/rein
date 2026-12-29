@@ -22033,6 +22033,50 @@ update for most of the saving. A record is up to 64 KiB, and a small answer behi
 for all of it. A link that cannot deliver even one record within the extended wait can still
 stall and reconnect repeatedly. The wire format is unchanged.
 
+## ADR-294: The Changes and Files tabs refresh on purpose and keep what they show
+
+**Status:** Accepted (2026-12-29). Extends ADR-114 and ADR-222.
+
+### Context
+
+The Changes tab read its list and every diff again whenever the thread's summary object changed, which
+is every agent state, tool call and usage report. Each time it emptied the diffs first, so they
+collapsed to skeletons and the scroll place was lost, and it read the list even with another tab open.
+That accident was also the only thing that kept the tab current.
+
+### Decision
+
+1. **A change set is read by ids.** The hook depends on the computer, thread, host, folder and turn, never
+   on the summary object.
+2. **It refreshes when files may have moved:** a tool call ended, the turn ended, the connection came back,
+   or the tab was opened. While a turn runs, reads start at least two seconds apart, one at a time with
+   their diffs, and only while Changes or Files is on screen. Hidden, the tab reads one list per turn for
+   its count and then takes the list the daemon sends with the end of the turn.
+3. **What is shown stays until its replacement lands.** The etags in the list say which files moved, and only
+   those diffs are read. "vs HEAD" reads all of them, because a commit moves every diff and no etag. A
+   refresh that fails leaves the screen as it is, and the next one retries.
+4. **A refresh nobody asked for does not switch Revert off.** The plan is still frozen from the list on
+   screen, for its own thread, turn and client, and the daemon still compares each file with the etag
+   shown, so a file that moved since is refused. A first load, or a reload after a revert, still
+   switches Revert off until it lands.
+5. **A diff is read when it nears the view**, within one panel height, still four at a time. Until then the
+   file keeps the room its line counts call for, and a long diff mounts 2,000 lines at a time, as in the
+   IDE (`diffPages.ts`).
+6. **Turn diffs shown lately are kept in memory** (60, up to 4 million characters), shared by the Changes
+   tab and the thread's change-set card. The key holds the etags the list named, but the daemon compares
+   with the file as it is when it reads, so an entry is only something to show: the tab reads its files
+   again behind it, and Revert never uses one.
+7. **The Files tab watches its workspace while it is on screen.** A change reads the open folder it is in,
+   300 ms apart at the least and three folders at a time; a closed folder is forgotten and read when it
+   opens. The last six workspaces' trees are kept in memory, shown at once and read again behind.
+
+### Consequences
+
+- A file changed outside the agent's turn while the tab is open (an edit in another program) shows with
+  the next refresh, not at once.
+- The browser's own find does not see a diff that was never near the view.
+- Between a change and its refresh, a revert can be refused because the file moved. Nothing is lost.
+
 ## ADR-295: Nothing in the thread moves by itself, and focus goes where a person is writing
 
 **Status:** accepted. Extends ADR-110, ADR-114, ADR-149, ADR-215 and ADR-258.

@@ -375,7 +375,10 @@
       "changed_one": "{{count, number}} file changed",
       "changed_other": "{{count, number}} files changed",
       "review": "Review",
-      "openPanel": "Open in the Changes panel"
+      "openPanel": "Open in the Changes panel",
+      "showAll_one": "Show {{count, number}} file",
+      "showAll_other": "Show all {{count, number}} files",
+      "showLess": "Show less"
     },
     "diff": {
       "open": "Open {{name}} in the IDE",
