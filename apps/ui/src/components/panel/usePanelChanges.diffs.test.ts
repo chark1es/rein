@@ -286,11 +286,21 @@ describe("the Changes tab beside a working agent (ADR-294)", () => {
     turn().items = [tool("running")];
     const { rerender } = await shown();
     vi.useFakeTimers();
-    for (let ended = 1; ended <= 5; ended += 1) {
-      turn().items = [...Array.from({ length: ended }, () => tool("completed")), tool("running")];
+    const end = (count: number) => {
+      turn().items = [...Array.from({ length: count }, () => tool("completed")), tool("running")];
       rerender({});
-    }
-    await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS));
+    };
+    // After a quiet stretch the first one is read at once, which starts the interval.
+    await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS * 2));
+    expect(listRequests()).toBe(0);
+    end(1);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(listRequests()).toBe(1);
+    mock.seen = [];
+    for (let ended = 2; ended <= 6; ended += 1) end(ended);
+    await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS - 1));
+    expect(listRequests()).toBe(0);
+    await act(() => vi.advanceTimersByTimeAsync(1));
     expect(listRequests()).toBe(1);
     await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS * 3));
     expect(listRequests()).toBe(1);
