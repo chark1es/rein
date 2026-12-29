@@ -87,7 +87,8 @@ Everything is in `<data_dir>/local-speech`:
 | `partial/<id>/`      | Files saved for a retry, cleared on installation or removal. |
 | `tmp/`               | Files being installed and recordings, emptied on each start. |
 
-A download is finished and checked in `tmp/` and then renamed into place, so a folder under
+rein verifies each file in `partial/`, assembles the installation in `tmp/` and then renames
+the complete folders into place, so a folder under
 `models/` or `runtime/` is always whole. When rein moves to another version of the program, the old
 one is deleted on start and each model offers a small download to get the new one.
 
