@@ -2714,14 +2714,15 @@ where
             }
             // No frame has been read yet. Only TouchDevice precedes this
             // audit, so it always has a slot, even on a blocked database.
-            if work.log_tx.send(RelayLogOp::Audit {
+            let connected = RelayLogOp::Audit {
                 user_id: Some(user_id),
                 device_id: Some(device.id),
                 event: "relay.connected",
                 target_kind: Some("device"),
                 target_id: Some(device.id.to_string()),
-                details: serde_json::json!({"kind": kind, "machine_id": machine_id.map(|id| id.to_string())}),
-            }).await.is_err() {
+                details: connection_details(connection, machine_id, connected_at, None),
+            };
+            if work.log_tx.send(connected).await.is_err() {
                 tracing::warn!(%user_id, "relay log writer stopped before the connected audit");
             }
         }
@@ -2753,6 +2754,7 @@ where
             Inbound::End(end) => break end,
         }
     };
+    let disconnected_at = stored_now();
     let last_seen_at = reader.last_inbound_at();
     drop(credential_watch);
     if state.relay.shutting_down() || end == SocketEnd::CredentialEnded {
@@ -2856,14 +2858,32 @@ where
             "relay.disconnected",
             Some("device"),
             Some(&device.id.to_string()),
-            serde_json::json!({
-                "machine_id": machine_id.map(|id| id.to_string()),
-                "reason": end.as_str(),
-            }),
+            connection_details(connection, machine_id, disconnected_at, Some(end)),
         )
         .await
         .ok();
     end
+}
+
+/// Audit rows from different socket writers may commit out of order.
+/// Carry the event time and socket id independently of the database clock.
+fn connection_details(
+    connection: Uuid,
+    machine: Option<Uuid>,
+    at: DateTime<Utc>,
+    end: Option<SocketEnd>,
+) -> serde_json::Value {
+    let mut details = serde_json::json!({
+        "machine_id": machine,
+        "connection_id": connection,
+        "event_at": at,
+    });
+    if let Some(reason) = end {
+        details["reason"] = reason.as_str().into();
+    } else {
+        details["kind"] = "daemon".into();
+    }
+    details
 }
 
 /// Bounded per-socket background DB write queue for relay metadata.
@@ -4124,6 +4144,27 @@ mod tests {
         let mut want = vec![newest, other_connection];
         want.sort();
         assert_eq!(listed, want);
+    }
+
+    #[test]
+    fn delayed_connection_audits_can_be_ordered_across_socket_writers() {
+        let machine = Some(Uuid::now_v7());
+        let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+        let start = stored_now();
+        let later = start + chrono::Duration::seconds(1);
+        let end = later + chrono::Duration::seconds(1);
+        // The first writer only gets to its connected entry after the
+        // replacement has already written both of its events.
+        let connected = connection_details(second, machine, later, None);
+        let closed = connection_details(second, machine, end, Some(SocketEnd::Idle));
+        let delayed = connection_details(first, machine, start, None);
+        assert_eq!(connected["connection_id"], closed["connection_id"]);
+        assert_ne!(delayed["connection_id"], connected["connection_id"]);
+        assert_eq!(delayed["event_at"], serde_json::json!(start));
+        assert_eq!(connected["event_at"], serde_json::json!(later));
+        assert_eq!(closed["event_at"], serde_json::json!(end));
+        assert_eq!(closed["reason"], "idle");
+        assert_eq!(connected["kind"], "daemon");
     }
 
     #[tokio::test]
