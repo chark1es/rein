@@ -2,23 +2,18 @@
 .mcp-servers {
   container-type: inline-size;
   overflow-wrap: anywhere;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--bg-raised);
-  /* The first and last rows' hover ground follows the card's corners. */
-  overflow: clip;
-}
-.mcp-server + .mcp-server {
-  border-top: 1px solid var(--line);
 }
 .mcp-row {
   display: flex;
   align-items: center;
   gap: 16px;
-  padding-inline: 16px;
+  /* The hover ground reaches into the panel's gutter; the words stay put. */
+  margin-inline: -10px;
+  padding-inline: 10px;
+  border-radius: 6px;
 }
 .mcp-row:has(.mcp-summary:hover) {
-  background: var(--hover);
+  background: var(--fill-2);
 }
 .mcp-summary {
   flex: 1;
@@ -47,17 +42,17 @@
   font-size: 12px;
 }
 .mcp-source {
-  margin: -4px 0 10px 40px;
+  margin: -4px 0 10px 24px;
 }
-/* A row's note sits under its name, inside the card's gutter. */
+/* A row's note sits under its name. */
 .mcp-server > .q-banner {
-  margin: 0 16px 12px 40px;
+  margin: 0 0 12px 24px;
 }
 .mcp-count {
   text-align: end;
 }
 .mcp-details {
-  padding: 0 16px 12px 40px;
+  padding: 0 0 12px 24px;
 }
 .mcp-actions {
   display: flex;
@@ -81,9 +76,6 @@
   align-items: center;
   gap: 10px;
   padding-block: 9px;
-}
-.mcp-field {
-  border-top: 1px solid var(--line);
 }
 .mcp-field dd {
   color: var(--fg-2);
@@ -151,11 +143,10 @@
     grid-area: count;
   }
   .mcp-row {
-    padding-inline: 12px;
     gap: 12px;
   }
   .mcp-details {
-    padding: 2px 12px 12px;
+    padding: 2px 0 12px;
   }
   .mcp-target {
     grid-template-columns: minmax(0, 1fr);

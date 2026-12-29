@@ -311,8 +311,8 @@
 /* 13 px is the default UI size; line heights are fixed so rows don't drift. */
 @theme static {
   /* Settings: one column edge; form pages cap their content narrower inside it. */
-  --container-settings: 62rem;
-  --container-form: 58rem;
+  --container-settings: 56rem;
+  --container-form: 52rem;
   --header-height: 60px;
 
   --text-xs: 12px;

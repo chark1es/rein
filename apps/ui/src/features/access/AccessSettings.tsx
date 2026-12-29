@@ -9,6 +9,7 @@ import { CheckIcon, CopyIcon, KeyRoundIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { HarnessIcon } from "@/components/thread/HarnessIcon";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { useOwnDaemon } from "@/features/remote/ownDaemon";
 import { type FieldSpec, useScopedSettings } from "@/features/settingsScope/resource";
@@ -255,7 +256,10 @@ function ToolsSetting() {
           return (
             <div className="q-field" key={harness}>
               <div className="lab" style={{ flex: 1 }}>
-                <div className="t">{HARNESS_LABELS[harness]}</div>
+                <div className="t flex items-center gap-2">
+                  <HarnessIcon harness={harness} className="size-4 shrink-0" />
+                  {HARNESS_LABELS[harness]}
+                </div>
                 <div className="s">
                   {mixed ? "" : enabled ? t("access.toolsOn") : t("access.toolsOff")}
                 </div>

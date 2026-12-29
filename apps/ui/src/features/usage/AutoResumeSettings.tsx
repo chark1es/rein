@@ -262,7 +262,7 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
           <div className="ctl">
             {differs("jitter_ms") ? <MixedLabel /> : null}
             <input
-              className="q-input q-mono"
+              className="q-input q-input-num"
               type="number"
               min={0}
               step={5}

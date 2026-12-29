@@ -215,7 +215,7 @@ export function InstalledSkills({
         </div>
       ) : null}
       {selecting ? (
-        <div className="sticky top-0 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 bg-background px-[17px] py-2 phone:py-1">
+        <div className="sticky top-0 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 bg-background py-2 phone:py-1">
           <Checkbox
             className={cn(checkStyle, "phone:my-3")}
             aria-label={t("skills.bulk.all")}

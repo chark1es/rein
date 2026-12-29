@@ -340,11 +340,10 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
   return (
     <>
       <WorktreeLocation computer={part.computer} />
+      <WorktreeCleanup computer={part.computer} />
 
       {/* The other folder rein manages on this machine: where clones go. */}
       <ManagedFolderSettings computer={part.computer} />
-
-      <WorktreeCleanup computer={part.computer} />
 
       {page.kind === "groups" && inUse.length > 0 ? (
         <div className="q-group">

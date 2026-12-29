@@ -2,7 +2,6 @@ import {
   CheckIcon,
   CircleArrowUpIcon,
   CopyIcon,
-  DownloadIcon,
   LoaderCircleIcon,
   MoreHorizontalIcon,
   PencilIcon,
@@ -24,6 +23,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { HarnessIcon } from "@/components/thread/HarnessIcon";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -202,9 +202,7 @@ function UpdateAdvisory({ row, source }: { row: HarnessVersionInfo; source: RowS
           >
             {updating ? (
               <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-            ) : (
-              <DownloadIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            )}
+            ) : null}
             {updating ? t("harnesses.updating") : t("harnesses.updateNow")}
           </button>
         ) : null}
@@ -408,6 +406,7 @@ export function HarnessRow({ row, source }: { row: HarnessVersionInfo; source: R
       <div className="q-field q-field-inline">
         <div className="lab">
           <div className="t q-harness-name">
+            <HarnessIcon harness={kind} className="size-4 shrink-0" />
             <span>{name}</span>
             {row.installed ? <code className="q-mono q-muted">{row.installed}</code> : null}
             {row.update_available && !canUpdate ? (
@@ -447,9 +446,7 @@ export function HarnessRow({ row, source }: { row: HarnessVersionInfo; source: R
               >
                 {updating ? (
                   <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-                ) : (
-                  <DownloadIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                )}
+                ) : null}
                 {updating ? t("harnesses.updating") : t("harnesses.update")}
               </button>
             ) : null}
@@ -464,9 +461,7 @@ export function HarnessRow({ row, source }: { row: HarnessVersionInfo; source: R
               >
                 {installing ? (
                   <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-                ) : (
-                  <DownloadIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                )}
+                ) : null}
                 {installing ? t("harnesses.installing") : t("harnesses.installButton")}
               </button>
             ) : null}
@@ -1453,7 +1448,7 @@ function AcpAgents({
       ) : agentsError ? (
         <p className="q-muted">{agentsError.message}</p>
       ) : agents.length === 0 && !mayAdd ? null : agents.length === 0 ? (
-        <p className="q-muted flex items-center gap-2">
+        <p className="q-field q-muted">
           <UnplugIcon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
           {t("harnesses.acp.empty")}
         </p>

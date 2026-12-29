@@ -1,4 +1,4 @@
-import { DownloadIcon, PlusIcon, SearchIcon } from "lucide-react";
+import { SearchIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { AcpAgentSpec, ProviderCatalogEntry } from "@/gen";
@@ -168,7 +168,6 @@ function ProviderRow({
                 });
               }}
             >
-              <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
               {t("harnesses.providers.add")}
             </button>
           ) : registryId ? (
@@ -178,7 +177,6 @@ function ProviderRow({
               aria-label={t("harnesses.providers.installLabel", { name: provider.name })}
               onClick={() => onInstall(registryId)}
             >
-              <DownloadIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
               {t("harnesses.providers.install")}
             </button>
           ) : null}

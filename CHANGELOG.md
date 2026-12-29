@@ -7,6 +7,10 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **A more organized Settings.** Settings, MCP servers and Skills put each section in one soft panel,
+  with no boxes or divider lines. Headings and rows share one left edge, and dropdowns and fields line
+  up in one column. Agents show their logos. The high contrast theme and the system's more-contrast
+  setting keep an edge on every control.
 - **Phone alerts.** Saved threads and projects stay visible while machines connect. Tap the
   status icon in the top right for details or to retry. You can dismiss any toast, including
   progress updates, without interrupting the work.

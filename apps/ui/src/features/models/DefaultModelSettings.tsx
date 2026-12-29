@@ -60,7 +60,7 @@ function DefaultPicker({
       <div className="ctl">
         <Popover open={open} onOpenChange={setOpen} modal="trap-focus">
           <PopoverTrigger
-            className="q-btn secondary min-w-0 max-w-full"
+            className="q-btn secondary q-choice min-w-0 max-w-full"
             disabled={!available || !host}
             aria-label={`${title}: ${value}`}
             title={value}

@@ -1,107 +1,318 @@
 /*
- * The settings pages' cards. Imported by the lazy pages that use them
- * (Settings, MCP servers, Skills), so it stays out of the startup bundle.
+ * The settings pages' rows and controls. Imported by the lazy pages that use
+ * them (Settings, MCP servers, Skills), so it stays out of the startup bundle.
+ * Once loaded it stays loaded, so the rules for rows and controls name the
+ * forms outside Settings they must not reach.
  */
 
-/* Settings cards (DESIGN.md, Settings): a section is a small heading over one
-   rounded, softly bordered card of rows split by hairlines. Rows are siblings
-   with no wrapper, so the card is drawn from the first row to the last. */
-.q-form:not(.q-welcome) :is(.q-field, .q-harness-row, .q-snooze-opts, .q-envprev) {
-  border: 1px solid var(--line);
-  border-bottom-width: 0;
-  background: var(--bg-raised);
+/* Panels (DESIGN.md, Settings): a section is a heading over one soft panel of
+   rows. Space parts the rows, never a line. The panel hangs its padding past
+   the column, so titles, headings, notes and every row's words share one left
+   edge, and a heading's actions and every row's control share one right edge.
+   Rows are siblings with no wrapper, so the panel is drawn from the first row
+   to the last. */
+.q-form:not(.q-welcome, .q-wf, .q-approve) {
+  --panel: color-mix(in oklch, var(--fill) 62%, var(--bg));
+  --gut: 16px;
+  --ctl: var(--fill);
+  --ctl-hover: var(--fill-2);
+  --ctl-edge: transparent;
 }
-.q-form:not(.q-welcome) .q-field {
+:root[data-palette="contrast"] .q-form:not(.q-welcome, .q-wf, .q-approve) {
+  --ctl-edge: var(--input);
+}
+@media (prefers-contrast: more), (forced-colors: active) {
+  .q-form:not(.q-welcome, .q-wf, .q-approve) {
+    --ctl-edge: var(--input);
+  }
+}
+/* On a panel a control is a step up from it: white in light, lifted in dark. */
+.q-form:not(.q-welcome, .q-wf, .q-approve)
+  :is(
+    .q-field,
+    .q-harness-row,
+    .q-snooze-opts,
+    .q-harness-manual,
+    .q-savebar,
+    .q-list,
+    .q-labs,
+    .q-tbl,
+    .q-pair-panel,
+    .q-settings-split,
+    .q-fv-frame,
+    .q-conflict,
+    .mcp-servers
+  ) {
+  --ctl: var(--bg-raised);
+  --ctl-hover: var(--fill-2);
+}
+.dark
+  .q-form:not(.q-welcome, .q-wf, .q-approve)
+  :is(
+    .q-field,
+    .q-harness-row,
+    .q-snooze-opts,
+    .q-harness-manual,
+    .q-savebar,
+    .q-list,
+    .q-labs,
+    .q-tbl,
+    .q-pair-panel,
+    .q-settings-split,
+    .q-fv-frame,
+    .q-conflict,
+    .mcp-servers
+  ) {
+  --ctl: var(--fill-2);
+  --ctl-hover: var(--line-2);
+}
+.q-form:not(.q-welcome, .q-wf, .q-approve)
+  :is(
+    .q-field,
+    .q-harness-row,
+    .q-snooze-opts,
+    .q-envprev,
+    .q-harness-manual,
+    .q-savebar,
+    .q-list,
+    .q-labs,
+    .q-pair-panel,
+    .q-settings-split,
+    .q-fv-frame,
+    .q-conflict,
+    .mcp-servers
+  ) {
+  margin-inline: calc(-1 * var(--gut));
+  padding-inline: var(--gut);
+}
+.q-form:not(.q-welcome, .q-wf, .q-approve)
+  :is(.q-field, .q-harness-row, .q-snooze-opts, .q-envprev, .q-harness-manual, .q-savebar) {
+  border: 0;
+  background: var(--panel);
+}
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-field {
   min-height: 48px;
-  padding: 12px 16px;
+  padding-block: 10px;
 }
-.q-form:not(.q-welcome)
-  :is(.q-field, .q-harness-row, .q-snooze-opts, .q-envprev):not(
-    :is(.q-field, .q-harness-row, .q-snooze-opts, .q-envprev) + *
+.q-form:not(.q-welcome, .q-wf, .q-approve)
+  :is(.q-field, .q-harness-row, .q-snooze-opts, .q-envprev, .q-harness-manual, .q-savebar):not(
+    :is(.q-field, .q-harness-row, .q-snooze-opts, .q-envprev, .q-harness-manual, .q-savebar) + *
   ) {
-  border-start-start-radius: 12px;
-  border-start-end-radius: 12px;
+  padding-top: 14px;
+  border-start-start-radius: 8px;
+  border-start-end-radius: 8px;
 }
-.q-form:not(.q-welcome)
-  :is(.q-field, .q-harness-row, .q-snooze-opts, .q-envprev):not(
-    :has(+ :is(.q-field, .q-harness-row, .q-snooze-opts, .q-envprev, .q-savebar))
+.q-form:not(.q-welcome, .q-wf, .q-approve)
+  :is(.q-field, .q-harness-row, .q-snooze-opts, .q-envprev, .q-harness-manual, .q-savebar):not(
+    :has(+ :is(.q-field, .q-harness-row, .q-snooze-opts, .q-envprev, .q-harness-manual, .q-savebar))
   ) {
-  border-bottom-width: 1px;
-  border-end-start-radius: 12px;
-  border-end-end-radius: 12px;
+  padding-bottom: 14px;
+  border-end-start-radius: 8px;
+  border-end-end-radius: 8px;
 }
-/* A card that follows a table, a note or a nested block starts a gap below. */
+/* A panel straight on the page is capped with its gutters, not without them. */
+@media (min-width: 640px) {
+  .q-form:not(.q-welcome, .q-wf, .q-approve):not(.wide)
+    > :is(.q-field, .q-harness-row, .q-savebar, .q-list, .q-labs, .q-tbl, .q-conflict) {
+    max-width: calc(var(--container-form) + 2 * var(--gut));
+  }
+}
+/* A panel that follows a table, a note or a nested block starts a gap below. */
 .q-form
   .q-group
   > :where(p, div, table):where(
-    :not(.q-field, .q-harness-row, .q-snooze-opts, .q-group-head, .desc)
+    :not(
+      .q-field,
+      .q-harness-row,
+      .q-harness-manual,
+      .q-envprev,
+      .q-snooze-opts,
+      .q-savebar,
+      .q-group-head,
+      .desc
+    )
   )
   + .q-field {
   margin-top: 12px;
 }
-/* What a routed harness gets is a row of its card, tinted edge to edge. */
-.q-form:not(.q-welcome) .q-envprev {
-  margin: 0;
-  padding: 0;
-  background: var(--bg-raised);
-  overflow: clip;
+/* A group with no heading goes on in the panel of the section above it. */
+.q-form .q-group:has(+ .q-group > .q-field:first-child) {
+  margin-bottom: 8px;
+}
+.q-form:not(.q-welcome, .q-wf, .q-approve)
+  .q-group:has(> .q-field:last-child):has(+ .q-group > .q-field:first-child) {
+  margin-bottom: 0;
+  & > .q-field:last-child {
+    padding-bottom: 10px;
+    border-end-start-radius: 0;
+    border-end-end-radius: 0;
+  }
+  & + .q-group > .q-field:first-child {
+    padding-top: 10px;
+    border-start-start-radius: 0;
+    border-start-end-radius: 0;
+  }
+}
+/* Rows inside something that already draws the panel are plain. */
+.q-form:not(.q-welcome, .q-wf, .q-approve)
+  :is(.q-harness-row, .q-list, .q-labs, .q-theme-options)
+  :is(.q-field, .q-harness-manual) {
+  margin-inline: 0;
+  padding-inline: 0;
+  border-radius: 0;
+  background: none;
+}
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-harness-row {
+  padding-block: 0;
+  &:not(
+      :is(.q-field, .q-harness-row, .q-snooze-opts, .q-envprev, .q-harness-manual, .q-savebar) + *
+    ) {
+    padding-top: 4px;
+  }
+  &:not(
+      :has(
+        + :is(.q-field, .q-harness-row, .q-snooze-opts, .q-envprev, .q-harness-manual, .q-savebar)
+      )
+    ) {
+    padding-bottom: 4px;
+  }
+  & > .q-field {
+    padding-block: 10px;
+  }
+}
+/* What a routed harness gets: an excerpt of its config, under its row. */
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-envprev {
+  margin-block: 0;
+  padding-block: 0 10px;
   box-shadow: none;
 }
-.q-form:not(.q-welcome) .q-field + .q-envprev {
-  border-radius: 0;
+/* A command to run by hand belongs to the row above it. */
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-harness-manual {
+  padding-block: 0 12px;
 }
-.q-form .q-envprev .ln {
-  padding-inline: 16px;
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-harness-cmd {
+  margin-top: 4px;
+  border-color: var(--ctl-edge);
+  background: var(--ctl);
 }
-.q-form .q-envprev .ln:first-child {
-  padding-top: 6px;
-}
-.q-form .q-envprev .ln:last-child {
-  padding-bottom: 6px;
-}
-.q-form:not(.q-welcome)
-  .q-field
-  + .q-envprev:not(:has(+ :is(.q-field, .q-harness-row, .q-snooze-opts, .q-envprev))) {
-  border-radius: 0 0 12px 12px;
-}
-.q-form:not(.q-welcome) .q-harness-row > .q-field {
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-}
-.q-form .q-harness-row > .q-harness-manual {
-  border: 0;
-  padding: 0 16px 12px;
-}
-/* Each option is a row of the card, its preview and × at the trailing edge
-   like every other row's control. */
-.q-form .q-snooze-opts {
+/* Each option is a row, its preview and × at the trailing edge like every
+   other row's control. */
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-snooze-opts {
   gap: 0;
-  padding: 0;
 }
-.q-form .q-snooze-opt {
-  padding: 8px 10px 8px 16px;
-  border-bottom: 1px solid var(--line);
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-snooze-opt {
+  padding: 5px 0;
+  border: 0;
 }
-.q-form .q-snooze-opts-add {
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-snooze-opt > .q-ibtn:last-child {
+  margin-inline-end: -6px;
+}
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-snooze-opts-add {
   margin: 0;
-  padding: 8px 16px;
+  padding: 6px 0 0;
 }
-/* The pairing code sits in a card of its own under its machine row. */
-.q-form .q-pair-panel {
-  margin-top: 12px;
-  padding: 16px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
+/* The pairing code has a panel of its own under its machine row. */
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-pair-panel {
+  margin-top: 8px;
+  padding-block: 16px;
+  border-radius: 8px;
+  background: var(--panel);
+}
+/* Save and Reset are the panel's last row. */
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-savebar {
+  padding-block: 6px 14px;
+}
+
+/* Controls (DESIGN.md, Settings → Controls). One family: 28 px tall, 6 px
+   corners, on the same ground. Fields and choices fill one column, so they
+   line up on both edges; an outline marks what can be typed in. */
+@container (min-width: 36.01rem) {
+  .q-form:not(.q-welcome, .q-wf, .q-approve) .q-field:has(> .lab + .ctl) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 17rem);
+  }
+}
+.q-form:not(.q-welcome, .q-wf, .q-approve)
+  :is(.q-btn, .q-input, [data-variant], [data-slot="input"], [data-slot="select-trigger"]) {
+  border-radius: 6px;
+}
+.q-form:not(.q-welcome, .q-wf, .q-approve) :is(.q-btn.secondary, .q-btn.danger) {
+  background: var(--ctl);
+  box-shadow: inset 0 0 0 1px var(--ctl-edge);
+}
+.q-form:not(.q-welcome, .q-wf, .q-approve)
+  :is([data-variant="secondary"], [data-variant="outline"], [data-variant="destructive"]) {
+  border-color: var(--ctl-edge);
+  background: var(--ctl);
+}
+.q-form:not(.q-welcome, .q-wf, .q-approve) [data-slot="select-trigger"] {
+  background: var(--ctl);
+}
+.q-form:not(.q-welcome, .q-wf, .q-approve)
+  [data-slot="select-trigger"]:not(:focus-visible, [data-open], [aria-invalid="true"]) {
+  border-color: var(--ctl-edge);
+}
+/* A primary that cannot be pressed still shows its shape on a panel. */
+.q-form:not(.q-welcome, .q-wf, .q-approve)
+  .q-field
+  .q-btn.primary:is([disabled], [aria-disabled="true"]),
+.q-form:not(.q-welcome, .q-wf, .q-approve)
+  .q-savebar
+  .q-btn.primary:is([disabled], [aria-disabled="true"]) {
+  background: var(--fill-2);
+}
+@media (hover: hover) {
+  .q-form:not(.q-welcome, .q-wf, .q-approve)
+    :is(
+      .q-btn.secondary,
+      [data-variant="secondary"],
+      [data-variant="outline"],
+      [data-slot="select-trigger"]
+    ):hover {
+    background: var(--ctl-hover);
+  }
+  .q-form:not(.q-welcome, .q-wf, .q-approve)
+    :is(.q-btn.danger, [data-variant="destructive"]):hover {
+    background: var(--danger-soft);
+  }
+  .q-form:not(.q-welcome, .q-wf, .q-approve)
+    :is(.q-field, .q-savebar, .q-tbl)
+    .q-btn.ghost:not(.danger):hover {
+    background: var(--fill-2);
+  }
+}
+/* A picker that opens a panel of its own (the default model) looks like, and
+   lines up with, the other choices. */
+@container (min-width: 36.01rem) {
+  .q-form:not(.q-welcome, .q-wf, .q-approve) .q-field > .ctl > .q-choice {
+    flex: 1 1 0%;
+    justify-content: space-between;
+    font-weight: 400;
+  }
+}
+/* Segments sit in a flat track; the chosen one is a control's own ground. */
+.q-form:not(.q-welcome, .q-wf, .q-approve) [data-slot="segmented-control"] {
+  border-radius: 6px;
+  background: var(--fill-2);
+  box-shadow: none;
+}
+.dark .q-form:not(.q-welcome, .q-wf, .q-approve) [data-slot="segmented-control"] {
+  background: var(--bg-sunk);
+}
+.q-form:not(.q-welcome, .q-wf, .q-approve) [data-slot="segmented-control-indicator"] {
+  border-radius: 4px;
   background: var(--bg-raised);
+  box-shadow: inset 0 0 0 1px var(--ctl-edge);
 }
-/* Save and Reset are the card's last row. */
-.q-form:not(.q-welcome) :is(.q-field, .q-snooze-opts, .q-envprev) + .q-savebar {
-  padding: 8px 16px;
-  border: 1px solid var(--line);
-  border-radius: 0 0 12px 12px;
-  background: var(--bg-raised);
+.dark .q-form:not(.q-welcome, .q-wf, .q-approve) [data-slot="segmented-control-indicator"] {
+  background: var(--fill-2);
 }
+/* A stored key says so in words; it is not a control. */
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-secret {
+  height: auto;
+  padding: 0 4px 0 0;
+  background: none;
+}
+
 /* A block field's own action sits on its label's line. */
 .q-form .q-block-head {
   display: flex;
@@ -122,7 +333,7 @@
   margin-top: 8px;
   resize: vertical;
 }
-/* A block row's control sits under its label, across the card. */
+/* A block row's control sits under its label, across the row. */
 .q-form .q-field.q-field-block:has(> .lab + .ctl) {
   display: block;
 }
@@ -205,7 +416,7 @@
   flex: 0 1 280px;
   font-size: 12px;
 }
-/* Save and Reset beside a card's only field, wrapping as one. */
+/* Save and Reset beside a section's only field, wrapping as one. */
 .q-form .q-ctl-acts {
   display: flex;
   gap: 8px;
@@ -232,117 +443,78 @@
     background: var(--danger-soft);
   }
 }
-/* A question for the person is a card like the rest, not a floating one. */
-.q-form .q-conflict.q-ask {
-  padding: 16px;
-  border: 1px solid var(--line);
-  background: var(--bg-raised);
+/* What needs an answer is a panel like the rest; a conflict tints it. */
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-conflict {
+  padding-block: 14px;
+  border-radius: 8px;
+}
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-conflict.q-ask {
+  background: var(--panel);
   box-shadow: none;
 }
 .q-form .q-group > .desc + .grid > .q-conflict {
   margin-top: 0;
 }
 .q-form .q-group > .q-empty {
-  padding: 16px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--bg-raised);
-}
-.q-form .q-field-note {
-  padding-inline: 2px;
+  padding: 8px 0;
 }
 
-.q-form .q-list {
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--bg-raised);
+.q-form:not(.q-welcome, .q-wf, .q-approve) :is(.q-list, .q-labs, .mcp-servers) {
+  padding-block: 4px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--panel);
 }
-.q-form .q-list:empty {
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-list:empty {
   display: none;
 }
-.q-form .q-list > * {
-  padding-inline: 16px;
-}
-.q-form .q-list > .q-li {
-  min-height: 52px;
-  padding-block: 12px;
-}
-.q-form .q-list > :last-child {
-  border-bottom: 0;
-}
-.q-form .q-list > .q-li:first-child {
-  border-start-start-radius: 11px;
-  border-start-end-radius: 11px;
-}
-.q-form .q-list > .q-li:last-child {
-  border-end-start-radius: 11px;
-  border-end-end-radius: 11px;
-}
-/* A list that already draws the card holds plain rows. */
-.q-form:not(.q-welcome) .q-list .q-field {
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-list > :is(.q-li, .q-pc, .q-field) {
   border: 0;
-  border-radius: 0;
-  border-bottom: 1px solid var(--line);
-  background: transparent;
-  padding-inline: 16px;
 }
-.q-form:not(.q-welcome) .q-list .q-field:last-child {
-  border-bottom: 0;
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-list > .q-li {
+  min-height: 48px;
+  padding-block: 10px;
 }
 
-.q-form .q-tbl {
+/* A table is a panel too: its first and last cells carry the gutter. */
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-tbl {
+  width: calc(100% + 2 * var(--gut));
+  margin-inline: calc(-1 * var(--gut));
   border-collapse: separate;
   border-spacing: 0;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--bg-raised);
+  border-radius: 8px;
+  background: var(--panel);
 }
-.q-form .q-tbl :is(th, td):first-child {
-  padding-left: 16px;
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-tbl :is(th, td) {
+  border: 0;
 }
-.q-form .q-tbl :is(th, td):last-child {
-  padding-right: 16px;
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-tbl :is(th, td):first-child {
+  padding-left: var(--gut);
 }
-.q-form .q-tbl td {
-  height: 44px;
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-tbl :is(th, td):last-child {
+  padding-right: var(--gut);
 }
-.q-form .q-tbl tbody tr:last-child td {
-  border-bottom: 0;
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-tbl th {
+  height: 38px;
+  padding-top: 6px;
+  color: var(--fg-3);
 }
-.q-form .q-tbl tbody tr:last-child td:first-child {
-  border-end-start-radius: 11px;
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-tbl td {
+  height: 40px;
 }
-.q-form .q-tbl tbody tr:last-child td:last-child {
-  border-end-end-radius: 11px;
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-tbl tbody tr:last-child td {
+  height: 46px;
+  padding-bottom: 6px;
 }
-.q-form .q-group > table.q-tbl:not(:first-child) {
+.q-form:not(.q-welcome, .q-wf, .q-approve) :is(.q-field, .q-list) + table.q-tbl {
   margin-top: 8px;
-}
-.q-form .q-field + table.q-tbl {
-  margin-top: 12px;
 }
 
 /* A conflict's own action trails its text, also when it wraps under it. */
 .q-form .q-conflict > .grow + :is(button, [data-slot="select-trigger"]) {
   margin-inline-start: auto;
 }
-/* One control height beside another in a settings row. */
-@media (min-width: 640px) {
-  .q-form:not(.q-welcome) :is(.q-field, .q-savebar) input.q-input,
-  .q-form:not(.q-welcome) .q-field > .ctl > :is([data-slot="input"], [data-slot="select-trigger"]) {
-    height: 32px;
-  }
-  .q-form:not(.q-welcome) .q-field > .ctl > textarea.q-input {
-    height: auto;
-  }
-  .q-form:not(.q-welcome)
-    :is(.q-savebar, .q-field > .ctl, .q-ctl-acts, .q-block-head, .q-ins-meta, .q-ins-history li)
-    > :is(.q-btn, [data-size="default"][data-variant]) {
-    height: 32px;
-  }
-}
-
-/* The phone's table cards keep the desktop card's edge and gutter. */
+/* A phone's panels run edge to edge: its page gutter is theirs. */
 @media (max-width: 639px) {
   .q-form
     :is(
@@ -359,18 +531,27 @@
     ) {
     margin-inline-end: -12px;
   }
-  .q-form .q-tbl tr {
-    padding: 12px;
+  .q-form:not(.q-welcome, .q-wf, .q-approve)
+    :is(
+      .q-field,
+      .q-harness-row,
+      .q-snooze-opts,
+      .q-envprev,
+      .q-harness-manual,
+      .q-savebar,
+      .q-list,
+      .q-labs,
+      .q-tbl,
+      .q-pair-panel,
+      .q-settings-split,
+      .q-fv-frame,
+      .q-conflict,
+      .mcp-servers
+    ) {
+    border-radius: 0;
   }
-  /* The card's gutter leaves less room: a row's actions wrap. */
   .q-form .q-tbl .q-tbl-actions {
     flex-wrap: wrap;
-  }
-  .q-form .q-tbl tbody tr:last-child {
-    border-bottom: 0;
-  }
-  .q-form .q-tbl :is(th, td):is(:first-child, :last-child) {
-    padding-inline: 0;
   }
 }
 /* A row whose control is only buttons keeps them on the label's line, at the
@@ -429,10 +610,22 @@
   }
 }
 @container (max-width: 48rem) {
-  .q-form .q-tbl tr {
-    padding: 12px;
+  .q-form:not(.q-welcome, .q-wf, .q-approve) .q-tbl {
+    padding-block: 4px;
   }
-  /* A card's action (Revoke, Remove, the machine's switch) shares the line
+  .q-form:not(.q-welcome, .q-wf, .q-approve) .q-tbl tr {
+    padding: 10px var(--gut);
+    border: 0;
+  }
+  .q-form:not(.q-welcome, .q-wf, .q-approve)
+    .q-tbl
+    tbody
+    tr:is(tr, :last-child)
+    td:is(td, :first-child, :last-child) {
+    height: auto;
+    padding: 0;
+  }
+  /* A row's action (Revoke, Remove, the machine's switch) shares the line
      with its name; the figures start under them. */
   .q-form .q-tbl tr:has(> td:not(:first-child, [data-label], [colspan]):not(:empty)) {
     &::before {
@@ -462,24 +655,15 @@
   .q-form .q-tbl .q-tbl-actions {
     flex-wrap: wrap;
   }
-  .q-form .q-tbl tbody tr:last-child {
-    border-bottom: 0;
-  }
-  .q-form .q-tbl td {
-    height: auto;
-  }
-  .q-form .q-tbl :is(th, td):is(:first-child, :last-child) {
-    padding-inline: 0;
-  }
 }
 
-/* Settings → Providers: what a probe found, across the card. */
+/* Settings → Providers: what a probe found, across the section. */
 .q-form .q-probe-state {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.q-form:not(.q-welcome) .q-field.q-probe-results {
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-field.q-probe-results {
   display: grid;
   gap: 16px;
 }
@@ -562,40 +746,31 @@
 }
 
 /* Settings → Projects: one row per project that opens in place. */
-.q-form .q-list > .q-pc {
-  padding-inline: 0;
-  border-bottom: 1px solid var(--line);
-}
-.q-form .q-list > .q-pc:last-child {
-  border-bottom: 0;
-}
 .q-pc > h2 {
   margin: 0;
   font-size: 13px;
   font-weight: 400;
 }
+/* The hover ground reaches into the panel's gutter; the words stay put. */
 .q-pc > h2 > button {
   display: flex;
-  width: 100%;
+  width: calc(100% + 20px);
   min-width: 0;
   min-height: 52px;
   align-items: center;
   gap: 12px;
-  padding: 8px 16px;
+  margin-inline: -10px;
+  padding: 8px 10px;
+  border-radius: 6px;
   text-align: start;
 }
 .q-pc > h2 > button:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: -2px;
-  border-radius: 11px;
 }
 @media (hover: hover) {
   .q-pc > h2 > button:hover {
-    background: var(--hover);
-  }
-  .q-pc:first-child > h2 > button:hover {
-    border-start-start-radius: 11px;
-    border-start-end-radius: 11px;
+    background: var(--fill-2);
   }
 }
 .q-pc-main {
@@ -625,26 +800,14 @@
 .q-pc > h2 > button > .q-disclosure-chev {
   margin-inline-start: 0;
 }
-.q-pc-body {
-  border-top: 1px solid var(--line);
-}
-/* An opened project's fields sit under its name, on a sunk ground. */
-.q-pc-body {
-  background: var(--bg-sunk);
-}
-/* The last project's row and fields keep the card's bottom corners. */
-.q-pc:last-child > .q-pc-body,
-.q-pc:last-child > h2 > button[aria-expanded="false"] {
-  border-end-start-radius: 11px;
-  border-end-end-radius: 11px;
-}
+/* An opened project's fields hang from its name. */
 @media (min-width: 640px) {
-  .q-form:not(.q-welcome) .q-list .q-pc-body .q-field {
-    padding-inline-start: 44px;
+  .q-pc-body {
+    padding-inline-start: 28px;
   }
 }
 
-/* A lone switch needs no 20rem column: its hint takes the room instead. */
+/* A lone switch needs no control column: its hint takes the room instead. */
 @container (min-width: 36.01rem) {
   .q-form
     .q-field:has(> .lab + .ctl > [data-slot="switch"]):not(
@@ -656,35 +819,24 @@
     }
   }
 }
-/* Labs: a section's switches share one card. What off means sits under its
-   switch, inside the row, so a hairline always starts the next feature. */
-.q-form:not(.q-welcome) .q-labs {
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--bg-raised);
+/* Labs: a section's switches share one panel. What off means sits under its
+   switch, inside the row. */
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-labs {
   &:not(:has(*)) {
     display: none;
   }
-  & > .q-lab + .q-lab {
-    border-top: 1px solid var(--line);
-  }
   & > .q-lab > .q-field.q-field {
-    border-width: 0;
-    border-radius: 0;
-    background: transparent;
+    padding-block: 10px;
     &:has(+ :is(.q-field-note, .q-danger)) {
       padding-bottom: 4px;
     }
   }
-  & > .q-lab > * + .q-field.q-field {
-    border-top-width: 1px;
-  }
   & > .q-lab > :is(.q-field-note, .q-danger) {
-    max-width: calc(38rem + 32px);
+    max-width: 38rem;
     margin: 0;
-    padding: 0 16px;
+    padding: 0;
     &:is(:last-child, :has(+ .q-field)) {
-      padding-bottom: 12px;
+      padding-bottom: 10px;
     }
   }
   & > .q-lab > .q-field-note:not([role="alert"]) {
@@ -693,13 +845,19 @@
 }
 /* Shortcuts: two columns of short rows where the page has room, the keys on
    the command's line at every width. */
-.q-form:not(.q-welcome) .q-keys .q-field.q-field:has(> .lab + .ctl) {
+.q-form:not(.q-welcome, .q-wf, .q-approve) .q-keys .q-field.q-field:has(> .lab + .ctl) {
   display: flex;
   flex-direction: row;
   align-items: center;
   gap: 12px;
-  min-height: 40px;
-  padding-block: 5px;
+  min-height: 34px;
+  padding-block: 2px;
+  &:not(.q-field + *) {
+    padding-top: 8px;
+  }
+  &:not(:has(+ .q-field)) {
+    padding-bottom: 8px;
+  }
   & > .lab {
     flex: 1 1 0;
     min-width: 0;
@@ -715,36 +873,9 @@
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     align-items: start;
-    gap: 24px;
+    /* Two gutters and the page between two panels. */
+    gap: 48px;
   }
-}
-
-.q-settings .q-form h1 {
-  font-size: 24px;
-  line-height: 32px;
-  letter-spacing: -0.03em;
-}
-.q-settings :is(.q-group, .q-group-head) > h2 {
-  font-size: 15px;
-  line-height: 22px;
-  letter-spacing: -0.012em;
-}
-.q-settings .q-group > h2 {
-  margin-bottom: 12px;
-}
-.q-set-side .setnav .q-nav {
-  height: 32px;
-  padding-inline: 10px;
-  border-radius: 8px;
-}
-.q-set-side .setnav .q-nav[aria-current="page"] {
-  background: var(--bg-raised);
-  box-shadow:
-    0 0 0 1px var(--line),
-    0 1px 3px #0000000a;
-}
-.q-set-side .setnav .q-side-h {
-  padding-inline: 10px;
 }
 
 /* Use the same name in the map, its details and the version chart. */
@@ -763,40 +894,31 @@
 }
 
 /* Keep the visual and its controls together as the sidebar changes width. */
+.q-settings-split > .q-settings-plot + * {
+  min-width: 0;
+}
 .q-settings-visual {
   container: visual / inline-size;
 }
-.q-settings-split,
-.q-fv-frame {
-  overflow: clip;
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  background: var(--bg-raised);
+.q-form:not(.q-welcome, .q-wf, .q-approve) :is(.q-settings-split, .q-fv-frame) {
+  padding-block: 16px;
+  border-radius: 8px;
+  background: var(--panel);
 }
 .q-settings-split {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  gap: 8px 24px;
 }
+/* The picture is a window in its panel, onto the page's own ground. */
 .q-settings-plot {
-  background-color: color-mix(in oklab, var(--mc, var(--fg-3)) 4%, var(--bg));
-  background-image: radial-gradient(
-    circle,
-    color-mix(in oklab, var(--fg) 9%, transparent) 0.7px,
-    transparent 1px
-  );
-  background-size: 16px 16px;
-  background-position: center;
-}
-.q-settings-split > .q-settings-plot + * {
-  min-width: 0;
-  border-block-start: 1px solid var(--line);
+  --ctl: var(--fill);
+  --ctl-hover: var(--fill-2);
+  border-radius: 6px;
+  background: var(--bg);
 }
 @container visual (min-width: 49rem) {
   .q-settings-split {
     grid-template-columns: minmax(0, 1fr) minmax(384px, 49%);
-  }
-  .q-settings-split > .q-settings-plot + * {
-    border-block-start: 0;
-    border-inline-start: 1px solid var(--line);
   }
 }

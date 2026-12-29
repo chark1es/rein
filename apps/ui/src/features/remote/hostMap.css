@@ -256,7 +256,7 @@
   text-wrap: pretty;
 }
 .q-hm-panel {
-  padding: 18px 20px;
+  padding: 12px 0;
 }
 .q-hm-panel > header {
   display: flex;
@@ -330,9 +330,8 @@
 }
 .q-hm-panel dl > .q-hm-work {
   grid-template-columns: minmax(0, 1fr);
-  margin-top: 12px;
-  padding: 14px 0 0;
-  border-top: 1px solid var(--line);
+  margin-top: 16px;
+  padding: 0;
   gap: 5px;
 }
 .q-hm-work dt {
