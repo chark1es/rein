@@ -69,6 +69,8 @@ pub(super) struct Recovery {
     pub pending_rewind: Option<rein_protocol::PendingRewind>,
     pub restart: super::RestartRecord,
     pub moves: super::ThreadMoves,
+    pub goal: Option<rein_protocol::ThreadGoal>,
+    pub goal_controls: Vec<super::StoredQueuedMessage>,
 }
 
 impl Recovery {
@@ -90,6 +92,8 @@ impl Recovery {
             pending_rewind: read(row, "rewind_json")?,
             restart: read(row, "restart_json")?,
             moves: read(row, "moves_json")?,
+            goal: read(row, "goal_json")?,
+            goal_controls: read(row, "goal_controls_json")?,
         })
     }
 }

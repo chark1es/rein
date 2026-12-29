@@ -4469,8 +4469,7 @@ impl Journal for SqliteJournal {
                     .try_get::<Option<String>, _>("subagent_id")?
                     .map(SubagentId::new),
                 host: HostId::new(host),
-                harness: serde_json::from_str(&format!("\"{harness}\""))
-                    .unwrap_or(HarnessKind::ClaudeCode),
+                harness: serde_json::from_str(&format!("\"{harness}\""))?,
                 agent_id: row.try_get("agent_id")?,
                 title: row.try_get("title")?,
                 title_source: TitleSource::parse(
@@ -4486,8 +4485,7 @@ impl Journal for SqliteJournal {
                     .try_get::<Option<i64>, _>("effort_named")
                     .unwrap_or(None)
                     .map(|named| named != 0),
-                runtime_mode: serde_json::from_str(&format!("\"{runtime_mode}\""))
-                    .unwrap_or_default(),
+                runtime_mode: serde_json::from_str(&format!("\"{runtime_mode}\""))?,
                 reasoning_effort: row.try_get("reasoning_effort")?,
                 fast: row.try_get::<i64, _>("fast")? != 0,
                 model_fast: row
@@ -4549,19 +4547,8 @@ impl Journal for SqliteJournal {
                     .ok()
                     .flatten()
                     .and_then(|json| serde_json::from_str(&json).ok()),
-                // An older daemon's row has no column, so no goal (ADR-144).
-                goal: row
-                    .try_get::<Option<String>, _>("goal_json")
-                    .ok()
-                    .flatten()
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-                // An older daemon's row has no column, so none waiting.
-                goal_controls: row
-                    .try_get::<Option<String>, _>("goal_controls_json")
-                    .ok()
-                    .flatten()
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default(),
+                goal: recovery.goal,
+                goal_controls: recovery.goal_controls,
                 // An older daemon's row has no column: nothing known.
                 instructions: row
                     .try_get::<Option<String>, _>("instructions_json")

@@ -33008,6 +33008,9 @@ mod tests {
             "queued_json",
             "claimed_json",
             "parked_json",
+            "restart_json",
+            "goal_controls_json",
+            "runtime_mode",
             "event_json",
             "healthy",
         ];
@@ -33058,6 +33061,12 @@ mod tests {
                 manager.create_thread(request).await,
                 Err(ManagerError::Conflict(_))
             ));
+            let mut retry = new_thread(host.clone(), workspace.path(), "do not retry");
+            retry.start_id = Some((*field).to_owned());
+            assert!(matches!(
+                manager.create_thread(retry).await,
+                Err(ManagerError::Conflict(_))
+            ));
             let table = if *field == "event_json" {
                 "thread_events"
             } else {
@@ -33073,7 +33082,7 @@ mod tests {
         }
         manager.shutdown().await;
         assert_eq!(sends.get(), 0);
-        sqlx::query("UPDATE daemon_threads SET queued_json = '[]', claimed_json = '[]', moves_json = NULL, parked_json = NULL")
+        sqlx::query("UPDATE daemon_threads SET queued_json = '[]', claimed_json = '[]', moves_json = NULL, parked_json = NULL, restart_json = NULL, goal_controls_json = NULL, runtime_mode = 'approval_required'")
             .execute(pool).await.unwrap();
         sqlx::query("DELETE FROM thread_events WHERE thread_id = 'event_json'")
             .execute(pool)
