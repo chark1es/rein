@@ -32,6 +32,7 @@ import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ThreadSections } from "@/components/inbox/ThreadSections";
 import { RenameComputerDialog } from "@/components/shell/lazyDialogs";
+import { preloadPanes, warmOn } from "@/components/shell/lazyPanes";
 import { ShortcutCaps } from "@/components/ui/kbd";
 import {
   Menu,
@@ -596,6 +597,14 @@ const DESTINATIONS: Array<{
   },
 ];
 
+/** What each footer button opens, loaded when a pointer or focus reaches it. */
+const DESTINATION_CODE: Record<Destination, ReturnType<typeof warmOn>> = {
+  pr: warmOn(() => preloadPanes.pullRequests()),
+  issues: warmOn(() => preloadPanes.issues()),
+  usage: warmOn(() => preloadPanes.usage()),
+  settings: warmOn(() => preloadPanes.settings()),
+};
+
 function SidebarFooter({
   destination,
   loading,
@@ -660,6 +669,7 @@ function SidebarFooter({
             className={cn("q-ibtn q-side-dest", destination === item.key && "on")}
             aria-current={destination === item.key ? "page" : undefined}
             aria-label={t(`footer.${item.key}`)}
+            {...DESTINATION_CODE[item.key]}
             onClick={() =>
               navigate({
                 kind: "placeholder",
@@ -1000,6 +1010,8 @@ function SettingsSidebar() {
   const loading = useApp((state) => state.loadingThreads);
   const rows = useHostRows();
   const mcpServers = useMcp((state) => state.servers);
+  // Blank until the list was read once: a count never claims 0 while it loads.
+  const mcpKnown = useMcp((state) => state.checkedAt !== null || state.servers.length > 0);
   const hosts = useApp((state) => state.hosts);
   const skillInventory = useSkills((state) => state.inventory);
   const skills = skillInventory?.skills ?? NO_SKILLS;
@@ -1236,7 +1248,7 @@ function SettingsSidebar() {
                   }}
                 >
                   <span className="lbl">{t("settingsNav.mcpServers")}</span>
-                  <span className="ct q-num">{mcpServers.length}</span>
+                  <span className="ct q-num">{mcpKnown ? mcpServers.length : ""}</span>
                 </button>
                 {/* Empty, the list would still add its padding and a flex gap and nudge Skills down. */}
                 {showMcpSubrows ? (
@@ -1274,7 +1286,7 @@ function SettingsSidebar() {
                 }}
               >
                 <span className="lbl">{t("settingsNav.skills")}</span>
-                <span className="ct q-num">{skills.length}</span>
+                <span className="ct q-num">{skillInventory ? skills.length : ""}</span>
               </button>
             ) : null}
             {showWorkflows ? (

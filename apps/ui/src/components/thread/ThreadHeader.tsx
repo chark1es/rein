@@ -17,6 +17,7 @@ import { useTitlebarTint } from "@/components/common/MachineMark";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
 import { RenameThreadDialog } from "@/components/shell/lazyDialogs";
+import { preloadPanes, warmOn } from "@/components/shell/lazyPanes";
 import { SidebarReveal } from "@/components/shell/Sidebar";
 import { ThreadForkLine } from "@/components/thread/ThreadForkLine";
 import { ToolCallModeMenu } from "@/components/thread/ToolCallModeMenu";
@@ -94,6 +95,11 @@ const takeViewFocus = (node: HTMLElement | null) => {
   node.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
 };
 
+/** Each view's code loads when a pointer or focus reaches what opens it. */
+const ideCode = warmOn(() => preloadPanes.ide());
+const terminalCode = warmOn(() => preloadPanes.terminal());
+const panelCode = warmOn(() => preloadPanes.rightPanel());
+
 export function ViewCluster({
   terminalOpen = false,
   onToggleTerminal,
@@ -123,7 +129,9 @@ export function ViewCluster({
         >
           <TabsList variant="segmented" aria-label={t("header.view")} title={switchViewTitle}>
             <TabsTab value="thread">{t("header.thread")}</TabsTab>
-            <TabsTab value="ide">IDE</TabsTab>
+            <TabsTab value="ide" {...ideCode}>
+              IDE
+            </TabsTab>
           </TabsList>
         </Tabs>
       </span>
@@ -134,6 +142,7 @@ export function ViewCluster({
             className={cn("q-ibtn", terminalOpen && "on")}
             aria-label={t("header.toggleTerminal")}
             aria-pressed={terminalOpen}
+            {...terminalCode}
             onClick={onToggleTerminal}
           >
             <TerminalIcon className="q-icon" strokeWidth={1.5} aria-hidden />
@@ -146,6 +155,7 @@ export function ViewCluster({
           className={cn("q-ibtn", panelOpen && "on")}
           aria-label={t("header.rightPanel")}
           aria-pressed={panelOpen}
+          {...panelCode}
           onClick={togglePanel}
         >
           <PanelRightIcon className="q-icon" strokeWidth={1.5} aria-hidden />

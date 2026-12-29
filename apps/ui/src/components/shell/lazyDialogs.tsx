@@ -4,7 +4,6 @@ import {
   type ErrorInfo,
   Fragment,
   type ReactNode,
-  Suspense,
   useEffect,
   useState,
 } from "react";
@@ -13,6 +12,7 @@ import { useTranslation } from "react-i18next";
 import {
   DialogArriving,
   type LazyPane,
+  LoadedPane,
   lazyPane,
   PaneLoadBoundary,
   returnFocusIfLost,
@@ -252,8 +252,10 @@ export function LazyModalOverlay<P extends object>({
       }
     >
       {(attempt) => (
-        <Suspense
+        <LoadedPane
           key={attempt}
+          pane={pane}
+          props={props}
           fallback={
             open ? (
               <PendingModalFrame title={heading} onClose={onClose} opener={opener}>
@@ -261,9 +263,7 @@ export function LazyModalOverlay<P extends object>({
               </PendingModalFrame>
             ) : null
           }
-        >
-          <pane.current {...props} />
-        </Suspense>
+        />
       )}
     </PaneLoadBoundary>
   );
@@ -319,16 +319,16 @@ export function LazyTransientOverlay<P extends object>({
       )}
     >
       {(attempt) => (
-        <Suspense
+        <LoadedPane
           key={attempt}
+          pane={pane}
+          props={props}
           fallback={
             <PendingModalFrame title={heading} onClose={onClose} opener={opener}>
               <DialogArriving />
             </PendingModalFrame>
           }
-        >
-          <pane.current {...props} />
-        </Suspense>
+        />
       )}
     </PaneLoadBoundary>
   );
@@ -531,11 +531,7 @@ export function McpApprovalCard() {
         </section>
       )}
     >
-      {(attempt) => (
-        <Suspense key={attempt} fallback={null}>
-          <mcpApprovalCard.current />
-        </Suspense>
-      )}
+      {(attempt) => <LoadedPane key={attempt} pane={mcpApprovalCard} props={{}} fallback={null} />}
     </PaneLoadBoundary>
   );
 }

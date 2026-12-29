@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { Component, type ReactNode, Suspense } from "react";
+import { Component, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 /*
@@ -33,6 +33,7 @@ import { closeSideChatAsk, openSideChatAsk } from "@/features/sideChats/sideChat
 import { openMoveThread } from "@/features/threads/extras";
 import { askToRunSetup } from "@/features/worktrees/worktreeSetup";
 import {
+  LoadedPane,
   lazyPane,
   NewThreadView,
   PaneLoadBoundary,
@@ -41,6 +42,7 @@ import {
   ThreadExtrasDialogs,
   ThreadPane,
   UsagePage,
+  warmOn,
 } from "./lazyPanes";
 
 afterEach(() => {
@@ -253,13 +255,29 @@ describe("Retry on a screen that did not load", () => {
         )}
       >
         {(attempt) => (
-          <Suspense key={attempt} fallback={null}>
-            <pane.current />
-          </Suspense>
+          <LoadedPane key={attempt} pane={pane} props={{}} fallback={<p>arriving</p>} />
         )}
       </PaneLoadBoundary>,
     );
   }
+
+  it("draws the screen as soon as its code is there, not 300 ms after its skeleton", async () => {
+    // React keeps a Suspense fallback it has shown for at least 300 ms, so
+    // the screen must not come out of one (ADR-299).
+    const started = performance.now();
+    mount(() => new Promise((resolve) => setTimeout(() => resolve(Hello), 20)));
+    expect(screen.getByText("arriving")).toBeTruthy();
+    await screen.findByText("loaded", undefined, { interval: 5 });
+    expect(performance.now() - started).toBeLessThan(250);
+    expect(screen.queryByText("arriving")).toBeNull();
+  });
+
+  it("draws a screen whose code is already in on its first render", async () => {
+    const pane = lazyPane(async () => Hello);
+    await pane.preload();
+    render(<LoadedPane pane={pane} props={{}} fallback={<p>arriving</p>} />);
+    expect(screen.getByText("loaded")).toBeTruthy();
+  });
 
   it("imports again and draws the screen when the code arrives this time", async () => {
     vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -295,11 +313,7 @@ describe("Retry on a screen that did not load", () => {
       render(
         <Outer onError={(error) => caught.push(error)}>
           <PaneLoadBoundary retry={pane.retry} failed={() => <p>load failed</p>}>
-            {() => (
-              <Suspense fallback={null}>
-                <pane.current />
-              </Suspense>
-            )}
+            {() => <LoadedPane pane={pane} props={{}} fallback={null} />}
           </PaneLoadBoundary>
         </Outer>,
       );
@@ -325,3 +339,25 @@ class Outer extends Component<
     return this.state.failed ? <p>outer caught it</p> : this.props.children;
   }
 }
+
+describe("warming a screen from the control that opens it", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("loads the code when a pointer or the focus reaches it, and survives a failure", async () => {
+    const preload = vi.fn(async () => {
+      throw new Error("offline");
+    });
+    const warm = warmOn(preload);
+    warm.onPointerEnter();
+    warm.onFocus();
+    await Promise.resolve();
+    expect(preload).toHaveBeenCalledTimes(2);
+  });
+
+  it("loads nothing ahead of a press for someone who saves data", () => {
+    vi.stubGlobal("navigator", { connection: { saveData: true } });
+    const preload = vi.fn(async () => undefined);
+    warmOn(preload).onPointerEnter();
+    expect(preload).not.toHaveBeenCalled();
+  });
+});
