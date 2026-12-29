@@ -666,7 +666,7 @@ export function PhonePanelSheet({
                           diff={changes.diffs[activeFile.path] ?? null}
                           added={activeFile.added}
                           removed={activeFile.removed}
-                          loading={changes.diffsLoading}
+                          loading={!(activeFile.path in changes.diffs)}
                           onOpen={() => {}}
                         />
                       </div>

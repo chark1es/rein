@@ -86,6 +86,7 @@ vi.mock("@/lib/store/appStore", () => {
       machine === "A" && !mock.connected
         ? null
         : { machine, client: machine === "A" ? client : other },
+    onConnectionReady: () => () => undefined,
     getClient: () => (mock.state.focus === "A" ? client : other),
     pushToast: mock.toast,
   };
@@ -222,6 +223,28 @@ describe("usePanelChanges revert safety", () => {
     await act(async () => slow.resolve(turnB));
     await waitFor(() => expect(result.current.actionable).toBe(true));
   });
+});
+
+it("keeps Revert usable while the list refreshes by itself, on the etags it shows", async () => {
+  const turn = mock.state.logs.th_1.turns[1] as { status: string };
+  turn.status = "running";
+  try {
+    mock.lists.turn_b = async () => turnB;
+    const { result, rerender } = renderHook(() => usePanelChanges(thread, "none", true));
+    await waitFor(() => expect(result.current.actionable).toBe(true));
+    const slow = deferred<FsTurnChanges>();
+    mock.lists.turn_b = () => slow.promise;
+    mock.sent = [];
+    turn.status = "completed";
+    rerender();
+    await waitFor(() => expect(mock.sent.map((r) => r.type)).toEqual(["fs_turn_changes"]));
+    expect(result.current.actionable).toBe(true);
+    // The daemon checks this etag, so a file that moved since is refused there.
+    expect(result.current.planRevert()?.files[0]?.after_etag).toBe("e-now");
+    await act(async () => slow.resolve(turnB));
+  } finally {
+    turn.status = "completed";
+  }
 });
 
 it.each([true, false])(

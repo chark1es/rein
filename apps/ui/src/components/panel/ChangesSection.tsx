@@ -238,7 +238,7 @@ export function ChangesSection({
                   diff={diffs[file.path] ?? null}
                   added={file.added}
                   removed={file.removed}
-                  loading={changes.diffsLoading}
+                  loading={!(file.path in diffs)}
                   onOpen={() => openInIde(file.path)}
                 />
               ))

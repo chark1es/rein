@@ -117,7 +117,10 @@ The command palette (⌘K) is an overlay, not a route. Deep links use `rein://` 
   changed) and deletes only paths a checkpoint proves absent. Files it cannot undo keep a
   disabled Revert button with the reason, and Revert all covers only the files that qualify. It
   refuses linked paths, changed bytes and computers without `guarded_revert`. See ADR-222), **Files** (the thread's workspace tree), **Preview** (one HTML file, sandboxed), and
-  **Subagents** (tree and details). Closed by default; open/closed state, width and last tab are
+  **Subagents** (tree and details). While an agent works, Changes reads its list again when a tool
+  call or the turn ends, at most every two seconds and only while it is on screen. The diffs shown
+  stay until the new ones land, and only files that changed are read
+  ([ADR-294](decisions.md#adr-294-the-changes-and-files-tabs-refresh-on-purpose-and-keep-what-they-show)). Closed by default; open/closed state, width and last tab are
   remembered in `localStorage`. It never holds a second thread, app navigation, or the terminal.
 - **Terminal** stays a bottom drawer under the composer (<code>⌘`</code>), not a panel tab.
 - **IDE.** ⌘E switches the main area to the IDE for the selected thread's project: tabs, the

@@ -29,6 +29,7 @@ vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
   frontMachine: () => "A",
   machineRef: () => ({ machine: "A", client: { request: vi.fn() } }),
+  onConnectionReady: () => () => undefined,
   pushToast: vi.fn(),
 }));
 
