@@ -11973,7 +11973,33 @@ impl ThreadManager {
         before_item_id: &str,
         restore_files: bool,
     ) -> Result<rein_protocol::RewoundPrompt, ManagerError> {
-        let _rewind = self.inner.rewind_lock.lock().await;
+        // A disconnected caller can abandon the checks. Once the restore
+        // or cut begins, its owner must finish the commit or rollback
+        // before another request can see the record or use this checkout.
+        let lock = self.inner.rewind_lock.clone().lock_owned().await;
+        let manager = self.clone();
+        let thread = thread_id.clone();
+        let item = before_item_id.to_owned();
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _rewind = lock;
+            let result = manager
+                .rewind_locked(&thread, &item, restore_files, &reply)
+                .await;
+            let _ = reply.send(result);
+        });
+        answer
+            .await
+            .map_err(|error| ManagerError::Internal(format!("rewind did not finish: {error}")))?
+    }
+
+    async fn rewind_locked(
+        &self,
+        thread_id: &ThreadId,
+        before_item_id: &str,
+        restore_files: bool,
+        reply: &tokio::sync::oneshot::Sender<Result<rein_protocol::RewoundPrompt, ManagerError>>,
+    ) -> Result<rein_protocol::RewoundPrompt, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
         record.check_move_open()?;
@@ -12240,6 +12266,10 @@ impl ThreadManager {
                     )));
                 }
             };
+            if reply.is_closed() {
+                crate::rewind::finish_restore(&prepared_restore);
+                return Err(ManagerError::Conflict("rewind cancelled".into()));
+            }
             // Finding the changes takes a while, and the files belong into this very
             // checkout. Nothing is written yet, so putting back is only forgetting.
             let target = crate::worktrees::create::restore::Target::of(&record.meta);
@@ -12280,6 +12310,8 @@ impl ThreadManager {
             restored_files = outcome.files + outcome.deleted > 0;
             left_alone = outcome.left_alone;
             prepared = Some(prepared_restore);
+        } else if reply.is_closed() {
+            return Err(ManagerError::Conflict("rewind cancelled".into()));
         }
 
         // The provider boundary is the last kept message the provider really
@@ -12318,11 +12350,12 @@ impl ThreadManager {
         record.meta.pending_rewind = Some(pending);
         // A suggestion predicted from the turns being cut is about a
         // conversation that no longer ends there (ADR-143).
-        record.suggested_prompt = None;
+        let old_suggestion = record.suggested_prompt.take();
         // A checkpoint still owed, or still being built, describes the cut
         // conversation (ADR-245).
+        let old_compaction = record.compaction.clone();
         record.compaction.rewound();
-        record.meta.instructions.checkpoint_owed = None;
+        let old_checkpoint = record.meta.instructions.checkpoint_owed.take();
         let now = self.now();
         let domain = vec![rein_core::ThreadEvent::Rewound {
             removed_turns: removed.len() as u32,
@@ -12346,6 +12379,9 @@ impl ThreadManager {
             record.meta.resume_id = old_resume;
             record.meta.agent_fingerprint = old_fingerprint;
             record.meta.context = old_context;
+            record.suggested_prompt = old_suggestion;
+            record.compaction = old_compaction;
+            record.meta.instructions.checkpoint_owed = old_checkpoint;
             record.state = old_state;
             if let Some(prepared) = &prepared
                 && let Err(rollback) = crate::rewind::abort_restore(prepared)
@@ -25994,11 +26030,12 @@ impl Inner {
                 };
                 if provider.turn_id.is_some() || provider.last_message_id.is_some() {
                     let mut record = handle.lock().await;
+                    let mut accepted = record.meta.clone();
                     // The boundary belongs to the session that recorded it. A
                     // fresh session's id can arrive just after its prompt was
                     // written, so adopt it here too: a later rewind must never
                     // pair this boundary with a different session.
-                    if record.meta.resume_id.is_none() {
+                    if accepted.resume_id.is_none() {
                         // An output-confirmed native fork never named a
                         // session: the copy is already in front of this live
                         // session, and the borrowed id was spent on purpose.
@@ -26009,10 +26046,9 @@ impl Inner {
                             record.handoff_satisfied_by == Some(generation)
                         });
                         if !satisfied {
-                            record.meta.resume_id = provider_session.clone();
+                            accepted.resume_id = provider_session.clone();
                         }
                     }
-                    let mut accepted = record.meta.clone();
                     accepted.provider_turns = crate::journal::ProviderTurns::Accepted(
                         turn_id.clone(),
                         crate::journal::ProviderTurnRecord {
@@ -26027,6 +26063,8 @@ impl Inner {
                             thread = %record.meta.thread_id,
                             "could not record the provider boundary of a prompt"
                         );
+                    } else {
+                        record.meta.resume_id = accepted.resume_id;
                     }
                 }
                 // The harness took the prompt: everything it reported during the
@@ -61325,6 +61363,33 @@ mod tests {
             .expect("thread")
             .summary;
         assert!(before.context_tokens.is_some(), "{before:?}");
+
+        // Disconnect exactly when the record is staged. Even if the
+        // append then fails, the next edit must see the original turn.
+        let pause = manager.pause_next_append();
+        let caller = {
+            let manager = manager.clone();
+            let thread = created.thread_id.clone();
+            let item = user_item_id(&b.turn_id);
+            tokio::spawn(async move { manager.rewind_thread(&thread, &item, false).await })
+        };
+        tokio::time::timeout(Duration::from_secs(10), pause.arrived())
+            .await
+            .unwrap();
+        manager.fail_next_append("refuse the staged cut");
+        caller.abort();
+        let _ = caller.await;
+        pause.release();
+        let still_live = manager.get_thread(&created.thread_id, 0).await.unwrap();
+        assert_eq!(still_live.summary.context_tokens, before.context_tokens);
+        assert!(
+            manager
+                .thread_meta(&created.thread_id)
+                .await
+                .unwrap()
+                .pending_rewind
+                .is_none()
+        );
 
         manager
             .rewind_thread(&created.thread_id, &user_item_id(&b.turn_id), false)
