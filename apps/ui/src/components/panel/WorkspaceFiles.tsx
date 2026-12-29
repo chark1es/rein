@@ -31,10 +31,19 @@ import {
 import { isHtmlPath } from "@/features/preview/htmlPreview";
 import type { FileEntry, FsListing, FsTurnChanges, HostId, ProtoError } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
+import { workspaceChanges } from "@/lib/client/fsChanges";
+import { retainWorkspaceWatch } from "@/lib/client/fsWatch";
 import { rankFilePaths, splitPath } from "@/lib/composerMenu";
 import { formatNumber } from "@/lib/i18n";
 import { fold } from "@/lib/palette";
-import { getClient, onConnectionReady, openInIde, useApp } from "@/lib/store/appStore";
+import {
+  frontMachine,
+  getClient,
+  onAppEvent,
+  onConnectionReady,
+  openInIde,
+  useApp,
+} from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
 type Row = { entry: FileEntry; depth: number };
@@ -63,6 +72,79 @@ function fileEntry(path: string): FileEntry {
     modified_at: null,
     git_status: null,
   };
+}
+
+/** Folder reads after files changed start at least this far apart. */
+export const TREE_REFRESH_MS = 300;
+/** Folders read at once. */
+const TREE_READS = 3;
+/** Workspaces whose tree is kept; the one used longest ago goes first. */
+const TREES_MAX = 6;
+
+/** A workspace's tree as it was last shown: its folders' rows and which are open. */
+type KeptTree = {
+  listings: Record<string, FsListing>;
+  expanded: Record<string, true>;
+  rootOpen: boolean;
+};
+
+/**
+ * The panel unmounts a tab that is not open, so the tree waits here for the
+ * next visit. It is shown at once and read again behind, since nobody watched
+ * the folder in between.
+ */
+const keptTrees = new Map<string, KeptTree>();
+
+function keepTree(key: string, tree: KeptTree): void {
+  keptTrees.delete(key);
+  keptTrees.set(key, tree);
+  const oldest = keptTrees.keys().next().value;
+  if (keptTrees.size > TREES_MAX && oldest !== undefined) keptTrees.delete(oldest);
+}
+
+/** Forgets every kept tree; tests share this module. */
+export function forgetKeptTrees(): void {
+  keptTrees.clear();
+}
+
+function sameListing(a: FsListing | undefined, b: FsListing): boolean {
+  return (
+    a !== undefined &&
+    a.truncated === b.truncated &&
+    a.entries.length === b.entries.length &&
+    a.entries.every((entry, index) => {
+      const other = b.entries[index];
+      // Size and time are not drawn, so a file that only grew is the same row.
+      return (
+        other !== undefined &&
+        entry.path === other.path &&
+        entry.kind === other.kind &&
+        entry.git_status === other.git_status
+      );
+    })
+  );
+}
+
+function parentOf(path: string): string {
+  return splitPath(path).directory.replace(/\/$/, "");
+}
+
+/**
+ * The read folder whose rows a change at `path` can alter, or null for none:
+ * its parent, or for something inside a folder that is new here, the nearest
+ * one above. Inside a listed folder nobody opened, there is nothing to alter.
+ */
+function folderChanged(path: string, listings: Record<string, FsListing>): string | null {
+  let child = path;
+  let folder = parentOf(path);
+  while (folder !== "" && !listings[folder]) {
+    child = folder;
+    folder = parentOf(folder);
+  }
+  const listing = listings[folder];
+  if (!listing) return null;
+  const known = child !== path && listing.entries.some((entry) => entry.path === child);
+  return known ? null : folder;
 }
 
 const CODE_EXTENSIONS = ["ts", "tsx", "js", "jsx", "rs", "py", "go", "css", "html", "json", "toml"];
@@ -229,20 +311,7 @@ export function WorkspaceFileRow({
   );
 }
 
-/**
- * The panel's Files tab (and the single file tree in Layout v2). It fetches
- * directories lazily and opens files in the IDE's project tabs.
- */
-export function WorkspaceFiles({
-  host,
-  workspace,
-  workspaceName,
-  agentChanges,
-  onOpenAgentChanges,
-  activePath = null,
-  agentChangesLabel = null,
-  onOpenPreview,
-}: {
+type WorkspaceFilesProps = {
   host: HostId;
   workspace: string;
   workspaceName: string;
@@ -254,20 +323,56 @@ export function WorkspaceFiles({
   activePath?: string | null;
   /** The IDE footer names the thread and agent instead of a bare count. */
   agentChangesLabel?: string | null;
-}) {
+};
+
+/** The last request to focus the filter that was answered, by any mount. */
+let filterFocused = 0;
+
+/**
+ * The panel's Files tab (and the single file tree in Layout v2). It fetches
+ * directories lazily, follows files that are made and deleted while it is on
+ * screen, and opens files in the IDE's project tabs.
+ */
+export function WorkspaceFiles(props: WorkspaceFilesProps) {
+  const machine = useApp(frontMachine);
+  const treeKey = JSON.stringify([machine, props.host, props.workspace]);
+  // Another workspace is another tree, never the last one's rows for a frame.
+  return <WorkspaceTree key={treeKey} treeKey={treeKey} {...props} />;
+}
+
+function WorkspaceTree({
+  treeKey,
+  host,
+  workspace,
+  workspaceName,
+  agentChanges,
+  onOpenAgentChanges,
+  activePath = null,
+  agentChangesLabel = null,
+  onOpenPreview,
+}: WorkspaceFilesProps & { treeKey: string }) {
   const { t } = useTranslation(["ide", "common"]);
   const focusNonce = useApp((state) => state.ui.focusFilesNonce);
-  const [listings, setListings] = useState<Record<string, FsListing>>({});
-  const [expanded, setExpanded] = useState<Record<string, true>>({});
-  const [rootOpen, setRootOpen] = useState(true);
-  const [loading, setLoading] = useState(true);
+  const [kept] = useState(() => keptTrees.get(treeKey));
+  const [listings, setListings] = useState<Record<string, FsListing>>(kept?.listings ?? {});
+  const [expanded, setExpanded] = useState<Record<string, true>>(kept?.expanded ?? {});
+  const [rootOpen, setRootOpen] = useState(kept?.rootOpen ?? true);
+  const [loading, setLoading] = useState(kept?.listings[""] === undefined);
   const [error, setError] = useState<ProtoError | null>(null);
   const [query, setQuery] = useState("");
   const [input, setInput] = useState<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (focusNonce > 0) input?.focus();
+    // A tree that mounts later (another tab or workspace) was not asked for.
+    if (!input || focusNonce === filterFocused) return;
+    filterFocused = focusNonce;
+    if (focusNonce > 0) input.focus();
   }, [focusNonce, input]);
+
+  useEffect(() => {
+    // A tree that never loaded is no tree to come back to.
+    if (listings[""]) keepTree(treeKey, { listings, expanded, rootOpen });
+  }, [treeKey, listings, expanded, rootOpen]);
 
   /** Bumped by a reconnect and by leaving the workspace: older answers are dropped. */
   const generation = useRef(0);
@@ -291,7 +396,11 @@ export function WorkspaceFiles({
           path,
         });
         if (started !== generation.current || response.type !== "fs_listing") return;
-        setListings((current) => ({ ...current, [path]: response.listing }));
+        setListings((current) =>
+          sameListing(current[path], response.listing)
+            ? current
+            : { ...current, [path]: response.listing },
+        );
         setError(null);
       } catch (cause) {
         if (started !== generation.current) return;
@@ -314,39 +423,84 @@ export function WorkspaceFiles({
   );
 
   useEffect(() => {
-    setListings({});
-    setExpanded({});
-    setLoading(true);
-    setError(null);
-    void load("");
-    // Files has a directory cache separate from the IDE's watched buffers.
-    // Open folders keep their rows until the new ones arrive; closed ones are
-    // forgotten, so opening one later fetches fresh rows.
-    const stop = onConnectionReady(() => {
-      const current = ++generation.current;
-      pending.current = new Set();
-      const open = expandedRef.current;
-      const paths = Object.keys(open);
-      setListings((previous) =>
-        Object.fromEntries(
-          Object.entries(previous).filter(([path]) => path === "" || open[path] === true),
-        ),
-      );
-      void load("", listingsRef.current[""] !== undefined);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    /** Folders to read in the next round. */
+    let changed = new Set<string>();
+    let reading = false;
+
+    // Folders keep their rows until the new ones arrive. A few at a time, and
+    // one round after another, so a build writing thousands of files costs a
+    // steady trickle.
+    const readChanged = async () => {
+      timer = null;
+      reading = true;
+      const current = generation.current;
+      const folders = [...changed];
+      changed = new Set();
       const refresh = async () => {
-        while (current === generation.current && paths.length) {
-          const path = paths.pop();
-          if (path !== undefined) await load(path, true);
+        while (current === generation.current && folders.length > 0) {
+          const folder = folders.shift();
+          // Only a workspace with nothing to show yet says that it failed.
+          if (folder !== undefined) {
+            await load(folder, folder !== "" || listingsRef.current[""] !== undefined);
+          }
         }
       };
-      for (let i = 0; i < 3; i++) void refresh();
-    });
-    return () => {
-      generation.current++;
+      await Promise.all(Array.from({ length: TREE_READS }, refresh));
+      if (current !== generation.current) return;
+      reading = false;
+      if (changed.size > 0) timer = setTimeout(readChanged, TREE_REFRESH_MS);
+    };
+    // Closed folders are forgotten, so opening one later fetches fresh rows.
+    const forget = (gone: (path: string) => boolean) => {
+      const closed = (path: string) =>
+        path !== "" && expandedRef.current[path] !== true && gone(path);
+      if (!Object.keys(listingsRef.current).some(closed)) return;
+      setListings((previous) =>
+        Object.fromEntries(Object.entries(previous).filter(([path]) => !closed(path))),
+      );
+    };
+    /** Everything on screen may be old: reads it again now. */
+    const readAll = () => {
+      if (timer) clearTimeout(timer);
+      // Answers on their way may be older than what happened.
+      generation.current += 1;
       pending.current = new Set();
+      changed = new Set(["", ...Object.keys(expandedRef.current)]);
+      forget(() => true);
+      void readChanged();
+    };
+
+    readAll();
+    const off = onAppEvent((envelope) => {
+      const seen = workspaceChanges(envelope.event, workspace);
+      if (!seen) return;
+      if (seen.rescan) {
+        for (const path of ["", ...Object.keys(expandedRef.current)]) changed.add(path);
+        forget(() => true);
+      }
+      const closed = new Set<string>();
+      for (const { path } of seen.changes) {
+        const folder = folderChanged(path, listingsRef.current);
+        if (folder === null) continue;
+        if (folder === "" || expandedRef.current[folder]) changed.add(folder);
+        else closed.add(folder);
+      }
+      if (closed.size > 0) forget((path) => closed.has(path));
+      if (changed.size > 0 && !timer && !reading) timer = setTimeout(readChanged, TREE_REFRESH_MS);
+    });
+    // Changes made while the connection was away are never sent.
+    const release = retainWorkspaceWatch(host, workspace, readAll);
+    const stop = onConnectionReady(readAll);
+    return () => {
+      generation.current += 1;
+      pending.current = new Set();
+      if (timer) clearTimeout(timer);
+      off();
+      release();
       stop();
     };
-  }, [load]);
+  }, [host, workspace, load]);
 
   // The tree asks for a folder's children only the first time it opens. One
   // whose rows were forgotten, or whose answer a reconnect dropped, is asked

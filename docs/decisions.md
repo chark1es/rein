@@ -22066,6 +22066,9 @@ That accident was also the only thing that kept the tab current.
    tab and the thread's change-set card. The key holds the etags the list named, but the daemon compares
    with the file as it is when it reads, so an entry is only something to show: the tab reads its files
    again behind it, and Revert never uses one.
+7. **The Files tab watches its workspace while it is on screen.** A change reads the open folder it is in,
+   300 ms apart at the least and three folders at a time; a closed folder is forgotten and read when it
+   opens. The last six workspaces' trees are kept in memory, shown at once and read again behind.
 
 ### Consequences
 
