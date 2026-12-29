@@ -1259,117 +1259,125 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
     }
     let start = commit_target(workspace, &CommitBudget::start())?;
     let branch = start.branch.as_deref().and_then(git::branch_of_ref);
-    let (staged, staged_renames, unstaged, untracked) = std::thread::scope(|scope| {
-        // Just one parallel read. Keep private index and worktree work on
-        // this thread, and keep the spawned read independent of that index.
+    // Keep the checkout reads in one worker and the smaller ref and
+    // configuration reads on this thread. The latter share the request's
+    // memo with the subsequent forge lookup.
+    let status = std::thread::scope(|scope| {
         #[cfg(test)]
         let program = git::GIT_PROGRAM.with(|p| p.borrow().clone());
-        let untracked = scope.spawn(move || {
-            #[cfg(test)]
-            git::GIT_PROGRAM.with(|p| *p.borrow_mut() = program);
-            git_bytes(
-                workspace,
-                &["ls-files", "--others", "--exclude-standard", "-z"],
-                STATUS_TIMEOUT,
-            )
-            .map(nul_paths)
-        });
-        let staged = git_bytes(
-            workspace,
-            &["diff", "--cached", "--relative", "--name-status", "-z"],
-            STATUS_TIMEOUT,
-        )?;
-        let staged_renames = name_status_renames(&staged);
-        let staged = name_status_paths(staged);
-        // Plumbing through a refreshed private index: porcelain `git diff` saves
-        // its stat refresh under `index.lock` even with optional locks off, and
-        // an agent's `git add` or `commit` then fails on that lock (ADR-207).
-        // Plumbing ignores the `diff.renames` and `diff.ignoreSubmodules` that
-        // porcelain applies by itself, so they are passed along.
-        let read_index = git::refreshed_index(workspace, STATUS_TIMEOUT);
-        let unstaged = match &read_index {
-            Some(index) => {
-                let mut args = vec!["diff-files", "--relative", "--raw", "-z"];
-                args.extend(index.rename_args());
-                args.extend(index.worktree_args());
-                let raw =
-                    git::run_bytes_with_index(workspace, index.path(), &args, index.remaining())
+        let files = std::thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                #[cfg(test)]
+                git::GIT_PROGRAM.with(|p| *p.borrow_mut() = program);
+                let staged = git_bytes(
+                    workspace,
+                    &["diff", "--cached", "--relative", "--name-status", "-z"],
+                    STATUS_TIMEOUT,
+                )?;
+                let staged_renames = name_status_renames(&staged);
+                let staged = name_status_paths(staged);
+                // Plumbing through a refreshed private index: porcelain `git diff` saves
+                // its stat refresh under `index.lock` even with optional locks off, and
+                // an agent's `git add` or `commit` then fails on that lock (ADR-207).
+                // Plumbing ignores the `diff.renames` and `diff.ignoreSubmodules` that
+                // porcelain applies by itself, so they are passed along.
+                let read_index = git::refreshed_index(workspace, STATUS_TIMEOUT);
+                let unstaged = match &read_index {
+                    Some(index) => {
+                        let mut args = vec!["diff-files", "--relative", "--raw", "-z"];
+                        args.extend(index.rename_args());
+                        args.extend(index.worktree_args());
+                        let raw = git::run_bytes_with_index(
+                            workspace,
+                            index.path(),
+                            &args,
+                            index.remaining(),
+                        )
                         .map_err(GitActionError::Git)?;
-                git::content_changes(workspace, index, &raw)
-                    .into_iter()
-                    .filter_map(|record| utf8_path(&record.path))
-                    .collect()
-            }
-            None => name_status_paths(git_bytes(
-                workspace,
-                &["diff", "--relative", "--name-status", "-z"],
-                STATUS_TIMEOUT,
-            )?),
-        };
-        drop(read_index);
-        let untracked = untracked
-            .join()
-            .map_err(|_| GitActionError::Local("untracked file read stopped".into()))??;
-        Ok::<_, GitActionError>((staged, staged_renames, unstaged, untracked))
-    })?;
-    let upstream_name = |form: &[&str]| {
-        let mut args = vec!["rev-parse"];
-        args.extend(form);
-        args.push("@{upstream}");
-        git_opt(workspace, &args, STATUS_TIMEOUT)
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-    };
-    let upstream = upstream_name(&["--abbrev-ref", "--symbolic-full-name"]);
-    let (ahead, behind) = match &upstream {
-        Some(_) => {
-            let known = upstream_name(&["--symbolic-full-name"]).map_or_else(
-                || "@{upstream}".to_owned(),
-                |full| last_seen(workspace, full),
-            );
-            ahead_behind(workspace, &known).unwrap_or((0, 0))
-        }
-        None => (0, 0),
-    };
+                        git::content_changes(workspace, index, &raw)
+                            .into_iter()
+                            .filter_map(|record| utf8_path(&record.path))
+                            .collect()
+                    }
+                    None => name_status_paths(git_bytes(
+                        workspace,
+                        &["diff", "--relative", "--name-status", "-z"],
+                        STATUS_TIMEOUT,
+                    )?),
+                };
+                drop(read_index);
 
-    let operation = operation_in_progress(workspace, STATUS_TIMEOUT);
-    let default_branch = default_branch(workspace);
-    let remotes =
-        git_opt(workspace, &["remote"], STATUS_TIMEOUT).map(|names| parse_remotes(&names));
-    let remote_count = remotes
-        .as_ref()
-        .map(|names| u32::try_from(names.len()).unwrap_or(u32::MAX));
-    let push_target = branch.as_deref().and_then(|branch| {
-        let names = remotes.as_ref().filter(|names| !names.is_empty())?;
-        let config = push_config(workspace, branch)?;
-        let remote = choose_remote(names, branch, config).ok()?;
-        push_target_on(workspace, branch, remote)
-    });
+                let untracked = nul_paths(git_bytes(
+                    workspace,
+                    &["ls-files", "--others", "--exclude-standard", "-z"],
+                    STATUS_TIMEOUT,
+                )?);
+                Ok::<_, GitActionError>((staged, staged_renames, unstaged, untracked))
+            })
+            .map_err(|error| GitActionError::Local(error.to_string()))?;
+        let upstream_name = |form: &[&str]| {
+            let mut args = vec!["rev-parse"];
+            args.extend(form);
+            args.push("@{upstream}");
+            git_opt(workspace, &args, STATUS_TIMEOUT)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let upstream = upstream_name(&["--abbrev-ref", "--symbolic-full-name"]);
+        let (ahead, behind) = match &upstream {
+            Some(_) => {
+                let known = upstream_name(&["--symbolic-full-name"]).map_or_else(
+                    || "@{upstream}".to_owned(),
+                    |full| last_seen(workspace, full),
+                );
+                ahead_behind(workspace, &known).unwrap_or((0, 0))
+            }
+            None => (0, 0),
+        };
+
+        let operation = operation_in_progress(workspace, STATUS_TIMEOUT);
+        let default_branch = default_branch(workspace);
+        let remotes =
+            git_opt(workspace, &["remote"], STATUS_TIMEOUT).map(|names| parse_remotes(&names));
+        let remote_count = remotes
+            .as_ref()
+            .map(|names| u32::try_from(names.len()).unwrap_or(u32::MAX));
+        let push_target = branch.as_deref().and_then(|branch| {
+            let names = remotes.as_ref().filter(|names| !names.is_empty())?;
+            let config = push_config(workspace, branch)?;
+            let remote = choose_remote(names, branch, config).ok()?;
+            push_target_on(workspace, branch, remote)
+        });
+        let (staged, staged_renames, unstaged, untracked) = files
+            .join()
+            .map_err(|_| GitActionError::Local("worktree read stopped".into()))??;
+        Ok::<_, GitActionError>(GitThreadStatus {
+            branch,
+            upstream,
+            ahead,
+            behind,
+            staged: GitChangeSet::new(staged),
+            unstaged: GitChangeSet::new(unstaged),
+            untracked: GitChangeSet::new(untracked),
+            operation,
+            push_target,
+            remote_count,
+            default_branch,
+            staged_renames,
+            can_pull: true,
+            // These need the thread, and the settings (see [`status_for`]).
+            suggested_branch: None,
+            missing_worktree: None,
+            setup_held: false,
+        })
+    })?;
     if commit_target(workspace, &CommitBudget::start())? != start {
         return Err(GitActionError::Conflict(
             "HEAD changed while reading git status. Refresh and try again.".into(),
         ));
     }
 
-    Ok(GitThreadStatus {
-        branch,
-        upstream,
-        ahead,
-        behind,
-        staged: GitChangeSet::new(staged),
-        unstaged: GitChangeSet::new(unstaged),
-        untracked: GitChangeSet::new(untracked),
-        operation,
-        push_target,
-        remote_count,
-        default_branch,
-        staged_renames,
-        can_pull: true,
-        // These need the thread, and the settings (see [`status_for`]).
-        suggested_branch: None,
-        missing_worktree: None,
-        setup_held: false,
-    })
+    Ok(status)
 }
 
 /// Where a push of `branch` goes, resolved the way the push resolves it.
@@ -2898,7 +2906,8 @@ fn push_command_args(branch: &str, remote: &str) -> Vec<String> {
     ]
 }
 
-/// Pushes the current branch, blocking.
+/// Check the operation markers without a file scan. Unlike a best-effort
+/// status label, an unreadable marker must stop the action.
 fn network_guard(workspace: &Path, action: &str) -> Result<(), GitActionError> {
     let mut args = vec!["rev-parse", "--is-inside-work-tree"];
     for name in [
@@ -2958,6 +2967,7 @@ fn network_guard(workspace: &Path, action: &str) -> Result<(), GitActionError> {
     )))
 }
 
+/// Pushes the current branch, blocking.
 pub(crate) fn push_blocking(
     workspace: &Path,
     set_upstream: bool,

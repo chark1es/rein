@@ -3641,6 +3641,12 @@ fn a_stopped_revert_is_refused_and_a_prepared_one_commits() {
     repo.git(&["commit", "-am", "Third"]);
 
     assert!(!repo.try_git(&["revert", "HEAD~1"]).status.success());
+    assert!(
+        network_guard(repo.path(), "pushing")
+            .unwrap_err()
+            .to_string()
+            .contains("a revert is in progress")
+    );
     let error = commit_blocking(repo.path(), "Revert", true, None).expect_err("reverting");
     assert!(
         error.to_string().contains("a revert is in progress"),
@@ -3649,6 +3655,7 @@ fn a_stopped_revert_is_refused_and_a_prepared_one_commits() {
     repo.git(&["revert", "--abort"]);
 
     repo.git(&["revert", "--no-commit", "HEAD"]);
+    network_guard(repo.path(), "pushing").expect("prepared revert");
     commit_blocking(repo.path(), "Take it back", true, None).expect("commit");
     assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "second");
 }
