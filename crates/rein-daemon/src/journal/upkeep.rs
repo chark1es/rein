@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
 use chrono::{DateTime, Utc};
+use futures::TryStreamExt;
 use rein_core::{FOLD_VERSION, StoreSpace, ThreadEvent, ThreadState};
 use rein_protocol::{Event, Item, MessageRole, ThreadId, TurnId};
 use sqlx::Row;
@@ -242,7 +243,9 @@ pub(crate) async fn restore_states(
             tails.push((id.as_str(), through));
             folds.push((id, Some(state)));
         }
-        let rows = sqlx::query(
+        // A missing snapshot can put an entire old log in this batch.
+        // Fold rows as they arrive instead of retaining 64 logs together.
+        let mut rows = sqlx::query(
             "SELECT ids.key AS slot, e.event_json FROM json_each(?) AS ids
                CROSS JOIN thread_events AS e
               WHERE e.thread_id = json_extract(ids.value, '$[0]')
@@ -250,9 +253,8 @@ pub(crate) async fn restore_states(
               ORDER BY ids.key, e.seq",
         )
         .bind(serde_json::to_string(&tails)?)
-        .fetch_all(reader)
-        .await?;
-        for row in rows {
+        .fetch(reader);
+        while let Some(row) = rows.try_next().await? {
             let (_, fold) = &mut folds[row.try_get::<i64, _>("slot")? as usize];
             if let Some(state) = fold.take()
                 && let Ok(json) = row.try_get::<&str, _>("event_json")
