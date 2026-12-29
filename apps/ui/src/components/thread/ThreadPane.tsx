@@ -154,8 +154,11 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   const lastSyncAt = useApp((state) => state.lastSyncAt);
   const terminalOpen = useApp((state) => state.ui.layout.terminalOpen);
   const isPhone = useIsPhone();
-  // Mount on first open, then keep the panel (and its PTYs) alive while hidden.
-  const [terminalMounted, setTerminalMounted] = useState(terminalOpen);
+  // The thread the terminal was opened for. The panel mounts on first open and
+  // stays while hidden, so its screen is kept, but only for that thread: the
+  // pane outlives a switch, and a hidden panel for each thread visited would
+  // start a shell nobody asked for (ADR-295).
+  const [terminalFor, setTerminalFor] = useState(terminalOpen ? threadId : null);
   const [phonePanel, setPhonePanel] = useState<"changes" | "subagents" | "preview" | null>(null);
   /** The approval the phone's sheet was opened for: it never turns into the next one. */
   const [reviewing, setReviewing] = useState<string | null>(null);
@@ -180,8 +183,8 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   // The shortcut and the palette open the terminal through the store, not
   // the header button, so mount on any open.
   useEffect(() => {
-    if (terminalOpen) setTerminalMounted(true);
-  }, [terminalOpen]);
+    setTerminalFor((now) => (terminalOpen || now === threadId ? threadId : null));
+  }, [terminalOpen, threadId]);
 
   useEffect(() => {
     ensureThread(threadId);
@@ -593,7 +596,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
         </div>
       ) : null}
 
-      {terminalMounted ? (
+      {terminalOpen || terminalFor === threadId ? (
         <TerminalPanel
           key={threadId}
           threadId={threadId}
