@@ -53,12 +53,13 @@ app starts, even when rein was opened from the Dock, Finder or a launcher. The s
 entries come first (unless your `PATH` already has them all, as in a terminal with a virtualenv)
 and nothing already set is replaced. On macOS every app gets a default SSH agent socket from the
 system; an agent your shell sets up (1Password, Secretive) takes its place. Whatever your profile
-prints (a banner, a terminal title) and options such as `set -e` don't get in the way. The first
-start waits up to about five seconds for a slow shell. A slower one, usual right after a boot, gets
-another 20 seconds in the background; meanwhile the daemon starts with what the shell said last
-time, which the app keeps in `login-env` in its data folder, readable by you only. If the late
-answer has another `PATH` and nothing is running (no turn, no install, no open terminal), the daemon
-starts again once with it. A launchd
+prints (a banner, a terminal title) and options such as `set -e` don't get in the way. The app keeps
+the last answer in `login-env` in its data folder, readable by you only. When the shell is the
+same, rein starts with that answer and refreshes it in the background (up to 20 seconds).
+Without one it waits up to about five seconds, then retries a slow shell in the background.
+AppImage mount paths are left out of the saved answer. If the refresh changes what the daemon
+would get and the daemon is ready and idle (no turn, install or open terminal), it starts again
+once with the new environment. Otherwise the next start uses it. A launchd
 service (`reind service install`) reads the shell at start too, and waits for the second try. Set
 `REIN_NO_SHELL_ENV=1` to turn it off.
 

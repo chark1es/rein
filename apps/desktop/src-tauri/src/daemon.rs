@@ -45,14 +45,8 @@ const START_POLL_STEPS_MS: [u64; 4] = [15, 30, 50, 100];
 /// again: a quit or a logout that is ending the daemon first gets to say so.
 const RESTART_DELAY: Duration = Duration::from_millis(500);
 
-/// How long a sidecar start waits for the login shell's environment: the
-/// read's own deadline and a little more, so a slow rc file (oh-my-zsh, nvm,
-/// a cold login) is waited for rather than leaving this daemon without
-/// `PATH`, CA or locale for its whole life. The read starts at bootstrap, so
-/// only a shell slower than the takeover checks adds to the first start; a
-/// later start (a restart) has the result at once. A shell slower than that
-/// goes on in the background, and this start uses what it said the last time
-/// ([`LoginEnv`]).
+/// Only a start without a saved answer waits for the shell's first try.
+/// Allow its own deadline plus a little time to finish the read.
 const LOGIN_ENV_WAIT: Duration =
     rein_shell_env::DEFAULT_TIMEOUT.saturating_add(Duration::from_millis(500));
 
@@ -137,30 +131,45 @@ const LOGIN_ENV_FILE: &str = "login-env";
 /// The person's login-shell environment, read once in the background
 /// (`rein_shell_env`), for the sidecar and so for every agent it runs.
 ///
-/// A shell that needs longer than the first try (a cold disk after a boot) is
-/// asked once more with more time. The daemon does not wait for that: it
-/// starts with what the shell said the last time, and starts again once with
-/// the new answer when that has another `PATH` and nothing runs yet (ADR-261).
+/// A matching saved answer lets the daemon start while the shell refreshes
+/// it. Otherwise only the retry after a timeout runs in the background.
 #[derive(Default)]
 struct LoginEnv {
     started: AtomicBool,
-    /// Finished once the shell answered or gave up; empty when it gave
-    /// nothing. Finished again when the second try answers.
+    /// Finished with the first answer and updated when the refresh arrives.
     vars: rein_shell_env::Pending,
 }
 
-/// What one login shell session came to.
 #[derive(Debug, PartialEq, Eq)]
 struct LateAnswer {
     vars: Vec<(String, String)>,
-    /// The `PATH` differs from what the daemon was started with.
-    new_path: bool,
+    /// Compare the effective overrides, including CA files and agent sockets.
+    changed: bool,
 }
 
-/// Asks the login shell through `ask`, first within the usual deadline, and
-/// once more with a longer one when it was too slow. `first` gets the
-/// environment to start with (merged over this process's); the result is the
-/// second try's answer, if there was one.
+/// AppImage mount points are private to one run. Clean older saved answers
+/// too, before merging with this launch's environment.
+fn strip_mounts(vars: &mut Vec<(String, String)>, appdir: Option<&std::path::Path>) {
+    vars.retain_mut(|(name, value)| {
+        if name != "PATH" {
+            return true;
+        }
+        *value = value
+            .split(':')
+            .filter(|entry| {
+                !entry.is_empty()
+                    && !entry.starts_with("/tmp/.mount_")
+                    && !appdir.is_some_and(|dir| {
+                        dir.is_absolute() && std::path::Path::new(entry).starts_with(dir)
+                    })
+            })
+            .collect::<Vec<_>>()
+            .join(":");
+        !value.is_empty()
+    });
+}
+
+/// Publish the first usable environment before doing any background work.
 fn read_login_env(
     file: Option<&std::path::Path>,
     shell: Option<&std::path::Path>,
@@ -170,63 +179,72 @@ fn read_login_env(
     use rein_shell_env::{CaptureError, DEFAULT_TIMEOUT, RETRY_TIMEOUT};
 
     let kept = file.zip(shell);
-    let keep = |captured: &[(String, String)]| {
+    let clean = |mut vars: Vec<(String, String)>| {
+        if cfg!(target_os = "linux") {
+            let appdir = std::env::var_os("APPDIR").map(std::path::PathBuf::from);
+            strip_mounts(&mut vars, appdir.as_deref());
+        }
+        vars
+    };
+    let capture = |timeout| {
+        let captured = clean(ask(timeout)?);
         if let Some((file, shell)) = kept
-            && let Err(error) = rein_shell_env::save(file, shell, captured)
+            && let Err(error) = rein_shell_env::save(file, shell, &captured)
         {
             diagnostics::warn(&format!(
                 "could not keep the login shell's environment: {error}"
             ));
         }
+        Ok::<_, CaptureError>(captured)
     };
-    let error = match ask(DEFAULT_TIMEOUT) {
-        Ok(captured) => {
-            keep(&captured);
-            let vars = rein_shell_env::over_own_environment(&captured);
-            log_login_env("login shell environment for reind", &vars);
-            first(vars);
-            return None;
-        }
-        Err(error) => error,
+    let has_path = |vars: &[(String, String)]| {
+        vars.iter()
+            .any(|(name, value)| name == "PATH" && !value.is_empty())
     };
-    if !matches!(error, CaptureError::TimedOut) {
-        diagnostics::info(&format!(
-            "reind runs without the login shell's environment: {error}"
-        ));
-        first(Vec::new());
-        return None;
-    }
     let saved = kept
         .and_then(|(file, shell)| rein_shell_env::load(file, shell))
-        .unwrap_or_default();
-    let used = rein_shell_env::over_own_environment(&saved);
-    log_login_env(
-        "the login shell is slow; reind starts with its last answer",
-        &used,
-    );
-    let path = |vars: &[(String, String)]| {
-        vars.iter()
-            .find(|(name, _)| name == "PATH")
-            .map(|(_, value)| value.clone())
-    };
-    let used_path = path(&used);
-    first(used);
-    match ask(RETRY_TIMEOUT) {
-        Ok(captured) => {
-            keep(&captured);
-            let vars = rein_shell_env::over_own_environment(&captured);
-            // A shell that named nothing is no better than the last answer.
-            if captured.is_empty() {
+        .map(clean)
+        .filter(|vars| has_path(vars));
+    let used = if let Some(saved) = &saved {
+        let vars = rein_shell_env::over_own_environment(saved);
+        log_login_env("saved login shell environment for reind", &vars);
+        vars
+    } else {
+        match capture(DEFAULT_TIMEOUT) {
+            Ok(captured) => {
+                let vars = rein_shell_env::over_own_environment(&captured);
+                log_login_env("login shell environment for reind", &vars);
+                first(vars);
                 return None;
             }
-            log_login_env("the login shell answered late", &vars);
+            Err(CaptureError::TimedOut) => Vec::new(),
+            Err(error) => {
+                diagnostics::info(&format!(
+                    "reind runs without the login shell's environment: {error}"
+                ));
+                first(Vec::new());
+                return None;
+            }
+        }
+    };
+    first(used.clone());
+    match capture(RETRY_TIMEOUT) {
+        Ok(captured) => {
+            // Like save(), never replace a good answer with a partial one.
+            if captured.is_empty() || (saved.is_some() && !has_path(&captured)) {
+                return None;
+            }
+            let vars = rein_shell_env::over_own_environment(&captured);
+            log_login_env("refreshed login shell environment for reind", &vars);
             Some(LateAnswer {
-                new_path: path(&vars) != used_path,
+                changed: vars != used,
                 vars,
             })
         }
         Err(error) => {
-            diagnostics::warn(&format!("the login shell did not answer again: {error}"));
+            diagnostics::warn(&format!(
+                "could not refresh the login shell environment: {error}"
+            ));
             None
         }
     }
@@ -252,7 +270,9 @@ impl LoginEnv {
         if self.started.swap(true, Ordering::SeqCst) {
             return;
         }
-        if cfg!(windows) {
+        if cfg!(windows)
+            || std::env::var_os(rein_shell_env::OPT_OUT).is_some_and(|value| !value.is_empty())
+        {
             self.vars.finish(Vec::new());
             return;
         }
@@ -275,7 +295,7 @@ impl LoginEnv {
                 if let Some(late) = late {
                     // Every later start uses it, whatever happens now.
                     this.vars.finish(late.vars);
-                    if late.new_path {
+                    if late.changed {
                         restart_with_login_env(&app);
                     }
                 }
@@ -2008,7 +2028,7 @@ mod tests {
         let (first, late, asked) = login_session(&file, vec![Err(TimedOut), Ok("/rein-test/one")]);
         assert!(first.is_empty());
         let late = late.expect("the second try answered");
-        assert!(late.new_path);
+        assert!(late.changed);
         assert!(path_of(&late.vars).contains("/rein-test/one"));
         assert_eq!(
             asked,
@@ -2018,28 +2038,79 @@ mod tests {
             ]
         );
 
-        // The next slow launch starts with that, and nothing changes later.
-        let (first, late, _) = login_session(&file, vec![Err(TimedOut), Ok("/rein-test/one")]);
+        // A saved answer skips the short query, even when the refresh fails.
+        let (first, late, asked) = login_session(&file, vec![Err(TimedOut)]);
         assert!(path_of(&first).contains("/rein-test/one"));
-        assert!(!late.expect("answered").new_path);
-
-        // One that never answers keeps what was kept.
-        let (first, late, _) = login_session(&file, vec![Err(TimedOut), Err(TimedOut)]);
-        assert!(path_of(&first).contains("/rein-test/one"));
+        assert_eq!(asked, [rein_shell_env::RETRY_TIMEOUT]);
         assert_eq!(late, None);
+        let (_, late, _) = login_session(&file, vec![Ok("/rein-test/one")]);
+        assert!(!late.expect("answered").changed);
 
-        // One in time is used at once and kept.
-        let (first, late, asked) = login_session(&file, vec![Ok("/rein-test/two")]);
-        assert!(path_of(&first).contains("/rein-test/two"));
-        assert_eq!((late, asked.len()), (None, 1));
-        let (first, _, _) = login_session(&file, vec![Err(TimedOut), Err(TimedOut)]);
+        // The callback has actually run before the first shell query.
+        let published = std::cell::Cell::new(false);
+        let late = read_login_env(
+            Some(&file),
+            Some(std::path::Path::new("/bin/zsh")),
+            |timeout| {
+                assert!(published.get());
+                assert_eq!(timeout, rein_shell_env::RETRY_TIMEOUT);
+                Ok(vec![("PATH".into(), "/rein-test/two".into())])
+            },
+            |vars| {
+                assert!(path_of(&vars).contains("/rein-test/one"));
+                published.set(true);
+            },
+        );
+        assert!(late.expect("new path").changed);
+        let (first, _, _) = login_session(&file, vec![Err(TimedOut)]);
         assert!(path_of(&first).contains("/rein-test/two"));
 
-        // A shell that cannot run at all is not asked twice.
+        // A partial refresh must not restart the daemon without its PATH.
+        let partial = read_login_env(
+            Some(&file),
+            Some(std::path::Path::new("/bin/zsh")),
+            |_| Ok(vec![("LANG".into(), "C".into())]),
+            |vars| assert!(path_of(&vars).contains("/rein-test/two")),
+        );
+        assert_eq!(partial, None);
+
+        // A different shell waits for its own answer.
+        let bash = std::path::Path::new("/bin/bash");
+        rein_shell_env::save(&file, bash, &[("PATH".into(), "/other".into())]).unwrap();
         let broken = Err(Io(std::io::Error::other("no such shell")));
         let (first, late, asked) = login_session(&file, vec![broken]);
         assert!(first.is_empty());
+        assert_eq!(asked, [rein_shell_env::DEFAULT_TIMEOUT]);
+        assert_eq!(late, None);
+        let (first, late, asked) = login_session(&file, vec![Ok("/rein-test/three")]);
+        assert!(path_of(&first).contains("/rein-test/three"));
         assert_eq!((late, asked.len()), (None, 1));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_paths_do_not_survive_a_launch() {
+        let mut vars = vec![(
+            "PATH".into(),
+            "/tmp/.mount_old/usr/bin:/run/app:/run/app/bin:/run/apple:/usr/bin".into(),
+        )];
+        strip_mounts(&mut vars, Some(std::path::Path::new("/run/app")));
+        assert_eq!(path_of(&vars), "/run/apple:/usr/bin");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_paths_are_removed_from_both_old_and_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("login-env");
+        let shell = std::path::Path::new("/bin/zsh");
+        let old = "/tmp/.mount_old/bin:/rein-test/one";
+        rein_shell_env::save(&file, shell, &[("PATH".into(), old.into())]).unwrap();
+        let (first, late, _) = login_session(&file, vec![Ok("/tmp/.mount_new/bin:/rein-test/one")]);
+        assert!(!path_of(&first).contains("/tmp/.mount_old"));
+        assert!(!late.unwrap().changed);
+        let saved = rein_shell_env::load(&file, shell).unwrap();
+        assert_eq!(path_of(&saved), "/rein-test/one");
     }
 
     #[test]
