@@ -62,6 +62,22 @@ describe("rangeSelection", () => {
     expect(keys(twice)).toEqual(["b", "c", "d", "e"]);
   });
 
+  it("takes back what a Shift-click too far added, and nothing else", () => {
+    const picked = toggleSelection(toggleSelection(NO_SELECTION, "e"), "b");
+    const tooFar = rangeSelection(picked, "d", order);
+    expect(keys(tooFar)).toEqual(["b", "c", "d", "e"]);
+    expect(keys(rangeSelection(tooFar, "c", order))).toEqual(["b", "c", "e"]);
+    // To the other side of the anchor: none of the first range is left.
+    expect(keys(rangeSelection(tooFar, "a", order))).toEqual(["a", "b", "e"]);
+  });
+
+  it("keeps an earlier range once another row became the anchor", () => {
+    const first = rangeSelection(toggleSelection(NO_SELECTION, "a"), "b", order);
+    const second = rangeSelection(toggleSelection(first, "d"), "e", order);
+    expect(keys(second)).toEqual(["a", "b", "d", "e"]);
+    expect(keys(rangeSelection(second, "d", order))).toEqual(["a", "b", "d"]);
+  });
+
   it("starts from the open thread when nothing is picked", () => {
     expect(keys(rangeSelection(NO_SELECTION, "c", order, "a"))).toEqual(["a", "b", "c"]);
   });

@@ -25,6 +25,11 @@ export type ThreadSelection = {
   readonly keys: ReadonlySet<string>;
   readonly anchor: string | null;
   readonly mode: boolean;
+  /**
+   * The rows the last Shift-click from this anchor added, so the next one can
+   * take back those outside its own range.
+   */
+  readonly range?: ReadonlySet<string>;
 };
 
 export const NO_SELECTION: ThreadSelection = { keys: new Set(), anchor: null, mode: false };
@@ -53,13 +58,17 @@ export function toggleSelection(
   } else {
     next.add(key);
   }
-  const keptAnchor = selection.anchor === key ? null : selection.anchor;
-  return { keys: next, anchor: next.has(key) ? key : keptAnchor, mode: selection.mode };
+  const { mode, range } = selection;
+  if (next.has(key)) return { keys: next, anchor: key, mode };
+  if (selection.anchor === key) return { keys: next, anchor: null, mode };
+  return { keys: next, anchor: selection.anchor, mode, ...(range ? { range } : {}) };
 }
 
 /**
  * Shift-click: adds every row from the anchor to `key`, in the order the
- * list shows them. With nothing picked the open thread is the anchor; with
+ * list shows them. A second one from the same anchor replaces the first, so
+ * clicking one row too far is put right by clicking the right one; rows picked
+ * on their own stay. With nothing picked the open thread is the anchor; with
  * no anchor at all, or one the list no longer shows, only `key` is added and
  * becomes the anchor (T3's `rangeSelectTo`).
  */
@@ -77,11 +86,14 @@ export function rangeSelection(
     next.add(key);
     return { keys: next, anchor: key, mode: selection.mode };
   }
-  for (let index = Math.min(from, to); index <= Math.max(from, to); index += 1) {
-    const row = order[index];
-    if (row !== undefined) next.add(row);
+  for (const row of selection.range ?? []) next.delete(row);
+  const range = new Set<string>();
+  for (const row of order.slice(Math.min(from, to), Math.max(from, to) + 1)) {
+    if (next.has(row)) continue;
+    next.add(row);
+    range.add(row);
   }
-  return { keys: next, anchor, mode: selection.mode };
+  return { keys: next, anchor, mode: selection.mode, range };
 }
 
 /** The phone's Select mode, started from one row's menu with that row picked. */
@@ -105,8 +117,11 @@ export function pruneSelection(
     else changed = true;
   }
   if (!changed) return selection;
-  const anchor = selection.anchor !== null && next.has(selection.anchor) ? selection.anchor : null;
-  return { keys: next, anchor, mode: selection.mode };
+  const { mode, range } = selection;
+  if (selection.anchor === null || !next.has(selection.anchor)) {
+    return { keys: next, anchor: null, mode };
+  }
+  return { keys: next, anchor: selection.anchor, mode, ...(range ? { range } : {}) };
 }
 
 /** The ids picked, in the order the list shows them; picked rows it does not show come last. */
