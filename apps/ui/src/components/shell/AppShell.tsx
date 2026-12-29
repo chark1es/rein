@@ -36,6 +36,7 @@ import {
   preloadPanes,
   RightPanel,
   SettingsPage,
+  savesData,
   ThreadExtrasDialogs,
   ThreadPane,
   UsagePage,
@@ -68,6 +69,7 @@ import { ensureWorkflowEvents } from "@/features/workflows/store";
 import { WslFallbackNotice } from "@/features/wsl/WslFallbackNotice";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
+import { keepFocus } from "@/lib/focus";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
@@ -204,6 +206,8 @@ export function AppShell() {
   useUnreadTabTitle();
   // A fresh desktop install opens the Welcome page once (ADR-116).
   useFirstRunWelcome();
+  // A button that goes busy or away never drops the keyboard's place (ADR-299).
+  useEffect(() => keepFocus(), []);
   return (
     <>
       <ShellLayout />
@@ -271,12 +275,28 @@ function ShellLayout() {
       preloadDialogs.addProject();
       preloadDialogs.phonePanel();
     };
+    // Then the two panels one key away on the desktop: larger, so they wait for
+    // a second quiet moment, and a phone or a data saver loads them on demand.
+    const warmPanels = () => {
+      void preloadPanes.rightPanel().catch(() => undefined);
+      void preloadPanes.terminal().catch(() => undefined);
+    };
     const idle = window.requestIdleCallback;
+    const panels = !isPhone && !savesData();
     if (typeof idle === "function") {
-      const handle = idle(warm, { timeout: 2_000 });
+      let handle = idle(
+        () => {
+          warm();
+          if (panels) handle = idle(warmPanels, { timeout: 5_000 });
+        },
+        { timeout: 2_000 },
+      );
       return () => window.cancelIdleCallback?.(handle);
     }
-    const timer = window.setTimeout(warm, 800);
+    let timer = window.setTimeout(() => {
+      warm();
+      if (panels) timer = window.setTimeout(warmPanels, 1_500);
+    }, 800);
     return () => window.clearTimeout(timer);
   }, [isPhone]);
   const isThread = route.kind === "thread";
