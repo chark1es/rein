@@ -346,6 +346,31 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
     }
   });
 
+  it("goes on saving a computer after another one was removed", async () => {
+    await vi.waitFor(async () =>
+      expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
+    );
+    const { forgetSavedTarget } = await import("./cache/instance");
+    await forgetSavedTarget("machine:m_elsewhere");
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      upsert("laptop", 6, thread("t_2", "host_laptop", "Still saved"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.waitFor(async () =>
+        expect(await savedTitles("jrn_laptop")).toEqual(["Still saved"]),
+      );
+
+      // Its own removal stops its saves, for good.
+      await forgetSavedTarget("machine:m_laptop");
+      upsert("laptop", 7, thread("t_2", "host_laptop", "Removed"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      await flush();
+      expect(await savedTitles("jrn_laptop")).toBeNull();
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
   it("shows the saved lists of computers kept together in one go (ADR-297)", async () => {
     for (const id of ["one", "two"]) {
       await cache.saveHost(`machine:m_${id}`, {

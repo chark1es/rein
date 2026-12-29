@@ -104,7 +104,8 @@ describe("images go with the saved threads they belong to", () => {
     replaceSavedImages(new ImageCache(memoryBackend(), LIMITS));
     for (const id of ["a", "b"]) {
       await threads.saveHost(`machine:m_${id}`, { ...host, hostKey: `journal:jrn_${id}` });
-      await saveImage(image("x", false, `journal:jrn_${id}`), png(10), savedThreadsEpoch());
+      const own = image("x", false, `journal:jrn_${id}`);
+      await saveImage(own, png(10), savedThreadsEpoch(own));
     }
   });
   const has = async (id: string) =>
@@ -121,7 +122,7 @@ describe("images go with the saved threads they belong to", () => {
   });
 
   it("signing out takes all, and a download it interrupted stores nothing", async () => {
-    const before = savedThreadsEpoch();
+    const before = savedThreadsEpoch(image("late"));
     const leaving = forgetSavedThreads();
     await saveImage(image("late"), png(10), before);
     await leaving;

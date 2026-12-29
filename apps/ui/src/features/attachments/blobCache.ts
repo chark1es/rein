@@ -115,8 +115,8 @@ async function readBlob(
   signal: AbortSignal,
 ): Promise<Blob> {
   const image = { hostKey, id, thumbnail };
-  // Taken before the download: a sign-out during it stores nothing.
-  const epoch = savedThreadsEpoch();
+  // Taken before the download: a sign-out or a removal during it stores nothing.
+  const epoch = savedThreadsEpoch({ hostKey });
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<null>((resolve) => {
     timer = setTimeout(() => resolve(null), SAVED_IMAGE_WAIT_MS);

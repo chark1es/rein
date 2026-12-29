@@ -130,6 +130,7 @@ import {
 } from "@/lib/threadUndo";
 import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
 import {
+  forgetSavedHost,
   forgetSavedTarget,
   noteLiveIdentity,
   replaceSavedThreads,
@@ -3538,7 +3539,9 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
     info.daemonBootId !== null &&
     entry.listedBoot === info.daemonBootId;
   entry.ready = info;
-  entry.savedEpoch = savedThreadsEpoch();
+  const scope = { target: cacheTargetFor(key), hostKey };
+  if (hostKey !== null) noteLiveIdentity({ target: scope.target, hostKey });
+  entry.savedEpoch = savedThreadsEpoch(scope);
   if (!keepList) {
     entry.listed = false;
     entry.listedBoot = null;
@@ -3614,7 +3617,7 @@ export function retryThreadList(key: MachineKey | null): void {
 /** Reads a background computer's thread list into its copy. */
 async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
   const forBoot = background.get(key)?.ready?.daemonBootId ?? null;
-  const epoch = savedThreadsEpoch();
+  const epoch = savedThreadsEpoch(saveScopeOf(key));
   patchBackground(app, (slice) =>
     slice.threadsError ? { threadsError: null, loadingThreads: true } : null,
   );
@@ -3642,8 +3645,8 @@ function applyBackgroundList(
   app: ReinClient,
   response: ResponseOf<"list_threads">,
   forBoot: string | null,
-  /** The forget epoch it was asked in: a sign-out since then saves nothing. */
-  epoch = savedThreadsEpoch(),
+  /** The forget epoch it was asked in: a sign-out or a removal since then saves nothing. */
+  epoch?: number,
 ): boolean {
   if (response.type !== "threads") return false;
   const key = clientKeys.get(app);
@@ -3668,7 +3671,7 @@ function applyBackgroundList(
   entry.listed = true;
   // Read from the daemon run now live; otherwise the next resume reads it again.
   entry.listedBoot = forBoot !== null && forBoot === entry.ready?.daemonBootId ? forBoot : null;
-  entry.savedEpoch = epoch;
+  entry.savedEpoch = epoch ?? savedThreadsEpoch(saveScopeOf(key));
   refreshQueues(key);
   void saveBackground(key, entry);
   return true;
@@ -3689,14 +3692,13 @@ async function saveBackground(
   const info = entry.ready;
   const slice = getState().elsewhere[key];
   if (!cache || !info || !slice || !entry.listed) return;
-  if (entry.savedEpoch !== savedThreadsEpoch()) return;
-  const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
-  if (hostKey === null) return;
+  const { target, hostKey } = saveScopeOf(key);
+  if (hostKey === null || entry.savedEpoch !== savedThreadsEpoch({ target, hostKey })) return;
   await writeSaved(
     cache,
     entry.saved,
     {
-      target: cacheTargetFor(key),
+      target,
       hostKey,
       machineId: info.daemonMachineId ?? machineIdOf(key),
       epoch: entry.savedEpoch,
@@ -3706,6 +3708,15 @@ async function saveBackground(
     },
     periodic,
   );
+}
+
+/** What a background computer's saves are kept under: its target and its hello's journal. */
+function saveScopeOf(key: MachineKey): { target: string | null; hostKey: string | null } {
+  const info = background.get(key)?.ready;
+  return {
+    target: cacheTargetFor(key),
+    hostKey: info ? hostKeyFor(info.journalId ?? null, info.daemonMachineId) : null,
+  };
 }
 
 type SavedHost = NonNullable<Awaited<ReturnType<ThreadCache["loadTarget"]>>>;
@@ -3801,11 +3812,10 @@ function frontCache(): ThreadCache | null {
  * whatever an older build saved (ADR-142).
  */
 export async function forgetSavedThreadsOf(key: MachineKey): Promise<void> {
-  const cache = savedThreads();
   const info = key === getState().focus ? frontReady : background.get(key)?.ready;
-  if (!cache || !info) return;
+  if (!info) return;
   const hostKey = hostKeyFor(info.journalId ?? null, info.daemonMachineId);
-  if (hostKey !== null) await cache.clearHost(hostKey).catch(() => undefined);
+  if (hostKey !== null) await forgetSavedHost(hostKey);
 }
 
 /**
@@ -4200,9 +4210,10 @@ function adoptKeptSession(key: MachineKey, entry: BackgroundMachine): void {
   listedBootId = entry.listed ? entry.listedBoot : null;
   lastLiveHostKey = hostKey;
   liveTarget = cacheTargetKey;
-  noteLiveIdentity(hostKey === null ? null : { target: liveTarget, hostKey });
+  if (hostKey !== null) noteLiveIdentity({ target: liveTarget, hostKey });
   liveMachineId = info.daemonMachineId ?? machineIdOf(key);
-  liveEpoch = savedThreadsEpoch();
+  // What was forgotten of it while it was in the back stays so.
+  liveEpoch = entry.savedEpoch;
   listedHostKey = entry.listed ? hostKey : null;
   viewHostKey = entry.listed ? hostKey : saved;
 }
@@ -4531,7 +4542,6 @@ export function setThreadCacheForTests(cache: ThreadCache | null): void {
 function resetCacheSession(): void {
   liveHostKey = null;
   liveTarget = null;
-  noteLiveIdentity(null);
   liveMachineId = null;
   liveEpoch = -1;
   listedHostKey = null;
@@ -4776,9 +4786,9 @@ function adoptLiveHost(info: ReadyInfo): void {
   // has a pin it did not have at boot.
   cacheTargetKey = cacheTarget();
   liveTarget = cacheTargetKey;
-  noteLiveIdentity(hostKey === null ? null : { target: liveTarget, hostKey });
+  if (hostKey !== null) noteLiveIdentity({ target: liveTarget, hostKey });
   liveMachineId = info.daemonMachineId ?? (activeMachineId() || null);
-  liveEpoch = savedThreadsEpoch();
+  liveEpoch = savedThreadsEpoch({ target: liveTarget, hostKey });
   // The list on screen is this connection's only once it sends one.
   listedHostKey = null;
   listedBootId = null;
@@ -4832,10 +4842,9 @@ async function showSavedHost(hostKey: string): Promise<void> {
 /** Forgets what was saved from a daemon that refused this device. */
 function forgetRefusedHost(app: ReinClient): void {
   if (app !== client) return;
-  const cache = savedThreads();
   const hostKey = shownHostKey();
   if (cacheTargetKey !== null) void forgetSavedTarget(cacheTargetKey);
-  if (cache && hostKey !== null) void cache.clearHost(hostKey).catch(() => undefined);
+  if (hostKey !== null) void forgetSavedHost(hostKey);
   dropShownView();
   resetCacheSession();
 }
@@ -4861,7 +4870,7 @@ async function saveToCache({ periodic = false }: { periodic?: boolean } = {}): P
   if (!cache || hostKey === null || app === null) return;
   // Forgotten (signed out) since this host was reached: nothing it showed
   // may be written back.
-  if (liveEpoch !== savedThreadsEpoch()) return;
+  if (liveEpoch !== savedThreadsEpoch({ target: liveTarget, hostKey })) return;
   // Only the daemon's own list, sent on this connection, is written: never
   // a saved list, and never rows left from another identity.
   if (listedHostKey !== hostKey) return;
@@ -4917,7 +4926,7 @@ async function writeSaved(
   const pendingIds = new Set(state.pendingCreates.map((pending) => pending.tempId));
   const writes: Array<Promise<void>> = [];
   // Every write checks, when it runs, that no forget came in between.
-  const stillWanted = () => epoch === savedThreadsEpoch();
+  const stillWanted = () => epoch === savedThreadsEpoch({ target, hostKey });
   // What the saved list is made of besides the threads; when none of it
   // changed, a moved cursor is all there is to write.
   const listParts = [
