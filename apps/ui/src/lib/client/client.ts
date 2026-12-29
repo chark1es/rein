@@ -2666,6 +2666,9 @@ export class ReinClient {
       onTransportStatus: (status) => {
         if (current()) this.handleTransportStatus(status);
       },
+      onSlept: () => {
+        if (current()) this.wake({ redial: true, resume: true });
+      },
       onError: (failure) => {
         if (!current()) return;
         // During resume the engine owns the redials, so a refused open

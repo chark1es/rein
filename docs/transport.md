@@ -1355,6 +1355,12 @@ lists one status candidate per live path in the order they were added, which
 is how the transport tells the two sockets of one route apart. A dead socket
 costs that wait plus one connect instead of 1.5 s before the re-dial.
 
+A device that sleeps with the page in view (a laptop's lid) sends none of those
+events. The transport compares the wall clock with the time each of its ticks
+was due; one more than 5 s late on a page in view means the device slept, and
+runs the same resume before the engine judges any path by that silence
+(ADR-297). A hidden page is left out, since browsers hold its timers back.
+
 An attempt under way when the network changes or the app resumes may be
 dialing through a network that is gone, so either signal acts on it. If its
 socket has not opened, the attempt starts again when it is at least a second

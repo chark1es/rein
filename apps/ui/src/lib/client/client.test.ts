@@ -4269,6 +4269,24 @@ describe("recovery (ADR-092)", () => {
     }
   });
 
+  it("races a replacement when the transport says the device slept (ADR-297)", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new ResumeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      const first = transports[0] as ResumeTransport;
+      first.handlers?.onSlept?.();
+      expect(first.resume).toHaveBeenCalledTimes(1);
+      client.stop();
+      // A socket that is no longer the client's says nothing.
+      first.handlers?.onSlept?.();
+      expect(first.resume).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("only probes after a short trip out of the Android app, and races a replacement after a long one", async () => {
     vi.useFakeTimers();
     const windowStub = stubWindow();
