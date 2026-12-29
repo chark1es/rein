@@ -2211,10 +2211,14 @@ fn apply_device_event(service: &SecureService, registry: &DeviceRegistry, event:
         RelayServerEvent::Snapshot { devices, .. } => {
             apply_snapshot(service, registry, &devices);
         }
-        RelayServerEvent::DevicePaired { device, .. } => {
+        RelayServerEvent::DevicePaired { device, .. } if device.revoked_at.is_none() => {
             register_device(service, registry, &device);
         }
-        RelayServerEvent::DeviceRevoked { device_id, .. } => {
+        RelayServerEvent::DeviceRevoked { device_id, .. }
+        | RelayServerEvent::DevicePaired {
+            device: ConnectDevice { id: device_id, .. },
+            ..
+        } => {
             let before = registry.grants_before(registry.key_for_device(&device_id));
             let (key, persisted) = registry.remove(&device_id);
             if key.is_some() {
@@ -2329,6 +2333,9 @@ fn relay_hello() -> rein_protocol::RelayHello {
 
 /// Parses a connect device into a registry entry, skipping malformed keys.
 fn connect_entry(device: &ConnectDevice) -> Option<ConnectEntry> {
+    if device.revoked_at.is_some() {
+        return None;
+    }
     let encoded = device.noise_static_public_key.as_deref()?;
     let Some(key) = decode_key(encoded) else {
         tracing::warn!(device = %device.id, "paired device has a malformed Noise key");
@@ -2364,7 +2371,13 @@ fn register_device(service: &SecureService, registry: &DeviceRegistry, device: &
     let Some(entry) = connect_entry(device) else {
         return;
     };
-    let before = registry.grants_before([entry.key]);
+    let before = registry.grants_before(
+        std::iter::once(entry.key).chain(
+            registry
+                .key_for_device(&entry.device_id)
+                .filter(|key| *key != entry.key),
+        ),
+    );
     let written = if entry.account_trusted {
         registry.insert_account(
             entry.device_id.clone(),
@@ -3319,6 +3332,55 @@ mod tests {
             account_trusted: true,
             ..device(id, key, PairScope::DEFAULT.to_vec())
         }
+    }
+
+    #[test]
+    fn a_failed_snapshot_revokes_live_keys_and_never_allows_their_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let registry = DeviceRegistry::open(&path);
+        let service = SecureService::new(rein_transport::server::SecureOptions::new(
+            rein_transport::keys::DeviceIdentity::generate().unwrap(),
+        ));
+        apply_snapshot(
+            &service,
+            &registry,
+            &[trusted("phone", 1), trusted("tablet", 2)],
+        );
+        assert!(service.is_allowed(&[1; KEY_LEN]));
+        assert!(service.is_allowed(&[2; KEY_LEN]));
+        let mut revoked = trusted("tablet", 2);
+        revoked.revoked_at = Some(chrono::Utc::now());
+        let snapshot = [
+            device("phone", 3, PairScope::ALL.to_vec()),
+            revoked,
+            trusted("new", 4),
+        ];
+        registry.fail_persist_once();
+        apply_snapshot(&service, &registry, &snapshot);
+        for n in 1..=4 {
+            assert!(!service.is_allowed(&[n; KEY_LEN]));
+            assert!(registry.authorization(&[n; KEY_LEN]).is_none());
+        }
+        assert!(path.with_file_name("devices.revoked").exists());
+        apply_snapshot(&service, &registry, &snapshot);
+        assert!(service.is_allowed(&[4; KEY_LEN]));
+        assert!(!service.is_allowed(&[2; KEY_LEN]));
+        assert!(!service.is_allowed(&[3; KEY_LEN]));
+        assert!(registry.is_pending(&[3; KEY_LEN]));
+        assert_eq!(registry.pending_confirmations().len(), 1);
+
+        let mut revoked = trusted("new", 4);
+        revoked.revoked_at = Some(chrono::Utc::now());
+        apply_device_event(
+            &service,
+            &registry,
+            RelayServerEvent::DevicePaired {
+                machine_id: "machine".into(),
+                device: revoked,
+            },
+        );
+        assert!(!service.is_allowed(&[4; KEY_LEN]));
     }
 
     #[test]

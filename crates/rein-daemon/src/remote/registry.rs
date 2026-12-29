@@ -1214,8 +1214,8 @@ impl DeviceRegistry {
     /// every connect-managed client entry that is *absent* loses its connect
     /// grant and its key is returned so the caller can terminate its sessions
     /// (admitting it again when a direct pairing keeps it admitted). Direct
-    /// pairings and hosts are kept. The [`Result`] reports the first write failure; a
-    /// removal stays in memory and is recorded in the revocation sidecar.
+    /// pairings and hosts are kept. If the single write fails, removals
+    /// stay in memory and are recorded in the revocation sidecar.
     pub fn reconcile_connect(
         &self,
         devices: &[ConnectEntry],
@@ -1412,7 +1412,7 @@ impl DeviceRegistry {
 
     /// Makes the next durable write fail, for the rollback tests.
     #[cfg(test)]
-    fn fail_persist_once(&self) {
+    pub(super) fn fail_persist_once(&self) {
         self.fail_persist
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1638,7 +1638,7 @@ mod tests {
             device_id: format!("device-{n}"),
             key: [n; KEY_LEN],
             scopes: PairScope::DEFAULT.to_vec(),
-            account_trusted: n % 2 == 0,
+            account_trusted: n & 1 == 0,
             expires_at: None,
         }
     }
@@ -1721,6 +1721,23 @@ mod tests {
             assert!(reopened.is_pending(&[n; KEY_LEN]));
             assert!(!reopened.is_admitted(&[n; KEY_LEN]));
         }
+    }
+
+    #[test]
+    fn a_failed_direct_revoke_on_a_dual_grant_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let registry = open_registry(&path);
+        let key = [2; KEY_LEN];
+        registry.insert_direct(key, vec![PairScope::View]).unwrap();
+        registry.reconcile_connect(&[snapshot_entry(2)]).1.unwrap();
+        registry.fail_persist_once();
+        registry.remove_direct(&key).1.unwrap_err();
+        let registry = open_registry(&path);
+        assert!(!registry.is_admitted(&key));
+        assert!(registry.direct_devices().is_empty());
+        registry.reconcile_connect(&[snapshot_entry(2)]).1.unwrap();
+        assert!(registry.is_admitted(&key));
     }
 
     #[test]
