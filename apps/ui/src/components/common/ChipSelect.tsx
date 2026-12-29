@@ -1,4 +1,4 @@
-import { type ReactNode, useRef } from "react";
+import { createContext, type ReactNode, useContext, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
@@ -13,6 +13,12 @@ export type ChipOption<T extends string> = {
   /** Shown but not selectable, for a path the daemon does not support yet. */
   disabled?: boolean;
 };
+
+/**
+ * Which edge of its control a list opens from. Settings pages put their
+ * controls at the row's trailing edge, so their lists end there too.
+ */
+export const ChipSelectAlign = createContext<"start" | "end">("start");
 
 /** A labelled Select over a short list of options, sized like an Input. */
 export function ChipSelect<T extends string>({
@@ -42,6 +48,7 @@ export function ChipSelect<T extends string>({
   size?: "default" | "chip";
 }) {
   const { t } = useTranslation("common");
+  const align = useContext(ChipSelectAlign);
   const changed = useRef(false);
   const withIcon = options.some((option) => option.icon);
   const current = options.find((option) => option.value === value);
@@ -76,7 +83,7 @@ export function ChipSelect<T extends string>({
         withIcon={withIcon}
         className={cn(block ? "w-full" : "w-auto max-w-full", className)}
       />
-      <SelectContent align="start" className="max-w-80">
+      <SelectContent align={align} className="max-w-80">
         {options.map((option) => (
           <SelectItem<T>
             key={option.value}

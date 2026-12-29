@@ -7,18 +7,10 @@
 .q-theme-options {
   container: theme / inline-size;
 }
-.q-form:not(.q-welcome) .q-theme-options > .q-field {
-  border: 0;
-  border-radius: 0;
-  padding: 14px 18px;
-}
-.q-form:not(.q-welcome) .q-theme-options > .q-field + .q-field {
-  border-top: 1px solid var(--line);
-}
 .q-theme-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
+  gap: 12px;
   margin-top: 12px;
 }
 .q-theme-card {
@@ -26,25 +18,18 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 6px 6px 8px;
-  border-radius: 10px;
-  border: 1px solid var(--line);
-  background: var(--bg);
+  gap: 6px;
+  border-radius: 6px;
   text-align: left;
   color: var(--fg-2);
-  transition:
-    border-color var(--duration-micro) var(--ease-enter),
-    background var(--duration-micro) var(--ease-enter);
+  transition: color var(--duration-micro) var(--ease-enter);
 }
 @media (hover: hover) {
   .q-theme-card:hover {
-    background: var(--hover);
+    color: var(--fg);
   }
 }
 .q-theme-card[data-checked] {
-  border-color: var(--accent);
-  box-shadow: inset 0 0 0 1px var(--accent);
   color: var(--fg);
 }
 .q-theme-card .pair {
@@ -54,22 +39,24 @@
   border-radius: 6px;
   overflow: hidden;
 }
+/* The ring goes around the picture, a gap away, so it never covers it. */
+.q-theme-card[data-checked] .pair {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .q-theme-card[data-custom] {
   grid-column: 1 / -1;
   flex-direction: row;
-  justify-content: center;
   align-items: center;
-  padding: 8px;
-  gap: 4px;
+  gap: 10px;
+  min-height: 32px;
 }
 .q-theme-card[data-custom] .pair {
   width: 54px;
   height: 30px;
 }
 .q-theme-card[data-create] {
-  border-style: dashed;
-  border-color: var(--line-2);
-  background: transparent;
+  gap: 6px;
 }
 /* Over the halves, so a white page still has an edge on a white card. */
 .q-theme-card .pair::after {
@@ -128,17 +115,6 @@
 }
 .q-theme-card[data-custom] .q-theme-half::before {
   box-shadow: none;
-}
-.q-theme-card[data-checked]:not([data-custom]) .nm .q-icon {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  border-radius: 50%;
-  padding: 2px;
-  width: 16px;
-  height: 16px;
-  color: var(--bg-raised);
-  background: var(--accent-tx);
 }
 @container theme (min-width: 24rem) {
   .q-form .q-theme-options .q-field:has(> .ctl > [data-slot="segmented-control"]) {
@@ -400,12 +376,9 @@
   text-align: center;
 }
 .q-ap {
-  box-shadow:
-    0 6px 16px -5px #00000016,
-    0 1px 3px #00000008;
   overflow: hidden;
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: 8px;
   background: var(--bg);
 }
 .q-ap .bar {
@@ -545,9 +518,6 @@
 @container theme (max-width: 23.5rem) {
   .q-theme-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .q-form:not(.q-welcome) .q-theme-options > .q-field {
-    padding: 14px;
   }
 }
 @container visual (max-width: 25rem) {

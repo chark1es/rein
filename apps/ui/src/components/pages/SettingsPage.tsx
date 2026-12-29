@@ -3,7 +3,7 @@ import { CheckIcon, CopyIcon } from "lucide-react";
 import type * as React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ChipSelect } from "@/components/common/ChipSelect";
+import { ChipSelect, ChipSelectAlign } from "@/components/common/ChipSelect";
 import { PhoneSettingsIndex } from "@/components/pages/PhoneSettingsIndex";
 import { PhoneSettingsBack } from "@/components/shell/PhoneNav";
 import { ShortcutCaps } from "@/components/ui/kbd";
@@ -1302,16 +1302,18 @@ export function SettingsPage({ section }: { section?: string | undefined }) {
         </div>
       ) : null}
       <div className="q-page">
-        {scoped ? (
-          <>
-            <SettingsScopeBar />
-            <ScopedPage>
-              <Form />
-            </ScopedPage>
-          </>
-        ) : (
-          <Form />
-        )}
+        <ChipSelectAlign value="end">
+          {scoped ? (
+            <>
+              <SettingsScopeBar />
+              <ScopedPage>
+                <Form />
+              </ScopedPage>
+            </>
+          ) : (
+            <Form />
+          )}
+        </ChipSelectAlign>
       </div>
     </main>
   );

@@ -1,8 +1,7 @@
 /* Each column is a version or range. Keep the markers on the same line
    when a column has several rows of computers or a long version label. */
 .q-fv-frame > .desc {
-  margin: 0;
-  padding: 14px 18px;
+  margin: 0 0 12px;
   color: var(--fg-2);
   font-size: 13px;
   line-height: 20px;
@@ -15,7 +14,6 @@
   margin: 0;
   padding: 24px 8px 18px;
   list-style: none;
-  border-top: 1px solid var(--line);
 }
 .q-fv > li {
   display: grid;

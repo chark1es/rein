@@ -578,7 +578,7 @@ export function DisabledSkills() {
   };
   return (
     <div className="q-sec">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-[17px] py-2">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
         {selecting ? (
           <Checkbox
             className={checkStyle}

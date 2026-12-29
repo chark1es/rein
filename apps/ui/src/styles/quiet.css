@@ -632,9 +632,15 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 }
 /* Same footprint as the Switch control (h-5 w-9, fully rounded). */
 .q-skel-switch {
-  width: 36px;
-  height: 20px;
+  width: 32px;
+  height: 18px;
   border-radius: 10px;
+}
+@media (max-width: 639px) {
+  .q-skel-switch {
+    width: 36px;
+    height: 20px;
+  }
 }
 /* A diff that is still loading: gutter and code bars at the hunk's line height. */
 .q-hunk-skel {
@@ -7171,7 +7177,7 @@ textarea.q-ask-q-in {
 .q-field .lab .s {
   font-size: 12px;
   color: var(--fg-2);
-  margin-top: 4px;
+  margin-top: 2px;
   line-height: 18px;
   text-wrap: pretty;
   overflow-wrap: anywhere;
