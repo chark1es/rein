@@ -202,6 +202,13 @@ impl Inner {
         }
     }
 
+    /// Keep the gate only for the possible index build. Discovery runs on
+    /// the reader and must not hold up a send.
+    pub(super) async fn prepare_delta_compaction(&self) -> Result<(), JournalError> {
+        let _index = self.index_build(0).await;
+        self.journal.prepare_delta_compaction().await
+    }
+
     /// Removes the rows finished tool calls replaced, below `through`.
     pub(super) async fn compact_tool_calls(&self, through: u64) {
         let mut removed = 0;

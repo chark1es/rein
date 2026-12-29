@@ -1532,6 +1532,11 @@ pub trait Journal: Send + Sync {
         Ok(())
     }
 
+    /// Read-only connection pool, shared with the writer in memory.
+    fn sql_reader(&self) -> Option<&SqlitePool> {
+        self.sql_pool()
+    }
+
     /// All thread metadata, oldest first.
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError>;
 
@@ -2221,6 +2226,12 @@ pub trait Journal: Send + Sync {
     /// it missed.
     async fn compact_summaries(&self, _through: u64, _limit: usize) -> Result<u64, JournalError> {
         Ok(0)
+    }
+
+    /// Build the index under the maintenance gate, then release the gate
+    /// before the first batch of discovery reads.
+    async fn prepare_delta_compaction(&self) -> Result<(), JournalError> {
+        Ok(())
     }
 
     /// Folds the streamed text of finished replies (ADR-229).
@@ -4026,12 +4037,7 @@ fn turn_index(turns: &mut Vec<JournaledTurn>, turn_id: &rein_protocol::TurnId) -
 /// Where [`Journal::compact_deltas`] stopped, in `daemon_journal_meta`.
 const DELTAS_COMPACTED_THROUGH: &str = "deltas_compacted_through";
 
-/// One batch of [`Journal::compact_deltas`] inside the caller's transaction.
-async fn compact_deltas_on(
-    conn: &mut sqlx::SqliteConnection,
-    through: u64,
-    limit: usize,
-) -> Result<DeltaCompaction, JournalError> {
+async fn delta_cursor(conn: &mut sqlx::SqliteConnection) -> Result<i64, JournalError> {
     let after: i64 =
         sqlx::query_scalar::<_, String>("SELECT value FROM daemon_journal_meta WHERE key = ?")
             .bind(DELTAS_COMPACTED_THROUGH)
@@ -4039,10 +4045,17 @@ async fn compact_deltas_on(
             .await?
             .and_then(|value| value.parse().ok())
             .unwrap_or(0);
-    let through = i64::try_from(through).unwrap_or(i64::MAX);
-    if after >= through {
-        return Ok(DeltaCompaction::default());
-    }
+    Ok(after)
+}
+
+/// A completed message never changes. Only another compactor moving the
+/// cursor can invalidate this discovery before the write.
+async fn completed_messages(
+    conn: &mut sqlx::SqliteConnection,
+    after: i64,
+    through: i64,
+    limit: usize,
+) -> Result<Vec<sqlx::sqlite::SqliteRow>, JournalError> {
     // The completed messages walk their own partial index (ADR-110) in
     // sequence order, so a pass reads only finished messages, never the
     // deltas between them.
@@ -4063,6 +4076,15 @@ async fn compact_deltas_on(
     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
     .fetch_all(&mut *conn)
     .await?;
+    Ok(completed)
+}
+
+async fn compact_deltas_on(
+    conn: &mut sqlx::SqliteConnection,
+    after: i64,
+    completed: Vec<sqlx::sqlite::SqliteRow>,
+    limit: usize,
+) -> Result<DeltaCompaction, JournalError> {
     let mut done = DeltaCompaction::default();
     let mut last = after;
     for row in completed {
@@ -4308,23 +4330,43 @@ impl Journal for SqliteJournal {
         limit: usize,
     ) -> Result<DeltaCompaction, JournalError> {
         self.ensure_delta_index().await?;
-        // One write transaction per batch: the cursor moves with the rows it
-        // covers, so a crash or a second daemon never skips or repeats a
-        // stretch. `BEGIN IMMEDIATE` takes the write lock up front instead of
-        // upgrading a read, which `busy_timeout` cannot wait out.
-        let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-        match compact_deltas_on(&mut conn, through, limit).await {
-            Ok(done) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
-                WriteCounts::add(&self.counts.pruned_wire_events, done.removed);
-                Ok(done)
+        let through = i64::try_from(through).unwrap_or(i64::MAX);
+        loop {
+            let (after, completed) = {
+                let mut reader = self.reader.acquire().await?;
+                let after = delta_cursor(&mut reader).await?;
+                if after >= through || limit == 0 {
+                    return Ok(DeltaCompaction::default());
+                }
+                (
+                    after,
+                    completed_messages(&mut reader, after, through, limit).await?,
+                )
+            };
+            if completed.is_empty() {
+                return Ok(DeltaCompaction::default());
             }
-            Err(error) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Err(error)
+            // Release the reader before taking the writer, even in memory
+            // where they share one connection. On cancellation sqlx rolls
+            // back the deletes together with the cursor.
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            if delta_cursor(&mut tx).await? != after {
+                tx.rollback().await?;
+                continue;
             }
+            let done = compact_deltas_on(&mut tx, after, completed, limit).await?;
+            tx.commit().await?;
+            WriteCounts::add(&self.counts.pruned_wire_events, done.removed);
+            return Ok(done);
         }
+    }
+
+    async fn prepare_delta_compaction(&self) -> Result<(), JournalError> {
+        self.ensure_delta_index().await
+    }
+
+    fn sql_reader(&self) -> Option<&SqlitePool> {
+        Some(&self.reader)
     }
 
     fn sql_pool(&self) -> Option<&SqlitePool> {
@@ -5818,7 +5860,7 @@ impl Journal for SqliteJournal {
              ORDER BY linked_at ASC, rowid ASC",
         )
         .bind(thread_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
         rows.into_iter().map(pr_link_from_row).collect()
     }
@@ -5840,7 +5882,7 @@ impl Journal for SqliteJournal {
         .bind(&repo.owner)
         .bind(&repo.repo)
         .bind(i64::from(number))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
         rows.into_iter().map(pr_link_from_row).collect()
     }
@@ -5852,7 +5894,7 @@ impl Journal for SqliteJournal {
              FROM daemon_pr_links
              ORDER BY linked_at DESC, rowid DESC",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
         rows.into_iter().map(pr_link_from_row).collect()
     }
@@ -5947,7 +5989,7 @@ impl Journal for SqliteJournal {
                     client_id, family, ceiling, watched_at, told
              FROM daemon_pr_watches ORDER BY watched_at ASC, rowid ASC",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
         rows.into_iter().map(pr_watch_from_row).collect()
     }
@@ -6010,7 +6052,7 @@ impl Journal for SqliteJournal {
              ORDER BY linked_at ASC, rowid ASC",
         )
         .bind(thread_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
         rows.into_iter().map(issue_link_from_row).collect()
     }
@@ -7937,6 +7979,79 @@ mod tests {
                 return removed;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_recall_and_links_can_read_while_the_writer_is_held() {
+        use crate::thread_recall::{Query, ThreadRecall};
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = SqliteJournal::connect(dir.path().join("readers.db"))
+            .await
+            .unwrap();
+        let thread = ThreadId::new("th_read");
+        let seqs = journal
+            .append_wire(&thread, &long_turn(&thread, 1, 5, "answer"))
+            .await
+            .unwrap();
+        let recall =
+            ThreadRecall::with_reader(journal.pool.clone(), journal.sql_reader().unwrap().clone());
+        recall.enable().await.unwrap();
+        recall.catch_up(&thread, 2).await.unwrap();
+        journal.prepare_delta_compaction().await.unwrap();
+        let _held = journal.hold_writer().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            assert!(journal.all_pr_links().await.unwrap().is_empty());
+            assert!(recall.entry_at(seqs[0]).await.unwrap().is_some());
+            assert!(
+                !recall
+                    .search(&[thread], &Query::parse("question").unwrap(), None, 1)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let mut reader = journal.reader.acquire().await.unwrap();
+            assert_eq!(
+                completed_messages(&mut reader, 0, i64::MAX, 10)
+                    .await
+                    .unwrap()
+                    .len(),
+                2
+            );
+        })
+        .await
+        .expect("a read queued on the writer");
+        recall.disable();
+    }
+
+    #[tokio::test]
+    async fn delta_deletes_and_cursor_roll_back_together_and_compactors_share_the_walk() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("th_compete");
+        journal
+            .append_wire(&thread, &long_turn(&thread, 1, 7, "answer"))
+            .await
+            .unwrap();
+        journal.prepare_delta_compaction().await.unwrap();
+        {
+            let mut tx = journal.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            let rows = completed_messages(&mut tx, 0, i64::MAX, 10).await.unwrap();
+            assert_eq!(
+                compact_deltas_on(&mut tx, 0, rows, 10)
+                    .await
+                    .unwrap()
+                    .removed,
+                6
+            );
+            // Dropped like a cancelled task, before commit.
+        }
+        assert_eq!(deltas_left(&journal, &thread, "turn_1", "answer").await, 7);
+        let (left, right) = tokio::join!(
+            compact_all_deltas(&journal, u64::MAX, 1),
+            compact_all_deltas(&journal, u64::MAX, 1),
+        );
+        assert_eq!(left + right, 6);
+        assert_eq!(deltas_left(&journal, &thread, "turn_1", "answer").await, 1);
     }
 
     /// A settled reply keeps one delta and its completed text; the rebuilt

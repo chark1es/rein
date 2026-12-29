@@ -31209,11 +31209,14 @@ impl Inner {
         }
         // Settled replies' streamed text, below the same horizon (ADR-229).
         let mut removed = 0;
-        for batch in 0..COMPACTION_BATCHES {
+        if let Err(error) = self.prepare_delta_compaction().await {
+            tracing::warn!(%error, "could not index the journal's streamed text");
+            return;
+        }
+        for _ in 0..COMPACTION_BATCHES {
             if self.closed.load(Ordering::Relaxed) {
                 break;
             }
-            let _index = self.index_build(batch).await;
             match self
                 .journal
                 .compact_deltas(through, DELTA_COMPACTION_BATCH)
