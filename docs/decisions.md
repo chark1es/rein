@@ -22032,3 +22032,42 @@ still sends copies after 250 ms and closes a path after 5 s without a packet, so
 update for most of the saving. A record is up to 64 KiB, and a small answer behind one waits
 for all of it. A link that cannot deliver even one record within the extended wait can still
 stall and reconnect repeatedly. The wire format is unchanged.
+
+## ADR-303: Share reconnect work without carrying access across sessions
+
+**Status:** accepted. Extends ADR-097 and ADR-290.
+
+### Context
+
+After a relay restart several computers on one account can reconnect together. Each
+hello checked every account link, and each device in a snapshot caused a separate
+rewrite of the daemon's encrypted registry. Even when the lists agree, links can
+expire and a restarted daemon still has to verify the keys it read from disk.
+
+### Decision
+
+- Reconcile a snapshot under the current session's ownership, in one candidate
+  registry. Compare durable fields after normalizing scopes. Reapply verification
+  on every snapshot and replace the file once if it changed or needs a retry.
+  On failure keep only access both states permit. Record removals in the sidecar,
+  preserving independent direct pairings. A confirmation belongs to one device
+  and key together.
+- Group overlapping hello reports by account. One worker takes the account lock
+  once per transaction, checks the daemon binding and repairs missing and expired
+  links. Reports arriving during that transaction get a fresh pass. Publish changes
+  after commit. Queue the connected audit before reading frames and drain the same
+  queue before recording the disconnect.
+- Authenticate the socket and recheck its credential after registration. Each open
+  still checks its own authority. An approved daemon can fetch the peer list and
+  keys together. The ordinary list response from an older relay tells it to fetch
+  the keys separately.
+- Reserve a file-backed journal reader before taking the append lock. Read the
+  head under the lock so the boundary with live events still follows commit order.
+
+### Consequences
+
+An isolated hello still repairs the account. A database outage can delay that work
+and audit delivery. Presence updates use bounded batches and discard failed batches
+so newer heartbeats can take their place. Replay still reads SQLite, which already
+accounts for pruning, journal replacement and filtered gaps. No new persistent
+index, schema migration or coordinated relay and daemon release is required.

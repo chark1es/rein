@@ -665,6 +665,10 @@ every token of every other thread through the relay. A daemon whose `hello` repo
 else still reaches it for every thread: summaries, turn starts and ends, approvals, limits, errors,
 guest requests and subagents, which the list, alerts and panels read.
 
+On a file-backed journal the daemon reserves a SQLite reader before it takes the append
+lock for a subscription. It reads the committed head under that lock, then replays from SQL
+outside the lock. Other threads can keep appending while a subscription waits for a reader.
+
 The client names exactly the threads whose logs it holds in memory. Every subscribe carries that
 set as `thread_ids`, so the replay of a gap is filtered like the live stream: the replay leaves
 out other threads' transcript detail, and the `snapshot_required` check counts only the rows the
@@ -707,6 +711,11 @@ The setting persists as `<data_dir>/network-access.json`
 `REIN_NETWORK_ACCESS` are one-shot startup overrides; an override is written
 through so a headless `reind serve` and the desktop UI read the same value.
 `--network-port`/`REIN_NETWORK_PORT` picks the port (default `47810`).
+
+The desktop SSH tunnel checks readiness with `GET /healthz?probe=1`. The daemon
+returns its status and version without visiting thread records. Plain `/healthz`
+still includes diagnostics. An older daemon ignores the query and the probe
+accepts its full answer.
 
 Enabling binds a **dedicated wildcard listener** (`0.0.0.0:47810`, plus
 `[::]:47810` when the host has working IPv6) without restarting and without
@@ -878,6 +887,15 @@ backoff. A relay that answers keeps its socket, so an NTP correction costs one
 ping. A backoff wait in progress when the computer slept is cut short the same
 way (ADR-204).
 
+For shared MCP tools, a signed-in, approved daemon asks for
+`GET /v1/machines?peers=true`. The answer pairs the account's eligible machines,
+host switches and addresses with their daemon keys in one read. An older relay
+returns its usual machine list, so the daemon also asks `/v1/me` for the keys.
+Older daemons can still make both requests as before. A peer handshake has one
+deadline, 10 s for direct paths or 20 s when the relay is a candidate. After a
+valid grants snapshot, even an empty one, the next reconnect waits 250–500 ms.
+Repeated failures double that range up to 15–30 s.
+
 The connector follows the stored session, so `reind login` after `serve`
 started brings it up within 5 s (at once when the daemon saved the session
 itself, for the desktop app) and `reind logout` takes it down. While it idles
@@ -998,11 +1016,14 @@ therefore cannot be re-admitted by a restart. A consumed direct-pairing hook tha
 fails to delete its file now refuses the pairing (`not paired`) and keeps the
 PSK closed.
 
-Registry writes are checked. `persist` returns an error, and an admission or
-confirmation that cannot be written is rolled back and surfaced to the UI. A
-revocation that cannot be written stays revoked in memory and is appended to
-`devices.revoked`; the next `DeviceRegistry::open` applies that sidecar before
-admitting anyone and clears it after a successful rewrite.
+A relay snapshot verifies the whole client list in memory. An unchanged list
+needs no disk write, even just after a restart. A changed list needs one
+registry replacement. If the write fails, new access waits for a successful
+retry and removed access stays revoked. A failed local confirmation stays
+pending and the UI reports the error. The encrypted `devices.revoked` sidecar
+records removals, including which grant was removed from a key paired both
+directly and through Connect. The daemon applies it before admitting anyone
+on restart. The next successful registry write clears it (ADR-303).
 
 `--direct` skips connect: the CLI writes `<data_dir>/direct-pairing.json`
 (mode `0600`) with a fresh PSK, expiry and address candidates. The running

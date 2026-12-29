@@ -397,7 +397,9 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
 - **Presence:** the `presence` table records when the relay last heard from each daemon
   (`last_seen_at`, refreshed about once a minute while it is connected, and set to its last
   frame when it disconnects). `GET /v1/machines` and presence pushes return it with
-  `online_since`, so apps can say "offline since 14:02".
+  `online_since`, so apps can say "offline since 14:02". The relay groups heartbeats from
+  up to 256 daemons per write. A delayed heartbeat cannot move the timestamp backwards
+  or bring an offline computer back online.
 - **Revocation** works offline. `DELETE /v1/devices/{id}` revokes the device's sessions and
   disconnects its relay sockets. Revoking a computer’s current daemon also removes its machine,
   hosts, pairings and account links and revokes the linked desktop apps.
