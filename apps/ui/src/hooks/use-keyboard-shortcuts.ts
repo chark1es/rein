@@ -24,6 +24,7 @@ import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { goUp } from "@/lib/platform/goBack";
 import { recentThreads } from "@/lib/recentThreads";
 import { isSettingsRoute } from "@/lib/router";
+import { askRowReveal } from "@/lib/rowReveal";
 import { canSnooze, firstSnoozePreset } from "@/lib/snooze";
 import {
   answerableApprovalIn,
@@ -98,6 +99,7 @@ function stepThread(state: State, direction: 1 | -1): boolean {
       : Math.min(visible.length - 1, Math.max(0, index + direction));
   const next = visible[nextIndex];
   if (!next || next.thread_id === currentId) return true;
+  askRowReveal(next.thread_id);
   openThread(next.thread_id);
   return true;
 }
@@ -160,6 +162,7 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
       const current = state.ui.route.kind === "ide" ? state.ui.selectedThreadId : openId;
       const last = recentThreads(mergedRows(state).threads, current, state.focus).last;
       if (!last) return false;
+      askRowReveal(last.thread_id);
       openThread(last.thread_id);
       return true;
     }

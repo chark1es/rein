@@ -191,7 +191,9 @@ A fork or a side chat that takes a moment opens only if you are still where you 
 
 ### Persistence
 
-- Last route, last thread, last tab, list scroll position, context tab, pane widths and theme persist per device.
+- Last route, last thread, last tab, context tab, pane widths and theme persist per device.
+- A list comes back where you left it, for as long as the app runs: the inbox after a thread on a phone, the sidebar after Settings, and the phone's Settings list. The place is kept by row, so a thread settled or added above it meanwhile does not move what you were looking at.
+- The sidebar brings the open thread's row into view only when you opened the thread from somewhere else: Next, Previous or the last thread from the keyboard, the command palette, an alert or a link. It holds still for a click on a row, a pin, a settle (also when settling opens the next thread), a drag, and a draft that becomes a thread when you send its first message.
 - Device settings saved as one value (shortcuts, notification switches, the sidebar's project order and sorts, thread row items, tool call modes) save on top of what is stored now, not a copy read at load, and follow another tab's change, so two tabs of the web app never erase each other's settings.
 - Pane widths are per form factor, not global: a user can have a wide list on desktop and a default list on tablet.
 - Selection is restored only if the object still exists.

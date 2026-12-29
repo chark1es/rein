@@ -94,6 +94,7 @@ import {
   routePath,
   stampEntry,
 } from "@/lib/router";
+import { askRowReveal } from "@/lib/rowReveal";
 import { composerShown } from "@/lib/shownComposers";
 import { canSnooze, hasQueuedTurnStart } from "@/lib/snooze";
 import { tellComputerNamed } from "@/lib/store/computerNamed";
@@ -944,7 +945,9 @@ function openOnItsComputer(target: ThreadLinkTarget & { machineId: string }): bo
   const state = getState();
   const key = connectedKeyOfMachine(target.machineId, state);
   if (key === null) return false;
-  openThread(key === state.focus ? target.threadId : scopedThreadId(key, target.threadId));
+  const id = key === state.focus ? target.threadId : scopedThreadId(key, target.threadId);
+  askRowReveal(id);
+  openThread(id);
   return true;
 }
 
@@ -965,6 +968,7 @@ export function openLinkedThread(target: ThreadLinkTarget): void {
   stopWaitingForLink();
   const { machineId } = target;
   if (machineId === null) {
+    askRowReveal(target.threadId);
     openThread(target.threadId);
     return;
   }
