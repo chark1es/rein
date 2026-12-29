@@ -78,6 +78,9 @@ otherwise load it lazily (see below).
   one page instead of hundreds. The newest turns always include any card still waiting for an
   answer, and the compaction that folds streamed pieces holds the journal's writer for tens of
   milliseconds per batch. An older daemon sends the whole thread, as before.
+- **A search far back takes few round trips.** Find reads older pages until its text turns up, and
+  each page asks for twice as many turns as the last (20, 40, 80, then 160). On a slow link the pages
+  stay at 20, so a changed query does not wait behind a long answer.
 - **Rows redraw only when they change.** Each turn row is memoised and the store keeps the thread
   map's identity for events that only change a log, so a streamed token redraws its own turn and
   nothing else. Components read the fields they draw (`useApp((state) => state.threads)`, never the

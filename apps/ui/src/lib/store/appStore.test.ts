@@ -3760,6 +3760,7 @@ describe("tail-first thread reads (ADR-229)", () => {
     );
     // One page held the match: the oldest is not read.
     expect(fake.request).toHaveBeenCalledTimes(2);
+    expect(fake.request.mock.lastCall?.[0]).toMatchObject({ tail_turns: TAIL_TURNS });
     expect(turnIds()).toEqual(["turn_2", "turn_3", "turn_4", "turn_5"]);
     // Text that is nowhere reads to the thread's start, then stops.
     await loadEarlierUntil(threadId, () => false);
@@ -3767,6 +3768,53 @@ describe("tail-first thread reads (ADR-229)", () => {
     expect(turnIds()).toEqual(allTurns);
     await loadEarlierUntil(threadId, () => false);
     expect(fake.request).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("a search through a long thread's past", () => {
+  const threadId = "deep_thread";
+  const asked = () =>
+    fake.request.mock.calls.map(([body]) => (body as { tail_turns?: number }).tail_turns);
+
+  /** Answers every older page with nothing in it but a cut further down. */
+  async function searchTo(pages: number, latencyMs: number | null): Promise<void> {
+    fake.request.mockReset();
+    let earlier = 1_000;
+    fake.request.mockImplementation(async () => {
+      earlier -= 100;
+      const more = fake.request.mock.calls.length < pages;
+      return {
+        type: "thread_events",
+        events: [],
+        next_seq: 0,
+        more: false,
+        ...(more ? { earlier } : {}),
+      };
+    });
+    const state = getState();
+    store.setState({
+      ...state,
+      connection: { ...state.connection, transport: "direct", latencyMs },
+      logs: { [threadId]: { ...createThreadLog(), loaded: true, earlier: 1_000 } },
+    });
+    await loadEarlierUntil(threadId, () => false);
+  }
+
+  afterEach(() => {
+    const state = getState();
+    store.setState({ ...state, logs: {}, connection: { ...state.connection, latencyMs: null } });
+    fake.request.mockReset();
+    fake.request.mockImplementation(async () => fake.response.current);
+  });
+
+  it("asks for twice as many turns each time, up to a limit", async () => {
+    await searchTo(5, 20);
+    expect(asked()).toEqual([20, 40, 80, 160, 160]);
+  });
+
+  it("keeps its pages small on a slow link", async () => {
+    await searchTo(3, 900);
+    expect(asked()).toEqual([TAIL_TURNS, TAIL_TURNS, TAIL_TURNS]);
   });
 });
 

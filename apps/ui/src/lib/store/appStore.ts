@@ -4960,6 +4960,8 @@ export async function loadThread(
 
 /** Normal opening window and size of explicit history reads (ADR-229). */
 export const TAIL_TURNS = 20;
+/** The most turns one page of a search through a thread's past asks for. */
+const SEARCH_TURNS_MAX = 160;
 /** Get several recent turns on screen first. Outstanding cards still come with them. */
 const SMALL_TAIL_TURNS = 6;
 
@@ -4980,7 +4982,7 @@ let earlierReadCount = 0;
 
 /**
  * Reads the turns before a log's `earlier` cut and puts them in front of it
- * (ADR-229): the newest {@link TAIL_TURNS} of them, with a new cut below
+ * (ADR-229): the newest `tailTurns` of them, with a new cut below
  * when older ones remain.
  *
  * The answer lands only in the view and on the log it was asked for: a
@@ -4988,7 +4990,10 @@ let earlierReadCount = 0;
  * and a log rebuilt from nothing, cut elsewhere, or still loading something
  * else takes none of it. The line then offers the turns again.
  */
-export async function loadEarlierTurns(threadId: ThreadId): Promise<void> {
+export async function loadEarlierTurns(
+  threadId: ThreadId,
+  tailTurns: number = TAIL_TURNS,
+): Promise<void> {
   const state = getState();
   const log = state.logs[threadId];
   const before = log?.earlier;
@@ -5039,7 +5044,7 @@ export async function loadEarlierTurns(threadId: ThreadId): Promise<void> {
         since_seq: cursor,
         before_seq: before,
         skip_summaries: true,
-        ...(pages === 0 ? { tail_turns: TAIL_TURNS } : {}),
+        ...(pages === 0 ? { tail_turns: tailTurns } : {}),
       });
       if (!mine()) return;
       // A cut must move down, or the line would ask for the same page again.
@@ -5081,19 +5086,25 @@ export async function loadEarlierTurns(threadId: ThreadId): Promise<void> {
  * newest turns a long thread opens with. It stops when `wanted` turns false
  * (the query changed), or when a page fails or is set aside (a reload); the
  * caller asks again once the log settles.
+ *
+ * Each page asks for twice as many turns as the one before, so text far back
+ * takes a few round trips. On a slow link the pages stay small: a query that
+ * changed must not wait behind a long answer nobody wants any more.
  */
 export async function loadEarlierUntil(
   threadId: ThreadId,
   found: (turns: readonly StreamTurn[]) => boolean,
   wanted: () => boolean = () => true,
 ): Promise<void> {
+  let turns = TAIL_TURNS;
   for (let pages = 0; pages < 10_000; pages += 1) {
     const log = getState().logs[threadId];
     if (!log || log.earlier === undefined || !wanted() || found(log.turns)) return;
     if (log.loadingEarlier || log.loading || log.cached || log.earlierFailed) return;
     const before = log.earlier;
-    await loadEarlierTurns(threadId);
+    await loadEarlierTurns(threadId, turns);
     if (getState().logs[threadId]?.earlier === before) return;
+    if (!limitThreadReads(getState().connection)) turns = Math.min(turns * 2, SEARCH_TURNS_MAX);
   }
 }
 
