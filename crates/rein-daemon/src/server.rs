@@ -8321,6 +8321,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_input_and_stop_reach_dispatch_while_the_forge_is_waiting() {
+        use wiremock::{Mock, Request, ResponseTemplate, matchers::path};
+
+        let (_data, mut state, thread_id) = replay_fixture().await;
+        let (server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;
+        state.forge = forge;
+        let started = Arc::new(Notify::new());
+        let reached = started.clone();
+        Mock::given(path("/api/v3/repos/acme/widget/pulls/8"))
+            .respond_with(move |_: &Request| {
+                reached.notify_one();
+                ResponseTemplate::new(404).set_delay(Duration::from_secs(20))
+            })
+            .mount(&server)
+            .await;
+        let (connection, mut rx) = replay_connection(&state, 4);
+        let (tx, requests) = mpsc::channel(4);
+        let task = tokio::spawn(ordered_lane(connection, requests, Arc::default()));
+        let text = |id, body| {
+            Message::Text(
+                serde_json::to_string(&ClientFrame { id, body })
+                    .unwrap()
+                    .into(),
+            )
+        };
+        tx.send((
+            0,
+            text(
+                1,
+                ClientRequest::ForgeGetPr {
+                    account_id: Some("acct_pr".into()),
+                    repo,
+                    number: 8,
+                },
+            ),
+        ))
+        .await
+        .unwrap();
+        within("forge request", started.notified()).await;
+        // An unattached stream must be refused by the terminal handler.
+        // Seeing that refusal proves the input reached it.
+        let mut key = BinaryFrame::new(BinaryKind::PtyInput, 123, 0);
+        key.payload = b"x".to_vec();
+        tx.send((1, Message::Binary(key.encode().into())))
+            .await
+            .unwrap();
+        tx.send((
+            2,
+            text(
+                2,
+                ClientRequest::Interrupt {
+                    thread_id,
+                    turn_id: None,
+                },
+            ),
+        ))
+        .await
+        .unwrap();
+        drop(tx);
+        let mut connection = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("dispatch held by forge")
+            .unwrap();
+        assert!(matches!(rx.recv().await, Some(Outbound::Text(_))));
+        let Some(Outbound::Text(stop)) = rx.recv().await else {
+            panic!("no Stop reply")
+        };
+        assert!(matches!(
+            serde_json::from_str::<ServerFrame>(&stop).unwrap(),
+            ServerFrame::Response { id: 2, .. }
+        ));
+        connection.reads.cancel();
+        drop(connection);
+        assert!(within("cancelled forge read", rx.recv()).await.is_none());
+    }
+
+    #[tokio::test]
     async fn a_full_read_queue_refuses_more_work_without_holding_stop() {
         let (_data, state, thread_id) = replay_fixture().await;
         let (mut connection, mut rx) = replay_connection(&state, 4);

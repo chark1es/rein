@@ -49,7 +49,7 @@ fn detect_repos(workspace: &Path, hosts: &ForgeHosts) -> Result<Vec<ForgeRemote>
     use crate::worktrees::git;
     let output = crate::process_tree::limited_output(
         git::read_command(workspace).args(["remote", "-v"]),
-        git::OBSERVATION_GIT_TIMEOUT,
+        git::observation_timeout(),
         1024 * 1024,
         git::spawn,
     )
@@ -2804,6 +2804,25 @@ pub(crate) fn refuse_newer(changed: Option<&'static str>) -> Result<(), ForgeSer
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_discovery_ends_a_git_that_never_answers() {
+        use crate::worktrees::git;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("git");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git::OBSERVATION_LIMIT.with(|limit| limit.set(Some(Duration::from_millis(100))));
+        let started = Instant::now();
+        let result = git::network_unix_tests::with_git(program, || {
+            detect_repos(dir.path(), &ForgeHosts::empty())
+        });
+        git::OBSERVATION_LIMIT.with(|limit| limit.set(None));
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn account_file_round_trips() {
