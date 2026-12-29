@@ -7,7 +7,8 @@
  */
 
 /* Base */
-.q-app {
+.q-app,
+.q-boot {
   display: flex;
   height: 100%;
   width: 100%;
@@ -689,7 +690,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 }
 
 /* Desktop shell: one sidebar, one main column, one right panel */
-.q-side {
+.q-side,
+.q-boot-side {
   width: 100%;
   flex: 1;
   background: var(--bg-side);
@@ -699,14 +701,16 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   min-height: 0;
   position: relative;
 }
-.q-side-hd {
+.q-side-hd,
+.q-boot-hd {
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 12px 8px 10px;
   flex: none;
 }
-.q-side-top {
+.q-side-top,
+.q-boot-top {
   display: flex;
   align-items: center;
   gap: 2px;
@@ -728,7 +732,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   letter-spacing: -0.02em;
   color: var(--fg);
 }
-.q-side-search {
+.q-side-search,
+.q-boot-search {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1099,7 +1104,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-side-empty {
   padding: 14px 10px;
 }
-.q-side-ft {
+.q-side-ft,
+.q-boot-ft {
   flex: none;
   display: flex;
   align-items: center;
@@ -7826,7 +7832,8 @@ textarea.q-ask-q-in {
 }
 
 /* Phone tab bar */
-.q-ph-tabbar {
+.q-ph-tabbar,
+.q-boot-tabs {
   height: calc(64px + env(safe-area-inset-bottom, 0px));
   flex: none;
   display: flex;
@@ -8812,7 +8819,8 @@ html.q-scanning #root {
 }
 /* A collapsed sidebar leaves this rail on pages whose header has no Show
    sidebar button; its first button sits on the header row's centre line. */
-.q-side-rail {
+.q-side-rail,
+.q-boot-rail {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -13404,5 +13412,36 @@ button.q-upd-notes {
   :is(.q-side-search, .q-composer, .q-ph-pill, .q-filter, .q-chip-field):focus-within {
     outline: 2px solid Highlight;
     outline-offset: 1px;
+  }
+}
+
+/* The outline index.html draws before the scripts have run. Its parts share the
+   rules of the parts they stand for, above; only what React decides is here. */
+.q-boot-side {
+  flex: 0 0 var(--boot-side, 288px);
+}
+.q-boot-list,
+.q-boot-main {
+  flex: 1;
+}
+.q-boot-rail,
+.q-boot-tabs,
+:root[data-boot-side="closed"] .q-boot-side,
+:root[data-boot="off"] .q-boot {
+  display: none;
+}
+:root[data-boot-side="closed"] .q-boot-rail {
+  display: flex;
+}
+@media (max-width: 639px) {
+  .q-boot {
+    flex-direction: column;
+  }
+  .q-boot-side,
+  :root[data-boot-side="closed"] .q-boot-rail {
+    display: none;
+  }
+  :root[data-boot-tabs] .q-boot-tabs {
+    display: flex;
   }
 }
