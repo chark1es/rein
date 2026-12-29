@@ -97,7 +97,7 @@ button {
   .stream-prose ul,
   .stream-prose ol {
     margin: 0;
-    padding-left: 1.25rem;
+    padding-inline-start: 1.25rem;
   }
 
   .stream-prose ul {
@@ -125,8 +125,8 @@ button {
 
   .stream-prose blockquote {
     margin: 0;
-    padding-left: 0.75rem;
-    border-left: 2px solid var(--line);
+    padding-inline-start: 0.75rem;
+    border-inline-start: 2px solid var(--line);
     color: var(--fg-2);
   }
 
@@ -228,7 +228,7 @@ button {
     border: 1px solid var(--line);
     padding: 6px 10px;
     vertical-align: top;
-    text-align: left;
+    text-align: start;
   }
 
   .stream-prose th {
@@ -377,6 +377,7 @@ button {
   .stream-prose pre {
     margin: 0;
     overflow-x: auto;
+    overscroll-behavior-x: contain;
   }
 
   .stream-prose pre code {
