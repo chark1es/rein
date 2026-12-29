@@ -733,7 +733,13 @@ fn a_missing_sealed_relay_record_requires_a_new_path_and_replay() {
     let now = harness.now;
     harness.peer.queue(AppFrame::text("before"), now);
     harness.peer.queue(AppFrame::text("missing"), now);
-    let mut outgoing = harness.peer.session.as_mut().unwrap().sendable(now, false).into_iter();
+    let mut outgoing = harness
+        .peer
+        .session
+        .as_mut()
+        .unwrap()
+        .sendable(now, false)
+        .into_iter();
     let server = harness.peer.paths.get_mut(&path).unwrap();
     let first = seal_outgoing(server, CLIENT_SESSION, outgoing.next().unwrap());
     // A full relay queue loses a packet *after* the sender sealed it.
@@ -741,7 +747,10 @@ fn a_missing_sealed_relay_record_requires_a_new_path_and_replay() {
     let probe = seal(
         server,
         CLIENT_SESSION,
-        Record::control(&Control::Ping { nonce: 2, sent_ms: now }),
+        Record::control(&Control::Ping {
+            nonce: 2,
+            sent_ms: now,
+        }),
     );
     let effects = harness.engine.on_packet(path, &first, now).unwrap();
     harness.apply(effects, now);
@@ -750,7 +759,10 @@ fn a_missing_sealed_relay_record_requires_a_new_path_and_replay() {
         harness.engine.on_packet(path, &probe, now),
         Err(rein_transport::engine::EngineError::Noise(_))
     ));
-    assert_eq!(harness.engine.path_state(path), Some(TransportPathState::Failed));
+    assert_eq!(
+        harness.engine.path_state(path),
+        Some(TransportPathState::Failed)
+    );
     harness.peer.session.as_mut().unwrap().detach(path);
     tick_until(&mut harness, 5_000, |h| h.frames.len() >= 2);
     assert_eq!(harness.redials.len(), 1);
@@ -758,7 +770,16 @@ fn a_missing_sealed_relay_record_requires_a_new_path_and_replay() {
     assert_eq!(harness.texts(), vec!["before", "missing"]);
     let end = harness.now + 500;
     harness.advance(end);
-    assert_eq!(harness.peer.session.as_ref().unwrap().layer.unacked_records(), 0);
+    assert_eq!(
+        harness
+            .peer
+            .session
+            .as_ref()
+            .unwrap()
+            .layer
+            .unacked_records(),
+        0
+    );
     assert_eq!(harness.frames.len(), 2);
 }
 
