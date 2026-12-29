@@ -264,6 +264,17 @@ describe("the on-screen keyboard", () => {
 });
 
 describe("the inbox's New thread button", () => {
+  it("fits the Settled heading and button gap in one screen when the list is short", () => {
+    const css = code(phone);
+    const body = rule(css, ".q-ph-fab-room > .q-ph-body");
+    expect(body).toMatch(/display: flex/);
+    expect(body).toMatch(/flex-direction: column/);
+    const list = rule(css, ".q-ph-fab-room > .q-ph-body > :is(.q-inbox, .q-home-empty)");
+    expect(list).toMatch(/min-height: 0/);
+    expect(list).toMatch(/flex: 1 0 auto/);
+    expect(rule(css, ".q-ph-fab-gap")).toMatch(/flex: none/);
+  });
+
   it("is a 56 px target the last row scrolls clear of", () => {
     const css = code(phone);
     const fab = rule(css, ".q-ph-fab");

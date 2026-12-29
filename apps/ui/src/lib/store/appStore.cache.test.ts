@@ -41,6 +41,7 @@ const fake = vi.hoisted(() => {
   const client = {
     /** `hello.thread_watch` of the daemon reached (ADR-114). */
     threadWatch: false,
+    threadTail: false,
     followThreads: (provider: () => readonly string[]) => {
       followed.provider = provider;
     },
@@ -231,6 +232,7 @@ beforeEach(() => {
   fake.active.current = { machineId: "m_1" };
   fake.pinned.current = null;
   fake.client.threadWatch = false;
+  fake.client.threadTail = false;
   fake.answers.set("watch_threads", () => ({ type: "ack" }));
   fake.answers.set("list_threads", () => ({
     type: "threads",
@@ -472,7 +474,7 @@ describe("catching up once connected", () => {
     const cache = new ThreadCache(memoryBackend());
     await cache.saveHost("machine:m_1", SAVED_HOST);
     await cache.saveLogs("journal:jrn_a", [{ threadId: "t1", log: partial }]);
-    const tailClient = fake.client as typeof fake.client & { threadTail?: boolean };
+    const tailClient = fake.client;
     tailClient.threadTail = true;
     try {
       fake.answers.set("get_thread", (body) =>
@@ -1107,6 +1109,125 @@ describe("opening a thread (ADR-101)", () => {
 });
 
 describe("reading ahead (ADR-101, round 1)", () => {
+  it("respects data saver on a relay without slowing a local connection", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    fake.request.mockClear();
+    const connection = app.getState().connection;
+    vi.stubGlobal("navigator", { connection: { saveData: true } });
+    try {
+      fake.handlers.status?.({ ...connection, transport: "relay" });
+      app.prefetchThread("t3");
+      expect(sent("get_thread")).toEqual([]);
+      fake.handlers.status?.({ ...connection, transport: "direct" });
+      app.prefetchThread("t3");
+      await flush();
+      expect(sent("get_thread")).toHaveLength(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not resurrect an evicted speculative log when its cache read finishes", async () => {
+    fake.client.threadWatch = true;
+    const cache = await savedCache();
+    const saved = await cache.loadLog("journal:jrn_a", "t1");
+    expect(saved).not.toBeNull();
+    const app = await boot(cache);
+    connect(ready());
+    await flush();
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const read = vi.spyOn(cache, "loadLog").mockImplementationOnce(async () => {
+      await gate;
+      return saved;
+    });
+    app.prefetchThread("t1");
+    await flush();
+    expect(read).toHaveBeenCalled();
+    expect(app.getState().logs.t1?.loaded).toBe(true);
+    fake.handlers.status?.({ ...app.getState().connection, latencyMs: 800 });
+    expect(app.getState().logs.t1).toBeUndefined();
+    release();
+    await flush();
+    expect(app.getState().logs.t1).toBeUndefined();
+    expect(fake.followed.provider?.()).toEqual([]);
+  });
+
+  it.each(["slow", "failed", "opened"])("rechecks read-ahead between pages when %s", async (mode) => {
+    fake.client.threadWatch = true;
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let pages = 0;
+    fake.answers.set("get_thread", async () => {
+      await gate;
+      if (mode === "failed") throw new Error("read interrupted");
+      pages++;
+      return { ...page("t3", [], pages), more: pages === 1 };
+    });
+    app.prefetchThread("t3");
+    await flush();
+    expect(fake.followed.provider?.()).toEqual(["t3"]);
+    if (mode === "opened") app.openThread("t3");
+    if (mode !== "failed") fake.handlers.status?.({ ...app.getState().connection, latencyMs: 800 });
+    release();
+    await flush();
+    expect(sent("get_thread")).toHaveLength(mode === "opened" ? 2 : 1);
+    expect(fake.followed.provider?.()).toEqual(mode === "opened" ? ["t3"] : []);
+    expect(app.warmThreadsForTests()).not.toContain("t3");
+  });
+
+  it("drops speculative subscriptions on a slow link and opens a smaller tail on demand", async () => {
+    fake.client.threadWatch = true;
+    fake.client.threadTail = true;
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    app.openThread("t1");
+    await flush();
+    app.prefetchThread("t3");
+    await flush();
+    expect(fake.followed.provider?.()).toEqual(["t1", "t3"]);
+
+    const relay = { ...app.getState().connection, transport: "relay" };
+    fake.request.mockClear();
+    fake.handlers.status?.({ ...relay, latencyMs: 750 });
+    expect(sent("watch_threads").at(-1)?.thread_ids).toEqual(["t1"]);
+    app.prefetchThread("t3");
+    expect(sent("get_thread")).toEqual([]);
+    app.openThread("t3");
+    await flush();
+    expect(sent("get_thread")).toEqual([
+      expect.objectContaining({ thread_id: "t3", tail_turns: 6 }),
+    ]);
+
+    fake.handlers.status?.({ ...relay, latencyMs: 40 });
+    await app.loadThread("t3", 0, { fresh: true });
+    expect(sent("get_thread").at(-1)?.tail_turns).toBe(app.TAIL_TURNS);
+  });
+
+  it("asks for the visible conversation first when several logs need to catch up", async () => {
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null }));
+    await flush();
+    app.openThread("t1");
+    await flush();
+    app.openThread("t3");
+    await flush();
+    fake.request.mockClear();
+    connect(ready({ reconnected: true, resumedFrom: 52 }));
+    await flush();
+    expect(sent("get_thread").map((body) => body.thread_id)).toEqual(["t3", "t1"]);
+  });
+
   /** Lists `count` threads, `w0`…, beside the usual two. */
   function listMany(count: number): string[] {
     const ids = Array.from({ length: count }, (_, index) => `w${index}`);

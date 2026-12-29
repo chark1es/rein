@@ -18,14 +18,15 @@ const file = { host: "host_1", workspace: "/work", path: "out/film.bin" };
 /** A connection that answers `request` with `body` and whose frames the test sends. */
 function connection(body: (send: (seq: number, payload: Uint8Array) => void) => unknown) {
   const listeners = new Set<(data: ArrayBuffer) => void>();
-  const send = (seq: number, payload: Uint8Array) => {
-    const frame = encodeFrame(BinaryKind.BlobChunk, 9, seq, payload);
+  const send = (seq: number, payload: Uint8Array, stream = 9) => {
+    const frame = encodeFrame(BinaryKind.BlobChunk, stream, seq, payload);
     for (const listener of listeners) listener(frame.slice().buffer);
   };
   const request = vi.fn(async () => body(send));
   const client = {
     request,
     ownsDownload: () => true,
+    bulkProgressAt: () => -Infinity,
     onBinary: (listener: (data: ArrayBuffer) => void) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -81,6 +82,83 @@ describe("downloading a workspace file (ADR-256)", () => {
     const download = expect(downloadFile(client, file)).rejects.toThrow(/stopped sending/);
     await vi.advanceTimersByTimeAsync(DOWNLOAD_IDLE_TIMEOUT_MS);
     await download;
+  });
+
+  it.each([4, 16])("keeps %i started streams alive between turns at 64 kbit/s", async (count) => {
+    vi.useFakeTimers();
+    let stream = 0;
+    const { client, send } = connection(() => ({ ...reply(3), stream_id: ++stream }));
+    const downloads = Array.from({ length: count }, () => downloadFile(client, file));
+    for (let seq = 0; seq < 3; seq++) {
+      for (let id = 1; id <= count; id++) {
+        await vi.advanceTimersByTimeAsync(8_192);
+        send(seq, new Uint8Array([id]), id);
+      }
+    }
+    const results = await Promise.all(downloads);
+    for (const [index, result] of results.entries()) {
+      expect(result.bytes).toEqual(new Uint8Array(3).fill(index + 1));
+    }
+  });
+
+  it("waits through a thread response occupying the same session", async () => {
+    vi.useFakeTimers();
+    const { client, send } = connection(() => reply(2));
+    const progress = vi.spyOn(client, "bulkProgressAt");
+    const download = downloadFile(client, file);
+    await Promise.resolve();
+    send(0, Uint8Array.of(1));
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(8_192);
+      progress.mockReturnValue(Date.now());
+    }
+    await vi.advanceTimersByTimeAsync(8_192);
+    send(1, Uint8Array.of(2));
+    expect((await download).bytes).toEqual(Uint8Array.of(1, 2));
+  });
+
+  it("bounds a wait sustained only by thread fragments", async () => {
+    vi.useFakeTimers();
+    const { client } = connection(() => reply(1));
+    const progress = vi.spyOn(client, "bulkProgressAt");
+    const failed = expect(downloadFile(client, file)).rejects.toThrow(/stopped sending/);
+    for (let i = 0; i < 12; i++) {
+      await vi.advanceTimersByTimeAsync(10_000);
+      progress.mockReturnValue(Date.now());
+    }
+    await failed;
+  });
+
+  it("adjusts the rotation when a second machine gets every other record", async () => {
+    vi.useFakeTimers();
+    let stream = 0;
+    const a = connection(() => ({ ...reply(2), stream_id: ++stream }));
+    const b = connection(() => reply(16));
+    const first = Array.from({ length: 8 }, () => downloadFile(a.client, file));
+    const second = downloadFile(b.client, file);
+    for (let i = 0; i < 16; i++) {
+      await vi.advanceTimersByTimeAsync(8_192);
+      a.send(Math.floor(i / 8), Uint8Array.of(i), 1 + (i % 8));
+      await vi.advanceTimersByTimeAsync(8_192);
+      b.send(i, Uint8Array.of(i));
+    }
+    const results = await Promise.all(first);
+    expect(results[0]?.bytes).toEqual(Uint8Array.of(0, 8));
+    expect(results[7]?.bytes).toEqual(Uint8Array.of(7, 15));
+    expect((await second).bytes).toHaveLength(16);
+  });
+
+  it("bounds sibling progress when a started download stops", async () => {
+    vi.useFakeTimers();
+    const { client, send } = connection(() => reply(2));
+    const failed = expect(downloadFile(client, file)).rejects.toThrow(/stopped sending/);
+    await Promise.resolve();
+    send(0, new Uint8Array([1]));
+    for (let i = 0; i < 12; i++) {
+      await vi.advanceTimersByTimeAsync(10_000);
+      send(i, new Uint8Array([2]), 10);
+    }
+    await failed;
   });
 
   it("keeps one workspace stream across multiple waits for transport capacity", async () => {

@@ -8,7 +8,7 @@ import {
   readActiveRemote,
   remoteDescriptor,
 } from "./active";
-import { mintRelayUrlFor } from "./session";
+import { mintRelayUrlFor, relaySockets } from "./session";
 import { machineAdmitted, machineAdmittedNow, noteMachineRefused } from "./switchGate";
 
 /**
@@ -17,8 +17,8 @@ import { machineAdmitted, machineAdmittedNow, noteMachineRefused } from "./switc
  *
  * The direct/tailnet addresses come from `/v1/machines` and are read again on
  * every re-dial (`latestPaths`), so a refresh that learns a new address is
- * used without a reconnect. The relay URL is minted fresh for every attempt
- * because its access token and DPoP proof are short-lived; a mint that fails
+ * used without a reconnect. Each new relay socket gets a fresh URL because
+ * its access token and DPoP proof are short-lived. A mint that fails
  * says why (`RelayMintError`) instead of looking like "no route". Nothing
  * here waits on Connect before the first dial: the switch check uses this
  * device's last answer, and the relay URL is minted while the direct paths
@@ -79,6 +79,7 @@ export function createRemoteTransportFactory(boundMachineId?: string): Transport
             return admitted;
           }
         : null,
+      relaySockets: active ? relaySockets : null,
       mintRelayUrl: async () => {
         const current = bound === null ? null : remoteDescriptor(bound);
         if (!current?.relay) return null;

@@ -304,6 +304,21 @@ describe("every computer at once (ADR-115)", () => {
     await settle();
   });
 
+  it("releases speculative watches when a background computer's link slows", async () => {
+    const local = clientNamed("local");
+    store.prefetchThread("t_1");
+    await settle();
+    expect(local.follow?.()).toEqual(["t_1"]);
+    store.focusMachine(LAPTOP);
+    expect(local.follow?.()).toEqual(["t_1"]);
+    for (const listener of local.handlers.status) {
+      listener({ ...online(), transport: "relay", latencyMs: 800 });
+    }
+    expect(local.follow?.()).toEqual([]);
+    store.focusMachine("local");
+    expect(store.warmThreadsForTests()).toEqual([]);
+  });
+
   it("has an archive when any connected computer does, whichever is in front", () => {
     expect(store.anyThreadArchive()).toBe(false);
     store.patchMachine(LAPTOP, () => ({ threadLifecycle: 6 }));

@@ -43,6 +43,7 @@ import {
   onUsageFrame,
   setFrameFront,
 } from "./frames";
+import { relayLink } from "./linkPace";
 import type { EventEnvelope, ReadyInfo, Transport, TransportHandlers } from "./types";
 import { isProtocolToken } from "./ws";
 
@@ -1049,6 +1050,243 @@ describe("ReinClient", () => {
         steer: false,
       }),
     ).rejects.toMatchObject({ proto: { code: "internal" } });
+  });
+
+  it("extends the default wait on a poor link but respects an explicit deadline", async () => {
+    vi.useFakeTimers();
+    const transport = Object.assign(new FakeTransport(), { slackMs: () => 15_000 });
+    const { client } = harness(() => transport, { requestTimeoutMs: 1_000 });
+    try {
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      transport.answerAll = false;
+      const expired = vi.fn();
+      const normal = client.request({ type: "list_hosts" }).catch(expired);
+      const fixed = client.request({ type: "list_hosts" }, { timeoutMs: 1_000 }).catch(expired);
+      await vi.advanceTimersByTimeAsync(1_001);
+      expect(expired).toHaveBeenCalledTimes(1);
+      await fixed;
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(expired).toHaveBeenCalledTimes(2);
+      await normal;
+    } finally {
+      client.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a slow thread page alive while fragments arrive, up to two minutes", async () => {
+    vi.useFakeTimers();
+    let lastBulk: number | undefined;
+    const transport = Object.assign(new FakeTransport(), {
+      slackMs: () => 15_000,
+      lastBulkAt: () => lastBulk,
+    });
+    const { client } = harness(() => transport);
+    try {
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const read = { type: "get_thread", thread_id: "t1", since_seq: 0 } as const;
+      const expired = vi.fn();
+      const page = client.request(read).catch(expired);
+      const fixed = client.request(read, { timeoutMs: 10_000 }).catch(expired);
+      const listing = client.request({ type: "list_threads", filter: EMPTY_FILTER });
+      await settle();
+      const id = transport.sent.find((frame) => frame.body.type === "list_threads")!.id;
+      for (let i = 0; i < 14; i++) {
+        await vi.advanceTimersByTimeAsync(8_192);
+        lastBulk = Date.now();
+        if (i === 8) transport.reply(id, { type: "threads", threads: [] });
+      }
+      await fixed;
+      expect(await listing).toMatchObject({ type: "threads" });
+      expect(expired).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(120_001 - 14 * 8_192);
+      await page;
+      expect(expired).toHaveBeenCalledTimes(2);
+    } finally {
+      client.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("allows a slow upload replay before a thread page, only for requests behind it", async () => {
+    vi.useFakeTimers();
+    let lastBulk: number | undefined;
+    const transport = Object.assign(new FakeTransport(), { lastBulkAt: () => lastBulk });
+    const { client } = harness(() => transport);
+    try {
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const read = { type: "get_thread", thread_id: "t1", since_seq: 0 } as const;
+      const expired = vi.fn();
+      const older = client.request(read).catch(expired);
+      await settle();
+      const acknowledgements = Array.from({ length: 16 }, () => client.trackUploadChunk());
+      const listing = client.request({ type: "list_threads", filter: EMPTY_FILTER });
+      const fixed = client.request(read, { timeoutMs: 10_000 }).catch(expired);
+      await settle();
+      const id = transport.sent.find((frame) => frame.body.type === "list_threads")!.id;
+      for (const acknowledge of acknowledgements) {
+        await vi.advanceTimersByTimeAsync(6_000);
+        transport.handlers?.onBinary?.(new ArrayBuffer(16));
+        acknowledge();
+      }
+      expect(expired).toHaveBeenCalledTimes(2);
+      await Promise.all([older, fixed]);
+      // The page itself takes the total past two minutes.
+      for (let i = 0; i < 5; i++) {
+        await vi.advanceTimersByTimeAsync(8_192);
+        lastBulk = Date.now();
+      }
+      transport.reply(id, { type: "threads", threads: [] });
+      expect(await listing).toMatchObject({ type: "threads" });
+    } finally {
+      client.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("lets upload control replies follow a large thread page within the progress budget", async () => {
+    vi.useFakeTimers();
+    let lastBulk: number | undefined;
+    const transport = Object.assign(new FakeTransport(), { lastBulkAt: () => lastBulk });
+    const { client } = harness(() => transport);
+    try {
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const begin = client.request({ type: "begin_upload", name: "a", size: 1, mime_hint: null });
+      const query = client.request({ type: "query_upload", upload_id: "b" });
+      const commit = { type: "commit_upload", upload_id: "c", blake3: "00" } as const;
+      const committed = client.request(commit);
+      const expired = vi.fn();
+      const fixed = client.request(commit, { timeoutMs: 10_000 }).catch(expired);
+      for (let i = 0; i < 5; i++) {
+        await vi.advanceTimersByTimeAsync(8_192);
+        lastBulk = Date.now();
+      }
+      expect(expired).toHaveBeenCalledTimes(1);
+      await fixed;
+      const id = (type: string) => transport.sent.find((frame) => frame.body.type === type)!.id;
+      transport.reply(id("begin_upload"), {
+        type: "upload_started",
+        upload: { upload_id: "a", stream_id: 1, chunk_size: 32768 },
+      });
+      transport.reply(id("query_upload"), {
+        type: "upload_status",
+        upload: { upload_id: "b", stream_id: 2, received_bytes: 0, size: 1, committed: null },
+      });
+      transport.reply(id("commit_upload"), {
+        type: "upload_committed",
+        blob: {
+          id: "00",
+          name: "c",
+          size: 1,
+          mime: "text/plain",
+          created_at: "",
+          has_thumbnail: false,
+        },
+      });
+      expect(await begin).toMatchObject({ type: "upload_started" });
+      expect(await query).toMatchObject({ type: "upload_status" });
+      expect(await committed).toMatchObject({ type: "upload_committed" });
+    } finally {
+      client.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("allows file metadata to follow a large thread reply within its progress budget", async () => {
+    vi.useFakeTimers();
+    let lastBulk: number | undefined;
+    const transport = Object.assign(new FakeTransport(), { lastBulkAt: () => lastBulk });
+    const { client } = harness(() => transport);
+    try {
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const file = {
+        type: "fs_download",
+        host: "host_test",
+        workspace: "/work",
+        path: "file",
+      } as const;
+      const download = client.request(file);
+      const expired = vi.fn();
+      const fixed = client.request(file, { timeoutMs: 10_000 }).catch(expired);
+      await settle();
+      const request = transport.sent.find((frame) => frame.body.type === "fs_download");
+      if (!request) throw new Error("missing download request");
+      for (let i = 0; i < 5; i++) {
+        await vi.advanceTimersByTimeAsync(8_192);
+        lastBulk = Date.now();
+      }
+      transport.reply(request.id, { type: "fs_download", name: "file", size: 2, stream_id: 1 });
+      expect(await download).toMatchObject({ type: "fs_download", stream_id: 1 });
+      await fixed;
+      expect(expired).toHaveBeenCalledTimes(1);
+    } finally {
+      client.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("fits two simultaneous thread downloads on a 64 kbit/s relay socket", async () => {
+    vi.useFakeTimers();
+    const bulk: Array<number | undefined> = [];
+    const machines = [0, 1].map((index) => {
+      const transport = Object.assign(new FakeTransport(), {
+        slackMs: () => 15_000,
+        lastBulkAt: () => bulk[index],
+      });
+      const { client } = harness(() => transport);
+      client.start();
+      return { client, transport };
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(1);
+      const pages = machines.map(({ client }) =>
+        client.request({ type: "list_threads", filter: EMPTY_FILTER }),
+      );
+      // One second round trip, then alternating 64 KiB records with
+      // framing overhead. Each machine sees only its own progress.
+      await vi.advanceTimersByTimeAsync(1_000);
+      for (let round = 0; round < 3; round += 1) {
+        for (const [index, { transport }] of machines.entries()) {
+          await vi.advanceTimersByTimeAsync(8_300);
+          bulk[index] = Date.now();
+          if (round === 2) {
+            const id = transport.sent.find((frame) => frame.body.type === "list_threads")!.id;
+            transport.reply(id, { type: "threads", threads: [] });
+          }
+        }
+      }
+      expect(await Promise.all(pages)).toHaveLength(2);
+    } finally {
+      for (const { client } of machines) client.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops waiting for a partial thread response after 25 seconds without progress", async () => {
+    vi.useFakeTimers();
+    const transport = Object.assign(new FakeTransport(), { slackMs: () => 15_000 });
+    const { client } = harness(() => transport);
+    try {
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const expired = vi.fn();
+      const page = client.request({ type: "get_thread", thread_id: "t1", since_seq: 0 }).catch(expired);
+      await vi.advanceTimersByTimeAsync(18_000);
+      transport.handlers?.onMessage(JSON.stringify({ kind: "chunk", index: 0, last: false, data: "{" }));
+      await vi.advanceTimersByTimeAsync(24_999);
+      expect(expired).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2);
+      await page;
+      expect(expired).toHaveBeenCalledTimes(1);
+    } finally {
+      client.stop();
+      vi.useRealTimers();
+    }
   });
 
   it("rejects with the daemon's protocol error", async () => {
@@ -4533,6 +4771,34 @@ describe("Retry now (council r1)", () => {
 });
 
 describe("a network handoff without an online event (council r1)", () => {
+  it("shares a network generation across machines and related browser events", async () => {
+    vi.useFakeTimers();
+    const windowStub = new EventTarget();
+    vi.stubGlobal("window", windowStub);
+    const observed: number[] = [];
+    class RedialTransport extends FakeTransport {
+      readonly redialNow = () => observed.push(relayLink.network);
+    }
+    const clients = [harness(() => new RedialTransport()), harness(() => new RedialTransport())];
+    try {
+      for (const { client } of clients) client.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      const before = relayLink.network;
+      windowStub.dispatchEvent(new Event("online"));
+      expect(observed).toEqual([before + 1, before + 1]);
+      await vi.advanceTimersByTimeAsync(50);
+      windowStub.dispatchEvent(new Event(NETWORK_CHANGED_EVENT));
+      expect(relayLink.network).toBe(before + 1);
+      await vi.advanceTimersByTimeAsync(500);
+      windowStub.dispatchEvent(new Event("online"));
+      expect(relayLink.network).toBe(before + 2);
+    } finally {
+      for (const { client } of clients) client.stop();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
   it("re-dials and probes when navigator.connection changes", async () => {
     vi.useFakeTimers();
     const windowStub = new EventTarget();

@@ -43,6 +43,11 @@ use crate::wire::{
 /// One packet-oriented connection to a peer.
 #[async_trait]
 pub trait Link: Send {
+    /// Relay paths share a bounded downstream queue with other sessions.
+    fn is_relay(&self) -> bool {
+        false
+    }
+
     /// Sends one complete binary transport packet.
     async fn send_packet(&mut self, packet: Vec<u8>) -> Result<(), LinkError>;
     /// Receives the next packet, or `None` when the peer closed the socket.
@@ -81,9 +86,8 @@ pub struct SecureOptions {
     pub tick: Duration,
     /// Largest application frame accepted from a client.
     pub max_frame_bytes: usize,
-    /// Deadline for the whole pre-attach phase of `accept`: handshake, the
-    /// first `Open` record and the `Welcome`. An unauthenticated peer can
-    /// otherwise hold a task open by going silent.
+    /// Deadline for the handshake, Open and Welcome. Relay paths allow at
+    /// least 20 s, with a separate proof deadline for allowed devices.
     pub handshake_timeout: Duration,
     /// How long the socket may stay silent after a `NotPaired` reject before
     /// the server gives up waiting for the client's `IKpsk2` restart.
@@ -551,6 +555,14 @@ impl Drop for Reservation {
     }
 }
 
+/// Waiting for the final proof or ready to commit a two-round-trip open.
+struct PreparedOpen {
+    plan: OpenPlan,
+    path: ServerPath,
+    link: Box<dyn Link>,
+    one_rtt: bool,
+}
+
 struct OpenPlan {
     device: [u8; KEY_LEN],
     previous: Option<[u8; TOKEN_LEN]>,
@@ -1002,8 +1014,8 @@ impl SecureService {
     /// owns the original session keeps running, so a direct-to-relay failover
     /// never restarts `Hello` or replays application state.
     ///
-    /// The pre-attach phase is bounded by `SecureOptions::handshake_timeout`,
-    /// so a peer that goes silent cannot hold the caller's task open.
+    /// Initial handshakes are bounded by `SecureOptions::handshake_timeout`.
+    /// A relay's final proof has a separate bounded wait after Welcome.
     pub async fn accept(
         self: &Arc<Self>,
         link: Box<dyn Link>,
@@ -1030,23 +1042,53 @@ impl SecureService {
         origin: LinkOrigin,
         initial_packet: Option<Vec<u8>>,
     ) -> Result<AcceptOutcome, SecureError> {
-        match tokio::time::timeout(
-            self.options.handshake_timeout,
-            self.accept_unbounded(link, origin, initial_packet),
+        // The relay forwards Open before the client's first Noise packet.
+        // Match the slow-link browser budget even if these arrive far apart.
+        let initial_wait = if link.is_relay() {
+            self.options.handshake_timeout.max(Duration::from_secs(20))
+        } else {
+            self.options.handshake_timeout
+        };
+        let deadline = Instant::now() + initial_wait;
+        let prepared = tokio::time::timeout_at(
+            deadline,
+            self.prepare_open(link, origin, initial_packet),
         )
         .await
-        {
-            Ok(outcome) => outcome,
-            Err(_) => Err(SecureError::Link("handshake timed out".into())),
+        .map_err(|_| SecureError::Link("handshake timed out".into()))??;
+
+        // Only a known device on a relay can reach this longer wait. A
+        // Welcome behind a sibling's replay can take most of the browser's
+        // 20 s dial budget. The proof must still arrive and authenticate
+        // before the session or its application loop can be installed.
+        let resume = prepared.one_rtt && prepared.plan.previous.is_some();
+        let deadline = if prepared.one_rtt && prepared.link.is_relay() {
+            Instant::now() + self.options.handshake_timeout.max(Duration::from_secs(30))
+        } else if resume {
+            Instant::now() + self.options.handshake_timeout
+        } else {
+            deadline
+        };
+        if resume {
+            // An existing application loop need not wait on the new path.
+            let session_id = prepared.plan.ticket.session_id;
+            let service = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout_at(deadline, service.finish_open(prepared)).await;
+            });
+            return Ok(AcceptOutcome::Resumed { session_id });
         }
+        tokio::time::timeout_at(deadline, self.finish_open(prepared))
+            .await
+            .map_err(|_| SecureError::Link("handshake timed out".into()))?
     }
 
-    async fn accept_unbounded(
+    async fn prepare_open(
         self: &Arc<Self>,
         mut link: Box<dyn Link>,
         origin: LinkOrigin,
         initial_packet: Option<Vec<u8>>,
-    ) -> Result<AcceptOutcome, SecureError> {
+    ) -> Result<PreparedOpen, SecureError> {
         // A held service takes no path: the link drops as an unreachable
         // network's would, and the client tries again later.
         if self.paths_held.load(Ordering::SeqCst) {
@@ -1214,17 +1256,13 @@ impl SecureService {
         if one_rtt {
             let reply = path.finish_handshake(&encode_handshake_welcome(&welcome, ack, bits))?;
             send_handshake(&mut *link, session_id, reply).await?;
-            if plan.previous.is_some() {
-                // The session already has an application loop. The caller need
-                // not wait for proof, but this task must still time out.
-                let service = Arc::clone(self);
-                tokio::spawn(async move {
-                    let _ = service.finish_open(plan, path, link, true).await;
-                });
-                return Ok(AcceptOutcome::Resumed { session_id });
-            }
         }
-        self.finish_open(plan, path, link, one_rtt).await
+        Ok(PreparedOpen {
+            plan,
+            path,
+            link,
+            one_rtt,
+        })
     }
 
     /// Where the session of `device` stands now, if there is one.
@@ -1323,11 +1361,14 @@ impl SecureService {
     /// already authenticated under the transport keys.
     async fn finish_open(
         self: &Arc<Self>,
-        plan: OpenPlan,
-        mut path: ServerPath,
-        link: Box<dyn Link>,
-        one_rtt: bool,
+        prepared: PreparedOpen,
     ) -> Result<AcceptOutcome, SecureError> {
+        let PreparedOpen {
+            plan,
+            mut path,
+            link,
+            one_rtt,
+        } = prepared;
         let OpenPlan {
             device,
             previous,
@@ -1345,9 +1386,9 @@ impl SecureService {
             timeout: self.options.path_timeout * 2,
         });
         let proof = if one_rtt {
-            let bytes = tokio::time::timeout(self.options.handshake_timeout, link.recv_packet())
+            let bytes = link
+                .recv_packet()
                 .await
-                .map_err(|_| SecureError::Closed)?
                 .map_err(|e| SecureError::Link(e.to_string()))?
                 .ok_or(SecureError::Closed)?;
             let packet = Packet::decode(&bytes)?;
@@ -1473,6 +1514,7 @@ impl SecureService {
                 }
             }
             let attach = guard.attach_with_mode(path_id, recv_next, send_next, now, mode)?;
+            guard.set_active_relay(link.is_relay());
             guard.note_peer_inflates(inflates);
             // The position a resume reports acknowledges records too.
             endpoint.room.notify_one();
@@ -1480,7 +1522,7 @@ impl SecureService {
                 endpoint.notify.notify_waiters();
             }
             let (ack, bits) = guard.ack_state();
-            let replay = guard.sendable(now, true);
+            let replay = guard.send_batch(now, true);
             drop(guard);
             if app_channels.is_some() {
                 sessions.insert(session_id, Arc::clone(&endpoint));
@@ -1517,11 +1559,9 @@ impl SecureService {
                         .await
                         .ok()?;
                 }
-                for outgoing in replay {
-                    send_outgoing(&mut path, &mut *link, session_id, outgoing, ack, bits)
-                        .await
-                        .ok()?;
-                }
+                send_batch(&mut path, &mut *link, session_id, replay, ack, bits)
+                    .await
+                    .ok()?;
                 if let Some(record) = proof {
                     let mut idle_since = now;
                     if !service
@@ -1893,7 +1933,14 @@ impl SecureService {
         let mut last_wake = 0u64;
         let session_id = session_id_of(&endpoint.session);
         let tick_ms = self.options.tick.as_millis() as u64;
-        let path_timeout_ms = self.options.path_timeout.as_millis() as u64;
+        // A relay ping can sit behind the other machines' downloads. Leave
+        // time for the client's 25 s watchdog plus its idle interval.
+        let timeout = if link.is_relay() {
+            self.options.path_timeout.max(Duration::from_secs(35))
+        } else {
+            self.options.path_timeout
+        };
+        let path_timeout_ms = timeout.as_millis() as u64;
 
         loop {
             // Register for the wake-up before reading any state, so a frame
@@ -2112,7 +2159,16 @@ impl SecureService {
                     reply.ack_bits = ack_bits;
                     send_record(path, link, session_id, reply).await.is_ok()
                 }
-                Ok(Control::Pong { .. }) => true,
+                Ok(Control::Pong { nonce, sent_ms }) => {
+                    lock(session).on_pong(
+                        path_id,
+                        record.ack,
+                        record.ack_bits,
+                        (nonce, sent_ms),
+                        now,
+                    );
+                    true
+                }
                 Ok(Control::Close { .. })
                 | Ok(Control::Open { .. })
                 | Ok(Control::Welcome { .. })
@@ -2370,6 +2426,10 @@ struct BoundedWrites {
 
 #[async_trait]
 impl Link for BoundedWrites {
+    fn is_relay(&self) -> bool {
+        self.inner.is_relay()
+    }
+
     async fn send_packet(&mut self, packet: Vec<u8>) -> Result<(), LinkError> {
         match tokio::time::timeout(self.timeout, self.inner.send_packet(packet)).await {
             Ok(result) => result,
@@ -2419,6 +2479,26 @@ async fn send_record(
     .map_err(|error| SecureError::Link(error.to_string()))
 }
 
+async fn send_batch(
+    path: &mut ServerPath,
+    link: &mut dyn Link,
+    session_id: SessionId,
+    (outgoing, probe): (Vec<Outgoing>, Option<Control>),
+    ack: u64,
+    ack_bits: u32,
+) -> Result<(), SecureError> {
+    for record in outgoing {
+        send_outgoing(path, link, session_id, record, ack, ack_bits).await?;
+    }
+    if let Some(probe) = probe {
+        let mut record = Record::control(&probe);
+        record.ack = ack;
+        record.ack_bits = ack_bits;
+        send_record(path, link, session_id, record).await?;
+    }
+    Ok(())
+}
+
 async fn send_outgoing(
     path: &mut ServerPath,
     link: &mut dyn Link,
@@ -2464,18 +2544,16 @@ async fn flush(
             return true;
         }
         let (ack, ack_bits) = guard.ack_state();
-        let outgoing = guard.sendable(now, all);
+        let outgoing = guard.send_batch(now, all);
         let bare_ack = guard.take_ack(now, ack_delay_ms);
         (outgoing, ack, ack_bits, bare_ack)
     };
     let session_id = session_id_of(session);
-    for record in outgoing {
-        if send_outgoing(path, link, session_id, record, ack, ack_bits)
-            .await
-            .is_err()
-        {
-            return false;
-        }
+    if send_batch(path, link, session_id, outgoing, ack, ack_bits)
+        .await
+        .is_err()
+    {
+        return false;
     }
     if let Some((ack, ack_bits)) = bare_ack {
         let record = Record::ack(ack, ack_bits);
@@ -2606,12 +2684,17 @@ mod tests {
     // ---- round 6: possession of the PSK is proven by the first record ----
 
     struct MemLink {
+        relay: bool,
         tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
         rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     }
 
     #[async_trait]
     impl Link for MemLink {
+        fn is_relay(&self) -> bool {
+            self.relay
+        }
+
         async fn send_packet(&mut self, packet: Vec<u8>) -> Result<(), LinkError> {
             self.tx.send(packet).map_err(|_| LinkError::Closed)
         }
@@ -2624,8 +2707,16 @@ mod tests {
         let (a_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
         let (b_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
         (
-            MemLink { tx: a_tx, rx: a_rx },
-            MemLink { tx: b_tx, rx: b_rx },
+            MemLink {
+                relay: false,
+                tx: a_tx,
+                rx: a_rx,
+            },
+            MemLink {
+                relay: false,
+                tx: b_tx,
+                rx: b_rx,
+            },
         )
     }
 
@@ -3578,17 +3669,33 @@ mod tests {
 
     #[tokio::test]
     async fn one_rtt_plain_ik_establishes_without_separate_open_record() {
+        check_one_rtt_open(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_handshake_and_proof_allow_a_slow_shared_link() {
+        check_one_rtt_open(true).await;
+    }
+
+    async fn check_one_rtt_open(relay: bool) {
         use crate::engine::{Effect, EngineConfig, PathSpec, TransportEngine};
         use rein_protocol::TransportPathKind;
 
         let device = DeviceIdentity::generate().unwrap();
         let service = allowed_service(&device);
         let session = [81u8; SESSION_ID_LEN];
-        let (mut client_link, server_link) = mem_pair();
+        let (mut client_link, mut server_link) = mem_pair();
+        server_link.relay = relay;
         let accept = tokio::spawn({
             let service = Arc::clone(&service);
             async move { service.accept(Box::new(server_link)).await }
         });
+        if relay {
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(12)).await;
+            tokio::task::yield_now().await;
+            assert!(!accept.is_finished());
+        }
 
         let mut engine = TransportEngine::new(EngineConfig::new(
             session,
@@ -3612,6 +3719,11 @@ mod tests {
 
         let msg2 = client_link.recv_packet().await.unwrap().expect("msg2");
         assert_eq!(Packet::decode(&msg2).unwrap().kind, PacketKind::Handshake);
+        if relay {
+            tokio::time::advance(Duration::from_secs(15)).await;
+            assert!(!accept.is_finished());
+            assert_eq!(service.session_count(), 0);
+        }
         let effects = engine.on_packet(path, &msg2, 45).unwrap();
         assert!(
             effects.iter().any(|e| matches!(e, Effect::Established(_))),
@@ -3637,6 +3749,44 @@ mod tests {
         }
         let received = handle.recv().await.expect("frame");
         assert_eq!(received, AppFrame::text("ping"));
+
+        if relay {
+            // The browser may hold its engine clock below the first retry
+            // for an entire upload. Never tick that clock here. Each stream
+            // exceeds one relay window, so progress needs the Pong headers.
+            for chunk in 0..2 {
+                let upload = AppFrame::binary(vec![chunk; 32 * 1024]);
+                for effect in engine.send(upload.clone(), 50).unwrap() {
+                    if let Effect::Send { packet, .. } = effect {
+                        client_link.send_packet(packet).await.unwrap();
+                    }
+                }
+                assert_eq!(handle.recv().await, Some(upload));
+                for _ in 0..240 {
+                    handle.send(AppFrame::text("reply")).unwrap();
+                }
+                let mut delivered = 0;
+                while delivered < 240 {
+                    let packet = tokio::time::timeout(Duration::from_millis(200), client_link.recv_packet())
+                        .await
+                        .expect("the stream must not wait for a retransmit")
+                        .unwrap()
+                        .unwrap();
+                    for effect in engine.on_packet(path, &packet, 50).unwrap() {
+                        match effect {
+                            Effect::Frame(frame) => {
+                                assert_eq!(frame, AppFrame::text("reply"));
+                                delivered += 1;
+                            }
+                            Effect::Send { packet, .. } => {
+                                client_link.send_packet(packet).await.unwrap();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]

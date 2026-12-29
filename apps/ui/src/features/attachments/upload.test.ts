@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { BlobInfo } from "@/gen";
+import { ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { MAX_ATTACHMENT_BYTES } from "./chunker";
 import { decodeFrame } from "./frames";
 import {
   AttachmentUploader,
+  UploadWindow,
   createUploadSnapshot,
   describeUploadFailure,
   formatBytes,
@@ -326,11 +328,16 @@ describe("an upload cut by a dropped connection", () => {
    * A daemon that keeps what it was sent, behind a connection the test drops
    * and brings back. `dropAt` cuts it as that chunk goes out, once.
    */
-  function flakyDaemon(dropAt: number[]) {
+  function flakyDaemon(dropAt: number[], maximum = CHUNK, latencyMs = 40, hold = false) {
+    const acknowledged = vi.fn();
+    const ended = new Set<() => void>();
+    const held: Array<() => void> = [];
     const binary = new Set<(data: ArrayBuffer) => void>();
     const statuses = new Set<(snapshot: { status: string }) => void>();
     const drops = [...dropAt];
     const chunks: number[] = [];
+    let inFlight = 0;
+    let peak = 0;
     const requests: string[] = [];
     let received = 0;
     let snapshot = { status: "online", nextRetryAt: null as number | null };
@@ -339,7 +346,12 @@ describe("an upload cut by a dropped connection", () => {
       for (const listener of [...statuses]) listener(snapshot);
     };
     const client = {
-      getSnapshot: () => snapshot,
+      getSnapshot: () => ({ ...snapshot, transport: "relay", latencyMs }),
+      trackUploadChunk: () => acknowledged,
+      onSessionEnd: (listener: () => void) => {
+        ended.add(listener);
+        return () => ended.delete(listener);
+      },
       onStatus: (listener: (snapshot: { status: string }) => void) => {
         statuses.add(listener);
         return () => statuses.delete(listener);
@@ -352,21 +364,28 @@ describe("an upload cut by a dropped connection", () => {
         const seq = decodeFrame(frame)?.seq ?? -1;
         if (drops[0] === seq) {
           drops.shift();
-          queueMicrotask(() => go("degraded", Date.now() + 1_000));
+          queueMicrotask(() => {
+            go("degraded", Date.now() + 1_000);
+            for (const listener of [...ended]) listener();
+          });
           return;
         }
         chunks.push(seq);
-        received = Math.max(received, seq * CHUNK + frame.length - 16);
+        peak = Math.max(peak, ++inFlight);
+        received += frame.length - 16;
         const ack = new Uint8Array(16);
         ack.set(frame.subarray(0, 16));
         ack[3] = 5;
-        queueMicrotask(() => {
+        const deliver = () => {
+          inFlight -= 1;
           for (const listener of [...binary]) listener(ack.buffer);
-        });
+        };
+        if (hold) held.push(deliver);
+        else queueMicrotask(deliver);
       },
       request: async (request: { type: string }) => {
         requests.push(request.type);
-        const upload = { upload_id: "up_1", stream_id: 7, chunk_size: CHUNK };
+        const upload = { upload_id: "up_1", stream_id: 7, chunk_size: maximum };
         if (request.type === "begin_upload") return { type: "upload_started", upload };
         if (request.type === "query_upload") {
           return { type: "upload_status", upload: { ...upload, received_bytes: received } };
@@ -377,10 +396,193 @@ describe("an upload cut by a dropped connection", () => {
         return { type: "ack" };
       },
     } as unknown as ConstructorParameters<typeof AttachmentUploader>[0];
-    return { client, chunks, requests, go };
+    return { client, chunks, requests, go, held, acknowledged, peak: () => peak };
   }
 
   const file = () => new File(["abcdefghijkl"], "photo.jpg");
+
+  it.each([
+    { rate: 125, rtt: 50, minimum: 0.85 }, // 1 Mbit/s
+    { rate: 625, rtt: 600, minimum: 0.7 }, // 5 Mbit/s
+    { rate: 8, rtt: 1_500, minimum: 0.7 }, // 64 kbit/s
+  ])("accounts for serialized writes at $rate bytes/ms and $rtt ms RTT", async ({
+    rate,
+    rtt,
+    minimum,
+  }) => {
+    let now = 0;
+    let wire = 0;
+    let sent = 0;
+    let peak = 0;
+    const size = 32 * 1024;
+    const count = 160;
+    const acks: { at: number; release: (bytes: number) => void }[] = [];
+    const window = new UploadWindow(flakyDaemon([], size, rtt).client, () => now);
+    const send = (release: (bytes: number) => void) => {
+      wire = Math.max(wire, now) + size / rate;
+      acks.push({ at: wire + rtt, release });
+      peak = Math.max(peak, acks.length);
+      if (++sent < count) window.add(send, size);
+    };
+    window.add(send, size);
+    for (let i = 0; i < count; i++) {
+      await Promise.resolve();
+      const ack = acks.shift();
+      if (!ack) throw new Error("upload stopped");
+      now = ack.at;
+      ack.release(size);
+    }
+    expect((count * size) / (now * rate)).toBeGreaterThan(minimum);
+    expect(peak).toBeLessThanOrEqual(rate === 8 ? 1 : 16);
+  });
+
+  it("shares one upload window and leaves control requests ahead of queued files", async () => {
+    let listener: (data: ArrayBuffer) => void = () => undefined;
+    const inFlight: Uint8Array[] = [];
+    const sent: string[] = [];
+    let streams = 0;
+    let transport = "direct";
+    const client = {
+      getSnapshot: () => ({ status: "online", transport }),
+      onStatus: () => () => undefined,
+      onBinary: (receive: typeof listener) => {
+        listener = receive;
+        return () => undefined;
+      },
+      sendBinary: (frame: Uint8Array) => {
+        inFlight.push(frame);
+        sent.push("chunk");
+      },
+      request: async (request: { type: string }) => {
+        if (request.type === "begin_upload") {
+          const id = ++streams;
+          return {
+            type: "upload_started",
+            upload: { upload_id: String(id), stream_id: id, chunk_size: 1024 * 1024 },
+          };
+        }
+        if (request.type === "commit_upload") return { type: "upload_committed", blob: blob() };
+        sent.push(request.type);
+        return { type: "ack" };
+      },
+    } as unknown as ConstructorParameters<typeof AttachmentUploader>[0];
+    const uploads = Array.from({ length: 10 }, (_, index) =>
+      new AttachmentUploader(client, new File([new Uint8Array(8 * 32768)], String(index))),
+    );
+    const results = uploads.map((upload) => upload.start());
+    await vi.waitFor(() => expect(streams).toBe(10));
+    await vi.waitFor(() => expect(inFlight).toHaveLength(1));
+    transport = "relay";
+    await client.request({ type: "list_hosts" });
+    expect(sent).toEqual(["chunk", "list_hosts"]);
+    const first = decodeFrame(inFlight[0] as Uint8Array)?.streamId;
+    const queued = uploads.find((upload) => upload.getSnapshot().streamId !== first);
+    queued?.cancel();
+    let peak = 0;
+    for (let delivered = 0; delivered < 9 * 8; ) {
+      await Promise.resolve();
+      expect(inFlight.length).toBeGreaterThan(0);
+      peak = Math.max(peak, inFlight.length);
+      expect(inFlight.length).toBeLessThanOrEqual(16);
+      for (const frame of inFlight.splice(0)) {
+        const chunk = decodeFrame(frame);
+        expect(chunk?.payload.byteLength).toBe(32768);
+        expect(chunk?.streamId).not.toBe(queued?.getSnapshot().streamId);
+        const ack = new Uint8Array(16);
+        ack.set(frame.subarray(0, 16));
+        ack[3] = 5;
+        listener(ack.buffer);
+        delivered += 1;
+      }
+    }
+    expect(peak).toBeGreaterThan(1);
+    expect((await Promise.all(results)).filter(Boolean)).toHaveLength(9);
+  });
+
+  it("keeps a full upload flight across degradation and slow relay replay", async () => {
+    vi.useFakeTimers();
+    try {
+      const size = 32 * 1024;
+      const daemon = flakyDaemon([], size, 0, true);
+      const read = daemon.client.getSnapshot;
+      let direct = true;
+      vi.spyOn(daemon.client, "getSnapshot").mockImplementation(() => ({
+        ...read(),
+        transport: direct ? "direct" : "relay",
+      }));
+      const bytes = new Uint8Array(80 * size);
+      const uploader = new AttachmentUploader(daemon.client, new File([bytes], "photo.jpg"));
+      const run = uploader.start();
+      await vi.waitFor(() => expect(daemon.held).toHaveLength(1));
+      for (let i = 0; i < 80 && daemon.held.length < 16; i++) {
+        daemon.held.shift()?.();
+        await Promise.resolve();
+      }
+      expect(daemon.held).toHaveLength(16);
+      const sent = daemon.chunks.length;
+      daemon.go("degraded");
+      await vi.advanceTimersByTimeAsync(190_000);
+      expect(daemon.chunks).toHaveLength(sent);
+      expect(daemon.acknowledged).toHaveBeenCalledTimes(sent - 16);
+      expect(uploader.getSnapshot().phase).toBe("uploading");
+      direct = false;
+      daemon.go("online");
+      for (let i = 0; i < 80 - sent + 16; i++) {
+        await vi.advanceTimersByTimeAsync(6_000);
+        expect(daemon.held.length).toBeGreaterThan(0);
+        daemon.held.shift()?.();
+      }
+      expect(await run).toMatchObject({ size: bytes.length });
+      expect(daemon.requests).toEqual(["begin_upload", "commit_upload"]);
+      expect(daemon.chunks).toEqual(Array.from({ length: 80 }, (_, i) => i));
+      expect(daemon.acknowledged).toHaveBeenCalledTimes(80);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retains the upload id when a recovery query times out", async () => {
+    const daemon = flakyDaemon([1]);
+    const uploader = new AttachmentUploader(daemon.client, file());
+    const run = uploader.start();
+    await vi.waitFor(() => expect(daemon.client.getSnapshot().status).toBe("degraded"));
+    vi.spyOn(daemon.client, "request").mockRejectedValueOnce(
+      new ReinRequestError({ code: "internal", message: "timeout", hint: null }),
+    );
+    daemon.go("online");
+    expect(await run).toBeNull();
+    expect(uploader.getSnapshot().uploadId).toBe("up_1");
+    expect(await uploader.retry()).toMatchObject({ size: 12 });
+    expect(daemon.requests).toEqual(["begin_upload", "query_upload", "commit_upload"]);
+  });
+
+  it("pipelines prompt chunks within a byte budget and resumes a dropped flight", async () => {
+    const daemon = flakyDaemon([3], 1024 * 1024, 700);
+    const bytes = new Uint8Array(40 * 32768 + 100);
+    const uploader = new AttachmentUploader(daemon.client, new File([bytes], "photo.jpg"));
+    const run = uploader.start();
+    await vi.waitFor(() => expect(daemon.client.getSnapshot().status).toBe("degraded"));
+    await vi.waitFor(() => expect(uploader.getSnapshot().phase).toBe("queued"));
+    daemon.go("online");
+    expect(await run).toMatchObject({ size: bytes.length });
+    expect(daemon.chunks).toEqual(Array.from({ length: 41 }, (_, index) => index));
+    expect(daemon.peak()).toBeGreaterThan(1);
+    expect(daemon.peak() * 32768).toBeLessThanOrEqual(512 * 1024);
+  });
+
+  it("uses short relay chunks and resumes with the original size on a faster link", async () => {
+    const daemon = flakyDaemon([1], 1024 * 1024, 900);
+    const bytes = new Uint8Array(80 * 1024);
+    const uploader = new AttachmentUploader(daemon.client, new File([bytes], "photo.jpg"));
+    const run = uploader.start();
+    await vi.waitFor(() => expect(uploader.getSnapshot().phase).toBe("queued"));
+    expect(uploader.getSnapshot()).toMatchObject({ chunkSize: 32768, sentBytes: 32768 });
+    const read = daemon.client.getSnapshot;
+    vi.spyOn(daemon.client, "getSnapshot").mockImplementation(() => ({ ...read(), latencyMs: 40 }));
+    daemon.go("online");
+    expect(await run).toMatchObject({ size: bytes.length });
+    expect(daemon.chunks).toEqual([0, 1, 2]);
+  });
 
   it("goes on from the daemon's byte count once the connection is back, with no Retry", async () => {
     const daemon = flakyDaemon([1]);

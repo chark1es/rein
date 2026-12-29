@@ -10,7 +10,7 @@
 //! can be exercised without sockets; [`crate::server`] wraps it in the axum
 //! connection loop.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -22,8 +22,399 @@ use crate::noise::{Handshake, HandshakeConfig, NoiseError, RekeyLimits, SecureCh
 use crate::session::{AppFrame, Incoming, IncomingKind, Outgoing, SessionError, SessionLayer};
 use crate::wire::{Control, OpenMode, RejectReason, SessionId, TOKEN_LEN};
 
-/// The daemon's retransmit timeout.
-const SERVER_RTO_MS: u64 = 250;
+/// Lower bound on the retransmit timeout for a measured path.
+const MIN_RTO_MS: u64 = 250;
+
+/// The retransmit timeout before the first round trip is measured (RFC 6298).
+const INITIAL_RTO_MS: u64 = 1_000;
+
+/// The longest retransmit timeout. A full window over a very slow link takes
+/// about this long to be acknowledged.
+const MAX_RTO_MS: u64 = 60_000;
+
+// At 64 kbit/s one fragment from each of two machines sharing a socket
+// takes about 16 s. Leave room for the round trip and wire overhead inside
+// the 25 s thread deadline. Only grow after prompt bulk delivery.
+const INITIAL_RELAY_BYTES: usize = 64 * 1024;
+const MAX_RELAY_BYTES: usize = 512 * 1024;
+
+/// When unacknowledged records are sent again (ADR-293).
+///
+/// A timeout shorter than the round trip only lengthens the queue. A
+/// session sequence gap can be repaired on a working path. Loss of a
+/// sealed packet instead breaks that ordered Noise stream and the next
+/// path resumes from the peer's authenticated receive position.
+#[derive(Debug)]
+pub(crate) struct Retransmit {
+    rto_ms: u64,
+    /// Smoothed round trip and its mean deviation.
+    rtt: Option<(u64, u64)>,
+    /// Last sequence, send time and payload bytes through the timed batch.
+    timed: Option<(u64, u64, usize)>,
+    relay_bytes: usize,
+    /// Small replies measure path delay. Bulk replies also pay for the
+    /// bytes they carried and any earlier bytes still in flight.
+    min_rtt_ms: Option<u64>,
+    delivery_bytes_per_ms: Option<u64>,
+    /// Whether this path uses the smaller relay flight.
+    relay: bool,
+    /// Last cumulative progress without a gap on this path.
+    progress_ms: u64,
+    /// Last send time and payload length on this path only.
+    sent_at: BTreeMap<u64, (u64, usize)>,
+    /// Relay records and bytes sent without cumulative progress or a probe.
+    #[cfg(feature = "native")]
+    since_probe: (usize, usize),
+    /// Last sequence covered and the Ping's (nonce, send time). The
+    /// native driver shares its nonce counter with path health probes.
+    probes: VecDeque<(u64, (u64, u64))>,
+    /// The client's last selective acknowledgement.
+    selective: (u64, u32),
+    /// A later record or a probe overtook this record on the ordered relay.
+    missing: Option<u64>,
+}
+
+impl Retransmit {
+    fn new(rto_ms: u64) -> Self {
+        Self {
+            rto_ms,
+            rtt: None,
+            timed: None,
+            relay_bytes: INITIAL_RELAY_BYTES,
+            min_rtt_ms: None,
+            delivery_bytes_per_ms: None,
+            relay: false,
+            progress_ms: 0,
+            sent_at: BTreeMap::new(),
+            #[cfg(feature = "native")]
+            since_probe: (0, 0),
+            probes: VecDeque::new(),
+            selective: (0, 0),
+            missing: None,
+        }
+    }
+
+    /// Notes what is about to be sent. `all` is a replay, not a timeout.
+    fn on_send(&mut self, outgoing: &[Outgoing], all: bool, fresh: bool, now_ms: u64) {
+        let Some(newest) = outgoing.last().map(|record| record.seq) else {
+            return;
+        };
+        let retry = self.sent_at.contains_key(&outgoing[0].seq);
+        for record in outgoing {
+            self.sent_at.insert(record.seq, (now_ms, record.payload.len()));
+        }
+        // A gap can also be reported by a returning path before its
+        // first send of the missing sequence.
+        if retry || self.missing == Some(outgoing[0].seq) {
+            self.missing = None;
+            self.probes.clear();
+        }
+        if retry {
+            // A cumulative ack cannot tell which copy arrived. Even a
+            // retransmit earlier in the window can delay the timed record.
+            self.timed = None;
+            if !all && !self.relay {
+                self.rto_ms = self.rto_ms.saturating_mul(2).min(MAX_RTO_MS);
+            }
+        }
+        if fresh && !retry && self.timed.is_none() {
+            let bytes = if self.relay {
+                self.sent_at.range(..=newest).map(|(_, &(_, len))| len).sum()
+            } else {
+                0
+            };
+            self.timed = Some((newest, now_ms, bytes));
+        }
+    }
+
+    fn forget_through(&mut self, ack: u64) {
+        while self.sent_at.first_key_value().is_some_and(|(&seq, _)| seq <= ack) {
+            self.sent_at.pop_first();
+        }
+        self.probes.retain(|&(through, _)| through > ack);
+    }
+
+    fn relay_limit(&self) -> Option<usize> {
+        self.relay.then_some(self.relay_bytes)
+    }
+
+    /// Compare delivery with the time to transfer that many bytes at the
+    /// observed rate. Comparing a full record directly with an idle ping
+    /// would treat its own transmission as congestion.
+    fn observe_delivery(&mut self, sample: u64, bytes: usize) {
+        if !self.relay {
+            return;
+        }
+        if sample > 2_000 {
+            self.relay_bytes = INITIAL_RELAY_BYTES;
+            self.delivery_bytes_per_ms = None;
+            return;
+        }
+        if bytes < 32 * 1024 {
+            let previous = self.min_rtt_ms;
+            self.min_rtt_ms = Some(previous.map_or(sample, |best| best.min(sample)));
+            if previous != self.min_rtt_ms {
+                self.delivery_bytes_per_ms = None;
+            }
+            return;
+        }
+
+        let base = self.min_rtt_ms.unwrap_or(0);
+        let bytes = bytes as u64;
+        let transfer = sample.saturating_sub(base).max(1);
+        let rate = (bytes / transfer).max(1);
+        if let Some(previous) = self.delivery_bytes_per_ms {
+            let expected = base + bytes.div_ceil(previous);
+            if sample > expected + (base / 2).max(250) {
+                self.relay_bytes = (self.relay_bytes / 2).max(INITIAL_RELAY_BYTES);
+                self.delivery_bytes_per_ms = Some(rate);
+                return;
+            }
+        }
+        self.delivery_bytes_per_ms = Some(rate);
+        if bytes < sample * 32 {
+            return;
+        }
+        // Aim for a round trip of bytes plus a fragment to keep the pipe
+        // busy. Without a small reply for a baseline, grow one step at a time.
+        let target = self.min_rtt_ms.map_or(MAX_RELAY_BYTES, |rtt| {
+            let fragments = (rtt * rate).div_ceil(INITIAL_RELAY_BYTES as u64).max(1);
+            ((fragments + 1) * INITIAL_RELAY_BYTES as u64).min(MAX_RELAY_BYTES as u64) as usize
+        });
+        self.relay_bytes = (self.relay_bytes + INITIAL_RELAY_BYTES).min(target);
+    }
+
+    fn age_window(&mut self, now_ms: u64) {
+        if !self.relay {
+            return;
+        }
+        let idle = now_ms.saturating_sub(self.progress_ms);
+        if idle >= 30_000 {
+            self.relay_bytes = self.relay_bytes.min(if idle >= 60_000 {
+                INITIAL_RELAY_BYTES
+            } else {
+                2 * INITIAL_RELAY_BYTES
+            });
+            self.min_rtt_ms = None;
+            self.delivery_bytes_per_ms = None;
+        }
+    }
+
+    fn observe_rtt(&mut self, sample: u64) {
+        let sample = sample.clamp(1, MAX_RTO_MS);
+        let (rtt, deviation) = match self.rtt {
+            None => (sample, sample / 2),
+            Some((rtt, deviation)) => (
+                (rtt * 7 + sample) / 8,
+                (deviation * 3 + rtt.abs_diff(sample)) / 4,
+            ),
+        };
+        self.rtt = Some((rtt, deviation));
+        self.rto_ms = (rtt + deviation * 4).clamp(MIN_RTO_MS, MAX_RTO_MS);
+    }
+
+    /// Notes an acknowledgement of everything up to `ack`, and of the later
+    /// records in `ack_bits`.
+    pub(crate) fn on_ack(&mut self, ack: u64, ack_bits: u32, now_ms: u64, advanced: bool) {
+        if let Some((seq, sent_ms, bytes)) = self.timed
+            && seq <= ack
+        {
+            self.timed = None;
+            let sample = now_ms.saturating_sub(sent_ms);
+            self.observe_delivery(sample, bytes);
+            self.observe_rtt(sample);
+        }
+        if advanced {
+            self.forget_through(ack);
+            self.missing = None;
+            #[cfg(feature = "native")]
+            {
+                self.since_probe = (0, 0);
+            }
+            // Back off only while stuck on the same gap. A run of missing
+            // records must not inherit the previous record's exponential wait.
+            if let Some((rtt, deviation)) = self.rtt {
+                self.rto_ms = (rtt + deviation * 4).clamp(MIN_RTO_MS, MAX_RTO_MS);
+            }
+            if ack_bits == 0 {
+                self.progress_ms = now_ms;
+            }
+        }
+        // Later session records arrived without the one after `ack`.
+        // Do not wait out a long timeout to fill the gap, but
+        // give the copy time to arrive before sending another.
+        let new_gap = ack_bits != 0 && (self.selective.1 == 0 || self.selective.0 != ack);
+        if new_gap {
+            self.note_gap(ack);
+        }
+        if ack >= self.selective.0 {
+            self.selective = (ack, ack_bits);
+        }
+    }
+
+    fn note_gap(&mut self, ack: u64) {
+        self.missing = ack.checked_add(1);
+        self.relay_bytes = INITIAL_RELAY_BYTES;
+        if !self.relay {
+            let rtt = self.rtt.map_or(INITIAL_RTO_MS, |(rtt, _)| rtt);
+            self.rto_ms = self.rto_ms.min(rtt.clamp(MIN_RTO_MS, INITIAL_RTO_MS));
+        }
+    }
+
+    /// On an ordered relay, elapsed time alone is never evidence of loss.
+    /// Ask for the receive position instead. Back off lost probes but keep
+    /// their deadlines inside the client's quiet-path budget.
+    fn probe_due_at(&self, oldest: Option<u64>) -> Option<u64> {
+        let seq = oldest?;
+        if !self.relay || self.missing == Some(seq) {
+            return None;
+        }
+        let mut from = self.sent_at.get(&seq)?.0.max(self.progress_ms);
+        let mut wait = self.rto_ms.clamp(500, 5_000);
+        for &(through, (_, sent)) in &self.probes {
+            if through >= seq {
+                from = from.max(sent);
+                wait = (wait * 2).min(10_000);
+            }
+        }
+        Some(from.saturating_add(wait))
+    }
+
+    /// The first send on this path is due immediately, even if a competing
+    /// path sent this sequence. A return to a known path keeps its timing.
+    fn due_at(&self, record: &Outgoing, oldest: Option<u64>) -> Option<u64> {
+        let seq = record.seq;
+        if self.is_held(seq) {
+            return None;
+        }
+        let Some(&(sent_ms, _)) = self.sent_at.get(&seq) else {
+            return Some(0);
+        };
+        if self.relay {
+            // Only a selective acknowledgement or a matching Pong can
+            // trigger a repair. Never duplicate the rest of the window.
+            return (Some(seq) == oldest && self.missing == Some(seq))
+                .then(|| sent_ms.saturating_add(MIN_RTO_MS));
+        }
+        Some(sent_ms.max(self.progress_ms).saturating_add(self.rto_ms))
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn native_relay(rtt: Option<u32>) -> Self {
+        let mut timing = Self::new(INITIAL_RTO_MS);
+        timing.relay = true;
+        if let Some(ms) = rtt {
+            timing.observe_rtt(u64::from(ms));
+        }
+        timing
+    }
+
+    fn sendable(&mut self, layer: &mut SessionLayer, now_ms: u64, all: bool) -> Vec<Outgoing> {
+        self.age_window(now_ms);
+        let oldest = layer.oldest_unacked();
+        let (outgoing, fresh) =
+            layer.server_sendable(self.relay_limit(), now_ms, |record| {
+                if all { Some(0) } else { self.due_at(record, oldest) }
+            });
+        self.on_send(&outgoing, all, fresh, now_ms);
+        outgoing
+    }
+
+    /// A browser pacing a long upload can run out of engine time for a bare
+    /// ack. A Ping elicits an immediate Pong with its current receive position
+    /// even if its clock is stopped. Ask after 32 KiB or 48 records
+    /// without progress, after a repair, or on timeout.
+    #[cfg(feature = "native")]
+    pub(crate) fn send_batch(
+        &mut self,
+        layer: &mut SessionLayer,
+        now_ms: u64,
+        all: bool,
+        nonce: Option<u64>,
+    ) -> (Vec<Outgoing>, Option<Control>) {
+        let retries = layer.retransmits();
+        let outgoing = self.sendable(layer, now_ms, all);
+        if !self.relay {
+            return (outgoing, None);
+        }
+        self.since_probe.0 += outgoing.len();
+        self.since_probe.1 += outgoing.iter().map(|r| r.payload.len()).sum::<usize>();
+        let timeout = self.probe_due_at(layer.oldest_unacked()).is_some_and(|at| at <= now_ms);
+        let repair = !all && layer.retransmits() > retries;
+        if !timeout && !repair && self.since_probe.0 < 48 && self.since_probe.1 < 32 * 1024 {
+            return (outgoing, None);
+        }
+        let Some((&through, _)) = self.sent_at.last_key_value() else {
+            return (outgoing, None);
+        };
+        self.since_probe = (0, 0);
+        // A delayed Pong can arrive after another probe. Bound the history
+        // even when every probe on a stalled path is lost.
+        if self.probes.len() == 8 {
+            self.probes.pop_front();
+        }
+        let nonce = nonce.unwrap_or(through);
+        self.probes.push_back((through, (nonce, now_ms)));
+        (outgoing, Some(Control::Ping { nonce, sent_ms: now_ms }))
+    }
+
+    /// A control reply carries the same authenticated acknowledgement as a
+    /// data record. Unlike data it must never promote a standby path.
+    #[cfg(feature = "native")]
+    pub(crate) fn on_pong(
+        &mut self,
+        layer: &mut SessionLayer,
+        ack: u64,
+        bits: u32,
+        probe: (u64, u64),
+        now_ms: u64,
+    ) {
+        if !self.relay
+            || ack < layer.peer_ack()
+            || ack >= layer.next_seq()
+        {
+            return;
+        }
+        let Some(index) = self.probes.iter().position(|&(_, pending)| pending == probe) else {
+            return;
+        };
+        let through = self.probes[index].0;
+        self.probes.drain(..=index);
+        // The echo uniquely identifies this Ping even if a payload was
+        // retransmitted. Take only one sample from the same exchange.
+        let (_, sent_ms) = probe;
+        if let Some((seq, start, bytes)) = self.timed
+            && seq <= ack
+        {
+            self.timed = None;
+            self.observe_delivery(now_ms.saturating_sub(start), bytes);
+        }
+        self.observe_rtt(now_ms.saturating_sub(sent_ms));
+        self.on_ack(ack, bits, now_ms, ack > layer.peer_ack());
+        layer.apply_peer_position(ack + 1);
+        if through > ack {
+            self.note_gap(ack);
+        }
+    }
+
+    /// When a retransmit or a coalesced acknowledgement is next due, so a
+    /// path task sleeps until then instead of waking on a fixed tick.
+    pub(crate) fn next_deadline(&self, layer: &SessionLayer, ack_delay_ms: u64) -> Option<u64> {
+        let oldest = layer.oldest_unacked();
+        let data = layer.server_deadline(self.relay_limit(), ack_delay_ms, |record| {
+            self.due_at(record, oldest)
+        });
+        data.into_iter().chain(self.probe_due_at(oldest)).min()
+    }
+
+    /// Whether the client already holds `seq`, waiting for an earlier record.
+    fn is_held(&self, seq: u64) -> bool {
+        let (ack, bits) = self.selective;
+        seq.checked_sub(ack)
+            .and_then(|distance| distance.checked_sub(2))
+            .is_some_and(|offset| offset < 32 && bits & (1u32 << offset) != 0)
+    }
+}
 
 /// Daemon policy for accepting a device key.
 #[derive(Clone, Debug, Default)]
@@ -365,6 +756,10 @@ pub struct ServerSession {
     /// bulk frames only while it is set; written only under the session
     /// lock, as a path attaches.
     peer_inflates: Arc<AtomicBool>,
+    /// Retransmit timing on the active path.
+    retransmit: Retransmit,
+    /// Timing and send positions of attached but inactive paths.
+    standby: BTreeMap<PathId, Retransmit>,
 }
 
 /// Where a session stood just before the daemon answered a 2.7.0 handshake.
@@ -423,6 +818,8 @@ impl ServerSession {
             #[cfg(feature = "native")]
             superseded: false,
             peer_inflates: Arc::default(),
+            retransmit: Retransmit::new(INITIAL_RTO_MS),
+            standby: BTreeMap::new(),
         })
     }
 
@@ -443,6 +840,8 @@ impl ServerSession {
             #[cfg(feature = "native")]
             superseded: false,
             peer_inflates: Arc::default(),
+            retransmit: Retransmit::new(INITIAL_RTO_MS),
+            standby: BTreeMap::new(),
         }
     }
 
@@ -605,6 +1004,8 @@ impl ServerSession {
                 self.engine_id = Some(id);
                 detached_others = !self.attached.is_empty();
                 self.attached.clear();
+                self.standby.clear();
+                self.active_path = None;
                 self.layer = SessionLayer::new();
             }
             // Never moves the session back: a delayed Open would deliver
@@ -621,7 +1022,7 @@ impl ServerSession {
             }
         }
         self.attached.insert(path);
-        self.active_path = Some(path);
+        self.select_path(Some(path));
         self.last_seen_ms = now_ms;
         #[cfg(feature = "native")]
         {
@@ -638,12 +1039,44 @@ impl ServerSession {
         })
     }
 
+    #[cfg(any(feature = "native", test))]
+    pub(crate) fn set_active_relay(&mut self, relay: bool) {
+        self.retransmit.relay = relay;
+    }
+
+    fn select_path(&mut self, next: Option<PathId>) {
+        if self.active_path == next {
+            return;
+        }
+        let previous = self.active_path;
+        self.active_path = next;
+        let mut next_state = next
+            .and_then(|path| self.standby.remove(&path))
+            .unwrap_or_else(|| Retransmit::new(INITIAL_RTO_MS));
+        // The other path or a resume may have advanced the shared cursor.
+        next_state.forget_through(self.layer.peer_ack());
+        let mut old = std::mem::replace(&mut self.retransmit, next_state);
+        if let Some(path) = previous.filter(|id| self.attached.contains(id)) {
+            // A later acknowledgement may refer to the competing path's
+            // copy. Keep the estimate, but never finish this sample.
+            old.timed = None;
+            old.relay_bytes = INITIAL_RELAY_BYTES;
+            old.min_rtt_ms = None;
+            old.delivery_bytes_per_ms = None;
+            old.selective = (0, 0);
+            old.missing = None;
+            old.probes.clear();
+            self.standby.insert(path, old);
+        }
+    }
+
     /// Detaches a path, promoting the most recently attached remaining path if
     /// it was active.
     pub fn detach(&mut self, path: PathId) -> Option<PathId> {
         self.attached.remove(&path);
+        self.standby.remove(&path);
         if self.active_path == Some(path) {
-            self.active_path = self.attached.iter().next_back().copied();
+            self.select_path(self.attached.iter().next_back().copied());
         }
         self.active_path
     }
@@ -676,7 +1109,10 @@ impl ServerSession {
             return Err(SessionError::Protocol("a client sent a compressed frame"));
         }
         self.mark_seen(now_ms);
-        self.active_path = Some(path);
+        self.select_path(Some(path));
+        let advanced = record.ack > self.layer.peer_ack();
+        self.retransmit
+            .on_ack(record.ack, record.ack_bits, now_ms, advanced);
         self.layer.on_record(record, now_ms)?;
         // Uncompressed frames are bounded by the receive window already, so
         // the daemon hands on everything in order at once. A drain stops at
@@ -693,6 +1129,9 @@ impl ServerSession {
 
     /// Queues one outgoing frame.
     pub fn send(&mut self, frame: AppFrame, now_ms: u64) -> Result<(), SessionError> {
+        // The command loop may admit several downloads before the path
+        // task wakes. Apply the idle limit before it admits another one.
+        self.retransmit.age_window(now_ms);
         self.layer.enqueue(frame, now_ms)
     }
 
@@ -705,18 +1144,44 @@ impl ServerSession {
     /// retransmit window now, leaving the rest of it to other traffic.
     #[cfg(feature = "native")]
     pub fn has_room_for_download(&self, payload_len: usize) -> bool {
+        if let Some(limit) = self.retransmit.relay_limit() {
+            // Live events may keep the queue nonempty indefinitely. Admit
+            // one full download fragment behind a modest event backlog.
+            // This only queues it in sequence. The wire limit still applies.
+            let admission = limit.saturating_add(16 * 1024).max(payload_len);
+            return self.layer.has_room_for_download_with_limit(payload_len, admission);
+        }
         self.layer.has_room_for_download(payload_len)
     }
 
     /// Records to send on the active path now.
     pub fn sendable(&mut self, now_ms: u64, all: bool) -> Vec<Outgoing> {
-        self.layer.sendable(now_ms, SERVER_RTO_MS, all)
+        self.retransmit.sendable(&mut self.layer, now_ms, all)
     }
 
-    /// When a retransmit or a coalesced acknowledgement is next due, so a
-    /// path task sleeps until then instead of waking on a fixed tick.
+    #[cfg(feature = "native")]
+    pub(crate) fn send_batch(&mut self, now_ms: u64, all: bool) -> (Vec<Outgoing>, Option<Control>) {
+        self.retransmit.send_batch(&mut self.layer, now_ms, all, None)
+    }
+
+    /// Control replies must never promote a standby path.
+    #[cfg(feature = "native")]
+    pub(crate) fn on_pong(
+        &mut self,
+        path: PathId,
+        ack: u64,
+        bits: u32,
+        probe: (u64, u64),
+        now_ms: u64,
+    ) {
+        if self.active_path == Some(path) {
+            self.retransmit.on_pong(&mut self.layer, ack, bits, probe, now_ms);
+        }
+    }
+
+    /// When a retransmit, relay probe or coalesced acknowledgement is due.
     pub fn next_deadline(&self, ack_delay_ms: u64) -> Option<u64> {
-        self.layer.next_deadline(SERVER_RTO_MS, ack_delay_ms)
+        self.retransmit.next_deadline(&self.layer, ack_delay_ms)
     }
 
     /// Whether a bare acknowledgement is due.
@@ -849,6 +1314,372 @@ mod tests {
         assert_eq!(session.active_path, Some(2));
         // The unacked second record is retransmitted on the new path.
         assert_eq!(session.sendable(10, true).len(), 1);
+    }
+
+    fn acknowledge(session: &mut ServerSession, ack: u64, ack_bits: u32, now_ms: u64) {
+        let ack = Incoming {
+            kind: IncomingKind::Ack,
+            binary: false,
+            compressed: false,
+            msg_id: 0,
+            frag_index: 0,
+            frag_last: true,
+            seq: 0,
+            ack,
+            ack_bits,
+            payload: Vec::new(),
+        };
+        session.on_record(1, ack, now_ms).unwrap();
+    }
+
+    #[test]
+    fn a_slow_link_is_not_sent_copies_of_what_is_still_on_its_way() {
+        let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
+        session.attach(1, 1, 1, 0).unwrap();
+        session.send(AppFrame::text("a"), 0).unwrap();
+        assert_eq!(session.sendable(0, false).len(), 1);
+        assert!(session.sendable(900, false).is_empty());
+        acknowledge(&mut session, 1, 0, 900);
+
+        // The measured 900 ms round trip sets the pace, then backs off.
+        session.send(AppFrame::text("b"), 1_000).unwrap();
+        assert_eq!(session.sendable(1_000, false).len(), 1);
+        assert!(session.sendable(3_600, false).is_empty());
+        assert_eq!(session.sendable(3_700, false).len(), 1);
+        assert!(session.sendable(9_000, false).is_empty());
+        assert_eq!(session.sendable(9_100, false).len(), 1);
+
+        // Moving to another path does not wait for the old path's timeout.
+        session.attach(2, 2, 1, 9_200).unwrap();
+        assert_eq!(session.sendable(9_200, true).len(), 1);
+        session.detach(2);
+        assert!(session.sendable(9_450, false).is_empty());
+        assert_eq!(session.retransmit.rtt, Some((900, 450)));
+        assert!(session.retransmit.timed.is_none());
+    }
+
+    #[test]
+    fn a_relay_bounds_replies_and_replay_and_wakes_only_for_the_visible_window() {
+        let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
+        session.attach(1, 1, 1, 0).unwrap();
+        session.set_active_relay(true);
+        for _ in 0..300 {
+            session.send(AppFrame::text("event"), 0).unwrap();
+        }
+        assert_eq!(session.sendable(0, false).len(), 128);
+        assert_eq!(session.next_deadline(40), Some(INITIAL_RTO_MS));
+        assert!(session.sendable(INITIAL_RTO_MS, false).is_empty());
+        acknowledge(&mut session, 100, 0, 1_100);
+        let next = session.sendable(1_100, false);
+        assert_eq!(next.len(), 100);
+        assert_eq!(next[0].seq, 129);
+        session.attach(2, 101, 1, 1_200).unwrap();
+        session.set_active_relay(true);
+        assert_eq!(session.sendable(1_200, true).len(), 128);
+        assert!(session.retransmit.timed.is_none());
+        session.detach(2);
+        assert!(session.sendable(1_450, false).is_empty());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn continuous_events_cannot_starve_a_full_download_fragment() {
+        let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
+        session.attach(1, 1, 1, 0).unwrap();
+        session.set_active_relay(true);
+        let event = AppFrame::text("e".repeat(256));
+        // A new event every 500 ms, each ack 900 ms later. The queue
+        // never empties, even on a healthy link.
+        for at in [0, 500] {
+            session.send(event.clone(), at).unwrap();
+            assert_eq!(session.sendable(at, false).len(), 1);
+        }
+        let size = crate::MAX_FRAGMENT_BYTES;
+        assert!(session.has_room_for_download(size));
+        session.send(AppFrame::binary(vec![0; size]), 500).unwrap();
+        assert!(!session.has_room_for_download(size));
+        assert!(session.sendable(500, false).is_empty());
+        acknowledge(&mut session, 1, 0, 900);
+        session.send(event.clone(), 1_000).unwrap();
+        assert!(session.sendable(1_000, false).is_empty());
+        acknowledge(&mut session, 2, 0, 1_400);
+        let flight = session.sendable(1_400, false);
+        assert_eq!(flight.len(), 1);
+        assert_eq!(flight[0].seq, 3);
+        assert_eq!(flight[0].payload.len(), size);
+        session.send(event, 1_500).unwrap();
+        acknowledge(&mut session, 3, 0, 2_300);
+        assert_eq!(session.sendable(2_300, false).len(), 2);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn only_prompt_bulk_delivery_opens_more_room_for_downloads() {
+        let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
+        session.attach(1, 1, 1, 0).unwrap();
+        session.set_active_relay(true);
+        let size = crate::MAX_FRAGMENT_BYTES;
+        assert!(session.has_room_for_download(size));
+        session.send(AppFrame::binary(vec![0; size]), 0).unwrap();
+        assert!(!session.has_room_for_download(size));
+        assert_eq!(session.send_batch(0, false).0.len(), 1);
+        session.on_pong(1, 1, 0, (1, 0), 700);
+        for _ in 0..2 {
+            assert!(session.has_room_for_download(size));
+            session.send(AppFrame::binary(vec![0; size]), 700).unwrap();
+        }
+        assert_eq!(session.send_batch(700, false).0.len(), 2);
+        acknowledge(&mut session, 3, 0, 2_500);
+        assert_eq!(session.retransmit.relay_bytes, INITIAL_RELAY_BYTES);
+    }
+
+    #[test]
+    fn mixed_replies_allow_for_the_transfer_time_and_keep_capacity_across_a_pause() {
+        for (base, bytes_per_ms, expected) in [(190, 125, 2), (600, 250, 4), (600, 1_250, 8)] {
+            let mut timing = Retransmit::new(INITIAL_RTO_MS);
+            timing.relay = true;
+            for _ in 0..8 {
+                timing.observe_delivery(base, 100);
+                let bytes = timing.relay_bytes;
+                let transfer = (bytes as u64).div_ceil(bytes_per_ms);
+                timing.observe_delivery(base + transfer, bytes);
+            }
+            assert_eq!(timing.relay_bytes, expected * INITIAL_RELAY_BYTES);
+            timing.age_window(10_000);
+            assert_eq!(timing.relay_bytes, expected * INITIAL_RELAY_BYTES);
+            timing.age_window(30_000);
+            assert_eq!(timing.relay_bytes, 2 * INITIAL_RELAY_BYTES);
+            timing.age_window(60_000);
+            assert_eq!(timing.relay_bytes, INITIAL_RELAY_BYTES);
+        }
+    }
+
+    #[test]
+    fn a_relay_bounds_large_replies_and_a_direct_path_can_take_the_whole_backlog() {
+        let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
+        session.attach(1, 1, 1, 0).unwrap();
+        session.set_active_relay(true);
+        for _ in 0..2 {
+            session.send(AppFrame::binary(vec![0; 512 * 1024]), 0).unwrap();
+        }
+        let flight = session.sendable(0, true);
+        assert_eq!(flight.len(), 1);
+        assert_eq!(flight[0].payload.len(), crate::MAX_FRAGMENT_BYTES);
+        assert!(session.sendable(1, false).is_empty());
+        session.attach(2, 1, 1, 2).unwrap();
+        let direct = session.sendable(2, true);
+        assert_eq!(direct.iter().map(|r| r.payload.len()).sum::<usize>(), 1024 * 1024);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_slow_relay_learns_from_the_first_reply_without_replaying_it() {
+        for latency in [1_500, 2_000] {
+            let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
+            session.attach(1, 1, 1, 0).unwrap();
+            session.set_active_relay(true);
+            for seq in 1..=5 {
+                let now = (seq - 1) * 3_000;
+                session.send(AppFrame::text("reply"), now).unwrap();
+                assert_eq!(session.send_batch(now, false).0.len(), 1);
+                let (data, probe) = session.send_batch(now + INITIAL_RTO_MS, false);
+                assert!(data.is_empty());
+                assert_eq!(probe.is_some(), seq == 1);
+                acknowledge(&mut session, seq, 0, now + latency);
+                assert_eq!(session.retransmit.rtt.unwrap().0, latency);
+                assert_eq!(session.next_deadline(40), None);
+            }
+            assert_eq!(session.layer.retransmits(), 0);
+        }
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn lost_probes_back_off_and_a_late_echo_can_still_acknowledge_data() {
+        let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
+        session.attach(1, 1, 1, 0).unwrap();
+        session.set_active_relay(true);
+        session.send(AppFrame::text("reply"), 0).unwrap();
+        session.send_batch(0, false);
+        for now in [1_000, 3_000, 7_000] {
+            assert_eq!(session.next_deadline(40), Some(now));
+            let (data, probe) = session.send_batch(now, false);
+            assert!(data.is_empty());
+            assert!(matches!(probe, Some(Control::Ping { nonce: 1, sent_ms }) if sent_ms == now));
+        }
+        session.on_pong(1, 1, 0, (1, 2_999), 7_100);
+        assert_eq!(session.layer.peer_ack(), 0);
+        session.on_pong(1, 1, 0, (1, 3_000), 7_200);
+        assert_eq!(session.retransmit.rtt, Some((4_200, 2_100)));
+        assert_eq!(session.next_deadline(40), None);
+        assert_eq!(session.layer.retransmits(), 0);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_slow_download_does_not_retry_each_fragment_while_it_drains() {
+        for bytes_per_ms in [8, 16] {
+            let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
+            session.attach(1, 1, 1, 0).unwrap();
+            session.set_active_relay(true);
+            session.send(AppFrame::binary(vec![0; 512 * 1024]), 0).unwrap();
+            let mut now = 0;
+            let mut flight = VecDeque::from(session.send_batch(now, false).0);
+            let mut delivered = 0;
+            while let Some(record) = flight.pop_front() {
+                let arrives = now + (record.payload.len() as u64).div_ceil(bytes_per_ms) + 200;
+                while let Some(at) = session.next_deadline(40).filter(|at| *at < arrives) {
+                    let (data, probe) = session.send_batch(at, false);
+                    assert!(data.is_empty());
+                    assert!(probe.is_some());
+                    assert!(session.next_deadline(40).unwrap() > at);
+                }
+                now = arrives;
+                delivered += record.payload.len();
+                acknowledge(&mut session, record.seq, 0, now);
+                flight.extend(session.send_batch(now, false).0);
+            }
+            assert_eq!(delivered, 512 * 1024);
+            assert_eq!(session.layer.retransmits(), 0);
+        }
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_probe_overtaking_a_missing_bulk_record_allows_an_early_repair() {
+        let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
+        session.attach(1, 1, 1, 0).unwrap();
+        session.set_active_relay(true);
+        session.send(AppFrame::binary(vec![0; 60 * 1024]), 0).unwrap();
+        let (_, probe) = session.send_batch(0, false);
+        let Some(Control::Ping { nonce, sent_ms }) = probe else {
+            panic!("missing probe");
+        };
+        assert!(session.sendable(1_000, false).is_empty());
+        session.on_pong(1, 0, 0, (nonce, sent_ms), 1_001);
+        assert_eq!(session.sendable(1_001, false).len(), 1);
+        session.on_pong(1, 0, 0, (nonce, sent_ms), 1_002);
+        assert!(session.sendable(3_002, false).is_empty());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_bulk_replay_requests_progress_only_from_the_active_relay() {
+        let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
+        session.attach(1, 1, 1, 0).unwrap();
+        session.set_active_relay(true);
+        session.send(AppFrame::binary(vec![0; 60 * 1024]), 0).unwrap();
+        session.attach(2, 1, 1, 10).unwrap();
+        session.set_active_relay(true);
+        let (records, probe) = session.send_batch(10, true);
+        let ack = records.last().unwrap().seq;
+        assert!(matches!(probe, Some(Control::Ping { .. })));
+        session.on_pong(1, ack, 0, (ack, 10), 20);
+        assert_eq!(session.active_path, Some(2));
+        assert_eq!(session.next_deadline(40), Some(2_010));
+        session.on_pong(2, ack, 0, (ack, 10), 30);
+        assert_eq!(session.next_deadline(40), None);
+    }
+
+    #[test]
+    fn a_replay_does_not_postpone_the_original_paths_retry() {
+        let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
+        session.attach(1, 1, 1, 0).unwrap();
+        session.send(AppFrame::text("pending"), 0).unwrap();
+        assert_eq!(session.sendable(0, false).len(), 1);
+        session.attach(2, 1, 1, 900).unwrap();
+        assert_eq!(session.sendable(900, true).len(), 1);
+        assert_eq!(session.next_deadline(40), Some(1_900));
+        session.detach(2);
+        assert_eq!(session.next_deadline(40), Some(1_000));
+        assert!(session.sendable(950, false).is_empty());
+        assert_eq!(session.sendable(1_000, false).len(), 1);
+    }
+
+    #[test]
+    fn a_returning_path_sends_only_what_it_missed() {
+        let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
+        session.attach(1, 1, 1, 0).unwrap();
+        session.send(AppFrame::text("a"), 0).unwrap();
+        session.sendable(0, false);
+        session.attach(2, 1, 1, 10).unwrap();
+        session.send(AppFrame::text("b"), 10).unwrap();
+        session.sendable(10, true);
+        acknowledge(&mut session, 0, 0, 50);
+        let recovered = session.sendable(50, false);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].seq, 2);
+        assert!(session.retransmit.timed.is_none());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_missing_relay_tail_repairs_one_confirmed_gap_per_pong() {
+        let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
+        session.attach(1, 1, 1, 0).unwrap();
+        session.set_active_relay(true);
+        for _ in 0..8 {
+            session.send(AppFrame::text("event"), 0).unwrap();
+        }
+        assert_eq!(session.send_batch(0, false).0.len(), 8);
+        let mut now = INITIAL_RTO_MS;
+        let (data, mut probe) = session.send_batch(now, false);
+        assert!(data.is_empty());
+        for seq in 1..=8 {
+            let Some(Control::Ping { nonce, sent_ms }) = probe else {
+                panic!("missing probe");
+            };
+            now += 200;
+            session.on_pong(1, seq - 1, 0, (nonce, sent_ms), now);
+            let (repair, next) = session.send_batch(now, false);
+            assert_eq!(repair.len(), 1);
+            assert_eq!(repair[0].seq, seq);
+            assert!(session.retransmit.timed.is_none());
+            assert_eq!(session.retransmit.rtt.unwrap().0, 200);
+            probe = next;
+        }
+        acknowledge(&mut session, 8, 0, now + 200);
+        assert_eq!(session.next_deadline(40), None);
+    }
+
+    #[test]
+    fn a_window_draining_in_order_waits_for_progress_to_stop() {
+        let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
+        session.attach(1, 1, 1, 0).unwrap();
+        for text in ["a", "b", "c"] {
+            session.send(AppFrame::text(text), 0).unwrap();
+        }
+        assert_eq!(session.sendable(0, false).len(), 3);
+        acknowledge(&mut session, 1, 0, 900);
+        assert!(session.sendable(1_000, false).is_empty());
+        acknowledge(&mut session, 2, 0, 1_800);
+        session.send(AppFrame::text("d"), 1_900).unwrap();
+        let fresh = session.sendable(1_900, false);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].seq, 4);
+        // Duplicate acknowledgements do not defer recovery indefinitely.
+        acknowledge(&mut session, 2, 0, 2_700);
+        assert_eq!(session.next_deadline(40), Some(2_800));
+        let retry = session.sendable(2_800, false);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].seq, 3);
+    }
+
+    #[test]
+    fn only_the_missing_session_record_is_sent_again() {
+        let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
+        session.attach(1, 1, 1, 0).unwrap();
+        for text in ["a", "b", "c"] {
+            session.send(AppFrame::text(text), 0).unwrap();
+        }
+        assert_eq!(session.sendable(0, false).len(), 3);
+        // Record 1 is missing; 2 and 3 arrived.
+        acknowledge(&mut session, 0, 0b11, 100);
+        let again = session.sendable(1_000, false);
+        assert_eq!(
+            again.iter().map(|record| record.seq).collect::<Vec<_>>(),
+            [1]
+        );
     }
 
     #[test]

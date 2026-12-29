@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "@/lib/i18n";
+import type { RemoteCredentials } from "./connect";
 
 /**
  * The hosted web app (ADR-098) is served by a relay at `/app/`. It signs in to
@@ -56,8 +57,12 @@ vi.mock("./connect", async (original) => ({
   ),
   writeCredentials: vi.fn(async () => {}),
   ConnectClient: class {
-    device: { id: string };
-    constructor(credentials: { device: { id: string } }) {
+    connectUrl: string;
+    user: RemoteCredentials["user"];
+    device: RemoteCredentials["device"];
+    constructor(credentials: RemoteCredentials) {
+      this.connectUrl = credentials.connectUrl;
+      this.user = credentials.user;
       this.device = credentials.device;
     }
     async listMachines() {
@@ -80,6 +85,33 @@ vi.mock("./connect", async (original) => ({
     }
   },
 }));
+
+function savedAccount(): RemoteCredentials {
+  return {
+    connectUrl: "https://relay.example",
+    tokens: {
+      access_token: ["access", "e2e"].join("-"),
+      refresh_token: ["refresh", "e2e"].join("-"),
+      expires_in: 3600,
+      token_type: "Bearer",
+    },
+    expires_at: Date.now() + 3_600_000,
+    user: { id: "u1", email: "u@example.com", display_name: "U", avatar_url: null },
+    device: {
+      id: "d1",
+      name: "web",
+      kind: "web",
+      platform: "web",
+      machine_id: null,
+      proof_public_key: "proof",
+      noise_static_public_key: "noise",
+      created_at: new Date(0).toISOString(),
+      last_seen: null,
+      revoked_at: null,
+      scopes: [],
+    },
+  };
+}
 
 function memoryStorage(): Storage {
   const map = new Map<string, string>();
@@ -158,6 +190,20 @@ afterEach(() => {
 });
 
 describe("hosted web app sign-in", () => {
+  it("shares the first credential read and client with the relay dial", async () => {
+    const { store } = await hostedApp("/app/");
+    const { readCredentials } = await import("./connect");
+    const { loadConnectClient, currentConnectClient } = await import("./session");
+    vi.mocked(readCredentials).mockClear().mockResolvedValueOnce(savedAccount());
+
+    store.initializeRemote();
+    const dialing = await loadConnectClient();
+    await vi.waitFor(() => expect(store.getRemoteState().lastSyncAt).not.toBeNull());
+    expect(readCredentials).toHaveBeenCalledTimes(1);
+    expect(dialing).not.toBeNull();
+    expect(currentConnectClient()).toBe(dialing);
+  });
+
   it("uses the relay that served the page", async () => {
     const { store } = await hostedApp("/app/");
     expect(store.DEFAULT_CONNECT_URL).toBe("https://relay.example");
@@ -294,17 +340,7 @@ describe("hosted web app sign-in", () => {
     const connect = await import("./connect");
     const { pushToast } = await import("@/lib/store/appStore");
     vi.mocked(pushToast).mockClear();
-    vi.mocked(connect.readCredentials).mockResolvedValueOnce({
-      connectUrl: "https://relay.example",
-      tokens: {
-        access_token: ["access", "e2e"].join("-"),
-        refresh_token: ["refresh", "e2e"].join("-"),
-        expires_in: 3600,
-        token_type: "Bearer",
-      },
-      user: { id: "u1", email: "u@example.com", display_name: "U", avatar_url: null },
-      device: { id: "d1", name: "web", kind: "web", platform: "web" },
-    } as unknown as Awaited<ReturnType<typeof connect.readCredentials>>);
+    vi.mocked(connect.readCredentials).mockResolvedValueOnce(savedAccount());
     store.initializeRemote();
     await vi.waitFor(() => expect(store.getRemoteState().lastSyncAt).not.toBeNull());
     expect(store.getRemoteState().phase).toBe("signed_in");

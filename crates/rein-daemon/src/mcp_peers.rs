@@ -529,11 +529,16 @@ pub(crate) async fn establish(
         return Err("the peer has no reachable endpoint".into());
     }
     let session_id: [u8; SESSION_ID_LEN] = rand::random();
+    let timeout = if paths.iter().any(|path| path.kind == TransportPathKind::Relay) {
+        Duration::from_secs(20)
+    } else {
+        CONNECT_TIMEOUT
+    };
     let engine = EngineConfig::new(session_id, identity.clone(), daemon_public);
     let mut client =
         Client::connect(ClientConfig::new(engine, paths)).map_err(|error| error.to_string())?;
     loop {
-        match tokio::time::timeout(CONNECT_TIMEOUT, client.recv()).await {
+        match tokio::time::timeout(timeout, client.recv()).await {
             Ok(Some(ClientEvent::Established(_))) => return Ok(client),
             Ok(Some(ClientEvent::Closed { reason })) => {
                 return Err(format!("the secure MCP tunnel closed: {reason}"));

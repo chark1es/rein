@@ -64,6 +64,7 @@ import {
 import { createClientFromEnv, readBootConfig } from "@/lib/client/config";
 import { clientProto, clientSource, toProtoError } from "@/lib/client/errors";
 import { setFrameFront, setFrameMachine } from "@/lib/client/frames";
+import { relayLink, reportedSlow, SLOW_RTT_MS } from "@/lib/client/linkPace";
 import { pinnedDaemonKey } from "@/lib/client/secure";
 import type {
   ConnectionSnapshot,
@@ -1018,6 +1019,20 @@ export function visitThread(threadId: ThreadId): void {
 const visitsInFlight = new Set<ThreadId>();
 
 /**
+ * On a slow link a speculative transcript competes with the conversation
+ * being read. Prefer the actual round trip to the machine. Browser estimates
+ * describe the internet connection, so keep them off local daemon reads.
+ */
+export function limitThreadReads(connection: ConnectionSnapshot): boolean {
+  if ((connection.latencyMs ?? 0) >= SLOW_RTT_MS) return true;
+  if (connection.transport !== "relay" && connection.transport !== "tailscale") return false;
+  if (connection.transport === "relay" ? relayLink.weak : reportedSlow()) return true;
+  if (typeof navigator === "undefined") return false;
+  const network = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+  return network?.saveData === true;
+}
+
+/**
  * Starts reading a thread the person is about to open (a press, a hover or
  * keyboard focus on its row), so it is often on screen by the time the open
  * lands. The same rules as opening it: a thread already loaded, loading or
@@ -1032,6 +1047,7 @@ export function prefetchThread(threadId: ThreadId): void {
   if (!state.threads[threadId]) return;
   const route = state.ui.route;
   const onScreen = route.kind === "thread" && route.threadId === threadId;
+  if (!onScreen && limitThreadReads(state.connection)) return;
   // Only a thread with nothing in memory yet becomes "read ahead"; one opened
   // before keeps its place.
   if (!state.logs[threadId] && !onScreen && !warmOnly.includes(threadId)) {
@@ -1153,6 +1169,7 @@ function trimOpened(): void {
     const log = logs[threadId];
     if (!log || logPinned(state, threadId, log)) continue;
     delete logs[threadId];
+    savedLogLookups.delete(threadId);
     savedLogRefs.delete(threadId);
     const index = openedOrder.indexOf(threadId);
     if (index >= 0) openedOrder.splice(index, 1);
@@ -1173,14 +1190,14 @@ export function openedThreadsForTests(): readonly ThreadId[] {
  * unanswered approval) is left for a later trim. A dropped thread is read
  * again if it is opened.
  */
-function trimWarm(): void {
-  if (warmOnly.length <= WARM_PREFETCH_MAX) return;
+function trimWarm(limit = WARM_PREFETCH_MAX): void {
+  if (warmOnly.length <= limit) return;
   const state = getState();
   const route = state.ui.route;
   const logs = { ...state.logs };
   let dropped = false;
   for (const threadId of [...warmOnly]) {
-    if (warmOnly.length <= WARM_PREFETCH_MAX) break;
+    if (warmOnly.length <= limit) break;
     if (route.kind === "thread" && route.threadId === threadId) {
       markOpened(threadId);
       continue;
@@ -1188,11 +1205,27 @@ function trimWarm(): void {
     const log = logs[threadId];
     if (log && logPinned(state, threadId, log)) continue;
     delete logs[threadId];
+    savedLogLookups.delete(threadId);
     savedLogRefs.delete(threadId);
     forgetWarm(threadId);
     dropped = true;
   }
   if (dropped) setState({ ...state, logs });
+}
+
+/** Release a speculative read and its watch, unless the user took it over. */
+function dropSpeculativeRead(threadId: ThreadId, failed = false): boolean {
+  if (!warmOnly.includes(threadId)) return false;
+  const state = getState();
+  if (!failed && !limitThreadReads(state.connection)) return false;
+  const log = state.logs[threadId];
+  // This load owns the loading pin. All other reasons to keep it still apply.
+  if (log && logPinned(state, threadId, { ...log, loading: false })) return false;
+  forgetWarm(threadId);
+  savedLogLookups.delete(threadId);
+  savedLogRefs.delete(threadId);
+  setState({ ...state, logs: omitKey(state.logs, threadId) });
+  return true;
 }
 
 /** The read-ahead set, oldest first; for tests. */
@@ -1280,6 +1313,7 @@ function trimBytes(): void {
     const log = logs[threadId];
     if (!log || logPinned(state, threadId, log)) continue;
     delete logs[threadId];
+    savedLogLookups.delete(threadId);
     savedLogRefs.delete(threadId);
     forgetWarm(threadId);
     const index = openedOrder.indexOf(threadId);
@@ -1308,6 +1342,21 @@ function slicePinned(slice: MachineSlice, threadId: ThreadId, log: ThreadLog): b
   );
 }
 
+/** Background logs subscribe to the same live detail as the front's logs. */
+function trimBackgroundWarm(slice: MachineSlice, warm: ThreadId[]): MachineSlice["logs"] {
+  let kept = slice.logs;
+  for (let index = warm.length - 1; index >= 0; index--) {
+    const id = warm[index] as ThreadId;
+    const log = kept[id];
+    if (log && slicePinned(slice, id, log)) continue;
+    warm.splice(index, 1);
+    if (!log) continue;
+    if (kept === slice.logs) kept = { ...kept };
+    delete kept[id];
+  }
+  return kept;
+}
+
 /**
  * The app went on the system's kill list without the system saying it is
  * short of memory (Android's `TRIM_MEMORY_BACKGROUND`, which Android 14+
@@ -1323,6 +1372,7 @@ export function trimKeptLogs(): void {
   for (const threadId of [...warmOnly]) {
     const log = logs[threadId];
     if (log && logPinned(state, threadId, log)) continue;
+    savedLogLookups.delete(threadId);
     if (log) {
       delete logs[threadId];
       savedLogRefs.delete(threadId);
@@ -1334,18 +1384,8 @@ export function trimKeptLogs(): void {
   for (const [key, slice] of Object.entries(state.elsewhere)) {
     const entry = background.get(key);
     if (!entry || entry.warm.length === 0) continue;
-    const kept = { ...slice.logs };
-    let sliceChanged = false;
-    for (const threadId of [...entry.warm]) {
-      const log = kept[threadId];
-      if (log && slicePinned(slice, threadId, log)) continue;
-      if (log) {
-        delete kept[threadId];
-        sliceChanged = true;
-      }
-      entry.warm.splice(entry.warm.indexOf(threadId), 1);
-    }
-    if (!sliceChanged) continue;
+    const kept = trimBackgroundWarm(slice, entry.warm);
+    if (kept === slice.logs) continue;
     elsewhere[key] = { ...slice, logs: kept };
     changed = true;
   }
@@ -1368,6 +1408,7 @@ export function releaseKeptLogs(): void {
   for (const [threadId, log] of Object.entries(state.logs)) {
     if (logPinned(state, threadId, log)) continue;
     delete logs[threadId];
+    savedLogLookups.delete(threadId);
     savedLogRefs.delete(threadId);
     changed = true;
   }
@@ -1375,7 +1416,11 @@ export function releaseKeptLogs(): void {
     if (!logs[openedOrder[index] as ThreadId]) openedOrder.splice(index, 1);
   }
   for (let index = warmOnly.length - 1; index >= 0; index -= 1) {
-    if (!logs[warmOnly[index] as ThreadId]) warmOnly.splice(index, 1);
+    const threadId = warmOnly[index] as ThreadId;
+    if (!logs[threadId]) {
+      savedLogLookups.delete(threadId);
+      warmOnly.splice(index, 1);
+    }
   }
   const elsewhere = { ...state.elsewhere };
   for (const [key, slice] of Object.entries(state.elsewhere)) {
@@ -2916,13 +2961,22 @@ function wireClient(app: ReinClient): void {
     noteHostLoadConnection(app, connection.status === "online");
     if (connection.status === "offline") forgetHostLoad(app);
     if (app !== client) {
-      patchBackground(app, () => ({ connection }));
       const key = clientKeys.get(app);
+      const entry = key === undefined ? undefined : background.get(key);
+      patchBackground(app, (slice) => ({
+        connection,
+        ...(entry?.warm.length && limitThreadReads(connection)
+          ? { logs: trimBackgroundWarm(slice, entry.warm) }
+          : {}),
+      }));
       if (connection.status === "online" && key !== undefined) leaveSleepingFront(key);
       return;
     }
     if (connection.status === "online") frontSettled = true;
     setState({ ...getState(), connection });
+    // A log read ahead also subscribes to every live delta. Release those
+    // subscriptions when the link slows, retaining opened and pinned logs.
+    if (app === client && warmOnly.length > 0 && limitThreadReads(connection)) trimWarm(0);
     // The daemon refused this device (a revoked pairing or token): what was
     // saved from it is forgotten, and no longer shown.
     const code = connection.error?.code;
@@ -3058,7 +3112,7 @@ function wireClient(app: ReinClient): void {
       // caught up when it is back.
       if (app !== client) return;
       const current = getState();
-      for (const [threadId, log] of Object.entries(current.logs)) {
+      const catchUp = (threadId: ThreadId, log: ThreadLog) => {
         // The daemon skipped the gap: no log on screen can follow on from its
         // own cursor, so each is rebuilt whole (ADR-094).
         if (info.snapshotRequired && log.loaded) void loadThread(threadId, 0, { fresh: true });
@@ -3066,12 +3120,17 @@ function wireClient(app: ReinClient): void {
         else if (log.cached) void catchUpLog(threadId, log);
         // A live log asks for the gap since its last event on this journal.
         else if (info.reconnected && log.loaded) void loadThread(threadId, log.nextSeq);
+      };
+      // Request the visible conversation before older tabs can fill the link.
+      const visible = current.ui.route.kind === "thread" ? current.ui.route.threadId : null;
+      if (visible !== null) {
+        const log = current.logs[visible];
+        if (log?.loaded || log?.cached) catchUp(visible, log);
+        else if (!log && mayHaveSavedLog(visible)) ensureThread(visible);
+        else void loadThread(visible, log?.nextSeq ?? 0);
       }
-      if (current.ui.route.kind === "thread") {
-        const threadId = current.ui.route.threadId;
-        const log = current.logs[threadId];
-        if (!log && mayHaveSavedLog(threadId)) ensureThread(threadId);
-        else if (!log?.loaded) void loadThread(threadId, log?.nextSeq ?? 0);
+      for (const [threadId, log] of Object.entries(current.logs)) {
+        if (threadId !== visible) catchUp(threadId, log);
       }
     });
   });
@@ -3737,14 +3796,18 @@ export function focusMachine(
   delete elsewhere[key];
   background.delete(key);
   if (previous && previousKey !== null) {
-    elsewhere[previousKey] = settleLoadingLogs(sliceOf(state));
+    const slice = settleLoadingLogs(sliceOf(state));
+    const warm = [...warmOnly];
+    elsewhere[previousKey] = limitThreadReads(slice.connection)
+      ? { ...slice, logs: trimBackgroundWarm(slice, warm) }
+      : slice;
     background.set(previousKey, {
       client: previous,
       ready: frontReady,
       listed: listedHostKey !== null && listedHostKey === liveHostKey,
       listedBoot: listedBootId,
       opened: [...openedOrder],
-      warm: [...warmOnly],
+      warm,
       reread: [],
     });
     previous.setBackground(true);
@@ -4118,7 +4181,7 @@ let lastLiveHostKey: string | null = null;
  */
 let viewGeneration = 0;
 /** Threads whose saved log this connection already looked for. */
-const savedLogLookups = new Set<ThreadId>();
+const savedLogLookups = new Map<ThreadId, symbol>();
 /** What was last written, by identity: unchanged state is never rewritten. */
 let savedThreadsRef: Record<ThreadId, ThreadSummary> | null = null;
 /** The rest of the saved list, by identity, beside the threads. */
@@ -4294,7 +4357,8 @@ function mayHaveSavedLog(threadId: ThreadId): boolean {
 async function showSavedLog(threadId: ThreadId): Promise<void> {
   const cache = frontCache();
   const hostKey = shownHostKey();
-  savedLogLookups.add(threadId);
+  const lookup = Symbol();
+  savedLogLookups.set(threadId, lookup);
   if (!cache || hostKey === null) return;
   let saved: SavedLog | null;
   try {
@@ -4302,7 +4366,7 @@ async function showSavedLog(threadId: ThreadId): Promise<void> {
   } catch {
     return;
   }
-  if (!saved || shownHostKey() !== hostKey) return;
+  if (!saved || shownHostKey() !== hostKey || savedLogLookups.get(threadId) !== lookup) return;
   const state = getState();
   const current = state.logs[threadId];
   // A live load got there first; it is newer than anything saved.
@@ -4773,8 +4837,11 @@ export async function loadThread(
         // them; the answer's own summary is current. An older daemon ignores
         // the flag and sends them anyway (ADR-101).
         skip_summaries: true,
-        ...(tail && pages === 0 ? { tail_turns: TAIL_TURNS } : {}),
+        ...(tail && pages === 0
+          ? { tail_turns: limitThreadReads(state.connection) ? SMALL_TAIL_TURNS : TAIL_TURNS }
+          : {}),
       });
+      if (!stillCurrent() || dropSpeculativeRead(threadId)) return;
       if (tail && pages === 0) {
         earlier = page.earlier;
         // The tail is folded as a partial log, so an update whose row lies
@@ -4786,7 +4853,6 @@ export async function loadThread(
       log = foldEvents(log, page.events);
       if (page.next_seq > log.nextSeq) log = { ...log, nextSeq: page.next_seq };
       pages += 1;
-      if (!stillCurrent()) return;
       if (!page.more || pages > 10_000) {
         const current = getState();
         const onScreen = current.logs[threadId];
@@ -4839,7 +4905,7 @@ export async function loadThread(
       }
     }
   } catch (error) {
-    if (!stillCurrent()) return;
+    if (!stillCurrent() || dropSpeculativeRead(threadId, true)) return;
     const current = getState();
     const proto = toProtoError(error);
     const onScreen = current.logs[threadId];
@@ -4867,8 +4933,10 @@ export async function loadThread(
   }
 }
 
-/** How many turns a thread opens with, and each older page adds (ADR-229). */
+/** Normal opening window and size of explicit history reads (ADR-229). */
 export const TAIL_TURNS = 20;
+/** Get several recent turns on screen first. Outstanding cards still come with them. */
+const SMALL_TAIL_TURNS = 6;
 
 /**
  * How many times each log was built again from nothing (ADR-229). An older
@@ -5046,7 +5114,11 @@ export function ensureThread(threadId: ThreadId): void {
     }
     // Offline: show the saved copy, then come back to load or catch it up
     // once connected. The lookup happens once per thread per connection.
-    void showSavedLog(threadId).then(() => ensureThread(threadId));
+    const reading = showSavedLog(threadId);
+    const lookup = savedLogLookups.get(threadId);
+    void reading.then(() => {
+      if (savedLogLookups.get(threadId) === lookup) ensureThread(threadId);
+    });
     return;
   }
   // ThreadPane mounts before the first hello; onReady loads the active thread.

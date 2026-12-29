@@ -12,6 +12,23 @@ All notable changes to rein are recorded here. The format follows
   progress updates, without interrupting the work.
 - **Account limits.** Desktop and phone now show linked accounts together by provider across
   machines and proxies. Turn off **Group accounts by provider** in Settings to see separate rows.
+- **Rein Connect reuses live relay connections.** Two sessions can share a connection.
+  The app retries when a computer comes back online. If a computer's first network address for
+  the relay stalls, it tries the next one after a quarter of a second.
+- **Rein Connect adapts to slow networks.** The app gives slow replies more time to arrive.
+  Both ends adjust how often they retry to reduce duplicate traffic. File transfers
+  start small and send more at once as the link allows. Update rein on your computers
+  too for the full benefit.
+- **Conversations use less data on slow connections.** The app skips reading ahead in the
+  inbox and requests six recent turns when opening a long thread. Scroll back or tap
+  “Show earlier messages” for more. The conversation on screen gets priority on reconnect.
+
+### Fixed
+
+- The phone inbox no longer scrolls past empty space when only the Settled heading is visible.
+- Starting the app no longer replaces the account client while the first relay connection is opening.
+- Large attachments now fit the secure connection's frame limit. Smaller upload chunks on slow
+  links help replies keep moving while files are being sent.
 
 ## 2.10.0 — 2026-12-28
 

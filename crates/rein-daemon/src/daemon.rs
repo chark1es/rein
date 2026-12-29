@@ -2446,6 +2446,11 @@ impl BoundDaemon {
     }
 }
 
+/// How long the daemon keeps a silent path. An app on a poor relay link waits
+/// up to 10 s for an answer before it gives a path up (ADR-293), and that is
+/// its decision: closing the path here first only makes it dial again.
+const SECURE_PATH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Builds the secure service the daemon always runs.
 ///
 /// The transport identity and the Noise endpoint exist in every daemon so the
@@ -2456,6 +2461,7 @@ impl BoundDaemon {
 fn secure_from_env(identity: DeviceIdentity) -> anyhow::Result<Arc<SecureService>> {
     let env_psk = pairing_psk_from_env();
     let mut options = SecureOptions::new(identity);
+    options.path_timeout = SECURE_PATH_TIMEOUT;
     if let Some(value) = env_psk {
         let value = value.trim();
         let bytes = hex::decode(value)

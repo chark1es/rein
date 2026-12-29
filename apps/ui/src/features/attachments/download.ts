@@ -20,6 +20,17 @@ export type DownloadedBlob = {
  */
 export const DOWNLOAD_IDLE_TIMEOUT_MS = 30_000;
 
+// Eight blobs and eight workspace files can take turns on one connection.
+// A second machine on the same socket can double the time between local
+// records. Measure that delay here, without counting its traffic as ours.
+type Rotation = { count: number; last: number | null; recordMs: number };
+const collecting = new WeakMap<BinaryRouter, Rotation>();
+
+function rotationIntervals(activity: Rotation): number {
+  const streams = Math.min(16, activity.count);
+  return Math.max(4, Math.ceil((streams * activity.recordMs) / DOWNLOAD_IDLE_TIMEOUT_MS));
+}
+
 /** Lost connections in a row, with no new byte between them, before giving up. */
 const MAX_CUTS = 3;
 
@@ -66,12 +77,7 @@ export async function downloadBlob(
     const length = Math.min(DOWNLOAD_PIECE_BYTES, end - offset);
     const range: BlobRange | null = thumbnail ? (options.range ?? null) : { offset, length };
     try {
-      const response = await client.request(
-        { type: "get_blob", id, range, thumbnail },
-        // Later pieces may wait behind other downloads' bytes: give them as
-        // long as the bytes themselves get.
-        first ? { timeoutMs: DOWNLOAD_IDLE_TIMEOUT_MS } : undefined,
-      );
+      const response = await client.request({ type: "get_blob", id, range, thumbnail });
       if (response.type !== "blob") {
         // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
         throw new Error("The daemon answered the blob request with an unexpected response.");
@@ -230,6 +236,9 @@ function collect(
     let cut = false;
     let received = 0;
     let nextSeq = 0;
+    let quietIntervals = 0;
+    let rotation = 0;
+    const activity = collecting.get(router) ?? { count: 0, last: null, recordMs: 15_000 };
     let online = client.getSnapshot().status === "online";
     let timer: ReturnType<typeof setTimeout> | null = null;
     const offs: Array<() => void> = [];
@@ -248,10 +257,21 @@ function collect(
     const abort = () => settle(() => reject(cancelled()));
     const stalled = () => settle(() => reject(new Error(i18n.t("thread:attachments.stalled"))));
     const quiet = () => {
-      // The daemon sends a few downloads at a time. One still waiting for its
-      // turn has not stalled while bytes of the others keep coming.
-      if (received === 0 && router.sinceLastChunk() < DOWNLOAD_IDLE_TIMEOUT_MS) armIdle();
-      else stalled();
+      // A stream may be waiting for its first turn, or for the next
+      // rotation of active streams. Remember the longest rotation even
+      // if the downloads ahead of this one finish before its next turn.
+      rotation = Math.max(rotation, rotationIntervals(activity));
+      quietIntervals += 1;
+      const chunk = router.sinceLastChunk() < DOWNLOAD_IDLE_TIMEOUT_MS;
+      // A thread response can occupy the connection for longer than a
+      // whole idle period. Only recent bulk data earns this bounded wait.
+      const age = Date.now() - (client.bulkProgressAt?.() ?? -Infinity);
+      const progress = chunk || (age >= 0 && age < DOWNLOAD_IDLE_TIMEOUT_MS);
+      if ((received === 0 && chunk) || (progress && quietIntervals < rotation)) {
+        armIdle();
+      } else {
+        stalled();
+      }
     };
 
     signal?.addEventListener("abort", abort, { once: true });
@@ -265,6 +285,12 @@ function collect(
       return;
     }
 
+    activity.count += 1;
+    collecting.set(router, activity);
+    offs.push(() => {
+      activity.count -= 1;
+      if (!activity.count) collecting.delete(router);
+    });
     const armIdle = () => {
       if (timer) clearTimeout(timer);
       timer = online ? setTimeout(quiet, DOWNLOAD_IDLE_TIMEOUT_MS) : null;
@@ -281,6 +307,7 @@ function collect(
         // Told on every latency reading too: only a change counts.
         if (now === online) return;
         online = now;
+        quietIntervals = 0;
         armIdle();
       }),
     );
@@ -296,6 +323,15 @@ function collect(
         return;
       }
       nextSeq += 1;
+      quietIntervals = 0;
+      const now = Date.now();
+      if (activity.last !== null) {
+        // Leave room for jitter, up to one idle period per active stream.
+        const gap = now - activity.last;
+        activity.recordMs = Math.min(DOWNLOAD_IDLE_TIMEOUT_MS, Math.max(activity.recordMs, gap * 1.5));
+      }
+      activity.last = now;
+      rotation = rotationIntervals(activity);
       parts.chunks.push(frame.payload.slice());
       parts.length += length;
       received += length;

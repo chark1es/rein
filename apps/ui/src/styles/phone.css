@@ -768,12 +768,21 @@
     flex-direction: column;
     min-height: 0;
   }
-  /* The last row scrolls clear of the button, and so does a focused one. */
-  .q-ph-fab-gap {
-    height: 88px;
-  }
   .q-ph-fab-room > .q-ph-body {
+    display: flex;
+    flex-direction: column;
     scroll-padding-bottom: 88px;
+  }
+  /* Fill only the space left after drafts and the button gap. A full-height
+     list plus the gap would scroll even with just the Settled heading. */
+  .q-ph-fab-room > .q-ph-body > :is(.q-inbox, .q-home-empty) {
+    flex: 1 0 auto;
+    min-height: 0;
+  }
+  /* Long lists still scroll their last row clear of the button. */
+  .q-ph-fab-gap {
+    flex: none;
+    height: 88px;
   }
   .q-ph-fab {
     position: absolute;

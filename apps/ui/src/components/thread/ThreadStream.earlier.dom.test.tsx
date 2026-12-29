@@ -8,6 +8,7 @@ import type { StreamTurn, ThreadLog } from "@/lib/store/projection";
 
 const mock = vi.hoisted(() => ({
   log: null as Partial<ThreadLog> | null,
+  limited: false,
   loadEarlierTurns: vi.fn(async () => undefined),
   scrollToOffset: vi.fn(),
   scrollToIndex: vi.fn(),
@@ -25,6 +26,7 @@ vi.mock("@/lib/store/appStore", () => ({
       logs: mock.log ? { thread_1: mock.log } : {},
     }),
   loadEarlierTurns: mock.loadEarlierTurns,
+  limitThreadReads: () => mock.limited,
 }));
 vi.mock("@/hooks/use-media-query", () => ({
   useIsPhone: () => false,
@@ -89,6 +91,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
   mock.log = null;
+  mock.limited = false;
 });
 
 const summary = {
@@ -155,6 +158,15 @@ describe("ThreadStream's earlier messages (ADR-229)", () => {
       );
     });
     expect(mock.loadEarlierTurns).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a short page on a slow link until the reader asks for more", () => {
+    mock.log = { earlier: 40 };
+    mock.limited = true;
+    mount();
+    expect(watchers).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Show earlier messages" }));
+    expect(mock.loadEarlierTurns).toHaveBeenCalledWith("thread_1");
   });
 
   it("says it is loading, and offers a retry after a failure instead of looping", () => {

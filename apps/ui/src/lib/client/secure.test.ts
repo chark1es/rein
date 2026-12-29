@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it, vi } from "vitest";
 import { decodeBinaryRelayData, encodeBinaryRelayData } from "./relayFrames";
+import { RelaySocketPool } from "./relaySockets";
 import {
   ACTIVE_TICK_WINDOW_MS,
   createSecureTransportFactory,
@@ -1179,6 +1180,85 @@ describe("secure transport on resume (ADR-113)", () => {
     });
   });
 
+  it.each(["direct", "tailscale"] as const)(
+    "retries a closed %s route during a continuous relay upload",
+    async (kind) => {
+      await withSockets(async () => {
+        vi.useFakeTimers();
+        let engineTime = 0;
+        deadlineMode.fn = (now) => {
+          engineTime = now;
+          return now + 250;
+        };
+        const relay = { kind: "relay" as const, endpoint: "relay" };
+        const { transport } = start({
+          remote: remote([{ ...lan, kind }, relay], "test.standby-" + kind),
+          mintRelayUrl: async () => "wss://relay.invalid/relay",
+        });
+        try {
+          await waitFor(() => FakeSocket.instances.length === 2);
+          const core = cores[0] as FakeCore;
+          const direct = FakeSocket.instances[0] as FakeSocket;
+          const socket = FakeSocket.instances[1] as FakeSocket;
+          socket.accept();
+          (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+          (core.callbacks.status as (json: string) => void)(
+            JSON.stringify({ state: "online", active: relay, candidates: [] }),
+          );
+          direct.onclose?.({ reason: "unreachable" });
+          // Simulate a relay packet flushed by WASM on each application send.
+          const packet = core.callbacks.packet as (index: number, bytes: Uint8Array) => void;
+          const chunk = new Uint8Array(32 * 1024);
+          const write = () => {
+            packet(1, chunk);
+            transport.send(chunk);
+          };
+          write();
+          const startTime = engineTime;
+          await vi.advanceTimersByTimeAsync(2_050);
+          expect(FakeSocket.instances).toHaveLength(3);
+          FakeSocket.instances[2]?.onclose?.({ reason: "still down" });
+          write();
+          await vi.advanceTimersByTimeAsync(3_900);
+          expect(FakeSocket.instances).toHaveLength(3);
+          await vi.advanceTimersByTimeAsync(150);
+          expect(FakeSocket.instances).toHaveLength(4);
+          const recovered = FakeSocket.instances[3] as FakeSocket;
+          expect(recovered.url).toContain(lan.endpoint);
+          // The engine requests the same retry before the socket opens.
+          (core.callbacks.redial as (index: number) => void)(0);
+          await flush();
+          expect(FakeSocket.instances).toHaveLength(4);
+          expect(recovered.readyState).toBe(FakeSocket.CONNECTING);
+          recovered.accept();
+          expect(core.calls).toContainEqual(["path_open", 0, expect.any(Number)]);
+          // One route completes its handshake. The other opens but never
+          // answers. Only the silent route should lose its socket.
+          const ready = kind === "direct";
+          if (ready) {
+            (core.callbacks.status as (json: string) => void)(
+              JSON.stringify({
+                state: "online",
+                active: relay,
+                candidates: [{ ...lan, state: "ready" }, { ...relay, state: "active" }],
+              }),
+            );
+          }
+          write();
+          await vi.advanceTimersByTimeAsync(10_050);
+          expect(recovered.readyState).toBe(ready ? FakeSocket.OPEN : FakeSocket.CLOSED);
+          expect(engineTime - startTime).toBeLessThan(250);
+          expect(core.calls.some(([name]) => name === "redial_now")).toBe(false);
+          expect(socket.readyState).toBe(FakeSocket.OPEN);
+        } finally {
+          transport.close();
+          deadlineMode.fn = null;
+          vi.useRealTimers();
+        }
+      });
+    },
+  );
+
   it("sleeps until wasm.next_deadline instead of polling at the idle interval", async () => {
     await withSockets(async () => {
       try {
@@ -1536,6 +1616,47 @@ describe("secure transport when the daemon refuses the resume", () => {
 });
 
 describe("secure transport and the relay", () => {
+  it("keeps each machine's packets and close on its own path over a shared socket", async () => {
+    await withSockets(async () => {
+      const pool = new RelaySocketPool();
+      const mintRelayUrl = vi.fn(async () => "wss://relay.invalid/relay");
+      const dial = (machineId: string) =>
+        start({
+          remote: {
+            ...remote([{ kind: "relay", endpoint: "relay" }], `test.shared.${machineId}`),
+            machineId,
+          },
+          mintRelayUrl,
+          relaySockets: () => pool,
+        });
+      const first = dial("first");
+      await waitFor(() => FakeSocket.instances.length === 1);
+      const socket = FakeSocket.instances[0] as FakeSocket;
+      socket.accept();
+      await waitFor(() => socket.sent.length === 1);
+      const second = dial("second");
+      await waitFor(() => socket.sent.length === 2);
+      expect(mintRelayUrl).toHaveBeenCalledTimes(1);
+      expect(FakeSocket.instances).toHaveLength(1);
+      const a = JSON.parse(String(socket.sent[0])) as { conn_id: string };
+      const b = JSON.parse(String(socket.sent[1])) as { conn_id: string };
+      expect(a.conn_id).not.toBe(b.conn_id);
+
+      const bytes = encodeBinaryRelayData(b.conn_id, Uint8Array.of(9));
+      socket.onmessage?.({ data: bytes?.slice().buffer });
+      expect(cores[0]?.calls.some(([name]) => name === "receive")).toBe(false);
+      expect(cores[1]?.calls).toContainEqual(["receive", 0, Uint8Array.of(9), expect.any(Number)]);
+      socket.onmessage?.({
+        data: JSON.stringify({ type: "frame", frame: { conn_id: a.conn_id, kind: "close" } }),
+      });
+      expect(first.frames).toHaveLength(1);
+      expect(second.frames).toEqual([]);
+      expect(socket.readyState).toBe(FakeSocket.OPEN);
+      second.transport.close();
+      pool.retire();
+    });
+  });
+
   for (const withConnId of [true, false]) {
     it(`fails the relay path at once when the host is offline (${withConnId ? "with" : "without"} conn_id)`, async () => {
       await withSockets(async () => {
