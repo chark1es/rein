@@ -366,9 +366,11 @@ export function useComposerEditor(options: ComposerEditorOptions) {
 
   // Rank the latest token synchronously. Debouncing the query left the menu
   // showing (and accepting) rows from the previous query for ~120 ms.
+  // By the trigger, not the menu: moving the highlight keeps every row.
+  const trigger = menu?.trigger ?? null;
   const entries: ComposerRow[] = useMemo(
-    () => (menu ? composerRows(menu.trigger, sources, labels) : []),
-    [menu, sources, labels],
+    () => (trigger ? composerRows(trigger, sources, labels) : []),
+    [trigger, sources, labels],
   );
   const rows = useMemo(() => entries.map((entry) => entry.row), [entries]);
   const activeIndex = menu && rows.length > 0 ? Math.min(menu.activeIndex, rows.length - 1) : 0;
@@ -432,7 +434,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
         current.trigger.query === trigger.query &&
         current.trigger.end === trigger.end
       ) {
-        return { ...current, trigger };
+        return current;
       }
       return { trigger, activeIndex: 0 };
     });
