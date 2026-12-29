@@ -444,7 +444,7 @@ impl LocalSpeechService {
             if state.download.as_ref().is_none_or(|active| active.id != id) {
                 return None;
             }
-            Some(std::fs::create_dir_all(partial).map_err(disk))
+            Some(prepare_download(&service.root, &partial))
         })
         .await;
         let fetched = match prepared {
@@ -615,9 +615,12 @@ impl LocalSpeechService {
             self.save(&saved)?;
             state.saved = saved;
         }
-        remove_tree(&self.root.join(PARTIAL).join(model));
-        let dir = self.model_dir(model);
-        if dir.exists() {
+        let cache = self.root.join(PARTIAL);
+        let partial = is_directory(&cache).then(|| cache.join(model));
+        for dir in partial.into_iter().chain([self.model_dir(model)]) {
+            if !dir.try_exists().map_err(disk)? {
+                continue;
+            }
             // Moved aside first: a deletion that stops half-way leaves no
             // half model, only something the next start clears.
             let gone = self
@@ -788,22 +791,42 @@ fn unpack_runtime(job: &Job) -> Result<(), LocalSpeechError> {
     }
 }
 
+fn is_directory(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+}
+
+fn prepare_download(root: &Path, partial: &Path) -> Result<(), LocalSpeechError> {
+    std::fs::create_dir_all(root).map_err(disk)?;
+    for path in [root.join(PARTIAL).as_path(), partial] {
+        match std::fs::create_dir(path) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists && is_directory(path) => {}
+            Err(error) => return Err(disk(error)),
+        }
+    }
+    Ok(())
+}
+
 /// Retain at most one file per pinned artifact per model. Never carry
 /// over a file from a retired catalog entry or follow a link in the cache.
 fn prune_downloads(root: &Path, models: &[Model], runtime: Option<&Runtime>) {
+    if !is_directory(root) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     for entry in entries.flatten() {
         let dir = entry.path();
-        let Some(model) = models.iter().find(|model| entry.file_name() == model.id) else {
-            remove_tree(&dir);
-            continue;
-        };
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             let _ = std::fs::remove_file(dir);
             continue;
         }
+        let Some(model) = models.iter().find(|model| entry.file_name() == model.id) else {
+            remove_tree(&dir);
+            continue;
+        };
         let expected: std::collections::HashMap<_, _> = model
             .files
             .iter()
@@ -817,10 +840,20 @@ fn prune_downloads(root: &Path, models: &[Model], runtime: Option<&Runtime>) {
         if let Ok(files) = std::fs::read_dir(dir) {
             for file in files.flatten() {
                 let size = expected.get(file.file_name().to_string_lossy().as_ref());
-                if !file.file_type().is_ok_and(|kind| kind.is_file())
-                    || !size
-                        .is_some_and(|size| file.metadata().is_ok_and(|meta| meta.len() <= *size))
-                {
+                let Ok(meta) = file.path().symlink_metadata() else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    remove_tree(&file.path());
+                    continue;
+                }
+                // A crash between publication and cleanup can leave a link
+                // to an installed file. Only the cache name may go.
+                #[cfg(unix)]
+                let linked = std::os::unix::fs::MetadataExt::nlink(&meta) != 1;
+                #[cfg(not(unix))]
+                let linked = false;
+                if !meta.is_file() || linked || !size.is_some_and(|size| meta.len() <= *size) {
                     let _ = std::fs::remove_file(file.path());
                 }
             }

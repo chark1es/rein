@@ -404,6 +404,23 @@ async fn opening_clears_an_interrupted_download_and_an_old_program() {
     fixture.assert_clean().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn the_resume_cache_never_follows_a_directory_link() {
+    let fixture = Fixture::new().await;
+    let elsewhere = fixture.dir.path().join("elsewhere");
+    let model = elsewhere.join("one");
+    std::fs::create_dir_all(&model).unwrap();
+    std::fs::write(model.join("keep"), "unrelated").unwrap();
+    std::fs::create_dir_all(fixture.root()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, fixture.root().join(PARTIAL)).unwrap();
+    let service = fixture.open();
+    service.download("one").unwrap();
+    assert!(ended(&service).await.failure.is_some());
+    service.remove("one").unwrap();
+    assert!(model.join("keep").exists());
+}
+
 #[tokio::test]
 async fn a_cancelled_prefix_survives_reopen_and_resumes_at_the_saved_offset() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
