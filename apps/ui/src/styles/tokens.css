@@ -79,7 +79,7 @@
   /* Exits run at about two thirds of the entrance, on an ease-in curve. */
   --duration-micro: 120ms;
   --duration-popup: 180ms;
-  --duration-modal: 240ms;
+  --duration-modal: 200ms;
   --duration-micro-exit: 80ms;
   --duration-popup-exit: 120ms;
   --duration-modal-exit: 160ms;

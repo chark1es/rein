@@ -22032,3 +22032,56 @@ still sends copies after 250 ms and closes a path after 5 s without a packet, so
 update for most of the saving. A record is up to 64 KiB, and a small answer behind one waits
 for all of it. A link that cannot deliver even one record within the extended wait can still
 stall and reconnect repeatedly. The wire format is unchanged.
+
+## ADR-299: Nothing on screen moves by itself
+
+**Status:** accepted. Extends ADR-072, ADR-102, ADR-114 and ADR-131, and replaces where ADR-092's desktop
+banner is drawn.
+
+### Context
+
+The interface already had the rule that something arriving late must not move what is there. It was
+kept case by case, and the same few shapes kept breaking it: a notice in the page's flow, a label that
+changes its button's width, a dialog growing from its middle, a scrollbar taking its room from centred
+text, a settings group drawn only once its computer had answered. Each moves something a person is
+about to press.
+
+### Decision
+
+- **What arrives by itself floats or takes room nobody reads.** The desktop connection notice and a
+  shared tool's approval join the new-device card in `.q-notice-float`. The thread's two warnings sit
+  over the composer, and the sidebar's under its list. The demo banner stays in the flow: it is there
+  from the start and never leaves. An outage can last and a card covers what is under it, so the
+  connection's card can be put away until the next problem.
+- **One component per recurring shape,** each with a source test that keeps new exceptions out and a list of
+  the files still to do: `SwapLabel` for words that change, `EmptyState` for an empty or failed place,
+  `BusyIcon` for work, `Tip` for what a button says about itself. `SwapLabel` draws the labels it is not
+  showing from an attribute, so the page's text, a screen reader and a test see one label.
+- **Scrollbar room is reserved, then given back.** `scrollbar-gutter` keeps it on both sides of centred
+  content. A stylesheet cannot tell how wide that is, or whether bars overlay, so a hidden scroller
+  measures it into `--scrollbar`, and the column's own gutters shrink by as much. Without that the stream
+  would no longer line up with the composer in a narrow window.
+- **A dialog is held by its top edge,** at the command palette's place. `AlertDialog` stays centred.
+- **A lazy screen loads from state, not by suspending.** React keeps a Suspense fallback on screen for at
+  least 300 ms, so a screen whose code came at once still stood on its skeleton.
+- **One watcher keeps the keyboard's place** (`keepFocus`) instead of over 300 call sites. It acts only on a
+  loss it saw, and any focus or press by the person ends it. It never picks a text field, which would
+  raise a phone's keyboard, and never acts while Enter or Space is held, whose repeat would press the
+  next control.
+- **The sweep that proves it** walks the main routes in Chromium with every answer delayed. Routes that may
+  still shift are named in the test, printed and not failed.
+
+### Alternatives
+
+- **Animating the movement.** A slide takes longer than a jump and still carries a button away from the
+  pointer.
+- **Fixed widths for buttons.** Right in one language and wrong in the next.
+- **`aria-disabled` everywhere instead of a watcher.** It is the better way for new code, but it does not help
+  a control that goes away with its form.
+
+### Consequences
+
+Buttons and the header's state are a little wider at rest than the words they show, most of all where a
+translation is long. A floating card covers part of the page until it is answered or dismissed. On a
+system with classic scrollbars, centred pages lose a bar's width on both sides. WebKit reports no layout
+shifts, so macOS and iOS are covered only by what they share with Chromium.

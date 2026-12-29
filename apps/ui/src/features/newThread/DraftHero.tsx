@@ -515,7 +515,7 @@ export function PhoneDraftHero({
 /**
  * T3 Code's dock: when the composer moves between its place under the
  * heading and the bottom of the view, it slides from where it was (one
- * transform, 240 ms). The old place is read when `docked` changes, before the
+ * transform, 200 ms). The old place is read when `docked` changes, before the
  * new layout commits. Nothing moves under reduced motion.
  */
 export function useDockTransition(docked: boolean) {

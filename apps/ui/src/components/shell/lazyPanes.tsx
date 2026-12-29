@@ -163,12 +163,10 @@ export function LoadedPane<P extends object>({
     if (pane.ready() === null) void pane.preload().catch(() => undefined);
     return null;
   });
+  /** Its code was in from the start: there is nothing to wait for. */
+  const [warm] = useState(() => pane.ready() !== null);
   useEffect(() => {
-    if (pane.ready() !== null) {
-      // It came between the first render and now.
-      setLoad((now) => now ?? { error: null });
-      return;
-    }
+    if (warm) return;
     let mounted = true;
     pane.preload().then(
       () => {
@@ -181,7 +179,7 @@ export function LoadedPane<P extends object>({
     return () => {
       mounted = false;
     };
-  }, [pane]);
+  }, [pane, warm]);
   if (load?.error) throw load.error;
   const Loaded = pane.ready();
   return (

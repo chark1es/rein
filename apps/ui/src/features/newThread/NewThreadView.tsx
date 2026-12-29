@@ -1608,7 +1608,7 @@ export function NewThreadView() {
   // A refused start's notice can land out of sight: in the phone's scroll
   // area, or under a tall desktop composer in a short window. Bring its
   // Retry / Start from local branch into view. On a desktop it waits for the
-  // composer's slide back from the dock (240 ms) to end, so it scrolls to
+  // composer's slide back from the dock (200 ms) to end, so it scrolls to
   // where the actions come to rest. Scrolling moves no focus: the cursor
   // stays in the box, as after any start (T3 keeps focus in its composer).
   useEffect(() => {
