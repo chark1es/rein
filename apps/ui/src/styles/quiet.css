@@ -2873,34 +2873,60 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
 /* A running call: a narrow highlight crosses its words, in steps, the way
    T3 Code marks live tool work. It is not the agent's orb, which stays the
    one sign of the agent itself. Without motion the words simply sit still
-   and the meta says "running". */
+   and the meta says "running".
+   The highlight is a bright copy of the words behind a masked window. The
+   window moves and the copy moves back by as much, so only transforms change
+   and the page paints nothing while a tool runs (ADR-295). The copy's words
+   are drawn from attributes: Find, Copy and screen readers never meet them. */
 @keyframes q-tool-shine {
   from {
-    background-position:
-      -4.5rem 0,
-      0 0;
+    transform: translateX(-4.5rem);
   }
   to {
-    background-position:
-      calc(100% + 4.5rem) 0,
-      0 0;
+    transform: translateX(100%);
   }
+}
+@keyframes q-tool-shine-words {
+  from {
+    transform: translateX(4.5rem);
+  }
+  to {
+    transform: translateX(-100%);
+  }
+}
+.q-tool-shine {
+  display: none;
 }
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
   .q-tool[data-running] .lbl {
-    background-image:
-      linear-gradient(90deg, transparent, var(--fg), transparent),
-      linear-gradient(var(--fg-3), var(--fg-3));
-    background-size:
-      4.5rem 100%,
-      100% 100%;
-    background-repeat: no-repeat;
-    -webkit-background-clip: text;
-    background-clip: text;
+    position: relative;
+  }
+  .q-tool[data-running] .lbl > :not(.q-tool-shine) {
+    color: var(--fg-3);
+  }
+  .q-tool-shine {
+    --band: linear-gradient(90deg, transparent, #000 2.25rem, transparent 4.5rem);
+    display: block;
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+    -webkit-mask-image: var(--band);
+    mask-image: var(--band);
     animation: q-tool-shine 2.2s steps(30) infinite;
   }
-  .q-tool[data-running] .lbl > * {
-    color: transparent;
+  .q-tool-shine-words {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    height: 100%;
+    animation: q-tool-shine-words 2.2s steps(30) infinite;
+  }
+  .q-tool[data-running] .q-tool-shine-words > * {
+    color: var(--fg);
+  }
+  .q-tool-shine-words > *::before {
+    content: attr(data-text);
   }
 }
 /* An open call's input and output: one bounded mono well under the row,
@@ -12424,25 +12450,19 @@ button.q-upd-notes {
    Thread extras (ADR-112)
    ------------------------------------------------------------------------- */
 
-/* A title the model is rewriting: the same quiet highlight a running tool
-   call uses crosses it, only while it is being written. Without motion it
-   simply dims. */
+/* A title the model is rewriting: dimmed, and breathing slowly while it is
+   being written. Opacity alone, so the sidebar is not repainted for it. */
 .q-row-title.q-title-generating {
   color: var(--fg-3);
 }
+@keyframes q-title-generating {
+  to {
+    opacity: 0.5;
+  }
+}
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
   .q-row-title.q-title-generating {
-    background-image:
-      linear-gradient(90deg, transparent, var(--fg), transparent),
-      linear-gradient(var(--fg-3), var(--fg-3));
-    background-size:
-      4.5rem 100%,
-      100% 100%;
-    background-repeat: no-repeat;
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-    animation: q-tool-shine 2.2s steps(30) infinite;
+    animation: q-title-generating 1.1s ease-in-out infinite alternate;
   }
 }
 
