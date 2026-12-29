@@ -327,6 +327,26 @@ pub struct ResolvedTool {
     pub definition: ToolDefinition,
     /// Where to execute it.
     pub source: ToolSource,
+    revision: Option<String>,
+}
+
+/// Finish in any order, then allocate names in registry order. A stalled
+/// server must not hold a slot after the discovery deadline.
+async fn discover<T, F: std::future::Future<Output = T>>(
+    reads: Vec<F>,
+    limit: std::time::Duration,
+) -> Vec<T> {
+    use futures::StreamExt;
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut pending = futures::stream::iter(reads.into_iter().enumerate())
+        .map(|(index, read)| async move { (index, read.await) })
+        .buffer_unordered(4);
+    let mut done = Vec::new();
+    while let Ok(Some(answer)) = tokio::time::timeout_at(deadline, pending.next()).await {
+        done.push(answer);
+    }
+    done.sort_unstable_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, answer)| answer).collect()
 }
 
 /// The server an app request reaches (ADR-149).
@@ -1838,6 +1858,14 @@ impl McpHub {
 
     /// Lists every tool the scope can see, with names resolved.
     pub async fn resolved_tools(&self, scope: &McpScope) -> Result<Vec<ResolvedTool>, HubError> {
+        self.resolve_until(scope, None).await
+    }
+
+    async fn resolve_until(
+        &self,
+        scope: &McpScope,
+        wanted: Option<&str>,
+    ) -> Result<Vec<ResolvedTool>, HubError> {
         let mut used = BTreeSet::new();
         let mut tools = Vec::new();
         for (namespace, index, provider) in self.provider_snapshot() {
@@ -1855,6 +1883,7 @@ impl McpHub {
                     server: namespace.clone(),
                     tool: definition.name.clone(),
                     definition,
+                    revision: None,
                     source: ToolSource::Provider {
                         namespace: namespace.clone(),
                         index,
@@ -1862,11 +1891,47 @@ impl McpHub {
                 });
             }
         }
-        for record in self.visible_records(scope).await? {
-            let definitions = match self.upstreams.list_tools(&record.name).await {
+        // Providers allocate first. No upstream can displace a name they own.
+        if wanted.is_some_and(|name| used.contains(name)) {
+            return Ok(tools);
+        }
+        let records = self.visible_records(scope).await?;
+        if records.is_empty() {
+            return Ok(tools);
+        }
+        let reads = records
+            .into_iter()
+            .map(|record| async move {
+                let revision = self.upstreams.revision(&record.name).await;
+                let definitions = self.upstreams.list_tools(&record.name).await;
+                (record, revision, definitions)
+            })
+            .collect();
+        let found = discover(
+            reads,
+            crate::upstream::DEFAULT_REQUEST_TIMEOUT + std::time::Duration::from_secs(1),
+        )
+        .await;
+        let visible = self
+            .visible_records(scope)
+            .await?
+            .into_iter()
+            .map(|r| (r.name.clone(), r))
+            .collect::<BTreeMap<_, _>>();
+        for (record, revision, definitions) in found {
+            let Some(live) = visible.get(&record.name) else {
+                continue;
+            };
+            if revision != self.upstreams.revision(&record.name).await
+                || (!self.is_remote(&record.name)
+                    && local_identity(&record) != local_identity(live))
+            {
+                continue;
+            }
+            let definitions = match definitions {
                 Ok(definitions) => definitions,
                 Err(error) => {
-                    tracing::debug!(server = %record.name, %error, "could not list tools");
+                    tracing::debug!(server=%record.name,%error,"could not list tools");
                     continue;
                 }
             };
@@ -1885,6 +1950,7 @@ impl McpHub {
                     tool: definition.name.clone(),
                     definition,
                     source: ToolSource::Upstream(record.name.clone()),
+                    revision: revision.clone(),
                 });
             }
         }
@@ -1919,7 +1985,7 @@ impl McpHub {
         arguments: Value,
         context: &ToolCallContext,
     ) -> Result<CallToolResult, HubError> {
-        let tools = self.resolved_tools(scope).await?;
+        let tools = self.resolve_until(scope, Some(qualified)).await?;
         let Some(tool) = tools.into_iter().find(|tool| tool.qualified == qualified) else {
             return Err(HubError::Invalid(format!(
                 "no tool named \"{qualified}\" is available to this session"
@@ -1992,7 +2058,13 @@ impl McpHub {
             }
             ToolSource::Upstream(server) => self
                 .upstreams
-                .call_tool_at(server, &tool.tool, arguments, context)
+                .call_tool_at(
+                    server,
+                    &tool.tool,
+                    arguments,
+                    context,
+                    tool.revision.as_deref(),
+                )
                 .await
                 .map_err(|error| app_upstream_error(server, error)),
         };
@@ -3521,6 +3593,27 @@ mod tests {
         };
         cap_provider_output(&mut small);
         assert_eq!(small.structured_content, Some(json!({"n": 1})));
+    }
+
+    #[tokio::test]
+    async fn discovery_starts_independent_reads_and_restores_order_even_with_a_stall() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let reads = (0..3)
+            .map(|index| {
+                let barrier = Arc::clone(&barrier);
+                async move {
+                    if index == 1 {
+                        std::future::pending::<()>().await;
+                    }
+                    barrier.wait().await;
+                    if index == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    index
+                }
+            })
+            .collect();
+        assert_eq!(discover(reads, Duration::from_millis(200)).await, [0, 2]);
     }
 
     #[tokio::test]

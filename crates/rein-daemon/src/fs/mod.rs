@@ -90,6 +90,7 @@ pub struct FsService {
     trash: trash::TrashStore,
     audit_lock: Mutex<()>,
     search_seq: AtomicU64,
+    pub(crate) git_changes: tokio::sync::broadcast::Sender<(u64, String)>,
     /// One `git status` per repository at a time for folder listings, shared
     /// by every listing it covers (ADR-125). Exact: a listing never gets
     /// badges from a status that began before it arrived.
@@ -99,6 +100,33 @@ pub struct FsService {
     /// One walk per workspace at a time for them. `None` is a walk that
     /// failed, which answers nobody after it.
     file_walks: Arc<Coalescer<PathBuf, Option<Arc<find::FileList>>>>,
+}
+
+pub(crate) struct PendingBadges {
+    entries: Vec<(String, bool)>,
+    status: tokio::task::JoinHandle<Arc<git::StatusMap>>,
+}
+
+fn badge(
+    map: &git::StatusMap,
+    path: &str,
+    directory: bool,
+) -> Option<rein_protocol::GitFileStatus> {
+    if directory {
+        map.for_directory(path)
+    } else {
+        map.for_path(path)
+    }
+}
+
+impl PendingBadges {
+    pub(crate) async fn finish(self) -> Vec<(String, rein_protocol::GitFileStatus)> {
+        let map = self.status.await.unwrap_or_default();
+        self.entries
+            .into_iter()
+            .filter_map(|(path, dir)| badge(&map, &path, dir).map(|status| (path, status)))
+            .collect()
+    }
 }
 
 /// How long a folder listing waits for its git status badges. Past it the
@@ -121,6 +149,7 @@ impl FsService {
             trash,
             audit_lock: Mutex::new(()),
             search_seq: AtomicU64::new(0),
+            git_changes: tokio::sync::broadcast::channel(64).0,
             statuses: Arc::new(Coalescer::new(Duration::ZERO, 64)),
             files: Arc::default(),
             // The kept lists hold the answers; this only joins callers.
@@ -226,33 +255,52 @@ impl FsService {
         self.list_in(&root, rel, &statuses)
     }
 
-    /// [`Self::list`] for the connection: the walk runs on a blocking thread,
-    /// and the git status is shared with every listing of the same repository
-    /// that it covers and waited for at most `wait`. A status that takes
-    /// longer leaves this listing without badges instead of holding it.
-    pub async fn list_async(
+    /// Start both reads together. An older client gets one answer after its
+    /// usual wait. Newer clients can paint the directory before Git finishes.
+    pub(crate) async fn list_async(
         self: &Arc<Self>,
         workspace: String,
         rel: String,
-        wait: Duration,
-    ) -> Result<FsListing, FsError> {
+        later: bool,
+    ) -> Result<(FsListing, Option<PendingBadges>), FsError> {
         let this = Arc::clone(self);
         let root = blocking(move || this.workspace(&workspace)).await?;
-        let status_root = root.clone();
-        let statuses = self
-            .statuses
-            .get_within(root.clone(), Some(wait), move || {
-                let root = status_root.clone();
-                async move {
-                    tokio::task::spawn_blocking(move || Arc::new(git::status_map(&root)))
-                        .await
-                        .unwrap_or_default()
-                }
-            })
-            .await
-            .unwrap_or_default();
+        let key = root.clone();
+        let statuses = self.statuses.clone();
+        let status = tokio::spawn(async move {
+            statuses
+                .get_within(
+                    key.clone(),
+                    (!later).then_some(LIST_STATUS_WAIT),
+                    move || {
+                        let root = key.clone();
+                        async move {
+                            tokio::task::spawn_blocking(move || Arc::new(git::status_map(&root)))
+                                .await
+                                .unwrap_or_default()
+                        }
+                    },
+                )
+                .await
+                .unwrap_or_default()
+        });
         let this = Arc::clone(self);
-        blocking(move || this.list_in(&root, &rel, &statuses)).await
+        let mut listing =
+            blocking(move || this.list_in(&root, &rel, &git::StatusMap::default())).await?;
+        if later {
+            let entries = listing
+                .entries
+                .iter()
+                .map(|entry| (entry.path.clone(), entry.kind == FileEntryKind::Directory))
+                .collect();
+            Ok((listing, Some(PendingBadges { entries, status })))
+        } else {
+            let map = status.await.unwrap_or_default();
+            for entry in &mut listing.entries {
+                entry.git_status = badge(&map, &entry.path, entry.kind == FileEntryKind::Directory);
+            }
+            Ok((listing, None))
+        }
     }
 
     fn list_in(
@@ -305,11 +353,11 @@ impl FsService {
         // Directory badges aggregate the deepest status under them so a
         // collapsed folder still shows that something inside it is dirty.
         for entry in &mut entries {
-            if entry.kind != FileEntryKind::Directory {
-                entry.git_status = statuses.for_path(&entry.path);
-            } else {
-                entry.git_status = statuses.for_directory(&entry.path);
-            }
+            entry.git_status = badge(
+                statuses,
+                &entry.path,
+                entry.kind == FileEntryKind::Directory,
+            );
         }
 
         Ok(FsListing {
@@ -1003,18 +1051,28 @@ impl FsService {
                 // past git's similarity threshold after the move, the index
                 // still records the rename, so it is asked next.
                 let earlier = match git::repository_root(&root) {
-                    Some(repo) => {
-                        let repo_rel = git_diff::repo_path(&root, &repo, &rel_path);
-                        earlier_side(
-                            &root,
-                            &repo,
-                            "HEAD",
-                            &[&["HEAD"], &["--cached", "HEAD"]],
-                            &repo_rel,
-                            &mut too_large,
-                        )?
+                    Some(repo) => match git_diff::head(&repo)? {
+                        Some(head) => {
+                            let repo_rel = git_diff::repo_path(&root, &repo, &rel_path);
+                            let blob = git_diff::blob_at(&repo, &head, &repo_rel)?;
+                            earlier_side(
+                                &root,
+                                &repo,
+                                &head,
+                                &[&[&head], &["--cached", &head]],
+                                &repo_rel,
+                                blob,
+                                &mut too_large,
+                            )?
+                        }
+                        None => EarlierSide::absent(),
+                    },
+                    None if !git::may_have_repo(&root) => EarlierSide::absent(),
+                    None => {
+                        return Err(FsError::Io(
+                            "could not determine the repository root".into(),
+                        ));
                     }
-                    None => EarlierSide::absent(),
                 };
                 let before = earlier.bytes;
                 let before_text = before.as_deref().and_then(text::decode);
@@ -1116,7 +1174,7 @@ impl FsService {
                 let repo = git::repository_root(&root).ok_or_else(|| {
                     FsError::NotFound("This workspace is not a git repository.".into())
                 })?;
-                let info = git_diff::resolve_base(&root, base.as_deref())?;
+                let info = git_diff::resolve_base_in_repo(&repo, base.as_deref())?;
                 let repo_rel = git_diff::repo_path(&root, &repo, &rel_path);
                 let mut too_large = working.too_large;
                 let earlier = earlier_side(
@@ -1125,6 +1183,7 @@ impl FsService {
                     &info.merge_base,
                     &[&[&info.merge_base[..]]],
                     &repo_rel,
+                    git_diff::blob_at(&repo, &info.merge_base, &repo_rel)?,
                     &mut too_large,
                 )?;
                 let before = earlier.bytes;
@@ -1160,10 +1219,10 @@ impl FsService {
                 let repo = git::repository_root(&root).ok_or_else(|| {
                     FsError::NotFound("This workspace is not a git repository.".into())
                 })?;
-                let full = git_diff::resolve_commit(&repo, sha)?;
-                let short = git_diff::short_sha(&repo, &full);
+                let (full, short, parent) = git_diff::commit_range(&repo, sha)?;
                 let repo_rel = git_diff::repo_path(&root, &repo, &rel_path);
-                let parent = git_diff::first_parent(&repo, &full)?;
+                let [old, new] =
+                    git_diff::blobs(&repo, [(&parent, &repo_rel), (&full, &repo_rel)])?;
                 // A commit review shows the commit's own blobs. The working
                 // tree may be any size; it is not part of this answer.
                 let mut too_large = false;
@@ -1173,10 +1232,11 @@ impl FsService {
                     &parent,
                     &[&[&parent[..], &full[..]]],
                     &repo_rel,
+                    old,
                     &mut too_large,
                 )?;
                 let before = earlier.bytes;
-                let committed = match git_diff::blob_at(&repo, &full, &repo_rel)? {
+                let committed = match new {
                     git_diff::Blob::Bytes(bytes) => Some(bytes),
                     git_diff::Blob::TooLarge => {
                         too_large = true;
@@ -1653,6 +1713,7 @@ fn earlier_side(
     rev: &str,
     ranges: &[&[&str]],
     repo_rel: &str,
+    blob: git_diff::Blob,
     too_large: &mut bool,
 ) -> Result<EarlierSide, FsError> {
     let present = |blob: git_diff::Blob, too_large: &mut bool, old_path: Option<String>| match blob
@@ -1672,11 +1733,11 @@ fn earlier_side(
         }
         git_diff::Blob::Missing => None,
     };
-    if let Some(side) = present(git_diff::blob_at(repo, rev, repo_rel)?, too_large, None) {
+    if let Some(side) = present(blob, too_large, None) {
         return Ok(side);
     }
     for range in ranges {
-        let Some(old) = git_diff::renamed_from_range(repo, range, repo_rel) else {
+        let Some(old) = git_diff::renamed_from_range(repo, range, repo_rel)? else {
             continue;
         };
         let Some(shown) = git_diff::bounded_rename(workspace, repo, &old) else {
@@ -1712,6 +1773,39 @@ fn first_symlink(root: &Path, rel: &str) -> Result<Option<String>, FsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_an_opted_in_listing_separates_its_badges() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(folder.path())
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(folder.path().join("new.txt"), "new").unwrap();
+        let fs = Arc::new(FsService::new(data.path()).unwrap());
+        let root = fs.allow_root(folder.path()).unwrap().display().to_string();
+        let (first, pending) = fs
+            .list_async(root.clone(), String::new(), true)
+            .await
+            .unwrap();
+        assert!(first.entries[0].git_status.is_none());
+        let badges = pending.unwrap().finish().await;
+        assert_eq!(
+            badges,
+            vec![(
+                "new.txt".to_owned(),
+                rein_protocol::GitFileStatus::Untracked
+            )]
+        );
+        let (legacy, later) = fs.list_async(root, String::new(), false).await.unwrap();
+        assert!(later.is_none());
+        assert_eq!(legacy.entries[0].git_status, Some(badges[0].1));
+    }
 
     #[test]
     fn relative_paths_use_forward_slashes() {

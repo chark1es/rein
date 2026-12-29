@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rein_forge::{
-    Forge, ForgeError, ForgeHosts, ForgeViewer, PrPage, auth, client_for_with_budget, detect_repos,
+    Forge, ForgeError, ForgeHosts, ForgeViewer, PrPage, auth, client_for_with_budget,
     pr_context_for_agent, remote::validate_base_url, remote::validate_base_url_for,
     remote::validate_cloud_base_url, review_thread_for_agent,
 };
@@ -44,6 +44,27 @@ mod pr_actions;
 mod pr_review;
 mod pull_requests;
 mod stacks;
+
+fn detect_repos(workspace: &Path, hosts: &ForgeHosts) -> Result<Vec<ForgeRemote>, ForgeError> {
+    use crate::worktrees::git;
+    let output = crate::process_tree::limited_output(
+        git::read_command(workspace).args(["remote", "-v"]),
+        git::observation_timeout(),
+        1024 * 1024,
+        git::spawn,
+    )
+    .map_err(|error| ForgeError::Local(format!("run git remote: {error:?}")))?;
+    if !output.status.success() {
+        return Err(ForgeError::Local(format!(
+            "could not read git remotes in {}",
+            workspace.display()
+        )));
+    }
+    Ok(rein_forge::parse_repos(
+        &String::from_utf8_lossy(&output.stdout),
+        hosts,
+    ))
+}
 
 pub use artifacts::ArtifactRef;
 pub use issues::IssueFilterStore;
@@ -1260,6 +1281,19 @@ impl ForgeService {
         Ok(())
     }
 
+    /// For callers on the async runtime.
+    pub async fn detect_repo_async(
+        &self,
+        workspace: &str,
+    ) -> Result<Vec<ForgeRemote>, ForgeServiceError> {
+        let folder = PathBuf::from(workspace);
+        let hosts = self.hosts();
+        tokio::task::spawn_blocking(move || detect_repos(&folder, &hosts))
+            .await
+            .map_err(|error| ForgeServiceError::Local(error.to_string()))?
+            .map_err(Into::into)
+    }
+
     /// Detects forge remotes in a workspace.
     pub fn detect_repo(&self, workspace: &str) -> Result<Vec<ForgeRemote>, ForgeServiceError> {
         Ok(detect_repos(Path::new(workspace), &self.hosts())?)
@@ -1894,8 +1928,10 @@ impl ForgeService {
                 )
                 .await;
         }
-        let ForgeRemote { repo, remote, .. } =
-            remote_to_open_on(detect_repos(&workspace, &self.hosts())?, repo.as_ref())?;
+        let ForgeRemote { repo, remote, .. } = remote_to_open_on(
+            self.detect_repo_async(&workspace.to_string_lossy()).await?,
+            repo.as_ref(),
+        )?;
 
         let (account, client) = self.resolve_client(None, &repo)?;
         let pr = self
@@ -2311,15 +2347,38 @@ impl ForgeService {
         }
     }
 
+    pub(crate) fn forget_reads(&self, id: u64) {
+        let mut listeners = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
+        listeners.recent.remove(&id);
+        for watch in self
+            .watches
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
+            watch.readers.remove(&id);
+        }
+    }
+
     /// Notes that listening connection `id` just read a PR: its watch lives
     /// while the connection does, polled slowly once its time to live passed.
     /// Only the connection's [`READS_PER_LISTENER`] most recent PRs count.
     pub fn note_reader(&self, id: u64, repo: &ForgeRepoRef, number: u32) {
+        self.note_reader_if(id, repo, number, || true);
+    }
+
+    pub(crate) fn note_reader_if(
+        &self,
+        id: u64,
+        repo: &ForgeRepoRef,
+        number: u32,
+        current: impl Fn() -> bool,
+    ) {
         let mut listeners = self
             .listeners
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !listeners.live.contains(&id) {
+        if !current() || !listeners.live.contains(&id) {
             return;
         }
         let recent = listeners.recent.entry(id).or_default();
@@ -2746,6 +2805,25 @@ pub(crate) fn refuse_newer(changed: Option<&'static str>) -> Result<(), ForgeSer
 pub(crate) mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn remote_discovery_ends_a_git_that_never_answers() {
+        use crate::worktrees::git;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("git");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git::OBSERVATION_LIMIT.with(|limit| limit.set(Some(Duration::from_millis(100))));
+        let started = Instant::now();
+        let result = git::network_unix_tests::with_git(program, || {
+            detect_repos(dir.path(), &ForgeHosts::empty())
+        });
+        git::OBSERVATION_LIMIT.with(|limit| limit.set(None));
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
     #[test]
     fn account_file_round_trips() {
         let dir = tempfile::tempdir().unwrap();
@@ -3119,6 +3197,16 @@ pub(crate) mod tests {
         assert_eq!(readers(1), Some(0), "the oldest read no longer counts");
         assert_eq!(readers(2), Some(1));
         assert_eq!(readers(READS_PER_LISTENER as u32 + 1), Some(1));
+
+        service.forget_reads(9);
+        service.note_reader_if(9, &watch_key(2).1, 2, || false);
+        assert_eq!(
+            readers(2),
+            Some(0),
+            "a replaced engine cannot resume a watch"
+        );
+        service.note_reader_if(9, &watch_key(2).1, 2, || true);
+        assert_eq!(readers(2), Some(1), "the new engine may subscribe");
 
         drop(listener);
         let live = service.listeners.lock().unwrap().live.clone();

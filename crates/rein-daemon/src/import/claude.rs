@@ -265,6 +265,7 @@ pub(crate) fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
         .or_else(|| first_user.as_deref().map(derive_title))
         .filter(|title| !title.trim().is_empty())
         .unwrap_or_else(|| "Imported thread".to_owned());
+    let gaps = history.gaps();
     let messages = history.finish()?;
     if messages.is_empty() {
         return Err(SkipReason::Empty);
@@ -284,6 +285,7 @@ pub(crate) fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
         model,
         created_at,
         last_active,
+        gaps,
         messages,
     })
 }

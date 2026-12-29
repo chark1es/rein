@@ -372,7 +372,8 @@ impl AgentToolsProvider {
         })?;
         let remotes = self
             .forge
-            .detect_repo(&meta.workspace_path)
+            .detect_repo_async(&meta.workspace_path)
+            .await
             .map_err(|error: ForgeServiceError| ToolError::tool(error.to_string()))?;
         if remotes.is_empty() {
             return Err(ToolError::tool(format!(

@@ -8,6 +8,16 @@ host that runs the thread. There is no cached guess and no sample row.
 
 ## The git button
 
+When another app changes the workspace through a git action, an app viewing
+that workspace can refresh as soon as the daemon signals the change. Focus
+and manual refresh still pick up changes made outside rein.
+
+Push, pull and opening a pull request check the branch and unfinished git
+operations without listing every changed file first. Git still checks whether
+a pull can fast-forward safely. If a push succeeds and the following status
+read fails, the daemon reports that the push landed and marks the status
+unavailable. Refresh the status before deciding what to do next.
+
 The button reads the workspace's status (and, for a pull request, the forge)
 and offers one action. It decides from one record only, the status's
 **push target**, which the daemon resolves once per status:

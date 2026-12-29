@@ -293,6 +293,13 @@ pub fn resolve_base(workspace: &Path, requested: Option<&str>) -> Result<BaseInf
             "This workspace is not a git repository.".into(),
         ));
     }
+    resolve_base_in_repo(workspace, requested)
+}
+
+pub(super) fn resolve_base_in_repo(
+    workspace: &Path,
+    requested: Option<&str>,
+) -> Result<BaseInfo, FsError> {
     let name = match requested.map(str::trim).filter(|name| !name.is_empty()) {
         Some(raw) => {
             if !valid_base_name(raw) {
@@ -908,7 +915,6 @@ struct BlobStream {
     _deadline: Watchdog,
     tree: ChildTree,
     reader: std::io::BufReader<std::process::ChildStdout>,
-    writer: Option<std::thread::JoinHandle<()>>,
     broken: bool,
 }
 
@@ -920,7 +926,7 @@ impl BlobStream {
         }
         let mut tree = git::spawn_tree(
             git_in(repo)
-                .args(["cat-file", "--batch"])
+                .args(["cat-file", "--batch", "-z"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null()),
@@ -932,18 +938,64 @@ impl BlobStream {
         let child = tree.child();
         let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
-        let input: String = specs.iter().map(|spec| format!("{spec}\n")).collect();
+        let input: String = specs.iter().map(|spec| format!("{spec}\0")).collect();
         // Written from another thread: git answers while it reads.
-        let writer = std::thread::spawn(move || {
+        // A helper may inherit stdin. Never wait for its reader on drop.
+        std::thread::spawn(move || {
             let _ = stdin.write_all(input.as_bytes());
         });
         Some(Self {
             _deadline: deadline,
             tree,
             reader: std::io::BufReader::new(stdout),
-            writer: Some(writer),
             broken: false,
         })
+    }
+
+    fn read_blob(&mut self, spec: &str) -> Result<Blob, FsError> {
+        use std::io::BufRead;
+        let invalid = || FsError::Io("incomplete or invalid git cat-file reply".into());
+        let mut header = Vec::new();
+        let size_limit = (spec.len() + 128) as u64;
+        self.reader
+            .by_ref()
+            .take(size_limit)
+            .read_until(b'\n', &mut header)
+            .map_err(|_| invalid())?;
+        let missing = format!("{spec} missing\n");
+        if missing.as_bytes().starts_with(&header) && !header.is_empty() {
+            let read = header.len();
+            header.resize(missing.len(), 0);
+            self.reader
+                .read_exact(&mut header[read..])
+                .map_err(|_| invalid())?;
+            if header == missing.as_bytes() {
+                return Ok(Blob::Missing);
+            }
+            return Err(invalid());
+        }
+        let header = std::str::from_utf8(&header)
+            .ok()
+            .and_then(|s| s.strip_suffix('\n'))
+            .ok_or_else(invalid)?;
+        let (oid, size) = header.split_once(" blob ").ok_or_else(invalid)?;
+        if !matches!(oid.len(), 40 | 64) || !valid_sha(oid) {
+            return Err(invalid());
+        }
+        let size = size.parse::<u64>().map_err(|_| invalid())?;
+        if size > MAX_READ_BYTES {
+            return Ok(Blob::TooLarge);
+        }
+        let mut bytes = vec![0; size as usize];
+        let mut newline = [0];
+        self.reader.read_exact(&mut bytes).map_err(|_| invalid())?;
+        self.reader
+            .read_exact(&mut newline)
+            .map_err(|_| invalid())?;
+        if newline != [b'\n'] {
+            return Err(invalid());
+        }
+        Ok(Blob::Bytes(bytes))
     }
 
     /// The next spec's bytes, or `None` when it is missing or the stream broke.
@@ -986,9 +1038,6 @@ impl BlobStream {
 impl Drop for BlobStream {
     fn drop(&mut self) {
         self.tree.kill();
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
-        }
     }
 }
 
@@ -1187,7 +1236,7 @@ pub fn branch_files(
 ) -> Result<(BaseInfo, RangeFiles), FsError> {
     let repo = repository_root(workspace)
         .ok_or_else(|| FsError::NotFound("This workspace is not a git repository.".into()))?;
-    let base = resolve_base(workspace, requested)?;
+    let base = resolve_base_in_repo(&repo, requested)?;
     let prefix = workspace_prefix(&repo, workspace);
     let range = [&base.merge_base[..]];
     let mut changes = tracked_changes(&repo, &range, &prefix)?;
@@ -1206,11 +1255,7 @@ pub fn branch_files(
 pub fn commit_files(workspace: &Path, sha: &str) -> Result<(String, RangeFiles), FsError> {
     let repo = repository_root(workspace)
         .ok_or_else(|| FsError::NotFound("This workspace is not a git repository.".into()))?;
-    let full = resolve_commit(&repo, sha)?;
-    let short = run_git_ok(&repo, &["rev-parse", "--short", &full])
-        .map(|out| text_of(&out))
-        .unwrap_or_else(|| full[..7.min(full.len())].to_owned());
-    let parent = first_parent(&repo, &full)?;
+    let (full, short, parent) = commit_range(&repo, sha)?;
     let prefix = workspace_prefix(&repo, workspace);
     let range = [&parent[..], &full[..]];
     let changes = tracked_changes(&repo, &range, &prefix)?;
@@ -1301,20 +1346,137 @@ pub fn branches(workspace: &Path) -> Result<rein_protocol::FsBranchList, FsError
     })
 }
 
+/// Pin HEAD for both the path lookup and any rename detection. Only an
+/// unborn branch has no baseline inside a repository.
+pub(super) fn head(repo: &Path) -> Result<Option<String>, FsError> {
+    let (status, out, _) = git::run_raw_command_with_input(
+        git_in(repo).args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]),
+        None,
+        review_timeout(),
+    )
+    .map_err(FsError::Io)?;
+    if status.success() && valid_sha(&text_of(&out)) {
+        return Ok(Some(text_of(&out)));
+    }
+    if status.code() == Some(1) && super::git::branch(repo).is_some() {
+        let (status, _, _) = git::run_raw_command_with_input(
+            git_in(repo).args(["show-ref", "--verify", "--quiet", "HEAD"]),
+            None,
+            review_timeout(),
+        )
+        .map_err(FsError::Io)?;
+        if status.code() == Some(1) {
+            return Ok(None);
+        }
+    }
+    Err(FsError::Io("could not resolve HEAD".into()))
+}
+
+/// One log record resolves an abbreviation and names its first parent.
+/// A shallow boundary also prints no parents, so inspect its stored object.
+pub(super) fn commit_range(repo: &Path, sha: &str) -> Result<(String, String, String), FsError> {
+    if !valid_sha(sha) {
+        return Err(FsError::Invalid(format!(
+            "`{sha}` is not a commit object id. Use a hex sha of at least 4 characters."
+        )));
+    }
+    let [log, no_signatures, utf8] = git::LOG;
+    let out = run_git(
+        repo,
+        &[
+            log,
+            no_signatures,
+            utf8,
+            "-1",
+            "--format=%H%x00%h%x00%P",
+            &format!("{sha}^{{commit}}"),
+            "--",
+        ],
+    )?;
+    let record = text_of(&out);
+    let mut fields = record.split('\0');
+    let invalid = || FsError::Invalid("could not read the commit and its parent".into());
+    let full = fields.next().filter(|s| valid_sha(s)).ok_or_else(invalid)?;
+    let short = fields.next().filter(|s| valid_sha(s)).ok_or_else(invalid)?;
+    let parent = match fields.next().ok_or_else(invalid)?.split_whitespace().next() {
+        Some(parent) if valid_sha(parent) => parent.to_owned(),
+        Some(_) => return Err(invalid()),
+        None => first_parent(repo, full)?,
+    };
+    Ok((full.to_owned(), short.to_owned(), parent))
+}
+
+/// One bounded stream for both sides of a review. If the first blob is
+/// oversized, close its pipe without draining it and ask for the second alone.
+pub(super) fn blobs<const N: usize>(
+    repo: &Path,
+    specs: [(&str, &str); N],
+) -> Result<[Blob; N], FsError> {
+    let mut result = std::array::from_fn(|_| Blob::Missing);
+    let requested = specs;
+    let specs = specs.map(|(rev, path)| format!("{rev}:{path}"));
+    let mut offset = 0;
+    while offset < N {
+        let mut stream = BlobStream::open(repo, &specs[offset..])
+            .ok_or_else(|| FsError::Io("could not start git cat-file".into()))?;
+        while offset < N {
+            let blob = stream.read_blob(&specs[offset])?;
+            let oversized = blob == Blob::TooLarge;
+            result[offset] = blob;
+            offset += 1;
+            if oversized {
+                break;
+            }
+        }
+        if result[offset - 1] != Blob::TooLarge {
+            let status = loop {
+                if stream._deadline.fired() {
+                    return Err(FsError::Io("git cat-file timed out".into()));
+                }
+                if let Some(status) = stream
+                    .tree
+                    .try_wait()
+                    .map_err(|e| FsError::Io(e.to_string()))?
+                {
+                    break status;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            if !status.success() {
+                return Err(FsError::Io("git cat-file failed or timed out".into()));
+            }
+        }
+    }
+    // Batch mode also prints "missing" for an unknown revision or a
+    // missing object in a damaged checkout, even if Git exits successfully.
+    // Confirm only negative answers against the pinned tree.
+    for (blob, (rev, path)) in result.iter().zip(requested) {
+        if *blob == Blob::Missing && rev != EMPTY_TREE {
+            let entry = run_git(
+                repo,
+                &[
+                    "ls-tree",
+                    "-z",
+                    "--full-tree",
+                    rev,
+                    "--",
+                    &format!(":(literal){path}"),
+                ],
+            )?;
+            if !entry.is_empty() {
+                return Err(FsError::Io(
+                    "git could not read a blob named by the tree".into(),
+                ));
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// Reads one path from a git object, bounded by the read cap.
 pub fn blob_at(repo: &Path, rev: &str, path: &str) -> Result<Blob, FsError> {
-    let spec = format!("{rev}:{path}");
-    let Some(size_out) = run_git_ok(repo, &["cat-file", "-s", &spec]) else {
-        return Ok(Blob::Missing);
-    };
-    let size = text_of(&size_out).parse::<u64>().unwrap_or(u64::MAX);
-    if size > MAX_READ_BYTES {
-        return Ok(Blob::TooLarge);
-    }
-    match run_git_ok(repo, &["cat-file", "blob", &spec]) {
-        Some(bytes) => Ok(Blob::Bytes(bytes)),
-        None => Ok(Blob::Missing),
-    }
+    let [blob] = blobs(repo, [(rev, path)])?;
+    Ok(blob)
 }
 
 /// Maps a workspace-relative path to the repository-relative path git expects.
@@ -1344,7 +1506,11 @@ fn bounded_old_path(old_repo_path: &str, prefix: &str) -> Option<String> {
 ///
 /// The branch review passes one revision (working tree against the merge base);
 /// a commit review passes parent and commit.
-pub fn renamed_from_range(repo: &Path, range: &[&str], new_path: &str) -> Option<String> {
+pub fn renamed_from_range(
+    repo: &Path,
+    range: &[&str],
+    new_path: &str,
+) -> Result<Option<String>, FsError> {
     let read_index = read_index_for(repo, range);
     let mut args = vec![
         range_diff(range, read_index.as_ref()),
@@ -1355,7 +1521,7 @@ pub fn renamed_from_range(repo: &Path, range: &[&str], new_path: &str) -> Option
     args.extend_from_slice(worktree_args(range, read_index.as_ref()));
     args.extend_from_slice(range);
     args.push("--");
-    let out = run_git_through(repo, read_index.as_ref(), &args).ok()?;
+    let out = run_git_through(repo, read_index.as_ref(), &args)?;
     let parts: Vec<&[u8]> = out.split(|byte| *byte == 0).collect();
     let mut index = 0;
     while index + 2 < parts.len() {
@@ -1367,12 +1533,12 @@ pub fn renamed_from_range(repo: &Path, range: &[&str], new_path: &str) -> Option
             let old = String::from_utf8_lossy(parts[index + 1]).into_owned();
             let new = String::from_utf8_lossy(parts[index + 2]).into_owned();
             if new == new_path {
-                return Some(old);
+                return Ok(Some(old));
             }
         }
         index += if code == 'R' || code == 'C' { 3 } else { 2 };
     }
-    None
+    Ok(None)
 }
 
 /// True when the stored commit object names a parent.
@@ -1411,7 +1577,8 @@ pub fn first_parent(repo: &Path, sha: &str) -> Result<String, FsError> {
         Some(count) if count > 0 => Err(FsError::Invalid(format!(
             "This commit's parent isn't in this shallow clone, so there is nothing to compare `{sha}` with. Fetch more history and try again."
         ))),
-        _ => Ok(EMPTY_TREE.to_owned()),
+        Some(_) => Ok(EMPTY_TREE.to_owned()),
+        None => Err(FsError::Io("could not read the stored commit".into())),
     }
 }
 
@@ -1598,6 +1765,7 @@ mod tests {
             assert!(format!("{error:?}").contains("took too long"), "{error:?}");
             assert_eq!(run_git_ok(dir, &["rev-parse", "HEAD"]), None);
             assert_eq!(cat_file_batch(dir, "--batch-check", &["HEAD"]), None);
+            assert!(blob_at(dir, "HEAD", "a").is_err());
             let mut stream = BlobStream::open(dir, &["HEAD:a".to_owned()]).expect("spawned");
             assert_eq!(stream.next(), None, "the stream ends at its deadline");
             drop(stream);
@@ -1708,7 +1876,7 @@ mod tests {
             assert!(read.is_some(), "no private index");
             num_stat(repo, &range, false, read.as_ref()).expect("numstat")
         };
-        let renamed = renamed_from_range(repo, &range, "renamed.txt");
+        let renamed = renamed_from_range(repo, &range, "renamed.txt").unwrap();
         assert_eq!(
             std::fs::read(&index).expect("index"),
             before,
@@ -1730,6 +1898,28 @@ mod tests {
         assert_eq!(renamed.as_deref(), Some("moved.txt"));
         let paths: Vec<&str> = listed.iter().map(|(path, ..)| path.as_str()).collect();
         assert_eq!(paths, ["docs/edit.txt", "gone.txt", "renamed.txt"]);
+    }
+
+    #[test]
+    fn one_batch_reads_both_sides_and_only_an_explicit_miss_is_absent() {
+        let dir = review_repo();
+        let repo = dir.path();
+        std::fs::write(repo.join("small"), "old").unwrap();
+        std::fs::write(repo.join("big"), vec![0; MAX_READ_BYTES as usize + 1]).unwrap();
+        plain_git(repo, &["add", "."]);
+        plain_git(repo, &["commit", "-qm", "one"]);
+        let pinned = head(repo).unwrap().unwrap();
+        std::fs::write(repo.join("small"), "new").unwrap();
+        plain_git(repo, &["commit", "-qam", "two"]);
+        let before = git::spawns_under(repo);
+        assert_eq!(
+            blobs(repo, [(&pinned, "small"), ("HEAD", "small")]).unwrap(),
+            [Blob::Bytes(b"old".to_vec()), Blob::Bytes(b"new".to_vec())]
+        );
+        assert_eq!(git::spawns_under(repo) - before, 1);
+        assert_eq!(blob_at(repo, "HEAD", "big").unwrap(), Blob::TooLarge);
+        assert_eq!(blob_at(repo, "HEAD", "missing").unwrap(), Blob::Missing);
+        assert!(blob_at(repo, "1234567890abcdef", "small").is_err());
     }
 
     fn review_repo() -> tempfile::TempDir {

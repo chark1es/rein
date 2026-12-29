@@ -204,6 +204,27 @@ fn ipv6_forbidden_server() -> std::net::SocketAddr {
 }
 
 #[test]
+fn branch_preflight_never_walks_files_and_empty_remotes_skip_push_config() {
+    let repo = Repo::new();
+    repo.write("untracked", "x");
+    let start = git::spawns_under(repo.path());
+    network_guard(repo.path(), "pushing").unwrap();
+    let commands = git::invocations(repo.path());
+    assert_eq!(commands.len() - start, 1);
+    assert!(commands.last().unwrap().contains("REVERT_HEAD"));
+    let status = status_blocking(repo.path()).unwrap();
+    assert!(status.push_target.is_none());
+    assert_eq!(status.untracked.count, 1);
+    assert!(
+        !git::invocations(repo.path())[start..]
+            .iter()
+            .any(|line| line.contains("pushdefault"))
+    );
+    std::fs::write(repo.path().join(".git/MERGE_HEAD"), repo.head()).unwrap();
+    assert!(network_guard(repo.path(), "pushing").is_err());
+}
+
+#[test]
 fn status_counts_staged_unstaged_and_untracked_paths() {
     let repo = Repo::new();
     repo.write("a.txt", "staged\n");
@@ -3620,6 +3641,12 @@ fn a_stopped_revert_is_refused_and_a_prepared_one_commits() {
     repo.git(&["commit", "-am", "Third"]);
 
     assert!(!repo.try_git(&["revert", "HEAD~1"]).status.success());
+    assert!(
+        network_guard(repo.path(), "pushing")
+            .unwrap_err()
+            .to_string()
+            .contains("a revert is in progress")
+    );
     let error = commit_blocking(repo.path(), "Revert", true, None).expect_err("reverting");
     assert!(
         error.to_string().contains("a revert is in progress"),
@@ -3628,6 +3655,7 @@ fn a_stopped_revert_is_refused_and_a_prepared_one_commits() {
     repo.git(&["revert", "--abort"]);
 
     repo.git(&["revert", "--no-commit", "HEAD"]);
+    network_guard(repo.path(), "pushing").expect("prepared revert");
     commit_blocking(repo.path(), "Take it back", true, None).expect("commit");
     assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "second");
 }
@@ -4367,6 +4395,7 @@ fn a_status_that_fails_after_the_write_does_not_fail_the_write() {
     let result = with_git(fake, || push_blocking(repo.path(), true)).expect("the push landed");
     assert_eq!(result.remote_branch, "origin/main");
     assert_eq!(bare_head(bare.path(), "refs/heads/main"), repo.head());
+    assert!(result.status_unavailable);
     let target = result.status.push_target.expect("target");
     assert!(target.remote_branch_exists);
     assert_eq!(target.ahead, 0);

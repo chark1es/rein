@@ -7,6 +7,8 @@
 //! If GraphQL is unavailable (very old GHES), the client falls back to grouping
 //! REST comments by reply chain.
 
+use std::sync::{Arc, Mutex, Weak};
+
 use async_trait::async_trait;
 use chrono::Utc;
 use rein_protocol::{
@@ -65,9 +67,34 @@ enum CheckSource {
 /// trusted.
 const RULES_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+#[derive(Default)]
+struct Snapshot {
+    pr: tokio::sync::OnceCell<Result<Value>>,
+    reviews: tokio::sync::OnceCell<Result<Vec<ForgeReview>>>,
+}
+
+type SnapshotKey = (String, Option<std::time::Instant>, bool, u64);
+
+tokio::task_local! {
+    static READ: (u64,Mutex<Vec<Arc<Snapshot>>>);
+}
+
+/// Keep the initial GitHub PR and reviews through a multi-section read.
+/// A second scope always starts fresh for the final head check.
+pub async fn pr_snapshot<F: std::future::Future>(read: F) -> F::Output {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static GENERATION: AtomicU64 = AtomicU64::new(1);
+    READ.scope(
+        (GENERATION.fetch_add(1, Ordering::Relaxed), Mutex::default()),
+        read,
+    )
+    .await
+}
+
 /// GitHub REST and GraphQL client.
 pub struct GitHubClient {
     http: ForgeHttp,
+    snapshots: Mutex<std::collections::HashMap<SnapshotKey, Weak<Snapshot>>>,
     api: String,
     graphql: String,
     base_url: String,
@@ -96,6 +123,7 @@ impl GitHubClient {
         )?;
         Ok(Self {
             http,
+            snapshots: Mutex::default(),
             api,
             graphql,
             base_url,
@@ -140,6 +168,39 @@ impl GitHubClient {
             next = following;
         }
         Ok(values)
+    }
+
+    // An account owns its own map. Ordinary panel requests share only
+    // in-flight reads. No completed response survives the last reader.
+    fn snapshot(&self, repo: &ForgeRepoRef, number: u32, reviews_only: bool) -> Arc<Snapshot> {
+        let generation = READ.try_with(|(id, _)| *id).unwrap_or_default();
+        let key = (
+            format!("{}/pulls/{number}", self.repo_url(repo)),
+            self.http.write_generation(),
+            crate::http::current_priority() == crate::http::Priority::Background,
+            generation,
+        );
+        let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, snapshot| snapshot.strong_count() > 0);
+        let slot = map.entry(key).or_default();
+        if let Some(snapshot) = slot.upgrade()
+            && (generation != 0
+                || if reviews_only {
+                    !snapshot.reviews.initialized()
+                } else {
+                    !snapshot.pr.initialized()
+                })
+        {
+            return snapshot;
+        }
+        let snapshot = Arc::new(Snapshot::default());
+        *slot = Arc::downgrade(&snapshot);
+        let _ = READ.try_with(|(_, held)| {
+            held.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(snapshot.clone())
+        });
+        snapshot
     }
 
     async fn fetch_pr(&self, repo: &ForgeRepoRef, number: u32) -> Result<Value> {
@@ -1063,10 +1124,23 @@ impl Forge for GitHubClient {
 
     async fn get_pr(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgePullRequest> {
         validate_repo(repo)?;
-        let value = self.fetch_pr(repo, number).await?;
-        let mut pr = map_pr_detail(repo, &value)?;
-        let reviews = optional_read(optional_deadline(), self.fetch_reviews(repo, number)).await;
-        pr.reviewers = latest_verdicts(reviews.and_then(Result::ok).unwrap_or_default());
+        let snapshot = self.snapshot(repo, number, false);
+        let (value, reviews) = tokio::join!(
+            snapshot.pr.get_or_init(|| self.fetch_pr(repo, number)),
+            optional_read(
+                optional_deadline(),
+                snapshot
+                    .reviews
+                    .get_or_init(|| self.fetch_reviews(repo, number))
+            )
+        );
+        let mut pr = map_pr_detail(repo, value.as_ref().map_err(Clone::clone)?)?;
+        pr.reviewers = latest_verdicts(
+            reviews
+                .and_then(|r| r.as_ref().ok())
+                .cloned()
+                .unwrap_or_default(),
+        );
         pr.summary.review = aggregate_review(&pr.reviewers);
         Ok(pr)
     }
@@ -1103,19 +1177,28 @@ impl Forge for GitHubClient {
     async fn list_comments(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeCommentPage> {
         validate_repo(repo)?;
         let base = self.repo_url(repo);
-        let general = self
-            .get_all(&format!("{base}/issues/{number}/comments?per_page=100"), 5)
-            .await?;
-        let inline = self
-            .get_all(&format!("{base}/pulls/{number}/comments?per_page=100"), 5)
-            .await?;
-        let reviews = self.fetch_reviews(repo, number).await?;
+        let snapshot = self.snapshot(repo, number, true);
+        let url = format!("{base}/issues/{number}/comments?per_page=100");
+        let (general, reviews, threads) = tokio::join!(
+            self.get_all(&url, 5),
+            snapshot
+                .reviews
+                .get_or_init(|| self.fetch_reviews(repo, number)),
+            self.review_threads(repo, number)
+        );
+        let general = general?;
+        let reviews = reviews.clone()?;
         let comments = general.iter().filter_map(map_comment).collect::<Vec<_>>();
-        let (threads, threads_truncated) = match self.review_threads(repo, number).await? {
+        let (threads, threads_truncated) = match threads? {
             Some(read) => read,
-            None => (Self::fallback_threads(&inline), false),
+            None => {
+                let inline = self
+                    .get_all(&format!("{base}/pulls/{number}/comments?per_page=100"), 5)
+                    .await?;
+                (Self::fallback_threads(&inline), inline.len() >= 500)
+            }
         };
-        let has_more = general.len() >= 500 || inline.len() >= 500 || threads_truncated;
+        let has_more = general.len() >= 500 || threads_truncated;
         Ok(ForgeCommentPage {
             repo: repo.clone(),
             number,
@@ -1128,7 +1211,13 @@ impl Forge for GitHubClient {
 
     async fn list_checks(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeChecks> {
         validate_repo(repo)?;
-        let pr = self.fetch_pr(repo, number).await?;
+        let snapshot = self.snapshot(repo, number, false);
+        let pr = snapshot
+            .pr
+            .get_or_init(|| self.fetch_pr(repo, number))
+            .await
+            .as_ref()
+            .map_err(Clone::clone)?;
         let sha = pr["head"]["sha"]
             .as_str()
             .map(ToOwned::to_owned)
@@ -1139,12 +1228,16 @@ impl Forge for GitHubClient {
         // check-runs read next to a green commit status would otherwise look
         // like a complete, passing list while CI is still running.
         let commit = format!("{base}/commits/{sha}");
-        let mut runs = self.check_pages(&commit, CheckSource::Runs).await?;
-        let statuses = self.check_pages(&commit, CheckSource::Statuses).await?;
-        let required = match pr["base"]["ref"].as_str() {
-            Some(branch) => self.required_contexts(repo, branch).await?,
-            None => None,
-        };
+        let (mut runs, statuses, required) = tokio::try_join!(
+            self.check_pages(&commit, CheckSource::Runs),
+            self.check_pages(&commit, CheckSource::Statuses),
+            async {
+                match pr["base"]["ref"].as_str() {
+                    Some(branch) => self.required_contexts(repo, branch).await,
+                    None => Ok(None),
+                }
+            }
+        )?;
         self.drop_superseded_cancelled(
             &base,
             &sha,
