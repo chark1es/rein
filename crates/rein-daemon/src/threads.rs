@@ -20868,7 +20868,8 @@ impl Inner {
             let thread_id = record.meta.thread_id.clone();
             let orphans: Vec<Event> = record
                 .native_orphans
-                .drain(..)
+                .iter()
+                .cloned()
                 .map(|(turn_id, subagent)| Event::NativeSubagentUpdated {
                     thread_id: thread_id.clone(),
                     turn_id,
@@ -20879,7 +20880,7 @@ impl Inner {
         }
         // Scheduled jobs that stopped with their session are said in the
         // thread (ADR-228), with this append.
-        if let Some(ended) = record.ended_crons.take() {
+        if let Some(ended) = record.ended_crons {
             wire.insert(
                 0,
                 Event::Error {
@@ -21016,33 +21017,35 @@ impl Inner {
         // A message the person wrote ends their Stop's hold on what rein
         // starts here on its own (ADR-225), in the append that accepts it:
         // a send that fails its checks or its write leaves the Stop standing.
-        let stop_mark = if domain.iter().any(|event| {
-            matches!(
-                event,
-                ThreadEvent::MessageReceived {
-                    source: rein_core::MessageSource::User,
-                    ..
-                }
-            )
-        }) {
-            record.meta.restart.stopped_at.take()
+        let clear_stop = record.meta.restart.stopped_at.is_some()
+            && domain.iter().any(|event| {
+                matches!(
+                    event,
+                    ThreadEvent::MessageReceived {
+                        source: rein_core::MessageSource::User,
+                        ..
+                    }
+                )
+            });
+        // A cancelled append must leave the Stop and provider boundaries
+        // alone. Stage only the rare write that changes either of them.
+        let mut staged;
+        let meta = if !clear_stop && removed.is_empty() {
+            &record.meta
         } else {
-            None
+            staged = Box::new(record.meta.clone());
+            if clear_stop {
+                staged.restart.stopped_at = None;
+            }
+            if !removed.is_empty() {
+                staged.provider_turns = crate::journal::ProviderTurns::Remove(removed.to_vec());
+            }
+            &staged
         };
         let _guard = self.emit_lock.lock().await;
         if let Some(message) = self.take_append_failure() {
-            record.meta.restart.stopped_at = stop_mark.or(record.meta.restart.stopped_at);
             return Err(ManagerError::Internal(message));
         }
-        // Keep the edit off the live record, including on cancellation.
-        let mut cut;
-        let meta = if removed.is_empty() {
-            &record.meta
-        } else {
-            cut = Box::new(record.meta.clone());
-            cut.provider_turns = crate::journal::ProviderTurns::Remove(removed.to_vec());
-            &cut
-        };
         let appended = match (receipt, pending_item, steer_item) {
             (Some(receipt), pending_item, steer_item) => {
                 self.journal
@@ -21061,16 +21064,14 @@ impl Inner {
             }
             (None, None, None) => self.journal.append(meta, &domain, &wire).await,
         };
-        let seqs = match appended {
-            Ok(seqs) => seqs,
-            Err(error) => {
-                record.meta.restart.stopped_at = stop_mark.or(record.meta.restart.stopped_at);
-                return Err(ManagerError::Internal(error.to_string()));
-            }
-        };
-        if let Err(error) = commit().await {
-            record.meta.restart.stopped_at = stop_mark.or(record.meta.restart.stopped_at);
-            return Err(error);
+        let seqs = appended.map_err(|error| ManagerError::Internal(error.to_string()))?;
+        // The journal owns these notices now, even if the caller's
+        // follow-up fails. Before that point the next append still owes them.
+        record.native_orphans.clear();
+        record.ended_crons = None;
+        commit().await?;
+        if clear_stop {
+            record.meta.restart.stopped_at = None;
         }
         self.broadcast(&record.meta.thread_id, &wire, &seqs);
         // A completed turn's entries go to the recall index (ADR-246).
@@ -21110,8 +21111,7 @@ impl Inner {
 
     /// Says in the thread that scheduled jobs ended with a session the idle
     /// reaper or a settle retired (ADR-228). Like the stopped subagents
-    /// beside it, the notice is taken into this append whether or not it
-    /// lands; a refused write is logged.
+    /// beside it, the notice remains pending if this append fails.
     async fn flush_ended_crons(&self, record: &mut ThreadRecord) {
         if record.ended_crons.is_some()
             && let Err(error) = self.emit(record, Vec::new(), Vec::new()).await
@@ -68609,9 +68609,11 @@ mod tests {
         manager.shutdown().await;
     }
 
-    #[test]
-    fn the_journal_names_the_subagents_still_working() {
-        let view = |task: &str, status| rein_protocol::NativeSubagent {
+    fn test_native_subagent(
+        task: &str,
+        status: rein_protocol::NativeSubagentStatus,
+    ) -> rein_protocol::NativeSubagent {
+        rein_protocol::NativeSubagent {
             task_id: task.into(),
             tool_call_id: None,
             title: task.into(),
@@ -68630,7 +68632,95 @@ mod tests {
             summary: None,
             harness: None,
             session_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_send_preserves_stop_and_a_refused_append_keeps_session_notices() {
+        use futures::FutureExt;
+        let workspace = tempfile::tempdir().unwrap();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "A"))
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+        let mut record = handle.lock().await;
+        let stopped = manager.now();
+        record.meta.restart.stopped_at = Some(stopped);
+        let held = manager.inner.emit_lock.hold_for_read().await;
+        let message = ThreadEvent::MessageReceived {
+            source: rein_core::MessageSource::User,
+            at: stopped,
         };
+        assert!(
+            manager
+                .inner
+                .emit(&mut record, vec![message], vec![])
+                .now_or_never()
+                .is_none()
+        );
+        drop(held);
+        assert_eq!(record.meta.restart.stopped_at, Some(stopped));
+
+        let ended = EndedCrons {
+            jobs: 2,
+            past_ceiling: false,
+        };
+        record.ended_crons = Some(ended);
+        record.native_orphans.push((
+            created.turn_id,
+            test_native_subagent("orphan", rein_protocol::NativeSubagentStatus::Stopped),
+        ));
+        manager.fail_next_append("refused");
+        assert!(
+            manager
+                .inner
+                .emit(&mut record, vec![], vec![])
+                .await
+                .is_err()
+        );
+        for _ in 0..2 {
+            manager
+                .inner
+                .emit(&mut record, vec![], vec![])
+                .await
+                .unwrap();
+        }
+        drop(record);
+        let written = manager
+            .inner
+            .journal
+            .read_wire_since(&created.thread_id, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            written
+                .iter()
+                .filter(|wire| {
+                    matches!(&wire.event, Event::Error { message, .. } if message == &ended.message())
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            written
+                .iter()
+                .filter(|wire| {
+                    matches!(&wire.event, Event::NativeSubagentUpdated { subagent, .. } if subagent.task_id == "orphan")
+                })
+                .count(),
+            1
+        );
+        manager.shutdown().await;
+    }
+
+    #[test]
+    fn the_journal_names_the_subagents_still_working() {
+        let view = test_native_subagent;
         let wire = |seq, subagent| crate::journal::WireEvent {
             seq,
             thread_id: ThreadId::new("th"),
