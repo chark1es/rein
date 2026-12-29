@@ -5455,6 +5455,20 @@ describe("the approve and deny shortcuts from the composer", () => {
     expect(reachesPage(textarea(), approve)).toBe(true);
   });
 
+  it("never answer in a thread that was moved on to with the focus still in the box", () => {
+    const view = renderComposer({ agent_state: "idle" });
+    textarea().focus();
+    view.rerender(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer
+          summary={{ ...summary, thread_id: "thread_other", agent_state: "awaiting_approval" }}
+        />
+      </WorkspaceFilesContext.Provider>,
+    );
+    expect(document.activeElement).toBe(textarea());
+    expect(reachesPage(textarea(), approve)).toBe(false);
+  });
+
   it("never answer from a box a saved draft was in", () => {
     writeThreadDraft(HOST, THREAD, "a draft");
     renderComposer({ agent_state: "awaiting_approval" });

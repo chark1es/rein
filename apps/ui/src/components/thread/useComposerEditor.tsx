@@ -418,7 +418,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   const written = useRef(false);
   // biome-ignore lint/correctness/useExhaustiveDependencies: another thread is the trigger
   useLayoutEffect(() => {
-    written.current = false;
+    written.current = inputRef.current !== null && inputRef.current === document.activeElement;
   }, [currentThreadId]);
   const editingQueued = options.enterAlwaysSends ?? false;
   useLayoutEffect(() => {
