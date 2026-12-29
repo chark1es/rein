@@ -6435,6 +6435,42 @@ async fn a_heartbeat_only_moves_an_online_daemons_last_seen_forward() {
         .unwrap();
     state.store.touch_presence(device, at(120)).await.unwrap();
     assert_eq!(seen().await, Some(at(90)));
+
+    let other = actor(&state, ConnectDeviceKind::Daemon, Some("online")).await;
+    state
+        .store
+        .set_presence(
+            other.device.id,
+            other.user.id,
+            other.device.machine_id,
+            true,
+            at(0),
+        )
+        .await
+        .unwrap();
+    for (id, seconds) in [(device, 180), (other.device.id, 60), (other.device.id, 30)] {
+        state
+            .relay
+            .queue_heartbeat(&state.store, id, Uuid::now_v7(), at(seconds));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.relay.heartbeats_written() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("presence batch");
+    assert_eq!(seen().await, Some(at(90)));
+    assert_eq!(
+        state
+            .store
+            .presence_last_seen(other.device.id)
+            .await
+            .unwrap(),
+        Some(at(60))
+    );
+    assert_eq!(state.relay.heartbeats_written(), 1);
+    assert_eq!(state.relay.heartbeats_failed(), 0);
 }
 
 #[tokio::test]

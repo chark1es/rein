@@ -313,6 +313,9 @@ struct HeartbeatQueue {
     wake: Notify,
     started: std::sync::atomic::AtomicBool,
     written: AtomicU64,
+    failed: AtomicU64,
+    timed_out: AtomicU64,
+    dropped: AtomicU64,
 }
 
 impl HeartbeatQueue {
@@ -337,21 +340,35 @@ pub const HEARTBEAT_QUEUE_CAP: usize = 10_000;
 /// How long one heartbeat write may take before it is given up.
 pub const HEARTBEAT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Limit how many presence rows a single statement can lock.
+const HEARTBEAT_BATCH: usize = 256;
+const HEARTBEAT_GATHER: Duration = Duration::from_millis(20);
+
 /// Writes queued heartbeats for as long as the process runs.
 async fn write_heartbeats(queue: Arc<HeartbeatQueue>, store: crate::store::Store) {
     loop {
         queue.wake.notified().await;
-        for (device_id, at) in queue.take() {
-            match tokio::time::timeout(HEARTBEAT_WRITE_TIMEOUT, store.touch_presence(device_id, at))
+        // Heartbeats are a minute apart. Give nearby arrivals a chance
+        // to share one statement, even when Postgres answers at once.
+        tokio::time::sleep(HEARTBEAT_GATHER).await;
+        for batch in queue.take().chunks(HEARTBEAT_BATCH) {
+            let count = batch.len() as u64;
+            // Never put a failed batch back over fresher queued work.
+            match tokio::time::timeout(HEARTBEAT_WRITE_TIMEOUT, store.touch_presence_batch(batch))
                 .await
             {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    tracing::debug!(%device_id, code = %error.body().code, "presence heartbeat not written");
+                Ok(Ok(written)) => {
+                    queue.written.fetch_add(written, Ordering::Relaxed);
                 }
-                Err(_) => tracing::debug!(%device_id, "presence heartbeat timed out"),
+                Ok(Err(error)) => {
+                    queue.failed.fetch_add(count, Ordering::Relaxed);
+                    tracing::debug!(count, code = %error.body().code, "presence heartbeats not written");
+                }
+                Err(_) => {
+                    queue.timed_out.fetch_add(count, Ordering::Relaxed);
+                    tracing::debug!(count, "presence heartbeat batch timed out");
+                }
             }
-            queue.written.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -1468,9 +1485,24 @@ impl RelayHub {
         self.heartbeat_queue.pending().len()
     }
 
-    /// How many queued heartbeats the background writer has finished.
+    /// How many presence rows heartbeats actually advanced.
     pub fn heartbeats_written(&self) -> u64 {
         self.heartbeat_queue.written.load(Ordering::Relaxed)
+    }
+
+    /// Device updates lost to database errors, excluding timeouts.
+    pub fn heartbeats_failed(&self) -> u64 {
+        self.heartbeat_queue.failed.load(Ordering::Relaxed)
+    }
+
+    /// Device updates whose statement missed its deadline.
+    pub fn heartbeats_timed_out(&self) -> u64 {
+        self.heartbeat_queue.timed_out.load(Ordering::Relaxed)
+    }
+
+    /// Device updates refused because the pending queue was full.
+    pub fn heartbeats_dropped(&self) -> u64 {
+        self.heartbeat_queue.dropped.load(Ordering::Relaxed)
     }
 
     /// Leaves a daemon's `last_seen_at` refresh for the background writer,
@@ -1495,6 +1527,7 @@ impl RelayHub {
                     }
                 }
                 None if full => {
+                    queue.dropped.fetch_add(1, Ordering::Relaxed);
                     tracing::debug!(%device_id, "presence heartbeat skipped: queue full");
                     return;
                 }
@@ -7067,8 +7100,16 @@ mod tests {
         );
         // The writer gives the stuck write up after its own timeout, not the
         // pool's 10 s, so nothing queued behind it waits that long.
-        tokio::time::sleep(HEARTBEAT_WRITE_TIMEOUT).await;
-        assert_eq!(state.relay.heartbeats_written(), 1);
+        tokio::time::timeout(HEARTBEAT_WRITE_TIMEOUT + Duration::from_secs(1), async {
+            while state.relay.heartbeats_timed_out() == 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the batch exceeded its deadline");
+        assert_eq!(state.relay.heartbeats_timed_out(), 1);
+        assert_eq!(state.relay.heartbeats_failed(), 0);
+        assert_eq!(state.relay.heartbeats_written(), 0);
         drop(socket);
         task.await.unwrap();
         drop(silent);
@@ -7348,6 +7389,7 @@ mod tests {
             HEARTBEAT_QUEUE_CAP,
             "the queue grew past its cap"
         );
+        assert_eq!(state.relay.heartbeats_dropped(), 1);
         let _ = state.relay.heartbeat_queue.take();
 
         // A socket that ends takes its waiting heartbeat with it, but not one
@@ -7359,6 +7401,29 @@ mod tests {
         state.relay.queue_heartbeat(&state.store, device, new, now);
         state.relay.forget_heartbeat(device, old);
         assert_eq!(state.relay.heartbeats_pending(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_heartbeat_batches_count_devices_and_never_count_as_writes() {
+        let state = inert_state();
+        // A closed pool fails immediately, distinct from a timed-out write.
+        state.store.pool().close().await;
+        for _ in 0..=HEARTBEAT_BATCH {
+            state
+                .relay
+                .queue_heartbeat(&state.store, Uuid::now_v7(), Uuid::now_v7(), Utc::now());
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while state.relay.heartbeats_failed() <= HEARTBEAT_BATCH as u64 {
+                tokio::time::sleep(HEARTBEAT_GATHER).await;
+            }
+        })
+        .await
+        .expect("both batches finished");
+        assert_eq!(state.relay.heartbeats_failed(), HEARTBEAT_BATCH as u64 + 1);
+        assert_eq!(state.relay.heartbeats_written(), 0);
+        assert_eq!(state.relay.heartbeats_timed_out(), 0);
+        assert_eq!(state.relay.heartbeats_dropped(), 0);
     }
 
     #[tokio::test]

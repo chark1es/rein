@@ -4760,15 +4760,29 @@ impl Store {
     /// a relay that crashes without writing "offline" still leaves a
     /// last-seen time no older than that.
     pub async fn touch_presence(&self, device_id: Uuid, last_seen_at: DateTime<Utc>) -> Result<()> {
-        sqlx::query(
-            "UPDATE presence SET last_seen_at = GREATEST(last_seen_at, $2), updated_at = now()
-             WHERE device_id = $1 AND status = 'online'",
-        )
-        .bind(device_id)
-        .bind(last_seen_at)
-        .execute(&self.pool)
-        .await?;
+        self.touch_presence_batch(&[(device_id, last_seen_at)])
+            .await?;
         Ok(())
+    }
+
+    /// Each device occurs at most once, coalesced by the relay. An offline
+    /// write or a newer connection can overtake a batch in flight.
+    pub(crate) async fn touch_presence_batch(
+        &self,
+        batch: &[(Uuid, DateTime<Utc>)],
+    ) -> Result<u64> {
+        let (devices, times): (Vec<_>, Vec<_>) = batch.iter().copied().unzip();
+        Ok(sqlx::query(
+            "UPDATE presence p SET last_seen_at = beat.seen, updated_at = now()
+             FROM unnest($1::uuid[], $2::timestamptz[]) AS beat(device, seen)
+             WHERE p.device_id = beat.device AND p.status = 'online'
+               AND p.last_seen_at < beat.seen",
+        )
+        .bind(devices)
+        .bind(times)
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
     }
 
     /// When the relay last heard from a device, if it ever connected.
