@@ -360,16 +360,20 @@ the same name, such as two PCs whose WSL distributions are both "Ubuntu", stay t
 your account. Renaming a computer never moves its threads, projects or shared MCP servers: those
 belong to its host, which keeps its host name underneath.
 
-## Removing a computer on this device
+## Removing a computer
 
-Choose the computer in Settings → Hosts; **Remove from this device** stops connecting to a computer here and forgets the
-threads this device saved from it. It stays on your account and on your other devices. This
-device no longer updates rein or its harnesses there either: Settings → Harnesses and the host
-map say it was removed here, and Update all leaves it out. **Add back** beside it on the map connects
-to it again. Signing out forgets the list.
+In **Settings → Hosts & devices**, select the computer on the map.
 
-A computer wiped or reinstalled without `reind logout` first shows up as a new computer; remove
-the old one in **Settings → Devices**.
+- **Remove from account** works even when the computer is offline, disabled, or missing from
+  the device list. Confirm the computer’s name to remove it from the account on every device.
+  This signs out the computer and its linked desktop app and removes its pairings. Files and
+  threads on the computer stay there. To add it again, sign in on that computer.
+- **Remove from this device** stops connecting here and forgets the threads this device saved
+  from the computer. It stays on your account and on your other devices. This device skips
+  the computer in **Update all**. Choose **Add back** to reconnect. Signing out forgets the list.
+- To pause access on every device and keep the computer on the account, turn off **Enabled**.
+
+If a reinstall leaves two entries, select the old one and choose **Remove from account**.
 
 ## New threads
 

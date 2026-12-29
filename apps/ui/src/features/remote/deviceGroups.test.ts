@@ -44,7 +44,25 @@ describe("the account's devices, one entry per computer (ADR-100)", () => {
     const entries = groupDevices([app, daemon, phone]);
     expect(entries.map((entry) => entry.device.id)).toEqual(["daemon", "phone"]);
     expect(entries[0]?.apps.map((candidate) => candidate.id)).toEqual(["app"]);
-    expect(accountDeviceCount([app, daemon, phone])).toBe(2);
+    expect(accountDeviceCount([app, daemon, phone], [])).toBe(2);
+  });
+
+  it("groups the app under the current daemon even if an old install is listed last", () => {
+    const old = { ...daemon, id: "old" };
+    const machines = [{ id: "machine-1", daemon_device_id: daemon.id }];
+    expect(groupDevices([daemon, app, old], machines)).toEqual([
+      { device: daemon, apps: [app] },
+      { device: old, apps: [] },
+    ]);
+  });
+
+  it("counts a desktop separately until the replacement daemon appears", () => {
+    const machines = [{ id: "machine-1", daemon_device_id: "new" }];
+    expect(accountDeviceCount([daemon, app], machines)).toBe(2);
+    expect(groupDevices([daemon, app], machines).map((entry) => entry.device.id)).toEqual([
+      "daemon",
+      "app",
+    ]);
   });
 
   it("keeps an app whose computer isn't listed, and leaves revoked devices out", () => {

@@ -846,6 +846,8 @@
     "removedHere": "Quitado en este dispositivo",
     "addBack": "Volver a añadir",
     "removeHere": "Quitar de este dispositivo",
+    "removeAccount": "Quitar de la cuenta",
+    "confirmRemoveAccount": "¿Quitar {{name}} de tu cuenta?",
     "thisComputer": "Este equipo",
     "asleep": "En reposo",
     "rename": {
@@ -933,6 +935,7 @@
     "confirmDescription": {
       "direct": "{{name}} ya no podrá conectarse a este equipo. Vuelve a emparejarlo para usarlo.",
       "revoke": "{{name}} pierde el acceso a tu cuenta hasta que vuelva a iniciar sesión.",
+      "previousInstall": "Solo la instalación anterior de {{name}} pierde el acceso.",
       "disconnect": "{{name}} sale de tu cuenta. Sus hilos dejan de mostrarse aquí hasta que vuelva a iniciar sesión.",
       "signOut": "Este dispositivo deja de llegar a tus hosts hasta que vuelvas a iniciar sesión.",
       "signOutDesktop": "Esta app deja de llegar a tus hosts hasta que vuelvas a iniciar sesión. Este equipo sigue accesible desde tus otros dispositivos.",
@@ -993,6 +996,7 @@
       "terminalNote": "Los comandos se ejecutan con el usuario de ese ordenador, así que también pueden cambiar sus archivos",
       "adminNote": "El dispositivo vinculado puede cambiar los ajustes de {{host}} y añadir o quitar otros dispositivos."
     },
+    "previousInstall": "Instalación anterior",
     "includesApp": "Incluye la app de rein",
     "approval": {
       "require": "Pedir aprobación para dispositivos nuevos",

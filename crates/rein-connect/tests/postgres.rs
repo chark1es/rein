@@ -8829,6 +8829,206 @@ async fn listed_device(state: &AppState, actor: &Actor, id: &str) -> serde_json:
 
 #[tokio::test]
 #[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn removal_receipts_follow_the_actual_daemon_after_reinstall() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let desktop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let old = daemon_signs_in(&state, &subject, new_seed(), "atlas").await;
+    let id = old.device.machine_id.unwrap();
+    end_sessions(&state, old.device.id).await;
+    let new = daemon_signs_in(&state, &subject, new_seed(), "atlas").await;
+    assert_eq!(new.device.machine_id, Some(id));
+    state
+        .store
+        .report_host_machine(desktop.device.id, &id.to_string())
+        .await
+        .unwrap();
+
+    let remove = |path: &str| request(Method::DELETE, path, Some(&desktop), None);
+    let path = format!("/v1/machines/{id}?daemon_device_id={}", old.device.id);
+    let (status, body) = send(&state, remove(&path)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "machine_changed");
+
+    let path = format!("/v1/devices/{}/previous-installation", old.device.id);
+    let (status, body) = send(&state, remove(&path)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({"machine_id":null,"revoked_device_ids":[old.device.id]})
+    );
+    assert_eq!(machine_daemon(&state, id).await, Some(new.device.id));
+    assert!(!state.store.device_is_revoked(new.device.id).await.unwrap());
+
+    let path = format!("/v1/devices/{}?receipt=true", new.device.id);
+    let (status, body) = send(&state, remove(&path)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({"machine_id":id,"revoked_device_ids":[new.device.id,desktop.device.id]})
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn removing_a_previous_installation_refuses_a_daemon_that_reclaimed_the_machine() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let desktop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let seed = new_seed();
+    let old = daemon_signs_in(&state, &subject, seed, "atlas").await;
+    let id = old.device.machine_id.unwrap();
+    end_sessions(&state, old.device.id).await;
+    let new = daemon_signs_in(&state, &subject, new_seed(), "atlas").await;
+    assert_eq!(machine_daemon(&state, id).await, Some(new.device.id));
+    let path = format!("/v1/devices/{}/previous-installation", old.device.id);
+
+    // While the dialog is open, the previous installation signs in again.
+    end_sessions(&state, new.device.id).await;
+    let current = daemon_signs_in(&state, &subject, seed, "atlas").await;
+    assert_eq!(current.device.id, old.device.id);
+    assert_eq!(machine_daemon(&state, id).await, Some(old.device.id));
+    state
+        .store
+        .report_host_machine(desktop.device.id, &id.to_string())
+        .await
+        .unwrap();
+
+    let (status, body) = send(&state, request(Method::DELETE, &path, Some(&desktop), None)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "machine_changed");
+    assert_eq!(machine_daemon(&state, id).await, Some(old.device.id));
+    assert!(!state.store.device_is_revoked(old.device.id).await.unwrap());
+    assert!(
+        !state
+            .store
+            .device_is_revoked(desktop.device.id)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn removing_a_disabled_machine_revokes_its_daemon_and_app_and_drops_its_links() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let desktop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let daemon = actor_with_subject(
+        &state,
+        ConnectDeviceKind::Daemon,
+        Some("rein-testing"),
+        &subject,
+    )
+    .await;
+    let id = daemon.device.machine_id.unwrap();
+    state
+        .store
+        .report_host_machine(desktop.device.id, &id.to_string())
+        .await
+        .unwrap();
+    state
+        .store
+        .set_machine_account_links(id, true)
+        .await
+        .unwrap();
+    assert_eq!(linked_machines(&state, &phone).await.len(), 1);
+    let hosts = listed_hosts(&state, &phone, id).await;
+    let (status, _) = send(
+        &state,
+        switch_request(&phone, id, hosts[0]["id"].as_str().unwrap(), false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let path = format!("/v1/machines/{id}?daemon_device_id={}", daemon.device.id);
+    let stranger = actor(&state, ConnectDeviceKind::Mobile, None).await;
+    for (caller, expected) in [
+        (&stranger, StatusCode::NOT_FOUND),
+        (&daemon, StatusCode::FORBIDDEN),
+    ] {
+        let (status, body) = send(&state, request(Method::DELETE, &path, Some(caller), None)).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    // A stale confirmation, including one made when the machine had no daemon,
+    // cannot remove a replacement installation.
+    let (status, body) = send(
+        &state,
+        request(
+            Method::DELETE,
+            &format!("/v1/machines/{id}"),
+            Some(&phone),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "machine_changed");
+    let (status, body) = send(&state, request(Method::DELETE, &path, Some(&phone), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["machine_id"], id.to_string());
+    assert_eq!(
+        body["revoked_device_ids"],
+        serde_json::json!([daemon.device.id, desktop.device.id])
+    );
+    for device in [daemon.device.id, desktop.device.id] {
+        assert!(state.store.device_is_revoked(device).await.unwrap());
+    }
+    assert!(
+        state
+            .store
+            .device_machines(phone.device.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for path in ["/v1/machines", "/v1/machines?linked=true"] {
+        let (status, body) = send(&state, request(Method::GET, path, Some(&phone), None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!([]));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn removing_a_machine_left_after_an_older_device_revocation() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let web = actor_with_subject(&state, ConnectDeviceKind::Web, None, &subject).await;
+    for missing in [false, true] {
+        let daemon =
+            actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("orphan"), &subject).await;
+        let id = daemon.device.machine_id.unwrap();
+        sqlx::query(if missing {
+            "DELETE FROM devices WHERE id = $1"
+        } else {
+            "UPDATE devices SET revoked_at = now() WHERE id = $1"
+        })
+        .bind(daemon.device.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+        let mut path = format!("/v1/machines/{id}");
+        if !missing {
+            path.push_str(&format!("?daemon_device_id={}", daemon.device.id));
+        }
+        let (status, body) = send(&state, request(Method::DELETE, &path, Some(&web), None)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["machine_id"], id.to_string());
+        assert_eq!(body["revoked_device_ids"], serde_json::json!([]));
+        let (status, body) = send(
+            &state,
+            request(Method::GET, "/v1/machines", Some(&web), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, serde_json::json!([]));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
 async fn an_app_signed_in_to_the_account_removes_its_devices() {
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();
@@ -8914,6 +9114,13 @@ async fn an_app_signed_in_to_the_account_removes_its_devices() {
     // the computer's credentials, one request.
     let (status, body) = send(&state, request(Method::DELETE, &path, Some(&phone), None)).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = send(
+        &state,
+        request(Method::GET, "/v1/machines", Some(&phone), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, serde_json::json!([]));
     let daemon = listed_device(&state, &phone, &daemon_id).await;
     assert!(daemon["revoked_at"].is_string(), "{daemon}");
     let app = listed_device(&state, &phone, &desktop.device.id.to_string()).await;

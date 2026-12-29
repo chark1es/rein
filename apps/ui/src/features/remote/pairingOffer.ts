@@ -6,6 +6,7 @@ import { orderedScopes } from "./pairingScopes";
 
 export type PairingOffer = {
   id: string;
+  machineId: string;
   qr: string;
   /** Eight Crockford base32 characters, no separator. */
   shortCode: string;
@@ -18,6 +19,7 @@ export function offerFromCreate(created: PairingCreateResponse, ttlMs: number): 
   const expires = Date.parse(created.pairing.expires_at);
   return {
     id: created.pairing.id,
+    machineId: created.pairing.machine_id,
     qr: created.qr,
     shortCode: created.short_code,
     scopes: orderedScopes(created.pairing.scopes),
@@ -49,6 +51,7 @@ export function mockOffer(
   }
   return {
     id: `mock-pairing-${seed}`,
+    machineId,
     qr: `rein://pair?c=${connectUrl}&m=${machineId}&k=mock&e=${Math.floor(expiresAt / 1_000)}&p=${ordered.join(",")}`,
     shortCode: code,
     scopes: ordered,

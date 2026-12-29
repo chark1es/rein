@@ -26,11 +26,16 @@ export type DeviceEntry = {
  * list (revoked, or signed in elsewhere) stays an entry of its own. Order
  * follows the first device of each entry.
  */
-export function groupDevices(devices: readonly ConnectDevice[]): DeviceEntry[] {
+export function groupDevices(
+  devices: readonly ConnectDevice[],
+  machines: readonly Pick<MachineSummary, "id" | "daemon_device_id">[] = [],
+): DeviceEntry[] {
   const live = devices.filter((device) => !device.revoked_at);
   const computers = new Map<string, ConnectDevice>();
   for (const device of live) {
-    if (device.kind === "daemon" && device.machine_id) computers.set(device.machine_id, device);
+    if (device.kind !== "daemon" || !device.machine_id) continue;
+    const owner = machines.find((machine) => machine.id === device.machine_id);
+    if (!owner || owner.daemon_device_id === device.id) computers.set(device.machine_id, device);
   }
   const entries = new Map<string, DeviceEntry>();
   const order: string[] = [];
@@ -58,8 +63,11 @@ export function groupDevices(devices: readonly ConnectDevice[]): DeviceEntry[] {
 }
 
 /** How many devices the account has, a computer with its app counted once. */
-export function accountDeviceCount(devices: readonly ConnectDevice[]): number {
-  return groupDevices(devices).length;
+export function accountDeviceCount(
+  devices: readonly ConnectDevice[],
+  machines: readonly Pick<MachineSummary, "id" | "daemon_device_id">[],
+): number {
+  return groupDevices(devices, machines).length;
 }
 
 /** Whether `deviceId` is this entry's device or one of its apps. */
@@ -73,15 +81,29 @@ export function entryHolds(entry: DeviceEntry, deviceId: string | null | undefin
  * when it is a computer, the desktop apps on it (the relay revokes them in
  * the same step).
  */
-export function removedWith(devices: readonly ConnectDevice[], id: string): Set<string> {
-  const removed = new Set([id]);
+export function removedWith(
+  devices: readonly ConnectDevice[],
+  id: string,
+  machines: readonly MachineSummary[] = [],
+): Set<string> {
   const target = devices.find((device) => device.id === id);
-  if (target?.kind === "daemon" && target.machine_id) {
-    for (const device of devices) {
-      if (device.kind === "desktop" && device.host_machine_id === target.machine_id) {
-        removed.add(device.id);
-      }
-    }
+  if (target?.kind !== "daemon" || !target.machine_id) return new Set([id]);
+  const machine = machines.find((entry) => entry.id === target.machine_id);
+  // Removing an old install leaves the new daemon and its apps alone.
+  if (machine && machine.daemon_device_id !== id) return new Set([id]);
+  return devicesOnMachine(devices, target.machine_id, id);
+}
+
+/** The current daemon, if any, and the desktop apps that leave with it. */
+export function devicesOnMachine(
+  devices: readonly ConnectDevice[],
+  machineId: string,
+  daemonId: string | null,
+): Set<string> {
+  const removed = new Set<string>();
+  if (daemonId) removed.add(daemonId);
+  for (const device of devices) {
+    if (device.kind === "desktop" && device.host_machine_id === machineId) removed.add(device.id);
   }
   return removed;
 }

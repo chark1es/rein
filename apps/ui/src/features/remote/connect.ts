@@ -113,6 +113,9 @@ export type RemoteCredentials = {
   expires_at: number;
 };
 
+/** What Connect actually removed under the account lock. */
+export type RemovalReceipt = { machine_id: string | null; revoked_device_ids: string[] };
+
 export type ConnectError = Error & { code: string; hint: string | null; status?: number };
 
 /**
@@ -781,8 +784,29 @@ export class ConnectClient {
     );
   }
 
-  async revokeDevice(id: string): Promise<void> {
-    await this.authorized("DELETE", `/v1/devices/${id}`);
+  /** The daemon is the one shown when confirming, or absent on an orphaned machine. */
+  async removeMachine(id: string, daemonId: string | null): Promise<RemovalReceipt> {
+    const query = daemonId ? `?daemon_device_id=${encodeURIComponent(daemonId)}` : "";
+    return this.authorizedJson<RemovalReceipt>(
+      "DELETE",
+      `/v1/machines/${encodeURIComponent(id)}${query}`,
+    );
+  }
+
+  /** Never fall back to a device DELETE if the relay lacks this guarded route. */
+  async revokePreviousInstallation(id: string): Promise<RemovalReceipt> {
+    return this.authorizedJson<RemovalReceipt>(
+      "DELETE",
+      `/v1/devices/${encodeURIComponent(id)}/previous-installation`,
+    );
+  }
+
+  /** Older relays reply with 204, without a list of the affected devices. */
+  async revokeDevice(id: string): Promise<RemovalReceipt | undefined> {
+    return this.authorizedJson<RemovalReceipt | undefined>(
+      "DELETE",
+      `/v1/devices/${encodeURIComponent(id)}?receipt=true`,
+    );
   }
 
   /** Registers or rotates this install's FCM token (ADR-051). */

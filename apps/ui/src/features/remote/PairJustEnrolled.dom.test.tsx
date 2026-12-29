@@ -6,6 +6,7 @@ import type { MachineSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
+import { mockOffer } from "./pairingOffer";
 import { getRemoteState, remoteStore } from "./remoteStore";
 import { LiveHostsForm } from "./SettingsRemote";
 
@@ -51,5 +52,15 @@ describe("pairing a phone with a computer the app just signed in (ADR-096)", () 
     });
     expect(generate().disabled).toBe(false);
     expect(within(group()).getByText("desk")).toBeTruthy();
+
+    act(() => {
+      remoteStore.setState({
+        ...getRemoteState(),
+        pairing: mockOffer("m-desk", "https://relay.test", ["view"], 300_000),
+        machines: [],
+      });
+    });
+    expect(getRemoteState().pairing).toBeNull();
+    expect(generate().disabled).toBe(true);
   });
 });

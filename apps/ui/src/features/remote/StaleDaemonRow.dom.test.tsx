@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { ensureNamespaces } from "@/lib/i18n";
 
@@ -85,6 +85,33 @@ async function rename(row: string, name: string) {
 }
 
 describe("two daemon rows that share one machine id (ADR-141)", () => {
+  it("identifies an old install and confirms only that install loses access", () => {
+    renderDevices();
+    const old = screen.getByRole("row", { name: /Old atlas/ });
+    expect(within(old).getByText("Previous installation")).toBeTruthy();
+    fireEvent.click(within(old).getByRole("button", { name: "Revoke" }));
+    const dialog = screen.getByRole("alertdialog");
+    expect(dialog.textContent).toContain("Revoke Old atlas?");
+    expect(dialog.textContent).toContain(
+      "Only the previous installation of Old atlas loses access.",
+    );
+    expect(dialog.textContent).not.toContain("Disconnect this host?");
+  });
+
+  it("closes the confirmation when the previous installation becomes current", () => {
+    renderDevices();
+    const old = screen.getByRole("row", { name: /Old atlas/ });
+    fireEvent.click(within(old).getByRole("button", { name: "Revoke" }));
+    expect(screen.getByRole("alertdialog")).toBeTruthy();
+    act(() => {
+      remoteStore.setState({
+        ...getRemoteState(),
+        machines: [{ ...MACHINE, daemon_device_id: "d_old" }],
+      });
+    });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
   it("renames an old install's row as a device and leaves the computer alone", async () => {
     renderDevices();
     // A device's rule, 120 bytes, not a computer's 64 characters.

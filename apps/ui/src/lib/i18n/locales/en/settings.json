@@ -837,6 +837,8 @@
     "removedHere": "Removed on this device",
     "addBack": "Add back",
     "removeHere": "Remove from this device",
+    "removeAccount": "Remove from account",
+    "confirmRemoveAccount": "Remove {{name}} from your account?",
     "thisComputer": "This computer",
     "asleep": "Asleep",
     "rename": {
@@ -923,6 +925,7 @@
     "confirmDescription": {
       "direct": "{{name}} can no longer connect to this computer. Pair it again to use it.",
       "revoke": "{{name}} loses access to your account until it signs in again.",
+      "previousInstall": "Only the previous installation of {{name}} loses access.",
       "disconnect": "{{name}} leaves your account. Its threads stop showing here until it signs in again.",
       "signOut": "This device stops reaching your hosts until you sign in again.",
       "signOutDesktop": "This app stops reaching your hosts until you sign in again. This computer stays reachable from your other devices.",
@@ -983,6 +986,7 @@
       "terminalNote": "Commands run as that computer's user, so they can change its files too",
       "adminNote": "The paired device can change settings on {{host}}, and add or remove other devices."
     },
+    "previousInstall": "Previous installation",
     "includesApp": "Includes the rein app",
     "approval": {
       "require": "Require approval for new devices",

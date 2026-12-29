@@ -688,6 +688,7 @@
       "signInNotSaved": "rein no pudo guardar tu inicio de sesión en este dispositivo. Es posible que se cierre tu sesión al reiniciar rein."
     },
     "removeDeviceRefused": "Esta versión de rein-connect es demasiado antigua para gestionar dispositivos desde aquí. Usa la app de rein en tu computadora o actualiza rein-connect.",
+    "removeMachineUnsupported": "Actualiza rein-connect para quitar equipos de tu cuenta.",
     "deleteSignedOut": "Este dispositivo no tiene la sesión iniciada. Vuelve a iniciar sesión para eliminar tu cuenta.",
     "cantReach": "No se puede acceder a {{target}}.",
     "renameSignedOut": "Inicia sesión en rein-connect para cambiar el nombre de un equipo que no está conectado.",
@@ -698,6 +699,8 @@
     "renameFailed": "No se pudo cambiar el nombre del dispositivo.",
     "revoked": "Dispositivo revocado. Su próxima solicitud fallará.",
     "revokeFailed": "No se pudo revocar el dispositivo.",
+    "machineRemoved": "Se ha quitado {{name}} de tu cuenta.",
+    "removeMachineFailed": "No se pudo quitar {{name}} de tu cuenta.",
     "approved": "Dispositivo aprobado.",
     "approveFailed": "No se pudo aprobar el dispositivo.",
     "settingFailed": "No se pudo cambiar el ajuste.",

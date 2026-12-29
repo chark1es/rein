@@ -654,6 +654,7 @@
       "signInNotSaved": "rein 无法在此设备上保存你的登录信息。重新启动 rein 后，你可能需要重新登录。"
     },
     "removeDeviceRefused": "此 rein-connect 版本过旧，无法在这里管理设备。请在电脑上的 rein 应用中操作，或更新 rein-connect。",
+    "removeMachineUnsupported": "请更新 rein-connect 以从账户中移除电脑。",
     "deleteSignedOut": "此设备未登录。请重新登录后再删除账户。",
     "cantReach": "无法访问 {{target}}。",
     "renameSignedOut": "登录 rein-connect 后才能重命名未连接的电脑。",
@@ -664,6 +665,8 @@
     "renameFailed": "无法重命名设备。",
     "revoked": "设备已撤销。它的下一个请求将失败。",
     "revokeFailed": "无法撤销设备。",
+    "machineRemoved": "已从你的账户中移除 {{name}}。",
+    "removeMachineFailed": "无法从你的账户中移除 {{name}}。",
     "approved": "已批准该设备。",
     "approveFailed": "无法批准该设备。",
     "settingFailed": "无法更改此设置。",

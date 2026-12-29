@@ -56,6 +56,7 @@ import {
   refreshActiveAddresses,
   rejectPairingSas,
   remoteStore,
+  removeMachineFromAccount,
   setAsideCodeCheck,
 } from "./remoteStore";
 import { setConnectClient } from "./session";
@@ -248,7 +249,12 @@ describe("QR pairing", () => {
 });
 
 describe("the wait for the host's approval", () => {
-  const OTHER: MachineSummary = { ...MACHINE, id: "machine-2", name: "borealis" };
+  const OTHER: MachineSummary = {
+    ...MACHINE,
+    id: "machine-2",
+    name: "borealis",
+    daemon_device_id: "daemon-2",
+  };
 
   it("is not completed by another machine the person picked meanwhile", async () => {
     const client = fakeClient();
@@ -377,7 +383,12 @@ describe("a newer code check", () => {
   });
 
   it("is not covered by an older claim that answers after it, which is still kept", async () => {
-    const OTHER: MachineSummary = { ...MACHINE, id: "machine-2", name: "borealis" };
+    const OTHER: MachineSummary = {
+      ...MACHINE,
+      id: "machine-2",
+      name: "borealis",
+      daemon_device_id: "daemon-2",
+    };
     const client = fakeClient();
     let landA: () => void = () => {};
     client.claimPairingCode = vi
@@ -585,7 +596,12 @@ describe("selecting a machine", () => {
 });
 
 describe("a machine this device is not paired with (ADR-083)", () => {
-  const ORION: MachineSummary = { ...MACHINE, id: "machine-2", name: "orion" };
+  const ORION: MachineSummary = {
+    ...MACHINE,
+    id: "machine-2",
+    name: "orion",
+    daemon_device_id: "d-orion",
+  };
 
   it("is not saved as the machine in use: the relay would refuse the session", async () => {
     const client = fakeClient();
@@ -649,7 +665,12 @@ describe("a pairing link opened while signed out", () => {
 });
 
 describe("a device whose allowlist was never begun (ADR-083)", () => {
-  const ORION: MachineSummary = { ...MACHINE, id: "machine-2", name: "orion" };
+  const ORION: MachineSummary = {
+    ...MACHINE,
+    id: "machine-2",
+    name: "orion",
+    daemon_device_id: "d-orion",
+  };
 
   beforeEach(() => {
     // As on a device that ran a version before the allowlist.
@@ -712,6 +733,29 @@ describe("a device whose allowlist was never begun (ADR-083)", () => {
 });
 
 describe("the code check", () => {
+  it.each(["qr", "code"])("discards a late %s claim after account removal", async (method) => {
+    const client = fakeClient();
+    const response = Promise.withResolvers<string>();
+    client.pairingSas.mockReturnValueOnce(response.promise);
+    setConnectClient({
+      ...client,
+      removeMachine: async () => ({
+        machine_id: MACHINE.id,
+        revoked_device_ids: [MACHINE.daemon_device_id],
+      }),
+    } as never);
+    const claim = method === "qr" ? pairMachine(qrLink()) : pairByCode("ABCD-EFGH");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.pairingSas).toHaveBeenCalledOnce();
+    expect(await removeMachineFromAccount(MACHINE)).toBe(true);
+    response.resolve(PHONE_SAS);
+    await claim;
+    expect(getRemoteState()).toMatchObject({ busy: null, sasConfirm: null, machines: [] });
+    expect(getRemoteState().codeChecks).toEqual({});
+    expect(await confirmPairingSas()).toBe(false);
+    expect(getRemoteState().activeMachineId).toBeNull();
+  });
+
   it("is opened by the claim, once, for a typed code too", async () => {
     setConnectClient(fakeClient() as never);
     const { navigate } = await import("@/lib/store/appStore");

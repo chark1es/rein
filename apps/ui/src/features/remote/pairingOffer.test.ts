@@ -23,6 +23,7 @@ describe("offerFromCreate", () => {
     const offer = offerFromCreate(created, 300_000);
     expect(offer).toEqual({
       id: "p1",
+      machineId: "m1",
       qr: "rein://pair?x=1",
       shortCode: "7XK2M9QD",
       scopes: ["view", "approve"],

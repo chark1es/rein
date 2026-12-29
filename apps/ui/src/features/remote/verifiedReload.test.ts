@@ -46,7 +46,12 @@ const ATLAS: MachineSummary = {
   addresses: ["relay:http://relay.test"],
 };
 
-const ORION: MachineSummary = { ...ATLAS, id: "machine-2", name: "orion" };
+const ORION: MachineSummary = {
+  ...ATLAS,
+  id: "machine-2",
+  name: "orion",
+  daemon_device_id: "daemon-2",
+};
 
 const PAIRING: PairingInfo = {
   id: "pairing-1",
@@ -71,7 +76,7 @@ function keyHex(byte: number): string {
 /** Each computer's daemon publishes a key, as a real relay's account answer does. */
 function daemon(machine: MachineSummary, byte: number) {
   return {
-    id: `daemon-${machine.id}`,
+    id: machine.daemon_device_id,
     kind: "daemon",
     machine_id: machine.id,
     noise_static_public_key: keyB64(byte),

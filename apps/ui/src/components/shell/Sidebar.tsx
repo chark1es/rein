@@ -1003,7 +1003,7 @@ function SettingsSidebar() {
   const skills = skillInventory?.skills ?? NO_SKILLS;
   const daemonHost = useApp((state) => state.localHostId);
   // A computer and the rein app on it count once (ADR-100); removed ones not at all.
-  const deviceCount = useRemote((state) => accountDeviceCount(state.devices));
+  const deviceCount = useRemote((state) => accountDeviceCount(state.devices, state.machines));
   // Settings → Memory exists only on a daemon that has memory.
   const memorySupported = useMemory((state) => state.supported === true);
   useHarnessVersions();

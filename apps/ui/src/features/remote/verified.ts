@@ -154,6 +154,14 @@ export function seedVerified(deviceId: string, machines: Record<string, string>)
   write({ deviceId, machines });
 }
 
+/** Drop the code comparison for a computer that left the account. */
+export function forgetVerifiedMachine(machineId: string): void {
+  const current = fresh();
+  if (!current?.machines[machineId]) return;
+  const { [machineId]: _removed, ...machines } = current.machines;
+  write({ ...current, machines });
+}
+
 /** This device was revoked: connect dropped every link it held. Still begun. */
 export function clearVerified(): void {
   write({ deviceId: null, machines: {} });
