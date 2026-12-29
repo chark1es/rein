@@ -488,7 +488,12 @@ pub trait PrWakeSink: Send + Sync {
 
     /// The threads' live events, or `None` for a sink without any (a test
     /// double).
-    fn events(&self) -> Option<broadcast::Receiver<Arc<WireEvent>>> {
+    fn events(&self) -> Option<broadcast::Receiver<WireEvent>> {
+        None
+    }
+
+    /// The same feed shared with other observers, when the sink provides it.
+    fn shared_events(&self) -> Option<broadcast::Receiver<Arc<WireEvent>>> {
         None
     }
 
@@ -586,7 +591,11 @@ impl PrWakeSink for ThreadWakeSink {
             .is_some_and(|summary| summary.parent_thread_id.is_some())
     }
 
-    fn events(&self) -> Option<broadcast::Receiver<Arc<WireEvent>>> {
+    fn events(&self) -> Option<broadcast::Receiver<WireEvent>> {
+        Some(self.manager.subscribe())
+    }
+
+    fn shared_events(&self) -> Option<broadcast::Receiver<Arc<WireEvent>>> {
         Some(self.manager.subscribe_shared())
     }
 
@@ -865,7 +874,9 @@ impl PrLinkService {
             }
         });
         let mut tasks = vec![poller];
-        if let Some(events) = self.sink.events() {
+        if let Some(events) = self.sink.shared_events() {
+            tasks.push(tokio::spawn(Arc::clone(self).follow(events)));
+        } else if let Some(events) = self.sink.events() {
             tasks.push(tokio::spawn(Arc::clone(self).follow(events)));
         }
         self.tasks
@@ -888,7 +899,10 @@ impl PrLinkService {
 
     /// Acts on the threads' events. Each answer reads the forge, so it runs
     /// in a task of its own and the events never wait for it.
-    async fn follow(self: Arc<Self>, mut events: broadcast::Receiver<Arc<WireEvent>>) {
+    async fn follow(
+        self: Arc<Self>,
+        mut events: broadcast::Receiver<impl Clone + std::borrow::Borrow<WireEvent>>,
+    ) {
         loop {
             let event = match events.recv().await {
                 Ok(wire) => wire,
@@ -897,7 +911,7 @@ impl PrLinkService {
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return,
             };
-            match &event.event {
+            match &event.borrow().event {
                 // An interrupted or failed turn is not followed by another
                 // one at once; its news waits for the next poll.
                 Event::TurnCompleted {
