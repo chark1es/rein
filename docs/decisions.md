@@ -22032,3 +22032,26 @@ still sends copies after 250 ms and closes a path after 5 s without a packet, so
 update for most of the saving. A record is up to 64 KiB, and a small answer behind one waits
 for all of it. A link that cannot deliver even one record within the extended wait can still
 stall and reconnect repeatedly. The wire format is unchanged.
+
+## ADR-302: Isolate unreadable thread recovery records
+
+**Status:** accepted. Extends ADR-263.
+
+### Context
+
+A move can leave one computer waiting for the other to confirm delivery. A queue claim can
+also outlive delivery. Assuming either field was empty after a decoding error could send work
+twice or overwrite the only copy of a prompt. Failing the whole start leaves every thread offline.
+
+### Decision
+
+Keep unreadable recovery rows in place. Reserve their thread and start IDs but create no live
+handle. A move receipt for such a destination leaves the sender waiting for confirmation.
+A damaged lifecycle snapshot still falls back to replay. A log that cannot be replayed isolates
+its thread before recovery writes anything. A failed database query still fails startup.
+
+### Consequences
+
+The daemon logs the affected ID and retries recovery on the next start. Repairing the stored
+data needs no separate change to a quarantine list. An unfinished lifecycle upgrade runs again
+until every row can be migrated.

@@ -1337,6 +1337,8 @@ struct Inner {
     /// the thread it already made. An entry whose thread was deleted is left;
     /// the lookup then reports the thread as gone.
     start_index: std::sync::Mutex<HashMap<String, ThreadId>>,
+    /// No live handle, but these identities are still taken (ADR-302).
+    quarantined: std::sync::OnceLock<HashSet<ThreadId>>,
     ticker: std::sync::Mutex<Option<JoinHandle<()>>>,
     closed: AtomicBool,
     /// Pre-turn file snapshots for "diff vs agent changes" (IDE mode).
@@ -8041,6 +8043,7 @@ impl ThreadManager {
             opened_at: std::time::SystemTime::now(),
             native_tails: native_tails::NativeTails::default(),
             start_index: std::sync::Mutex::new(HashMap::new()),
+            quarantined: Default::default(),
             ticker: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
             snapshots: std::sync::OnceLock::new(),
@@ -9494,6 +9497,30 @@ impl ThreadManager {
         })
     }
 
+    pub(crate) fn quarantined(&self, id: &ThreadId) -> bool {
+        self.inner
+            .quarantined
+            .get()
+            .is_some_and(|ids| ids.contains(id))
+    }
+
+    fn check_recovery_ids(
+        &self,
+        thread: Option<&ThreadId>,
+        start: Option<&str>,
+    ) -> Result<(), ManagerError> {
+        if thread.is_some_and(|id| self.quarantined(id))
+            || start
+                .and_then(|id| self.thread_for_start(id))
+                .is_some_and(|id| self.quarantined(&id))
+        {
+            return Err(ManagerError::Conflict(
+                "thread unavailable after journal recovery".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The thread a client start id created, when one did.
     ///
     /// Covers every thread created with a start id since the journal began,
@@ -10303,6 +10330,7 @@ impl ThreadManager {
         grant: Option<WorkGrant>,
         pull: Option<crate::worktrees::create::PullRequestBase>,
     ) -> Result<CreatedThread, ManagerError> {
+        self.check_recovery_ids(request.thread_id.as_ref(), request.start_id.as_deref())?;
         request.workspace_path = expand_home(&request.workspace_path);
         request.model = request.model.trim().to_owned();
         // A thread runs exactly the model the person chose (the picker starts
@@ -10895,6 +10923,7 @@ impl ThreadManager {
         request: NewImportedThread,
         start_id: Option<String>,
     ) -> Result<bool, ManagerError> {
+        self.check_recovery_ids(None, start_id.as_deref())?;
         if self.inner.harnesses.get(request.harness).is_none() {
             return Err(harness_unavailable(
                 self.inner.harnesses.as_ref(),
@@ -22017,9 +22046,10 @@ impl Inner {
     }
 
     async fn restore(self: &Arc<Self>) -> Result<(), ManagerError> {
+        let mut damaged = Vec::new();
         let metas = self
             .journal
-            .list_threads()
+            .restore_threads(&mut damaged)
             .await
             .map_err(|error| ManagerError::Internal(error.to_string()))?;
         // Every family link is known before any restored thread emits, so a
@@ -22049,7 +22079,17 @@ impl Inner {
         } else {
             None
         };
-        let mut migration_failed = false;
+        let mut migration_failed = !damaged.is_empty();
+        let mut quarantined = HashSet::new();
+        for (thread_id, start_id) in damaged {
+            if let Some(start_id) = start_id {
+                self.start_index
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(start_id, thread_id.clone());
+            }
+            quarantined.insert(thread_id);
+        }
         // Every thread's branch and checkout kind, read once per workspace
         // and off the async workers (ADR-125).
         let workspace_facts =
@@ -22084,29 +22124,17 @@ impl Inner {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(start_id, meta.thread_id.clone());
             }
-            // A row written before imports learned to carry their history has
-            // no flag. A conversation that was imported with no native resume
-            // to spend owes the same handoff, so the upgrade adds it here; an
-            // imported thread that still has a resume id, or that had a
-            // native resume available, is left alone.
-            if !meta.handoff_pending
-                && meta.resume_id.is_none()
-                && meta
-                    .imported
-                    .as_ref()
-                    .is_some_and(|imported| !imported.native_resume)
-            {
-                meta.handoff_pending = true;
-                if let Err(error) = self.journal.upsert_thread(&meta).await {
-                    tracing::warn!(%error, "could not backfill an imported thread's handoff flag");
-                }
-            }
             let state = if let Some(anchor) = migration_anchor {
-                let mut domain = self
-                    .journal
-                    .read_domain(&meta.thread_id)
-                    .await
-                    .map_err(|error| ManagerError::Internal(error.to_string()))?;
+                let mut domain = match self.journal.read_domain(&meta.thread_id).await {
+                    Ok(domain) => domain,
+                    Err(error) if error.is_damaged_row() => {
+                        tracing::error!(thread_id = %meta.thread_id, "thread quarantined during lifecycle migration (ADR-302)");
+                        migration_failed = true;
+                        quarantined.insert(meta.thread_id);
+                        continue;
+                    }
+                    Err(error) => return Err(ManagerError::Internal(error.to_string())),
+                };
                 let events = crate::thread_lifecycle::lifecycle_v2_events(
                     &meta,
                     &domain,
@@ -22129,11 +22157,37 @@ impl Inner {
                 // From the state the last pass stored and the events after it
                 // when that fits the log, from the whole log otherwise
                 // (ADR-263).
-                self.journal
+                match self
+                    .journal
                     .read_lifecycle(&meta.thread_id, meta.created_at)
                     .await
-                    .map_err(|error| ManagerError::Internal(error.to_string()))?
+                {
+                    Ok(state) => state,
+                    Err(error) if error.is_damaged_row() => {
+                        tracing::error!(thread_id = %meta.thread_id, "thread quarantined during lifecycle replay (ADR-302)");
+                        quarantined.insert(meta.thread_id);
+                        continue;
+                    }
+                    Err(error) => return Err(ManagerError::Internal(error.to_string())),
+                }
             };
+            // A row written before imports learned to carry their history has
+            // no flag. A conversation that was imported with no native resume
+            // to spend owes the same handoff, so the upgrade adds it here; an
+            // imported thread that still has a resume id, or that had a
+            // native resume available, is left alone.
+            if !meta.handoff_pending
+                && meta.resume_id.is_none()
+                && meta
+                    .imported
+                    .as_ref()
+                    .is_some_and(|imported| !imported.native_resume)
+            {
+                meta.handoff_pending = true;
+                if let Err(error) = self.journal.upsert_thread(&meta).await {
+                    tracing::warn!(%error, "could not backfill an imported thread's handoff flag");
+                }
+            }
             let (branch, linked_worktree) = workspace_facts
                 .get(&meta.workspace_path)
                 .cloned()
@@ -22541,6 +22595,7 @@ impl Inner {
                 record_lock::ThreadCell::handle(record, &self.write_gate),
             );
         }
+        let _ = self.quarantined.set(quarantined);
         if migrate && !migration_failed {
             self.journal
                 .mark_migration_applied(crate::thread_lifecycle::LIFECYCLE_V2)
@@ -32631,6 +32686,100 @@ mod tests {
                     } if id == item_id
                 )
             })
+    }
+
+    #[tokio::test]
+    async fn damaged_recovery_rows_keep_their_ids_and_bytes_until_repaired() {
+        let host = HostId::new("host_test");
+        let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        let pool = journal.sql_pool().unwrap();
+        let fields = [
+            "moves_json",
+            "queued_json",
+            "claimed_json",
+            "parked_json",
+            "event_json",
+            "healthy",
+        ];
+        for field in fields {
+            let mut meta = ThreadMeta::for_tests(
+                ThreadId::new(field),
+                host.clone(),
+                HarnessKind::ClaudeCode,
+                Utc::now(),
+            );
+            meta.start_id = Some(field.to_owned());
+            journal
+                .append(&meta, &[ThreadEvent::TurnQueued { at: Utc::now() }], &[])
+                .await
+                .unwrap();
+            if field != "healthy" {
+                let table = if field == "event_json" {
+                    "thread_events"
+                } else {
+                    "daemon_threads"
+                };
+                sqlx::query(&format!(
+                    "UPDATE {table} SET {field} = '{{' WHERE thread_id = ?"
+                ))
+                .bind(field)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+        }
+        let harness = FakeHarness::new();
+        let (harness, sends) = harness.with_send_count();
+        let manager = open_test_manager_with_journal(harness, host.clone(), journal.clone()).await;
+        assert!(
+            manager
+                .thread_summary(&ThreadId::new("healthy"))
+                .await
+                .is_some()
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        for field in &fields[..fields.len() - 1] {
+            let id = ThreadId::new(*field);
+            assert!(manager.thread_summary(&id).await.is_none());
+            assert_eq!(manager.thread_for_start(field), Some(id.clone()));
+            let mut request = new_thread(host.clone(), workspace.path(), "do not send");
+            request.thread_id = Some(id);
+            assert!(matches!(
+                manager.create_thread(request).await,
+                Err(ManagerError::Conflict(_))
+            ));
+            let table = if *field == "event_json" {
+                "thread_events"
+            } else {
+                "daemon_threads"
+            };
+            let bytes: String =
+                sqlx::query_scalar(&format!("SELECT {field} FROM {table} WHERE thread_id = ?"))
+                    .bind(*field)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(bytes, "{");
+        }
+        manager.shutdown().await;
+        assert_eq!(sends.get(), 0);
+        sqlx::query("UPDATE daemon_threads SET queued_json = '[]', claimed_json = '[]', moves_json = NULL, parked_json = NULL")
+            .execute(pool).await.unwrap();
+        sqlx::query("DELETE FROM thread_events WHERE thread_id = 'event_json'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let manager =
+            open_test_manager_with_journal(FakeHarness::new(), host, journal.clone()).await;
+        for field in fields {
+            assert!(
+                manager
+                    .thread_summary(&ThreadId::new(field))
+                    .await
+                    .is_some()
+            );
+        }
+        manager.shutdown().await;
     }
 
     async fn open_test_manager(harness: FakeHarness, host: HostId) -> ThreadManager {

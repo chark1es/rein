@@ -1515,6 +1515,14 @@ pub trait Journal: Send + Sync {
     /// All thread metadata, oldest first.
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError>;
 
+    /// As for list_threads, retaining the identities of unreadable rows (ADR-302).
+    async fn restore_threads(
+        &self,
+        _damaged: &mut Vec<(ThreadId, Option<String>)>,
+    ) -> Result<Vec<ThreadMeta>, JournalError> {
+        self.list_threads().await
+    }
+
     /// Provider transcripts already owned by rein, including retired sessions
     /// when the journal keeps their history.
     async fn owned_sessions(&self) -> Result<Vec<(HarnessKind, String)>, JournalError> {
@@ -4401,6 +4409,13 @@ impl Journal for SqliteJournal {
     }
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
+        self.restore_threads(&mut Vec::new()).await
+    }
+
+    async fn restore_threads(
+        &self,
+        damaged: &mut Vec<(ThreadId, Option<String>)>,
+    ) -> Result<Vec<ThreadMeta>, JournalError> {
         let rows = sqlx::query(
             "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json, on_pull_request
              FROM daemon_threads ORDER BY created_at ASC",
@@ -4411,6 +4426,15 @@ impl Journal for SqliteJournal {
         let mut metas = Vec::with_capacity(rows.len());
         for row in rows {
             let thread_id: String = row.try_get("thread_id")?;
+            let recovery = match upkeep::Recovery::decode(&row) {
+                Ok(recovery) => recovery,
+                Err(error) if error.is_damaged_row() => {
+                    tracing::error!(%thread_id, "thread quarantined during recovery (ADR-302)");
+                    damaged.push((ThreadId::new(thread_id), row.try_get("start_id")?));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let host: String = row.try_get("host")?;
             let harness: String = row.try_get("harness")?;
             let usage_json: String = row.try_get("usage_json")?;
@@ -4480,23 +4504,13 @@ impl Journal for SqliteJournal {
                     .and_then(|json| serde_json::from_str(&json).ok()),
                 resume_id: row.try_get("resume_id")?,
                 agent_fingerprint: row.try_get("agent_fingerprint")?,
-                parked: row
-                    .try_get::<Option<String>, _>("parked_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-                queued: row
-                    .try_get::<Option<String>, _>("queued_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default(),
-                claimed: row
-                    .try_get::<Option<String>, _>("claimed_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default(),
+                parked: recovery.parked,
+                queued: recovery.queued,
+                claimed: recovery.claimed,
                 imported: row
                     .try_get::<Option<String>, _>("imported_json")?
                     .and_then(|json| serde_json::from_str(&json).ok()),
-                pending_rewind: row
-                    .try_get::<Option<String>, _>("rewind_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok()),
+                pending_rewind: recovery.pending_rewind,
                 worktree_identity: row
                     .try_get::<Option<String>, _>("worktree_identity_json")?
                     .and_then(|json| serde_json::from_str(&json).ok()),
@@ -4521,24 +4535,8 @@ impl Journal for SqliteJournal {
                     .try_get::<Option<String>, _>("side_chat_of")
                     .unwrap_or(None)
                     .map(ThreadId::new),
-                restart: row
-                    .try_get::<Option<String>, _>("restart_json")
-                    .ok()
-                    .flatten()
-                    .and_then(|json| match serde_json::from_str(&json) {
-                        Ok(restart) => Some(restart),
-                        // The thread still loads; only its Continue offer is
-                        // lost, so say so instead of dropping it silently.
-                        Err(error) => {
-                            tracing::warn!(
-                                %error,
-                                "a thread's restart record could not be read; its Continue offer is dropped"
-                            );
-                            None
-                        }
-                    })
-                    .unwrap_or_default(),
-                moves: row.try_get::<Option<String>, _>("moves_json")?.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default(),
+                restart: recovery.restart,
+                moves: recovery.moves,
                 // An older daemon's row has no column, so no group (ADR-145).
                 group: row
                     .try_get::<Option<String>, _>("group_json")

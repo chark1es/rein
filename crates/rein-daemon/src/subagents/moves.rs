@@ -645,10 +645,18 @@ impl Inner {
             .filter(|upload| upload.expires > Instant::now())
             .map(|upload| upload.bytes);
         let receipt = || async {
-            self.threads
+            let id = self
+                .threads
                 .move_receipt(&key)
                 .await
-                .map_err(|_| SubagentError::Internal("cannot read move receipt".into()))
+                .map_err(|_| SubagentError::Internal("cannot read move receipt".into()))?;
+            // Keep both sides fenced until the destination can be restored.
+            if id.as_ref().is_some_and(|id| self.threads.quarantined(id)) {
+                return Err(SubagentError::Internal(
+                    "move destination unavailable".into(),
+                ));
+            }
+            Ok::<_, SubagentError>(id)
         };
         if let Some(id) = receipt().await? {
             return Ok(Answer::Published(id));

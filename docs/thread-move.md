@@ -97,3 +97,10 @@ arrives, as a message at the end of the conversation.
   includes subagents that a subagent started.
 - Up to 64 subagents of each kind travel, newest first, in at most 256 KiB. Long
   reports are shortened, and the oldest records are left out if they still don’t fit.
+
+## If rein cannot recover a thread
+
+If the daemon cannot read a thread’s move, pending messages or lifecycle log on startup,
+it leaves that thread offline and records its ID in the daemon log. Other threads can open.
+A move waiting for confirmation stays pending. Keep the journal on both computers for
+recovery. After repair, restart rein to try reading the thread again.

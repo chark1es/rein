@@ -44,6 +44,56 @@ const TOOL_CALL_HOLDS: &str = "(
 const RELEASED_PAGES: u64 = 2_000;
 const KEPT_FREE_PAGES: u64 = 4_096;
 
+impl JournalError {
+    /// Isolate a bad value, never a failed query or a missing table.
+    pub(crate) fn is_damaged_row(&self) -> bool {
+        matches!(
+            self,
+            Self::Serialisation(_)
+                | Self::Database(sqlx::Error::ColumnDecode { .. })
+                | Self::Store(
+                    rein_core::StoreError::Serialisation(_)
+                        | rein_core::StoreError::InvalidTimestamp { .. }
+                        | rein_core::StoreError::Database(sqlx::Error::ColumnDecode { .. })
+                )
+        )
+    }
+}
+
+/// These fields decide whether and what to send after a restart. An absent
+/// optional column value on an old row is safe, a decoding failure is not.
+pub(super) struct Recovery {
+    pub parked: Option<super::ParkedPrompt>,
+    pub queued: Vec<super::StoredQueuedMessage>,
+    pub claimed: Vec<super::QueuedClaim>,
+    pub pending_rewind: Option<rein_protocol::PendingRewind>,
+    pub restart: super::RestartRecord,
+    pub moves: super::ThreadMoves,
+}
+
+impl Recovery {
+    pub(super) fn decode(row: &sqlx::sqlite::SqliteRow) -> Result<Self, JournalError> {
+        fn read<T: serde::de::DeserializeOwned + Default>(
+            row: &sqlx::sqlite::SqliteRow,
+            field: &str,
+        ) -> Result<T, JournalError> {
+            Ok(row
+                .try_get::<Option<&str>, _>(field)?
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or_default())
+        }
+        Ok(Self {
+            parked: read(row, "parked_json")?,
+            queued: serde_json::from_str(row.try_get("queued_json")?)?,
+            claimed: serde_json::from_str(row.try_get("claimed_json")?)?,
+            pending_rewind: read(row, "rewind_json")?,
+            restart: read(row, "restart_json")?,
+            moves: read(row, "moves_json")?,
+        })
+    }
+}
+
 /// A thread's lifecycle log, folded.
 struct LifecycleFold {
     state: ThreadState,
@@ -222,6 +272,7 @@ impl SqliteJournal {
             Ok(Resumed::Fold(fold)) => return Ok(fold.state),
             Ok(Resumed::Nothing) => false,
             Ok(Resumed::Misfit) => true,
+            Err(error) if !error.is_damaged_row() => return Err(error),
             Err(error) => {
                 tracing::warn!(%error, %thread_id, "could not use a stored thread state; replaying its whole log");
                 true
