@@ -4,7 +4,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { createRef, useState } from "react";
+import { createRef, type ReactNode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
@@ -71,6 +71,56 @@ describe("Dialog", () => {
     // Neither centres it again.
     expect(classes).not.toContain("m-auto");
     expect(classes).not.toContain("inset-0");
+  });
+
+  it("starts on Cancel, or on the dialog, never on a button that does the thing", async () => {
+    const dialogWith = (footer: ReactNode) => (
+      <Dialog open>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Sharing</DialogTitle>
+          </DialogHeader>
+          <DialogFooter>{footer}</DialogFooter>
+        </DialogContent>
+      </Dialog>
+    );
+    render(dialogWith(<Button variant="destructive">Stop sharing</Button>));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+    expect(document.activeElement?.closest("button")).toBeNull();
+    cleanup();
+
+    render(
+      dialogWith(
+        <>
+          <Button variant="ghost">Cancel</Button>
+          <Button>Share</Button>
+        </>,
+      ),
+    );
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" })),
+    );
+  });
+
+  it("moves back to Cancel when the question changes under the confirm button", async () => {
+    const ask = (title: string) => (
+      <ConfirmDialog
+        open
+        title={title}
+        description="Its turns pause."
+        confirmLabel="Restart"
+        onOpenChange={() => undefined}
+        onConfirm={() => undefined}
+      />
+    );
+    const view = render(ask("Restart atlas?"));
+    const confirm = await screen.findByRole("button", { name: "Restart" });
+    act(() => confirm.focus());
+    view.rerender(ask("Restart atlas?"));
+    expect(document.activeElement).toBe(confirm);
+    view.rerender(ask("Restart orion?"));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
   });
 
   it("keeps a small question centred: it does not change while it is open", async () => {

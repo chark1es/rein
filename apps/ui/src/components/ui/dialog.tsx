@@ -106,7 +106,9 @@ type DialogContentProps = Omit<React.ComponentProps<typeof DialogContentPrimitiv
 const FIRST_FIELD = [
   "[data-autofocus]",
   '[data-slot="dialog-body"] :is(input, textarea, select, [contenteditable="true"]):not(:disabled, [type="hidden"], [tabindex="-1"])',
-  '[data-slot="dialog-footer"] button:not(:disabled)',
+  // Cancel or Close, the borderless ones. Never a button that does the thing:
+  // the Enter that opened the dialog may still be held.
+  '[data-slot="dialog-footer"] :is([data-variant="ghost"], .q-btn.ghost):not(:disabled)',
 ];
 
 function DialogContent({
