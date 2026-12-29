@@ -3,7 +3,6 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { cleanup, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { usePhoneDrawn } from "./phoneDrawn";
 
 afterEach(() => {
   cleanup();
@@ -11,10 +10,15 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("waits through loading and a paint, then tells even an older shell just once", () => {
+it.each([
+  { userAgent: "Android", maxTouchPoints: 5 },
+  { userAgent: "Macintosh", maxTouchPoints: 5 },
+])("waits for paint and tells the $userAgent touch shell just once", async (device) => {
+  vi.resetModules();
+  const { usePhoneDrawn } = await import("./phoneDrawn");
   vi.useFakeTimers();
   const invoke = vi.fn().mockRejectedValue(new Error("unknown command"));
-  vi.stubGlobal("navigator", { userAgent: "Android" });
+  vi.stubGlobal("navigator", device);
   vi.stubGlobal("__TAURI_INTERNALS__", { invoke, transformCallback: vi.fn() });
   const { rerender } = renderHook((ready: boolean) => usePhoneDrawn(ready), {
     initialProps: false,

@@ -1,13 +1,13 @@
 import { useLayoutEffect } from "react";
 import { isPhoneApp } from "./phoneStart";
-import { tauriInternals } from "./tauri";
+import { isIosApp, tauriInternals } from "./tauri";
 
 let sent = false;
 
 /** Let the first committed screen paint before lifting the native cover. */
 export function usePhoneDrawn(ready: boolean): void {
   useLayoutEffect(() => {
-    if (!ready || sent || !isPhoneApp()) return;
+    if (!ready || sent || (!isPhoneApp() && !isIosApp())) return;
     const shell = tauriInternals();
     if (!shell) return;
     let frame = requestAnimationFrame(() => {
