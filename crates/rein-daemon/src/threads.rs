@@ -451,14 +451,6 @@ const TEXT_GATHER_WINDOW: Duration = Duration::from_millis(50);
 /// The most text one gathered event carries.
 const TEXT_GATHER_BYTES: usize = 16 * 1024;
 
-/// A fingerprint of a summary as clients receive it, or `None` when it cannot
-/// be serialised (then it is always published).
-fn summary_print(summary: &ThreadSummary) -> Option<[u8; 16]> {
-    serde_json::to_vec(summary)
-        .ok()
-        .map(|bytes| crate::journal::fingerprint(&bytes))
-}
-
 /// How long a shutdown waits for pumps to apply the text they were
 /// gathering, so a reply cut off by a restart keeps every word it streamed
 /// (ADR-124).
@@ -2241,12 +2233,9 @@ struct ThreadRecord {
     /// others' "Needs input" in place.
     pending_secrets: BTreeMap<String, PendingSecretCard>,
     last_signature: Option<SummarySignature>,
-    /// A fingerprint of the summary this thread last published (ADR-124).
-    ///
-    /// An append whose summary prints the same (every streamed delta, for
-    /// one) publishes no `ThreadUpserted`: a client already has it. `None`
-    /// until the first publish after a start, so that one always goes out.
-    last_published: Option<[u8; 16]>,
+    /// Last durable projection. Compare borrowed inputs before copying large
+    /// fields or encoding another summary for a stream batch (ADR-300).
+    last_published: Option<Box<ThreadSummary>>,
     /// The queue page also depends on live permission waits and dispatch state.
     last_steer_ready: bool,
     /// Steers the transport took that the provider has not answered yet
@@ -4412,47 +4401,33 @@ impl ThreadFact {
 /// boundary names an abandoned session (a handoff fallback, or any other fresh
 /// session) cannot be used: resuming it would pair a message id with a
 /// `resume_id` that never saw it.
-fn native_rewind(
+async fn native_rewind(
+    journal: &dyn Journal,
     record: &ThreadRecord,
-    prompts: &[crate::rewind::LivePrompt],
-    index: usize,
+    target: &TurnId,
     advertised: rein_protocol::RewindMethod,
-) -> Option<rein_protocol::PendingRewind> {
-    let own_boundary = |turn: &TurnId| {
-        record
-            .meta
-            .provider_turns
-            .get(turn.as_str())
-            .filter(|boundary| {
-                boundary.provider_session.is_some()
-                    && boundary.provider_session == record.meta.resume_id
-            })
-    };
-    let target = prompts.get(index)?;
-    match (advertised, record.meta.harness) {
-        // An imported conversation's provider message ids were not chosen by
-        // rein, so a native boundary cannot name them reliably.
-        _ if record.meta.imported.is_some() => None,
-        (rein_protocol::RewindMethod::Native, _) if record.meta.resume_id.is_none() => None,
-        (rein_protocol::RewindMethod::Native, rein_protocol::HarnessKind::ClaudeCode) => {
-            own_boundary(&target.turn_id)
-                .and_then(|boundary| boundary.last_message_id.clone())
-                .map(|message| rein_protocol::PendingRewind::Native {
-                    session: rein_protocol::SessionRewind::ResumeAtMessage { message },
-                })
-        }
-        // Only the target prompt's own boundary counts. A later prompt's turn
-        // belongs to a message the person wants to keep, so borrowing it would
-        // revert before the kept message and silently keep the edited one.
-        (rein_protocol::RewindMethod::Native, rein_protocol::HarnessKind::Codex) => {
-            own_boundary(&target.turn_id)
-                .and_then(|boundary| boundary.turn_id.clone())
-                .map(|turn| rein_protocol::PendingRewind::Native {
-                    session: rein_protocol::SessionRewind::BeforeTurn { turn },
-                })
-        }
-        _ => None,
+) -> Result<Option<rein_protocol::PendingRewind>, ManagerError> {
+    if advertised != rein_protocol::RewindMethod::Native
+        || record.meta.imported.is_some()
+        || record.meta.resume_id.is_none()
+    {
+        return Ok(None);
     }
+    let boundary = journal
+        .provider_turn(&record.meta.thread_id, target)
+        .await
+        .map_err(|error| ManagerError::Internal(error.to_string()))?
+        .filter(|boundary| boundary.provider_session == record.meta.resume_id);
+    let session = match (record.meta.harness, boundary) {
+        (HarnessKind::ClaudeCode, Some(boundary)) => boundary
+            .last_message_id
+            .map(|message| rein_protocol::SessionRewind::ResumeAtMessage { message }),
+        (HarnessKind::Codex, Some(boundary)) => boundary
+            .turn_id
+            .map(|turn| rein_protocol::SessionRewind::BeforeTurn { turn }),
+        _ => None,
+    };
+    Ok(session.map(|session| rein_protocol::PendingRewind::Native { session }))
 }
 
 /// Every thread below `root`, however deep.
@@ -5150,120 +5125,158 @@ impl ThreadRecord {
     }
 
     fn summary(&self, settings: &LifecycleSettings, now: DateTime<Utc>) -> ThreadSummary {
+        self.changed_summary(settings, now, None)
+            .expect("no previous summary")
+    }
+
+    fn changed_summary(
+        &self,
+        settings: &LifecycleSettings,
+        now: DateTime<Utc>,
+        previous: Option<&ThreadSummary>,
+    ) -> Option<ThreadSummary> {
         let tab = tab_for(&self.state, now, settings);
         let state = &self.state;
         let working = rein_core::working_with_grace(state, now, settings);
         let snoozed = is_snoozed(state, now);
-        ThreadSummary {
-            computer_move: self.meta.moves.outgoing.clone(),
-            thread_id: self.meta.thread_id.clone(),
-            parent_thread_id: self.meta.parent_thread_id.clone(),
-            host: self.meta.host.clone(),
-            harness: self.meta.harness,
-            imported_from: self
-                .meta
-                .imported
-                .as_ref()
-                .map(|imported| imported.source.harness()),
-            agent_id: self.meta.agent_id.clone(),
-            title: self.meta.title.clone(),
-            chat: self.meta.chat,
-            start_id: self.meta.start_id.clone(),
-            workspace_path: self.meta.workspace_path.clone(),
-            project_path: self.meta.project_path(),
-            forked_from: self.meta.forked_from.as_ref().map(|forked| ForkRef {
-                thread_id: forked.thread_id.clone(),
-                turn_id: forked.turn_id.clone(),
-            }),
-            branch: self.branch.clone(),
-            model: self.meta.model.clone(),
-            reported_model: self.meta.reported_model.clone(),
-            runtime_mode: self.meta.runtime_mode,
-            reasoning_effort: self.meta.reasoning_effort.clone(),
-            reasoning_efforts: self.advertised_efforts.clone().unwrap_or_default(),
-            // Unknown levels are reported as "none", so a picker does not fall
-            // back to the probe's levels for a model it cannot reach.
-            reasoning_efforts_reported: self.advertised_efforts.is_some()
-                || self.default_levels_unknown(),
-            models: self.meta.advertised_models.clone(),
-            fast: self.meta.fast,
-            fast_models: Some(self.meta.model_fast.clone()),
-            fast_available: self.meta.fast_available(),
-            tab,
-            // True while the person's own placement is the newest thing that
-            // happened to the thread: a turn that starts or ends after it
-            // reports false, so notifiers can tell a move from a finish.
-            placed_by_user: state.user_placed_at.is_some_and(|placed| {
-                [state.returned_at, state.last_turn_started_at]
-                    .into_iter()
-                    .flatten()
-                    .all(|turn| placed >= turn)
-            }),
-            pinned: state.pinned(),
-            snoozed_until: snoozed.then_some(state.snoozed_until).flatten(),
-            lifecycle: Box::new(self.lifecycle_view(settings, now, working)),
-            last_activity: self.state.last_activity,
-            agent_state: self.state.agent_state,
-            usage: self.meta.usage.clone(),
-            ttft_ms: self.ttft_ms,
-            context_window: self.resolved_context_window(),
-            context_tokens: self.meta.context.as_ref().map(|reading| reading.tokens),
-            context_fill_percent: rein_protocol::context_fill_percent(
-                self.meta.context.as_ref().map(|reading| reading.tokens),
-                self.resolved_context_window(),
-            ),
-            needs_attention: needs_attention(&self.state, now, settings),
-            pending_guest_requests: self.state.pending_guest_requests,
-            unread: rein_core::is_unread(state),
-            resume_at: self.resume_at,
-            limit: self.limit.clone(),
-            rewind: self.rewind_method(),
-            file_rewind: self.offers_file_rewind(),
-            queued_count: self.visible_queue_len(),
-            queue_revision: self.queue_revision,
-            active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
-            provider_retry: self
-                .active
-                .as_ref()
-                .and_then(|active| active.window.retry_view()),
-            steer: self.steer_mode() != rein_protocol::SteerMode::None,
-            turn_controls: Some(rein_protocol::TurnControls {
-                stopping: self
-                    .active
+        // Name each field once, so adding a field to ThreadSummary also
+        // adds it to the comparison. Sample clock and dispatch state once.
+        macro_rules! project {
+            (borrow { $($key:ident: $source:expr,)* } derive { $($field:ident: $value:expr,)* }) => {{
+                $(let $key = &$source;)*
+                $(let $field = $value;)*
+                if let Some(last) = previous
+                    && $(*$key == last.$key &&)*
+                    $($field == last.$field &&)*
+                    last.fast_models.as_ref() == Some(&self.meta.model_fast)
+                    && last.reasoning_efforts == self.advertised_efforts.as_deref().unwrap_or_default()
+                    && last.waits == self.waits.current()
+                    && last.goal.as_deref() == self.meta.goal.as_ref()
+                    && last.suggested_prompt.as_deref() == self.suggested_prompt.as_ref()
+                    && last.group.as_deref() == self.meta.group.as_ref()
+                {
+                    return None;
+                }
+                Some(ThreadSummary {
+                    $($key: (*$key).clone(),)*
+                    $($field,)*
+                    fast_models: Some(self.meta.model_fast.clone()),
+                    reasoning_efforts: self.advertised_efforts.clone().unwrap_or_default(),
+                    waits: self.waits.current().to_vec(),
+                    goal: self.meta.goal.clone().map(Box::new),
+                    suggested_prompt: self.suggested_prompt.clone().map(Box::new),
+                    group: self.meta.group.clone().map(Box::new),
+                })
+            }};
+        }
+        project! {
+            borrow {
+                computer_move: self.meta.moves.outgoing,
+                thread_id: self.meta.thread_id,
+                parent_thread_id: self.meta.parent_thread_id,
+                host: self.meta.host,
+                agent_id: self.meta.agent_id,
+                title: self.meta.title,
+                start_id: self.meta.start_id,
+                workspace_path: self.meta.workspace_path,
+                branch: self.branch,
+                model: self.meta.model,
+                reported_model: self.meta.reported_model,
+                reasoning_effort: self.meta.reasoning_effort,
+                models: self.meta.advertised_models,
+                usage: self.meta.usage,
+                limit: self.limit,
+                previous_harnesses: self.meta.previous_harnesses,
+                side_chat_of: self.meta.side_chat_of,
+                pull_request: self.pull_request,
+            }
+            derive {
+                harness: self.meta.harness,
+                imported_from: self
+                    .meta
+                    .imported
                     .as_ref()
-                    .is_some_and(|a| a.dispatch.stopping.load(Ordering::SeqCst)),
-                force_stop: self
-                    .active
-                    .as_ref()
-                    .filter(|a| a.dispatch.stop_unresponsive.load(Ordering::SeqCst))
-                    .map(|a| format!("stop:{}", a.turn_id)),
-                steer_mode: Some(self.steer_mode()),
-                steer_ready: self.steer_ready(),
-                promoted: self.active.as_ref().and_then(|a| a.queue_id.clone()),
-                queue_held: self.meta.restart.queue_held && !self.meta.queued.is_empty(),
-            }),
-            waits: self.waits.current().to_vec(),
-            title_generating: self.title_generating,
-            suggested_prompt: self.suggested_prompt.clone().map(Box::new),
-            goal: self.meta.goal.clone().map(Box::new),
-            previous_harnesses: self.meta.previous_harnesses.clone(),
-            side_chat_of: self.meta.side_chat_of.clone(),
-            pull_request: self.pull_request.clone(),
-            restart_interrupted: self
-                .meta
-                .restart
-                .interrupted
-                .as_ref()
-                .filter(|_| self.active.is_none())
-                .map(|mark| {
-                    Box::new(rein_protocol::RestartInterruption {
-                        turn_id: mark.turn_id.clone(),
-                        at: mark.at,
-                        native_resume: self.resumes_natively(),
-                    })
+                    .map(|imported| imported.source.harness()),
+                chat: self.meta.chat,
+                project_path: self.meta.project_path(),
+                forked_from: self.meta.forked_from.as_ref().map(|forked| ForkRef {
+                    thread_id: forked.thread_id.clone(),
+                    turn_id: forked.turn_id.clone(),
                 }),
-            continue_after_restart: !self.meta.restart.opt_out,
-            group: self.meta.group.clone().map(Box::new),
+                runtime_mode: self.meta.runtime_mode,
+                // Unknown levels are reported as "none", so a picker does not fall
+                // back to the probe's levels for a model it cannot reach.
+                reasoning_efforts_reported: self.advertised_efforts.is_some()
+                    || self.default_levels_unknown(),
+                fast: self.meta.fast,
+                fast_available: self.meta.fast_available(),
+                tab: tab,
+                // True while the person's own placement is the newest thing that
+                // happened to the thread: a turn that starts or ends after it
+                // reports false, so notifiers can tell a move from a finish.
+                placed_by_user: state.user_placed_at.is_some_and(|placed| {
+                    [state.returned_at, state.last_turn_started_at]
+                        .into_iter()
+                        .flatten()
+                        .all(|turn| placed >= turn)
+                }),
+                pinned: state.pinned(),
+                snoozed_until: snoozed.then_some(state.snoozed_until).flatten(),
+                lifecycle: Box::new(self.lifecycle_view(settings, now, working)),
+                last_activity: self.state.last_activity,
+                agent_state: self.state.agent_state,
+                ttft_ms: self.ttft_ms,
+                context_window: self.resolved_context_window(),
+                context_tokens: self.meta.context.as_ref().map(|reading| reading.tokens),
+                context_fill_percent: rein_protocol::context_fill_percent(
+                    self.meta.context.as_ref().map(|reading| reading.tokens),
+                    self.resolved_context_window(),
+                ),
+                needs_attention: needs_attention(&self.state, now, settings),
+                pending_guest_requests: self.state.pending_guest_requests,
+                unread: rein_core::is_unread(state),
+                resume_at: self.resume_at,
+                rewind: self.rewind_method(),
+                file_rewind: self.offers_file_rewind(),
+                queued_count: self.visible_queue_len(),
+                queue_revision: self.queue_revision,
+                active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
+                provider_retry: self
+                    .active
+                    .as_ref()
+                    .and_then(|active| active.window.retry_view()),
+                steer: self.steer_mode() != rein_protocol::SteerMode::None,
+                turn_controls: Some(rein_protocol::TurnControls {
+                    stopping: self
+                        .active
+                        .as_ref()
+                        .is_some_and(|a| a.dispatch.stopping.load(Ordering::SeqCst)),
+                    force_stop: self
+                        .active
+                        .as_ref()
+                        .filter(|a| a.dispatch.stop_unresponsive.load(Ordering::SeqCst))
+                        .map(|a| format!("stop:{}", a.turn_id)),
+                    steer_mode: Some(self.steer_mode()),
+                    steer_ready: self.steer_ready(),
+                    promoted: self.active.as_ref().and_then(|a| a.queue_id.clone()),
+                    queue_held: self.meta.restart.queue_held && !self.meta.queued.is_empty(),
+                }),
+                title_generating: self.title_generating,
+                restart_interrupted: self
+                    .meta
+                    .restart
+                    .interrupted
+                    .as_ref()
+                    .filter(|_| self.active.is_none())
+                    .map(|mark| {
+                        Box::new(rein_protocol::RestartInterruption {
+                            turn_id: mark.turn_id.clone(),
+                            at: mark.at,
+                            native_resume: self.resumes_natively(),
+                        })
+                    }),
+                continue_after_restart: !self.meta.restart.opt_out,
+            }
         }
     }
 
@@ -5360,7 +5373,7 @@ impl ThreadRecord {
     fn abandon_unwritten(&mut self, settings: &LifecycleSettings, now: DateTime<Utc>) {
         let summary = self.summary(settings, now);
         self.last_signature = Some(SummarySignature::of(&summary));
-        self.last_published = summary_print(&summary);
+        self.last_published = Some(Box::new(summary));
         self.closed = true;
     }
 
@@ -9950,10 +9963,10 @@ impl ThreadManager {
         let before = record.state.clone();
         match self
             .inner
-            .commit_emit(&mut record, domain, wire, None, None, commit)
+            .commit_emit(&mut record, domain, wire, None, None, &[], commit)
             .await
         {
-            Ok((_, seq)) => Ok(seq),
+            Ok(seq) => Ok(seq),
             Err(error) => {
                 record.state = before;
                 Err(error)
@@ -11837,7 +11850,7 @@ impl ThreadManager {
         // thread that never exists. The record starts with the signature of the
         // summary it is about to publish, so only this fork publishes it.
         record.last_signature = Some(SummarySignature::of(&summary));
-        record.last_published = summary_print(&summary);
+        record.last_published = Some(Box::new(summary.clone()));
         wire.push(Event::ThreadUpserted(summary.clone()));
         let fork_meta = record.meta.clone();
         let handle = record_lock::ThreadCell::handle(record, &self.inner.write_gate);
@@ -12094,6 +12107,14 @@ impl ThreadManager {
             )));
         }
 
+        // Do the fallible lookup before applying any file changes.
+        let native = native_rewind(
+            self.inner.journal.as_ref(),
+            &record,
+            &target.turn_id,
+            advertised,
+        )
+        .await?;
         let mut prepared = None;
         let mut reservation = None;
         // What the restore really did, not what the request asked for: a turn
@@ -12275,7 +12296,6 @@ impl ThreadManager {
         // recorded, never a local prompt index. A boundary that cannot be named
         // falls back to the handoff rather than sending a resume the CLI
         // refuses.
-        let native = native_rewind(&record, &prompts, index, advertised);
         let (pending, method) = match native {
             Some(pending) => (pending, rein_protocol::RewindMethod::Native),
             None => (
@@ -12294,7 +12314,6 @@ impl ThreadManager {
         let old_pending = record.meta.pending_rewind.clone();
         let old_resume = record.meta.resume_id.clone();
         let old_fingerprint = record.meta.agent_fingerprint.clone();
-        let old_provider = record.meta.provider_turns.clone();
         // The cut conversation is smaller than the last reading measured; the
         // next request reports it, as after a harness switch.
         let old_context = record.meta.context.take();
@@ -12307,9 +12326,6 @@ impl ThreadManager {
             record.meta.agent_fingerprint = None;
         }
         record.meta.pending_rewind = Some(pending);
-        for turn in &removed {
-            record.meta.provider_turns.remove(turn.as_str());
-        }
         // A suggestion predicted from the turns being cut is about a
         // conversation that no longer ends there (ADR-143).
         record.suggested_prompt = None;
@@ -12329,11 +12345,16 @@ impl ThreadManager {
             restore_id: prepared.as_ref().map(|p| p.restore_id().to_owned()),
             at: now,
         }];
-        if let Err(error) = self.inner.emit(&mut record, domain, wire).await {
+        if let Err(error) = self
+            .inner
+            .commit_emit(&mut record, domain, wire, None, None, &removed, || async {
+                Ok(())
+            })
+            .await
+        {
             record.meta.pending_rewind = old_pending;
             record.meta.resume_id = old_resume;
             record.meta.agent_fingerprint = old_fingerprint;
-            record.meta.provider_turns = old_provider;
             record.meta.context = old_context;
             record.state = old_state;
             if let Some(prepared) = &prepared
@@ -12427,7 +12448,14 @@ impl ThreadManager {
                     .into(),
             ));
         }
-        let method = match native_rewind(&record, &prompts, index, advertised) {
+        let method = match native_rewind(
+            self.inner.journal.as_ref(),
+            &record,
+            &prompts[index].turn_id,
+            advertised,
+        )
+        .await?
+        {
             Some(_) => rein_protocol::RewindMethod::Native,
             None => rein_protocol::RewindMethod::Handoff,
         };
@@ -20786,6 +20814,7 @@ impl Inner {
     /// between them leaves either a request that vanishes from the next handoff
     /// or a marker no message ever matches. `steer_item` marks a row as a steer
     /// written into the running turn, in the same commit as that row.
+    #[allow(clippy::too_many_arguments)]
     async fn commit_emit<F, Fut>(
         &self,
         record: &mut ThreadRecord,
@@ -20793,8 +20822,9 @@ impl Inner {
         mut wire: Vec<Event>,
         pending_item: Option<&str>,
         steer_item: Option<&str>,
+        removed: &[TurnId],
         commit: F,
-    ) -> Result<(ThreadSummary, u64), ManagerError>
+    ) -> Result<u64, ManagerError>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), ManagerError>>,
@@ -20939,13 +20969,12 @@ impl Inner {
                 record.note_queue_change();
             }
         }
-        let summary = record.summary(&self.options.settings, self.now());
-        // A client already holds an identical summary: a streamed delta, a
-        // tool update or a plan that moved nothing in the thread row sends
-        // none (ADR-124). The tick still publishes anything the clock moves.
-        let print = summary_print(&summary);
-        let publish = print.is_none() || record.last_published != print;
-        if publish {
+        let summary = record.changed_summary(
+            &self.options.settings,
+            self.now(),
+            record.last_published.as_deref(),
+        );
+        if let Some(summary) = &summary {
             wire.push(Event::ThreadUpserted(summary.clone()));
         }
         // The signature is cached only after the append succeeds. A failed
@@ -20977,30 +21006,32 @@ impl Inner {
             record.meta.restart.stopped_at = stop_mark.or(record.meta.restart.stopped_at);
             return Err(ManagerError::Internal(message));
         }
+        // Keep the edit off the live record, including on cancellation.
+        let mut cut;
+        let meta = if removed.is_empty() {
+            &record.meta
+        } else {
+            cut = Box::new(record.meta.clone());
+            cut.provider_turns = crate::journal::ProviderTurns::Remove(removed.to_vec());
+            &cut
+        };
         let appended = match (receipt, pending_item, steer_item) {
             (Some(receipt), pending_item, steer_item) => {
                 self.journal
-                    .append_receipted(
-                        &record.meta,
-                        &domain,
-                        &wire,
-                        pending_item,
-                        steer_item,
-                        &receipt,
-                    )
+                    .append_receipted(meta, &domain, &wire, pending_item, steer_item, &receipt)
                     .await
             }
             (None, Some(item_id), _) => {
                 self.journal
-                    .append_sent(&record.meta, &domain, &wire, item_id)
+                    .append_sent(meta, &domain, &wire, item_id)
                     .await
             }
             (None, None, Some(item_id)) => {
                 self.journal
-                    .append_steer(&record.meta, &domain, &wire, item_id)
+                    .append_steer(meta, &domain, &wire, item_id)
                     .await
             }
-            (None, None, None) => self.journal.append(&record.meta, &domain, &wire).await,
+            (None, None, None) => self.journal.append(meta, &domain, &wire).await,
         };
         let seqs = match appended {
             Ok(seqs) => seqs,
@@ -21017,15 +21048,15 @@ impl Inner {
         // A completed turn's entries go to the recall index (ADR-246).
         self.recall_after_commit(&record.meta.thread_id, &wire);
         record.dropped_approvals.drain(..flushed_approvals);
-        record.last_signature = Some(SummarySignature::of(&summary));
+        if let Some(summary) = summary {
+            record.last_signature = Some(SummarySignature::of(&summary));
+            record.last_published = Some(Box::new(summary));
+        }
         // Anything an event changed (a snooze, say) is looked at again by the
         // next tick before the thread can be quiet.
         record.quiet_since_epoch = None;
-        if publish {
-            record.last_published = print;
-        }
         let seq = seqs.last().copied().unwrap_or(0);
-        Ok((summary, seq))
+        Ok(seq)
     }
 
     /// Applies `domain` to the lifecycle state, appends both logs, broadcasts,
@@ -21036,8 +21067,17 @@ impl Inner {
         domain: Vec<ThreadEvent>,
         wire: Vec<Event>,
     ) -> Result<(ThreadSummary, u64), ManagerError> {
-        self.commit_emit(record, domain, wire, None, None, || async { Ok(()) })
-            .await
+        let seq = self
+            .commit_emit(record, domain, wire, None, None, &[], || async { Ok(()) })
+            .await?;
+        Ok((
+            record
+                .last_published
+                .as_deref()
+                .expect("published by commit_emit")
+                .clone(),
+            seq,
+        ))
     }
 
     /// Says in the thread that scheduled jobs ended with a session the idle
@@ -21075,10 +21115,19 @@ impl Inner {
         wire: Vec<Event>,
         item_id: &str,
     ) -> Result<(ThreadSummary, u64), ManagerError> {
-        self.commit_emit(record, domain, wire, Some(item_id), None, || async {
-            Ok(())
-        })
-        .await
+        let seq = self
+            .commit_emit(record, domain, wire, Some(item_id), None, &[], || async {
+                Ok(())
+            })
+            .await?;
+        Ok((
+            record
+                .last_published
+                .as_deref()
+                .expect("published by commit_emit")
+                .clone(),
+            seq,
+        ))
     }
 
     /// [`Self::emit`] for a steer written into the running turn.
@@ -21093,10 +21142,19 @@ impl Inner {
         wire: Vec<Event>,
         item_id: &str,
     ) -> Result<(ThreadSummary, u64), ManagerError> {
-        self.commit_emit(record, domain, wire, None, Some(item_id), || async {
-            Ok(())
-        })
-        .await
+        let seq = self
+            .commit_emit(record, domain, wire, None, Some(item_id), &[], || async {
+                Ok(())
+            })
+            .await?;
+        Ok((
+            record
+                .last_published
+                .as_deref()
+                .expect("published by commit_emit")
+                .clone(),
+            seq,
+        ))
     }
 
     /// Waits at an approval answer's removal-to-routing window, when a test
@@ -21910,7 +21968,7 @@ impl Inner {
     /// provider's turn id; T3 Code checks its run id the same way). A
     /// suggestion that only repeats the last message sent with attachments
     /// is dropped too (T3 Code's `repeatsAttachmentPrompt`).
-    fn offer_prompt_suggestion(
+    async fn offer_prompt_suggestion(
         &self,
         record: &mut ThreadRecord,
         text: String,
@@ -21941,12 +21999,12 @@ impl Inner {
             return false;
         }
         if let Some(sampled) = sampled_turn {
-            let latest = record
-                .meta
-                .provider_turns
-                .get(turn_id.as_str())
-                .and_then(|provider| provider.turn_id.as_deref());
-            if latest != Some(sampled) {
+            let latest = self
+                .journal
+                .provider_turn(&record.meta.thread_id, &turn_id)
+                .await;
+            if !matches!(latest, Ok(Some(provider)) if provider.turn_id.as_deref() == Some(sampled))
+            {
                 return false;
             }
         }
@@ -22967,6 +23025,7 @@ impl Inner {
                 attempt_wire,
                 pending_item.as_deref(),
                 None,
+                &[],
                 || async { Ok(()) },
             )
             .await
@@ -25948,15 +26007,16 @@ impl Inner {
                             record.meta.resume_id = provider_session.clone();
                         }
                     }
-                    record.meta.provider_turns.insert(
-                        turn_id.as_str().to_owned(),
+                    let mut accepted = record.meta.clone();
+                    accepted.provider_turns = crate::journal::ProviderTurns::Accepted(
+                        turn_id.clone(),
                         crate::journal::ProviderTurnRecord {
                             turn_id: provider.turn_id,
                             last_message_id: provider.last_message_id,
                             provider_session,
                         },
                     );
-                    if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+                    if let Err(error) = self.journal.upsert_thread(&accepted).await {
                         tracing::warn!(
                             %error,
                             thread = %record.meta.thread_id,
@@ -26983,7 +27043,10 @@ impl Inner {
             // A predicted next prompt describes the thread, not a turn: it is
             // offered on the live summary and never journalled (ADR-143).
             if let HarnessEvent::PromptSuggestion { text, turn_id } = event {
-                if self.offer_prompt_suggestion(&mut record, text, turn_id.as_deref()) {
+                if self
+                    .offer_prompt_suggestion(&mut record, text, turn_id.as_deref())
+                    .await
+                {
                     if let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await {
                         tracing::warn!(thread_id = %record.meta.thread_id, %error, "failed to publish a suggested prompt");
                     }
@@ -28600,7 +28663,12 @@ impl Inner {
                 }
             }
 
-            if let Err(error) = self.emit(&mut record, domain, wire).await {
+            if let Err(error) = self
+                .commit_emit(&mut record, domain, wire, None, None, &[], || async {
+                    Ok(())
+                })
+                .await
+            {
                 tracing::error!(thread_id = %thread_id, %error, "failed to append harness event");
             }
             // Copied now, as the update is journaled, not when someone first
@@ -31268,7 +31336,7 @@ impl Inner {
                 Ok(seqs) => {
                     self.broadcast(&record.meta.thread_id, &wire, &seqs);
                     record.last_signature = Some(signature);
-                    record.last_published = summary_print(&summary);
+                    record.last_published = Some(Box::new(summary));
                 }
                 Err(error) => tracing::warn!(%error, "failed to append derived tab change"),
             }
@@ -33139,6 +33207,15 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Journal for FlakyJournal {
+        async fn provider_turn(
+            &self,
+            thread_id: &ThreadId,
+            turn_id: &TurnId,
+        ) -> Result<Option<crate::journal::ProviderTurnRecord>, crate::journal::JournalError>
+        {
+            self.inner.provider_turn(thread_id, turn_id).await
+        }
+
         async fn upsert_thread(
             &self,
             meta: &ThreadMeta,
@@ -60722,6 +60799,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unchanged_stream_skips_projection_and_a_failed_publish_retries() {
+        let host = HostId::new("host_summary");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let workspace = tempfile::tempdir().unwrap();
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "hello"))
+            .await
+            .unwrap();
+        next_turn_completion(&mut events).await;
+        wait_for_idle(&manager, &created.thread_id).await;
+        let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+        let mut record = handle.lock().await;
+        let settings = &manager.inner.options.settings;
+        let now = manager.now();
+        let summary = record.summary(settings, now);
+        assert!(
+            record
+                .changed_summary(settings, now, Some(&summary))
+                .is_none()
+        );
+        record.meta.title = "renamed".into();
+        manager.fail_next_append("refused");
+        assert!(
+            manager
+                .inner
+                .emit(&mut record, vec![], vec![])
+                .await
+                .is_err()
+        );
+        assert_ne!(record.last_published.as_ref().unwrap().title, "renamed");
+        let (published, seq) = manager
+            .inner
+            .emit(&mut record, vec![], vec![])
+            .await
+            .unwrap();
+        assert_ne!(seq, 0);
+        assert_eq!(published.title, "renamed");
+        record.state.snoozed_until = Some(now + chrono::TimeDelta::seconds(1));
+        let snoozed = record.summary(settings, now);
+        let later = now + chrono::TimeDelta::seconds(2);
+        assert_eq!(
+            record.changed_summary(settings, later, Some(&snoozed)),
+            Some(record.summary(settings, later))
+        );
+        drop(record);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn an_accepted_provider_boundary_is_written_before_the_turn_can_settle() {
         let journal = FlakyJournal::in_memory().await;
         let manager = open_test_manager_with_journal(
@@ -60748,7 +60875,7 @@ mod tests {
             .deliver_pause
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pause.clone());
-        manager
+        let accepted = manager
             .send_message(&created.thread_id, "B".into(), Vec::new())
             .await
             .expect("send B");
@@ -60765,15 +60892,11 @@ mod tests {
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
-            let metas = journal.list_threads().await.expect("metas");
-            let meta = metas
-                .into_iter()
-                .find(|meta| meta.thread_id == created.thread_id)
-                .expect("the thread's meta");
-            if meta
-                .provider_turns
-                .values()
-                .any(|turn| turn.turn_id.is_some() || turn.last_message_id.is_some())
+            if journal
+                .provider_turn(&created.thread_id, &accepted.turn_id)
+                .await
+                .unwrap()
+                .is_some_and(|turn| turn.turn_id.is_some() || turn.last_message_id.is_some())
             {
                 break;
             }

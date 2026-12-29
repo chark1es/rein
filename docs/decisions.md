@@ -22032,3 +22032,33 @@ still sends copies after 250 ms and closes a path after 5 s without a packet, so
 update for most of the saving. A record is up to 64 KiB, and a small answer behind one waits
 for all of it. A link that cannot deliver even one record within the extended wait can still
 stall and reconnect repeatedly. The wire format is unchanged.
+
+## ADR-300: A send writes only its own provider boundary
+
+**Status:** accepted. Extends ADR-124.
+
+### Context
+
+A provider can name the exact message or turn where a conversation should resume after an edit.
+The journal stored each boundary separately, but loaded every one at startup and encoded them
+all again when appending even a single piece of streamed text. A cold row cache also caused a
+complete rewrite.
+
+### Decision
+
+Keep the boundaries in SQLite. An accepted prompt upserts one, a rewind or context handoff
+removes the discarded turns, and only an explicit replacement can clear the set. Stage each
+change on a copy for one transaction with its thread row and any events, marks and receipt.
+Read the requested turn by key and check its session before offering a native rewind. On the
+first write to an older row, move its inline map in the same transaction. Existing keyed rows win.
+
+Compare summary inputs, including time-dependent fields, against the last published summary
+before copying the model catalogue and other large fields. Update that snapshot only after
+the write and the publication it authorises succeed.
+
+### Consequences
+
+The manager keeps one summary per published thread. A native rewind and a provider-specific
+prompt suggestion each need a keyed read. A missing boundary still means a handoff. An
+interrupted write can invalidate the thread row cache without ever reconstructing or replacing
+provider history from memory.

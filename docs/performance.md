@@ -181,7 +181,9 @@ otherwise load it lazily (see below).
 - **The daemon writes in batches.** Streamed text is gathered for up to 50 ms before it is
   journaled, so a reply costs a few commits a second; the journal runs in write-ahead-log mode
   and does not wait for the disk on every commit; a thread row and its summary are written only
-  when they change; summaries a newer one replaced are compacted (ADR-124); and once a reply's
+  when they change. A stream batch compares summary inputs before copying the model list, and
+  leaves earlier provider turns in the journal (ADR-300). Replaced summaries are compacted
+  (ADR-124). Once a reply's
   whole text is journaled, its streamed pieces are folded down to the first (ADR-229). A finished tool call keeps its first
   and last row, and an agent that reports the same running call again writes nothing (ADR-263). The tick checks a
   settled, idle thread every 4 seconds instead of four times a second.
