@@ -346,6 +346,29 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
     }
   });
 
+  it("saves nothing more once another tab of this device signed out", async () => {
+    await vi.waitFor(async () =>
+      expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
+    );
+    // What the other tab leaves: an empty store, and its mark.
+    await cache.clearAll();
+    window.localStorage.setItem("rein.saved.forgotten", "elsewhere");
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      upsert("laptop", 6, thread("t_2", "host_laptop", "After"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      // A new hello does not start its saves again either.
+      connectClient("laptop", journalReady("host_laptop", "m_laptop", "jrn_laptop"));
+      await flush();
+      document.dispatchEvent(new Event("visibilitychange"));
+      await flush();
+      expect(await savedTitles("jrn_laptop")).toBeNull();
+      expect(await savedTitles("jrn_desk")).toBeNull();
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
   it("goes on saving a computer after another one was removed", async () => {
     await vi.waitFor(async () =>
       expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),

@@ -19,11 +19,27 @@ const IMAGE_STORES: readonly CacheStoreName[] = ["images", "imageIndex"];
 /** A row in any cache store. */
 export type CacheRow = { key: string };
 
+/** A row that names one filling of a database: another id means it was emptied since. */
+export type GenerationRow = CacheRow & { id: string };
+/** A row and the store it goes to. */
+export type StoredRow = { store: CacheStoreName; row: CacheRow };
+
 export interface CacheBackend {
   get<T extends CacheRow>(store: CacheStoreName, key: string): Promise<T | undefined>;
   getAll<T extends CacheRow>(store: CacheStoreName): Promise<T[]>;
   put<T extends CacheRow>(store: CacheStoreName, row: T): Promise<void>;
   delete(store: CacheStoreName, key: string): Promise<void>;
+  /**
+   * Writes every row in one transaction, only while the generation row at
+   * `key` still has `id` (null: there is none). False, with nothing written,
+   * when another tab emptied the database since.
+   */
+  putWhile(
+    guard: { store: CacheStoreName; key: string; id: string | null },
+    rows: readonly StoredRow[],
+  ): Promise<boolean>;
+  /** Empties every store and leaves only `row` in `store`, in one transaction. */
+  reset(store: CacheStoreName, row: GenerationRow): Promise<void>;
 }
 
 /** A backend kept in memory: tests, and browsers without IndexedDB. */
@@ -47,6 +63,16 @@ export function memoryBackend(): CacheBackend {
     },
     delete: async (store, key) => {
       rows(store).delete(key);
+    },
+    putWhile: async (guard, writes) => {
+      const now = rows(guard.store).get(guard.key) as GenerationRow | undefined;
+      if ((now?.id ?? null) !== guard.id) return false;
+      for (const { store, row } of writes) rows(store).set(row.key, copy(row));
+      return true;
+    },
+    reset: async (store, row) => {
+      for (const each of stores.values()) each.clear();
+      rows(store).set(row.key, copy(row));
     },
   };
 }
@@ -172,17 +198,28 @@ export function indexedDbBackend(
       transaction.onabort = () => reject(transaction.error ?? storageError("abort"));
     });
 
+  /** One read-write transaction over every store; `work` may add requests as earlier ones answer. */
+  const transactAll = (
+    db: IDBDatabase,
+    work: (objects: (store: CacheStoreName) => IDBObjectStore) => void,
+  ): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction([...stores], "readwrite");
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error ?? storageError("transaction"));
+      transaction.onabort = () => reject(transaction.error ?? storageError("abort"));
+      work((store) => transaction.objectStore(store));
+    });
+
   const run = async <T>(
-    store: CacheStoreName,
-    mode: IDBTransactionMode,
-    work: (objects: IDBObjectStore) => IDBRequest,
+    attempt: (db: IDBDatabase) => Promise<T>,
     inMemory: (memory: CacheBackend) => Promise<T>,
   ): Promise<T> => {
     if (fallback) return inMemory(fallback);
     const pending = database();
     const db = await pending;
     try {
-      return await transact<T>(db, store, mode, work);
+      return await attempt(db);
     } catch (error) {
       if (!isClosedConnection(error)) throw error;
       // The connection was closed under us: open a new one, once.
@@ -197,7 +234,7 @@ export function indexedDbBackend(
         return inMemory(fallback);
       }
       try {
-        return await transact<T>(reopened, store, mode, work);
+        return await attempt(reopened);
       } catch (retryError) {
         // Any other failure (a full quota, an abort) is this one request's,
         // reported as before; only a connection closed again gives up on it.
@@ -211,33 +248,51 @@ export function indexedDbBackend(
   return {
     get: <T extends CacheRow>(store: CacheStoreName, key: string) =>
       run<T | undefined>(
-        store,
-        "readonly",
-        (objects) => objects.get(key),
+        (db) => transact(db, store, "readonly", (objects) => objects.get(key)),
         (memory) => memory.get<T>(store, key),
       ),
     getAll: <T extends CacheRow>(store: CacheStoreName) =>
       run<T[]>(
-        store,
-        "readonly",
-        (objects) => objects.getAll(),
+        (db) => transact(db, store, "readonly", (objects) => objects.getAll()),
         (memory) => memory.getAll<T>(store),
       ),
     put: async <T extends CacheRow>(store: CacheStoreName, row: T) => {
-      await run(
-        store,
-        "readwrite",
-        (objects) => objects.put(row),
+      await run<unknown>(
+        (db) => transact(db, store, "readwrite", (objects) => objects.put(row)),
         (memory) => memory.put(store, row),
       );
     },
     delete: async (store, key) => {
-      await run(
-        store,
-        "readwrite",
-        (objects) => objects.delete(key),
+      await run<unknown>(
+        (db) => transact(db, store, "readwrite", (objects) => objects.delete(key)),
         (memory) => memory.delete(store, key),
       );
     },
+    putWhile: (guard, writes) =>
+      run(
+        async (db) => {
+          let wrote = false;
+          await transactAll(db, (objects) => {
+            const current = objects(guard.store).get(guard.key);
+            current.onsuccess = () => {
+              const row = current.result as GenerationRow | undefined;
+              if ((row?.id ?? null) !== guard.id) return;
+              for (const write of writes) objects(write.store).put(write.row);
+              wrote = true;
+            };
+          });
+          return wrote;
+        },
+        (memory) => memory.putWhile(guard, writes),
+      ),
+    reset: (store, row) =>
+      run(
+        (db) =>
+          transactAll(db, (objects) => {
+            for (const each of stores) objects(each).clear();
+            objects(store).put(row);
+          }),
+        (memory) => memory.reset(store, row),
+      ),
   };
 }

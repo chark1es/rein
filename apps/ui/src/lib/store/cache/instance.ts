@@ -24,6 +24,40 @@ let epoch = 0;
 /** How often one target, and one saved host, was forgotten. */
 const targetEpochs = new Map<string, number>();
 const hostEpochs = new Map<string, number>();
+/**
+ * Names the last sign-out on this device, for every tab of it. A tab that
+ * finds another one than it knew was left open across a sign-out made in
+ * another tab: it saves nothing more until it is loaded again, or signs out
+ * itself.
+ */
+const FORGOTTEN_KEY = "rein.saved.forgotten";
+
+function forgottenMark(): string | null {
+  try {
+    return typeof window === "undefined" ? null : window.localStorage.getItem(FORGOTTEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+let knownMark = forgottenMark();
+
+function markForgotten(): void {
+  const mark = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  try {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(FORGOTTEN_KEY, mark);
+    knownMark = mark;
+  } catch {
+    // A locked-down webview has no other tab to tell.
+  }
+}
+
+function forgottenElsewhere(): boolean {
+  const mark = forgottenMark();
+  return mark !== null && mark !== knownMark;
+}
+
 /** The saved host each target's connection last reached. */
 const reached = new Map<string, string>();
 
@@ -147,9 +181,11 @@ async function forgetImagesOf(hostKey: string): Promise<void> {
 /**
  * Changes whenever what `scope` names is forgotten: with everything, by its
  * target or by its host. The counters only grow, so their sum is the same only
- * while none of them moved.
+ * while none of them moved. After a sign-out in another tab it is NaN, which
+ * equals nothing: no save of this tab passes its check again.
  */
 export function savedThreadsEpoch({ target, hostKey }: SaveScope = {}): number {
+  if (forgottenElsewhere()) return Number.NaN;
   return (
     epoch +
     (target ? (targetEpochs.get(target) ?? 0) : 0) +
@@ -163,6 +199,7 @@ export function savedThreadsEpoch({ target, hostKey }: SaveScope = {}): number {
  */
 export async function forgetSavedThreads(): Promise<void> {
   epoch += 1;
+  markForgotten();
   // Both start now, whoever waits for this; the images not only through hosts
   // still saved.
   const images = savedImages()
