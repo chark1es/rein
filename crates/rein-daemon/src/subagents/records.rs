@@ -117,11 +117,12 @@ impl Records {
         self.all.get_mut(id)
     }
 
-    pub(super) fn insert(&mut self, id: String, record: Record) {
-        self.remove(&id);
+    pub(super) fn insert(&mut self, id: String, record: Record) -> Option<Record> {
+        let previous = self.remove(&id);
         self.mark_dirty(&id);
         self.changed.insert(id.clone());
         self.all.insert(id, record);
+        previous
     }
 
     pub(super) fn remove(&mut self, id: &str) -> Option<Record> {
