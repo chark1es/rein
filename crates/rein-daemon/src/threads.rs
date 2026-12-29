@@ -18937,39 +18937,25 @@ impl ThreadManager {
         before_seq: Option<u64>,
         limit: Option<u32>,
     ) -> Result<crate::thread_search::SearchPage, crate::journal::JournalError> {
-        // Parent and side-chat links are immutable. Only matching rows need
-        // their live visibility checked, and search never needs a summary.
-        let visible = self
-            .inner
-            .threads
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, handle)| handle.membership.owner.is_none())
-            .map(|(id, _)| ThreadId::new(id.clone()))
-            .collect();
-        let mut page = crate::thread_search::search(
+        crate::thread_search::search_matching(
             self.inner.journal.as_ref(),
-            &visible,
+            |id| async move {
+                let Ok(handle) = self.inner.handle(&id).await else {
+                    return false;
+                };
+                if handle.membership.owner.is_some() {
+                    return false;
+                }
+                let record = handle.read().await;
+                !record.closed
+                    && record.meta.parent_thread_id.is_none()
+                    && record.meta.side_chat_of.is_none()
+            },
             query,
             before_seq,
             limit,
         )
-        .await?;
-        let mut hits = Vec::with_capacity(page.hits.len());
-        for hit in page.hits {
-            if let Ok(handle) = self.inner.handle(&hit.thread_id).await {
-                let record = handle.read().await;
-                if !record.closed
-                    && record.meta.parent_thread_id.is_none()
-                    && record.meta.side_chat_of.is_none()
-                {
-                    hits.push(hit);
-                }
-            }
-        }
-        page.hits = hits;
-        Ok(page)
+        .await
     }
 
     /// Lists thread projections with the protocol filter applied.
@@ -19026,7 +19012,7 @@ impl ThreadManager {
                     !groups::in_project(
                         folder,
                         &meta.workspace_path,
-                        meta.project_path().as_deref(),
+                        meta.project_path_ref(),
                         meta.worktree_identity
                             .as_ref()
                             .map(|id| id.common_dir.as_str()),
@@ -21859,7 +21845,17 @@ impl Inner {
     ) -> Result<Vec<HistoryMessage>, ManagerError> {
         let events = self
             .journal
-            .read_wire_since(thread_id, 0)
+            .read_wire_of_types(
+                thread_id,
+                &[
+                    // Exactly the inputs to history_turn and TurnCuts::apply.
+                    "turn_started",
+                    "message_delta",
+                    "item_completed",
+                    "tool_call",
+                    "thread_rewound",
+                ],
+            )
             .await
             .map_err(|error| {
                 ManagerError::Internal(format!(
@@ -21880,6 +21876,15 @@ impl Inner {
             })?
             .into_iter()
             .collect();
+        Ok(self.fold_history(events, &pending, self.now()))
+    }
+
+    fn fold_history(
+        &self,
+        events: Vec<WireEvent>,
+        pending: &HashSet<String>,
+        fallback: DateTime<Utc>,
+    ) -> Vec<HistoryMessage> {
         // The turns a rewind removed, found before any row is kept: a late
         // delta, completion or tool row of one must not put back text the
         // person edited away (search and run history leave them out too).
@@ -21892,7 +21897,6 @@ impl Inner {
             cuts.apply(&wire.event);
         }
         let removed = cuts.into_removed();
-        let fallback = self.now();
         // A message is grouped by the turn that delivered it, and turns are
         // ordered by when they were first seen. A message queued while another
         // turn runs is journaled under its own turn id before the running
@@ -21995,7 +21999,7 @@ impl Inner {
         // A stable sort keeps arrival order inside one turn, so a queued
         // prompt never jumps ahead of the reply it queued behind.
         entries.sort_by_key(|(rank, _)| *rank);
-        Ok(entries.into_iter().map(|(_, message)| message).collect())
+        entries.into_iter().map(|(_, message)| message).collect()
     }
 
     /// The suggestion gate a session of this thread starts with (ADR-143),
@@ -61491,6 +61495,14 @@ mod tests {
             // The kept turn still finishes the reply it was streaming.
             delta(&a, "reply_a", "to A"),
             message(&a, "reply_a", MessageRole::Assistant, "reply to A"),
+            Event::TurnCompleted {
+                thread_id: thread_id.clone(),
+                turn_id: a.clone(),
+                status: TurnStatus::Completed,
+                usage: Usage::default(),
+                changes: None,
+                goal_continues: false,
+            },
             started(&c),
             message(&c, "item_c", MessageRole::User, "B, edited"),
         ];
@@ -61505,6 +61517,28 @@ mod tests {
             .journaled_history(&thread_id)
             .await
             .expect("read the history");
+        let all = manager
+            .inner
+            .journal
+            .read_wire_since(&thread_id, 0)
+            .await
+            .unwrap();
+        let full = manager
+            .inner
+            .fold_history(all, &HashSet::new(), manager.now());
+        let entries = |rows: &[HistoryMessage]| {
+            rows.iter()
+                .map(|entry| {
+                    (
+                        entry.turn_id.clone(),
+                        entry.item_id.clone(),
+                        entry.message.role,
+                        entry.message.text.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(entries(&history), entries(&full));
         let texts: Vec<&str> = history
             .iter()
             .map(|entry| entry.message.text.as_str())

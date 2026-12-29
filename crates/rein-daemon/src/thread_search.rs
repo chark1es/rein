@@ -233,6 +233,25 @@ pub async fn search(
     before_seq: Option<u64>,
     limit: Option<u32>,
 ) -> Result<SearchPage, JournalError> {
+    search_matching(
+        journal,
+        |id| std::future::ready(visible.contains(&id)),
+        raw_query,
+        before_seq,
+        limit,
+    )
+    .await
+}
+
+/// Check access only for a matching message or link. Hidden rows still
+/// advance the global cursor and count towards the same scan limit.
+pub(crate) async fn search_matching<F: Future<Output = bool>>(
+    journal: &dyn Journal,
+    visible: impl Fn(ThreadId) -> F,
+    raw_query: &str,
+    before_seq: Option<u64>,
+    limit: Option<u32>,
+) -> Result<SearchPage, JournalError> {
     let query = SearchQuery::parse(raw_query);
     let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
     let mut page = SearchPage::default();
@@ -244,7 +263,10 @@ pub async fn search(
     if before_seq.is_none() {
         let mut by_thread: HashMap<ThreadId, PrLinkRecord> = HashMap::new();
         for link in journal.all_pr_links().await? {
-            if visible.contains(&link.thread_id) && pr_matches(&link, &query) {
+            if pr_matches(&link, &query)
+                && !by_thread.contains_key(&link.thread_id)
+                && visible(link.thread_id.clone()).await
+            {
                 by_thread.entry(link.thread_id.clone()).or_insert(link);
             }
         }
@@ -285,9 +307,9 @@ pub async fn search(
         for message in batch {
             cursor = Some(message.seq);
             if message.role == MessageRole::System
-                || !visible.contains(&message.thread_id)
                 || seen.contains(&message.thread_id)
                 || !query.matches(&message.text)
+                || !visible(message.thread_id.clone()).await
             {
                 continue;
             }
