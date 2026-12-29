@@ -272,6 +272,10 @@ impl BackgroundTracker {
         changed.then(|| self.snapshot())
     }
 
+    pub(super) fn knows_task(&self, id: &str) -> bool {
+        self.tasks.contains_key(id) || self.workflows.contains_key(id)
+    }
+
     /// The workflows this process reported, ended ones included.
     pub(crate) fn workflows(&self) -> &BTreeMap<String, NativeWorkflow> {
         &self.workflows

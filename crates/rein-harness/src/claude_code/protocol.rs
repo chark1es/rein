@@ -264,6 +264,8 @@ pub fn parse_control_response(line: &str) -> Option<ControlReply> {
 /// touched paths, the last [`TurnReport`]) is available through the getters.
 #[derive(Debug)]
 pub struct ClaudeStreamParser {
+    /// Claude orders run ids within one task in a session.
+    task_runs: HashMap<String, String>,
     session_id: Option<String>,
     model: Option<String>,
     tools: Vec<String>,
@@ -509,6 +511,7 @@ impl ClaudeStreamParser {
     pub fn new() -> Self {
         Self {
             steer_echo: None,
+            task_runs: HashMap::new(),
             session_id: None,
             model: None,
             tools: Vec::new(),
@@ -711,6 +714,39 @@ impl ClaudeStreamParser {
             return Vec::new();
         };
         let line = decoded.as_ref();
+        // The roster and subagent card consume the same frame. Reject a
+        // previous run before either can drop a live task or its approvals.
+        let mut prune_runs = false;
+        if let Frame::System(system) = &frame {
+            match system.subtype.as_str() {
+                "task_started" | "task_progress" | "task_updated" | "task_notification" => {
+                    if let (Some(session), Some(own)) = (&system.session_id, &self.session_id)
+                        && session != own
+                    {
+                        return Vec::new();
+                    }
+                    if let Some(id) = system.task_id.as_ref().and_then(Value::as_str)
+                        && let Some(run) = system
+                            .run_id
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            .filter(|run| !run.is_empty())
+                    {
+                        if self
+                            .task_runs
+                            .get(id)
+                            .is_some_and(|known| run < known.as_str())
+                        {
+                            return Vec::new();
+                        }
+                        self.task_runs.insert(id.to_owned(), run.to_owned());
+                    }
+                    prune_runs = true;
+                }
+                "background_tasks_changed" => prune_runs = true,
+                _ => {}
+            }
+        }
 
         // Root output with no turn open is a turn Claude started by itself
         // (a finished background task, a Monitor line, a due wake-up). It is
@@ -797,6 +833,10 @@ impl ClaudeStreamParser {
         }
         events.extend(self.background.observe_line(line));
         events.extend(self.subagents.observe_line(line, Utc::now()));
+        if prune_runs {
+            self.task_runs
+                .retain(|id, _| self.background.knows_task(id) || self.subagents.knows(id));
+        }
         events
     }
 
@@ -929,6 +969,9 @@ impl ClaudeStreamParser {
 
     fn on_system(&mut self, frame: SystemFrame) -> Vec<HarnessEvent> {
         if let Some(session_id) = frame.session_id {
+            if frame.subtype == "init" && self.session_id.as_ref() != Some(&session_id) {
+                self.task_runs.clear();
+            }
             self.subagents.set_session(&session_id);
             self.session_id = Some(session_id);
         }
@@ -2392,6 +2435,10 @@ struct PromptSuggestionFrame {
 
 #[derive(Debug, Default, Deserialize)]
 struct SystemFrame {
+    #[serde(default)]
+    task_id: Option<Value>,
+    #[serde(default)]
+    run_id: Option<Value>,
     #[serde(default)]
     subtype: String,
     #[serde(default)]

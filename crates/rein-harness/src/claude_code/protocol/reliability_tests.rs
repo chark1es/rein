@@ -959,3 +959,37 @@ fn a_result_ends_an_open_reasoning_hold_and_says_so() {
         "{done:?}"
     );
 }
+
+#[test]
+fn late_task_frames_leave_both_the_resumed_card_and_roster_running() {
+    let mut parser = ClaudeStreamParser::new();
+    let task = |kind: &str, run: &str| {
+        serde_json::json!({
+            "type":"system","subtype":kind,"task_id":"t","run_id":run,
+            "task_type":"local_agent","is_backgrounded":true,"description":run,
+            "status":"completed","patch":{"status":"completed"},"summary":run
+        })
+        .to_string()
+    };
+    parser.push_line(r#"{"type":"system","subtype":"init","session_id":"one"}"#);
+    parser.push_line(&task("task_started", "01"));
+    parser.push_line(&task("task_notification", "01"));
+    parser.push_line(&task("task_started", "02"));
+    parser.push_line(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t","run_id":"99","task_type":"local_agent"}]}"#);
+    for kind in [
+        "task_started",
+        "task_progress",
+        "task_updated",
+        "task_notification",
+    ] {
+        assert!(parser.push_line(&task(kind, "01")).is_empty(), "{kind}");
+    }
+    let events = parser.push_line(&task("task_notification", "02"));
+    assert!(events.iter().any(
+        |event| matches!(event, HarnessEvent::BackgroundWork { tasks, .. } if tasks.is_empty())
+    ));
+    assert!(events.iter().any(|event| matches!(event, HarnessEvent::NativeSubagent { subagent } if subagent.summary.as_deref() == Some("02"))));
+    parser.push_line(r#"{"type":"system","subtype":"init","session_id":"two"}"#);
+    assert!(!parser.push_line(&task("task_started", "01")).is_empty());
+    assert!(!parser.push_line(r#"{"type":"system","subtype":"task_notification","task_id":"t","status":"completed"}"#).is_empty());
+}
