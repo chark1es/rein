@@ -53,8 +53,9 @@ import {
 } from "@/features/harnesses/harnessStore";
 import { SidebarHarnessPill } from "@/features/harnesses/SidebarHarnessPill";
 import { SidebarLoadGate } from "@/features/hostLoad/LoadGate";
+import { usePendingMcpApprovals } from "@/features/mcp/approvals";
 import { serverStatus } from "@/features/mcp/status";
-import { loadMcpServers, pendingMcpApprovals, useMcp } from "@/features/mcp/store";
+import { loadMcpServers, useMcp } from "@/features/mcp/store";
 import { useMemory } from "@/features/memory/store";
 import {
   ProjectActions,
@@ -127,6 +128,7 @@ import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
 import { groupOf } from "@/lib/threadGroups";
 import { cn } from "@/lib/utils";
 import { hostStatus } from "./hostStatus";
+import { McpApprovalsAway } from "./McpApprovalNotice";
 import { useSidebarOfflineNotice } from "./useConnectionProblem";
 
 const SKELETON_WIDTHS: Array<[string, string]> = [
@@ -626,71 +628,74 @@ function SidebarFooter({
   const hostLine = hostStatus({ loading, offline, rows, noComputer });
 
   return (
-    <div className="q-side-ft">
-      <Menu open={popoverOpen} onOpenChange={setPopoverOpen}>
-        <Tip label={t("footer.hostsButton")}>
-          <MenuTrigger className={cn("q-hostbtn", popoverOpen && "on")}>
-            {hostLine.icon === "orb" ? (
-              <AgentGlyph
-                glyph={{
-                  kind: "orb",
-                  state: "breathing",
-                  speed: 0.35,
-                  label: t("footer.connecting"),
-                }}
-                size={14}
-              />
-            ) : hostLine.icon === "off" ? (
-              <span className="q-faint" style={{ display: "inline-flex" }}>
-                <WifiOffIcon className="q-icon s14" aria-hidden />
-              </span>
-            ) : (
-              <span className="q-dot on" />
-            )}
-            <span>{hostLine.text}</span>
-            <ChevronDownIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
-          </MenuTrigger>
-        </Tip>
-        <HostsMenuContent
-          rows={rows}
-          connection={connection}
-          onClose={() => setPopoverOpen(false)}
-          onRename={setRenaming}
-        />
-      </Menu>
-      <RenameComputerDialog target={renaming} onClose={() => setRenaming(null)} />
-      {DESTINATIONS.map((item) => (
-        <Tip
-          key={item.key}
-          label={t(`footer.${item.key}`)}
-          {...(item.command ? { command: item.command } : {})}
-        >
-          <button
-            type="button"
-            className={cn("q-ibtn q-side-dest", destination === item.key && "on")}
-            aria-current={destination === item.key ? "page" : undefined}
-            aria-label={t(`footer.${item.key}`)}
-            {...DESTINATION_CODE[item.key]}
-            onClick={() =>
-              navigate({
-                kind: "placeholder",
-                surface:
-                  item.key === "pr"
-                    ? "pulls"
-                    : item.key === "issues"
-                      ? "issues"
-                      : item.key === "usage"
-                        ? "usage"
-                        : "settings",
-                path: item.path,
-              })
-            }
+    <>
+      <McpApprovalsAway />
+      <div className="q-side-ft">
+        <Menu open={popoverOpen} onOpenChange={setPopoverOpen}>
+          <Tip label={t("footer.hostsButton")}>
+            <MenuTrigger className={cn("q-hostbtn", popoverOpen && "on")}>
+              {hostLine.icon === "orb" ? (
+                <AgentGlyph
+                  glyph={{
+                    kind: "orb",
+                    state: "breathing",
+                    speed: 0.35,
+                    label: t("footer.connecting"),
+                  }}
+                  size={14}
+                />
+              ) : hostLine.icon === "off" ? (
+                <span className="q-faint" style={{ display: "inline-flex" }}>
+                  <WifiOffIcon className="q-icon s14" aria-hidden />
+                </span>
+              ) : (
+                <span className="q-dot on" />
+              )}
+              <span>{hostLine.text}</span>
+              <ChevronDownIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
+            </MenuTrigger>
+          </Tip>
+          <HostsMenuContent
+            rows={rows}
+            connection={connection}
+            onClose={() => setPopoverOpen(false)}
+            onRename={setRenaming}
+          />
+        </Menu>
+        <RenameComputerDialog target={renaming} onClose={() => setRenaming(null)} />
+        {DESTINATIONS.map((item) => (
+          <Tip
+            key={item.key}
+            label={t(`footer.${item.key}`)}
+            {...(item.command ? { command: item.command } : {})}
           >
-            <item.icon className="q-icon" strokeWidth={1.5} aria-hidden />
-          </button>
-        </Tip>
-      ))}
-    </div>
+            <button
+              type="button"
+              className={cn("q-ibtn q-side-dest", destination === item.key && "on")}
+              aria-current={destination === item.key ? "page" : undefined}
+              aria-label={t(`footer.${item.key}`)}
+              {...DESTINATION_CODE[item.key]}
+              onClick={() =>
+                navigate({
+                  kind: "placeholder",
+                  surface:
+                    item.key === "pr"
+                      ? "pulls"
+                      : item.key === "issues"
+                        ? "issues"
+                        : item.key === "usage"
+                          ? "usage"
+                          : "settings",
+                  path: item.path,
+                })
+              }
+            >
+              <item.icon className="q-icon" strokeWidth={1.5} aria-hidden />
+            </button>
+          </Tip>
+        ))}
+      </div>
+    </>
   );
 }
 
@@ -742,13 +747,13 @@ function OfflineNotice({
 function useNeedsYouCount(): number {
   // Every connected computer's threads (ADR-115).
   const threads = useInboxInput().threads;
-  const approvals = useMcp((state) => state.approvals);
+  const approvals = usePendingMcpApprovals().length;
   const now = useInboxNow(Object.values(threads));
   return useMemo(
     () =>
       Object.values(threads).filter(
         (thread) => !isSnoozed(thread, now) && needsAttention(thread, now),
-      ).length + pendingMcpApprovals(approvals).length,
+      ).length + approvals,
     [threads, approvals, now],
   );
 }

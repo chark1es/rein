@@ -20,7 +20,7 @@ import {
 } from "@/components/shell/lazyPanes";
 import { ModalLoadFailed, PendingModalFrame } from "@/components/shell/PendingModalFrame";
 import { closeGuestShare, useGuest } from "@/features/guest/guestStore";
-import { pendingMcpApprovals, useMcp } from "@/features/mcp/store";
+import { foldMcpApproval, useMcpApprovalCards } from "@/features/mcp/approvals";
 import {
   closePromptLink,
   usePromptLinkOffer,
@@ -516,15 +516,24 @@ function HarnessSwitchFor({ thread }: { thread: ThreadSummary }) {
 }
 
 export function McpApprovalCard() {
-  const { t } = useTranslation("common");
-  const approvals = useMcp((state) => state.approvals);
-  if (pendingMcpApprovals(approvals).length === 0) return null;
+  const { t } = useTranslation(["common", "shell"]);
+  const { shown } = useMcpApprovalCards();
+  if (shown.length === 0) return null;
   return (
     <PaneLoadBoundary
       retry={mcpApprovalCard.retry}
       failed={(retry, retrying) => (
         <section className="q-ask q-ask-app" role="alert">
           <span className="text-xs text-muted-foreground">{t("paneLoadFailed.title")}</span>
+          <button
+            type="button"
+            className="q-btn ghost sm"
+            onClick={() => {
+              for (const approval of shown) foldMcpApproval(approval.approval_id);
+            }}
+          >
+            {t("shell:mcp.later")}
+          </button>
           <button type="button" className="q-btn primary sm" onClick={retry} disabled={retrying}>
             {t("retry")}
           </button>

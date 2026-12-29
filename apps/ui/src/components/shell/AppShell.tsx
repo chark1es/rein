@@ -43,6 +43,7 @@ import {
   UsagePage,
   WelcomePage,
 } from "@/components/shell/lazyPanes";
+import { McpApprovalAnnouncer, McpApprovalsAway } from "@/components/shell/McpApprovalNotice";
 import { OfflineBanner } from "@/components/shell/OfflineBanner";
 import { PhoneConnectionStatus } from "@/components/shell/PhoneConnectionStatus";
 import { PhoneNav } from "@/components/shell/PhoneNav";
@@ -216,6 +217,7 @@ export function AppShell() {
       <AddProjectRegion />
       <PromptLinkReview />
       <QuitQuestion />
+      <McpApprovalAnnouncer />
       <Toaster />
     </>
   );
@@ -403,6 +405,7 @@ function ShellLayout() {
             routeKey,
             <div className="q-notice-float">
               {guard("mcp-approval", routeKey, <McpApprovalCard />)}
+              <McpApprovalsAway className="q-notice-card" />
               <WslFallbackNotice />
             </div>,
           )}
@@ -543,7 +546,11 @@ function ShellLayout() {
               {guard(
                 "notices",
                 routeKey,
-                <NoticeFloat routeKey={routeKey} beside={surface ? "surface" : "threads"} />,
+                <NoticeFloat
+                  routeKey={routeKey}
+                  beside={surface ? "surface" : "threads"}
+                  sidebar={!dedicated}
+                />,
               )}
               <RegionBoundary region="main" resetKey={routeKey} className="q-main">
                 {main}
@@ -570,10 +577,20 @@ function ShellLayout() {
  * card is a direct child: the native browser page hides under the ones that
  * meet it (`noticeOverPage`).
  */
-function NoticeFloat({ routeKey, beside }: { routeKey: string; beside: "surface" | "threads" }) {
+function NoticeFloat({
+  routeKey,
+  beside,
+  sidebar,
+}: {
+  routeKey: string;
+  beside: "surface" | "threads";
+  /** The window has a sidebar, open or not: requests put away are listed there. */
+  sidebar: boolean;
+}) {
   return (
     <div className="q-notice-float">
       {guard("mcp-approval", routeKey, <McpApprovalCard />)}
+      {sidebar ? null : <McpApprovalsAway className="q-notice-card" />}
       {guard("connection", routeKey, <OfflineBanner beside={beside} />)}
       <NewDeviceNotice />
       <WslFallbackNotice />
