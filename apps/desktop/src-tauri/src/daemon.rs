@@ -320,6 +320,11 @@ impl LoginEnv {
             );
         }
     }
+
+    /// Take the latest answer without holding the launch gate for the shell.
+    fn current(&self) -> Vec<(String, String)> {
+        self.vars.wait(Duration::ZERO).unwrap_or_default()
+    }
 }
 
 /// What this child actually inherited. The shell may have finished refreshing
@@ -1421,10 +1426,7 @@ async fn launch_local(app: &AppHandle) -> Option<Launch> {
                     .is_some_and(|sidecar| !sidecar.has_exited())
             },
             // A refresh may have arrived while this caller waited at the gate.
-            || {
-                let vars = state.login_env.vars.wait(Duration::ZERO).unwrap_or_default();
-                spawn_local(&handle, vars)
-            },
+            || spawn_local(&handle, state.login_env.current()),
             |spawned, settle| settle_local(&state, spawned, settle),
         )
     })
@@ -2103,10 +2105,14 @@ mod tests {
             assert!(!child.needs_restart(&login, true));
         }
 
-        // The refresh beat the launch itself. No second start is needed.
-        *lock(&login.refresh) = Some(fresh.clone());
+        // A queued launch waited for the old answer. It must still take the
+        // new one if the refresh beat it to the gate. No restart follows.
+        login.vars.finish(old);
+        login.wait(Duration::ZERO);
+        login.vars.finish(fresh.clone());
+        *lock(&login.refresh) = Some(fresh);
         let mut child = SidecarEnv {
-            received: fresh,
+            received: login.current(),
             ready: false,
         };
         assert!(!child.needs_restart(&login, true));
