@@ -2,7 +2,7 @@ import { useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
   DialogBody,
@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import type { ForgeIssueCapabilities, ForgeRepoRef, JiraIssueType } from "@/gen";
 import { formatList } from "@/lib/i18n";
 import { getClient, pushToast } from "@/lib/store/appStore";
@@ -229,13 +230,15 @@ export function NewIssueDialog({
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             {t("common:cancel")}
           </Button>
-          <Button
+          <ActButton
+            className={buttonVariants()}
+            busy={busy}
             disabled={!ready}
             aria-describedby={error ? errorId : undefined}
             onClick={() => void submit()}
           >
-            {busy ? t("create.submitting") : t("create.submit")}
-          </Button>
+            <SwapLabel on={busy ? 1 : 0} labels={[t("create.submit"), t("create.submitting")]} />
+          </ActButton>
         </DialogFooter>
       </DialogContent>
     </Dialog>
