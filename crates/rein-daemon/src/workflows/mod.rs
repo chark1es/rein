@@ -831,12 +831,7 @@ impl WorkflowService {
         let limit = limit
             .unwrap_or(50)
             .clamp(1, rein_protocol::WORKFLOW_RUNS_PAGE_MAX);
-        let rows = self.inner.store.find_runs(filter, limit).await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            out.push(self.summary(row).await?);
-        }
-        Ok(out)
+        Ok(self.inner.store.find_runs(filter, limit).await?)
     }
 
     async fn known_run(&self, run_id: &WorkflowRunId) -> Result<RunRow> {
@@ -887,19 +882,7 @@ impl WorkflowService {
 
     /// Every open question, oldest first.
     pub async fn asks(&self) -> Result<Vec<WorkflowAsk>> {
-        let mut asks = Vec::new();
-        for run in self.inner.store.active_runs().await? {
-            if run.status != WorkflowRunStatus::Waiting {
-                continue;
-            }
-            if let Some(step) = self.inner.store.step(&run.run_id, run.step_index).await?
-                && let Some(ask) = Self::ask_of(&run, &step)
-            {
-                asks.push(ask);
-            }
-        }
-        asks.sort_by_key(|ask| ask.asked_at);
-        Ok(asks)
+        Ok(self.inner.store.asks().await?)
     }
 
     // ------------------------------------------------------------------
