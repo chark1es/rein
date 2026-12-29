@@ -409,7 +409,7 @@ impl ThreadManager {
     ) -> Result<bool, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         // Subscribed before the first look, so an end in between is seen.
-        let mut events = self.subscribe();
+        let mut events = self.subscribe_shared();
         loop {
             {
                 let record = handle.lock().await;

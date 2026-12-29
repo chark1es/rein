@@ -90,7 +90,7 @@ impl PeerSubagents {
         let manager = self.manager.clone();
         let watched: Arc<Mutex<Watched>> = Arc::default();
         let mut views = manager.subscribe();
-        let mut threads = manager.inner.threads.subscribe();
+        let mut threads = manager.inner.threads.subscribe_shared();
         let permits = Arc::new(tokio::sync::Semaphore::new(SESSION_CONCURRENCY));
         // The line this computer asks the parent's over, for as long as this
         // session lasts and has a path (ADR-157).

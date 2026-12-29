@@ -2110,7 +2110,7 @@ impl AgentToolsProvider {
         let input = SecretCardInput::parse(arguments)?;
         // Subscribed before the card exists, so a turn that ends while it
         // opens is not missed.
-        let mut events = self.manager.subscribe();
+        let mut events = self.manager.subscribe_shared();
         let created_at = Utc::now();
         let request = rein_protocol::SecretRequest {
             request_id: format!("sr_{:032x}", rand::random::<u128>()),

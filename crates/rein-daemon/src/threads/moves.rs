@@ -217,7 +217,7 @@ impl ThreadManager {
         id: &ThreadId,
         attempt: &str,
     ) -> Result<bool, ManagerError> {
-        let mut events = self.subscribe();
+        let mut events = self.subscribe_shared();
         let handle = self.inner.handle(id).await?;
         loop {
             {

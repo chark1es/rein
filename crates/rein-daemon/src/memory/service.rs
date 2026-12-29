@@ -560,7 +560,7 @@ impl MemoryService {
     /// Starts retention, the turn reader, and warms every known workspace.
     pub fn start(self: &Arc<Self>) {
         let reader = tokio::spawn(
-            Arc::clone(&self.reader).run(self.manager.subscribe(), self.store.clone()),
+            Arc::clone(&self.reader).run(self.manager.subscribe_shared(), self.store.clone()),
         );
         *self
             .reader_task

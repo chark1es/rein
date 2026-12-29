@@ -294,12 +294,13 @@ impl TurnReader {
     /// in `store` when their turn completes.
     pub async fn run(
         self: Arc<Self>,
-        mut events: broadcast::Receiver<WireEvent>,
+        mut events: broadcast::Receiver<impl Clone + std::borrow::Borrow<WireEvent>>,
         store: MemoryStore,
     ) {
         loop {
             match events.recv().await {
                 Ok(wire) => {
+                    let wire = wire.borrow();
                     if let Some(cited) = self.observe(&wire.thread_id, &wire.event) {
                         let _ = store.touch_used(&cited).await;
                     }
