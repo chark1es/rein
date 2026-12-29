@@ -15,6 +15,7 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { Tip } from "@/components/ui/tooltip";
 import { type HarnessStore, useHarnessStoreOf } from "@/features/harnesses/harnessStore";
 import { ModelField, type RemoteModels } from "@/features/models/ModelField";
 import { useComputerClient } from "@/features/settingsScope/perComputer";
@@ -606,16 +607,17 @@ function SeatRow({
             onChange={(model) => onChange({ ...reviewer, model })}
           />
         ) : null}
-        <button
-          type="button"
-          className="q-ibtn"
-          disabled={disabled}
-          title={t("access.council.removeSeat", { number: seat })}
-          aria-label={t("access.council.removeSeat", { number: seat })}
-          onClick={onRemove}
-        >
-          <XIcon className="q-icon" aria-hidden />
-        </button>
+        <Tip label={t("access.council.removeSeat", { number: seat })}>
+          <button
+            type="button"
+            className="q-ibtn"
+            disabled={disabled}
+            aria-label={t("access.council.removeSeat", { number: seat })}
+            onClick={onRemove}
+          >
+            <XIcon className="q-icon" aria-hidden />
+          </button>
+        </Tip>
       </div>
     </div>
   );

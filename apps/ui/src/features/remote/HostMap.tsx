@@ -1,5 +1,6 @@
 import { BusyIcon } from "@/components/common/BusyIcon";
 import { SwapLabel } from "@/components/common/SwapLabel";
+import { Tip } from "@/components/ui/tooltip";
 import "./hostMap.css";
 import {
   ChevronDownIcon,
@@ -289,15 +290,16 @@ function HostPanel({
           {node.name}
         </h3>
         {inside || (node.key === null && machineId === null) ? null : (
-          <button
-            type="button"
-            className="q-ibtn q-host-rename"
-            aria-label={t("hosts.rename.button", { name: node.name })}
-            title={t("hosts.rename.button", { name: node.name })}
-            onClick={onRename}
-          >
-            <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          </button>
+          <Tip label={t("hosts.rename.button", { name: node.name })}>
+            <button
+              type="button"
+              className="q-ibtn q-host-rename"
+              aria-label={t("hosts.rename.button", { name: node.name })}
+              onClick={onRename}
+            >
+              <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            </button>
+          </Tip>
         )}
         {switchHost ? (
           <span className="on">

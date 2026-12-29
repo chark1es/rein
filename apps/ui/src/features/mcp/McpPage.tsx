@@ -1,4 +1,5 @@
 import { SwapLabel } from "@/components/common/SwapLabel";
+import { Tip } from "@/components/ui/tooltip";
 import "@/styles/settings.css";
 import {
   CheckCircle2Icon,
@@ -308,40 +309,40 @@ function Targets({ server }: { server: McpServerView }) {
               const checked = enabledFor(server, harness, null);
               const delivery = deliveryLabel(harness);
               return (
-                <button
-                  key={harness}
-                  type="button"
-                  role="switch"
-                  aria-checked={checked}
-                  className="mcp-harness"
-                  aria-describedby={localOff ? offNote : undefined}
-                  aria-label={t(checked ? "mcp.where.turnOff" : "mcp.where.turnOn", {
-                    name: server.name,
-                    harness: harnessName(harness),
-                    host: hosts[local]?.name ?? local,
-                  })}
-                  title={delivery}
-                  disabled={
-                    server.status === "waiting" || pending[`${server.name}:toggle:${harness}`]
-                  }
-                  onClick={() => void setMcpEnabled(server.name, { harness }, !checked)}
-                >
-                  <span className="flex flex-wrap items-center gap-x-1.5">
-                    <EntityAvatar
-                      seed={harnessSeed(local, harness)}
-                      kind="harness"
-                      label={harnessName(harness)}
-                      size={14}
-                    />
-                    {harnessName(harness)}
-                    {checked ? (
-                      <CheckIcon className="q-icon s14 ms-auto" aria-hidden />
-                    ) : (
-                      <span className="q-faint ms-auto">{t("common:off")}</span>
-                    )}
-                  </span>
-                  <span className="q-faint">{delivery}</span>
-                </button>
+                <Tip key={harness} label={delivery} type="description">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={checked}
+                    className="mcp-harness"
+                    aria-describedby={localOff ? offNote : undefined}
+                    aria-label={t(checked ? "mcp.where.turnOff" : "mcp.where.turnOn", {
+                      name: server.name,
+                      harness: harnessName(harness),
+                      host: hosts[local]?.name ?? local,
+                    })}
+                    disabled={
+                      server.status === "waiting" || pending[`${server.name}:toggle:${harness}`]
+                    }
+                    onClick={() => void setMcpEnabled(server.name, { harness }, !checked)}
+                  >
+                    <span className="flex flex-wrap items-center gap-x-1.5">
+                      <EntityAvatar
+                        seed={harnessSeed(local, harness)}
+                        kind="harness"
+                        label={harnessName(harness)}
+                        size={14}
+                      />
+                      {harnessName(harness)}
+                      {checked ? (
+                        <CheckIcon className="q-icon s14 ms-auto" aria-hidden />
+                      ) : (
+                        <span className="q-faint ms-auto">{t("common:off")}</span>
+                      )}
+                    </span>
+                    <span className="q-faint">{delivery}</span>
+                  </button>
+                </Tip>
               );
             })}
           </div>

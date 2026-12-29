@@ -28,6 +28,7 @@ import { i18n } from "@/lib/i18n";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { sshAvailable } from "@/lib/platform/sshShell";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { connectedMachines, getClient, navigate, pushToast, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { visibleInterval } from "@/lib/visibleInterval";
@@ -481,6 +482,7 @@ export function DeviceRow({
                   ref={nameInput}
                   onChange={(event) => setDraft(event.target.value)}
                   onKeyDown={(event) => {
+                    if (isImeKey(event)) return;
                     if (event.key === "Enter") {
                       event.preventDefault();
                       save();

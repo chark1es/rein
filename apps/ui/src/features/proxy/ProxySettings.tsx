@@ -28,6 +28,7 @@ import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { Tip } from "@/components/ui/tooltip";
 import { storeGeneration } from "@/features/settingsScope/perComputer";
 import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import {
@@ -1347,26 +1348,30 @@ function ProfileDetail({ profile }: { profile: ProxyProfile }) {
                   ? t("proxy.models.fromAliases", { count: models.length })
                   : t("proxy.models.fromResponses", { count: models.length })}
             </span>
-            <button
-              type="button"
-              className="q-btn ghost"
-              disabled={catalogLoading}
-              onClick={() =>
-                void proxy.loadProxyModels(profile.id, {
-                  refresh: true,
-                  ...(shownKey ? { accessKey: shownKey } : {}),
-                })
-              }
-              title={t("proxy.models.refreshTitle", { profile: profile.name })}
-              aria-label={t("proxy.models.refreshAria")}
+            <Tip
+              label={t("proxy.models.refreshTitle", { profile: profile.name })}
+              type="description"
             >
-              <RefreshCwIcon
-                className={cn("q-icon s14", catalogLoading && "q-spin")}
-                strokeWidth={1.5}
-                aria-hidden
-              />
-              {t("common:refresh")}
-            </button>
+              <button
+                type="button"
+                className="q-btn ghost"
+                disabled={catalogLoading}
+                onClick={() =>
+                  void proxy.loadProxyModels(profile.id, {
+                    refresh: true,
+                    ...(shownKey ? { accessKey: shownKey } : {}),
+                  })
+                }
+                aria-label={t("proxy.models.refreshAria")}
+              >
+                <RefreshCwIcon
+                  className={cn("q-icon s14", catalogLoading && "q-spin")}
+                  strokeWidth={1.5}
+                  aria-hidden
+                />
+                {t("common:refresh")}
+              </button>
+            </Tip>
           </div>
         </div>
         <ModelTable models={models} loading={catalogLoading} />

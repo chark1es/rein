@@ -50,6 +50,7 @@ import { loadForgeContext } from "@/features/git-actions/useGitRepoState";
 import type { ForgeRepoRef, GitThreadStatus, ThreadSummary } from "@/gen";
 import { dropEmptyFields, useFormDraft } from "@/hooks/use-form-draft";
 import { openExternalUrl } from "@/lib/platform/openExternal";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { pushToast, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
@@ -512,7 +513,11 @@ export function GitActionsDialog({
                 aria-label={t("git.commitMessage")}
                 onChange={(event) => editCommitDraft(threadId, { message: event.target.value })}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                  if (
+                    event.key === "Enter" &&
+                    !isImeKey(event) &&
+                    (event.metaKey || event.ctrlKey)
+                  ) {
                     event.preventDefault();
                     if (!canCommit) return;
                     if (chain) runChain();

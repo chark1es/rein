@@ -30,6 +30,7 @@ import type { RuntimeMode, ThreadLifecycleSettings } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
 import { errorWords } from "@/lib/client/errors";
 import { formatList } from "@/lib/i18n";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { clientFor, getState, patchMachine, useApp } from "@/lib/store/appStore";
 import { MODE_CHOICES } from "@/lib/threadControls";
 import { setThreadGroupsOn } from "./groups";
@@ -125,7 +126,7 @@ function CountField({
         onChange={(event) => setText(event.target.value)}
         onBlur={commit}
         onKeyDown={(event) => {
-          if (event.key === "Enter") {
+          if (event.key === "Enter" && !isImeKey(event)) {
             event.preventDefault();
             commit();
           }

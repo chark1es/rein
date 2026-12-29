@@ -2,6 +2,7 @@ import { ChevronDownIcon, ChevronUpIcon, StarIcon, XIcon } from "lucide-react";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
+import { Tip } from "@/components/ui/tooltip";
 import { useAcpAgents, useHarnesses, useHarnessVersions } from "@/features/harnesses/harnessStore";
 import { useProjects } from "@/features/projects/store";
 import { hostEnabled } from "@/lib/host-switch";
@@ -59,15 +60,17 @@ function DefaultPicker({
       </div>
       <div className="ctl">
         <Popover open={open} onOpenChange={setOpen} modal="trap-focus">
-          <PopoverTrigger
-            className="q-btn secondary q-choice min-w-0 max-w-full"
-            disabled={!available || !host}
-            aria-label={`${title}: ${value}`}
-            title={value}
-          >
-            <span className="truncate">{value}</span>
-            <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden />
-          </PopoverTrigger>
+          {/* The whole name, which the button may cut. */}
+          <Tip label={value} type="description">
+            <PopoverTrigger
+              className="q-btn secondary q-choice min-w-0 max-w-full"
+              disabled={!available || !host}
+              aria-label={`${title}: ${value}`}
+            >
+              <span className="truncate">{value}</span>
+              <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden />
+            </PopoverTrigger>
+          </Tip>
           <PopoverContent
             align="end"
             className="flex w-96 flex-col overflow-hidden p-0"
@@ -90,15 +93,16 @@ function DefaultPicker({
           </PopoverContent>
         </Popover>
         {saved && (
-          <button
-            type="button"
-            className="q-ibtn shrink-0"
-            title={t("threads.resetModel", { name: title })}
-            aria-label={t("threads.resetModel", { name: title })}
-            onClick={() => setDefaultModel(host, scope, null)}
-          >
-            <XIcon className="size-4" aria-hidden />
-          </button>
+          <Tip label={t("threads.resetModel", { name: title })}>
+            <button
+              type="button"
+              className="q-ibtn shrink-0"
+              aria-label={t("threads.resetModel", { name: title })}
+              onClick={() => setDefaultModel(host, scope, null)}
+            >
+              <XIcon className="size-4" aria-hidden />
+            </button>
+          </Tip>
         )}
       </div>
     </div>

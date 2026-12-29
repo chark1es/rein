@@ -19,6 +19,7 @@ import { machineSeed } from "@/lib/entities";
 import { formatNumber } from "@/lib/i18n";
 import { goUp, leavePage } from "@/lib/platform/goBack";
 import { isHostedWeb } from "@/lib/platform/hosted";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { navigate } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
@@ -270,7 +271,12 @@ export function PairingPage() {
                 value={code}
                 onChange={(event) => setCode(maskShortCode(event.target.value))}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter" && isCompleteShortCode(code) && !claiming) {
+                  if (
+                    event.key === "Enter" &&
+                    !isImeKey(event) &&
+                    isCompleteShortCode(code) &&
+                    !claiming
+                  ) {
                     void claim();
                   }
                 }}

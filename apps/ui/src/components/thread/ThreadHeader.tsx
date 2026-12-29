@@ -54,7 +54,6 @@ import { latestForkableTurn } from "@/lib/fork";
 import { absoluteDateTime } from "@/lib/format";
 import { formatRelativeTime } from "@/lib/i18n";
 import { isSettled, isWorking } from "@/lib/inbox";
-import { useShortcutTitle } from "@/lib/keybindings";
 import { threadUrl } from "@/lib/router";
 import {
   forkThread,
@@ -109,7 +108,6 @@ export function ViewCluster({
 }) {
   "use memo";
   const { t } = useTranslation("thread");
-  const switchViewTitle = useShortcutTitle(t("header.switchView"), "view.toggle");
   const view = useApp((state) => state.ui.layout.view);
   const layout = useApp((state) => state.ui.layout);
   const viewportWidth = useViewportWidth();
@@ -127,12 +125,14 @@ export function ViewCluster({
             setView(value);
           }}
         >
-          <TabsList variant="segmented" aria-label={t("header.view")} title={switchViewTitle}>
-            <TabsTab value="thread">{t("header.thread")}</TabsTab>
-            <TabsTab value="ide" {...ideCode}>
-              IDE
-            </TabsTab>
-          </TabsList>
+          <Tip label={t("header.switchView")} command="view.toggle" type="description">
+            <TabsList variant="segmented" aria-label={t("header.view")}>
+              <TabsTab value="thread">{t("header.thread")}</TabsTab>
+              <TabsTab value="ide" {...ideCode}>
+                IDE
+              </TabsTab>
+            </TabsList>
+          </Tip>
         </Tabs>
       </span>
       {onToggleTerminal ? (

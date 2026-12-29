@@ -19,6 +19,7 @@ import { useNow } from "@/hooks/use-now";
 import { rememberNeighbours } from "@/lib/focus";
 import { i18n } from "@/lib/i18n";
 import { isHostedWeb } from "@/lib/platform/hosted";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { QrCode } from "./QrCode";
 import { remoteErrorText } from "./remoteError";
 import {
@@ -148,7 +149,7 @@ export function ConnectSignIn() {
               disabled={signingIn}
               onChange={(event) => setDraftUrl(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && draftUrl.trim()) {
+                if (event.key === "Enter" && !isImeKey(event) && draftUrl.trim()) {
                   setConnectUrl(draftUrl.trim() || DEFAULT_CONNECT_URL);
                 }
               }}

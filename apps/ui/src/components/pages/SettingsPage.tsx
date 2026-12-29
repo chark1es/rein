@@ -1089,24 +1089,28 @@ function ShortcutRow({
       </div>
       <div className="ctl">
         {customized && !recording ? (
-          <button
-            type="button"
-            className="q-btn ghost"
-            style={{ height: 24 }}
-            onClick={() => resetBinding(command.id)}
-            aria-label={
-              afterReset
-                ? t("shortcuts.resetLabel", { command: name, shortcut: chordText(afterReset) })
-                : t("shortcuts.resetLabelUnset", { command: name })
-            }
-            title={
+          <Tip
+            label={
               afterReset
                 ? t("shortcuts.resetTitle", { shortcut: chordText(afterReset) })
                 : t("shortcuts.resetTitleUnset")
             }
+            type="description"
           >
-            {t("common:reset")}
-          </button>
+            <button
+              type="button"
+              className="q-btn ghost"
+              style={{ height: 24 }}
+              onClick={() => resetBinding(command.id)}
+              aria-label={
+                afterReset
+                  ? t("shortcuts.resetLabel", { command: name, shortcut: chordText(afterReset) })
+                  : t("shortcuts.resetLabelUnset", { command: name })
+              }
+            >
+              {t("common:reset")}
+            </button>
+          </Tip>
         ) : null}
         <button
           type="button"

@@ -110,6 +110,7 @@ import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { windowCaptureOffered } from "@/lib/platform/windowCapture";
 import { isSettingsRoute } from "@/lib/router";
 import { SETTINGS_SECTIONS, type SettingsGroup, settingsPath } from "@/lib/settings";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import {
   getState,
   loadThreads,
@@ -1206,6 +1207,8 @@ function SettingsSidebar() {
             autoCorrect="off"
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
+              // The key that confirms or cancels a Japanese or Chinese word.
+              if (isImeKey(event)) return;
               if (event.key === "Escape" && query) {
                 event.preventDefault();
                 event.stopPropagation();

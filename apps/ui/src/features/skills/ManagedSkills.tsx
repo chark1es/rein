@@ -22,7 +22,7 @@ import {
 } from "@/components/ui/dialog";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { Switch } from "@/components/ui/switch";
-import { TruncatedText } from "@/components/ui/tooltip";
+import { Tip, TruncatedText } from "@/components/ui/tooltip";
 import type {
   ProtoError,
   SkillDisabledEntry,
@@ -468,16 +468,17 @@ function DisabledRow({
                 {t("skills.disabled.restore")}
               </Button>
             ) : null}
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              disabled={busy}
-              aria-label={t("skills.disabled.delete", { name: entry.name })}
-              title={t("skills.disabled.delete", { name: entry.name })}
-              onClick={() => setConfirmDelete(true)}
-            >
-              <Trash2Icon className="q-icon s14" aria-hidden />
-            </Button>
+            <Tip label={t("skills.disabled.delete", { name: entry.name })}>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                disabled={busy}
+                aria-label={t("skills.disabled.delete", { name: entry.name })}
+                onClick={() => setConfirmDelete(true)}
+              >
+                <Trash2Icon className="q-icon s14" aria-hidden />
+              </Button>
+            </Tip>
           </div>
         </>
       )}

@@ -1,7 +1,6 @@
 import { PlusIcon, XIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { Button } from "@/components/ui/button";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
@@ -21,6 +20,7 @@ import {
   type SnoozePresetSetting,
   sameSnoozeOptions,
 } from "@/lib/snooze";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { cn } from "@/lib/utils";
 
 const UNIT_MINUTES = { minutes: 1, hours: 60, days: 24 * 60 } as const;
@@ -440,7 +440,7 @@ function DurationFields({
         onChange={(event) => setText(event.target.value)}
         onBlur={commit}
         onKeyDown={(event) => {
-          if (event.key === "Enter") {
+          if (event.key === "Enter" && !isImeKey(event)) {
             event.preventDefault();
             commit();
           }
