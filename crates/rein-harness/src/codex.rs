@@ -278,7 +278,10 @@ impl Harness for CodexHarness {
             command.args(["-c", &argument]);
         }
         if spec.foreign {
-            for argument in untrusted_arguments(&spec.workspace) {
+            let workspace = spec.workspace.clone();
+            let arguments =
+                crate::agent_process::on_worker(move || untrusted_arguments(&workspace)).await;
+            for argument in arguments {
                 command.args(["-c", &argument]);
             }
         }
