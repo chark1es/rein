@@ -586,7 +586,7 @@ impl SubagentManager {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            let mut events = inner.threads.subscribe();
+            let mut events = inner.threads.subscribe_shared();
             let mut ticker = tokio::time::interval(tick_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
@@ -596,7 +596,7 @@ impl SubagentManager {
                 }
                 tokio::select! {
                     item = events.recv() => match item {
-                        Ok(event) => inner.handle_wire(event).await,
+                        Ok(event) => inner.handle_wire(&event).await,
                         Err(broadcast::error::RecvError::Lagged(missed)) => {
                             tracing::debug!(missed, "subagent watcher skipped thread events");
                         }
@@ -1761,8 +1761,8 @@ impl Inner {
         depth
     }
 
-    async fn handle_wire(&self, event: WireEvent) {
-        match event.event {
+    async fn handle_wire(&self, event: &WireEvent) {
+        match &event.event {
             Event::NativeSubagentUpdated {
                 thread_id,
                 subagent,
@@ -1771,7 +1771,7 @@ impl Inner {
                 let local = {
                     let records = self.records.lock().await;
                     records
-                        .holders(&thread_id)
+                        .holders(thread_id)
                         .any(|record| record.view.remote.is_none())
                 };
                 if !local {
@@ -1779,20 +1779,20 @@ impl Inner {
                 }
                 {
                     let mut natives = self.natives.lock().await;
-                    if let Some(list) = natives.get_mut(&thread_id) {
+                    if let Some(list) = natives.get_mut(thread_id) {
                         match list
                             .iter_mut()
                             .find(|known| known.task_id == subagent.task_id)
                         {
-                            Some(known) => *known = subagent,
-                            None => list.push(subagent),
+                            Some(known) => *known = subagent.clone(),
+                            None => list.push(subagent.clone()),
                         }
                     }
                 }
-                self.resend_holder(&thread_id).await;
+                self.resend_holder(thread_id).await;
             }
             Event::TurnStarted { thread_id, .. } => {
-                let Some(id) = self.subagent_for_child(&thread_id).await else {
+                let Some(id) = self.subagent_for_child(thread_id).await else {
                     return;
                 };
                 let (view, exceeded) = {
@@ -1872,7 +1872,7 @@ impl Inner {
                 }
             }
             Event::ApprovalRequested { thread_id, .. } => {
-                let Some(id) = self.subagent_for_child(&thread_id).await else {
+                let Some(id) = self.subagent_for_child(thread_id).await else {
                     return;
                 };
                 self.update_state(
@@ -1883,7 +1883,7 @@ impl Inner {
                 .await;
             }
             Event::ApprovalResolved { thread_id, .. } => {
-                let Some(id) = self.subagent_for_child(&thread_id).await else {
+                let Some(id) = self.subagent_for_child(thread_id).await else {
                     return;
                 };
                 self.update_state(&id, SubagentState::Running, AgentState::Thinking)
@@ -1894,7 +1894,7 @@ impl Inner {
                 tool_call,
                 ..
             } => {
-                let Some(id) = self.subagent_for_child(&thread_id).await else {
+                let Some(id) = self.subagent_for_child(thread_id).await else {
                     return;
                 };
                 let mut records = self.records.lock().await;
@@ -1923,15 +1923,15 @@ impl Inner {
             } => {
                 // A turn waiting for its CLI's update is not failing
                 // (ADR-227).
-                if crate::harness_versions::is_update_wait_notice(&message) {
+                if crate::harness_versions::is_update_wait_notice(message) {
                     return;
                 }
-                let Some(id) = self.subagent_for_child(&thread_id).await else {
+                let Some(id) = self.subagent_for_child(thread_id).await else {
                     return;
                 };
                 let mut records = self.records.lock().await;
                 if let Some(record) = records.get_mut(&id) {
-                    record.last_error = Some(message);
+                    record.last_error = Some(message.clone());
                 }
                 drop(records);
                 self.persist_id(&id).await;
@@ -1939,7 +1939,7 @@ impl Inner {
             Event::TurnCompleted {
                 thread_id, status, ..
             } => {
-                let Some(id) = self.subagent_for_child(&thread_id).await else {
+                let Some(id) = self.subagent_for_child(thread_id).await else {
                     return;
                 };
                 let vouched = {
@@ -1948,7 +1948,7 @@ impl Inner {
                         Some(record) => {
                             record.turns_completed = record.turns_completed.saturating_add(1);
                             record.view.progress.turns_completed = record.turns_completed;
-                            record.answered |= status == TurnStatus::Completed;
+                            record.answered |= *status == TurnStatus::Completed;
                             record.run_grant.take()
                         }
                         None => None,
@@ -1971,7 +1971,7 @@ impl Inner {
                         .is_some_and(|record| record.view.state == SubagentState::Scheduled)
                 } || self
                     .threads
-                    .thread_summary(&thread_id)
+                    .thread_summary(thread_id)
                     .await
                     .is_some_and(|summary| summary.agent_state == AgentState::Scheduled);
                 if scheduled && vouched {
@@ -1995,15 +1995,15 @@ impl Inner {
                 // A completed turn is not the end while work the child started
                 // will wake it again (ADR-250). A run another computer
                 // vouched for ends with its turn: its grant closed above.
-                if status == TurnStatus::Completed
+                if *status == TurnStatus::Completed
                     && !vouched
-                    && self.holds_open(&id, &thread_id).await
+                    && self.holds_open(&id, thread_id).await
                 {
                     self.begin_wait(&id).await;
                     return;
                 }
                 self.persist_id(&id).await;
-                self.finalize(&id, status).await;
+                self.finalize(&id, *status).await;
             }
             _ => {}
         }

@@ -2270,12 +2270,12 @@ async fn handle_socket<S, E>(
     };
     let watch = Arc::clone(&connection.thread_watch);
     let journal_forward = tokio::spawn(forward::forward_loop(
-        connection.state.manager.subscribe(),
+        connection.state.manager.subscribe_shared(),
         forward::ForwardContext::for_connection(&connection),
         forward::ForwardConfig::JOURNAL,
         // Another thread's transcript detail becomes a watermark once the
         // client names the threads it follows (ADR-114).
-        move |event: crate::journal::WireEvent, _last| Some(watch.frame(event.seq, event.event)),
+        move |event, _last| Some(watch.frame(event.seq, &event.event)),
     ));
     let service_forwards = handlers::spawn_forwarders(&connection);
 

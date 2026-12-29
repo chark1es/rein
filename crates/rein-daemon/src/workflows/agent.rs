@@ -944,7 +944,7 @@ impl ManagerAgentHost {
         patience: Duration,
     ) -> Option<bool> {
         let thread_id = &work.thread_id;
-        let mut events = self.manager.subscribe();
+        let mut events = self.manager.subscribe_turn_ends();
         let deadline = tokio::time::Instant::now() + patience;
         let mut seen = Seen::default();
         loop {
@@ -988,15 +988,11 @@ impl ManagerAgentHost {
             loop {
                 tokio::select! {
                     event = events.recv() => match event {
-                        Ok(wire) => {
-                            if matches!(
-                                &wire.event,
-                                Event::TurnCompleted { thread_id: ended, .. } if ended == thread_id
-                            ) {
-                                seen.stale = true;
-                                break;
-                            }
+                        Ok(ended) if &ended == thread_id => {
+                            seen.stale = true;
+                            break;
                         }
+                        Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             seen.stale = true;
                             break;
@@ -1023,7 +1019,7 @@ impl ManagerAgentHost {
         timeout: Duration,
     ) -> AgentEnd {
         let thread_id = &work.thread_id;
-        let mut events = self.manager.subscribe();
+        let mut events = self.manager.subscribe_turn_ends();
         let deadline = tokio::time::Instant::now() + timeout;
         let mut interrupted_since: Option<Instant> = None;
         // The turn after which the thread has been idle, and since when.
@@ -1096,15 +1092,11 @@ impl ManagerAgentHost {
             loop {
                 tokio::select! {
                     event = events.recv() => match event {
-                        Ok(wire) => {
-                            if matches!(
-                                &wire.event,
-                                Event::TurnCompleted { thread_id: ended, .. } if ended == thread_id
-                            ) {
-                                seen.stale = true;
-                                break;
-                            }
+                        Ok(ended) if &ended == thread_id => {
+                            seen.stale = true;
+                            break;
                         }
+                        Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             seen.stale = true;
                             break;

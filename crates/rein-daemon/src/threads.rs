@@ -1274,6 +1274,8 @@ struct Inner {
     local_host: HostId,
     options: ThreadManagerOptions,
     events: broadcast::Sender<WireEvent>,
+    shared_events: broadcast::Sender<Arc<WireEvent>>,
+    turn_ends: broadcast::Sender<ThreadId>,
     /// Held shut while one long job keeps the journal's writer (ADR-263).
     write_gate: Arc<record_lock::WriteGate>,
     emit_lock: record_lock::AppendLane,
@@ -8032,6 +8034,8 @@ impl ThreadManager {
             local_host,
             options,
             events,
+            shared_events: broadcast::channel(BROADCAST_CAPACITY).0,
+            turn_ends: broadcast::channel(BROADCAST_CAPACITY).0,
             rewind_lock: Arc::new(Mutex::new(())),
             restore_reservations: std::sync::Mutex::new(Vec::new()),
             file_rewind: Arc::new(AtomicBool::new(false)),
@@ -8202,6 +8206,15 @@ impl ThreadManager {
     /// Subscribes to the live projected event stream.
     pub fn subscribe(&self) -> broadcast::Receiver<WireEvent> {
         self.inner.events.subscribe()
+    }
+
+    /// Consumers that filter by thread or event type borrow the same body.
+    pub(crate) fn subscribe_shared(&self) -> broadcast::Receiver<Arc<WireEvent>> {
+        self.inner.shared_events.subscribe()
+    }
+
+    pub(crate) fn subscribe_turn_ends(&self) -> broadcast::Receiver<ThreadId> {
+        self.inner.turn_ends.subscribe()
     }
 
     /// This daemon's host id.
@@ -21720,11 +21733,20 @@ impl Inner {
             );
         }
         for (event, seq) in wire.iter().zip(seqs.iter()) {
-            let _ = self.events.send(WireEvent {
+            if let Event::TurnCompleted { thread_id, .. } = event {
+                let _ = self.turn_ends.send(thread_id.clone());
+            }
+            let body = || WireEvent {
                 seq: *seq,
                 thread_id: thread_id.clone(),
                 event: event.clone(),
-            });
+            };
+            if self.shared_events.receiver_count() > 0 {
+                let _ = self.shared_events.send(Arc::new(body()));
+            }
+            if self.events.receiver_count() > 0 {
+                let _ = self.events.send(body());
+            }
         }
     }
 
@@ -32860,6 +32882,49 @@ mod tests {
         drop(held);
         manager.unsettle_thread(&id, false, None).await.unwrap();
         assert!(manager.inner.tick_set().active.contains(&id));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn filtered_subscribers_share_the_body_and_workflows_only_hear_turn_ends() {
+        let manager = open_test_manager(FakeHarness::new(), HostId::new("host")).await;
+        let id = ThreadId::new("stream");
+        let mut left = manager.subscribe_shared();
+        let mut right = manager.subscribe_shared();
+        let mut ends = manager.subscribe_turn_ends();
+        let turn = TurnId::new("turn");
+        manager.inner.broadcast(
+            &id,
+            &[Event::MessageDelta {
+                thread_id: id.clone(),
+                turn_id: turn.clone(),
+                item_id: "output".into(),
+                text: "x".repeat(65536),
+            }],
+            &[1],
+        );
+        assert!(Arc::ptr_eq(
+            &left.try_recv().unwrap(),
+            &right.try_recv().unwrap()
+        ));
+        assert!(matches!(
+            ends.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        manager.inner.broadcast(
+            &id,
+            &[Event::TurnCompleted {
+                thread_id: id.clone(),
+                turn_id: turn,
+                usage: Usage::default(),
+                status: TurnStatus::Completed,
+                changes: None,
+                goal_continues: false,
+            }],
+            &[2],
+        );
+        assert_eq!(ends.try_recv().unwrap(), id);
+        assert_eq!(left.try_recv().unwrap().seq, 2);
         manager.shutdown().await;
     }
 

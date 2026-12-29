@@ -482,7 +482,7 @@ pub trait PrWakeSink: Send + Sync {
 
     /// The threads' live events, or `None` for a sink without any (a test
     /// double).
-    fn events(&self) -> Option<broadcast::Receiver<WireEvent>> {
+    fn events(&self) -> Option<broadcast::Receiver<Arc<WireEvent>>> {
         None
     }
 
@@ -580,8 +580,8 @@ impl PrWakeSink for ThreadWakeSink {
             .is_some_and(|summary| summary.parent_thread_id.is_some())
     }
 
-    fn events(&self) -> Option<broadcast::Receiver<WireEvent>> {
-        Some(self.manager.subscribe())
+    fn events(&self) -> Option<broadcast::Receiver<Arc<WireEvent>>> {
+        Some(self.manager.subscribe_shared())
     }
 
     async fn pull_request_state(
@@ -878,23 +878,24 @@ impl PrLinkService {
 
     /// Acts on the threads' events. Each answer reads the forge, so it runs
     /// in a task of its own and the events never wait for it.
-    async fn follow(self: Arc<Self>, mut events: broadcast::Receiver<WireEvent>) {
+    async fn follow(self: Arc<Self>, mut events: broadcast::Receiver<Arc<WireEvent>>) {
         loop {
             let event = match events.recv().await {
-                Ok(wire) => wire.event,
+                Ok(wire) => wire,
                 // A missed turn end waits for the next poll; a missed shell
                 // call leaves the PR to be linked by hand.
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return,
             };
-            match event {
+            match &event.event {
                 // An interrupted or failed turn is not followed by another
                 // one at once; its news waits for the next poll.
                 Event::TurnCompleted {
                     thread_id,
                     status: TurnStatus::Completed,
                     ..
-                } if self.holds_news(&thread_id) => {
+                } if self.holds_news(thread_id) => {
+                    let thread_id = thread_id.clone();
                     let service = Arc::clone(&self);
                     tokio::spawn(async move { service.poll_held(&thread_id).await });
                 }
@@ -903,8 +904,9 @@ impl PrLinkService {
                     tool_call,
                     ..
                 } => {
-                    let opened = self.opened_from_shell(&thread_id, &tool_call);
+                    let opened = self.opened_from_shell(thread_id, tool_call);
                     if !opened.is_empty() {
+                        let thread_id = thread_id.clone();
                         let service = Arc::clone(&self);
                         tokio::spawn(
                             async move { service.link_opened_pulls(&thread_id, opened).await },
