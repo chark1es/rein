@@ -148,6 +148,11 @@ memory or disk space or is overloaded, a notice at the bottom of the sidebar (a 
 phone) names it and the agents using the most, each with a Stop. See
 [load-warnings.md](load-warnings.md).
 
+**At launch.** Every computer the app kept connected last time is listed at once with the threads this
+device saved from it, also without a network, and is dialed straight away. A computer that has since
+left the account, been switched off or been removed here goes as soon as rein-connect says so. When the
+network comes back the list is read again at once.
+
 **Asleep.** Each computer keeps a record of when it is running. One that is usually off for part
 of the day (a laptop that sleeps) says so, and while another of your computers is up it reads
 **asleep** instead of offline. Nothing warns about it, and the app never waits for it: if it is

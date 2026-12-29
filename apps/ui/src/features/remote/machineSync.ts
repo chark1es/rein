@@ -13,6 +13,9 @@
  *   Hosts with the way in, as before;
  * - it is the desktop's own daemon, which is already connected directly.
  *
+ * Until the account was read (every launch, and one without a network), the
+ * computers it last kept stand in for the account's (`savedMachines.ts`).
+ *
  * The desktop also keeps each computer it added over SSH (ADR-142), through
  * the forward its shell owns.
  *
@@ -74,6 +77,7 @@ import { readActiveRemote, rememberRemote, remoteDescriptor } from "./active";
 import { machineTrusted, type TrustInput } from "./machineReach";
 import { remoteDescriptorFor, remoteStore, remoteUsesFixtures } from "./remoteStore";
 import { onRemovedMachinesChange, removedMachines } from "./removedMachines";
+import { type SavedMachinesOwner, savedMachines, saveMachines } from "./savedMachines";
 
 /** What the rules read. */
 export type WantedInput = TrustInput & {
@@ -320,6 +324,12 @@ export function syncMachines(): void {
   }
 
   const signedIn = remote.user !== null;
+  // A list with no devices beside it names no daemon keys (a refresh of the
+  // machines alone, after a start without a network): nothing is decided yet.
+  const accountRead =
+    remote.lastSyncAt !== null && !(remote.machines.length > 0 && remote.devices?.length === 0);
+  const overSsh = sshMachineIds();
+  const overWsl = wslMachineIds();
   const wanted = wantedAccountMachines({
     signedIn,
     machines: remote.machines,
@@ -334,10 +344,14 @@ export function syncMachines(): void {
     keyOf: (machineId) => remoteDescriptorFor(machineId)?.daemonNoiseKey ?? null,
     removed,
     ownMachineId: own,
-    overSsh: sshMachineIds(),
-    overWsl: wslMachineIds(),
+    overSsh,
+    overWsl,
     fixtures,
   });
+  const owner: SavedMachinesOwner | null =
+    !fixtures && remote.user && remote.device
+      ? { userId: remote.user.id, deviceId: remote.device.id, connectUrl: remote.connectUrl }
+      : null;
 
   // What a tapped alert may still wait for (ADR-221): known only once the
   // account's machines and links were read. The own daemon and SSH/WSL twins
@@ -347,8 +361,8 @@ export function syncMachines(): void {
       ? new Set([
           ...wanted.map((machine) => machine.id),
           ...(own === null ? [] : [own]),
-          ...sshMachineIds(),
-          ...wslMachineIds(),
+          ...overSsh,
+          ...overWsl,
         ])
       : null,
   );
@@ -368,6 +382,25 @@ export function syncMachines(): void {
   }
 
   const wantedKeys = new Set(wanted.map((machine) => machineKeyFor(machine.id)));
+  if (owner && accountRead) {
+    saveMachines(
+      owner,
+      wanted.flatMap((machine) => {
+        const descriptor = remoteDescriptorFor(machine.id);
+        return descriptor ? [{ descriptor, accountTrusted: machine.account_trusted === true }] : [];
+      }),
+    );
+  } else if (owner) {
+    for (const { descriptor } of savedMachines(owner, { removed, verified: remote.verified })) {
+      const { machineId } = descriptor;
+      const key = machineKeyFor(machineId);
+      if (wantedKeys.has(key) || machineId === own) continue;
+      if (overSsh.has(machineId) || overWsl.has(machineId)) continue;
+      wantedKeys.add(key);
+      if (remoteDescriptor(machineId) === null) rememberRemote(descriptor);
+      keepMachine(key, { name: descriptor.machineName }, () => createMachineClient(machineId));
+    }
+  }
   for (const key of connectedMachines(getState())) {
     const machineId = machineIdOf(key);
     if (machineId === null || wantedKeys.has(key)) continue;
@@ -383,7 +416,7 @@ export function syncMachines(): void {
       const gone = frontMachineGone({
         machineId,
         signedIn,
-        machinesRead: remote.lastSyncAt !== null,
+        machinesRead: accountRead,
         machines: remote.machines,
         removed,
         ownMachineId: own,

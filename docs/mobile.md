@@ -84,7 +84,11 @@ setup screen in front of it:
   computer**. No socket is opened, and nothing calls it offline or an error.
 
 Home shows the threads this phone saved from that computer at once, before the connection is up
-and with no network at all, marked as saved (`AppState.savedData`) until the computer answers.
+and with no network at all, marked as saved (`AppState.savedData`) until the computer answers. The
+other computers of the account are there at once too, each with its own saved threads (ADR-297):
+`savedMachines.ts` keeps their names, addresses and pinned daemon keys from the last account read, for
+that account and device only. A computer removed here, last seen switched off or no longer trusted for
+that key is left out, and the next account read decides again.
 Saved threads are bound to each computer's identity: its rein-connect machine, or a direct
 pairing's pinned key, and then the daemon's journal id from its `hello`; a computer reached only by
 address shows its saved threads only once it answers with its journal id. Opening a saved thread shows its saved copy (tool

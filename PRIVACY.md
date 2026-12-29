@@ -301,6 +301,8 @@ in its own storage, of what each of your computers last sent it:
 Message text is kept as written, except that anything in it, or in a path, that looks like a
 password, key or token is replaced with "[redacted]". Tool arguments, tool output, the text of
 command and permission approvals, messages still being sent and guest messages are never saved.
+Beside it, each device keeps the names, network addresses and public keys of the computers on your
+account that it connects to, so they are listed before rein-connect answers.
 The copy never leaves the device. It is deleted when you sign out or delete your account, when you
 remove, replace or leave a computer or pairing, when a computer refuses the device, and after 30
 days unused.
