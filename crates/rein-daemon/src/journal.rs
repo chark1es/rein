@@ -3912,8 +3912,10 @@ async fn write_thread_row_on(
         sqlx::query(
             "INSERT OR IGNORE INTO daemon_provider_turns (thread_id, turn_id, record_json)
              SELECT t.thread_id, j.key, j.value
-             FROM daemon_threads t, json_each(t.provider_turns_json) j
-             WHERE t.thread_id = ? AND t.provider_turns_json IS NOT NULL",
+             FROM daemon_threads t, json_each(
+                 CASE WHEN json_valid(t.provider_turns_json) THEN t.provider_turns_json END
+             ) j
+             WHERE t.thread_id = ? AND j.type = 'object' AND typeof(j.key) = 'text'",
         )
         .bind(thread_id.as_str())
         .execute(&mut *conn)
@@ -4707,8 +4709,10 @@ impl Journal for SqliteJournal {
         let json: Option<String> = sqlx::query_scalar(
             "SELECT record_json FROM daemon_provider_turns WHERE thread_id = ?1 AND turn_id = ?2
              UNION ALL
-             SELECT j.value FROM daemon_threads t, json_each(t.provider_turns_json) j
-             WHERE t.thread_id = ?1 AND j.key = ?2 LIMIT 1",
+             SELECT j.value FROM daemon_threads t, json_each(
+                 CASE WHEN json_valid(t.provider_turns_json) THEN t.provider_turns_json END
+             ) j
+             WHERE t.thread_id = ?1 AND j.key = ?2 AND j.type = 'object' LIMIT 1",
         )
         .bind(thread_id.as_str())
         .bind(turn_id.as_str())
@@ -7872,6 +7876,39 @@ mod tests {
                 Some(boundary(turn))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_inline_map_cannot_name_a_boundary_or_block_a_send() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let one = meta("legacy");
+        journal.upsert_thread(&one).await.unwrap();
+        sqlx::query("UPDATE daemon_threads SET provider_turns_json = '{'")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        let restarted = SqliteJournal::from_store(journal.store.clone())
+            .await
+            .unwrap();
+        let turn = TurnId::new("t1");
+        assert_eq!(
+            restarted
+                .provider_turn(&one.thread_id, &turn)
+                .await
+                .unwrap(),
+            None
+        );
+        restarted
+            .append_sent(&one, &[], &[delta("legacy", "text")], "item")
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted
+                .provider_turn(&one.thread_id, &turn)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     fn summary_for(thread_id: &str, title: &str) -> Event {
