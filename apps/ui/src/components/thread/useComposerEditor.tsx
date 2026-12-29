@@ -236,6 +236,12 @@ export type ComposerEditorOptions = {
   enterAlwaysSends?: boolean;
   onSubmit: (opposite: boolean) => void;
   /**
+   * Whether the box is empty. Cmd/Ctrl+Enter then goes on to the shortcut
+   * that approves the open thread's request: focus may be here without the
+   * person having put it (`autofocus.ts`).
+   */
+  nothingToSend?: () => boolean;
+  /**
    * Runs first on every key the menu does not own; return true when it took
    * the key (editing the newest queued message, a send-and-go-next).
    */
@@ -647,6 +653,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     if (current.onKeyDown?.(event)) return;
     if (event.key === "Enter") {
       const mod = event.metaKey || event.ctrlKey;
+      if (mod && !event.shiftKey && !element.value.trim() && current.nothingToSend?.()) return;
       if (current.enterAlwaysSends) {
         if (!event.shiftKey) {
           event.preventDefault();

@@ -42,6 +42,7 @@ import { threadTrayKey } from "@/features/attachments/persistence";
 import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
 import { useCaptureSlot } from "@/features/capture/target";
 import { compactThread, parseCompactCommand } from "@/features/compaction/compaction";
+import { focusOnOpen, typeInto } from "@/features/composer/autofocus";
 import {
   cachedGoalSupport,
   loadHarnessCommandList,
@@ -481,6 +482,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     onReferencesChange: setReferences,
     attachments,
     enterAlwaysSends: editing !== null,
+    nothingToSend: () => !blocked && !sendable,
     // While a turn runs the other chord is the opposite of queue or steer;
     // with nothing running there is no opposite, so it sends and goes to the
     // next thread (T3's "Send and go to next", ADR-110).
@@ -544,6 +546,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   useEffect(() => {
     if (focusNonce > 0) ref.current?.focus();
   }, [focusNonce]);
+
+  // Whoever opens a thread, or types with the focus nowhere, is writing to it.
+  // Not on a thread that waits for an answer: they came to read what it asks.
+  const waitsForAnswer = useLatest(summary.agent_state === "awaiting_approval");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another thread is the trigger
+  useEffect(() => {
+    if (waitsForAnswer.current) return;
+    return focusOnOpen(() => ref.current);
+  }, [summary.host, summary.thread_id]);
+  useEffect(() => typeInto(() => ref.current), []);
 
   // Another tab may edit this thread's draft. Adopt its text only while this
   // composer has no unsaved edit of its own: an active queue edit owns the box,

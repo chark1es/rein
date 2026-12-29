@@ -5405,6 +5405,16 @@ function Seen({ of: shown, look }: { of: string; look: () => void }) {
   return null;
 }
 
+describe("Cmd/Ctrl+Enter in an empty box", () => {
+  it("is left to the shortcut that approves, since focus may be here unasked", () => {
+    renderComposer({ agent_state: "awaiting_approval" });
+    // `fireEvent` is false for a key that was taken.
+    expect(fireEvent.keyDown(textarea(), { key: "Enter", ctrlKey: true })).toBe(true);
+    typeInto(textarea(), "words");
+    expect(fireEvent.keyDown(textarea(), { key: "Enter", ctrlKey: true })).toBe(false);
+  });
+});
+
 describe("the box when its thread or its text changes", () => {
   it("never shows one thread's draft in another, not even for a frame", async () => {
     writeThreadDraft(HOST, THREAD, "words of the first");

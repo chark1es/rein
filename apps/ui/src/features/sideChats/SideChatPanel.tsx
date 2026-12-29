@@ -26,6 +26,7 @@ import { LimitItemView, SystemNotice } from "@/components/thread/TurnBlock";
 import { VisitWhileViewed } from "@/components/thread/VisitWhileViewed";
 import { Textarea } from "@/components/ui/textarea";
 import { Tip } from "@/components/ui/tooltip";
+import { focusIfNowhere, focusOnOpen } from "@/features/composer/autofocus";
 import { citeIntoComposer } from "@/features/composer/cite";
 import { startSideChat, useThreadExtras } from "@/features/threads/extras";
 import type { ThreadSummary } from "@/gen";
@@ -74,6 +75,8 @@ export function SideChatPanel({ thread }: { thread: ThreadSummary }) {
   // none shows the form.
   const selected = shownSideChat(threads, thread.thread_id, chosen) ?? undefined;
   const selectedId = selected?.thread_id ?? null;
+  /** The side chat a question typed here just started: the typing goes on in it. */
+  const [asked, setAsked] = useState<string | null>(null);
 
   const options = sideChats.map((side) => ({ value: side.thread_id, label: side.title }));
 
@@ -120,17 +123,32 @@ export function SideChatPanel({ thread }: { thread: ThreadSummary }) {
         ) : null}
       </div>
       {selected ? (
-        <SideChatView key={selected.thread_id} parent={thread} side={selected} />
+        <SideChatView
+          key={selected.thread_id}
+          parent={thread}
+          side={selected}
+          asked={asked === selected.thread_id}
+        />
       ) : (
-        <AskForm parent={thread} supported={supported} />
+        <AskForm parent={thread} supported={supported} onAsked={setAsked} />
       )}
     </>
   );
 }
 
 /** The form that asks a new side question about `parent`. */
-function AskForm({ parent, supported }: { parent: ThreadSummary; supported: boolean }) {
+function AskForm({
+  parent,
+  supported,
+  onAsked,
+}: {
+  parent: ThreadSummary;
+  supported: boolean;
+  onAsked: (sideChatId: string) => void;
+}) {
   const { t } = useTranslation("thread");
+  const field = useRef<HTMLTextAreaElement | null>(null);
+  useEffect(() => focusOnOpen(() => field.current, { beside: true }), []);
   const turns = useApp((state) => state.logs[parent.thread_id]?.turns);
   // Before the transcript loads, the daemon picks the latest finished turn.
   const start = sideChatStart(turns);
@@ -154,7 +172,11 @@ function AskForm({ parent, supported }: { parent: ThreadSummary; supported: bool
     setBusy(false);
     if (id) {
       written.clear(sent);
+      onAsked(id);
       selectSideChat(own, id);
+    } else {
+      // Unavailable while it asked, the field had lost the focus.
+      requestAnimationFrame(() => focusIfNowhere(field.current));
     }
   };
 
@@ -162,6 +184,7 @@ function AskForm({ parent, supported }: { parent: ThreadSummary; supported: bool
     <form className="q-rp-body q-scroll q-side-ask" onSubmit={(event) => void submit(event)}>
       <p className="q-faint q-side-ask-note">{t("sideChat.lead")}</p>
       <Textarea
+        ref={field}
         aria-label={t("sideChat.ask")}
         placeholder={t("sideChat.placeholder")}
         value={question}
@@ -236,7 +259,23 @@ function useFollowEnd(turns: StreamTurn[]) {
 }
 
 /** One side chat: its own turns (not the history it copied) and a follow-up field. */
-function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSummary }) {
+function SideChatView({
+  parent,
+  side,
+  asked,
+}: {
+  parent: ThreadSummary;
+  side: ThreadSummary;
+  /** Its first question was just asked here. */
+  asked: boolean;
+}) {
+  const field = useRef<HTMLTextAreaElement | null>(null);
+  const justAsked = useRef(asked);
+  useEffect(() => {
+    // The form it was typed in, and the focus in it, went while it started.
+    if (justAsked.current) focusIfNowhere(field.current);
+    else return focusOnOpen(() => field.current, { beside: true });
+  }, []);
   const multiline = useMultilineEnter();
   const { t } = useTranslation("thread");
   const turns = useApp((state) => state.logs[side.thread_id]?.turns ?? NO_TURNS);
@@ -332,6 +371,7 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
         }}
       >
         <Textarea
+          ref={field}
           aria-label={t("sideChat.followUp")}
           placeholder={t("sideChat.followUp")}
           value={reply}
