@@ -300,7 +300,7 @@ impl EventStream {
         // then wins the race with reconciliation, even if tool results or
         // whole text blocks were lost during the gap.
         let gap = if reconnect {
-            lock(&self.ctx.parser).turn_probe()
+            lock(&self.ctx.parser).reconnected()
         } else {
             None
         };
@@ -1195,6 +1195,57 @@ mod tests {
         assert!(lock(&running.parser).turn_probe().is_none());
     }
 
+    #[tokio::test]
+    async fn an_execution_still_active_on_reconnect_reads_its_missing_middle_before_its_live_end() {
+        let since = now() - 1_000;
+        let fake = fake(Arc::new(move |path, nth| match path {
+            "/api/event" if nth == 1 => Reply::Events {
+                events: vec![
+                    connected(),
+                    own("session.execution.started"),
+                    ev(
+                        "session.text.delta",
+                        json!({"sessionID":OWN,"assistantMessageID":"a","delta":"one"}),
+                    ),
+                ],
+                hold: false,
+            },
+            "/api/event" => Reply::Events {
+                events: vec![
+                    connected(),
+                    ev(
+                        "session.text.delta",
+                        json!({"sessionID":OWN,"assistantMessageID":"a","delta":"three"}),
+                    ),
+                    own("session.execution.succeeded"),
+                ],
+                hold: true,
+            },
+            "/api/session/active" => Reply::Json(200, json!({"data":{"ses_own":{}}})),
+            "/api/session/ses_own/message" => page(vec![
+                idle("succeeded", since + 500),
+                json!({"id":"a","type":"assistant","time":{"created":since + 200},
+                    "content":[{"type":"text","text":"one二three"}]}),
+            ]),
+            "/api/session/ses_own/permission" | "/api/session/ses_own/form" => {
+                Reply::Json(200, json!({"data":[]}))
+            }
+            _ => Reply::Json(404, json!({})),
+        }))
+        .await;
+        let mut running = follow(&fake.url, Some(since));
+        let events = collect(&mut running.rx, Duration::from_secs(5), is_end).await;
+        assert_eq!(ended(&events), [TurnStatus::Completed], "{events:?}");
+        let text: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, ["one", "二three"]);
+    }
+
     /// The session was handed over before its stream attached, and a turn
     /// started and ended before it did: the first subscription catches up
     /// and settles it from history.
@@ -1818,6 +1869,44 @@ mod tests {
         assert!(
             matches!(live.as_slice(), [HarnessEvent::ToolCall{tool_call}] if tool_call.output.as_deref() == Some("Interrupted"))
         );
+    }
+
+    #[test]
+    fn a_reconnect_in_the_middle_of_a_block_keeps_its_end_once() {
+        for source in ["live", "saved", "missing"] {
+            let mut parser = OpenCodeParser::new();
+            parser.adopt_session(OWN);
+            parser.begin_send(100);
+            let delta = |text: &str| json!({"type":"session.text.delta","data":{"assistantMessageID":"a","delta":text}});
+            let mut events = parser.push_value(&delta("one"));
+            let probe = parser.reconnected().unwrap();
+            events.extend(parser.push_value(&delta("three")));
+            if source == "live" {
+                events.extend(parser.push_value(&json!({"type":"session.text.ended","data":{"assistantMessageID":"a","text":"one二three"}})));
+            }
+            if source == "saved" {
+                let end = history_end(&[idle("succeeded",300),json!({"id":"a","type":"assistant","time":{"created":200},"content":[{"type":"text","text":"one二three"}]})],Some(100)).unwrap();
+                events.extend(parser.settle_from_history(&probe, &end));
+            } else {
+                events.extend(parser.push_value(&own("session.execution.succeeded")));
+            }
+            let reply: String = events
+                .iter()
+                .filter_map(|event| match event {
+                    HarnessEvent::TextDelta { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                reply,
+                if source == "missing" {
+                    "onethree"
+                } else {
+                    "one二three"
+                }
+            );
+            assert_eq!(ended(&events), [TurnStatus::Completed]);
+        }
     }
 
     #[test]

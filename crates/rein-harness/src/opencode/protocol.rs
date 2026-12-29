@@ -72,12 +72,28 @@ struct TextBlock {
     message: String,
     ordinal: u64,
     shown: String,
+    /// Deltas after reconnect may be missing a middle. Wait for this
+    /// block's complete text before committing them to the journal.
+    resumed: Option<String>,
     ended: bool,
 }
 
 impl TextBlock {
     fn matches(&self, message: &str, ordinal: u64) -> bool {
         self.ordinal == ordinal && self.message == message
+    }
+
+    fn suffix<'a>(&self, full: &'a str) -> Option<&'a str> {
+        let suffix = full.strip_prefix(&self.shown)?;
+        // A stale saved copy must not discard later live deltas.
+        if self
+            .resumed
+            .as_ref()
+            .is_some_and(|tail| tail.len() > suffix.len())
+        {
+            return None;
+        }
+        Some(suffix)
     }
 }
 
@@ -302,6 +318,16 @@ impl OpenCodeParser {
             "session.inbox.cancelled" if own_steer => vec![(inbox.to_owned(), false)],
             _ => Vec::new(),
         };
+        if matches!(
+            event_type,
+            "session.execution.succeeded"
+                | "session.execution.interrupted"
+                | "session.execution.failed"
+                | "session.execution.started"
+                | "session.inbox.enqueued"
+        ) {
+            events.extend(self.flush_resumed_text());
+        }
         events.extend(self.on_event(event_type, data, created));
         self.admission.observe(receipts, &mut events);
         events
@@ -390,6 +416,23 @@ impl OpenCodeParser {
         })
     }
 
+    /// A block in progress may have lost more than its end.
+    pub(super) fn reconnected(&mut self) -> Option<TurnProbe> {
+        let probe = self.turn_probe()?;
+        if let Some(last) = self.reply.last_mut().filter(|block| !block.ended) {
+            last.resumed.get_or_insert_with(String::new);
+        }
+        Some(probe)
+    }
+
+    /// No complete copy arrived. Keep the live deltas we actually received.
+    fn flush_resumed_text(&mut self) -> Option<HarnessEvent> {
+        let last = self.reply.last_mut()?;
+        let text = last.resumed.take().filter(|text| !text.is_empty())?;
+        last.shown.push_str(&text);
+        Some(HarnessEvent::TextDelta { text })
+    }
+
     /// Whether the event stream should reconcile with OpenCode: it went idle
     /// with a started execution and no end seen. Taking it clears it.
     pub(super) fn take_reconcile_request(&mut self) -> bool {
@@ -447,14 +490,17 @@ impl OpenCodeParser {
                         && ((!message.is_empty()
                             && !block.message.is_empty()
                             && !block.matches(message, *ordinal))
-                            || !text.starts_with(&block.shown)
+                            || block.suffix(text).is_none()
                             || (index + 1 < self.reply.len() && text != &block.shown))
                     {
                         matches = false;
                         tracing::warn!("opencode history differs from the streamed reply");
                         continue;
                     }
-                    let offset = self.reply.get(index).map_or(0, |block| block.shown.len());
+                    let offset = self.reply.get_mut(index).map_or(0, |block| {
+                        block.resumed = None;
+                        block.shown.len()
+                    });
                     if offset < text.len() {
                         events.push(HarnessEvent::TextDelta {
                             text: text[offset..].to_owned(),
@@ -483,6 +529,9 @@ impl OpenCodeParser {
                     {
                         meta.summary = tool_summary(&meta.name, input);
                         meta.input = Some(input.clone());
+                    }
+                    if let Some(name) = part["name"].as_str() {
+                        self.record_touched(name, state.get("input"));
                     }
                     events.extend(self.finish_tool(id, state, failed));
                 }
@@ -883,40 +932,53 @@ impl OpenCodeParser {
         }
         let message = data["assistantMessageID"].as_str().unwrap_or_default();
         let ordinal = data["ordinal"].as_u64().unwrap_or_default();
-        let index = self
+        let mut events = Vec::new();
+        if !self
             .reply
-            .iter()
-            .rposition(|block| block.matches(message, ordinal))
-            .unwrap_or_else(|| {
-                self.reply.push(TextBlock {
-                    message: message.to_owned(),
-                    ordinal,
-                    ..TextBlock::default()
-                });
-                self.reply.len() - 1
+            .last()
+            .is_some_and(|block| block.matches(message, ordinal))
+        {
+            if self
+                .reply
+                .iter()
+                .any(|block| block.matches(message, ordinal))
+            {
+                // A later block is already on screen.
+                return events;
+            }
+            events.extend(self.flush_resumed_text());
+            self.reply.push(TextBlock {
+                message: message.to_owned(),
+                ordinal,
+                ..TextBlock::default()
             });
-        let last = index + 1 == self.reply.len();
-        let block = &mut self.reply[index];
+        }
+        let block = self.reply.last_mut().expect("the current block");
         if block.ended {
-            return Vec::new();
+            return events;
         }
         let delta = if ended {
             block.ended = true;
-            let Some(suffix) = text.strip_prefix(&block.shown).filter(|_| last) else {
-                return Vec::new();
+            let Some(suffix) = block.suffix(text) else {
+                return events;
             };
+            block.resumed = None;
             suffix
+        } else if let Some(resumed) = &mut block.resumed {
+            resumed.push_str(text);
+            events.extend(self.progress.tick());
+            return events;
         } else {
             text
         };
-        if delta.is_empty() {
-            return Vec::new();
+        if !delta.is_empty() {
+            self.state = AgentState::Thinking;
+            block.shown.push_str(delta);
+            events.push(HarnessEvent::TextDelta {
+                text: delta.to_owned(),
+            });
         }
-        self.state = AgentState::Thinking;
-        block.shown.push_str(delta);
-        vec![HarnessEvent::TextDelta {
-            text: delta.to_owned(),
-        }]
+        events
     }
 
     fn on_tool_input_started(&mut self, data: &Value) -> Vec<HarnessEvent> {
@@ -1490,6 +1552,8 @@ impl OpenCodeParser {
     fn finish_turn(&mut self, status: TurnStatus, created: Option<f64>) -> Usage {
         self.turn_error = None;
         self.turn_open = false;
+        self.reply.clear();
+        self.finished_tools.clear();
         self.execution_seen = false;
         self.wants_reconcile = false;
         self.pending_limit = None;
