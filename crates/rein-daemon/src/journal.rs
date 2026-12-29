@@ -6560,8 +6560,8 @@ impl SqliteJournal {
         // page's end moves past it) but costs nothing against either limit
         // and its text is not selected. A page only stops once it holds one
         // event it keeps, so the first kept event always fits, as before.
-        // `CASE` is evaluated lazily: an ordinary page never parses a row, and
-        // a row too large to be a summary is never loaded just to be tested.
+        // Both CASE and COALESCE are lazy. Only an older, unconverted
+        // row small enough to be a summary needs its body for this test.
         let rows = sqlx::query(
             "WITH RECURSIVE page(seq, used, n, stopped, skipped) AS (
                  SELECT first.seq,
@@ -6572,7 +6572,11 @@ impl SqliteJournal {
                    FROM (SELECT seq, event_json,
                                 CASE WHEN NOT ?5 THEN 0
                                      WHEN octet_length(event_json) > 65536 THEN 0
-                                     ELSE json_extract(event_json, '$.type') = 'thread_upserted'
+                                     ELSE COALESCE(
+                                         (SELECT kind FROM daemon_event_headers
+                                           WHERE seq = daemon_wire_events.seq),
+                                         json_extract(event_json, '$.type')
+                                     ) = 'thread_upserted'
                                 END AS skip
                            FROM daemon_wire_events
                           WHERE thread_id = ?1
@@ -6593,7 +6597,11 @@ impl SqliteJournal {
                    JOIN (SELECT seq, event_json,
                                 CASE WHEN NOT ?5 THEN 0
                                      WHEN octet_length(event_json) > 65536 THEN 0
-                                     ELSE json_extract(event_json, '$.type') = 'thread_upserted'
+                                     ELSE COALESCE(
+                                         (SELECT kind FROM daemon_event_headers
+                                           WHERE seq = daemon_wire_events.seq),
+                                         json_extract(event_json, '$.type')
+                                     ) = 'thread_upserted'
                                 END AS skip
                            FROM daemon_wire_events
                           WHERE thread_id = ?1) AS next

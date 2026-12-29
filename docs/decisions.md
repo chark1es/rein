@@ -22056,9 +22056,15 @@ Compare summary inputs, including time-dependent fields, against the last publis
 before copying the model catalogue and other large fields. Update that snapshot only after
 the write and the publication it authorises succeed.
 
+Store the event kind, turn, prompt and rewind keys with the wire sequence in a separate table.
+Insert and delete triggers keep it in step with all writers, including earlier daemons. The
+existing thread and sequence index gives the order. Older events are projected on demand
+until background upkeep catches up. This lets a tail read, a fork or a reconnect decide which
+events to load without parsing discarded tool output.
+
 ### Consequences
 
-The manager keeps one summary per published thread. A native rewind and a provider-specific
-prompt suggestion each need a keyed read. A missing boundary still means a handoff. An
-interrupted write can invalidate the thread row cache without ever reconstructing or replacing
-provider history from memory.
+Each wire event costs one small additional row. The manager keeps one summary per published
+thread. A native rewind and a provider-specific prompt suggestion each need a keyed read.
+A missing boundary still means a handoff. An interrupted write can invalidate the thread
+row cache without ever reconstructing or replacing provider history from memory.
