@@ -154,6 +154,19 @@ describe("ThreadFindBar", () => {
     expect(screen.getByText("1 of 2")).toBeTruthy();
   });
 
+  it("starts over after a query that found nothing", () => {
+    render(<ThreadFindBar threadId="th" turns={turns} root={null} />);
+    act(() => openThreadFind("th", "needle"));
+    const field = screen.getByRole("textbox", { name: "Find in thread" });
+    fireEvent.keyDown(field, { key: "Enter" });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(screen.getByText("3 of 3")).toBeTruthy();
+    fireEvent.change(field, { target: { value: "needlez" } });
+    expect(screen.getByText("No matches")).toBeTruthy();
+    fireEvent.change(field, { target: { value: "needle" } });
+    expect(screen.getByText("1 of 3")).toBeTruthy();
+  });
+
   it("steps on Cmd/Ctrl+G from the thread, and leaves it to a terminal", () => {
     const root = document.createElement("main");
     root.innerHTML =

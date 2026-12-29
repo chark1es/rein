@@ -147,15 +147,11 @@ export function ThreadFindBar({
   }, [open, find.nonce]);
 
   // Hold on to the match shown, however the thread grows or shrinks around it.
+  // With none (a query that finds nothing, the bar closed) the search is over:
+  // the next one starts at its first match, also for a query it had before.
   useEffect(() => {
-    if (currentId === null) return;
-    setPlace({ query: find.query, index, id: currentId });
+    setPlace(currentId === null ? null : { query: find.query, index, id: currentId });
   }, [currentId, index, find.query]);
-
-  // Opened again, the search starts over.
-  useEffect(() => {
-    if (!open) setPlace(null);
-  }, [open]);
 
   const stream = useCallback(() => root?.querySelector<HTMLElement>(".q-stream") ?? null, [root]);
 
