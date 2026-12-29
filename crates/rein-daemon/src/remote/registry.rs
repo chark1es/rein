@@ -330,6 +330,11 @@ pub struct DeviceRegistry {
     /// The file is there and could not be read, though nothing says that it is
     /// damaged. Nothing is saved over it in this run, unless it is gone by then.
     unread: AtomicBool,
+    /// A failed removal left memory ahead of disk. Read and written only
+    /// under the entries write lock, like the revocation sidecar.
+    dirty: AtomicBool,
+    #[cfg(test)]
+    writes: std::sync::atomic::AtomicUsize,
     /// Scopes the next direct pairing grants.
     pending_direct: Mutex<Option<Vec<PairScope>>>,
     /// Typed-code pairings waiting for a human to compare the SAS.
@@ -399,6 +404,9 @@ impl DeviceRegistry {
             entries: RwLock::new(entries),
             path: Some(path),
             unread: AtomicBool::new(unread),
+            dirty: AtomicBool::new(false),
+            #[cfg(test)]
+            writes: Default::default(),
             pending_direct: Mutex::new(None),
             confirmations: Mutex::new(Vec::new()),
             clock: ClockCell::default(),
@@ -436,18 +444,22 @@ impl DeviceRegistry {
             .entries
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let before = rollback.then(|| guard.clone());
+        let before = guard.clone();
         let result = change(&mut guard);
         let persisted = self.persist(&guard);
-        if persisted.is_err()
-            && let Some(before) = before
-        {
-            *guard = before;
+        if persisted.is_err() {
+            if rollback {
+                *guard = before;
+            } else {
+                self.record_removals(&before, &guard);
+            }
         }
         (result, persisted)
     }
 
     fn persist(&self, entries: &HashMap<[u8; KEY_LEN], Entry>) -> Result<(), PersistError> {
+        #[cfg(test)]
+        self.writes.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         if self
             .fail_persist
@@ -477,7 +489,18 @@ impl DeviceRegistry {
             PersistError::new(format!("serialise the device registry: {error}"))
         })?;
         write_secret_file(path, &body)
-            .map_err(|error| PersistError::new(format!("write the device registry: {error}")))
+            .map_err(|error| PersistError::new(format!("write the device registry: {error}")))?;
+        // A later successful write also covers prior removals. Do not let
+        // their sidecar undo a subsequent re-pairing on restart.
+        if self.dirty.swap(false, Ordering::Relaxed)
+            && let Some(sidecar) = self.revocation_path()
+            && let Err(error) = std::fs::remove_file(sidecar)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            self.dirty.store(true, Ordering::Relaxed);
+            tracing::warn!(%error, "could not clear the device revocation sidecar");
+        }
+        Ok(())
     }
 
     /// The sidecar listing keys whose revocation could not be written into the
@@ -488,36 +511,51 @@ impl DeviceRegistry {
             .map(|path| path.with_file_name("devices.revoked"))
     }
 
-    fn read_revocations(path: &Path) -> BTreeSet<[u8; KEY_LEN]> {
+    // Plain hex remains a whole-key revocation. A key paired both ways
+    // can lose just one grant, which must survive a restart independently.
+    fn read_revocations(path: &Path) -> BTreeSet<String> {
         let Ok(Some(bytes)) = read_secret_file(path) else {
             return BTreeSet::new();
         };
         String::from_utf8_lossy(&bytes)
             .lines()
-            .filter_map(|line| hex::decode(line.trim()).ok())
-            .filter_map(|key| key.as_slice().try_into().ok())
+            .map(|line| line.trim().to_ascii_lowercase())
             .collect()
     }
 
-    /// Records keys that must not be admitted even if the registry file still
-    /// lists them. Called only after the main write failed.
-    fn remember_revocations(&self, keys: &[[u8; KEY_LEN]]) {
+    fn record_removals(
+        &self,
+        before: &HashMap<[u8; KEY_LEN], Entry>,
+        after: &HashMap<[u8; KEY_LEN], Entry>,
+    ) {
+        self.dirty.store(true, Ordering::Relaxed);
+        let removed = before.iter().filter_map(|(key, old)| {
+            let prefix = match after.get(key) {
+                None => "",
+                Some(new) if old.direct.is_some() && new.provenance == Provenance::Direct => {
+                    "connect:"
+                }
+                Some(new) if old.direct.is_some() && new.direct.is_none() => "direct:",
+                _ => return None,
+            };
+            Some(format!("{prefix}{}", hex::encode(key)))
+        });
+        self.remember_revocations(removed);
+    }
+
+    fn remember_revocations(&self, keys: impl IntoIterator<Item = String>) {
         let Some(path) = self.revocation_path() else {
             return;
         };
+        let mut keys = keys.into_iter().peekable();
+        if keys.peek().is_none() {
+            return;
+        }
         let mut revoked = Self::read_revocations(&path);
-        revoked.extend(keys.iter().copied());
-        let body = revoked
-            .iter()
-            .map(hex::encode)
-            .collect::<Vec<_>>()
-            .join("\n");
+        revoked.extend(keys);
+        let body = revoked.into_iter().collect::<Vec<_>>().join("\n");
         if let Err(error) = write_secret_file(&path, body.as_bytes()) {
-            tracing::warn!(
-                %error,
-                keys = keys.len(),
-                "could not record a pending device revocation; a restart may re-admit it"
-            );
+            tracing::warn!(%error, "could not record a pending device revocation; a restart may re-admit it");
         }
     }
 
@@ -545,18 +583,24 @@ impl DeviceRegistry {
         {
             return;
         }
-        guard.retain(|key, _| !revoked.contains(key));
-        match self.persist(&guard) {
-            Ok(()) => {
-                if let Err(error) = std::fs::remove_file(&path) {
-                    tracing::warn!(%error, "could not clear the device revocation sidecar");
+        guard.retain(|key, entry| {
+            let key = hex::encode(key);
+            if revoked.contains(&key) {
+                return false;
+            }
+            if revoked.contains(&format!("direct:{key}")) {
+                if entry.provenance == Provenance::Direct {
+                    return false;
                 }
+                entry.direct = None;
             }
-            Err(error) => {
-                // Keep the sidecar: the next start retries, and this run keeps
-                // the keys out of the registry regardless.
-                tracing::warn!(%error, "could not persist the applied device revocations");
-            }
+            !revoked.contains(&format!("connect:{key}"))
+                || entry.provenance == Provenance::Direct
+                || entry.drop_connect_grant()
+        });
+        self.dirty.store(true, Ordering::Relaxed);
+        if let Err(error) = self.persist(&guard) {
+            tracing::warn!(%error, "could not persist the applied device revocations");
         }
     }
 
@@ -631,94 +675,84 @@ impl DeviceRegistry {
         scopes: Vec<PairScope>,
         grant: ConnectGrant,
     ) -> Result<(), PersistError> {
-        let (account, expires_at) = match grant {
-            ConnectGrant::Account(expires_at) => (true, expires_at),
-            ConnectGrant::Confirmed | ConnectGrant::Announced => (false, None),
-        };
-        // `Some` for an explicit decision; `None` keeps an existing one (a
-        // new entry stays pending).
-        let pending = match grant {
-            ConnectGrant::Confirmed | ConnectGrant::Account(_) => Some(false),
-            ConnectGrant::Announced => None,
-        };
-        let scopes = PairScope::normalize(scopes);
-        let entry = Entry {
-            key: hex::encode(key),
-            device_id: Some(device_id.clone()),
-            role: Role::Client,
-            scopes: scopes.clone(),
-            provenance: Provenance::Connect,
-            machine: None,
-            pending: pending.unwrap_or(true),
-            paired_at: None,
-            verified: true,
-            direct: None,
-            account,
-            expires_at,
-        };
-        let ((), persisted) = self.mutate(true, |entries| {
-            // A peer daemon key is never silently re-roled into a client: MCP
-            // peering depends on the host entry staying a host.
-            if entries
-                .get(&key)
-                .is_some_and(|existing| existing.role == Role::Host)
-            {
-                tracing::warn!(
-                    device = %device_id,
-                    "refusing to replace a peer daemon entry with a client"
-                );
-                return;
-            }
-            // One connect device id maps to one key: a re-paired device with a
-            // fresh key replaces its old entry. The old key keeps a direct
-            // pairing it also held.
-            entries.retain(|existing_key, existing| {
-                *existing_key == key
-                    || !(existing.provenance == Provenance::Connect
-                        && existing.role == Role::Client
-                        && existing.device_id.as_deref() == Some(device_id.as_str()))
-                    || existing.drop_connect_grant()
-            });
-            match entries.get_mut(&key) {
-                Some(existing) if existing.provenance == Provenance::Direct => {
-                    // The key was paired directly: the connect grant is added
-                    // next to that pairing, never in place of it. A new
-                    // connect grant waits for the host unless it is decided.
-                    existing.direct = Some(DirectGrant {
-                        scopes: std::mem::take(&mut existing.scopes),
-                        paired_at: existing.paired_at.take(),
-                    });
-                    existing.device_id = Some(device_id);
-                    existing.scopes = scopes;
-                    existing.provenance = Provenance::Connect;
-                    existing.machine = None;
-                    existing.pending = pending.unwrap_or(true);
-                    existing.verified = true;
-                    existing.account = account;
-                    existing.expires_at = expires_at;
-                }
-                Some(existing) => {
-                    // A snapshot refreshes the requested scopes but keeps a
-                    // pending device pending and a confirmed one confirmed.
-                    // A grant held only through the account is not a
-                    // confirmation: announced as a pairing, it waits for the
-                    // host. A direct pairing the key also holds is kept.
-                    let unconfirmed = existing.account && !account;
-                    existing.device_id = Some(device_id);
-                    existing.scopes = scopes;
-                    existing.provenance = Provenance::Connect;
-                    existing.machine = None;
-                    existing.pending = pending.unwrap_or(existing.pending || unconfirmed);
-                    existing.verified = true;
-                    existing.account = account;
-                    existing.expires_at = expires_at;
-                }
-                None => {
-                    entries.insert(key, entry);
-                }
-            }
+        self.mutate(true, |entries| {
+            let mut by_id = Self::client_ids(entries);
+            Self::apply_connect(entries, &mut by_id, device_id, key, scopes, grant);
+        })
+        .1
+    }
+
+    fn client_ids(entries: &HashMap<[u8; KEY_LEN], Entry>) -> HashMap<String, [u8; KEY_LEN]> {
+        entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry.role == Role::Client && entry.provenance == Provenance::Connect
+            })
+            .filter_map(|(key, entry)| Some((entry.device_id.clone()?, *key)))
+            .collect()
+    }
+
+    fn apply_connect(
+        entries: &mut HashMap<[u8; KEY_LEN], Entry>,
+        by_id: &mut HashMap<String, [u8; KEY_LEN]>,
+        device_id: String,
+        key: [u8; KEY_LEN],
+        scopes: Vec<PairScope>,
+        grant: ConnectGrant,
+    ) {
+        if entries
+            .get(&key)
+            .is_some_and(|entry| entry.role == Role::Host)
+        {
+            tracing::warn!(device = %device_id, "refusing to replace a peer daemon entry with a client");
+            return;
+        }
+        // A rotation removes the old connect grant, never a LAN pairing.
+        if let Some(old) = by_id.insert(device_id.clone(), key)
+            && old != key
+            && !entries.get_mut(&old).is_some_and(Entry::drop_connect_grant)
+        {
+            entries.remove(&old);
+        }
+        let existing = entries.remove(&key);
+        if let Some(id) = existing.as_ref().and_then(|entry| entry.device_id.as_ref())
+            && id != &device_id
+        {
+            by_id.remove(id);
+        }
+        let confirmed = existing.as_ref().is_some_and(|entry| {
+            entry.provenance == Provenance::Connect
+                && !entry.pending
+                && !entry.account
+                && entry.device_id.as_ref() == Some(&device_id)
         });
-        persisted
+        let direct = existing.and_then(|entry| match entry.provenance {
+            Provenance::Direct => Some(DirectGrant {
+                scopes: entry.scopes,
+                paired_at: entry.paired_at,
+            }),
+            Provenance::Connect => entry.direct,
+        });
+        entries.insert(
+            key,
+            Entry {
+                key: hex::encode(key),
+                device_id: Some(device_id),
+                role: Role::Client,
+                scopes: PairScope::normalize(scopes),
+                provenance: Provenance::Connect,
+                machine: None,
+                pending: grant == ConnectGrant::Announced && !confirmed,
+                paired_at: None,
+                verified: true,
+                direct,
+                account: matches!(grant, ConnectGrant::Account(_)),
+                expires_at: match grant {
+                    ConnectGrant::Account(expiry) => expiry,
+                    _ => None,
+                },
+            },
+        );
     }
 
     /// Registers a direct (LAN/tailnet) pairing with explicit scopes.
@@ -919,13 +953,8 @@ impl DeviceRegistry {
             decided
         };
         if let Err(error) = &persisted
-            && let Some((key, false)) = decided
+            && let Some((_, false)) = decided
         {
-            // A key that keeps a direct pairing is not revoked, so a restart
-            // must not drop it: its unsaved connect grant loads unverified.
-            if !self.read().contains_key(&key) {
-                self.remember_revocations(&[key]);
-            }
             tracing::warn!(device = %device_id, %error, "a pairing rejection could not be saved");
         }
         (decided, persisted)
@@ -1001,8 +1030,7 @@ impl DeviceRegistry {
         if lapsed.is_empty() {
             return lapsed;
         }
-        let (gone, persisted) = self.mutate(false, |entries| {
-            let mut gone = Vec::new();
+        let ((), persisted) = self.mutate(false, |entries| {
             for (key, _) in &lapsed {
                 // Checked again under the write lock: a list may have just
                 // renewed it.
@@ -1010,16 +1038,12 @@ impl DeviceRegistry {
                     continue;
                 }
                 let kept = entries.get_mut(key).is_some_and(Entry::drop_connect_grant);
-                if !kept && entries.remove(key).is_some() {
-                    gone.push(*key);
+                if !kept {
+                    entries.remove(key);
                 }
             }
-            gone
         });
         if let Err(error) = persisted {
-            if !gone.is_empty() {
-                self.remember_revocations(&gone);
-            }
             tracing::warn!(%error, "dropping lapsed account devices could not be saved");
         }
         lapsed
@@ -1095,20 +1119,15 @@ impl DeviceRegistry {
             return Vec::new();
         }
         let before = self.grants_before(keys.iter().copied());
-        let (gone, persisted) = self.mutate(false, |entries| {
-            let mut gone = Vec::new();
+        let ((), persisted) = self.mutate(false, |entries| {
             for key in &keys {
                 let kept = entries.get_mut(key).is_some_and(Entry::drop_connect_grant);
-                if !kept && entries.remove(key).is_some() {
-                    gone.push(*key);
+                if !kept {
+                    entries.remove(key);
                 }
             }
-            gone
         });
         if let Err(error) = persisted {
-            if !gone.is_empty() {
-                self.remember_revocations(&gone);
-            }
             tracing::warn!(%error, devices = keys.len(), "dropping the previous session's devices could not be saved");
         }
         before
@@ -1168,15 +1187,14 @@ impl DeviceRegistry {
             if !kept {
                 entries.remove(&key);
             }
-            Some((key, kept))
+            Some(key)
         });
         if let Err(error) = &persisted
-            && let Some((key, false)) = removed
+            && removed.is_some()
         {
-            self.remember_revocations(&[key]);
             tracing::warn!(device = %device_id, %error, "a device removal could not be saved");
         }
-        (removed.map(|(key, _)| key), persisted)
+        (removed, persisted)
     }
 
     /// Removes one key, whatever its provenance (an explicit revoke).
@@ -1185,7 +1203,6 @@ impl DeviceRegistry {
         if let Err(error) = &persisted
             && removed
         {
-            self.remember_revocations(&[*key]);
             tracing::warn!(%error, "a key removal could not be saved");
         }
         (removed, persisted)
@@ -1203,56 +1220,93 @@ impl DeviceRegistry {
         &self,
         devices: &[ConnectEntry],
     ) -> (Vec<[u8; KEY_LEN]>, Result<(), PersistError>) {
-        let present: std::collections::HashSet<[u8; KEY_LEN]> =
-            devices.iter().map(|device| device.key).collect();
-        let ((removed, gone), mut persisted) = self.mutate(false, |entries| {
-            let stale: Vec<[u8; KEY_LEN]> = entries
-                .iter()
-                .filter(|(key, entry)| {
-                    entry.provenance == Provenance::Connect
-                        && entry.role == Role::Client
-                        && !present.contains(*key)
-                })
-                .map(|(key, _)| *key)
-                .collect();
-            // A key that also holds a direct pairing keeps it; only the
-            // connect grant leaves.
-            let mut gone = Vec::new();
-            for key in &stale {
-                let kept = entries.get_mut(key).is_some_and(Entry::drop_connect_grant);
-                if !kept {
-                    entries.remove(key);
-                    gone.push(*key);
-                }
-            }
-            (stale, gone)
+        let mut current = self
+            .entries
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut next = current.clone();
+        let present: BTreeSet<_> = devices.iter().map(|device| device.key).collect();
+        next.retain(|key, entry| {
+            entry.provenance != Provenance::Connect
+                || entry.role != Role::Client
+                || present.contains(key)
+                || entry.drop_connect_grant()
         });
-        if let Err(error) = &persisted
-            && !gone.is_empty()
-        {
-            self.remember_revocations(&gone);
-            tracing::warn!(%error, devices = gone.len(), "a snapshot revocation could not be saved");
-        }
+        let mut by_id = Self::client_ids(&next);
         for device in devices {
-            // A snapshot may refresh scopes, but it must never promote a
-            // device the host has not confirmed, unless rein-connect vouches
-            // for it through the account (ADR-097).
-            let written = if device.account_trusted {
-                self.insert_account(
-                    device.device_id.clone(),
-                    device.key,
-                    device.scopes.clone(),
-                    device.expires_at,
-                )
+            let grant = if device.account_trusted {
+                ConnectGrant::Account(device.expires_at)
             } else {
-                self.provision_scoped(device.device_id.clone(), device.key, device.scopes.clone())
+                ConnectGrant::Announced
             };
-            if let Err(error) = written
-                && persisted.is_ok()
-            {
-                persisted = Err(error);
-            }
+            Self::apply_connect(
+                &mut next,
+                &mut by_id,
+                device.device_id.clone(),
+                device.key,
+                device.scopes.clone(),
+                grant,
+            );
         }
+
+        // Only verification is transient. Even a no-op must verify a
+        // restarted daemon's clients, without verifying its peer hosts.
+        let unchanged = current.len() == next.len()
+            && current.iter().all(|(key, old)| {
+                next.get(key).is_some_and(|new| {
+                    if old.verified == new.verified {
+                        return old == new;
+                    }
+                    let mut old = old.clone();
+                    old.verified = new.verified;
+                    old == *new
+                })
+            });
+        let persisted = if unchanged && !self.dirty.load(Ordering::Relaxed) {
+            Ok(())
+        } else {
+            self.persist(&next)
+        };
+        if persisted.is_err() {
+            // No new grants, confirmations, scopes or extensions on failure.
+            // Keep only the intersection of the two snapshots. In particular,
+            // an account grant becoming a code pairing loses its old trust.
+            let mut safe = current.clone();
+            safe.retain(|key, old| {
+                if old.provenance != Provenance::Connect || old.role != Role::Client {
+                    return true;
+                }
+                let Some(new) = next.get(key).filter(|new| {
+                    new.provenance == Provenance::Connect
+                        && new.device_id == old.device_id
+                        && old.account == new.account
+                        && new.pending == old.pending
+                }) else {
+                    return old.drop_connect_grant();
+                };
+                old.scopes.retain(|scope| new.scopes.contains(scope));
+                if let Some(expiry) = new.expires_at {
+                    old.expires_at = Some(old.expires_at.map_or(expiry, |old| old.min(expiry)));
+                }
+                true
+            });
+            self.record_removals(&current, &safe);
+            next = safe;
+        }
+        let removed = current
+            .iter()
+            .filter(|(key, old)| {
+                old.role == Role::Client
+                    && old.provenance == Provenance::Connect
+                    && !next
+                        .get(*key)
+                        .is_some_and(|entry| entry.provenance == Provenance::Connect)
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        *current = next;
+        drop(current);
+        self.expiry_changed.notify_one();
         (removed, persisted)
     }
 
@@ -1278,24 +1332,20 @@ impl DeviceRegistry {
     /// direct pairing was removed; the caller ends the key's sessions and
     /// admits it again when [`Self::is_admitted`] still says so.
     pub fn remove_direct(&self, key: &[u8; KEY_LEN]) -> (bool, Result<(), PersistError>) {
-        let ((removed, gone), persisted) =
-            self.mutate(false, |entries| match entries.get_mut(key) {
-                Some(entry)
-                    if entry.provenance == Provenance::Direct && entry.role == Role::Client =>
-                {
-                    entries.remove(key);
-                    (true, true)
-                }
-                Some(entry) if entry.direct.is_some() => {
-                    entry.direct = None;
-                    (true, false)
-                }
-                _ => (false, false),
-            });
+        let (removed, persisted) = self.mutate(false, |entries| match entries.get_mut(key) {
+            Some(entry) if entry.provenance == Provenance::Direct && entry.role == Role::Client => {
+                entries.remove(key);
+                true
+            }
+            Some(entry) if entry.direct.is_some() => {
+                entry.direct = None;
+                true
+            }
+            _ => false,
+        });
         if let Err(error) = &persisted
-            && gone
+            && removed
         {
-            self.remember_revocations(&[*key]);
             tracing::warn!(%error, "a direct device removal could not be saved");
         }
         (removed, persisted)
@@ -1411,7 +1461,7 @@ mod tests {
                 .insert_direct(key, vec![PairScope::View])
                 .expect("persist");
         }
-        devices.remember_revocations(&[revoked]);
+        devices.remember_revocations([hex::encode(revoked)]);
         drop(devices);
         let list = read_secret_file(&path).expect("read").expect("a list");
 
@@ -1450,7 +1500,7 @@ mod tests {
                 .insert_direct(key, vec![PairScope::View])
                 .expect("persist");
         }
-        devices.remember_revocations(&[revoked]);
+        devices.remember_revocations([hex::encode(revoked)]);
         drop(devices);
         let list = std::fs::read(&path).expect("list");
 
@@ -1581,6 +1631,113 @@ mod tests {
         assert_eq!(removed, vec![[1u8; KEY_LEN]]);
         assert!(devices.authorization(&[1u8; KEY_LEN]).is_none());
         assert!(!devices.is_admitted(&[1u8; KEY_LEN]));
+    }
+
+    fn snapshot_entry(n: u8) -> ConnectEntry {
+        ConnectEntry {
+            device_id: format!("device-{n}"),
+            key: [n; KEY_LEN],
+            scopes: PairScope::DEFAULT.to_vec(),
+            account_trusted: n % 2 == 0,
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn snapshot_writes_once_only_when_durable_state_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let registry = open_registry(&path);
+        let mut snapshot: Vec<_> = (1..=100).map(snapshot_entry).collect();
+        registry.reconcile_connect(&[]).1.unwrap();
+        assert_eq!(registry.writes.load(Ordering::Relaxed), 0);
+        registry.reconcile_connect(&snapshot).1.unwrap();
+        snapshot.reverse();
+        snapshot[0].scopes.reverse();
+        snapshot[0].scopes.push(PairScope::View);
+        registry.reconcile_connect(&snapshot).1.unwrap();
+        assert_eq!(registry.writes.load(Ordering::Relaxed), 1);
+        let registry = open_registry(&path);
+        assert!(!registry.is_admitted(&[2; KEY_LEN]));
+        registry.reconcile_connect(&snapshot).1.unwrap();
+        assert!(registry.is_admitted(&[2; KEY_LEN]));
+        assert!(!registry.is_admitted(&[1; KEY_LEN]));
+        assert_eq!(registry.writes.load(Ordering::Relaxed), 0);
+        snapshot[0].scopes.clear();
+        snapshot.pop();
+        snapshot.push(snapshot_entry(102));
+        registry.reconcile_connect(&snapshot).1.unwrap();
+        assert_eq!(registry.writes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn failed_snapshot_denies_additions_and_rotation_and_preserves_only_direct_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let registry = open_registry(&path);
+        registry
+            .insert_direct([4; KEY_LEN], vec![PairScope::View])
+            .unwrap();
+        registry
+            .reconcile_connect(&[
+                snapshot_entry(2),
+                snapshot_entry(4),
+                snapshot_entry(6),
+                snapshot_entry(8),
+            ])
+            .1
+            .unwrap();
+        let mut rotated = snapshot_entry(2);
+        rotated.key = [3; KEY_LEN];
+        rotated.account_trusted = false;
+        let mut claimed = snapshot_entry(6);
+        claimed.account_trusted = false;
+        let mut narrowed = snapshot_entry(8);
+        narrowed.scopes.clear();
+        let snapshot = [rotated, claimed, narrowed, snapshot_entry(10)];
+        registry.fail_persist_once();
+        registry.reconcile_connect(&snapshot).1.unwrap_err();
+        for n in [2, 3, 6, 10] {
+            assert!(!registry.is_admitted(&[n; KEY_LEN]));
+        }
+        for n in [4, 8] {
+            assert_eq!(
+                registry.scopes_for_key(&[n; KEY_LEN]),
+                Some(vec![PairScope::View])
+            );
+        }
+        assert!(path.with_file_name("devices.revoked").exists());
+        let reopened = open_registry(&path);
+        for n in [2, 3, 6, 10] {
+            assert!(!reopened.keys().contains(&[n; KEY_LEN]));
+        }
+        assert_eq!(
+            reopened.scopes_for_key(&[4; KEY_LEN]),
+            Some(vec![PairScope::View])
+        );
+        reopened.reconcile_connect(&snapshot).1.unwrap();
+        assert!(reopened.is_admitted(&[10; KEY_LEN]));
+        for n in [3, 6] {
+            assert!(reopened.is_pending(&[n; KEY_LEN]));
+            assert!(!reopened.is_admitted(&[n; KEY_LEN]));
+        }
+    }
+
+    #[test]
+    fn failed_revocation_is_retried_even_when_the_next_snapshot_matches_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let registry = open_registry(&path);
+        registry.reconcile_connect(&[snapshot_entry(2)]).1.unwrap();
+        registry.fail_persist_once();
+        registry.reconcile_connect(&[]).1.unwrap_err();
+        assert!(!registry.is_admitted(&[2; KEY_LEN]));
+        registry.reconcile_connect(&[]).1.unwrap();
+        assert_eq!(registry.writes.load(Ordering::Relaxed), 3);
+        assert!(!path.with_file_name("devices.revoked").exists());
+        assert!(open_registry(&path).is_empty());
+        registry.reconcile_connect(&[snapshot_entry(2)]).1.unwrap();
+        assert_eq!(open_registry(&path).len(), 1);
     }
 
     #[test]
