@@ -1,5 +1,6 @@
 import { RotateCwIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 
 import { SuggestInput, type Suggestion } from "@/components/ui/autocomplete";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
@@ -252,8 +253,8 @@ export function ModelStatus({
         aria-busy={busy}
         className="hit-area relative -my-0.5 inline-flex h-5 shrink-0 items-center gap-1 rounded-md px-1 text-xs text-fg-2 transition-colors duration-micro hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring"
       >
-        <RotateCwIcon className={cn("size-3", busy && "motion-safe:animate-spin")} aria-hidden />
-        {busy && !detecting ? t("models.refreshing") : t("models.refresh")}
+        <RotateCwIcon className={cn("size-3", busy && "q-spin")} aria-hidden />
+        <SwapLabel labels={[t("models.refresh"), t("models.refreshing")]} on={busy && !detecting} />
       </button>
     </div>
   );

@@ -1,6 +1,7 @@
-import { CheckIcon, CircleAlertIcon, LoaderCircleIcon } from "lucide-react";
+import { CheckIcon, CircleAlertIcon } from "lucide-react";
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { BusyIcon } from "@/components/common/BusyIcon";
 
 import { HARNESS_LABELS } from "@/lib/entities";
 
@@ -73,7 +74,7 @@ export function SidebarHarnessPill({ onOpen }: { onOpen: () => void }) {
       >
         <span className="q-upd-ic" style={{ marginRight: 6 }}>
           {pill.tone === "running" ? (
-            <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
+            <BusyIcon />
           ) : pill.tone === "done" ? (
             <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           ) : (

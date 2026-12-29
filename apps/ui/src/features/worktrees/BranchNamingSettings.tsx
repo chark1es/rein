@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { type ChipOption, ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import {
   type FieldSpec,
   type ScopedSettings,
@@ -130,7 +130,7 @@ function BranchNamingForm({ scoped }: { scoped: ScopedSettings<WorktreeSettings>
             aria-label={t("worktrees.naming.saveInstructions")}
             onClick={saveRules}
           >
-            {scoped.saving ? t("common:saving") : t("common:save")}
+            <SwapLabel labels={[t("common:save"), t("common:saving")]} on={scoped.saving} />
           </button>
         </div>
       ) : null}

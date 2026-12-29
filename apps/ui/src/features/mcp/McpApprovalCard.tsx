@@ -10,6 +10,7 @@
 import { ShieldCheckIcon } from "lucide-react";
 import { useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 
 import { pendingMcpApprovals, respondMcpApproval, useMcp } from "@/features/mcp/store";
 import { formatRelativeTime } from "@/lib/i18n";
@@ -109,7 +110,10 @@ export function McpApprovalCard() {
           disabled={blocked}
           onClick={() => answer("approve")}
         >
-          {sending ? t("mcp.approval.answering") : t("mcp.approval.approveOnce")}
+          <SwapLabel
+            labels={[t("mcp.approval.approveOnce"), t("mcp.approval.answering")]}
+            on={sending}
+          />
         </button>
       </div>
     </section>

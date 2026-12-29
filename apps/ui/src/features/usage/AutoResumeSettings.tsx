@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -321,7 +322,7 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
             disabled={saving || edited.length === 0}
             onClick={save}
           >
-            {saving ? t("common:saving") : t("resume.savePolicy")}
+            <SwapLabel labels={[t("resume.savePolicy"), t("common:saving")]} on={saving} />
           </button>
         </div>
       </div>

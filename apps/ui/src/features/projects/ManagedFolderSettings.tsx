@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 
 import { type ScopedResource, useComputerSetting } from "@/features/settingsScope/resource";
 import type { ScopeComputer } from "@/features/settingsScope/scope";
@@ -142,7 +143,7 @@ export function ManagedFolderSettings({ computer }: { computer: ScopeComputer })
             disabled={disabled || !dirty}
             onClick={() => saveManagedRoot(draft)}
           >
-            {saving ? t("common:saving") : t("common:save")}
+            <SwapLabel labels={[t("common:save"), t("common:saving")]} on={saving} />
           </button>
         </div>
       </div>

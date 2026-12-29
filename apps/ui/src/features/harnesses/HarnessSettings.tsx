@@ -2,7 +2,6 @@ import {
   CheckIcon,
   CircleArrowUpIcon,
   CopyIcon,
-  LoaderCircleIcon,
   MoreHorizontalIcon,
   PencilIcon,
   PlusIcon,
@@ -21,8 +20,10 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { BusyIcon } from "@/components/common/BusyIcon";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { HarnessIcon } from "@/components/thread/HarnessIcon";
 import { Button } from "@/components/ui/button";
 import {
@@ -177,7 +178,7 @@ function UpdateAdvisory({ row, source }: { row: HarnessVersionInfo; source: RowS
         title={updating ? t("harnesses.updating") : title}
       >
         {updating ? (
-          <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
+          <BusyIcon />
         ) : (
           <CircleArrowUpIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         )}
@@ -200,10 +201,8 @@ function UpdateAdvisory({ row, source }: { row: HarnessVersionInfo; source: RowS
             disabled={updating || !source.online}
             onClick={source.update}
           >
-            {updating ? (
-              <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-            ) : null}
-            {updating ? t("harnesses.updating") : t("harnesses.updateNow")}
+            {updating ? <BusyIcon /> : null}
+            <SwapLabel labels={[t("harnesses.updateNow"), t("harnesses.updating")]} on={updating} />
           </button>
         ) : null}
         {command ? (
@@ -316,7 +315,7 @@ function UpdateLogDialog({
             ) : (
               <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
             )}
-            {copied ? t("common:copied") : t("common:copy")}
+            <SwapLabel labels={[t("common:copy"), t("common:copied")]} on={copied} />
           </Button>
           <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
             {t("common:close")}
@@ -444,10 +443,11 @@ export function HarnessRow({ row, source }: { row: HarnessVersionInfo; source: R
                 disabled={updating || !source.online}
                 onClick={source.update}
               >
-                {updating ? (
-                  <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-                ) : null}
-                {updating ? t("harnesses.updating") : t("harnesses.update")}
+                {updating ? <BusyIcon /> : null}
+                <SwapLabel
+                  labels={[t("harnesses.update"), t("harnesses.updating")]}
+                  on={updating}
+                />
               </button>
             ) : null}
             {canInstall ? (
@@ -459,10 +459,11 @@ export function HarnessRow({ row, source }: { row: HarnessVersionInfo; source: R
                 disabled={installing || !source.online || !source.allowed}
                 onClick={source.install}
               >
-                {installing ? (
-                  <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-                ) : null}
-                {installing ? t("harnesses.installing") : t("harnesses.installButton")}
+                {installing ? <BusyIcon /> : null}
+                <SwapLabel
+                  labels={[t("harnesses.installButton"), t("harnesses.installing")]}
+                  on={installing}
+                />
               </button>
             ) : null}
           </div>
@@ -557,7 +558,10 @@ function AgentRow({
               strokeWidth={1.5}
               aria-hidden
             />
-            {agent.installed ? t("harnesses.acp.check") : t("harnesses.checkAgain")}
+            <SwapLabel
+              labels={[t("harnesses.checkAgain"), t("harnesses.acp.check")]}
+              on={agent.installed}
+            />
           </button>
           {managedBy === null ? (
             <Menu>
@@ -895,11 +899,10 @@ function AgentForm({
           onClick={() => void save()}
           disabled={saving}
         >
-          {saving
-            ? t("common:saving")
-            : agent === "new"
-              ? t("harnesses.acp.addAgent")
-              : t("common:saveChanges")}
+          <SwapLabel
+            labels={[t("common:saveChanges"), t("common:saving"), t("harnesses.acp.addAgent")]}
+            on={saving ? 1 : agent === "new" ? 2 : 0}
+          />
         </button>
       </div>
     </div>
@@ -1145,7 +1148,10 @@ function EveryMachineField({ frontName }: { frontName: string | null }) {
             disabled={everywhere || plan.checking || plan.count === 0}
             onClick={() => void updateEverywhere()}
           >
-            {everywhere ? t("harnesses.updating") : t("harnesses.machines.updateEverywhere")}
+            <SwapLabel
+              labels={[t("harnesses.machines.updateEverywhere"), t("harnesses.updating")]}
+              on={everywhere}
+            />
           </button>
         ) : null}
       </div>

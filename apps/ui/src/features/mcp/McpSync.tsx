@@ -10,6 +10,7 @@
  * confirmed the other. Secret values never reach the app: a server whose
  * values have not arrived says it is waiting for them, and on what.
  */
+
 import {
   CloudOffIcon,
   KeyRoundIcon,
@@ -19,6 +20,7 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import { attachedToLocalDaemon } from "@/features/remote/computerSignIn";
 import type { McpServerView, McpSyncConflict, McpSyncHold, McpSyncMachine } from "@/gen";
@@ -164,7 +166,10 @@ function ConfirmMachine({ machine, local }: { machine: McpSyncMachine; local: bo
               disabled={busy}
               onClick={() => void confirmMcpMachine(machine.device_id, machine.fingerprint, true)}
             >
-              {accept ? t("mcp.sync.confirmAccept") : t("mcp.sync.confirmSend")}
+              <SwapLabel
+                labels={[t("mcp.sync.confirmSend"), t("mcp.sync.confirmAccept")]}
+                on={accept}
+              />
             </Button>
           </div>
         ) : (
@@ -381,7 +386,7 @@ function ConflictRow({ conflict }: { conflict: McpSyncConflict }) {
             }
             onClick={() => setRenaming(!renaming)}
           >
-            {renaming ? t("common:cancel") : t("mcp.sync.keepBothTrigger")}
+            <SwapLabel labels={[t("mcp.sync.keepBothTrigger"), t("common:cancel")]} on={renaming} />
           </Button>
         </div>
         {renaming ? (

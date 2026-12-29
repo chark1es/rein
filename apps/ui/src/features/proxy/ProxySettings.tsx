@@ -22,6 +22,7 @@ import {
 import { Trans, useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
@@ -401,7 +402,7 @@ function ProbeRows({ profile }: { profile: ProxyProfile }) {
               aria-expanded={!hidden}
               onClick={() => setHidden(!hidden)}
             >
-              {hidden ? t("proxy.probe.show") : t("proxy.probe.hide")}
+              <SwapLabel labels={[t("proxy.probe.hide"), t("proxy.probe.show")]} on={hidden} />
             </button>
           ) : null}
           <button
@@ -722,7 +723,7 @@ function AddProfile({ onClose }: { onClose: () => void }) {
               });
           }}
         >
-          {saving ? t("common:saving") : t("proxy.add.save")}
+          <SwapLabel labels={[t("proxy.add.save"), t("common:saving")]} on={saving} />
         </button>
       </div>
     </div>
@@ -1266,7 +1267,7 @@ function ApplyBar({ profile }: { profile: ProxyProfile }) {
         disabled={!dirty || applying || !readOk}
         onClick={() => void proxy.applyProxyOverrides(profile.id)}
       >
-        {applying ? t("proxy.apply.restarting") : t("proxy.apply.button")}
+        <SwapLabel labels={[t("proxy.apply.button"), t("proxy.apply.restarting")]} on={applying} />
       </button>
     </div>
   );

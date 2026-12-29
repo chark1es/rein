@@ -10,6 +10,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { RegionBoundary } from "@/components/shell/ErrorBoundaries";
 import { PhoneApprovalSheet, PhonePanelSheet, RewindDialog } from "@/components/shell/lazyDialogs";
 import { TerminalPanel } from "@/components/shell/lazyPanes";
@@ -508,7 +509,10 @@ export function ThreadPane({ threadId }: { threadId: string }) {
                   ) : (
                     <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                   )}
-                  {diagnosticsCopied ? t("common:copied") : t("pane.copyDiagnostics")}
+                  <SwapLabel
+                    labels={[t("pane.copyDiagnostics"), t("common:copied")]}
+                    on={diagnosticsCopied}
+                  />
                 </button>
               </CollapsiblePanel>
             </Collapsible>

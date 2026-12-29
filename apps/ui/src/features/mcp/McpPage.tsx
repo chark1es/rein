@@ -1,3 +1,4 @@
+import { SwapLabel } from "@/components/common/SwapLabel";
 import "@/styles/settings.css";
 import {
   CheckCircle2Icon,
@@ -248,7 +249,7 @@ function ResolvePanel({ server, close }: { server: McpServerView; close: () => v
           {t("common:cancel")}
         </button>
         <button type="submit" className="q-btn primary" disabled={busy || !target}>
-          {busy ? t("mcp.resolve.resolving") : t("mcp.resolve.resolve")}
+          <SwapLabel labels={[t("mcp.resolve.resolve"), t("mcp.resolve.resolving")]} on={busy} />
         </button>
       </div>
     </form>
@@ -370,9 +371,10 @@ function Targets({ server }: { server: McpServerView }) {
                       void unshareMcpServer(server.name, id).finally(() => setUnsharing(false));
                     })}
                   >
-                    {unshare.armed === id
-                      ? t("mcp.confirmUnshare")
-                      : t("mcp.sharedFromHere.unshare")}
+                    <SwapLabel
+                      labels={[t("mcp.sharedFromHere.unshare"), t("mcp.confirmUnshare")]}
+                      on={unshare.armed === id}
+                    />
                   </Button>
                 </>
               ) : null}
@@ -701,7 +703,10 @@ function EmptyState({
           </Button>
           <Button variant="secondary" onClick={onImport}>
             <UploadIcon className="q-icon s14" aria-hidden />{" "}
-            {found > 0 ? t("mcp.empty.importFound", { count: found }) : t("mcp.import")}
+            <SwapLabel
+              labels={[t("mcp.import"), t("mcp.empty.importFound", { count: found })]}
+              on={found > 0}
+            />
           </Button>
         </div>
       </div>

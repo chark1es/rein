@@ -3,11 +3,12 @@
  * sees. Folders rein does not manage are moved aside, never deleted unless
  * the person confirms a delete for that folder by name.
  */
+
 import { Link2Icon, Trash2Icon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -340,7 +341,10 @@ export function ManagedReviewDialog({ open, onClose }: { open: boolean; onClose:
                 else void apply();
               }}
             >
-              {busy ? t("skills.review.working") : t("skills.review.confirm")}
+              <SwapLabel
+                labels={[t("skills.review.confirm"), t("skills.review.working")]}
+                on={busy}
+              />
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -609,7 +613,10 @@ export function DisabledSkills() {
         ) : null}
         {count || report || (isPhone && selecting) ? (
           <Button variant="ghost" disabled={busy} onClick={clear}>
-            {count || report ? t("skills.bulk.clear") : t("common:cancel")}
+            <SwapLabel
+              labels={[t("common:cancel"), t("skills.bulk.clear")]}
+              on={Boolean(count || report)}
+            />
           </Button>
         ) : null}
         {count ? (

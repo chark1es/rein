@@ -5,10 +5,12 @@
  * that decide which harnesses get rein's own tools. The daemon owns the state;
  * this page is the view and the two actions people need (copy the URL, revoke).
  */
+
 import { CheckIcon, CopyIcon, KeyRoundIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { HarnessIcon } from "@/components/thread/HarnessIcon";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { useOwnDaemon } from "@/features/remote/ownDaemon";
@@ -70,7 +72,7 @@ function CopyButton({ value, label }: { value: string; label: string }) {
       ) : (
         <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       )}
-      {copied ? t("common:copied") : t("access.copyMcpUrl")}
+      <SwapLabel labels={[t("access.copyMcpUrl"), t("common:copied")]} on={copied} />
     </button>
   );
 }

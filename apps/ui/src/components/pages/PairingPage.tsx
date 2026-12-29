@@ -1,8 +1,8 @@
 import { CheckIcon, ChevronLeftIcon } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { scopeLabel, scopeSub } from "@/features/remote/pairingScopeLabels";
 import { isCompleteShortCode, maskShortCode, SCOPE_OPTIONS } from "@/features/remote/pairingScopes";
 import { remoteErrorText } from "@/features/remote/remoteError";
@@ -170,7 +170,7 @@ export function PairingPage() {
             disabled={waiting}
             onClick={() => void confirmPairingSas()}
           >
-            {waiting ? t("sas.waitingHost") : t("sas.match")}
+            <SwapLabel labels={[t("sas.match"), t("sas.waitingHost")]} on={waiting} />
           </button>
         </div>
       </main>
@@ -309,13 +309,15 @@ export function PairingPage() {
             alreadyPaired ? navigate({ kind: "inbox" }, { root: true }) : void claim()
           }
         >
-          {alreadyPaired
-            ? t("actions.openThreads")
-            : claiming || busy
-              ? t("actions.pairing")
-              : pending
-                ? t(web ? "actions.pairPhoneWeb" : "actions.pairPhone")
-                : t("actions.pairCode")}
+          <SwapLabel
+            labels={[
+              t("actions.pairCode"),
+              t("actions.openThreads"),
+              t("actions.pairing"),
+              t(web ? "actions.pairPhoneWeb" : "actions.pairPhone"),
+            ]}
+            on={alreadyPaired ? 1 : claiming || busy ? 2 : pending ? 3 : 0}
+          />
         </button>
       </div>
     </main>

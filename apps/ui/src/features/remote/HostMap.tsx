@@ -1,8 +1,9 @@
+import { BusyIcon } from "@/components/common/BusyIcon";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import "./hostMap.css";
 import {
   ChevronDownIcon,
   CircleArrowUpIcon,
-  LoaderIcon,
   MonitorIcon,
   PencilIcon,
   SmartphoneIcon,
@@ -220,7 +221,10 @@ function ThreadsFact({ threads, up }: { threads: readonly ThreadSummary[]; up: b
             aria-expanded={expanded}
             onClick={() => setExpanded(!expanded)}
           >
-            {expanded ? t("hosts.map.showLess") : t("hosts.map.moreThreads", { count: more })}
+            <SwapLabel
+              labels={[t("hosts.map.moreThreads", { count: more }), t("hosts.map.showLess")]}
+              on={expanded}
+            />
             <ChevronDownIcon size={13} aria-hidden />
           </button>
         </li>
@@ -643,9 +647,7 @@ export function HostMap({
                         disabled={busy !== null}
                         onClick={() => node.machine && void activateMachine(node.machine.id)}
                       >
-                        {node.machine.id === connectingId ? (
-                          <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-                        ) : null}
+                        {node.machine.id === connectingId ? <BusyIcon /> : null}
                         {t("hosts.connect")}
                       </button>
                     ) : null}

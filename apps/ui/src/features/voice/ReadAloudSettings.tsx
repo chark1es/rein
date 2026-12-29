@@ -1,7 +1,7 @@
 import { useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { activeLocale, formatNumber } from "@/lib/i18n";
 
 import {
@@ -107,7 +107,10 @@ export function ReadAloudSettings() {
                 : startReadAloud(SAMPLE_ID, t("voice.readAloud.sample"))
             }
           >
-            {reading ? t("voice.readAloud.stop") : t("voice.readAloud.listen")}
+            <SwapLabel
+              labels={[t("voice.readAloud.listen"), t("voice.readAloud.stop")]}
+              on={reading}
+            />
           </button>
         </div>
       </div>
