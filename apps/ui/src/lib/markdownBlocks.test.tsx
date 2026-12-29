@@ -72,6 +72,16 @@ const TRICKY = [
   "one\n\ntwo\r\n\r\nthree",
   "one\n\n```html\n<b>\n```\n\n<div>\n\nthree",
   // Past the point where cutting stops, a definition still reaches back.
+  // A fence behind a list marker: its closing line is not an opener.
+  "see [ref]\n\n- ~~~\n  code\n  ~~~\n\n[ref]: https://example.com\n\nend",
+  "see [ref]\n\n1. ```js\n   code\n   ```\n\n[ref]: https://example.com\n\nend",
+  // Opened deeper than it closes, and the other way around.
+  "see [ref]\n\n- item\n\n    ~~~\n    code\n  ~~~\n\n[ref]: https://example.com\n\nend",
+  "see [ref]\n\n- item\n\n  ~~~\n  code\n    ~~~\n\n[ref]: https://example.com\n\nend",
+  // The list ends, and what follows is followed again.
+  "a\n\n- ```\n  x\n\nout\n\n```html\n<b>\n\n</b>\n```\n\nend",
+  // A line that stops the cutting until its info string turns it into text.
+  "a\n\n- ~~~\n  x\n  ```b`c\n\nd\n\ne",
   "see [ref]\n\n* item\n\n  ```\n  code\nout\n\n[ref]: https://example.com\n\nend",
 ];
 
@@ -106,6 +116,19 @@ describe("splitMarkdownBlocks", () => {
         "Two.",
       ]);
     }
+  });
+
+  it("keeps a link whole with its definition after a fence behind a list marker", () => {
+    const fence = "- ~~~\n  code\n  ~~~\n\n";
+    expect(splitMarkdownBlocks(`See [a].\n\n${fence}[a]: https://example.com`)).toBeNull();
+    // With no definition, what came before the fence is still cut off.
+    expect(splitMarkdownBlocks(`One.\n\nTwo.\n\n${fence}Three.`)?.[0]).toBe("One.\n\n");
+  });
+
+  it("reads a rule of many dashes at once", () => {
+    const started = performance.now();
+    splitMarkdownBlocks(`${"-   ".repeat(5_000)}x`);
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 
   it("keeps text with document-wide syntax whole", () => {
