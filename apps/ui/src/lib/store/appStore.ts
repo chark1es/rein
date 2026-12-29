@@ -3689,19 +3689,57 @@ async function saveBackground(
   );
 }
 
-/** A background computer's saved list, shown while it connects; its cursor seeds the subscribe. */
+type SavedHost = NonNullable<Awaited<ReturnType<ThreadCache["loadTarget"]>>>;
+
+/** How long a saved list already read waits for the others' (ADR-297). */
+const SAVED_LISTS_WAIT_MS = 150;
+/** Saved lists still being read, and what shows the ones that were. */
+let savedReads = 0;
+let savedShows: Array<() => void> = [];
+let savedShowTimer: ReturnType<typeof setTimeout> | null = null;
+
+function showSavedLists(): void {
+  if (savedShowTimer !== null) clearTimeout(savedShowTimer);
+  savedShowTimer = null;
+  for (const show of savedShows.splice(0)) show();
+}
+
+/**
+ * A background computer's saved list, shown while it connects; its cursor
+ * seeds the subscribe. Computers kept together (a launch) are read one after
+ * another and shown in one go, so the merged list moves once for all of them.
+ */
 async function showSavedBackground(key: MachineKey, app: ReinClient): Promise<CursorSeed | null> {
   const cache = cacheFor(key);
   const target = cacheTargetFor(key);
   if (!cache || target === null) return null;
-  let saved: Awaited<ReturnType<ThreadCache["loadTarget"]>>;
+  savedReads += 1;
+  let saved: SavedHost | null;
   try {
     saved = await cache.loadTarget(target);
   } catch {
-    return null;
+    saved = null;
+  } finally {
+    savedReads -= 1;
   }
-  if (!saved || background.get(key)?.client !== app) return null;
-  const found = saved;
+  if (saved) {
+    const found = saved;
+    savedShows.push(() => showSavedOf(key, app, target, found));
+  }
+  if (savedReads === 0) showSavedLists();
+  else if (saved) savedShowTimer ??= setTimeout(showSavedLists, SAVED_LISTS_WAIT_MS);
+  return saved?.journalId ? { journalId: saved.journalId, seq: saved.cursor } : null;
+}
+
+/** Puts a computer's saved list on its own copy, or in front if it came there meanwhile. */
+function showSavedOf(key: MachineKey, app: ReinClient, target: string, found: SavedHost): void {
+  if (app === client) {
+    showSavedInFront(app, target, found);
+    return;
+  }
+  const info = background.get(key)?.ready;
+  // Its hello named another journal since: those rows are not its own (ADR-094).
+  if (info && hostKeyFor(info.journalId ?? null, info.daemonMachineId) !== found.hostKey) return;
   const state = getState();
   patchBackground(app, (slice) => {
     // Its own list already arrived.
@@ -3719,7 +3757,6 @@ async function showSavedBackground(key: MachineKey, app: ReinClient): Promise<Cu
       savedData: { savedAt: found.savedAt, hostKey: found.hostKey },
     };
   });
-  return found.journalId ? { journalId: found.journalId, seq: found.cursor } : null;
 }
 
 /**
@@ -4345,6 +4382,10 @@ export function resetMachinesForTests(): void {
   frontSettled = false;
   cancelBackgroundSave();
   savedElsewhere = null;
+  savedShows = [];
+  if (savedShowTimer !== null) clearTimeout(savedShowTimer);
+  savedShowTimer = null;
+  primed = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -4517,6 +4558,34 @@ function dropShownView(): void {
   });
 }
 
+/** How long the first render waits for the saved list (ADR-297). */
+const FIRST_RENDER_WAIT_MS = 150;
+/** The saved list read before the first render, for `startConnection` to go on with. */
+let primed: { target: string; read: Promise<SavedHost | null> } | null = null;
+
+/**
+ * Reads the saved list of the computer the app opens on and puts it in the
+ * store before the first render, so the first frame already has the threads.
+ * A read slower than {@link FIRST_RENDER_WAIT_MS} shows them as it lands, as
+ * before. Call it once the platform's secrets and launch links are in: they
+ * decide which computer that is.
+ */
+export async function primeSavedThreads(): Promise<void> {
+  if (started || primed !== null || needsComputer(readBootConfig())) return;
+  const target = cacheTarget();
+  const cache = cacheFor(envMachineKey());
+  if (target === null || !cache) return;
+  const read = cache.loadTarget(target).catch(() => null);
+  primed = { target, read };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), FIRST_RENDER_WAIT_MS);
+  });
+  const saved = await Promise.race([read, late]);
+  clearTimeout(timer);
+  if (saved && !started) putSavedInFront(saved);
+}
+
 /**
  * Shows the saved list for `target` while `app` connects, and resolves the
  * cursor it was saved at for the first subscribe.
@@ -4526,16 +4595,35 @@ async function showSavedThreads(
   target: string | null,
 ): Promise<CursorSeed | null> {
   const cache = frontCache();
+  const early = primed?.target === target ? primed.read : null;
+  primed = null;
   if (!cache || target === null) return null;
-  let saved: Awaited<ReturnType<ThreadCache["loadTarget"]>>;
+  let saved: SavedHost | null;
   try {
-    saved = await cache.loadTarget(target);
+    saved = await (early ?? cache.loadTarget(target));
   } catch {
     return null;
   }
-  // The daemon answered first, or the connection was replaced: its own list
-  // is (or will be) on screen, and nothing saved may cover it.
-  if (!saved || app !== client || liveHostKey !== null || cacheTargetKey !== target) return null;
+  return saved && showSavedInFront(app, target, saved) && saved.journalId
+    ? { journalId: saved.journalId, seq: saved.cursor }
+    : null;
+}
+
+/**
+ * Puts a saved list on screen for `app`'s computer. False when it may not: the
+ * daemon answered first, or the connection was replaced, so its own list is (or
+ * will be) on screen and nothing saved may cover it.
+ */
+function showSavedInFront(app: ReinClient, target: string, saved: SavedHost): boolean {
+  if (app !== client || liveHostKey !== null || cacheTargetKey !== target) return false;
+  // Already there since before the first render.
+  if (viewHostKey !== saved.hostKey || getState().savedData?.savedAt !== saved.savedAt) {
+    putSavedInFront(saved);
+  }
+  return true;
+}
+
+function putSavedInFront(saved: SavedHost): void {
   const state = getState();
   const threads: Record<ThreadId, ThreadSummary> = {};
   for (const summary of saved.threads) threads[summary.thread_id] = summary;
@@ -4557,7 +4645,6 @@ async function showSavedThreads(
   });
   const route = getState().ui.route;
   if (route.kind === "thread") ensureThread(route.threadId);
-  return saved.journalId ? { journalId: saved.journalId, seq: saved.cursor } : null;
 }
 
 /** The saved host whose logs apply to what is on screen now. */

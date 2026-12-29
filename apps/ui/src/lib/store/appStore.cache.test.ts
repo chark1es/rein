@@ -341,6 +341,60 @@ describe("boot from saved threads", () => {
   });
 });
 
+describe("the first frame (ADR-297)", () => {
+  const titles = (app: AppStore) =>
+    Object.values(app.getState().threads).map((thread) => thread.title);
+
+  it("has the saved threads before anything connects, put there once", async () => {
+    const app = await import("./appStore");
+    app.setThreadCacheForTests(await savedCache());
+    await app.primeSavedThreads();
+    expect(titles(app)).toEqual(["Saved one", "Saved two"]);
+    expect(app.getState().loadingThreads).toBe(false);
+
+    const shown = app.getState().threads;
+    app.startConnection();
+    await flush();
+    expect(app.getState().threads).toBe(shown);
+    await expect(fake.seeds[0]).resolves.toEqual({ journalId: "jrn_a", seq: 40 });
+  });
+
+  it("never waits long for a slow store, and shows its threads when they come", async () => {
+    const cache = await savedCache();
+    const saved = await cache.loadTarget("machine:m_1");
+    let answer: (value: typeof saved) => void = () => undefined;
+    const reads = vi.spyOn(cache, "loadTarget").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const app = await import("./appStore");
+    app.setThreadCacheForTests(cache);
+    vi.useFakeTimers();
+    const primed = app.primeSavedThreads();
+    await vi.advanceTimersByTimeAsync(150);
+    await primed;
+    expect(titles(app)).toEqual([]);
+
+    app.startConnection();
+    answer(saved);
+    await flush();
+    expect(titles(app)).toEqual(["Saved one", "Saved two"]);
+    // The read already under way was enough.
+    expect(reads).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows nothing saved for a computer with no identity yet", async () => {
+    fake.config.remote = false;
+    fake.active.current = null;
+    const app = await import("./appStore");
+    app.setThreadCacheForTests(await savedCache());
+    await app.primeSavedThreads();
+    expect(titles(app)).toEqual([]);
+  });
+});
+
 describe("catching up once connected", () => {
   it("rebuilds a saved log from 0 even after a confirmed cursor, keeping the saved copy on screen until then", async () => {
     // A thread with an attachment and a finished tool call, as the daemon

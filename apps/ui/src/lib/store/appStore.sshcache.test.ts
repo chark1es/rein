@@ -346,6 +346,44 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
     }
   });
 
+  it("shows the saved lists of computers kept together in one go (ADR-297)", async () => {
+    for (const id of ["one", "two"]) {
+      await cache.saveHost(`machine:m_${id}`, {
+        hostKey: `journal:jrn_${id}`,
+        journalId: `jrn_${id}`,
+        machineId: `m_${id}`,
+        cursor: 1,
+        threads: [thread("t_9", `host_${id}`, `Saved on ${id}`)],
+        threadSeqs: {},
+        hosts: [],
+        localHostId: `host_${id}`,
+      });
+    }
+    const read = cache.loadTarget.bind(cache);
+    let release: () => void = () => undefined;
+    const slow = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(cache, "loadTarget").mockImplementation(async (target) => {
+      if (target === "machine:m_two") await slow;
+      return read(target);
+    });
+    const shown = (id: string) => store.getState().elsewhere[`machine:m_${id}`]?.threads.t_9?.title;
+    for (const id of ["one", "two"]) {
+      store.keepMachine(
+        `machine:m_${id}`,
+        { name: id },
+        () => fake.makeClient(id, fake.answerFor(id)) as unknown as ReinClient,
+      );
+    }
+    await flush();
+    // The first is read, and waits a moment for the other.
+    expect(shown("one")).toBeUndefined();
+    release();
+    await vi.waitFor(() => expect(shown("two")).toBe("Saved on two"));
+    expect(shown("one")).toBe("Saved on one");
+  });
+
   it("writes every computer at once when the page is hidden, and nothing after a sign-out", async () => {
     await vi.waitFor(async () =>
       expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
