@@ -1682,7 +1682,10 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   padding-top: 0;
   padding-bottom: 0;
 }
+/* One line's room, drawn or not: the receipt comes and goes without moving
+   the thread. */
 .q-stream .q-receipt {
+  min-height: 28px;
   padding-top: 0;
   padding-bottom: 12px;
 }
@@ -1695,6 +1698,9 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   display: flex;
   justify-content: center;
   pointer-events: none;
+  /* A selection across the thread copies its words, not this button's. */
+  user-select: none;
+  -webkit-user-select: none;
 }
 .q-stream-jump-btn {
   position: absolute;
@@ -1752,6 +1758,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   top: 0;
   left: 32px;
   right: 32px;
+  /* What a row layers (an app's question, a code block's header) stays in it. */
+  isolation: isolate;
 }
 .q-turn {
   margin-bottom: 24px;
@@ -1963,6 +1971,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   overflow-wrap: anywhere;
 }
 .q-you-meta {
+  /* As tall with words alone (Sending) as with the buttons that follow. */
+  min-height: 22px;
   font-size: 12px;
   color: var(--fg-3);
   display: flex;
@@ -2448,9 +2458,12 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
     opacity: 1;
   }
 }
+/* Under a reply from its first word on, so its actions push nothing when
+   they come. While the turn runs its last one holds the live line. */
 .q-msg-foot {
   display: flex;
-  height: 22px;
+  align-items: center;
+  min-height: 22px;
   margin: -2px 0 6px -4px;
 }
 /* Find in thread (ADR-110): a small bar over the conversation's top edge. */
@@ -2549,7 +2562,7 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
 /* Message actions take a thumb on touch: the icon stays small, the target grows. */
 @media (pointer: coarse) {
   .q-msg-foot {
-    height: 36px;
+    min-height: 36px;
     gap: 4px;
     margin: -4px 0 4px -10px;
   }
@@ -3319,6 +3332,16 @@ dl.q-tool-io-in {
 .q-live-line > :first-child {
   flex: none;
   margin-inline: 1px 3px;
+}
+/* In a reply's foot, whose own margin hangs its buttons' padding outside. */
+.q-msg-foot > .q-live-line {
+  min-width: 0;
+  margin: 0 8px 0 4px;
+}
+@media (pointer: coarse) {
+  .q-msg-foot > .q-live-line {
+    margin-left: 10px;
+  }
 }
 /* A provider retry (ADR-201): the label opens the provider's own words,
    which a phone cannot hover for. */

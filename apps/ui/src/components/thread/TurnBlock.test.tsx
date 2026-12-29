@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { Event, ThreadSummary, Usage } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
-import { createThreadLog, foldEvent, type StreamTurn } from "@/lib/store/projection";
+import { createThreadLog, foldEvent, type StreamTurn, type TurnItem } from "@/lib/store/projection";
 import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
 await ensureNamespaces(["composer", "ide"]);
@@ -355,6 +355,64 @@ describe("TurnBlock", () => {
     expect(markup).toContain("Thinking");
     expect(markup).not.toContain("live<");
     expect(markup).not.toContain(`on ${summary.host}`);
+  });
+
+  it("keeps one foot under the last reply, with the live line and then the actions in it", () => {
+    const reply = (streaming: boolean): TurnItem => ({
+      kind: "message",
+      itemId: "item_2",
+      role: "assistant",
+      text: "working on it",
+      attachments: [],
+      streaming,
+    });
+    const show = (turn: StreamTurn, agent_state: ThreadSummary["agent_state"]) =>
+      renderToStaticMarkup(
+        <TurnBlock
+          turn={turn}
+          turns={[turn]}
+          threadId="thread_1"
+          {...turnSummaryProps({ ...summary, tab: "working", agent_state })}
+          onReply={() => {}}
+        />,
+      );
+    const feet = (markup: string) => markup.split('class="q-msg-foot"').length - 1;
+    const cue = userOnlyTurn("running").items;
+
+    // From the first word on there is a foot, and what the agent does is in
+    // it, not in a line of its own that would go when the reply ends.
+    const streaming = show(
+      { ...userOnlyTurn("running"), items: [...cue, reply(true)] },
+      "thinking",
+    );
+    expect(feet(streaming)).toBe(1);
+    expect(streaming).toMatch(/class="q-msg-foot"><div class="q-live-line q-live-state">/);
+    expect(streaming).not.toContain('aria-label="Copy message"');
+
+    const ended = show({ ...userOnlyTurn("completed"), items: [...cue, reply(false)] }, "done");
+    expect(feet(ended)).toBe(1);
+    expect(ended).not.toContain("q-live-line");
+    expect(ended.slice(ended.indexOf("q-msg-foot"))).toContain('aria-label="Copy message"');
+
+    // Something else came after the reply: the live line follows it, in a row
+    // as tall as the foot a next reply brings.
+    const planned = show(
+      {
+        ...userOnlyTurn("running"),
+        items: [
+          ...cue,
+          reply(false),
+          {
+            kind: "plan",
+            itemId: "plan_1",
+            entries: [{ content: "Write the test", status: "pending", priority: "medium" }],
+          },
+        ],
+      },
+      "thinking",
+    );
+    expect(feet(planned)).toBe(2);
+    expect(planned.indexOf("q-live-state")).toBeGreaterThan(planned.indexOf("Write the test"));
   });
 
   it("says the provider is retrying, with its count, instead of what the agent does", () => {

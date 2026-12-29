@@ -1,4 +1,9 @@
-import { observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
+import {
+  defaultRangeExtractor,
+  observeElementRect,
+  type Range as RowRange,
+  useVirtualizer,
+} from "@tanstack/react-virtual";
 import { ArrowDownIcon, CircleCheckIcon, RotateCcwIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -79,7 +84,11 @@ export function PendingTurn({ threadId, message }: { threadId: string; message: 
     const uncertain = message.uncertain === true;
     return (
       <div className="q-turn q-you-msg" data-unsent={uncertain ? "uncertain" : "unsent"}>
-        {message.text ? <div className="q-bubble">{message.text}</div> : null}
+        {message.text ? (
+          <div className="q-bubble" dir="auto">
+            {message.text}
+          </div>
+        ) : null}
         <MessageAttachments attachments={message.attachments} align="end" />
         <div className="q-you-meta">
           <span className={uncertain ? undefined : "q-unsent"}>
@@ -108,7 +117,11 @@ export function PendingTurn({ threadId, message }: { threadId: string; message: 
   }
   return (
     <div className={cn("q-turn q-you-msg", message.sending && "q-faint")}>
-      {message.text ? <div className="q-bubble">{message.text}</div> : null}
+      {message.text ? (
+        <div className="q-bubble" dir="auto">
+          {message.text}
+        </div>
+      ) : null}
       <MessageAttachments attachments={message.attachments} align="end" />
       <div className="q-you-meta">
         <span>
@@ -153,25 +166,32 @@ export function ThreadReceipt({ summary, turns }: { summary: ThreadSummary; turn
     written.find((turn) => turn.imported && turn.harness)?.harness ??
     summary.harness;
   return (
-    <div className="q-col q-receipt">
-      <div className="q-live-line">
-        <CircleCheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        <span>
-          {imported
-            ? t("stream.imported", {
-                harness: harnessLabel(source),
-                time: absoluteTime(summary.last_activity),
-              })
-            : t("stream.finished", {
-                time: absoluteTime(summary.last_activity),
-                duration: formatDuration(summary.usage.duration_ms),
-                tokens: formatTokens(summary.usage.input_tokens + summary.usage.output_tokens),
-                cost: formatCost(summary.usage.cost_micros),
-              })}
-        </span>
-      </div>
+    <div className="q-live-line">
+      <CircleCheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+      <span>
+        {imported
+          ? t("stream.imported", {
+              harness: harnessLabel(source),
+              time: absoluteTime(summary.last_activity),
+            })
+          : t("stream.finished", {
+              time: absoluteTime(summary.last_activity),
+              duration: formatDuration(summary.usage.duration_ms),
+              tokens: formatTokens(summary.usage.input_tokens + summary.usage.output_tokens),
+              cost: formatCost(summary.usage.cost_micros),
+            })}
+      </span>
     </div>
   );
+}
+
+/** How long after its send a pending message still counts as just sent, in ms. */
+const JUST_SENT_MS = 10_000;
+
+/** The key of the row holding `node`, or null outside the rows. */
+function rowKeyAt(node: Node | null): string | null {
+  const element = node instanceof Element ? node : node?.parentElement;
+  return element?.closest<HTMLElement>(".q-vrow")?.dataset.rowKey ?? null;
 }
 
 /** The window's height, or 0 where there is no window. */
@@ -317,11 +337,60 @@ export function ThreadStream({
     [turns],
   );
 
+  // Rows a selection runs through stay mounted while it lasts: a row that
+  // left the page would take its part of the selection with it, and Copy
+  // would give only the rest.
+  const selectedRows = useRef<readonly [string, string] | null>(null);
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
+  useEffect(() => {
+    const onSelectionChange = () => {
+      const selection = document.getSelection();
+      const scroller = scrollRef.current;
+      selectedRows.current = null;
+      if (!selection || selection.isCollapsed || !scroller) return;
+      const inside = (node: Node | null) => (scroller.contains(node) ? rowKeyAt(node) : null);
+      const from = inside(selection.anchorNode);
+      const to = inside(selection.focusNode);
+      // One end outside the rows (the composer) still keeps the other's row.
+      if (from !== null || to !== null) {
+        selectedRows.current = [(from ?? to) as string, (to ?? from) as string];
+      }
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => document.removeEventListener("selectionchange", onSelectionChange);
+  }, []);
+  const rangeExtractor = useCallback((range: RowRange) => {
+    const shown = defaultRangeExtractor(range);
+    const selected = selectedRows.current;
+    if (!selected) return shown;
+    const ends = selected.map((key) => rowsRef.current.findIndex((row) => row.key === key));
+    const known = ends.filter((index) => index >= 0);
+    if (known.length === 0) return shown;
+    const kept = new Set(shown);
+    for (let index = Math.min(...known); index <= Math.max(...known); index += 1) kept.add(index);
+    return [...kept].sort((left, right) => left - right);
+  }, []);
+
+  const totalSize = useRef(-1);
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_ESTIMATE,
     overscan: 4,
+    rangeExtractor,
+    // A row that grew moves the rows below it, and the end, in the frame that
+    // paints it: through React they would follow a frame later, overlapped
+    // until then (ADR-295). `top`, not a transform, which would give each row
+    // a compositor layer and its text greyscale edges.
+    directDomUpdates: true,
+    directDomUpdatesMode: "position",
+    onChange: (instance) => {
+      const total = instance.getTotalSize();
+      if (total === totalSize.current) return;
+      totalSize.current = total;
+      follow.resized();
+    },
     paddingStart,
     paddingEnd: STREAM_PADDING_END,
     // The first frame already shows the rows it will rest on: the newest, or
@@ -337,6 +406,14 @@ export function ThreadStream({
       observeElementRect(instance, (rect) => callback(measuredOrViewport(rect, viewportHeight()))),
   });
   virtualizerRef.current = virtualizer;
+  // The virtualizer writes the column's height itself.
+  const setColumn = useCallback(
+    (node: HTMLDivElement | null) => {
+      columnRef.current = node;
+      virtualizer.containerRef(node);
+    },
+    [virtualizer],
+  );
 
   const lastRow = rows[rows.length - 1];
   const lastItem =
@@ -393,6 +470,21 @@ export function ThreadStream({
   useEffect(() => {
     if (rows.length > 0) follow.request();
   }, [signature, rows.length, follow]);
+
+  // Whoever sends wants to see it, wherever they had scrolled. Pending rows
+  // are only ever this device's own; one that comes back after a restart was
+  // written long before.
+  const seenPending = useRef(new Set(pending.map((message) => message.id)));
+  useLayoutEffect(() => {
+    const sent = pending.some(
+      (message) =>
+        !seenPending.current.has(message.id) &&
+        message.sending &&
+        Date.now() - Date.parse(message.at) < JUST_SENT_MS,
+    );
+    seenPending.current = new Set(pending.map((message) => message.id));
+    if (sent) follow.follow();
+  }, [pending, follow]);
 
   const goToTurn = useCallback(
     (next: number) => {
@@ -509,11 +601,7 @@ export function ThreadStream({
       <span className="sr-only" role="status" aria-live="polite">
         {earlierStatus}
       </span>
-      <div
-        ref={columnRef}
-        className="q-col q-col-v"
-        style={{ height: virtualizer.getTotalSize(), position: "relative" }}
-      >
+      <div ref={setColumn} className="q-col q-col-v" style={{ position: "relative" }}>
         {earlier ? (
           <div
             ref={earlierRef}
@@ -548,10 +636,8 @@ export function ThreadStream({
               key={item.key}
               ref={virtualizer.measureElement}
               data-index={item.index}
+              data-row-key={row.key}
               className="q-vrow"
-              style={{
-                transform: `translateY(${item.start}px)`,
-              }}
             >
               {row.kind === "turn" ? (
                 <TurnBlock
@@ -580,7 +666,10 @@ export function ThreadStream({
           );
         })}
       </div>
-      <ThreadReceipt summary={summary} turns={turns} />
+      {/* Its room is there while the thread works, so the receipt moves nothing. */}
+      <div className="q-col q-receipt">
+        <ThreadReceipt summary={summary} turns={turns} />
+      </div>
       {jumpShown ? (
         <div className="q-stream-jump">
           <button type="button" className="q-btn q-stream-jump-btn" onClick={() => follow.follow()}>

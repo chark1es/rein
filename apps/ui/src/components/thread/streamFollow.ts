@@ -9,12 +9,18 @@
  * make), never on a pixel threshold, so a small scroll up is not undone by
  * the next token. Reaching the end again, End, or "Jump to latest" follows
  * again.
+ *
+ * A row the reader opens is growth they asked for, so it is not followed:
+ * the row stays under the pointer (ADR-295).
  */
 
 /** How close to the end, in px, counts as at the end. */
 export const AT_END_PX = 8;
 /** How long after a pin its scroll events are taken as its own, in ms. */
 export const PIN_SETTLE_MS = 250;
+
+/** How far one drag scrolls back, in px, before the phone's keyboard closes. */
+export const KEYBOARD_CLOSE_PX = 16;
 
 /** What a key press means for following: leave the end, go to it, or neither. */
 export type FollowKeyIntent = "leave" | "end" | null;
@@ -46,6 +52,28 @@ export function keyIntent(
   }
 }
 
+/**
+ * The control in `root` that opens or closes something in place, and whether
+ * this press opens it. A button that opens a menu grows nothing.
+ */
+function disclosure(target: EventTarget | null, root: Element): { opens: boolean } | null {
+  if (typeof Element === "undefined" || !(target instanceof Element)) return null;
+  const control = target.closest("[aria-expanded], summary");
+  if (!control || !root.contains(control) || control.hasAttribute("aria-haspopup")) return null;
+  const parent = control.parentElement;
+  const open =
+    control.getAttribute("aria-expanded") === "true" ||
+    (control.tagName === "SUMMARY" && (parent?.hasAttribute("open") ?? false));
+  return { opens: !open };
+}
+
+/** Closes the phone's keyboard, wherever the caret is. */
+function closeKeyboard(): void {
+  if (document.documentElement.dataset.keyboard !== "open") return;
+  const field = document.activeElement;
+  if (field instanceof HTMLElement && isEditable(field)) field.blur();
+}
+
 type FollowOptions = {
   /** Scrolls to the end. */
   pin: () => void;
@@ -63,8 +91,14 @@ export class StreamFollow {
   private element: HTMLElement | null = null;
   private lastTop = 0;
   private settleUntil = 0;
+  /** Where the last pin left the scroller, and where its end was. */
+  private pinned: { top: number; end: number } | null = null;
   private frame: number | null = null;
   private touchY: number | null = null;
+  /** Where this drag began, until it has closed the keyboard. */
+  private dragTop: number | null = null;
+  /** A row was just opened: nothing pins until its growth is laid out. */
+  private opening: number | null = null;
 
   constructor(following: boolean, options: FollowOptions) {
     this.following = following;
@@ -82,12 +116,19 @@ export class StreamFollow {
   attach(element: HTMLElement, content: readonly Element[]): () => void {
     this.element = element;
     this.lastTop = element.scrollTop;
-    const onScroll = () => this.onScroll();
+    // In the capture phase, before the virtualizer hears of the scroll and
+    // measures the rows it brought in: their sizes must find the reader gone.
+    // A scroller inside the thread is caught there too, and is not this one.
+    const onScroll = (event: Event) => {
+      if (event.target === element) this.onScroll();
+    };
     const onWheel = (event: WheelEvent) => {
       if (event.deltaY < 0) this.leaveIfCanScrollUp(event.target);
     };
     const onTouchStart = (event: TouchEvent) => {
       this.touchY = event.touches[0]?.clientY ?? null;
+      // A drag in a field moves its text or its selection.
+      this.dragTop = isEditable(event.target) ? null : element.scrollTop;
     };
     const onTouchMove = (event: TouchEvent) => {
       const y = event.touches[0]?.clientY;
@@ -95,35 +136,51 @@ export class StreamFollow {
       // A finger moving down drags the content down: back up the thread.
       if (this.touchY !== null && y > this.touchY + 2) this.leaveIfCanScrollUp(event.target);
       this.touchY = y;
+      // Reading back: the keyboard would keep half of a phone's screen.
+      if (this.dragTop !== null && this.dragTop - element.scrollTop > KEYBOARD_CLOSE_PX) {
+        this.dragTop = null;
+        closeKeyboard();
+      }
     };
     const onTouchEnd = () => {
       this.touchY = null;
+      this.dragTop = null;
+    };
+    // Enter and Space on a button arrive as a click too. In the capture phase,
+    // so it is known before the row grows.
+    const onClick = (event: MouseEvent) => {
+      const row = disclosure(event.target, element);
+      if (row) this.rowToggled(row.opens);
     };
     const onKeyDown = (event: KeyboardEvent) => {
       const intent = keyIntent(event);
       if (intent === "leave") this.leaveIfCanScrollUp(event.target);
       else if (intent === "end") this.follow();
     };
-    element.addEventListener("scroll", onScroll, { passive: true });
+    element.addEventListener("scroll", onScroll, { passive: true, capture: true });
     element.addEventListener("wheel", onWheel, { passive: true });
     element.addEventListener("touchstart", onTouchStart, { passive: true });
     element.addEventListener("touchmove", onTouchMove, { passive: true });
     element.addEventListener("touchend", onTouchEnd, { passive: true });
     element.addEventListener("keydown", onKeyDown);
+    element.addEventListener("click", onClick, true);
     const observer =
-      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => this.request());
+      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => this.resized());
     observer?.observe(element);
     for (const node of content) observer?.observe(node);
     return () => {
-      element.removeEventListener("scroll", onScroll);
+      element.removeEventListener("scroll", onScroll, { capture: true });
       element.removeEventListener("wheel", onWheel);
       element.removeEventListener("touchstart", onTouchStart);
       element.removeEventListener("touchmove", onTouchMove);
       element.removeEventListener("touchend", onTouchEnd);
       element.removeEventListener("keydown", onKeyDown);
+      element.removeEventListener("click", onClick, true);
       observer?.disconnect();
       if (this.frame !== null) cancelAnimationFrame(this.frame);
       this.frame = null;
+      if (this.opening !== null) cancelAnimationFrame(this.opening);
+      this.opening = null;
       this.element = null;
     };
   }
@@ -133,12 +190,54 @@ export class StreamFollow {
     if (!this.following || this.frame !== null || this.element === null) return;
     this.frame = requestAnimationFrame(() => {
       this.frame = null;
-      if (this.following) this.pinNow();
+      if (this.following && this.opening === null) this.pinNow();
     });
   }
 
-  /** Follows the end again and goes there now (End, Jump to latest). */
+  /**
+   * Something changed size, and this is still the frame that shows it: pins
+   * now, so the end is never painted out of sight first. A size that left the
+   * end where the last pin put it (a report of the same growth) needs none.
+   */
+  resized(): void {
+    const element = this.element;
+    if (!this.following || element === null || this.opening !== null) return;
+    const top = element.scrollTop;
+    const end = element.scrollHeight - element.clientHeight;
+    if (this.pinned && this.pinned.top === top && this.pinned.end === end) return;
+    this.pinNow();
+  }
+
+  /**
+   * The reader opened or closed a row. Following stops for a row that pushed
+   * the end out of sight, and starts again for one that brought it back.
+   * Decided once the change is laid out: the frame after next.
+   */
+  private rowToggled(opens: boolean): void {
+    if (this.opening !== null) cancelAnimationFrame(this.opening);
+    if (opens && this.following) {
+      if (this.frame !== null) cancelAnimationFrame(this.frame);
+      this.frame = null;
+      this.options.cancel();
+    }
+    const decide = () => {
+      this.opening = null;
+      const element = this.element;
+      if (!element) return;
+      const fromEnd = element.scrollHeight - element.scrollTop - element.clientHeight;
+      if (fromEnd <= AT_END_PX) this.set(true);
+      else if (opens) this.set(false);
+      else if (this.following) this.pinNow();
+    };
+    this.opening = requestAnimationFrame(() => {
+      this.opening = requestAnimationFrame(decide);
+    });
+  }
+
+  /** Follows the end again and goes there now (End, Jump to latest, a send). */
   follow(): void {
+    if (this.opening !== null) cancelAnimationFrame(this.opening);
+    this.opening = null;
     this.set(true);
     this.pinNow();
   }
@@ -157,6 +256,12 @@ export class StreamFollow {
   private pinNow(): void {
     this.settleUntil = this.now() + PIN_SETTLE_MS;
     this.options.pin();
+    const element = this.element;
+    if (!element) return;
+    this.pinned = {
+      top: element.scrollTop,
+      end: element.scrollHeight - element.clientHeight,
+    };
   }
 
   private set(following: boolean): void {
@@ -192,13 +297,25 @@ export class StreamFollow {
     const element = this.element;
     if (!element) return;
     const top = element.scrollTop;
-    const fromEnd = element.scrollHeight - top - element.clientHeight;
-    if (fromEnd <= AT_END_PX) this.set(true);
+    const end = element.scrollHeight - element.clientHeight;
+    if (end - top <= AT_END_PX) this.set(true);
     // An upward scroll the stream did not make (a scrollbar drag, focus
     // moving to an earlier row, assistive technology) is the reader's.
-    else if (top < this.lastTop - 1 && this.now() >= this.settleUntil) {
+    else if (
+      top < this.lastTop - 1 &&
+      (this.now() >= this.settleUntil || this.abovePin(top, end))
+    ) {
       this.release({ cancel: true });
     }
     this.lastTop = top;
+  }
+
+  /**
+   * Whether `top` is a place only the reader can have scrolled to: above the
+   * last pin while the end has not moved up. A streaming reply pins more often
+   * than a pin settles, so without this a scrollbar drag was undone each time.
+   */
+  private abovePin(top: number, end: number): boolean {
+    return this.pinned !== null && top < this.pinned.top - 1 && end > this.pinned.top - 1;
   }
 }

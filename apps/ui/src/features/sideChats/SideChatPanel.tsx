@@ -8,7 +8,6 @@ import {
   type FormEvent,
   type KeyboardEvent,
   type ReactNode,
-  type UIEvent,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -21,7 +20,7 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { ApprovalCard } from "@/components/thread/ApprovalCard";
 import { Markdown } from "@/components/thread/Markdown";
 import { useTypedAnswersBack } from "@/components/thread/questionDraft";
-import { AT_END_PX, StreamFollow } from "@/components/thread/streamFollow";
+import { StreamFollow } from "@/components/thread/streamFollow";
 import { ToolGroup } from "@/components/thread/ToolCard";
 import { LimitItemView, SystemNotice } from "@/components/thread/TurnBlock";
 import { VisitWhileViewed } from "@/components/thread/VisitWhileViewed";
@@ -205,16 +204,12 @@ function AskForm({ parent, supported }: { parent: ThreadSummary; supported: bool
 function useFollowEnd(turns: StreamTurn[]) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
-  /** Where the last pin left the scroller. */
-  const pinnedTop = useRef(0);
   const [follow] = useState(
     () =>
       new StreamFollow(true, {
         pin: () => {
           const scroller = scrollRef.current;
-          if (!scroller) return;
-          scroller.scrollTop = scroller.scrollHeight;
-          pinnedTop.current = scroller.scrollTop;
+          if (scroller) scroller.scrollTop = scroller.scrollHeight;
         },
         // A pin lands at once: none is ever left settling.
         cancel: () => undefined,
@@ -237,24 +232,7 @@ function useFollowEnd(turns: StreamTurn[]) {
     follow.request();
   }, [turns, follow]);
 
-  // `StreamFollow` takes an upward scroll soon after a pin for the pin's own,
-  // and a streaming answer pins all the time, so a scrollbar drag would be
-  // undone. These pins land at once: above the last one, while the end has not
-  // moved up (content that shrank), only the reader can have scrolled.
-  const onScroll = (event: UIEvent<HTMLDivElement>) => {
-    const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
-    const end = scrollHeight - clientHeight;
-    if (
-      follow.following &&
-      end - scrollTop > AT_END_PX &&
-      scrollTop < pinnedTop.current - 1 &&
-      end > pinnedTop.current - 1
-    ) {
-      follow.release({ cancel: true });
-    }
-  };
-
-  return { follow, scrollRef, contentRef, onScroll };
+  return { follow, scrollRef, contentRef };
 }
 
 /** One side chat: its own turns (not the history it copied) and a follow-up field. */
@@ -275,7 +253,7 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
     const now = written.read().text ?? "";
     if (!now.includes(words)) written.type({ text: belowDraft(now, words, "\n") });
   });
-  const { follow, scrollRef, contentRef, onScroll } = useFollowEnd(turns);
+  const { follow, scrollRef, contentRef } = useFollowEnd(turns);
 
   useEffect(() => {
     ensureThread(side.thread_id);
@@ -310,7 +288,7 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
   return (
     <>
       <VisitWhileViewed threadId={side.thread_id} unread={unread} />
-      <div ref={scrollRef} className="q-rp-body q-scroll q-side-chat" onScroll={onScroll}>
+      <div ref={scrollRef} className="q-rp-body q-scroll q-side-chat">
         {/* One element around it all, whose size says when the end moved. */}
         <div ref={contentRef}>
           {own.map((turn) => {
