@@ -22065,9 +22065,17 @@ about to press.
 - **A lazy screen loads from state, not by suspending.** React keeps a Suspense fallback on screen for at
   least 300 ms, so a screen whose code came at once still stood on its skeleton.
 - **One watcher keeps the keyboard's place** (`keepFocus`) instead of over 300 call sites. It acts only on a
-  loss it saw, and any focus or press by the person ends it. It never picks a text field, which would
-  raise a phone's keyboard, and never acts while Enter or Space is held, whose repeat would press the
-  next control.
+  loss it saw, and any focus or press by the person ends it. It puts the focus on the place the control was
+  in (`focusPlace`), which Enter and Space do nothing to and Tab goes on from. A field or a switch that was
+  only busy gets the focus back, once Enter and Space are each released.
+- **rein never puts the focus on a button that answers for the person.** An element can be drawn again for the
+  next request in a queue, so a focus given back to Approve can approve something never read. The watcher
+  therefore gives nothing back to any button, instead of keeping a list of dangerous ones, which would
+  miss one. A request's card is keyed by the request, a confirmation whose question changes moves the
+  focus to Cancel, and a dialog or a phone sheet opens on Cancel, a field or itself, never on an answer.
+- **A shared tool's approval can be put away unanswered.** It covers the page and hides a native browser page
+  under it, and offline nobody can answer it. It leaves by itself when it runs out. Put away, it waits as
+  one line above the sidebar's footer and still counts as needing the person.
 - **The sweep that proves it** walks the main routes in Chromium with every answer delayed. Routes that may
   still shift are named in the test, printed and not failed.
 
@@ -22076,6 +22084,8 @@ about to press.
 - **Animating the movement.** A slide takes longer than a jump and still carries a button away from the
   pointer.
 - **Fixed widths for buttons.** Right in one language and wrong in the next.
+- **Giving Save the focus back when it works again,** as the watcher first did. It saves one Tab, and nothing tells
+  a Save from an Approve reused for another request.
 - **`aria-disabled` everywhere instead of a watcher.** It is the better way for new code, but it does not help
   a control that goes away with its form.
 
