@@ -2573,7 +2573,13 @@ where
     // per-socket writer task so pipelined `Open` + `Data(Noise msg1)` never
     // blocks on a synchronous DB write, DB load stays bounded, and every
     // `relay.opened` commits strictly before socket disconnect (ADR-178).
-    let (log_tx, log_writer) = spawn_relay_log_writer(state.store.clone());
+    let (log_tx, log_writer) = spawn_relay_log_writer(
+        state.store.clone(),
+        Arc::clone(&state.relay),
+        user_id,
+        device.id,
+        generation,
+    );
     let _ = log_tx.try_send(RelayLogOp::TouchDevice(device.id));
     let mut work = SocketWork::new(&authed, log_tx);
     if is_daemon {
@@ -2594,7 +2600,7 @@ where
                 if !announces_hello
                     && let Err(error) = state
                         .store
-                        .set_machine_account_links(machine_id, false)
+                        .record_hello(user_id, device.id, machine_id, false)
                         .await
                 {
                     tracing::warn!(%machine_id, %error, "could not record a daemon's account-link support");
@@ -2621,18 +2627,18 @@ where
                     )
                     .await;
             }
-            state
-                .store
-                .audit(
-                    Some(user_id),
-                    Some(device.id),
-                    "relay.connected",
-                    Some("device"),
-                    Some(&device.id.to_string()),
-                    serde_json::json!({"kind": kind, "machine_id": machine_id.map(|id| id.to_string())}),
-                )
-                .await
-                .ok();
+            // No frame has been read yet. Only TouchDevice precedes this
+            // audit, so it always has a slot, even on a blocked database.
+            if work.log_tx.send(RelayLogOp::Audit {
+                user_id: Some(user_id),
+                device_id: Some(device.id),
+                event: "relay.connected",
+                target_kind: Some("device"),
+                target_id: Some(device.id.to_string()),
+                details: serde_json::json!({"kind": kind, "machine_id": machine_id.map(|id| id.to_string())}),
+            }).await.is_err() {
+                tracing::warn!(%user_id, "relay log writer stopped before the connected audit");
+            }
         }
     }
 
@@ -2720,7 +2726,7 @@ where
         .relay
         .close_partners(connection, closed.sessions)
         .await;
-    // Drain all queued `touch_device` / `relay.opened` writes before returning
+    // Drain queued device, hello and connected/opened writes before returning
     // or recording `relay.disconnected`, preserving audit order.
     drop(work);
     let _ = log_writer.await;
@@ -2800,6 +2806,10 @@ enum RelayLogOp {
 
 fn spawn_relay_log_writer(
     store: crate::store::Store,
+    relay: Arc<RelayHub>,
+    user: Uuid,
+    device: Uuid,
+    generation: u64,
 ) -> (mpsc::Sender<RelayLogOp>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<RelayLogOp>(RELAY_LOG_QUEUE_CAPACITY);
     let handle = tokio::spawn(async move {
@@ -2812,7 +2822,13 @@ fn spawn_relay_log_writer(
                     machine_id,
                     enabled,
                 } => {
-                    if let Err(error) = store.set_machine_account_links(machine_id, enabled).await {
+                    // A queued hello cannot overwrite a replacement's
+                    // capability, including a pre-hello downgrade.
+                    let _guard = relay.presence_guard(device).await;
+                    if relay.owns_presence(device, generation).await
+                        && let Err(error) =
+                            store.record_hello(user, device, machine_id, enabled).await
+                    {
                         tracing::warn!(%machine_id, %error, "could not record a daemon's account-link support");
                     }
                 }
@@ -7183,6 +7199,22 @@ mod tests {
             .queue(&key)
             .expect("the computer's queue");
         assert_eq!(queue.len(), 1, "the capped frame is not waiting");
+        drop(socket);
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_frame_does_not_wait_for_the_connected_audit() {
+        let (state, _silent) = silent_database_state();
+        let daemon = authed("daemon");
+        let device = daemon.device.id;
+        let (mut socket, task) = spawn_peer(&state, daemon);
+        connection_of(&state.relay, device).await;
+        // Presence, a pre-hello downgrade and the snapshot each spend
+        // the 10 s database timeout. A fourth wait would be the audit.
+        tokio::time::timeout(Duration::from_secs(35), echo(&mut socket, "first"))
+            .await
+            .expect("first frame waited for audit");
         drop(socket);
         task.await.unwrap();
     }

@@ -8311,6 +8311,39 @@ async fn waiting_on_account_lock(state: &AppState, user_id: Uuid, count: i64) {
 
 #[tokio::test]
 #[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
+async fn unchanged_hellos_repair_missing_links_and_retire_expired_ones() {
+    let state = test_state().await;
+    let subject = Uuid::now_v7().to_string();
+    let phone = actor_with_subject(&state, ConnectDeviceKind::Mobile, None, &subject).await;
+    let desktop = actor_with_subject(&state, ConnectDeviceKind::Desktop, None, &subject).await;
+    let a = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("a"), &subject).await;
+    let b = actor_with_subject(&state, ConnectDeviceKind::Daemon, Some("b"), &subject).await;
+    let (a, b) = (vouch(&state, &a).await, vouch(&state, &b).await);
+    sqlx::query("DELETE FROM machine_devices WHERE device_id = $1")
+        .bind(phone.device.id)
+        .execute(state.store.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE sessions SET expires_at = now() - interval '1 minute' WHERE device_id = $1",
+    )
+    .bind(desktop.device.id)
+    .execute(state.store.pool())
+    .await
+    .unwrap();
+    let (first, second) = tokio::join!(
+        state.store.set_machine_account_links(a, true),
+        state.store.set_machine_account_links(b, true),
+    );
+    assert!(!first.unwrap() && !second.unwrap());
+    for id in [a, b] {
+        assert_eq!(link_row(&state, id, phone.device.id).await, account_link());
+        assert_eq!(link_row(&state, id, desktop.device.id).await, None);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires REIN_TEST_DATABASE_URL (use ./scripts/test-connect.sh)"]
 async fn a_phone_and_its_computer_arriving_at_once_are_linked() {
     let state = test_state().await;
     let subject = Uuid::now_v7().to_string();
