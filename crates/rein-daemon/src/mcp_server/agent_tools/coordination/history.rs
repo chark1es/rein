@@ -337,14 +337,18 @@ impl<'a> TurnLookup<'a> {
         }
     }
 
+    fn note(&mut self, turn_id: &TurnId) {
+        if !self.seen.contains(turn_id) {
+            self.seen.insert(turn_id.clone());
+            self.newest = Some(turn_id.clone());
+        }
+    }
+
     fn apply(&mut self, event: Event) {
         self.cuts.apply(&event);
         let ours = match turn_of(&event) {
             Some(turn_id) => {
-                if !self.seen.contains(turn_id) {
-                    self.seen.insert(turn_id.clone());
-                    self.newest = Some(turn_id.clone());
-                }
+                self.note(turn_id);
                 turn_id == self.target
             }
             None => {
@@ -354,6 +358,48 @@ impl<'a> TurnLookup<'a> {
         if ours {
             self.runs.apply(event);
         }
+    }
+
+    /// A single ordered read for an older turn. Other turns need only
+    /// their first appearance (for errors) and user item ids (for cuts).
+    /// Keep the same fold for the requested turn, errors and rewinds.
+    async fn stored(
+        mut self,
+        reader: &sqlx::SqlitePool,
+        id: &ThreadId,
+        reply_bytes: usize,
+        redactor: &Redactor,
+    ) -> Result<TurnRecord, crate::journal::JournalError> {
+        use futures::TryStreamExt;
+        type Marker = (String, Option<String>, Option<String>, Option<String>);
+        let mut rows = sqlx::query_as::<_, Marker>(
+            "SELECT json_extract(event_json, '$.type'), json_extract(event_json, '$.turn_id'),
+                    CASE WHEN json_extract(event_json, '$.item.kind') = 'message'
+                           AND json_extract(event_json, '$.item.role') = 'user'
+                         THEN json_extract(event_json, '$.item.item_id') END,
+                    CASE WHEN json_extract(event_json, '$.turn_id') = ?
+                           OR json_extract(event_json, '$.type') IN ('thread_rewound','error')
+                         THEN event_json END
+               FROM daemon_wire_events INDEXED BY idx_daemon_wire_events_thread_seq
+              WHERE thread_id = ? AND json_extract(event_json, '$.type') IN
+                    ('turn_started','turn_completed','item_completed','tool_call','thread_rewound','error')
+              ORDER BY seq"
+        ).bind(self.target.as_str()).bind(id.as_str()).fetch(reader);
+        while let Some((kind, turn, prompt, body)) = rows.try_next().await? {
+            if let Some(json) = body {
+                self.apply(serde_json::from_str(&json)?);
+            } else if let Some(turn) = turn {
+                let turn = TurnId::new(turn);
+                self.note(&turn);
+                if kind == "turn_started" || kind == "item_completed" {
+                    self.cuts.turn(&turn);
+                    if let Some(item) = prompt {
+                        self.cuts.prompt(&item, &turn);
+                    }
+                }
+            }
+        }
+        Ok(self.finish(reply_bytes, redactor))
     }
 
     fn finish(self, reply_bytes: usize, redactor: &Redactor) -> TurnRecord {
@@ -658,6 +704,23 @@ impl AgentToolsProvider {
         if whole && let Some(run) = recent.outcome(turn_id, reply_bytes, &self.redactor) {
             return Ok(TurnRecord::Found(run));
         }
+        let journal = self
+            .manager
+            .turn_journal(thread_id)
+            .await
+            .map_err(manager_error)?;
+        if let Some(reader) = journal.recovery_reader() {
+            match TurnLookup::new(turn_id)
+                .stored(reader, thread_id, reply_bytes, &self.redactor)
+                .await
+            {
+                Ok(result) => return Ok(result),
+                Err(error) if error.is_damaged_row() => {}
+                Err(error) => {
+                    return Err(ToolError::tool(format!("Could not read the turn: {error}")));
+                }
+            }
+        }
         let mut lookup = TurnLookup::new(turn_id);
         let mut since = 0;
         loop {
@@ -887,6 +950,55 @@ mod tests {
             lookup.apply(event);
         }
         lookup.finish(100, &Redactor::new())
+    }
+
+    #[tokio::test]
+    async fn selected_turns_and_full_lookups_agree_after_a_cut_and_a_late_reply() {
+        use crate::journal::{Journal, SqliteJournal};
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let events = vec![
+            started("first"),
+            message("first", "one", MessageRole::User, "first"),
+            Event::Error {
+                thread_id: Some(thread()),
+                message: "failure".into(),
+                hint: None,
+                retryable: false,
+            },
+            completed("first", TurnStatus::Failed),
+            started("next"),
+            message("next", "two", MessageRole::User, "second"),
+            command(
+                "next",
+                "run",
+                ToolCallStatus::Failed,
+                Some(&"x".repeat(65536)),
+            ),
+            started("child"),
+            message("child", "three", MessageRole::User, "third"),
+            Event::ThreadRewound {
+                thread_id: thread(),
+                before_item_id: "two".into(),
+                files_restored: false,
+                restore_id: None,
+                at: Utc::now(),
+            },
+            message("child", "answer", MessageRole::Assistant, "late"),
+            completed("child", TurnStatus::Completed),
+        ];
+        journal.append_wire(&thread(), &events).await.unwrap();
+        for name in ["first", "next", "child", "unknown"] {
+            let result = TurnLookup::new(&TurnId::new(name))
+                .stored(
+                    journal.recovery_reader().unwrap(),
+                    &thread(),
+                    100,
+                    &Redactor::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result, look_up(name, events.clone()));
+        }
     }
 
     #[test]

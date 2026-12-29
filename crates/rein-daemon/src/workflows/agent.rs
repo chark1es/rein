@@ -511,7 +511,7 @@ impl ManagerAgentHost {
         let thread_id = &work.thread_id;
         let journal = self
             .manager
-            .workflow_journal(thread_id)
+            .turn_journal(thread_id)
             .await
             .map_err(|error| format!("The agent's thread could not be read: {error}"))?;
         let opener = work.message_id().map(|id| client_item_id(&id));

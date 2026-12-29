@@ -9546,11 +9546,8 @@ impl ThreadManager {
     }
 
     /// Check the handle and wait out a pending creation, as get_thread does,
-    /// before a workflow reads its turn from the journal.
-    pub(crate) async fn workflow_journal(
-        &self,
-        id: &ThreadId,
-    ) -> Result<&dyn Journal, ManagerError> {
+    /// before reading one turn from the journal.
+    pub(crate) async fn turn_journal(&self, id: &ThreadId) -> Result<&dyn Journal, ManagerError> {
         let handle = self.inner.handle(id).await?;
         if handle.read().await.closed {
             return Err(ManagerError::NotFound(format!("thread {id} is closed")));
@@ -29847,6 +29844,14 @@ impl Inner {
         let Some(meter) = self.meter.get().cloned() else {
             return Err("metering is not enabled".into());
         };
+        // Unlike a deleted thread, one awaiting repair still owns its pause.
+        if self
+            .quarantined
+            .get()
+            .is_some_and(|ids| ids.contains(&schedule.thread_id))
+        {
+            return Ok(None);
+        }
         let handle = match self.handle(&schedule.thread_id).await {
             Ok(handle) => handle,
             Err(error) => {
