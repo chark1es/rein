@@ -1203,16 +1203,25 @@ impl AcpClient {
             tokio::select! {
                 biased;
                 result = &mut call => break result,
-                _ = tokio::time::sleep_until(ceiling.min(idle)) => break Err(AcpError::Timeout{
-                    method:method.to_owned(),seconds: if ceiling<=idle {REPLAY_CEILING} else {SESSION_TIMEOUT}.as_secs(),
-                }),
-                _ = progress.notified() => idle=tokio::time::Instant::now()+SESSION_TIMEOUT,
+                _ = tokio::time::sleep_until(ceiling.min(idle)) => {
+                    let limit = if ceiling <= idle { REPLAY_CEILING } else { SESSION_TIMEOUT };
+                    break Err(AcpError::Timeout {
+                        method: method.to_owned(),
+                        seconds: limit.as_secs(),
+                    });
+                }
+                _ = progress.notified() => {
+                    idle = tokio::time::Instant::now() + SESSION_TIMEOUT;
+                }
                 event = async {
-                    match replay.receiver.as_mut(){
-                        Some(rx)=>rx.recv().await,
-                        None=>std::future::pending().await,
+                    match replay.receiver.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
                     }
-                } => if let Some(event) = event {replay.keep(session_id,event);} else {replay.receiver=None;}
+                } => match event {
+                    Some(event) => replay.keep(session_id, event),
+                    None => replay.receiver = None,
+                }
             }
         };
         if replay.receiver.is_some() {
@@ -3290,7 +3299,14 @@ mod tests {
                 let request = agent.next().await;
                 for _ in 0..3 {
                     tokio::time::sleep(Duration::from_secs(60)).await;
-                    agent.notify("session/update",json!({"sessionId":owner,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"progress"}}})).await;
+                    let update = json!({
+                        "sessionId": owner,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "progress"}
+                        }
+                    });
+                    agent.notify("session/update", update).await;
                 }
                 agent.reply(request["id"].clone(), json!({})).await;
             };
@@ -3311,8 +3327,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (client, mut agent) = fake_pair(config(dir.path()));
         tokio::select! {
-            _=client.load_session("loading",dir.path(),&[])=>panic!("no reply"),
-            _=agent.next()=>{}
+            _ = client.load_session("loading", dir.path(), &[]) => panic!("no reply"),
+            _ = agent.next() => {}
         }
         assert!(lock(&client.shared.pending).is_empty());
         assert!(client.take_events().is_some());

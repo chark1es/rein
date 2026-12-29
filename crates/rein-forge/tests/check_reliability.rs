@@ -91,7 +91,15 @@ async fn one_pr_read_shares_the_first_snapshot_and_rechecks_the_head() {
     let server = github_server(ok(GH_RUNS), ok(GH_STATUS_VERCEL)).await;
     mount_get(&server, format!("{GH_BASE}/pulls/42/reviews"), ok("[]")).await;
     mount_get(&server, format!("{GH_BASE}/issues/42/comments"), ok("[]")).await;
-    Mock::given(method("POST")).and(path("/api/graphql")).respond_with(ok(r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)).mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": false}, "nodes": []
+            }}}}
+        })))
+        .mount(&server)
+        .await;
     let client = GitHubClient::new(&server.uri(), "ghp_test", 120).unwrap();
     let repo = repo(ForgeKind::GitHub, &server.uri());
     rein_forge::pr_snapshot(async {

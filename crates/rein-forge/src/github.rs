@@ -7,6 +7,8 @@
 //! If GraphQL is unavailable (very old GHES), the client falls back to grouping
 //! REST comments by reply chain.
 
+use std::sync::{Arc, Mutex, Weak};
+
 use async_trait::async_trait;
 use chrono::Utc;
 use rein_protocol::{
@@ -64,8 +66,6 @@ enum CheckSource {
 /// How long a branch-protection read that found no rule (or no access) is
 /// trusted.
 const RULES_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-
-use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Default)]
 struct Snapshot {
