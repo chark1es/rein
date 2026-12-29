@@ -67,11 +67,21 @@ impl SqliteJournal {
         )
         .execute(&self.pool)
         .await?;
-        // The log is immutable, but a repair must never leave stale tags.
-        sqlx::query(
-            "CREATE TRIGGER IF NOT EXISTS daemon_header_invalidate AFTER UPDATE OF event_json, thread_id ON daemon_wire_events
-             BEGIN DELETE FROM daemon_event_headers WHERE seq = OLD.seq; END",
-        ).execute(&self.pool).await?;
+        // A repair can race the backfill. Give it the updated header
+        // even if the old one was missing, so INSERT OR IGNORE below can
+        // never put back tags read before the repair.
+        sqlx::query(&format!(
+            "CREATE TRIGGER IF NOT EXISTS daemon_header_update
+             AFTER UPDATE OF event_json, thread_id, seq ON daemon_wire_events
+             BEGIN
+                 DELETE FROM daemon_event_headers WHERE seq = OLD.seq;
+                 INSERT INTO daemon_event_headers (seq, {}) VALUES (NEW.seq, {});
+             END",
+            NAMES.join(", "),
+            fields("NEW.").join(", ")
+        ))
+        .execute(&self.pool)
+        .await?;
         let projection = NAMES
             .into_iter()
             .zip(fields("e."))
@@ -108,7 +118,13 @@ impl SqliteJournal {
         if through <= 0 {
             return Ok(false);
         }
-        let (next, batch): (i64, String) = sqlx::query_as(&format!(
+        let (next, batch) = self.header_batch(through).await?;
+        self.save_header_batch(through, next, &batch).await?;
+        Ok(next > 0)
+    }
+
+    async fn header_batch(&self, through: i64) -> Result<(i64, String), JournalError> {
+        Ok(sqlx::query_as(&format!(
             "SELECT COALESCE(MIN(seq) - 1, 0), json_group_array(json_array(seq, {}))
              FROM (SELECT seq, thread_id, event_json FROM daemon_wire_events
                    WHERE seq <= ? ORDER BY seq DESC LIMIT 256)",
@@ -116,7 +132,15 @@ impl SqliteJournal {
         ))
         .bind(through)
         .fetch_one(&self.reader)
-        .await?;
+        .await?)
+    }
+
+    async fn save_header_batch(
+        &self,
+        through: i64,
+        next: i64,
+        batch: &str,
+    ) -> Result<(), JournalError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT OR IGNORE INTO daemon_event_headers (seq, kind, turn_id, rewound, prompt, timed, other_thread)
@@ -133,7 +157,7 @@ impl SqliteJournal {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(next > 0)
+        Ok(())
     }
 
     /// Only the requested prompt needs its text and attachments. Its body
@@ -305,5 +329,52 @@ impl SqliteJournal {
               ORDER BY seq",
         ).bind(thread.as_str()).bind(through).fetch_all(&self.reader).await?;
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::Journal;
+
+    #[tokio::test]
+    async fn a_repair_wins_over_a_backfill_that_already_read_the_old_event() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let thread = ThreadId::new("repair");
+        let old = Event::MessageDelta {
+            thread_id: thread.clone(),
+            turn_id: TurnId::new("old"),
+            item_id: "reply".into(),
+            text: "text".into(),
+        };
+        let seq = journal.append_wire(&thread, &[old]).await.unwrap()[0] as i64;
+        sqlx::query("DELETE FROM daemon_event_headers WHERE seq = ?")
+            .bind(seq)
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        let (next, batch) = journal.header_batch(seq).await.unwrap();
+
+        let repaired = Event::ThreadRewound {
+            thread_id: thread.clone(),
+            before_item_id: "cut".into(),
+            files_restored: false,
+            restore_id: None,
+            at: chrono::Utc::now(),
+        };
+        sqlx::query("UPDATE daemon_wire_events SET event_json = ? WHERE seq = ?")
+            .bind(serde_json::to_string(&repaired).unwrap())
+            .bind(seq)
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        journal.save_header_batch(seq, next, &batch).await.unwrap();
+        let header: (String, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT kind, turn_id, rewound FROM daemon_event_headers WHERE seq = ?")
+                .bind(seq)
+                .fetch_one(&journal.reader)
+                .await
+                .unwrap();
+        assert_eq!(header, ("thread_rewound".into(), None, Some("cut".into())));
     }
 }
