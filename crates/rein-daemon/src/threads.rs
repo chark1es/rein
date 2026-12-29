@@ -18911,27 +18911,51 @@ impl ThreadManager {
         before_seq: Option<u64>,
         limit: Option<u32>,
     ) -> Result<crate::thread_search::SearchPage, crate::journal::JournalError> {
-        let visible: std::collections::HashSet<ThreadId> = self
-            .list_threads(&ThreadFilter {
-                include_snoozed: true,
-                ..ThreadFilter::default()
-            })
+        // Parent and side-chat links are immutable. Only matching rows need
+        // their live visibility checked, and search never needs a summary.
+        let visible = self
+            .inner
+            .threads
+            .lock()
             .await
-            .into_iter()
-            .map(|summary| summary.thread_id)
+            .iter()
+            .filter(|(_, handle)| handle.membership.owner.is_none())
+            .map(|(id, _)| ThreadId::new(id.clone()))
             .collect();
-        crate::thread_search::search(
+        let mut page = crate::thread_search::search(
             self.inner.journal.as_ref(),
             &visible,
             query,
             before_seq,
             limit,
         )
-        .await
+        .await?;
+        let mut hits = Vec::with_capacity(page.hits.len());
+        for hit in page.hits {
+            if let Ok(handle) = self.inner.handle(&hit.thread_id).await {
+                let record = handle.read().await;
+                if !record.closed
+                    && record.meta.parent_thread_id.is_none()
+                    && record.meta.side_chat_of.is_none()
+                {
+                    hits.push(hit);
+                }
+            }
+        }
+        page.hits = hits;
+        Ok(page)
     }
 
     /// Lists thread projections with the protocol filter applied.
     pub async fn list_threads(&self, filter: &ThreadFilter) -> Vec<ThreadSummary> {
+        self.list_threads_in(filter, None).await
+    }
+
+    pub(crate) async fn list_threads_in(
+        &self,
+        filter: &ThreadFilter,
+        project: Option<&str>,
+    ) -> Vec<ThreadSummary> {
         #[cfg(test)]
         if let Some(signal) = self
             .inner
@@ -18944,45 +18968,51 @@ impl ThreadManager {
         }
         let handles: Vec<ThreadHandle> = {
             let threads = self.inner.threads.lock().await;
-            threads.values().cloned().collect()
+            threads
+                .values()
+                .filter(|handle| {
+                    filter.include_children
+                        || filter.include_side_chats
+                        || handle.membership.owner.is_none()
+                })
+                .filter(|handle| project.is_none_or(|folder| handle.membership.in_project(folder)))
+                .cloned()
+                .collect()
         };
-
+        let needle = filter.search.as_ref().map(|search| search.to_lowercase());
         let mut summaries = Vec::with_capacity(handles.len());
         for handle in handles {
             let record = handle.read().await;
-            let summary = record.summary(&self.inner.options.settings, self.now());
-            let snoozed = is_snoozed(&record.state, self.now());
-            drop(record);
-
-            if snoozed && !filter.include_snoozed {
-                continue;
-            }
-            if !filter.include_children
-                && (summary.parent_thread_id.is_some()
-                    || (summary.side_chat_of.is_some() && !filter.include_side_chats))
+            let meta = &record.meta;
+            let now = self.now();
+            if (!filter.include_snoozed && is_snoozed(&record.state, now))
+                || (!filter.include_children
+                    && (meta.parent_thread_id.is_some()
+                        || (meta.side_chat_of.is_some() && !filter.include_side_chats)))
+                || filter.host.as_ref().is_some_and(|host| &meta.host != host)
+                || filter
+                    .harness
+                    .is_some_and(|harness| meta.harness != harness)
+                || needle.as_ref().is_some_and(|needle| {
+                    !needle.is_empty() && !meta.title.to_lowercase().contains(needle)
+                })
+                || project.is_some_and(|folder| {
+                    !groups::in_project(
+                        folder,
+                        &meta.workspace_path,
+                        meta.project_path().as_deref(),
+                        meta.worktree_identity
+                            .as_ref()
+                            .map(|id| id.common_dir.as_str()),
+                    )
+                })
             {
                 continue;
             }
-            if !filter.tabs.is_empty() && !filter.tabs.contains(&summary.tab) {
-                continue;
+            let summary = record.summary(&self.inner.options.settings, now);
+            if filter.tabs.is_empty() || filter.tabs.contains(&summary.tab) {
+                summaries.push(summary);
             }
-            if let Some(host) = &filter.host
-                && &summary.host != host
-            {
-                continue;
-            }
-            if let Some(harness) = filter.harness
-                && summary.harness != harness
-            {
-                continue;
-            }
-            if let Some(search) = &filter.search {
-                let needle = search.to_lowercase();
-                if !needle.is_empty() && !summary.title.to_lowercase().contains(&needle) {
-                    continue;
-                }
-            }
-            summaries.push(summary);
         }
 
         // A thread whose first append failed while this list waited on it

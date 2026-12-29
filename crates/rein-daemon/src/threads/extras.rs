@@ -619,32 +619,31 @@ impl Inner {
 
     /// Every open thread nested under `thread_id`: its side chats and
     /// subagents, and theirs, in no particular order.
-    async fn thread_family(&self, thread_id: &ThreadId) -> Vec<(ThreadId, ThreadHandle)> {
-        let handles: Vec<ThreadHandle> = self.threads.lock().await.values().cloned().collect();
-        let mut links = Vec::with_capacity(handles.len());
-        for handle in handles {
-            let record = handle.lock().await;
-            if record.closed {
-                continue;
-            }
-            let owner = record
-                .meta
-                .side_chat_of
-                .clone()
-                .or_else(|| record.meta.parent_thread_id.clone());
-            if let Some(owner) = owner {
-                links.push((record.meta.thread_id.clone(), owner, handle.clone()));
+    pub(super) async fn thread_family(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Vec<(ThreadId, ThreadHandle)> {
+        let mut links = HashMap::<ThreadId, Vec<ThreadHandle>>::new();
+        {
+            let threads = self.threads.lock().await;
+            for handle in threads.values() {
+                if let Some(owner) = &handle.membership.owner {
+                    links.entry(owner.clone()).or_default().push(handle.clone());
+                }
             }
         }
-        let mut family: Vec<(ThreadId, ThreadHandle)> = Vec::new();
+        let mut family = Vec::new();
         let mut owners = vec![thread_id.clone()];
         while let Some(owner) = owners.pop() {
-            for (id, link, handle) in &links {
-                if *link == owner && !family.iter().any(|(known, _)| known == id) && id != thread_id
-                {
-                    family.push((id.clone(), handle.clone()));
-                    owners.push(id.clone());
+            for handle in links.remove(&owner).unwrap_or_default() {
+                let record = handle.read().await;
+                if record.closed || record.meta.thread_id == *thread_id {
+                    continue;
                 }
+                let id = record.meta.thread_id.clone();
+                drop(record);
+                owners.push(id.clone());
+                family.push((id, handle));
             }
         }
         family

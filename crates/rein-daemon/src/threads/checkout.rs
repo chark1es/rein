@@ -257,7 +257,7 @@ impl ThreadManager {
             .foreign_threads()
             .await
             .iter()
-            .any(|meta| folder.starts_with(git::norm(Path::new(&meta.workspace_path))))
+            .any(|(workspace, _)| folder.starts_with(git::norm(Path::new(workspace))))
     }
 
     /// Whether a new worktree for `request` starts at a stranger's commit:
@@ -292,7 +292,7 @@ impl ThreadManager {
             .foreign_threads()
             .await
             .into_iter()
-            .filter_map(|meta| meta.checkout)
+            .filter_map(|(_, checkout)| checkout)
             .filter(|checkout| checkout.branch.as_deref() == Some(branch.trim()))
             .map(|checkout| checkout.common_dir)
             .collect();
@@ -882,13 +882,16 @@ impl Inner {
     }
 
     /// The threads whose folder holds a stranger's code.
-    async fn foreign_threads(&self) -> Vec<ThreadMeta> {
+    async fn foreign_threads(&self) -> Vec<(String, Option<crate::journal::ThreadCheckout>)> {
         let handles: Vec<ThreadHandle> = self.threads.lock().await.values().cloned().collect();
         let mut foreign = Vec::new();
         for handle in handles {
             let record = handle.read().await;
             if !record.closed && record.meta.has_foreign_code() {
-                foreign.push(record.meta.clone());
+                foreign.push((
+                    record.meta.workspace_path.clone(),
+                    record.meta.checkout.clone(),
+                ));
             }
         }
         foreign

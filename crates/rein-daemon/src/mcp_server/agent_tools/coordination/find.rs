@@ -85,11 +85,6 @@ fn trimmed(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
-/// Whether `path` is `folder` or inside it, by whole path components.
-fn inside(path: &str, folder: &str) -> bool {
-    !folder.is_empty() && Path::new(path).starts_with(folder)
-}
-
 /// A pull request as thread search reads one: `owner/repo#12` for a URL, and
 /// anything else as written.
 fn pull_request_term(raw: &str) -> String {
@@ -137,12 +132,15 @@ fn whole_words(snippet: &str) -> String {
 
 impl AgentToolsProvider {
     /// The person's top-level threads, most recently active first.
-    async fn top_level_threads(&self) -> Vec<ThreadSummary> {
+    async fn top_level_threads(&self, project: Option<&Project>) -> Vec<ThreadSummary> {
         self.manager
-            .list_threads(&ThreadFilter {
-                include_snoozed: true,
-                ..ThreadFilter::default()
-            })
+            .list_threads_in(
+                &ThreadFilter {
+                    include_snoozed: true,
+                    ..ThreadFilter::default()
+                },
+                project.map(|project| project.path.as_str()),
+            )
             .await
     }
 
@@ -193,33 +191,6 @@ impl AgentToolsProvider {
         }
     }
 
-    /// Whether a thread works in `folder`: in it, in a checkout the sidebar
-    /// groups with it, or in a worktree made from it.
-    async fn works_in(&self, summary: &ThreadSummary, folder: &str) -> bool {
-        if inside(&summary.workspace_path, folder)
-            || summary
-                .project_path
-                .as_deref()
-                .is_some_and(|path| inside(path, folder))
-        {
-            return true;
-        }
-        let identity = self
-            .manager
-            .thread_meta(&summary.thread_id)
-            .await
-            .and_then(|meta| meta.worktree_identity);
-        identity.is_some_and(|identity| {
-            let common = Path::new(&identity.common_dir);
-            let checkout = if common.file_name().is_some_and(|name| name == ".git") {
-                common.parent()
-            } else {
-                Some(common)
-            };
-            checkout.is_some_and(|checkout| checkout.starts_with(folder))
-        })
-    }
-
     pub(super) async fn threads_list(
         &self,
         scope: &McpScope,
@@ -241,7 +212,7 @@ impl AgentToolsProvider {
         let mut lines = Vec::new();
         let mut passed = 0usize;
         let mut more = false;
-        for summary in self.top_level_threads().await {
+        for summary in self.top_level_threads(project.as_ref()).await {
             // An archived thread's section reads Settled, but it answers to
             // its own switch.
             let left_out = if summary.lifecycle.archived_at.is_some() {
@@ -251,11 +222,6 @@ impl AgentToolsProvider {
                     && summary.lifecycle.section == Some(rein_protocol::ThreadSection::Settled)
             };
             if left_out || args.status.is_some_and(|status| !status.holds(&summary)) {
-                continue;
-            }
-            if let Some(project) = &project
-                && !self.works_in(&summary, &project.path).await
-            {
                 continue;
             }
             let current = &summary.thread_id == caller;
@@ -375,7 +341,7 @@ impl AgentToolsProvider {
         // The threads the filters leave, most recently active first.
         let mut order = Vec::new();
         let mut candidates: HashMap<ThreadId, ThreadSummary> = HashMap::new();
-        for summary in self.top_level_threads().await {
+        for summary in self.top_level_threads(project.as_ref()).await {
             if branch.as_ref().is_some_and(|branch| {
                 !summary
                     .branch
@@ -387,11 +353,6 @@ impl AgentToolsProvider {
                 || linked
                     .as_ref()
                     .is_some_and(|linked| !linked.contains_key(&summary.thread_id))
-            {
-                continue;
-            }
-            if let Some(project) = &project
-                && !self.works_in(&summary, &project.path).await
             {
                 continue;
             }
@@ -568,14 +529,6 @@ mod tests {
         assert_eq!(whole_words("…cret123 the plan ghp_ab…"), "…the plan…");
         assert_eq!(whole_words("…oneword…"), "……");
         assert_eq!(whole_words("…tail only"), "…only");
-    }
-
-    #[test]
-    fn a_folder_holds_only_whole_path_components() {
-        assert!(inside("/code/api", "/code/api"));
-        assert!(inside("/code/api/crates", "/code/api"));
-        assert!(!inside("/code/api-v2", "/code/api"));
-        assert!(!inside("/code/api", ""));
     }
 
     #[test]

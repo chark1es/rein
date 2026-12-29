@@ -245,7 +245,11 @@ impl ThreadManager {
     ) -> Result<u32, ManagerError> {
         let handles: Vec<ThreadHandle> = {
             let threads = self.inner.threads.lock().await;
-            threads.values().cloned().collect()
+            threads
+                .values()
+                .filter(|handle| handle.membership.in_group(group_id))
+                .cloned()
+                .collect()
         };
         let mut changed = 0u32;
         let mut failure = None;
@@ -332,5 +336,197 @@ impl ThreadManager {
                 None
             }
         }
+    }
+}
+
+/// Cheap exclusions before a list, group edit or family walk waits on a
+/// record. Ownership is fixed when the thread is made. A mutable guard
+/// publishes the other facts before unlocking, including after rollback.
+pub(super) struct Membership {
+    pub(super) owner: Option<ThreadId>,
+    facts: std::sync::RwLock<Facts>,
+}
+
+struct Facts {
+    group: Option<String>,
+    workspace: String,
+    project: Option<String>,
+    common_dir: Option<String>,
+}
+
+impl Membership {
+    pub(super) fn new(meta: &ThreadMeta) -> Self {
+        Self {
+            owner: meta
+                .side_chat_of
+                .clone()
+                .or_else(|| meta.parent_thread_id.clone()),
+            facts: std::sync::RwLock::new(Facts {
+                group: meta.group.as_ref().map(|group| group.id.clone()),
+                workspace: meta.workspace_path.clone(),
+                project: meta.project_path(),
+                common_dir: meta
+                    .worktree_identity
+                    .as_ref()
+                    .map(|identity| identity.common_dir.clone()),
+            }),
+        }
+    }
+
+    fn in_group(&self, id: &str) -> bool {
+        self.facts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .group
+            .as_deref()
+            == Some(id)
+    }
+
+    pub(super) fn in_project(&self, folder: &str) -> bool {
+        let facts = self
+            .facts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        in_project(
+            folder,
+            &facts.workspace,
+            facts.project.as_deref(),
+            facts.common_dir.as_deref(),
+        )
+    }
+}
+
+impl Drop for record_lock::RecordGuard<'_> {
+    fn drop(&mut self) {
+        let meta = &self.meta;
+        let mut facts = self
+            .membership
+            .facts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let group = meta.group.as_ref().map(|group| group.id.as_str());
+        let common = meta
+            .worktree_identity
+            .as_ref()
+            .map(|identity| identity.common_dir.as_str());
+        if facts.group.as_deref() != group {
+            facts.group = group.map(str::to_owned);
+        }
+        if facts.common_dir.as_deref() != common {
+            facts.common_dir = common.map(str::to_owned);
+        }
+        if facts.workspace != meta.workspace_path {
+            facts.workspace.clone_from(&meta.workspace_path);
+        }
+        facts.project = meta.project_path();
+    }
+}
+
+pub(super) fn in_project(
+    folder: &str,
+    workspace: &str,
+    project: Option<&str>,
+    common: Option<&str>,
+) -> bool {
+    let inside = |path: &str| !folder.is_empty() && Path::new(path).starts_with(folder);
+    inside(workspace)
+        || project.is_some_and(inside)
+        || common.is_some_and(|common| {
+            let common = Path::new(common);
+            let checkout = if common.file_name().is_some_and(|name| name == ".git") {
+                common.parent()
+            } else {
+                Some(common)
+            };
+            checkout.is_some_and(|checkout| checkout.starts_with(folder))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_holds_only_whole_path_components_and_linked_checkouts() {
+        let inside = |path, folder| in_project(folder, path, None, None);
+        assert!(inside("/code/api", "/code/api"));
+        assert!(inside("/code/api/crates", "/code/api"));
+        assert!(!inside("/code/api-v2", "/code/api"));
+        assert!(!inside("/code/api", ""));
+        assert!(in_project(
+            "/code/api",
+            "/tmp/tree",
+            None,
+            Some("/code/api/.git")
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_project_or_group_miss_never_waits_for_the_record() {
+        let journal = Arc::new(crate::journal::SqliteJournal::in_memory().await.unwrap());
+        let host = HostId::new("host");
+        let id = ThreadId::new("th_unrelated");
+        let mut meta = ThreadMeta::for_tests(
+            id.clone(),
+            host.clone(),
+            HarnessKind::ClaudeCode,
+            Utc::now(),
+        );
+        meta.workspace_path = "/code/api-v2".into();
+        journal.upsert_thread(&meta).await.unwrap();
+        let manager = ThreadManager::open(
+            journal,
+            Arc::new(crate::harnesses::StaticHarnessCatalog::new()),
+            host,
+            ThreadManagerOptions::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let handle = manager.inner.handle(&id).await.unwrap();
+        let mut record = handle.lock().await;
+        let filter = ThreadFilter::default();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert!(
+                manager
+                    .list_threads_in(&filter, Some("/code/api"))
+                    .await
+                    .is_empty()
+            );
+            assert_eq!(
+                manager
+                    .update_group_members("other", |_| Some(None))
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert!(
+                manager
+                    .inner
+                    .thread_family(&ThreadId::new("other"))
+                    .await
+                    .is_empty()
+            );
+            assert!(
+                manager
+                    .search_threads("missing", None, None)
+                    .await
+                    .unwrap()
+                    .hits
+                    .is_empty()
+            );
+        })
+        .await
+        .expect("unrelated thread held");
+        record.meta.workspace_path = "/code/api".into();
+        drop(record);
+        assert_eq!(
+            manager
+                .list_threads_in(&filter, Some("/code/api"))
+                .await
+                .len(),
+            1
+        );
+        manager.shutdown().await;
     }
 }
