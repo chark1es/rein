@@ -540,17 +540,22 @@ pub(crate) async fn establish(
     let engine = EngineConfig::new(session_id, identity.clone(), daemon_public);
     let mut client =
         Client::connect(ClientConfig::new(engine, paths)).map_err(|error| error.to_string())?;
-    wait_for_handshake(timeout, async || client.recv().await).await?;
+    let events = futures::stream::unfold(&mut client, |client| async move {
+        client.recv().await.map(|event| (event, client))
+    });
+    wait_for_handshake(timeout, events).await?;
     Ok(client)
 }
 
 async fn wait_for_handshake(
     timeout: Duration,
-    mut recv: impl AsyncFnMut() -> Option<ClientEvent>,
+    events: impl futures::Stream<Item = ClientEvent>,
 ) -> Result<(), String> {
+    use futures::StreamExt as _;
+    let mut events = std::pin::pin!(events);
     let deadline = tokio::time::Instant::now() + timeout;
     while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout_at(deadline, recv()).await {
+        match tokio::time::timeout_at(deadline, events.next()).await {
             Ok(Some(ClientEvent::Established(_))) => return Ok(()),
             Ok(Some(ClientEvent::Closed { reason })) => {
                 return Err(format!("the secure MCP tunnel closed: {reason}"));
@@ -900,15 +905,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn incidental_events_never_renew_the_handshake_budget() {
         let start = tokio::time::Instant::now();
-        let error = wait_for_handshake(CONNECT_TIMEOUT, async || {
+        let events = futures::stream::unfold(0, |step| async move {
             tokio::time::sleep(Duration::from_secs(3)).await;
-            (start.elapsed() < CONNECT_TIMEOUT * 2).then(|| ClientEvent::Error {
-                path: None,
-                message: "still dialing".into(),
+            (step < 6).then(|| {
+                (
+                    ClientEvent::Error {
+                        path: None,
+                        message: "still dialing".into(),
+                    },
+                    step + 1,
+                )
             })
-        })
-        .await
-        .unwrap_err();
+        });
+        let error = wait_for_handshake(CONNECT_TIMEOUT, events)
+            .await
+            .unwrap_err();
         assert!(error.contains("timed out"));
         assert_eq!(start.elapsed(), CONNECT_TIMEOUT);
     }
