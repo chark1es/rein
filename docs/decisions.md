@@ -22032,3 +22032,50 @@ still sends copies after 250 ms and closes a path after 5 s without a packet, so
 update for most of the saving. A record is up to 64 KiB, and a small answer behind one waits
 for all of it. A link that cannot deliver even one record within the extended wait can still
 stall and reconnect repeatedly. The wire format is unchanged.
+
+## ADR-297: The app goes on through a lost link, and opens on what it last knew
+
+**Status:** accepted. Extends ADR-094, ADR-113, ADR-114, ADR-115, ADR-159 and ADR-221.
+
+### Context
+
+A connection drops often and for a moment: a relay restart, a laptop lid, a phone put away. The transport
+already recovers from that quickly. What the app did above it was worse than the drop: it read what it had
+just been sent, emptied Settings pages with what was typed in them, flipped the open thread to an offline
+state and back, and at launch showed one computer out of several.
+
+### Decision
+
+- **A replayed gap is not read again, only when that is certain.** A log stays live across a reconnect when
+  the subscribe resumed from this client's cursor on the same journal and daemon run, skipped nothing and
+  named the thread, the daemon had confirmed it followed the thread before the drop, and the log was live.
+  Computers in the background follow the same rule. In every other case the thread is read as before. A log
+  whose events may have been filtered out stops at its own cursor before the replay is folded, so a later
+  event never moves the cursor past a hole.
+- **A drop is shown after three seconds.** `useLinkDown()` is the one answer for the open thread, the
+  composer, approvals and Usage: at once when the client gave up, after 3 s while it reconnects, never for a
+  first connect that has not failed. It decides what is shown and offered, not what is sent. Settings keeps
+  an open section mounted for the whole visit and waits 10 s before it calls a computer unreachable.
+- **Every known computer is there at launch.** The computers the last complete account read kept are saved in
+  `localStorage` with their pinned daemon keys, for one account, device and rein-connect. They are dialed only
+  if they pass the rules again: not removed here, not last seen switched off, and vouched for by the account or
+  still on the list of compared codes with that key. The next complete read decides, and one without the
+  account's devices (which carry the keys) decides nothing. Saved copies of every computer are kept current.
+- **An app put away does not dial.** On Android a drop is left alone until the app is back, unless a reply, a
+  start or an upload waits for that computer.
+- **A late tick means the device slept.** The transport compares the wall clock with the time each tick was
+  due, on a page in view, and runs the resume path (ADR-113) on every platform.
+- **Chat images are kept beside the saved threads.** They have a database of their own, because an older
+  build cannot open a thread database with a newer version, and could then neither show nor delete it.
+  Orphans an older build leaves are dropped at the next start.
+
+### Consequences
+
+An action pressed in the first three seconds of a drop waits for the reconnect. It can end as "may not have
+been sent", which was already worded. A computer that left the account while the app was closed is dialed once
+more with the key it had, until rein-connect answers; its daemon still decides whether to let the device in.
+
+The merged list still moves once for each computer whose live list differs from its saved one. Holding the
+order until all have caught up was left out: rows are named relative to the computer in front, so a held list
+can name the wrong thread after a switch, and letting go of it on a touch moves the rows under the finger.
+Settling and snoozing while a computer is offline still fail; queueing them would be a new promise.
