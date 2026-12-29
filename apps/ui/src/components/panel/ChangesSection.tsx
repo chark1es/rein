@@ -25,10 +25,11 @@ import {
   shownAsNew,
 } from "@/features/changes/store";
 import type { ThreadSummary } from "@/gen";
+import { useKeptScroll } from "@/hooks/use-kept-scroll";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { openInIde, setView, useApp } from "@/lib/store/appStore";
+import { frontMachine, openInIde, setView, useApp } from "@/lib/store/appStore";
 import { FileDiff } from "./FileDiff";
 import type { PanelChanges } from "./usePanelChanges";
 
@@ -58,6 +59,8 @@ export function ChangesSection({
   // A turn can touch hundreds of files: each diff is read when it is within one
   // panel height of the view.
   const body = useRef<HTMLDivElement>(null);
+  const machine = useApp(frontMachine);
+  useKeptScroll(body, JSON.stringify(["changes", machine, thread.thread_id, ide]));
   const { showNear } = changes;
   useEffect(() => {
     const root = body.current;

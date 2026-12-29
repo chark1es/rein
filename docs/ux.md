@@ -121,7 +121,9 @@ The command palette (⌘K) is an overlay, not a route. Deep links use `rein://` 
   call or the turn ends, at most every two seconds and only while it is on screen. The diffs shown
   stay until the new ones land, and only files that changed are read
   ([ADR-294](decisions.md#adr-294-the-changes-and-files-tabs-refresh-on-purpose-and-keep-what-they-show)). Closed by default; open/closed state, width and last tab are
-  remembered in `localStorage`. It never holds a second thread, app navigation, or the terminal.
+  remembered in `localStorage`. Changes, Files and Subagents keep their scroll place per thread while
+  the app runs; a reader who scrolls before the content is back goes where they scroll. The Files tree
+  follows files that are made and deleted while it is on screen. It never holds a second thread, app navigation, or the terminal.
 - **Terminal** stays a bottom drawer under the composer (<code>⌘`</code>), not a panel tab.
 - **IDE.** ⌘E switches the main area to the IDE for the selected thread's project: tabs, the
   `Edit | Diff` segment with one source picker (Uncommitted, Turn, Branch, Commits), the base or

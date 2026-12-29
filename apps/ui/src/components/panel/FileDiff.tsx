@@ -123,7 +123,7 @@ export const FileDiff = memo(function FileDiff({
   const name = split >= 0 ? path.slice(split + 1) : path;
 
   return (
-    <div className="q-dfile" data-diff-path={path}>
+    <div className="q-dfile" data-diff-path={path} data-scroll-key={path}>
       {bare ? null : (
         <div className="q-dfile-h">
           <FileDigitIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />

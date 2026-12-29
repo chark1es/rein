@@ -30,6 +30,7 @@ import {
 } from "@/features/preview/fileActions";
 import { isHtmlPath } from "@/features/preview/htmlPreview";
 import type { FileEntry, FsListing, FsTurnChanges, HostId, ProtoError } from "@/gen";
+import { useKeptScroll } from "@/hooks/use-kept-scroll";
 import { toProtoError } from "@/lib/client/errors";
 import { workspaceChanges } from "@/lib/client/fsChanges";
 import { retainWorkspaceWatch } from "@/lib/client/fsWatch";
@@ -353,6 +354,8 @@ function WorkspaceTree({
 }: WorkspaceFilesProps & { treeKey: string }) {
   const { t } = useTranslation(["ide", "common"]);
   const focusNonce = useApp((state) => state.ui.focusFilesNonce);
+  const body = useRef<HTMLDivElement>(null);
+  useKeptScroll(body, JSON.stringify(["files", treeKey]));
   const [kept] = useState(() => keptTrees.get(treeKey));
   const [listings, setListings] = useState<Record<string, FsListing>>(kept?.listings ?? {});
   const [expanded, setExpanded] = useState<Record<string, true>>(kept?.expanded ?? {});
@@ -593,7 +596,7 @@ function WorkspaceTree({
           )}
         </label>
       </div>
-      <div className="q-rp-body q-scroll" style={{ padding: "6px 0 8px" }}>
+      <div ref={body} className="q-rp-body q-scroll" style={{ padding: "6px 0 8px" }}>
         {loading || (searching && found.loading) ? (
           <LoadingState label={t("workspace.loading")} bodyClassName="q-tree">
             {[64, 48, 72, 56, 80].map((width, index) => (
