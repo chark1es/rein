@@ -22032,3 +22032,53 @@ still sends copies after 250 ms and closes a path after 5 s without a packet, so
 update for most of the saving. A record is up to 64 KiB, and a small answer behind one waits
 for all of it. A link that cannot deliver even one record within the extended wait can still
 stall and reconnect repeatedly. The wire format is unchanged.
+
+## ADR-295: Nothing in the thread moves by itself, and focus goes where a person is writing
+
+**Status:** accepted. Extends ADR-110, ADR-114, ADR-149, ADR-215 and ADR-258.
+
+### Context
+
+A review of T3 Code's interface work against rein found small movements nobody asked for. The last
+lines of a reply jumped when it ended, because the live line went and the actions and the receipt
+came. A sent message rose a few pixels when it was confirmed. Rows overlapped for a frame when one
+above them grew. A scrollbar drag was undone while a reply streamed, a tool call opened at the end
+left the pointer, and Find pulled the reader back on each flush. Each had its own cause, and each
+could come back with the next line of chrome under a reply.
+
+Typing also went nowhere after opening a thread. The UX guide said that focus moves to the thread's
+header, which the code never did.
+
+### Decision
+
+- **What comes later has its room from the start.** A reply has its foot from the first word, with
+  the live line in it. The receipt has a slot of one line whether or not it says anything. Heights
+  that belong to the same place in time are the same number in the stylesheet, and a Chromium test
+  compares positions.
+- **The virtualizer writes positions itself, as `top`.** `directDomUpdates` moves the rows below a
+  growing one in the resize observer's own frame. Its default is a 3D transform, which gives each row
+  a compositor layer and its text greyscale edges on Windows and Linux, so rein uses `position`.
+  Each row is an isolated stacking context, as the transform made it before.
+- **Following stops on evidence that the reader moved.** After each pin the stream notes where it
+  left the scroller. A place above that, while the end has not moved up, can only be the reader's,
+  so it no longer matters that a stream pins more often than a pin settles. A row the reader opens
+  is growth they asked for, and is not followed.
+- **Finished blocks are kept as `react-markdown`'s own elements,** not as HTML or a syntax tree. The
+  output is then the same by construction. Math blocks are left out: their formulas load separately.
+- **Focus follows a person's own action.** The composer takes it when a press or a key in the last
+  1.5 seconds opened the thread, or when a character is typed with focus nowhere, on devices whose
+  main pointer is fine. Everything that uses the keyboard keeps it. `⌘↵` in an empty composer is left
+  to the approval shortcut, since the person may not have put focus there.
+- **A terminal panel is mounted only for the thread it was opened on.** A hidden panel asks the
+  daemon for nothing, so it can never start a shell. Terminals already outlive their panel (ADR-258).
+
+### Consequences
+
+A little empty space shows under a reply while it streams, and under a thread that has nothing to say
+at its end. A turn that ends in a changes card, a notice or an error still grows, since that is new.
+
+Someone who opens a thread with `↵` from the list goes on in the composer. `⌘F6` leads back to the
+list.
+
+A turn is still one row, so a turn with hundreds of replies mounts all of them. Splitting it needs a
+profile first: saved places, Find, the timeline and the turn shortcuts all count rows as turns.

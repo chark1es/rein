@@ -185,7 +185,11 @@ what it refuses and how links leave it are in [html-preview.md](html-preview.md)
 
 ### Following the newest output
 
-The thread view follows its end while you are there: any size change below (new output, the composer growing, an image decoding, a code block highlighting after the reply ends) brings the end back into sight. It stops following on your intent, not a distance: a wheel or finger moving up, Page Up, Home, Arrow Up or Shift+Space in the thread, or dragging the scrollbar up. Reaching the end again, End, or **Jump to latest** (a small button above the composer while you are away from the end) follows again. Find in thread and the turn shortcuts stop following too, so the next token does not pull you away from what they showed.
+The thread view follows its end while you are there: any size change below (new output, the composer growing, an image decoding, a code block highlighting after the reply ends) brings the end back into sight. It stops following on your intent, not a distance: a wheel or finger moving up, Page Up, Home, Arrow Up or Shift+Space in the thread, or dragging the scrollbar up. Reaching the end again, End, or **Jump to latest** (a small button above the composer while you are away from the end) follows again. Find in thread and the turn shortcuts stop following too, so the next token does not pull you away from what they showed. Find moves only when you step or its match changes: scroll away while a reply streams and it leaves you there.
+
+Two things you do yourself count as well. Opening a tool call, a fold or a prompt at the end stops following if it pushes the end out of sight, so the row stays under the pointer; closing it follows again. Sending a message goes to it and follows, wherever you had scrolled; a message from another device, or one kept from before a restart, does not. On a phone, dragging back through the thread closes the keyboard.
+
+Nothing in the thread moves by itself (ADR-295). A reply has the row for its actions from its first word on, and the live line ("Thinking") sits in it, so the words stay put when the reply ends. The line that says when the thread finished has its room while the thread works, and your own message is as tall while it is sending as once it is sent.
 
 A fork or a side chat that takes a moment opens only if you are still where you started it. Otherwise it waits in the list, and a toast offers to open it.
 
@@ -386,13 +390,16 @@ terminal.
 - **Find in thread.** `⌘F` in the conversation opens a find bar that searches every loaded
   message, plan and tool call, including rows scrolled out of view and folded tool output (the
   matching call opens while find is on it, even with tool calls hidden). `↵` and `⇧↵` step through
-  matches, `Esc` closes. The IDE's editor keeps its own `⌘F`. Where the webview cannot highlight
+  matches, as do `⌘G` and `⌘⇧G` from anywhere in the thread but a terminal, and `Esc` closes. The IDE's editor keeps its own `⌘F`. Where the webview cannot highlight
   (older WebKitGTK), the current match is selected instead.
 - **Copy and quote.** Every message has a Copy button (the Markdown source). Selecting text in a
   reply or plan offers **Quote in composer**, which adds it below the draft as a `>` quote with
   the caret after it, ready for your comment. On a phone, long-press to select and drag the
   handles; once they rest for a moment the action appears under the selection, clear of the
-  system's own Copy menu above it, at thumb size (ADR-118).
+  system's own Copy menu above it, at thumb size (ADR-118). With a mouse it follows the selected
+  words as the thread scrolls, and hides only while they are out of view. A selection may run
+  through any number of turns: its rows stay on the page until it is gone. Copy on a code block
+  stays in reach while a long block scrolls, and always shows on touch.
 - **Share a reply.** On the phone apps, and in a browser on a phone or tablet, a finished turn's
   last reply has a Share button that opens the system share sheet with its Markdown source. The
   desktop app and desktop browsers keep Copy only.
@@ -753,7 +760,7 @@ Every error can expand to: correlation ID, time, object IDs (host/thread/server)
 ## 9. Accessibility and motion behaviour
 
 - **Landmarks and skip links.** Sidebar = `navigation` with `aria-label` (“Threads”), main area = `main`, right panel = `complementary`. A skip link goes to the composer; another goes to the approval card when one exists.
-- **Focus management.** Opening a thread moves focus to the thread header; opening a dialog traps focus and returns it to the trigger; closing a sheet returns focus to the row. Approvals take focus only when the user navigates to them, never by stealing focus mid-typing.
+- **Focus management.** On a desktop with a mouse or trackpad, opening a thread puts the caret in its composer, after any draft, and a side chat's field takes it when the side chat opens and after its question is asked. Typing a character while focus is nowhere (or on a button in the thread that was only clicked) goes to the composer too. Focus is never taken from a field, a terminal, a dialog, a menu or an approval, nor from a control reached with the keyboard; arrow keys move through the thread list without opening anything, and `↵` opens the row. A thread that waits for an answer, and one nobody opened (a restart, a link that waited for its computer), leave focus where it is. In an empty composer `⌘↵` still approves. On a phone or tablet nothing takes focus by itself, since that would open the keyboard. Opening a dialog traps focus and returns it to the trigger; closing a sheet returns focus to the row. Approvals take focus only when the user navigates to them, never by stealing focus mid-typing.
 - **Live regions.** Turn state changes (“Claude Code is waiting for approval on atlas”), section count changes and connection loss use `role="status"` / `aria-live="polite"`. Only a lost connection mid-write may use `assertive`. Never announce streaming tokens.
 - **Orbs.** `role="img"`, `aria-label="Claude Code on atlas: working"`; the adjacent state word is the accessible source of truth, so a decorative orb can be `aria-hidden` when the word is already in the row. State changes update the word; the canvas itself is not focusable.
 - **Blobatars.** `title` is always the human label (“atlas”, “Claude Code”, “Reproduce CI failure”). When a text label is adjacent, mark the avatar `aria-hidden` to avoid duplicate announcements. Never encode meaning only in the face.

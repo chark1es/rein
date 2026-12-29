@@ -11,6 +11,9 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Folding a thread's journal | `apps/ui/src/lib/store/projection.perf.test.ts` | Folding 64,000 events (800 turns) one at a time takes over 1.5 s, or a streamed token changes any turn or item other than its own. |
 | Streaming render | `apps/ui/src/components/thread/streamRenders.dom.test.tsx` | A token redraws the sidebar, another turn's message, an earlier reply or tool call of its own long turn, or anything for a thread that is not on screen; or an agent state change redraws a turn that is not running. |
 | Typing and the composer | `apps/ui/src/components/thread/composerRenders.dom.test.tsx` | Typing 20 characters redraws the model and permission pickers or any turn of the stream, or 20 streamed tokens through `ThreadPane` redraw the composer (ADR-215). |
+| Steady thread | `apps/ui/src/styles/streamSteady.sweep.test.ts` | In Chromium, the last words move when a reply ends, a sent message moves when it is confirmed, or a row overlaps the one below it in the frame it grows (ADR-295). |
+| Blocks kept across visits | `apps/ui/src/components/thread/Markdown.kept.dom.test.tsx`, `apps/ui/src/lib/blockCache.test.tsx` | A finished reply mounted again is parsed again, or its page differs from a fresh one; the cache passes its budget. |
+| Composer menu | `apps/ui/src/components/thread/ComposerMenu.test.tsx` | A move of the highlight redraws more than two rows, or a list of 500 draws more than 50 at first. |
 | React Compiler coverage | `apps/ui/src/reactCompilerCoverage.test.ts` | The compiler bails out of a component in a covered file, skips one marked `"use memo"`, or a component or hook in a covered file has no directive (ADR-215). |
 | Thread views released | `apps/ui/scripts/memory-retention.mjs` (`bun run --cwd apps/ui memory`, CI on the site's mock build) | After six demo threads are opened for eight rounds and a forced garbage collection, live DOM nodes grew by more than 1,500 or the JS heap by more than 4 MB (ADR-215). |
 | Chunk import cycles | `chunkCycleGuardPlugin` in `apps/ui/vite.config.ts`, tested by `apps/ui/src/chunkCycles.test.ts` | The built chunks import each other in a cycle; `vite build` fails. |
@@ -97,6 +100,18 @@ otherwise load it lazily (see below).
   read, so a delta costs its new lines, not the whole reply. Code in the block still being written
   is highlighted once it stops changing, and highlighted code is kept (`highlightCache.ts`), so a
   row scrolled back into view is coloured at once.
+  Syntax that ties distant blocks together (an HTML block, a link or footnote definition) keeps the
+  whole reply in one piece; inside a fence it is only code and does not.
+- **A finished block is parsed once per app run, not once per visit (ADR-295).** `lib/blockCache.ts`
+  keeps the elements each finished block rendered to, up to 300,000 characters of source, least
+  recently used first out, so going back to a thread or scrolling back does not parse again. What is
+  kept is `react-markdown`'s own result, and only for blocks without math whose components are the
+  shared sets in `Markdown.tsx`: a block's element depends on its text and nothing else, and
+  components that need their thread read it from context.
+- **A row that grows moves the rows below it in the same frame (ADR-295).** The stream's virtualizer
+  writes positions and the column's height itself (`directDomUpdates`), without a render, and the end
+  is pinned from its `onChange`. Do not set `top`, `transform` or `height` on `.q-vrow` or
+  `.q-col-v`.
 - **A long turn redraws only what changed.** Inside a turn, each reply, tool call and run of calls
   is memoised, so a flush into a 200-item agentic turn redraws the one item it touched. A turn
   gets the summary fields it draws, and only a running turn gets the agent's state, so a state
@@ -104,6 +119,16 @@ otherwise load it lazily (see below).
 - **The typing effect is paced, not tied to the display.** A streaming reply reveals at most 30
   times a second on any screen; an open block over 2 KB, or a burst over 4 KB, shows as it
   arrives, so it is parsed once per delta.
+- **A running tool paints nothing.** Its highlight is a copy of the words behind a masked window, and
+  only transforms change. `styles/toolRows.test.ts` fails if an endless animation in `quiet.css`
+  changes anything the compositor cannot move by itself.
+- **Typing measures nothing where the browser sizes the box.** The desktop's message box is as tall
+  as its text through `field-sizing: content`. A browser without it, and the phone's two layouts,
+  measure as before, with the box's room kept so the thread above does not scroll.
+- **The composer's menu is drawn by the page.** Fifty rows at first, fifty more as the list or the
+  highlight nears the end, and a move of the highlight redraws two rows.
+- **Find folds what changed.** Its folded text is kept per item while the bar is open, so a flush of
+  a running reply folds that reply and not the thread.
 - **Thinking orbs share one clock.** Every orb on screen repaints from one 24 fps timer using
   `thinking-orbs/engine`, which stops while no orb is visible or the page is hidden; reduced
   motion and a paused orb draw one still frame.
