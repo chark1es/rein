@@ -13,6 +13,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
+import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Kbd } from "@/components/ui/kbd";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import { Tabs, TabsList, TabsTab } from "@/components/ui/tabs";
@@ -53,6 +54,7 @@ type Tab = {
   spawned: string | null;
   /** The program's own title (OSC), shown only as the tab's tooltip. */
   osc: string | null;
+  ended?: boolean;
   failure: "closed" | "error" | null;
   /** The daemon's id for the terminal, once known. */
   terminal?: string;
@@ -121,6 +123,10 @@ export function TerminalPanel({
   const [tabs, setTabs] = useState<Tab[]>([]);
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
+  const [closing, setClosing] = useState<{
+    tab: Tab;
+    controller: TerminalController | undefined;
+  } | null>(null);
   const [listed, setListed] = useState(false);
   const [activeKey, setActiveKey] = useState<string>("");
   const [searchOpen, setSearchOpen] = useState(false);
@@ -359,23 +365,28 @@ export function TerminalPanel({
     </>
   );
 
-  const closeTab = (key: string) => {
-    // A terminal outlives its view, so only this ends it.
+  const closeTab = ({ key, terminal, ended }: Tab) => {
     const controller = controllers.current.get(key);
-    const terminal = tabs.find((tab) => tab.key === key)?.terminal;
-    if (controller) controller.close();
-    else if (terminal) closeTerminal(client, terminal);
-    setTabs((current) => {
-      const index = current.findIndex((tab) => tab.key === key);
-      const next = current.filter((tab) => tab.key !== key);
-      if (activeKey === key) {
-        const fallback = next[Math.max(0, index - 1)] ?? next[0];
-        setActiveKey(fallback?.key ?? "");
-      }
-      return next;
-    });
+    if (!ended) {
+      if (controller) controller.close();
+      else if (terminal) closeTerminal(client, terminal);
+    }
+    const index = tabs.findIndex((tab) => tab.key === key);
+    const next = tabs.filter((tab) => tab.key !== key);
+    if (activeKey === key) {
+      const fallback = next[Math.max(0, index - 1)] ?? next[0];
+      setActiveKey(fallback?.key ?? "");
+    }
+    setTabs((current) => current.filter((tab) => tab.key !== key));
     controllers.current.delete(key);
   };
+
+  // A queued action can replace a tab while the dialog is open. A shell
+  // still opening has no id yet, so bind that confirmation to its controller.
+  const target = tabs.find((tab) => tab.key === closing?.tab.key);
+  useEffect(() => {
+    if (hidden || !target) setClosing(null);
+  }, [hidden, target]);
 
   const activeController = () => controllers.current.get(activeKey);
 
@@ -666,7 +677,10 @@ export function TerminalPanel({
                         type="button"
                         aria-label={t("terminal.close", { name: label || t("terminal.title") })}
                         className="q-ttab-x"
-                        onClick={() => closeTab(tab.key)}
+                        onClick={() => {
+                          if (tab.ended) closeTab(tab);
+                          else setClosing({ tab, controller: controllers.current.get(tab.key) });
+                        }}
                       >
                         <XIcon className="q-icon s12" strokeWidth={1.5} aria-hidden />
                       </button>
@@ -756,6 +770,10 @@ export function TerminalPanel({
                     onShell={(spawned) => updateTab(tab.key, { spawned })}
                     onPhase={(phase) =>
                       updateTab(tab.key, {
+                        ended:
+                          phase === "exited" ||
+                          phase === "closed" ||
+                          ((phase === "error" || phase === "offline") && !tab.terminal),
                         failure: phase === "error" || phase === "closed" ? phase : null,
                       })
                     }
@@ -776,6 +794,22 @@ export function TerminalPanel({
           </div>
         )}
       </div>
+      <ConfirmDialog
+        open={!!target && !hidden}
+        title={t("terminal.endTitle", { name: (target && labelOf(target)) || t("terminal.title") })}
+        description={t("terminal.endHint")}
+        confirmLabel={t("terminal.end")}
+        onOpenChange={(open) => {
+          if (!open) setClosing(null);
+        }}
+        onConfirm={() => {
+          if (!closing || !target || hidden) return;
+          if (closing.tab.terminal) {
+            if (closing.tab.terminal !== target.terminal) return;
+          } else if (closing.controller !== controllers.current.get(target.key)) return;
+          closeTab(target);
+        }}
+      />
     </section>
   );
 }
