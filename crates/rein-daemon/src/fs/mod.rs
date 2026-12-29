@@ -101,6 +101,33 @@ pub struct FsService {
     file_walks: Arc<Coalescer<PathBuf, Option<Arc<find::FileList>>>>,
 }
 
+pub(crate) struct PendingBadges {
+    entries: Vec<(String, bool)>,
+    status: tokio::task::JoinHandle<Arc<git::StatusMap>>,
+}
+
+fn badge(
+    map: &git::StatusMap,
+    path: &str,
+    directory: bool,
+) -> Option<rein_protocol::GitFileStatus> {
+    if directory {
+        map.for_directory(path)
+    } else {
+        map.for_path(path)
+    }
+}
+
+impl PendingBadges {
+    pub(crate) async fn finish(self) -> Vec<(String, rein_protocol::GitFileStatus)> {
+        let map = self.status.await.unwrap_or_default();
+        self.entries
+            .into_iter()
+            .filter_map(|(path, dir)| badge(&map, &path, dir).map(|status| (path, status)))
+            .collect()
+    }
+}
+
 /// How long a folder listing waits for its git status badges. Past it the
 /// listing is sent without badges; the status still finishes (within
 /// [`git::STATUS_TIMEOUT`]) and serves the listings that arrived before it began.
@@ -226,33 +253,52 @@ impl FsService {
         self.list_in(&root, rel, &statuses)
     }
 
-    /// [`Self::list`] for the connection: the walk runs on a blocking thread,
-    /// and the git status is shared with every listing of the same repository
-    /// that it covers and waited for at most `wait`. A status that takes
-    /// longer leaves this listing without badges instead of holding it.
-    pub async fn list_async(
+    /// Start both reads together. An older client gets one answer after its
+    /// usual wait. Newer clients can paint the directory before Git finishes.
+    pub(crate) async fn list_async(
         self: &Arc<Self>,
         workspace: String,
         rel: String,
-        wait: Duration,
-    ) -> Result<FsListing, FsError> {
+        later: bool,
+    ) -> Result<(FsListing, Option<PendingBadges>), FsError> {
         let this = Arc::clone(self);
         let root = blocking(move || this.workspace(&workspace)).await?;
-        let status_root = root.clone();
-        let statuses = self
-            .statuses
-            .get_within(root.clone(), Some(wait), move || {
-                let root = status_root.clone();
-                async move {
-                    tokio::task::spawn_blocking(move || Arc::new(git::status_map(&root)))
-                        .await
-                        .unwrap_or_default()
-                }
-            })
-            .await
-            .unwrap_or_default();
+        let key = root.clone();
+        let statuses = self.statuses.clone();
+        let status = tokio::spawn(async move {
+            statuses
+                .get_within(
+                    key.clone(),
+                    (!later).then_some(LIST_STATUS_WAIT),
+                    move || {
+                        let root = key.clone();
+                        async move {
+                            tokio::task::spawn_blocking(move || Arc::new(git::status_map(&root)))
+                                .await
+                                .unwrap_or_default()
+                        }
+                    },
+                )
+                .await
+                .unwrap_or_default()
+        });
         let this = Arc::clone(self);
-        blocking(move || this.list_in(&root, &rel, &statuses)).await
+        let mut listing =
+            blocking(move || this.list_in(&root, &rel, &git::StatusMap::default())).await?;
+        if later {
+            let entries = listing
+                .entries
+                .iter()
+                .map(|entry| (entry.path.clone(), entry.kind == FileEntryKind::Directory))
+                .collect();
+            Ok((listing, Some(PendingBadges { entries, status })))
+        } else {
+            let map = status.await.unwrap_or_default();
+            for entry in &mut listing.entries {
+                entry.git_status = badge(&map, &entry.path, entry.kind == FileEntryKind::Directory);
+            }
+            Ok((listing, None))
+        }
     }
 
     fn list_in(
@@ -305,11 +351,11 @@ impl FsService {
         // Directory badges aggregate the deepest status under them so a
         // collapsed folder still shows that something inside it is dirty.
         for entry in &mut entries {
-            if entry.kind != FileEntryKind::Directory {
-                entry.git_status = statuses.for_path(&entry.path);
-            } else {
-                entry.git_status = statuses.for_directory(&entry.path);
-            }
+            entry.git_status = badge(
+                statuses,
+                &entry.path,
+                entry.kind == FileEntryKind::Directory,
+            );
         }
 
         Ok(FsListing {
@@ -1712,6 +1758,39 @@ fn first_symlink(root: &Path, rel: &str) -> Result<Option<String>, FsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_an_opted_in_listing_separates_its_badges() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(folder.path())
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(folder.path().join("new.txt"), "new").unwrap();
+        let fs = Arc::new(FsService::new(data.path()).unwrap());
+        let root = fs.allow_root(folder.path()).unwrap().display().to_string();
+        let (first, pending) = fs
+            .list_async(root.clone(), String::new(), true)
+            .await
+            .unwrap();
+        assert!(first.entries[0].git_status.is_none());
+        let badges = pending.unwrap().finish().await;
+        assert_eq!(
+            badges,
+            vec![(
+                "new.txt".to_owned(),
+                rein_protocol::GitFileStatus::Untracked
+            )]
+        );
+        let (legacy, later) = fs.list_async(root, String::new(), false).await.unwrap();
+        assert!(later.is_none());
+        assert_eq!(legacy.entries[0].git_status, Some(badges[0].1));
+    }
 
     #[test]
     fn relative_paths_use_forward_slashes() {

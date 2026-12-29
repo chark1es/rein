@@ -591,6 +591,10 @@ mcp_edits?: boolean,
  */
 thread_tail?: boolean, 
 /**
+ * The client can request folder badges and Git invalidations separately.
+ */
+workspace_updates?: boolean, 
+/**
  * A thread action, a Stop or an approval answer may be sent again
  * after a dropped connection (ADR-210): the daemon runs a request
  * wrapped in `once` at most once per action id and answers later

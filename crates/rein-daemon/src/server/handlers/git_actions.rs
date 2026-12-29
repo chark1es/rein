@@ -71,7 +71,7 @@ pub(super) async fn handle(
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match request {
-        ClientRequest::GitStatus { thread_id } => {
+        ClientRequest::GitStatus { thread_id, .. } => {
             let status =
                 git_actions::status_with_repo(&conn.state.manager, &thread_id, naming(&conn.state))
                     .await?;
@@ -98,7 +98,7 @@ async fn run(
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match request {
-        ClientRequest::GitStatus { thread_id } => {
+        ClientRequest::GitStatus { thread_id, .. } => {
             let status =
                 git_actions::status_with_repo(&state.manager, &thread_id, naming(state)).await?;
             Ok(ResponseBody::GitStatus { status })

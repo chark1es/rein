@@ -120,6 +120,7 @@ pub(super) enum Kind {
     Write,
     Review,
     Listing,
+    Browse,
     Forge,
     History,
 }
@@ -143,6 +144,7 @@ impl<'a> Job<'a> {
             | FsDelete { host, .. }
             | FsRestore { host, .. }
             | FsRename { host, .. } => (Kind::Write, Some(host)),
+            BrowseDirectories { host, .. } => (Kind::Browse, Some(host)),
             FsList { host, .. } | FsFindFiles { host, .. } | FsBranches { host, .. } => {
                 (Kind::Listing, Some(host))
             }
@@ -262,11 +264,43 @@ impl Connection {
             };
             let write = matches!(kind, Kind::Write);
             // Accepted saves still finish and are audited if the socket goes away.
+            let mut pending = None;
             let execute = async {
                 crate::remote::authorize_scopes(&state.devices, &origin, &body)?;
                 match kind {
                     Kind::Read | Kind::Write => file(&state, &origin, device, limit, body).await,
+                    Kind::Browse => {
+                        let ClientRequest::BrowseDirectories { path, .. } = body else {
+                            unreachable!()
+                        };
+                        let projects = state.projects.clone();
+                        tokio::task::spawn_blocking(move || projects.browse(path.as_deref()))
+                            .await
+                            .map_err(|error| {
+                                ProtoError::plain(ProtoErrorCode::Internal, error.to_string())
+                            })?
+                            .map(|listing| ResponseBody::Directories { listing })
+                    }
                     Kind::Review | Kind::Listing => {
+                        if let ClientRequest::FsList {
+                            host,
+                            workspace,
+                            path,
+                            listing_id,
+                        } = body
+                        {
+                            let id = listing_id.filter(|id| !id.is_empty() && id.len() <= 128);
+                            let (listing, late) = state
+                                .fs
+                                .list_async(workspace.clone(), path.clone(), id.is_some())
+                                .await
+                                .map_err(FsError::into_proto)?;
+                            pending = late
+                                .zip(id)
+                                .map(|(late, id)| (late, host, workspace, path, id));
+                            return Ok(ResponseBody::FsListing { listing });
+                        }
+
                         let _turn = if matches!(kind, Kind::Review) {
                             reviews.acquire().await.ok()
                         } else {
@@ -329,7 +363,7 @@ impl Connection {
             let (written, accepted) = oneshot::channel();
             let reply = Outbound::Reply {
                 text,
-                paired: tx.paired.map(Box::new),
+                paired: tx.paired.clone().map(Box::new),
                 bulk: matches!(kind, Kind::History),
                 written: Some(written),
             };
@@ -339,7 +373,47 @@ impl Connection {
             }
             drop(done);
             // Charge a queued frame until the writer actually takes it.
-            let _ = accepted.await;
+            if accepted.await.is_err() {
+                return;
+            }
+            drop(_budget);
+            if let Some((late, host, workspace, path, listing_id)) = pending {
+                let badges = tokio::select! {
+                    _ = cancel.changed() => return,
+                    badges = late.finish() => badges,
+                };
+                let request = ClientRequest::FsList {
+                    host,
+                    workspace: workspace.clone(),
+                    path: path.clone(),
+                    listing_id: None,
+                };
+                if badges.is_empty()
+                    || !current()
+                    || crate::remote::authorize_scopes(&state.devices, &origin, &request).is_err()
+                {
+                    return;
+                }
+                let root = workspace.clone();
+                if fs_block(state.fs, move |fs| fs.workspace(&root))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let frame = ServerFrame::FolderBadges {
+                    workspace,
+                    path,
+                    listing_id,
+                    badges,
+                };
+                if let Ok(text) = serde_json::to_string(&frame)
+                    && text.len() <= MAX_RESPONSE_BYTES
+                    && current()
+                {
+                    let _ = tx.tx.try_send(tx.reply(text));
+                }
+            }
         });
         None
     }

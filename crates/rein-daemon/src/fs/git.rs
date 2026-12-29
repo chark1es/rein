@@ -83,11 +83,30 @@ fn priority(status: GitFileStatus) -> u8 {
     }
 }
 
+// Only skip discovery on a definite miss. Check again on every listing so
+// git init, nested checkouts and .git files take effect immediately.
+fn may_have_repo(workspace: &Path) -> bool {
+    if !workspace.is_absolute()
+        || ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some())
+    {
+        return true;
+    }
+    workspace.ancestors().any(|dir| {
+        dir.symlink_metadata().map_or(true,|m|m.is_symlink()) ||
+        [".git","HEAD"].iter().any(|name| !matches!(dir.join(name).symlink_metadata(),Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+    })
+}
+
 /// Reads `git status --porcelain=v1 -z` for a workspace.
 ///
 /// Outside a repository (or with git missing) this returns an empty map; the
 /// editor still works, it just shows no badges.
 pub fn status_map(workspace: &Path) -> StatusMap {
+    if !may_have_repo(workspace) {
+        return StatusMap::default();
+    }
     let repo_root = match repository_root(workspace) {
         Some(root) => root,
         None => return StatusMap::default(),
@@ -308,6 +327,25 @@ mod tests {
             .status()
             .expect("git");
         assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn listing_discovers_a_new_repo_in_an_ancestor() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let child = child.canonicalize().unwrap();
+        let before = crate::worktrees::git::spawns_under(&child);
+        for _ in 0..2 {
+            assert!(status_map(&child).is_empty());
+        }
+        assert_eq!(before, crate::worktrees::git::spawns_under(&child));
+        git(dir.path(), &["init", "-q"]);
+        std::fs::write(child.join("new"), "").unwrap();
+        assert_eq!(
+            status_map(&child).for_path("new"),
+            Some(GitFileStatus::Untracked)
+        );
     }
 
     /// The files answer what `git` answers, with no git run.

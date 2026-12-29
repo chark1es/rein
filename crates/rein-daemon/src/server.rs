@@ -3172,6 +3172,7 @@ impl Connection {
                             daemon_now: Some(chrono::Utc::now()),
                             mcp_edits: true,
                             thread_tail: true,
+                            workspace_updates: true,
                             idempotent_actions: true,
                             subagent_launch: true,
                             pr_actions: true,
@@ -5124,13 +5125,6 @@ async fn git_backed_fs(
     body: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match body {
-        ClientRequest::FsList {
-            workspace, path, ..
-        } => fs
-            .list_async(workspace, path, crate::fs::LIST_STATUS_WAIT)
-            .await
-            .map(|listing| ResponseBody::FsListing { listing })
-            .map_err(FsError::into_proto),
         ClientRequest::FsFindFiles {
             workspace,
             query,
