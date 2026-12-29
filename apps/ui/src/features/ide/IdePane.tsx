@@ -324,6 +324,16 @@ export function IdePane() {
     [reloadFailed, session.reload],
   );
 
+  // Stable, so the search results beside the editor are not drawn again for
+  // every letter typed in it.
+  const openMatch = useCallback(
+    (path: string, line: number) => {
+      openFile(path, line);
+      setPanel(null);
+    },
+    [openFile],
+  );
+
   /** Undoes the change on screen, or says why not and shows the file as it is. */
   const revert = useCallback(
     async (diff: FsDiff) => {
@@ -899,10 +909,7 @@ export function IdePane() {
                     glob: state.search.glob,
                   })
                 }
-                onOpen={(path, line) => {
-                  session.openFile(path, line);
-                  setPanel(null);
-                }}
+                onOpen={openMatch}
               />
             </div>
           ) : null}

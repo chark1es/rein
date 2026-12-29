@@ -7,6 +7,19 @@ import { ensureNamespaces } from "@/lib/i18n";
 
 import { expectSkeletonLoad } from "@/test/loading";
 
+/** Counts lines drawn: every line that has text asks for its coloured runs. */
+const drawn = vi.hoisted(() => ({ lines: 0 }));
+vi.mock("./highlight", async (original) => {
+  const actual = await original<typeof import("./highlight")>();
+  return {
+    ...actual,
+    renderTokens: (...args: Parameters<typeof actual.renderTokens>) => {
+      drawn.lines += 1;
+      return actual.renderTokens(...args);
+    },
+  };
+});
+
 import { DiffView } from "./DiffView";
 import { LINE_PAGE } from "./diffPages";
 import {
@@ -758,6 +771,43 @@ describe("diff review", () => {
       }),
     );
     expect(screen.queryByText(/was old-b.txt/)).toBeNull();
+  });
+});
+
+describe("what a key press draws again", () => {
+  const long = `${Array.from({ length: 300 }, (_, index) => `row ${index}`).join("\n")}\n`;
+  const show = () => render(view({ diff: { ...diff, before: null, after: long } }));
+  const line = (number: number) =>
+    screen.getByRole("button", { name: `Line ${number}: row ${number - 1}` });
+
+  it("draws no line for a letter typed in a comment, new or saved", () => {
+    show();
+    fireEvent.keyDown(line(1), { key: "Enter" });
+    const type = (label: string) => {
+      const box = () => screen.getByLabelText<HTMLTextAreaElement>(label);
+      drawn.lines = 0;
+      for (let index = 1; index <= 20; index += 1) {
+        fireEvent.change(box(), { target: { value: "x".repeat(index) } });
+      }
+      expect(box().value).toBe("x".repeat(20));
+      expect(drawn.lines).toBe(0);
+    };
+    type("Review comment");
+    fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+    expect(listReviewComments(thread)[0]?.text).toBe("x".repeat(20));
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    type("Edit review comment");
+  });
+
+  it("draws only the line left and the line reached for an arrow key", () => {
+    show();
+    fireEvent.click(line(1));
+    drawn.lines = 0;
+    fireEvent.keyDown(line(1), { key: "ArrowDown" });
+    expect(line(2).getAttribute("aria-pressed")).toBe("true");
+    expect(line(1).getAttribute("aria-pressed")).toBe("false");
+    expect(line(2).tabIndex).toBe(0);
+    expect(drawn.lines).toBe(2);
   });
 });
 

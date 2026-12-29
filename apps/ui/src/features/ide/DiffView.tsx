@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import {
   FileDiffIcon,
   FileTextIcon,
@@ -7,6 +8,8 @@ import {
   TriangleAlertIcon,
 } from "lucide-react";
 import {
+  type KeyboardEvent,
+  memo,
   type ReactNode,
   type RefObject,
   useEffect,
@@ -32,15 +35,23 @@ import type {
   ProtoError,
   ThreadId,
 } from "@/gen";
+import { useLatest } from "@/hooks/use-latest";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { collapseDiff, computeDiff, type DiffLine, diffStats, sideLines } from "./diff";
+import {
+  collapseDiff,
+  computeDiff,
+  type DiffLine,
+  type DiffRow as DiffRowData,
+  diffStats,
+  sideLines,
+} from "./diff";
 import { diffBaseline, diffSummary } from "./diffNotes";
 import { LINE_PAGE } from "./diffPages";
-import { renderTokens, useDiffTokens } from "./highlight";
+import { renderTokens, type Token, useDiffTokens } from "./highlight";
 import {
   addReviewComment,
   commentRange,
@@ -50,11 +61,14 @@ import {
   lineIndex,
   moveReviewComments,
   type ReviewComment,
+  type ReviewPlace,
   type ReviewQuote,
+  readReviewDraft,
   updateReviewComment,
   useReviewComments,
   useReviewDraft,
-  useReviewEdits,
+  useReviewDraftText,
+  useReviewEdit,
 } from "./reviewComments";
 import { type DiffSource, describeSource, diffScopeKey, resolvedAgainst } from "./sources";
 import { setHideWhitespace, useHideWhitespace } from "./whitespace";
@@ -133,6 +147,10 @@ function fileTitle(file: FsDiffFile): string {
   return [file.path, status, note].filter(Boolean).join(" · ");
 }
 
+/** A row of the diff with the index it is drawn at; `at` is the line it belongs to. */
+type DrawnRow = { key: string; row: DiffRowData; visibleIndex: number | null; at: number };
+type PlanItem = { type: "row"; entry: DrawnRow } | { type: "gap"; start: number; end: number };
+
 type LineSelection = { anchor: number; focus: number };
 
 /** Lines kept mounted either side of a commented or focused line past the pages. */
@@ -149,22 +167,24 @@ function draftLabel(quote: ReviewQuote, source: string): string {
     : i18n.t("ide:comments.oldLines", { lines, source });
 }
 
+/** The box a comment is written in. It alone draws again for a letter typed. */
 function CommentEditor({
   label,
-  text,
+  place,
   field,
   onText,
   onSubmit,
   onCancel,
 }: {
   label: string;
-  text: string;
+  place: ReviewPlace;
   field: RefObject<HTMLTextAreaElement | null>;
   onText: (text: string) => void;
   onSubmit: () => void;
   onCancel: () => void;
 }) {
   const { t } = useTranslation(["ide", "common"]);
+  const text = useReviewDraftText(place);
   const submit = () => {
     if (text.trim().length > 0) onSubmit();
   };
@@ -215,20 +235,19 @@ function CommentEditor({
 
 function CommentNote({
   comment,
-  edit,
   onEdit,
   onUpdate,
   onDelete,
 }: {
   comment: ReviewComment;
-  /** The text being edited, held by the pane so it outlives a move of the note. */
-  edit: string | undefined;
   /** Changes the text being edited; null ends the edit. */
   onEdit: (text: string | null) => void;
   onUpdate: (text: string) => void;
   onDelete: () => void;
 }) {
   const { t } = useTranslation(["ide", "common"]);
+  // Held by the store, so it outlives a move of the note.
+  const edit = useReviewEdit(comment.id);
   const editing = edit !== undefined;
   const text = edit ?? comment.text;
   const range =
@@ -296,6 +315,85 @@ function CommentNote({
     </div>
   );
 }
+
+/** What a line of the diff can ask for; one stable set serves every line. */
+type LineActions = {
+  mount: (at: number, node: HTMLButtonElement | null) => void;
+  click: (at: number, extend: boolean) => void;
+  focus: (at: number) => void;
+  key: (at: number, event: KeyboardEvent) => void;
+};
+
+/**
+ * One line of the diff. Memoised, with its place and flags as plain values:
+ * moving between lines draws the two that changed, not the thousands mounted.
+ */
+const DiffRow = memo(function DiffRow({
+  row,
+  at,
+  selected,
+  reachable,
+  wrap,
+  tokens,
+  t,
+  actions,
+}: {
+  row: DiffLine;
+  /** The line's index among the drawn ones. */
+  at: number;
+  selected: boolean;
+  /** The one line Tab stops at. */
+  reachable: boolean;
+  /** A phone wraps long lines. */
+  wrap: boolean;
+  tokens: Token[] | undefined;
+  /** The pane's own: a subscription in each of thousands of rows is not free. */
+  t: TFunction<["ide", "common"]>;
+  actions: LineActions;
+}) {
+  const number = row.newLine ?? row.oldLine ?? "";
+  return (
+    <button
+      type="button"
+      ref={(node) => actions.mount(at, node)}
+      aria-pressed={selected}
+      aria-label={
+        row.text ? t("diff.line", { number, text: row.text }) : t("diff.blankLine", { number })
+      }
+      tabIndex={reachable ? 0 : -1}
+      className={cn(
+        "q-ln",
+        row.kind === "added" && "a",
+        row.kind === "removed" && "d",
+        selected && "sel",
+      )}
+      onClick={(event) => actions.click(at, event.shiftKey)}
+      onFocus={() => actions.focus(at)}
+      onKeyDown={(event) => actions.key(at, event)}
+    >
+      {/* Both sides' numbers, as git and every review tool show them: one
+          column would read 54, 47, 55 across a change. */}
+      <span className="n" aria-hidden>
+        {row.oldLine ?? ""}
+      </span>
+      <span className="n" aria-hidden>
+        {row.newLine ?? ""}
+      </span>
+      <span className="sg" aria-hidden>
+        {row.kind === "added" ? "+" : row.kind === "removed" ? "−" : " "}
+      </span>
+      <span
+        className="q-cx"
+        style={
+          wrap ? { whiteSpace: "pre-wrap", wordBreak: "break-word", paddingRight: 16 } : undefined
+        }
+      >
+        {row.text ? renderTokens(row.text, tokens) : " "}
+        {row.noNewline ? <span className="q-nonl">{t("diff.noNewline")}</span> : null}
+      </span>
+    </button>
+  );
+});
 
 const SKELETON_FILES = ["62%", "48%", "70%", "54%", "40%"];
 const SKELETON_LINES = ["46%", "72%", "58%", "80%", "38%", "64%", "52%", "76%", "34%", "60%"];
@@ -419,13 +517,13 @@ export function DiffView({
   const [selection, setSelection] = useState<LineSelection | null>(null);
   // The comment being written stays with the file and scope it is about: it is
   // there again when the person comes back to them.
-  const [draft, setDraft] = useReviewDraft({ threadId, path, scope: scopeKey });
+  const place: ReviewPlace = { threadId, path, scope: scopeKey };
+  const [quoted, setDraft] = useReviewDraft(place);
   /** Counts the times a comment box was opened here, each of which takes the focus. */
   const [draftOpened, setDraftOpened] = useState(0);
-  const edits = useReviewEdits();
-  // A long diff arrives a page at a time (`diffPages.ts`). These are the line ranges "Show more" clicks mounted,
-  // one page per click from the start of the gap clicked; the first page is
-  // always mounted.
+  // A long diff arrives a page at a time (`diffPages.ts`). These are the line
+  // ranges "Show more" clicks mounted, one page per click from the start of the
+  // gap clicked; the first page is always mounted.
   const [expanded, setExpanded] = useState<Array<[number, number]>>([]);
   const rowRefs = useRef(new Map<number, HTMLButtonElement>());
   const scopeRows = files?.files ?? [];
@@ -520,7 +618,7 @@ export function DiffView({
   useEffect(() => moveReviewComments(lineComments.moved), [lineComments]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `follow` reads only `sides`.
-  const draftQuote = useMemo(() => (draft ? follow(draft.quote) : null), [draft, sides]);
+  const draftQuote = useMemo(() => (quoted ? follow(quoted) : null), [quoted, sides]);
   const draftIndex = draftQuote ? lineIndex(visible, draftQuote.side, draftQuote.endLine) : -1;
   useEffect(() => {
     if (draftQuote) {
@@ -535,13 +633,14 @@ export function DiffView({
   }, [draftOpened]);
   // Lines that vanish under the draft move it to the list below, and with it
   // the focus its box had.
-  const draftHidden = draft !== null && draftIndex < 0;
+  const draftHidden = quoted !== null && draftIndex < 0;
   // biome-ignore lint/correctness/useExhaustiveDependencies: the move is the trigger.
   useEffect(() => {
     if (document.activeElement === document.body) draftField.current?.focus();
   }, [draftHidden]);
 
   const addComment = () => {
+    const draft = readReviewDraft(place);
     if (!threadId || !path || !draft) return;
     addReviewComment({
       threadId,
@@ -575,11 +674,11 @@ export function DiffView({
     }
     return merged;
   })();
-  type PlanItem =
-    | { type: "row"; entry: (typeof rows)[number] }
-    | { type: "gap"; start: number; end: number };
-  const plan: PlanItem[] = [];
-  {
+  // The same ranges give the same plan, so moving between lines builds none.
+  const rangesKey = mountedRanges.join(";");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the key stands for the ranges.
+  const plan = useMemo(() => {
+    const items: PlanItem[] = [];
     let range = 0;
     let gapStart: number | null = null;
     for (const entry of rows) {
@@ -592,13 +691,14 @@ export function DiffView({
         continue;
       }
       if (gapStart !== null) {
-        plan.push({ type: "gap", start: gapStart, end: entry.at });
+        items.push({ type: "gap", start: gapStart, end: entry.at });
         gapStart = null;
       }
-      plan.push({ type: "row", entry });
+      items.push({ type: "row", entry });
     }
-    if (gapStart !== null) plan.push({ type: "gap", start: gapStart, end: visible.length });
-  }
+    if (gapStart !== null) items.push({ type: "gap", start: gapStart, end: visible.length });
+    return items;
+  }, [rows, rangesKey, visible.length]);
 
   const moveSelection = (from: number, delta: number, extend: boolean) => {
     const next = Math.max(0, Math.min(from + delta, visible.length - 1));
@@ -616,6 +716,42 @@ export function DiffView({
     setDraft((current) => ({ quote, text: current?.text ?? "" }));
     setDraftOpened((count) => count + 1);
   };
+
+  const act = useLatest({
+    click: (at: number, extend: boolean) => {
+      setSelection((current) =>
+        extend && current ? { anchor: current.anchor, focus: at } : { anchor: at, focus: at },
+      );
+      rowRefs.current.get(at)?.focus();
+    },
+    focus: (at: number) => setSelection((current) => current ?? { anchor: at, focus: at }),
+    key: (at: number, event: KeyboardEvent) => {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        moveSelection(at, event.key === "ArrowDown" ? 1 : -1, event.shiftKey);
+        return;
+      }
+      if (event.key === "Enter" || event.key === "c") {
+        event.preventDefault();
+        openDraft(at);
+        return;
+      }
+      if (event.key === "Escape") {
+        // Text is given up in its own box, never from a line.
+        setDraft((current) => (current?.text.trim() ? current : null));
+        setSelection(null);
+      }
+    },
+  });
+  const [actions] = useState<LineActions>(() => ({
+    mount: (at, node) => {
+      if (node) rowRefs.current.set(at, node);
+      else rowRefs.current.delete(at);
+    },
+    click: (at, extend) => act.current.click(at, extend),
+    focus: (at) => act.current.focus(at),
+    key: (at, event) => act.current.key(at, event),
+  }));
 
   if (loading) {
     return (
@@ -748,18 +884,17 @@ export function DiffView({
     <div key={comment.id} className="q-review-row">
       <CommentNote
         comment={comment}
-        edit={edits[comment.id]}
         onEdit={(text) => editReviewComment(comment.id, text)}
         onUpdate={(text) => updateReviewComment(comment.id, text)}
         onDelete={() => deleteReviewComment(comment.id)}
       />
     </div>
   );
-  const draftNode = draft ? (
+  const draftNode = quoted ? (
     <div key="draft" className="q-review-row">
       <CommentEditor
-        label={draftLabel(draftQuote ?? draft.quote, sourceText)}
-        text={draft.text}
+        label={draftLabel(draftQuote ?? quoted, sourceText)}
+        place={place}
         field={draftField}
         onText={(text) => setDraft((current) => (current ? { ...current, text } : current))}
         onSubmit={addComment}
@@ -1064,80 +1199,18 @@ export function DiffView({
                   selection !== null &&
                   at >= Math.min(selection.anchor, selection.focus) &&
                   at <= Math.max(selection.anchor, selection.focus);
-                const number = row.newLine ?? row.oldLine ?? "";
                 return [
-                  <button
+                  <DiffRow
                     key={key}
-                    type="button"
-                    ref={(node) => {
-                      if (node) rowRefs.current.set(at, node);
-                      else rowRefs.current.delete(at);
-                    }}
-                    aria-pressed={selected}
-                    aria-label={
-                      row.text
-                        ? t("diff.line", { number, text: row.text })
-                        : t("diff.blankLine", { number })
-                    }
-                    tabIndex={selection ? (selection.focus === at ? 0 : -1) : at === 0 ? 0 : -1}
-                    className={cn(
-                      "q-ln",
-                      row.kind === "added" && "a",
-                      row.kind === "removed" && "d",
-                      selected && "sel",
-                    )}
-                    onClick={(event) => {
-                      if (event.shiftKey && selection) {
-                        setSelection({ anchor: selection.anchor, focus: at });
-                      } else {
-                        setSelection({ anchor: at, focus: at });
-                      }
-                      rowRefs.current.get(at)?.focus();
-                    }}
-                    onFocus={() => {
-                      if (!selection) setSelection({ anchor: at, focus: at });
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-                        event.preventDefault();
-                        moveSelection(at, event.key === "ArrowDown" ? 1 : -1, event.shiftKey);
-                        return;
-                      }
-                      if (event.key === "Enter" || event.key === "c") {
-                        event.preventDefault();
-                        openDraft(at);
-                        return;
-                      }
-                      if (event.key === "Escape") {
-                        // Text is given up in its own box, never from a line.
-                        setDraft((current) => (current?.text.trim() ? current : null));
-                        setSelection(null);
-                      }
-                    }}
-                  >
-                    {/* Both sides' numbers, as git and every review tool show
-                          them: one column would read 54, 47, 55 across a change. */}
-                    <span className="n" aria-hidden>
-                      {row.oldLine ?? ""}
-                    </span>
-                    <span className="n" aria-hidden>
-                      {row.newLine ?? ""}
-                    </span>
-                    <span className="sg" aria-hidden>
-                      {row.kind === "added" ? "+" : row.kind === "removed" ? "−" : " "}
-                    </span>
-                    <span
-                      className="q-cx"
-                      style={
-                        isPhone
-                          ? { whiteSpace: "pre-wrap", wordBreak: "break-word", paddingRight: 16 }
-                          : undefined
-                      }
-                    >
-                      {row.text ? renderTokens(row.text, lineTokens(row)) : " "}
-                      {row.noNewline ? <span className="q-nonl">{t("diff.noNewline")}</span> : null}
-                    </span>
-                  </button>,
+                    row={row}
+                    at={at}
+                    selected={selected}
+                    reachable={at === (selection ? selection.focus : 0)}
+                    wrap={isPhone}
+                    tokens={lineTokens(row)}
+                    t={t}
+                    actions={actions}
+                  />,
                   ...(lineComments.byLine.get(at) ?? []).map(note),
                   at === draftIndex ? draftNode : null,
                 ];
