@@ -491,6 +491,10 @@ Hosts) → Relay → `demo.example.com` → Use.
   check a cancelled and a completed interactive dismissal, rapid reopen, an iPad floating and split
   keyboard, an external keyboard and its toolbar, rotation, the thread header and tail, and tapping
   Send as the keyboard closes on both platforms.
+- **Touch feedback.** A long press that opens a thread menu, a row lifted in Arrange threads
+  and an edge swipe that reaches the back threshold each get one light tap. Code comparison
+  pairing signals success on approval or an error on timeout. The app uses the system feedback
+  setting. Older shells without the optional `haptic` command remain quiet.
 - **Optional hardware.** The manifest declares the camera and the microphone optional, or Google
   Play hides the app from tablets and Chromebooks without them: pairing also works by link or code,
   and dictation is optional. `camera.any` replaces the scanner plugin's own entry, which requires it.

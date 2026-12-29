@@ -1,7 +1,12 @@
 import Foundation
 import Tauri
+import UIKit
 import UserNotifications
 import WebKit
+
+private struct HapticArgs: Decodable {
+  let kind: String
+}
 
 class PushForegroundArgs: Decodable {
   let threadId: String?
@@ -30,6 +35,21 @@ class ReinPushPlugin: Plugin {
     DispatchQueue.main.async {
       ReinAppLife.shared.uiDrawn()
       invoke.resolve()
+    }
+  }
+
+  @objc public func haptic(_ invoke: Invoke) throws {
+    let args = try invoke.parseArgs(HapticArgs.self)
+    DispatchQueue.main.async {
+      defer { invoke.resolve() }
+      guard UIApplication.shared.applicationState == .active else { return }
+      switch args.kind {
+      case "selection": UISelectionFeedbackGenerator().selectionChanged()
+      case "impact": UIImpactFeedbackGenerator(style: .light).impactOccurred()
+      case "success": UINotificationFeedbackGenerator().notificationOccurred(.success)
+      case "error": UINotificationFeedbackGenerator().notificationOccurred(.error)
+      default: break
+      }
     }
   }
 

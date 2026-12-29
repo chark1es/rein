@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.view.HapticFeedbackConstants
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -12,6 +13,11 @@ import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
+
+@InvokeArg
+internal class HapticArgs {
+  var kind: String = ""
+}
 
 @InvokeArg
 internal class PushForegroundArgs {
@@ -96,6 +102,29 @@ class PushPlugin(private val activity: android.app.Activity) : Plugin(activity) 
   fun uiDrawn(invoke: Invoke) {
     activity.runOnUiThread {
       (activity as? MainActivity)?.uiDrawn()
+      invoke.resolve()
+    }
+  }
+
+  @Command
+  fun haptic(invoke: Invoke) {
+    val kind = invoke.parseArgs(HapticArgs::class.java).kind
+    activity.runOnUiThread {
+      // Use the view's feedback setting. Never ask for vibration permission.
+      val effect = when (kind) {
+        "selection" -> HapticFeedbackConstants.CLOCK_TICK
+        "impact" -> HapticFeedbackConstants.VIRTUAL_KEY
+        "success" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          HapticFeedbackConstants.CONFIRM
+        } else HapticFeedbackConstants.VIRTUAL_KEY
+        "error" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          HapticFeedbackConstants.REJECT
+        } else HapticFeedbackConstants.LONG_PRESS
+        else -> null
+      }
+      if (effect != null && activity.hasWindowFocus()) {
+        activity.window.decorView.performHapticFeedback(effect)
+      }
       invoke.resolve()
     }
   }
