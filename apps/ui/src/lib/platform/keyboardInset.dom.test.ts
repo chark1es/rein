@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { isSoftwareKeyboardOpen } from "@/lib/softwareKeyboard";
@@ -258,6 +260,19 @@ describe("bootKeyboardInset", () => {
     expect(inset()).toBe("340px");
     expect(changed).not.toHaveBeenCalled();
     window.removeEventListener(KEYBOARD_CHANGE_EVENT, changed);
+  });
+
+  it("pads the bottom on Android without animating the entire WebView and its header", () => {
+    const activity = readFileSync(
+      resolve(
+        __dirname,
+        "../../../../mobile/native/android/app/src/main/java/dev/spwnd/rein/MainActivity.kt",
+      ),
+      "utf8",
+    );
+    expect(activity).toContain("view.setPadding(0, 0, 0, keyboard)");
+    expect(activity).not.toContain("setWindowInsetsAnimationCallback(content,");
+    expect(activity).not.toContain("content.translationY");
   });
 
   it("knows the keyboard is up when the Android app shrank the window", async () => {

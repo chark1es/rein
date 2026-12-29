@@ -22059,6 +22059,6 @@ content, and a broken interface update may never draw at all.
   and the full quiet period before `ota_mark_healthy`.
 - Touch feedback uses the system controls. Both new commands are optional for older interfaces
   and shells. The native changes require a new store build and OTA fingerprint.
-- Keyboard motion stays in debug builds until the device checks in [mobile.md](mobile.md) cover
+- iOS keyboard motion stays in debug builds until the device checks in [mobile.md](mobile.md) cover
   interactive dismissal and floating keyboards. The existing inset and viewport rules remain
   the fallback and own the settled layout.

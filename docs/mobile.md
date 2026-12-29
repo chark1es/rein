@@ -482,15 +482,15 @@ Hosts) → Relay → `demo.example.com` → Use.
   that ask where the typing is use `data-typing`, not `:focus-within`: iOS blurs the field before a tapped
   button hears its click. On Android `MainActivity` ends its content above the keyboard itself, because
   edge to edge `adjustResize` no longer does and older WebViews say nothing; the page then has nothing to
-  take off.
-  Debug builds trial motion with the keyboard (ADR-304). Android 11 and later translate the content
-  from its previous edge during the system inset animation. iOS reports the height and timing of a
-  docked keyboard so the thread can lay out once and move its dock and stream by transform. The
+  take off. Android keeps the header still. The composer shares a WebView with the header, so a
+  native translation would move both. Animating the composer alone needs timing in the page.
+  Debug builds on iOS trial motion with the keyboard (ADR-304). iOS reports the height and timing
+  of a docked keyboard so the thread can lay out once and move its dock and stream by transform. The
   viewport takes over again on touch, rotation or after the change. With reduced motion or no
   timing information the existing inset handling stands. Before enabling this in store builds,
   check a cancelled and a completed interactive dismissal, rapid reopen, an iPad floating and split
   keyboard, an external keyboard and its toolbar, rotation, the thread header and tail, and tapping
-  Send as the keyboard closes on both platforms.
+  Send as the keyboard closes.
 - **Touch feedback.** A long press that opens a thread menu, a row lifted in Arrange threads
   and an edge swipe that reaches the back threshold each get one light tap. Code comparison
   pairing signals success on approval or an error on timeout. The app uses the system feedback

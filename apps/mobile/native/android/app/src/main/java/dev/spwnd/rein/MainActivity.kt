@@ -80,11 +80,6 @@ class MainActivity : TauriActivity() {
    */
   private fun fitAboveKeyboard() {
     val content = findViewById<View>(android.R.id.content)
-    // Exercise real IME frames on devices before enabling this in store
-    // builds. Older releases simulate them from the same padding change.
-    if (BuildConfig.DEBUG && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-      ViewCompat.setWindowInsetsAnimationCallback(content, KeyboardMotion(content))
-    }
     ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
       val keyboard = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
       view.setPadding(0, 0, 0, keyboard)

@@ -7,14 +7,6 @@ import org.junit.Test
 
 class ActivityRulesTest {
   @Test
-  fun keyboardMotionStartsAtTheOldEdgeAndEndsAtTheNewOne() {
-    assertEquals(360f, ActivityRules.keyboardTranslation(0, 360, 0f), 0f)
-    assertEquals(-180f, ActivityRules.keyboardTranslation(360, 0, 0.5f), 0f)
-    assertEquals(0f, ActivityRules.keyboardTranslation(0, 360, 1f), 0f)
-    assertEquals(0f, ActivityRules.keyboardTranslation(0, 0, 0.5f), 0f)
-  }
-
-  @Test
   fun theSplashLeavesAtFirstDrawOrAfterOneAndAHalfSecondsWithoutThePage() {
     assertTrue(ActivityRules.keepSplash(drawn = false, elapsedMs = 1_499L))
     assertFalse(ActivityRules.keepSplash(drawn = false, elapsedMs = 1_500L))
