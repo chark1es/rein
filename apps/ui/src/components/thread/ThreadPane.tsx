@@ -45,6 +45,7 @@ import {
   toggleTerminal,
   useApp,
 } from "@/lib/store/appStore";
+import { useLinkDown } from "@/lib/store/linkDown";
 import type { ApprovalItem, MessageItem, ThreadLog } from "@/lib/store/projection";
 import { cn } from "@/lib/utils";
 import { ApprovalCard } from "./ApprovalCard";
@@ -151,6 +152,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   const queued = useApp((state) => state.queues[threadId]?.queued);
   const threadError = useApp((state) => state.threadErrors[threadId]);
   const connection = useApp((state) => state.connection.status);
+  const stale = useLinkDown();
   const lastSyncAt = useApp((state) => state.lastSyncAt);
   const terminalOpen = useApp((state) => state.ui.layout.terminalOpen);
   const isPhone = useIsPhone();
@@ -333,7 +335,6 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   }
 
   const hostOnline = host?.online ?? false;
-  const stale = connection === "offline" || connection === "degraded";
   const offline = stale || !hostOnline;
   // On a phone the connection icon already explains a dropped link and
   // offers recovery. Keep the cached stream clear while it reconnects.

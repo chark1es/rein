@@ -51,7 +51,7 @@ const mock = vi.hoisted(() => {
     blockedReason: null as string | null,
   };
   const state: {
-    connection: { status: string };
+    connection: { status: string; downSince?: number };
     hosts: Record<string, { online: boolean; name: string }>;
     logs: Record<string, unknown>;
     queues: Record<string, { queued: unknown[]; total: number; revision: number }>;
@@ -552,7 +552,7 @@ beforeEach(() => {
   mock.prepare.calls.length = 0;
   mock.tray.pending.length = 0;
   mock.tray.blockedReason = null;
-  mock.state.connection.status = "online";
+  mock.state.connection = { status: "online" };
   mock.state.ui.phone = false;
   mock.state.ui.layout = { terminalOpen: false, view: "thread" };
   mock.sendMessage.mockReset();
@@ -4975,6 +4975,39 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
       expect(send.title, phase).toBe(mock.tray.blockedReason);
       cleanup();
     }
+  });
+
+  it("changes nothing for a drop of a second or two, then says the computer is gone (ADR-297)", () => {
+    vi.useFakeTimers();
+    try {
+      mock.state.connection = { status: "degraded", downSince: Date.now() };
+      renderComposer(runningTurn);
+      const words = textarea().placeholder;
+      expect(words).not.toContain("reconnects");
+      act(() => {
+        vi.advanceTimersByTime(1_000);
+      });
+      const stop = screen.getByRole("button", { name: "Stop" });
+      expect(textarea().placeholder).toBe(words);
+      // Still a Stop: the client holds the request until the link is back.
+      fireEvent.click(stop);
+      expect(mock.interruptThread).toHaveBeenCalledWith(THREAD);
+
+      act(() => {
+        vi.advanceTimersByTime(2_000);
+      });
+      expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+      expect(textarea().placeholder).toContain("reconnects");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says at once when the client gave up", () => {
+    mock.state.connection = { status: "offline" };
+    renderComposer(runningTurn);
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(textarea().placeholder).toContain("reconnects");
   });
 
   it("says in words why files hold Send back while the computer is out of reach", () => {

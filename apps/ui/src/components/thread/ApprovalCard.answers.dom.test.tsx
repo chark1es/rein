@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { subagentStore } from "@/features/subagents/subagentStore";
 import type { HostSummary, SubagentView, ThreadSummary } from "@/gen";
@@ -766,6 +766,26 @@ describe("ApprovalCard after an answer was cut off (ADR-210)", () => {
     expect(screen.getByText(/Nothing runs until you do/)).toBeTruthy();
     expect(container.querySelector("[data-approval-unclear]")).toBeNull();
     for (const button of decisionButtons(container)) expect(button.disabled).toBe(true);
+  });
+
+  it("stays answerable through a blip, and not once the drop lasts (ADR-297)", () => {
+    vi.useFakeTimers();
+    try {
+      seedState("pending", true);
+      const state = getState();
+      store.setState({
+        ...state,
+        connection: { ...state.connection, status: "degraded", downSince: Date.now() },
+      });
+      const { container } = render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+      for (const button of decisionButtons(container)) expect(button.disabled).toBe(false);
+      act(() => {
+        vi.advanceTimersByTime(3_000);
+      });
+      for (const button of decisionButtons(container)) expect(button.disabled).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("lets an unclear card be answered again once connected", () => {

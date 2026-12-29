@@ -133,6 +133,7 @@ import {
   toastAddedToDraft,
   useApp,
 } from "@/lib/store/appStore";
+import { useLinkDown } from "@/lib/store/linkDown";
 import { scopedThreadId } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import { composerMessage } from "./composerMessage";
@@ -275,7 +276,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     !stopping &&
     !!summary.active_turn_id &&
     (summary.turn_controls?.steer_ready ?? true);
-  // `defaultAction` is set below, once `writable` is known: a reply written
+  // `defaultAction` is set below, once `reachable` is known: a reply written
   // while the daemon is out of reach always waits in the queue (ADR-093).
   // Rows come from the queue cache, which the daemon serves separately from
   // the summary; a bounded page is all this composer needs to act on.
@@ -352,9 +353,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const stashes = useStashes(draftStashKey);
 
   const online = connection === "online";
-  // A dropped or degraded connection can't confirm a Stop (the header's rule).
-  const stale = connection === "offline" || connection === "degraded";
+  // A connection that stays down can't confirm a Stop (the header's rule).
+  const stale = useLinkDown();
+  /** A request reaches the daemon now: what uploads and a capture need. */
   const writable = online && hostOnline;
+  /**
+   * What the box shows and offers. A drop that may be over in a moment changes
+   * none of it (ADR-297): a Stop, a steer and an answer pressed meanwhile wait
+   * for the reconnect, and each names the turn or question it is for.
+   */
+  const reachable = writable || (connection === "degraded" && !stale && hostOnline);
   // Steering needs the running turn's daemon now, so the button shows Steer
   // only when a press would really steer; offline it queues and says so.
   const stopNotice = forceTarget ? (
@@ -363,7 +371,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       <button
         className="q-btn secondary"
         type="button"
-        disabled={!writable || pendingStop}
+        disabled={!reachable || pendingStop}
         onClick={() => void forceStopTurn(summary.thread_id, forceTarget)}
       >
         {t("queue.forceStop")}
@@ -376,12 +384,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       {t("thread:header.stopping")}
     </div>
   ) : null;
-  const defaultAction = running && canSteer && writable ? followUp : "queue";
+  const defaultAction = running && canSteer && reachable ? followUp : "queue";
   // A text reply to a thread the daemon already has can be written and sent
   // while its host reconnects: the outbox holds it and sends it when the host
   // is back (ADR-093). Sending files, mentions, steering and queue edits still
-  // need a live daemon, so they stay behind `writable`.
-  const typable = writable || !summary.thread_id.startsWith("local-");
+  // need a live daemon, so they stay behind `reachable`.
+  const typable = reachable || !summary.thread_id.startsWith("local-");
   /**
    * Why files cannot be added right now. Out of reach they can: they wait in
    * the tray and upload once the host is back, and Send waits with them. The
@@ -394,7 +402,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       ? null
       : t("disabled.attachOffline", { host: hostName });
   const canAttach = attachReason === null;
-  const disabledReason = !online
+  // Nothing is said while the first connect is still under way either.
+  const disabledReason = stale
     ? t("disabled.offline", { host: hostName })
     : !hostOnline
       ? t("disabled.unreachable", { host: hostName })
@@ -442,7 +451,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     },
     inputRef: ref,
     prompts: () => sentPrompts(getState().logs[summary.thread_id]),
-    menusEnabled: writable,
+    menusEnabled: reachable,
     isPhone,
     listId: menuListId,
     workspace: workspaceTarget,
@@ -620,7 +629,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // for editing, a daemon in reach.
   const suggestion = useOfferedSuggestion(summary, {
     empty: text.length === 0 && attachments.attachments.length === 0 && references.length === 0,
-    blocked: editing !== null || running || !writable || sending || newThreadOpen,
+    blocked: editing !== null || running || !reachable || sending || newThreadOpen,
   });
   /**
    * Why Send (or an edit's Save) is off although there is something to send,
@@ -630,7 +639,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    */
   const heldReason =
     editing !== null
-      ? writable
+      ? reachable
         ? null
         : t("edit.offline", { host: hostName })
       : attachments.tasks.length > 0 &&
@@ -932,7 +941,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     ? queued?.find((item) => item.message_id === editing.messageId)
     : undefined;
   const sendable = hasSendable({
-    writable,
+    writable: reachable,
     editing: editing !== null,
     text,
     // Every file in the tray counts: one still uploading goes with the send
@@ -1074,7 +1083,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // mid-turn input now gets Steer when the client's default says so; the
     // opposite shortcut always means the other action.
     let steer = false;
-    if (running && writable) {
+    if (running && reachable) {
       const action = opposite ? (defaultAction === "steer" ? "queue" : "steer") : defaultAction;
       steer = action === "steer" && canSteer;
     }
@@ -1583,7 +1592,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       }
       text={text}
       target={ref}
-      disabled={!writable || sending || newThreadOpen}
+      disabled={!reachable || sending || newThreadOpen}
       onChange={(value) => {
         editor.reset();
         // On a phone the rewrite and its Undo sit in the toolbar row: a
@@ -1618,7 +1627,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // On a phone a long press (or the context-menu key) on Send offers the
   // other of queue and steer, the way the opposite chord does on a keyboard.
   const offersChoice =
-    isPhone && running && canSteer && writable && canSend && !editing && goalAction === null;
+    isPhone && running && canSteer && reachable && canSend && !editing && goalAction === null;
   const sendButton = (
     <button
       type="button"
@@ -1663,7 +1672,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       key={trayKey}
       threadId={summary.thread_id}
       goal={summary.goal}
-      disabled={!writable}
+      disabled={!reachable}
       running={running}
     />
   ) : null;
@@ -1885,7 +1894,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
                     update(value);
                     requestAnimationFrame(autosize);
                   }}
-                  disabled={!writable}
+                  disabled={!reachable}
                   active={!newThreadOpen}
                   size={20}
                 />
@@ -1956,7 +1965,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           )}
           <button
             type="button"
-            disabled={!writable}
+            disabled={!reachable}
             onClick={editor.insertMention}
             aria-label={t("mention")}
             title={t("mention")}
@@ -1973,7 +1982,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
               update(value);
               requestAnimationFrame(autosize);
             }}
-            disabled={!writable}
+            disabled={!reachable}
             active={!newThreadOpen}
           />
           {enhanceButton}

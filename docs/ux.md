@@ -652,6 +652,12 @@ The desktop banner and the phone's line under Inbox read the same model and say 
 | `host_disabled` | blocked | “**atlas** is switched off” | Open settings |
 | `unsupported_version` | blocked | “**atlas** runs a rein version this app can't use” | Retry now (after updating) |
 
+The open thread waits before it says anything too (ADR-297). For the first 3 s of a drop, the live
+line, Stop, the composer, the approval buttons and Usage stay as they are: a Stop, a steer or an answer
+pressed meanwhile is held until the link is back, and names the turn or question it is for. The 3 s start
+over when the page is shown again, so coming back to the phone does not flash a paused thread. A client
+that stopped retrying shows at once.
+
 Connecting is loading, not a failure, so it never uses the banner. While rein reconnects on its own a
 blip shows nothing; after 3 s a loading toast says "Reconnecting to **atlas**", on the desktop and the
 phone. If that has not worked after 10 s, the desktop banner names the problem. A blocked problem or
