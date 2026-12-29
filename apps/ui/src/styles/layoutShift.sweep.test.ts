@@ -1,0 +1,315 @@
+/**
+ * Nothing on screen moves by itself (ADR-299). This runs the real app on the
+ * mock daemon in Chromium, with classic scrollbars, and checks it two ways:
+ *
+ * - It walks the main routes at desktop and phone width with every answer
+ *   delayed, and fails when Chromium reports a layout shift that moved a
+ *   button, a tab, a row or a heading. Screens whose late parts are still being
+ *   worked on are in `MAY_STILL_SHIFT`: they are walked and printed, not failed.
+ * - It plays the moments that used to move things (a commit running, an
+ *   approval arriving, the link dropping, a dialog filling in, a page passing
+ *   the fold) and compares positions itself, since Chromium reports no shift for
+ *   half a second after a click or key.
+ *
+ * Chromium only: WebKit (macOS, iOS) reports no layout shifts.
+ */
+
+import type { Page } from "playwright-core";
+import { afterAll, beforeAll, expect, it } from "vitest";
+
+import { inApp, type SweepApp, settle, startSweepApp, sweepOrSkip } from "@/test/chromiumSweep";
+
+/** How long each answer of the mock daemon takes: past a skeleton's 180 ms wait. */
+const ANSWER_MS = 220;
+const DESKTOP = { width: 1280, height: 800 };
+const PHONE = { width: 390, height: 844 };
+
+const ROUTES: Record<string, string> = {
+  general: "/settings/general",
+  appearance: "/settings/appearance",
+  notifications: "/settings/notifications",
+  shortcuts: "/settings/shortcuts",
+  threads: "/settings/threads",
+  labs: "/settings/labs",
+  access: "/settings/access",
+  "home draft": "/",
+  thread: "/t/thr_a",
+  hosts: "/settings/hosts",
+  harnesses: "/settings/harnesses",
+  "MCP servers": "/library",
+  skills: "/library/skills",
+  "pull requests": "/pulls",
+  issues: "/issues",
+  usage: "/usage",
+};
+
+/**
+ * Routes that may still move something as they load, and why. A shift there is
+ * printed, not failed. Take a route off this list once it holds still; never add
+ * one to get a change through.
+ */
+const MAY_STILL_SHIFT: Record<string, string> = {
+  "home draft": "the draft measures its heading and its notices",
+  thread: "the stream measures its rows as they are drawn",
+  hosts: "the host map is sized by the computers that answer",
+  harnesses: "agents are listed as each computer names them",
+  "MCP servers": "the server list has its own loading state",
+  skills: "the skill list has its own loading state",
+  "pull requests": "the list and the detail load with other skeletons",
+  issues: "the list and the detail load with other skeletons",
+  usage: "the figures and charts load part by part",
+};
+
+/** What a person aims at or reads by its place. */
+const HELD = 'button, [role="tab"], [role="switch"], h1, h2, h3, .q-row, .q-field';
+
+type Shift = { what: string; from: string; to: string };
+
+/** Notes every layout shift that moved something in `HELD`, from the first paint on. */
+async function watchShifts(page: Page): Promise<void> {
+  await page.addInitScript((held: string) => {
+    const shifts: Shift[] = [];
+    (window as unknown as { __shifts: Shift[] }).__shifts = shifts;
+    const at = (rect: DOMRectReadOnly) =>
+      `${Math.round(rect.x)},${Math.round(rect.y)} ${Math.round(rect.width)}×${Math.round(rect.height)}`;
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries() as unknown as Array<{
+        hadRecentInput: boolean;
+        sources: Array<{
+          node: Node | null;
+          previousRect: DOMRectReadOnly;
+          currentRect: DOMRectReadOnly;
+        }>;
+      }>) {
+        if (entry.hadRecentInput) continue;
+        for (const { node, previousRect, currentRect } of entry.sources) {
+          const element = node instanceof Element ? node : (node?.parentElement ?? null);
+          const hit = element?.closest(held) ?? element?.querySelector(held);
+          if (!element || !hit) continue;
+          const words = (hit.getAttribute("aria-label") ?? hit.textContent ?? "").trim();
+          shifts.push({
+            what: `${element.tagName.toLowerCase()}.${element.classList[0] ?? ""} (${hit.tagName.toLowerCase()} "${words.slice(0, 40)}")`,
+            from: at(previousRect),
+            to: at(currentRect),
+          });
+        }
+      }
+    }).observe({ type: "layout-shift", buffered: true });
+  }, HELD);
+}
+
+/** Every answer from here on arrives late, as over a real link. */
+function slowAnswers(page: Page): Promise<void> {
+  return inApp(
+    page,
+    `const client = store.getClient();
+    const request = client.request.bind(client);
+    client.request = async (...args) => {
+      const answer = await request(...args);
+      await new Promise((resolve) => setTimeout(resolve, ${ANSWER_MS}));
+      return answer;
+    };`,
+  );
+}
+
+/** Where each visible match stands: its name, left edge, top and width. */
+function places(page: Page, selector: string): Promise<string[]> {
+  return page.evaluate(
+    (wanted) =>
+      [...document.querySelectorAll<HTMLElement>(wanted)]
+        .filter((node) => node.checkVisibility() && node.getBoundingClientRect().width > 0)
+        .map((node) => {
+          const rect = node.getBoundingClientRect();
+          const name =
+            node.getAttribute("aria-label") ??
+            (node.matches(".q-git-part") ? "git" : node.matches(".q-th-state") ? "state" : "");
+          return `${name || node.className} x=${Math.round(rect.left)} y=${Math.round(rect.top)} w=${Math.round(rect.width)}`;
+        }),
+    selector,
+  );
+}
+
+sweepOrSkip("layout shifts", () => {
+  let app: SweepApp;
+  beforeAll(async () => {
+    app = await startSweepApp({ scrollbars: true });
+  }, 120_000);
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  async function open(path: string, viewport = DESKTOP): Promise<Page> {
+    const context = await app.browser.newContext({ viewport });
+    const page = await context.newPage();
+    await watchShifts(page);
+    await page.goto(`${app.base}${path}?mock=1`);
+    await settle(page, "button");
+    return page;
+  }
+
+  it("holds still while the main routes load, at desktop and phone width", async () => {
+    const walk = async (label: string, viewport: { width: number; height: number }) => {
+      const page = await open("/settings/general", viewport);
+      await slowAnswers(page);
+      const found: string[] = [];
+      for (const [name, path] of Object.entries(ROUTES)) {
+        await page.evaluate(() => {
+          (window as unknown as { __shifts: Shift[] }).__shifts.length = 0;
+        });
+        await inApp(page, `store.navigate(router.parseRoute(${JSON.stringify(path)}));`);
+        // The skeleton's wait, one answer, and the one that often follows it.
+        await page.waitForTimeout(ANSWER_MS * 2 + 260);
+        const shifts = await page.evaluate(
+          () => (window as unknown as { __shifts: Shift[] }).__shifts,
+        );
+        const lines = shifts.map(
+          ({ what, from, to }) => `${label} ${name}: ${what} ${from} → ${to}`,
+        );
+        const why = MAY_STILL_SHIFT[name];
+        if (!why) found.push(...lines);
+        else if (lines.length > 0) {
+          console.info(`may still shift (${why}):\n  ${[...new Set(lines)].join("\n  ")}`);
+        }
+      }
+      await page.context().close();
+      return [...new Set(found)];
+    };
+    const [desktop, phone] = await Promise.all([walk("desktop", DESKTOP), walk("phone", PHONE)]);
+    expect([...desktop, ...phone]).toEqual([]);
+  }, 120_000);
+
+  it("names only routes it walks as ones that may still shift", () => {
+    expect(Object.keys(MAY_STILL_SHIFT).filter((name) => !(name in ROUTES))).toEqual([]);
+    // A list that covers everything would check nothing.
+    expect(Object.keys(MAY_STILL_SHIFT).length).toBeLessThan(Object.keys(ROUTES).length * 0.6);
+  });
+
+  it("keeps the thread header still through a commit and an approval", async () => {
+    const page = await open("/t/thr_a");
+    const HEADER = ".q-th-head button, .q-th-head .q-th-state, .q-th-head .q-pr-badge";
+    await page.locator(".q-git-part.main").waitFor({ timeout: 15_000 });
+    const git = (body: string) =>
+      inApp(
+        page,
+        `const actions = await import("/src/features/git-actions/store.ts");
+        const thread = store.getState().threads.thr_a;
+        const key = actions.gitThreadKey(thread);
+        ${body}`,
+      );
+    const agent = (state: string) =>
+      inApp(
+        page,
+        `const now = store.getState();
+        store.store.setState({ ...now, threads: { ...now.threads,
+          thr_a: { ...now.threads.thr_a, agent_state: ${JSON.stringify(state)} } } });`,
+      );
+    // Every label shown, then the state folded to its glyph, then every label folded.
+    for (const width of [1600, 1280, 1000]) {
+      await page.setViewportSize({ width, height: 800 });
+      await agent("thinking");
+      await settle(page, HEADER);
+      const resting = await places(page, HEADER);
+      expect(resting.length).toBeGreaterThan(4);
+      const moments: Array<[string, () => Promise<unknown>]> = [
+        ["writing the message", () => git('actions.startGitAction(key, "generating_message");')],
+        ["committing", () => git('actions.setGitStep(key, "committing");')],
+        ["checking the request", () => git('actions.setGitStep(key, "checking_pr");')],
+        ["done", () => git("actions.endGitAction(key);")],
+        ["reading", () => agent("reading")],
+        ["waiting for approval", () => agent("awaiting_approval")],
+        ["thinking again", () => agent("thinking")],
+      ];
+      for (const [moment, play] of moments) {
+        await play();
+        await page.waitForTimeout(60);
+        expect(await places(page, HEADER), `${width} px, ${moment}`).toEqual(resting);
+      }
+    }
+    await page.context().close();
+  }, 60_000);
+
+  it("keeps the header and the thread list still when the link drops and returns", async () => {
+    const page = await open("/t/thr_a");
+    const HELD_HERE = ".q-th-head button, .q-side .q-row, .q-side-search";
+    await settle(page, HELD_HERE);
+    const online = await places(page, HELD_HERE);
+    await inApp(
+      page,
+      `const now = store.getState();
+      window.__online = now.connection;
+      store.store.setState({ ...now, connection: { ...now.connection, status: "degraded",
+        attempt: 4, downSince: Date.now() - 60000 } });`,
+    );
+    // The notice is up, and floats.
+    await page.locator(".q-notice-float > .q-conn").waitFor({ timeout: 5_000 });
+    expect(await places(page, HELD_HERE)).toEqual(online);
+    await inApp(
+      page,
+      `store.store.setState({ ...store.getState(), connection: window.__online });`,
+    );
+    await page.locator(".q-notice-float > .q-conn").waitFor({ state: "detached", timeout: 5_000 });
+    expect(await places(page, HELD_HERE)).toEqual(online);
+    await page.context().close();
+  }, 60_000);
+
+  it("keeps a dialog's title in place while it fills in", async () => {
+    const page = await open("/t/thr_a");
+    await page.getByRole("button", { name: "Thread actions" }).click();
+    await page.getByRole("menuitem", { name: /Commit, push and PR/ }).click();
+    const title = page.locator('[role="dialog"] h2').first();
+    await title.waitFor({ timeout: 15_000 });
+    // Its entrance: 200 ms.
+    await page.waitForTimeout(400);
+    const before = await title.boundingBox();
+    await page.locator('[role="dialog"] [data-slot="dialog-body"]').evaluate((body) => {
+      const late = document.createElement("div");
+      late.style.cssText = "flex: none; height: 180px";
+      body.append(late);
+    });
+    const after = await title.boundingBox();
+    expect(Math.round(after?.y ?? -1)).toBe(Math.round(before?.y ?? -2));
+    await page.context().close();
+  }, 60_000);
+
+  it("keeps centred content still when a scrollbar comes, and the stream on the composer", async () => {
+    const page = await open("/settings/general");
+    // With overlay bars there would be nothing to check.
+    expect(
+      await page.evaluate(() =>
+        Number.parseFloat(document.documentElement.style.getPropertyValue("--scrollbar")),
+      ),
+    ).toBeGreaterThan(0);
+    const left = (height: string) =>
+      page.locator(".q-form").evaluate((form: HTMLElement, tall) => {
+        form.style.boxSizing = "border-box";
+        form.style.overflow = "hidden";
+        form.style.height = tall;
+        const page = form.closest(".q-page") as HTMLElement;
+        return {
+          left: form.getBoundingClientRect().left,
+          fits: page.scrollHeight <= page.clientHeight,
+        };
+      }, height);
+    const short = await left("200px");
+    const tall = await left("4000px");
+    expect([short.fits, tall.fits]).toEqual([true, false]);
+    expect(tall.left).toBe(short.left);
+
+    await inApp(page, `store.navigate(router.parseRoute("/t/thr_a"));`);
+    await page.locator(".q-stream .q-vrow").first().waitFor({ timeout: 15_000 });
+    // Wide, where the column is capped, and narrow, where its gutters are all it has.
+    for (const width of [1600, 960]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.waitForTimeout(120);
+      const edges = await page.evaluate(() => {
+        const box = (selector: string) => {
+          const rect = document.querySelector(selector)?.getBoundingClientRect();
+          return rect ? [Math.round(rect.left), Math.round(rect.right)] : null;
+        };
+        return { row: box(".q-stream .q-vrow"), composer: box(".q-dock .q-composer") };
+      });
+      expect(edges.row, `${width} px`).toEqual(edges.composer);
+    }
+    await page.context().close();
+  }, 60_000);
+});
