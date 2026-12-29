@@ -2778,8 +2778,12 @@ impl SessionSlot {
 
 /// What a delivery claim decided.
 enum DeliveryClaim {
-    /// The prompt is this caller's to write on this generation.
-    Claimed(u64),
+    /// The prompt is this caller's to write on this generation, with
+    /// the indicated edit's handoff if it carried one.
+    Claimed {
+        generation: u64,
+        rewind: Option<u64>,
+    },
     /// Another path owns the turn or the session moved on.
     Lost,
     /// The grant that asked for the turn was revoked. The turn was settled
@@ -25703,11 +25707,11 @@ impl Inner {
         let confirmation = self.confirm_peer_ahead(dispatch.grant()).await;
         let mut guard = session.lock().await;
         let cancel = session.cancel.lock().await;
-        let generation = match self
+        let (generation, rewind) = match self
             .claim_delivery(&handle, &dispatch, &session, handoff)
             .await
         {
-            DeliveryClaim::Claimed(generation) => generation,
+            DeliveryClaim::Claimed { generation, rewind } => (generation, rewind),
             DeliveryClaim::Lost => {
                 // The turn ended, or its session was replaced, while this
                 // waited for the session lock or the record lock.
@@ -26093,30 +26097,10 @@ impl Inner {
                 }
                 // It also ends a promoted claim, before the turn's held
                 // completion is released.
-                self.record_accepted_write(&handle, &dispatch, attempt)
+                self.record_accepted_write(&handle, &dispatch, attempt, rewind)
                     .await;
                 #[cfg(test)]
                 self.pause_accepted(&dispatch.original_text()).await;
-                let mut record = handle.lock().await;
-                // The accepted prompt carried the rewind's handoff, so a later
-                // turn resumes the new session instead of sending it again. A
-                // prompt that did not carry it must not clear a handoff a newer
-                // attempt has just armed.
-                if dispatch.handoff_applied()
-                    && matches!(
-                        record.meta.pending_rewind,
-                        Some(rein_protocol::PendingRewind::Handoff)
-                    )
-                {
-                    record.meta.pending_rewind = None;
-                    if let Err(error) = self.journal.upsert_thread(&record.meta).await {
-                        tracing::warn!(
-                            %error,
-                            thread = %record.meta.thread_id,
-                            "could not clear a delivered rewind handoff"
-                        );
-                    }
-                }
             }
             Err(error) => {
                 if let rein_harness::HarnessError::Protocol { message, .. } = &error
@@ -26335,7 +26319,13 @@ impl Inner {
         record
             .session
             .note_delivery_grant(generation, dispatch.grant().cloned());
-        DeliveryClaim::Claimed(generation)
+        let rewind = (dispatch.handoff_applied()
+            && matches!(
+                record.meta.pending_rewind,
+                Some(rein_protocol::PendingRewind::Handoff)
+            ))
+        .then_some(record.compaction.rewinds);
+        DeliveryClaim::Claimed { generation, rewind }
     }
 
     /// Gives a turn whose thread has no native session context the journaled
@@ -26391,9 +26381,8 @@ impl Inner {
     /// completion publish. A journal error must therefore leave it unset: the
     /// pump would otherwise publish a finished turn while the journal still
     /// calls the person's prompt undelivered, and a switch in that window would
-    /// hand the reply over without the request that produced it. Both writes
-    /// only change state the journal owns, so retrying them is safe; the retry
-    /// ends when they land or the turn stops being the one this write owns.
+    /// hand the reply over without the request that produced it. Retry the
+    /// journal writes until they land or the attempt loses its turn.
     ///
     /// A promoted prompt's claim ends here too, after the acceptance is
     /// recorded and before anything is released (see
@@ -26403,6 +26392,7 @@ impl Inner {
         handle: &ThreadHandle,
         dispatch: &Arc<TurnDispatch>,
         attempt: u64,
+        rewind: Option<u64>,
     ) {
         let prompt_item = dispatch.prompt_item_id();
         let mut delay = ACCEPTED_WRITE_RETRY;
@@ -26428,7 +26418,11 @@ impl Inner {
             } else {
                 accepted
             };
-            if cleared {
+            if cleared
+                && self
+                    .clear_accepted_rewind(handle, dispatch, attempt, rewind)
+                    .await
+            {
                 self.deliver_promoted_claim(handle, &dispatch.turn_id).await;
                 dispatch.note_write_durable(attempt);
                 dispatch.note_write_settled();
@@ -26441,6 +26435,43 @@ impl Inner {
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(ACCEPTED_WRITE_RETRY_MAX);
         }
+    }
+
+    /// Clear the edit before releasing the completion. Once it is visible,
+    /// the person can edit again, even while this delivery is returning.
+    /// The rewind counter also fences a retry after a Stop or a failed save.
+    async fn clear_accepted_rewind(
+        &self,
+        handle: &ThreadHandle,
+        dispatch: &Arc<TurnDispatch>,
+        attempt: u64,
+        rewind: Option<u64>,
+    ) -> bool {
+        let Some(rewind) = rewind else {
+            return true;
+        };
+        let mut record = handle.lock().await;
+        if record.compaction.rewinds != rewind
+            || !matches!(
+                record.meta.pending_rewind,
+                Some(rein_protocol::PendingRewind::Handoff)
+            )
+            || dispatch.write_attempt() != attempt
+            || !record
+                .active
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(&active.dispatch, dispatch))
+        {
+            return true;
+        }
+        let mut cleared = record.meta.clone();
+        cleared.pending_rewind = None;
+        if let Err(error) = self.journal.upsert_thread(&cleared).await {
+            tracing::warn!(%error, thread = %record.meta.thread_id, "could not clear a delivered rewind handoff");
+            return false;
+        }
+        record.meta.pending_rewind = None;
+        true
     }
 
     /// Ends the claim of a promoted prompt the harness accepted: `delivered`,
@@ -67799,6 +67830,84 @@ mod tests {
                 } if id == &created.thread_id && message.contains("restore")
             )),
             "the person sees a notice on the thread"
+        );
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_delayed_delivery_cannot_clear_the_next_edits_handoff() {
+        let workspace = tempfile::tempdir().unwrap();
+        let host = HostId::new("host_test");
+        let (harness, prompts) = FakeHarness::new().with_sent_prompts();
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "kept"))
+            .await
+            .unwrap();
+        let thread = &created.thread_id;
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let b = manager
+            .send_message(thread, "old".into(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            settled_turn(&mut events, &b.turn_id).await,
+            TurnStatus::Completed
+        );
+        manager
+            .rewind_thread(thread, &user_item_id(&b.turn_id), false)
+            .await
+            .unwrap();
+
+        let pause = Arc::new(AcceptedPause {
+            prompt: "replacement".into(),
+            ..Default::default()
+        });
+        *manager.inner.accepted_pause.lock().unwrap() = Some(pause.clone());
+        let c = manager
+            .send_message(thread, "replacement".into(), vec![])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), pause.released.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            settled_turn(&mut events, &c.turn_id).await,
+            TurnStatus::Completed
+        );
+        // Nothing after the pause may still owe the first edit its clear.
+        assert!(
+            manager
+                .thread_meta(thread)
+                .await
+                .unwrap()
+                .pending_rewind
+                .is_none()
+        );
+        assert!(
+            manager.inner.journal.list_threads().await.unwrap()[0]
+                .pending_rewind
+                .is_none()
+        );
+        manager
+            .rewind_thread(thread, &user_item_id(&c.turn_id), false)
+            .await
+            .unwrap();
+        pause.resume.notify_one();
+        let d = manager
+            .send_message(thread, "again".into(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            settled_turn(&mut events, &d.turn_id).await,
+            TurnStatus::Completed
+        );
+        let prompts = prompts.get();
+        let last = prompts.last().unwrap();
+        assert!(
+            last.contains("echo: kept") && !last.contains("replacement"),
+            "{last}"
         );
         manager.shutdown().await;
     }
