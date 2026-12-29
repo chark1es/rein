@@ -127,10 +127,7 @@ function UnreachableBanner({ host, seenAt }: { host: string; seenAt: string }) {
     (problem !== null && problemNeedsPerson(problem));
   if (!unreachable) return null;
   return (
-    <div
-      className="q-banner wrap"
-      style={{ margin: "12px auto 0", maxWidth: 656, width: "calc(100% - 64px)" }}
-    >
+    <div className="q-banner wrap q-dock-notice" role="status">
       <span className="ic">
         <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       </span>
@@ -371,6 +368,38 @@ export function ThreadPane({ threadId }: { threadId: string }) {
     </>
   );
 
+  /**
+   * What is wrong with the view arrives by itself, so it sits over the
+   * composer: a reader at the end follows it, and one reading back sees
+   * nothing move (ADR-299).
+   */
+  const warnings =
+    loaded && showThreadWarning ? (
+      <>
+        {(connection !== "online" || !hostOnline) && isWorking(summary) ? (
+          <UnreachableBanner host={hostName} seenAt={seenAt} />
+        ) : null}
+        {threadError ? (
+          <div className="q-banner err q-dock-notice" role="status">
+            <span className="ic">
+              <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            </span>
+            <span className="grow">
+              <b>{t("pane.stale")}</b> {threadError.message}
+            </span>
+            <button
+              type="button"
+              className="q-btn ghost"
+              style={{ height: 24 }}
+              onClick={() => retryThread(threadId)}
+            >
+              {t("common:retry")}
+            </button>
+          </div>
+        ) : null}
+      </>
+    ) : null;
+
   const main = (
     <main
       ref={setMainEl}
@@ -395,35 +424,6 @@ export function ThreadPane({ threadId }: { threadId: string }) {
 
       {loaded ? <ThreadFindBar threadId={threadId} turns={turns} root={mainEl} /> : null}
       <ThreadCite threadId={threadId} container={mainEl} />
-
-      {loaded &&
-      showThreadWarning &&
-      (connection !== "online" || !hostOnline) &&
-      isWorking(summary) ? (
-        <UnreachableBanner host={hostName} seenAt={seenAt} />
-      ) : null}
-
-      {threadError && log?.loaded && showThreadWarning ? (
-        <div
-          className="q-banner err"
-          style={{ margin: "12px auto 0", maxWidth: 656, width: "calc(100% - 64px)" }}
-        >
-          <span className="ic">
-            <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          </span>
-          <span className="grow">
-            <b>{t("pane.stale")}</b> {threadError.message}
-          </span>
-          <button
-            type="button"
-            className="q-btn ghost"
-            style={{ height: 24 }}
-            onClick={() => retryThread(threadId)}
-          >
-            {t("common:retry")}
-          </button>
-        </div>
-      ) : null}
 
       {!loaded && threadError && !log?.loading ? (
         <div className="q-center-empty">
@@ -560,6 +560,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
             {isPhone ? (
               <>
                 <div className="q-dock-above">
+                  {warnings}
                   <AutoResumeCards threadId={threadId} compact />
                   <RestartContinueBar summary={summary} />
                   {firstApproval ? (
@@ -579,6 +580,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
             ) : (
               <>
                 <div className="q-dock-above">
+                  {warnings}
                   <AutoResumeCards threadId={threadId} />
                   <RestartContinueBar summary={summary} />
                   <GuestRequestCard threadId={threadId} />

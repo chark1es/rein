@@ -861,38 +861,6 @@ function ThreadsSidebar() {
         </div>
       </div>
 
-      {!error && !noComputer && !frontAsleep && showOfflineNotice ? (
-        <OfflineNotice
-          connection={{ lastConnectedAt }}
-          remoteName={stored?.machineName ?? null}
-          onReconnect={() => void loadThreads()}
-        />
-      ) : null}
-
-      {error ? (
-        <div className="q-banner err q-side-banner">
-          <span className="ic">
-            <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          </span>
-          <span className="grow">
-            <b>{unreachableHostLine(hosts, t)}</b>{" "}
-            {errorWords(error).hint ?? t("unreachable.cached")}
-          </span>
-          {connection.status === "offline" && stored ? (
-            <UseThisMachineButton compact />
-          ) : (
-            <button
-              type="button"
-              className="q-btn ghost q-inline-end"
-              style={{ height: 24 }}
-              onClick={() => void loadThreads()}
-            >
-              {t("common:retry")}
-            </button>
-          )}
-        </div>
-      ) : null}
-
       <div className="q-side-list q-scroll">
         {noComputer ? // The main pane says "No computer connected" and offers Add a computer,
         // and the footer names the state; projects and threads live on a
@@ -968,6 +936,40 @@ function ThreadsSidebar() {
           />
         )}
       </div>
+
+      {/* With the other late notices, so only the end of the list gives way and
+          no row moves under the pointer. */}
+      {!error && !noComputer && !frontAsleep && showOfflineNotice ? (
+        <OfflineNotice
+          connection={{ lastConnectedAt }}
+          remoteName={stored?.machineName ?? null}
+          onReconnect={() => void loadThreads()}
+        />
+      ) : null}
+
+      {error ? (
+        <div className="q-banner err q-side-banner">
+          <span className="ic">
+            <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          </span>
+          <span className="grow">
+            <b>{unreachableHostLine(hosts, t)}</b>{" "}
+            {errorWords(error).hint ?? t("unreachable.cached")}
+          </span>
+          {connection.status === "offline" && stored ? (
+            <UseThisMachineButton compact />
+          ) : (
+            <button
+              type="button"
+              className="q-btn ghost q-inline-end"
+              style={{ height: 24 }}
+              onClick={() => void loadThreads()}
+            >
+              {t("common:retry")}
+            </button>
+          )}
+        </div>
+      ) : null}
 
       <SidebarLoadGate />
 

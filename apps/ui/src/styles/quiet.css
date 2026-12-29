@@ -1602,10 +1602,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   min-width: 20px;
   flex-shrink: 100;
 }
-.q-th-head > .q-th-state > span:last-child {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 .q-th-actions {
   display: flex;
   align-items: center;
@@ -3403,6 +3399,10 @@ dl.q-tool-io-in {
 }
 .q-dock-above:empty {
   display: none;
+}
+.q-banner.q-dock-notice {
+  flex: none;
+  margin: 0;
 }
 /* The keyboard can leave less room than the dock wants. The cards over the
    composer give way first and scroll, then the files and references in it,
@@ -10073,6 +10073,30 @@ html.q-scanning #root {
 .q-swap-i[data-on] {
   visibility: visible;
 }
+/* A text label (SwapLabel). The labels not shown are drawn from an attribute,
+   so the page's text holds the one that is. */
+.q-swap-label {
+  min-width: 0;
+  grid-template-columns: minmax(0, auto);
+  justify-items: center;
+}
+.q-swap-label > .q-swap-i {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.q-swap-i[data-text]::before {
+  content: attr(data-text);
+}
+/* Beside an icon the words start where they did (the thread header's state
+   word after its orb too: Thinking, Reading and Needs approval change in
+   place); at a line's end they end there. */
+:where(.q-icon, svg, .q-th-state > *) + .q-swap-label {
+  justify-items: start;
+}
+.q-inline-end > .q-swap-label {
+  justify-items: end;
+}
 @keyframes q-spin {
   to {
     transform: rotate(360deg);
@@ -11145,10 +11169,6 @@ button.q-upd-notes {
   max-width: 220px;
   padding: 0 10px 0 8px;
   border-radius: 6px 0 0 6px;
-}
-.q-git-part.main .q-clabel {
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .q-git-part.menu {
   width: 24px;
@@ -12551,6 +12571,26 @@ button.q-upd-notes {
 }
 .q-notice-float:empty {
   display: none;
+}
+/* The connection as a card there: the banner's strip on a raised ground. */
+.q-banner.q-notice-card {
+  flex: none;
+  margin: 0;
+  padding-block: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-popup);
+  pointer-events: auto;
+}
+.q-notice-x {
+  width: 24px;
+  height: 24px;
+}
+/* A shared tool's question there: its own card, sized by the float. */
+.q-notice-float > .q-ask-app {
+  flex: none;
+  pointer-events: auto;
 }
 /* On the phone it sits where the phone's toasts do: under the nav row,
    full width less 16 px a side. */

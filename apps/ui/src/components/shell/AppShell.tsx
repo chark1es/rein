@@ -365,7 +365,6 @@ function ShellLayout() {
         {guard("app-update", updating, <AppUpdateRestartDialog />, () =>
           setRestartConfirming(false),
         )}
-        {guard("mcp-approval", routeKey, <McpApprovalCard />)}
         <div className="q-ph-content relative flex min-h-0 flex-1 flex-col">
           <div className="q-ph-indicators">
             {guard("devices", routeKey, <NewDeviceNotice phone />)}
@@ -381,6 +380,7 @@ function ShellLayout() {
             "notices",
             routeKey,
             <div className="q-notice-float">
+              {guard("mcp-approval", routeKey, <McpApprovalCard />)}
               <WslFallbackNotice />
             </div>,
           )}
@@ -494,14 +494,12 @@ function ShellLayout() {
           routeKey,
           <>
             <DemoBanner />
-            <OfflineBanner beside={surface ? "surface" : "threads"} />
             {noComputer ? null : <DesktopReconnectToast threadsOnScreen={!surface} />}
           </>,
         )}
         {guard("app-update", updating, <AppUpdateRestartDialog />, () =>
           setRestartConfirming(false),
         )}
-        {guard("mcp-approval", routeKey, <McpApprovalCard />)}
         <ShellSplit
           side="end"
           pane={
@@ -520,7 +518,11 @@ function ShellLayout() {
           <div className="flex min-h-0 min-w-0 flex-1">
             {dedicated ? null : guard("sidebar-rail", "", <SidebarRail />)}
             <div className="q-pane-host">
-              {guard("notices", routeKey, <NoticeFloat />)}
+              {guard(
+                "notices",
+                routeKey,
+                <NoticeFloat routeKey={routeKey} beside={surface ? "surface" : "threads"} />,
+              )}
               <RegionBoundary region="main" resetKey={routeKey} className="q-main">
                 {main}
               </RegionBoundary>
@@ -539,14 +541,18 @@ function ShellLayout() {
 }
 
 /**
- * The new-device and WSL notices: a card floating over the top of the
- * screen, under its header row, so a device signing in never pushes the
- * screen down. First in the pane so its buttons come before the content in
- * the tab order.
+ * What arrives by itself (ADR-299): a shared tool's approval, the connection,
+ * a new device and the WSL notice. Cards floating over the top of the
+ * screen, under its header row, so none of them pushes the screen down. First
+ * in the pane so their buttons come before the content in the tab order. Each
+ * card is a direct child: the native browser page hides under the ones that
+ * meet it (`noticeOverPage`).
  */
-function NoticeFloat() {
+function NoticeFloat({ routeKey, beside }: { routeKey: string; beside: "surface" | "threads" }) {
   return (
     <div className="q-notice-float">
+      {guard("mcp-approval", routeKey, <McpApprovalCard />)}
+      {guard("connection", routeKey, <OfflineBanner beside={beside} />)}
       <NewDeviceNotice />
       <WslFallbackNotice />
     </div>
