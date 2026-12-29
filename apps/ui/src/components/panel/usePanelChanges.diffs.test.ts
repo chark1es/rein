@@ -218,8 +218,9 @@ describe("the Changes tab beside a working agent (ADR-294)", () => {
     expect(result.current.diffs).toBe(diffs);
   });
 
-  it("reads again when the turn ends: only the file that moved, whose old diff stays", async () => {
+  it("reads only the file that moved when a tool call ends, whose old diff stays", async () => {
     turn().status = "running";
+    turn().items = [tool("running")];
     const { result, rerender } = await shown();
     const before = result.current.diffs;
     mock.etags["b.ts"] = "2";
@@ -227,14 +228,38 @@ describe("the Changes tab beside a working agent (ADR-294)", () => {
     mock.hold = new Promise((resolve) => {
       answer = resolve;
     });
-    turn().status = "completed";
+    turn().items = [tool("completed")];
     rerender({});
-    await waitFor(() => expect(diffRequests()).toEqual(["b.ts"]));
+    await waitFor(() => expect(diffRequests()).toEqual(["b.ts"]), { timeout: REFRESH_MS * 2 });
     expect(result.current.diffs).toEqual(before);
     await act(async () => answer());
     await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 2\n"));
     expect(result.current.diffs["a.ts"]).toBe(before["a.ts"]);
     expect(listRequests()).toBe(1);
+  });
+
+  it("reads once more when the turn ends, for a file changed and changed back meanwhile", async () => {
+    turn().status = "running";
+    const { result, rerender } = await shown({ wanted: "none", live: true });
+    // The diff is read after its list, and the next list says the old etag again.
+    mock.etags["b.ts"] = "2";
+    rerender({ wanted: "all" });
+    mock.etags["b.ts"] = "1";
+    await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 2\n"));
+    const { "a.ts": untouched } = result.current.diffs;
+    turn().status = "completed";
+    rerender({ wanted: "all" });
+    await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 1\n"));
+    // The same diff read again is the same object, so nothing is drawn for it.
+    expect(result.current.diffs["a.ts"]).toBe(untouched);
+    await waitFor(() => expect(result.current.diffsLoading).toBe(false));
+    mock.seen = [];
+    act(() => {
+      for (const listener of mock.ready) listener();
+    });
+    await waitFor(() => expect(listRequests()).toBe(1));
+    await settle();
+    expect(diffRequests()).toEqual([]);
   });
 
   it("drops only the diff of a file that left the list", async () => {
@@ -244,7 +269,7 @@ describe("the Changes tab beside a working agent (ADR-294)", () => {
     turn().status = "completed";
     rerender({});
     await waitFor(() => expect(Object.keys(result.current.diffs)).toEqual(["b.ts", "c.ts"]));
-    expect(diffRequests()).toEqual([]);
+    expect(diffRequests()).not.toContain("a.ts");
   });
 
   it("reads once for a burst of tool calls, no sooner than the interval allows", async () => {

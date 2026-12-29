@@ -12,8 +12,8 @@ import {
   totalLines,
 } from "@/features/changes/store";
 import type { FsDiff } from "@/gen";
-import { frontMachine, getClient, openInIde, useApp } from "@/lib/store/appStore";
-import type { StreamTurn } from "@/lib/store/projection";
+import { frontMachine, getClient, getState, openInIde, useApp } from "@/lib/store/appStore";
+import { latestRealTurn, type StreamTurn } from "@/lib/store/projection";
 
 function splitPath(path: string): { directory: string; name: string } {
   const index = path.lastIndexOf("/");
@@ -48,8 +48,8 @@ export function ChangeSetCard({
   const key = changes && first ? turnDiffKey(machine, summary, changes.turn_id, first) : null;
   // `diff: null` is a read that failed, which is not the same as none yet.
   const [read, setRead] = useState<{ key: string; diff: FsDiff | null } | null>(() => {
-    const diff = key ? recallTurnDiff(key) : null;
-    return key && diff ? { key, diff } : null;
+    const kept = key ? recallTurnDiff(key) : null;
+    return key && kept ? { key, diff: kept.diff } : null;
   });
   const [allFiles, setAllFiles] = useState(false);
 
@@ -60,16 +60,22 @@ export function ChangeSetCard({
     if (!key || !first || !changes) return;
     const known = recallTurnDiff(key);
     if (known) {
-      setRead((current) => (current?.key === key ? current : { key, diff: known }));
-      return;
+      setRead((current) => (current?.key === key ? current : { key, diff: known.diff }));
+      if (!known.passing) return;
     }
     let cancelled = false;
+    // A later turn may be changing the file right now.
+    const working = () =>
+      latestRealTurn(getState().logs[summary.thread_id]?.turns)?.status === "running";
+    const began = working();
     const against = againstFor("agent", summary, changes.turn_id);
     loadFileDiff((request) => getClient().request(request), summary, first.path, against)
       .catch(() => null)
       .then((diff) => {
-        if (diff) rememberTurnDiff(key, diff);
-        if (!cancelled) setRead({ key, diff });
+        if (diff) rememberTurnDiff(key, diff, began || working());
+        // A failed read takes nothing away that is on screen.
+        if (!cancelled)
+          setRead((current) => (!diff && current?.key === key ? current : { key, diff }));
       });
     return () => {
       cancelled = true;

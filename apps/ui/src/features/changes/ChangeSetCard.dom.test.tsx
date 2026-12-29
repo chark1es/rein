@@ -7,12 +7,15 @@ import type { ClientRequest, FsTurnFile } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 
-const daemon = vi.hoisted(() => ({ asked: 0, fails: false }));
+const daemon = vi.hoisted(() => ({ asked: 0, fails: false, line: "first line", working: false }));
 
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector({}),
   frontMachine: () => "A",
   openInIde: () => undefined,
+  getState: () => ({
+    logs: { t: { turns: [{ id: "turn_2", status: daemon.working ? "running" : "completed" }] } },
+  }),
   getClient: () => ({
     request: async (request: ClientRequest & { path: string }) => {
       daemon.asked += 1;
@@ -24,7 +27,7 @@ vi.mock("@/lib/store/appStore", () => ({
           against: { kind: "head" },
           label: "Turn",
           before: null,
-          after: "first line\n",
+          after: `${daemon.line}\n`,
           binary: false,
           too_large: false,
           note: null,
@@ -62,7 +65,7 @@ function turn(count = 1): StreamTurn {
 
 beforeEach(() => {
   forgetTurnDiffs();
-  Object.assign(daemon, { asked: 0, fails: false });
+  Object.assign(daemon, { asked: 0, fails: false, line: "first line", working: false });
 });
 afterEach(cleanup);
 
@@ -76,6 +79,19 @@ describe("the change-set card", () => {
     expect(screen.getByText("first line")).toBeTruthy();
     expect(container.querySelector(".q-hunk-skel")).toBeNull();
     expect(daemon.asked).toBe(1);
+  });
+
+  it("reads again behind a diff it read while an agent worked", async () => {
+    daemon.working = true;
+    daemon.line = "half way";
+    render(<ChangeSetCard turn={turn()} summary={summary} />);
+    await screen.findByText("half way");
+    cleanup();
+    Object.assign(daemon, { working: false, line: "first line" });
+    render(<ChangeSetCard turn={turn()} summary={summary} />);
+    expect(screen.getByText("half way")).toBeTruthy();
+    await screen.findByText("first line");
+    expect(daemon.asked).toBe(2);
   });
 
   it("does not load forever when the diff cannot be read", async () => {
