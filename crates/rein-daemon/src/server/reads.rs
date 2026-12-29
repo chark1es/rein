@@ -202,6 +202,23 @@ impl Default for Work {
 }
 
 impl Work {
+    // A download owns its file handle once opened. Only opening belongs
+    // in the file order, never the transfer over the link. Keep admission
+    // independent of the stream task so cancellation cannot break the chain
+    // between two saves waiting on either side of the download.
+    pub(super) fn download_turn(&mut self) -> JoinHandle<tokio::sync::OwnedRwLockReadGuard<()>> {
+        let (previous, done) = append(&mut self.files);
+        let access = self.access.clone();
+        tokio::spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            let turn = access.read_owned().await;
+            drop(done);
+            turn
+        })
+    }
+
     pub(super) fn cancel(&mut self) {
         self.generation.send_replace(());
         self.pages = None;

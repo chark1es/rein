@@ -2915,6 +2915,7 @@ impl Connection {
                 self.state.blobs.next_stream_id(),
                 self.tx.clone(),
                 self.page_queue.clone(),
+                self.reads.download_turn(),
             ));
             return None;
         }
@@ -4982,6 +4983,7 @@ const MAX_DOWNLOADS: usize = 8;
 
 /// Answers `FsDownload` on `tx`, then sends the file's bytes on `queue` once
 /// that answer is written.
+#[allow(clippy::too_many_arguments)]
 async fn send_download(
     id: u64,
     fs: Arc<FsService>,
@@ -4990,8 +4992,12 @@ async fn send_download(
     stream_id: u32,
     tx: mpsc::Sender<Outbound>,
     queue: DownloadQueue,
+    turn: JoinHandle<tokio::sync::OwnedRwLockReadGuard<()>>,
 ) {
-    let download = match fs_block(fs, move |fs| fs.open_download(&workspace, &path)).await {
+    let Ok(turn) = turn.await else { return };
+    let opened = fs_block(fs, move |fs| fs.open_download(&workspace, &path)).await;
+    drop(turn);
+    let download = match opened {
         Ok(download) => download,
         Err(error) => {
             let reply = ReplySender::message(queue.paired(), error_frame(id, error), false);
@@ -8398,7 +8404,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_folder_read_cannot_pass_the_creation_it_is_about_to_show() {
+    async fn a_folder_read_and_download_see_the_file_just_created() {
         let (_data, state, _thread_id) = replay_fixture().await;
         let (mut connection, mut rx) = replay_connection(&state, 4);
         let root = tempfile::tempdir().unwrap();
@@ -8419,18 +8425,24 @@ mod tests {
             revert: None,
             base_etag: None,
         };
+        let download = ClientRequest::FsDownload {
+            host: host.clone(),
+            workspace: workspace.clone(),
+            path: "added.txt".into(),
+        };
         let list = ClientRequest::FsList {
             host,
             workspace,
             path: String::new(),
             listing_id: Some("fresh".into()),
         };
-        for (id, body) in [(1, save), (2, list)] {
+        for (id, body) in [(1, save), (2, list), (3, download)] {
             let request = serde_json::to_string(&ClientFrame { id, body }).unwrap();
             assert!(connection.handle_text(&request).await.is_none());
         }
         drop(gate);
-        for expected in [1, 2] {
+        let mut seen = Vec::new();
+        for _ in 0..3 {
             let Some(Outbound::Reply { text, .. }) = within("reply", rx.recv()).await else {
                 panic!("missing reply")
             };
@@ -8441,7 +8453,10 @@ mod tests {
             else {
                 panic!("{text}")
             };
-            assert_eq!(id, expected);
+            seen.push(id);
+            if id == 3 {
+                assert!(matches!(body, ResponseBody::FsDownload { size: 3, .. }));
+            }
             if id == 2 {
                 let ResponseBody::FsListing { listing } = body else {
                     panic!("{text}")
@@ -8454,6 +8469,9 @@ mod tests {
                 );
             }
         }
+        assert_eq!(seen[0], 1);
+        seen.sort();
+        assert_eq!(seen, [1, 2, 3]);
     }
 
     #[tokio::test]
