@@ -75,6 +75,8 @@ export class PaneLoadError extends Error {
  */
 export type LazyPane<P> = {
   current: ComponentType<P>;
+  /** Tells this pane from the others: the key of the boundary around it. */
+  id: number;
   /** The screen itself once its code is in, else null. Read by `LoadedPane`. */
   ready: () => ComponentType<P> | null;
   /** Imports again; resolves once the code is in, rejects if it is not. */
@@ -84,6 +86,8 @@ export type LazyPane<P> = {
   /** Starts loading the chunk in the background (e.g. on hover, idle, or OTA probation). */
   preload: () => Promise<void>;
 };
+
+let lastPaneId = 0;
 
 export function lazyPane<P>(
   load: () => Promise<ComponentType<P> | undefined>,
@@ -125,6 +129,7 @@ export function lazyPane<P>(
   }
   return {
     current: Pane,
+    id: ++lastPaneId,
     ready: () => ready,
     retry: async () => {
       await imported();
@@ -159,29 +164,29 @@ export function LoadedPane<P extends object>({
   fallback: ReactNode;
 }) {
   // The first render asks for the code, so nothing waits for the paint.
-  const [load, setLoad] = useState<{ error: unknown } | null>(() => {
+  const [load, setLoad] = useState<{ pane: LazyPane<P>; error: unknown } | null>(() => {
     if (pane.ready() === null) void pane.preload().catch(() => undefined);
     return null;
   });
-  /** Its code was in from the start: there is nothing to wait for. */
-  const [warm] = useState(() => pane.ready() !== null);
+  const Loaded = pane.ready();
+  const drawn = Loaded !== null;
   useEffect(() => {
-    if (warm) return;
+    // Its code is in: there is nothing to wait for.
+    if (drawn) return;
     let mounted = true;
     pane.preload().then(
       () => {
-        if (mounted) setLoad({ error: null });
+        if (mounted) setLoad({ pane, error: null });
       },
       (error: unknown) => {
-        if (mounted) setLoad({ error });
+        if (mounted) setLoad({ pane, error });
       },
     );
     return () => {
       mounted = false;
     };
-  }, [pane, warm]);
-  if (load?.error) throw load.error;
-  const Loaded = pane.ready();
+  }, [pane, drawn]);
+  if (load?.pane === pane && load.error) throw load.error;
   return (
     <Suspense fallback={fallback}>
       {Loaded ? createElement(Loaded as ComponentType<object>, props) : fallback}
@@ -943,7 +948,10 @@ function LazyMainPage<P extends object>({
     </main>
   );
   return (
+    // One place in the tree can show one page after another (MCP servers, then
+    // Skills): what one of them is waiting for, or failed at, is not the other's.
     <PaneLoadBoundary
+      key={pane.id}
       retry={pane.retry}
       failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
     >

@@ -22,6 +22,8 @@ vi.mock("@/components/pages/SettingsPage", () => {
 vi.mock("@/features/threads/ThreadExtrasDialogs", () => new Promise(() => undefined));
 vi.mock("@/features/newThread/NewThreadView", () => new Promise(() => undefined));
 vi.mock("@/components/thread/ThreadPane", () => new Promise(() => undefined));
+vi.mock("@/features/mcp/McpPage", () => ({ McpPage: () => <p>servers page</p> }));
+vi.mock("@/features/skills/SkillsPage", () => ({ SkillsPage: () => <p>skills page</p> }));
 
 import "@/lib/i18n";
 import {
@@ -33,6 +35,7 @@ import { closeSideChatAsk, openSideChatAsk } from "@/features/sideChats/sideChat
 import { openMoveThread } from "@/features/threads/extras";
 import { askToRunSetup } from "@/features/worktrees/worktreeSetup";
 import {
+  LibraryPage,
   LoadedPane,
   lazyPane,
   NewThreadView,
@@ -241,6 +244,32 @@ function Hello() {
 function Broken(): never {
   throw new Error("a bug in the screen");
 }
+
+describe("two screens shown one after the other in the same place", () => {
+  it("opens Skills for the first time after MCP servers was opened twice", async () => {
+    const servers = render(<LibraryPage path="/library" />);
+    await screen.findByText("servers page");
+    servers.unmount();
+    // Its code is in by now: it draws at once. Skills has not been asked for yet.
+    const view = render(<LibraryPage path="/library" />);
+    expect(screen.getByText("servers page")).toBeTruthy();
+    view.rerender(<LibraryPage path="/library/skills" />);
+    expect(await screen.findByText("skills page")).toBeTruthy();
+  });
+
+  it("loads the next pane given to it, and forgets the last one's failure", async () => {
+    const first = lazyPane(async () => Hello);
+    await first.preload();
+    const second = lazyPane(async () => () => <p>second</p>);
+    const show = (pane: typeof first) => (
+      <LoadedPane pane={pane} props={{}} fallback={<p>arriving</p>} />
+    );
+    const view = render(show(first));
+    expect(screen.getByText("loaded")).toBeTruthy();
+    view.rerender(show(second));
+    expect(await screen.findByText("second")).toBeTruthy();
+  });
+});
 
 describe("Retry on a screen that did not load", () => {
   function mount(load: () => Promise<typeof Hello | undefined>) {
