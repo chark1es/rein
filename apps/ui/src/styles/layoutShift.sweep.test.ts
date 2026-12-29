@@ -21,6 +21,12 @@ import { inApp, type SweepApp, settle, startSweepApp, sweepOrSkip } from "@/test
 
 /** How long each answer of the mock daemon takes: past a skeleton's 180 ms wait. */
 const ANSWER_MS = 220;
+/** A page is done once nothing was asked for, or shown as loading, for this long. */
+const QUIET_MS = 300;
+/** The longest a page may take to get there, on a busy machine. */
+const DONE_MS = 10_000;
+/** Where a walk starts: a page of none of the routes, so each has its first load watched. */
+const START = "/pairing";
 const DESKTOP = { width: 1280, height: 800 };
 const PHONE = { width: 390, height: 844 };
 
@@ -104,11 +110,53 @@ function slowAnswers(page: Page): Promise<void> {
     page,
     `const client = store.getClient();
     const request = client.request.bind(client);
+    const asked = new Map();
+    window.__asked = asked;
+    let count = 0;
     client.request = async (...args) => {
-      const answer = await request(...args);
-      await new Promise((resolve) => setTimeout(resolve, ${ANSWER_MS}));
-      return answer;
+      const id = ++count;
+      asked.set(id, performance.now());
+      try {
+        return await request(...args);
+      } finally {
+        await new Promise((resolve) => setTimeout(resolve, ${ANSWER_MS}));
+        asked.delete(id);
+      }
     };`,
+  );
+}
+
+/**
+ * Waits until the page on screen is done: every answer in, no skeleton left, and
+ * quiet for a while, since one answer often asks for the next. False when it did
+ * not get there, so a slow machine is never taken for a page that holds still.
+ */
+function pageDone(page: Page): Promise<boolean> {
+  return page.evaluate(
+    async ({ quiet, longest }) => {
+      const { __asked } = window as unknown as { __asked: Map<number, number> };
+      const started = performance.now();
+      let since = started;
+      while (performance.now() - started < longest) {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        const now = performance.now();
+        // One that is never answered (a watch) says nothing about the page.
+        const waiting = [...__asked.values()].some((at) => now - at < 3_000);
+        const loading = [...document.querySelectorAll('[aria-busy="true"]')].some((node) =>
+          node.checkVisibility(),
+        );
+        if (waiting || loading) since = now;
+        else if (now - since >= quiet) {
+          // The last frame's shifts are reported after it.
+          await new Promise((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 0))),
+          );
+          return true;
+        }
+      }
+      return false;
+    },
+    { quiet: QUIET_MS, longest: DONE_MS },
   );
 }
 
@@ -149,22 +197,24 @@ sweepOrSkip("layout shifts", () => {
 
   it("holds still while the main routes load, at desktop and phone width", async () => {
     const walk = async (label: string, viewport: { width: number; height: number }) => {
-      const page = await open("/settings/general", viewport);
+      const page = await open(START, viewport);
       await slowAnswers(page);
+      await pageDone(page);
       const found: string[] = [];
       for (const [name, path] of Object.entries(ROUTES)) {
         await page.evaluate(() => {
           (window as unknown as { __shifts: Shift[] }).__shifts.length = 0;
         });
         await inApp(page, `store.navigate(router.parseRoute(${JSON.stringify(path)}));`);
-        // The skeleton's wait, one answer, and the one that often follows it.
-        await page.waitForTimeout(ANSWER_MS * 2 + 260);
+        // Done before the next one starts, so a shift is never put down to the wrong route.
+        const done = await pageDone(page);
         const shifts = await page.evaluate(
           () => (window as unknown as { __shifts: Shift[] }).__shifts,
         );
         const lines = shifts.map(
           ({ what, from, to }) => `${label} ${name}: ${what} ${from} → ${to}`,
         );
+        if (!done) lines.push(`${label} ${name}: still loading after ${DONE_MS / 1_000} s`);
         const why = MAY_STILL_SHIFT[name];
         if (!why) found.push(...lines);
         else if (lines.length > 0) {
@@ -176,10 +226,11 @@ sweepOrSkip("layout shifts", () => {
     };
     const [desktop, phone] = await Promise.all([walk("desktop", DESKTOP), walk("phone", PHONE)]);
     expect([...desktop, ...phone]).toEqual([]);
-  }, 120_000);
+  }, 180_000);
 
   it("names only routes it walks as ones that may still shift", () => {
     expect(Object.keys(MAY_STILL_SHIFT).filter((name) => !(name in ROUTES))).toEqual([]);
+    expect(Object.values(ROUTES)).not.toContain(START);
     // A list that covers everything would check nothing.
     expect(Object.keys(MAY_STILL_SHIFT).length).toBeLessThan(Object.keys(ROUTES).length * 0.6);
   });
@@ -210,6 +261,17 @@ sweepOrSkip("layout shifts", () => {
       await settle(page, HEADER);
       const resting = await places(page, HEADER);
       expect(resting.length).toBeGreaterThan(4);
+      // A pull request found late takes its room beside the title and moves no button.
+      const FIXED = ".q-th-head button:not(.q-pr-badge), .q-th-head .q-th-state";
+      const before = await places(page, FIXED);
+      await page.locator(".q-th-lead").evaluate((lead) => {
+        const late = document.createElement("span");
+        late.id = "late-badge";
+        late.style.cssText = "flex: none; width: 90px; height: 24px";
+        lead.append(late);
+      });
+      expect(await places(page, FIXED), `${width} px, a pull request arrives`).toEqual(before);
+      await page.locator("#late-badge").evaluate((late) => late.remove());
       const moments: Array<[string, () => Promise<unknown>]> = [
         ["writing the message", () => git('actions.startGitAction(key, "generating_message");')],
         ["committing", () => git('actions.setGitStep(key, "committing");')],
