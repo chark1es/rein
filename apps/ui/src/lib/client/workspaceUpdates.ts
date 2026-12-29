@@ -1,6 +1,9 @@
 import type { GitFileStatus, ServerFrame } from "@/gen";
 
-export type WorkspaceUpdate = Extract<ServerFrame, { kind: "folder_badges" | "git_status_changed" }>;
+export type WorkspaceUpdate = Extract<
+  ServerFrame,
+  { kind: "folder_badges" | "git_status_changed" }
+>;
 type Listener = (update: WorkspaceUpdate) => void;
 
 // The connection instance identifies the computer, including when two hosts

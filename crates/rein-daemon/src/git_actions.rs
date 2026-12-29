@@ -1257,7 +1257,61 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
             workspace.display()
         )));
     }
-    let branch = current_branch(workspace);
+    let start = commit_target(workspace, &CommitBudget::start())?;
+    let branch = start.branch.as_deref().and_then(git::branch_of_ref);
+    let (staged, staged_renames, unstaged, untracked) = std::thread::scope(|scope| {
+        // Just one parallel read. Keep private index and worktree work on
+        // this thread, and keep the spawned read independent of that index.
+        #[cfg(test)]
+        let program = git::GIT_PROGRAM.with(|p| p.borrow().clone());
+        let untracked = scope.spawn(move || {
+            #[cfg(test)]
+            git::GIT_PROGRAM.with(|p| *p.borrow_mut() = program);
+            git_bytes(
+                workspace,
+                &["ls-files", "--others", "--exclude-standard", "-z"],
+                STATUS_TIMEOUT,
+            )
+            .map(nul_paths)
+        });
+        let staged = git_bytes(
+            workspace,
+            &["diff", "--cached", "--relative", "--name-status", "-z"],
+            STATUS_TIMEOUT,
+        )?;
+        let staged_renames = name_status_renames(&staged);
+        let staged = name_status_paths(staged);
+        // Plumbing through a refreshed private index: porcelain `git diff` saves
+        // its stat refresh under `index.lock` even with optional locks off, and
+        // an agent's `git add` or `commit` then fails on that lock (ADR-207).
+        // Plumbing ignores the `diff.renames` and `diff.ignoreSubmodules` that
+        // porcelain applies by itself, so they are passed along.
+        let read_index = git::refreshed_index(workspace, STATUS_TIMEOUT);
+        let unstaged = match &read_index {
+            Some(index) => {
+                let mut args = vec!["diff-files", "--relative", "--raw", "-z"];
+                args.extend(index.rename_args());
+                args.extend(index.worktree_args());
+                let raw =
+                    git::run_bytes_with_index(workspace, index.path(), &args, index.remaining())
+                        .map_err(GitActionError::Git)?;
+                git::content_changes(workspace, index, &raw)
+                    .into_iter()
+                    .filter_map(|record| utf8_path(&record.path))
+                    .collect()
+            }
+            None => name_status_paths(git_bytes(
+                workspace,
+                &["diff", "--relative", "--name-status", "-z"],
+                STATUS_TIMEOUT,
+            )?),
+        };
+        drop(read_index);
+        let untracked = untracked
+            .join()
+            .map_err(|_| GitActionError::Local("untracked file read stopped".into()))??;
+        Ok::<_, GitActionError>((staged, staged_renames, unstaged, untracked))
+    })?;
     let upstream_name = |form: &[&str]| {
         let mut args = vec!["rev-parse"];
         args.extend(form);
@@ -1278,54 +1332,24 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
         None => (0, 0),
     };
 
-    let staged = git_bytes(
-        workspace,
-        &["diff", "--cached", "--relative", "--name-status", "-z"],
-        STATUS_TIMEOUT,
-    )?;
-    let staged_renames = name_status_renames(&staged);
-    let staged = name_status_paths(staged);
-    // Plumbing through a refreshed private index: porcelain `git diff` saves
-    // its stat refresh under `index.lock` even with optional locks off, and
-    // an agent's `git add` or `commit` then fails on that lock (ADR-207).
-    // Plumbing ignores the `diff.renames` and `diff.ignoreSubmodules` that
-    // porcelain applies by itself, so they are passed along.
-    let read_index = git::refreshed_index(workspace, STATUS_TIMEOUT);
-    let unstaged = match &read_index {
-        Some(index) => {
-            let mut args = vec!["diff-files", "--relative", "--raw", "-z"];
-            args.extend(index.rename_args());
-            args.extend(index.worktree_args());
-            let raw = git::run_bytes_with_index(workspace, index.path(), &args, index.remaining())
-                .map_err(GitActionError::Git)?;
-            git::content_changes(workspace, index, &raw)
-                .into_iter()
-                .filter_map(|record| utf8_path(&record.path))
-                .collect()
-        }
-        None => name_status_paths(git_bytes(
-            workspace,
-            &["diff", "--relative", "--name-status", "-z"],
-            STATUS_TIMEOUT,
-        )?),
-    };
-    drop(read_index);
-    let untracked = nul_paths(git_bytes(
-        workspace,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-        STATUS_TIMEOUT,
-    )?);
-
     let operation = operation_in_progress(workspace, STATUS_TIMEOUT);
-
     let default_branch = default_branch(workspace);
-    let push_target = branch
-        .as_deref()
-        .and_then(|branch| push_target_blocking(workspace, branch));
-    let remote_count = git_opt(workspace, &["remote"], STATUS_TIMEOUT).map(|value| {
-        u32::try_from(value.lines().filter(|line| !line.trim().is_empty()).count())
-            .unwrap_or(u32::MAX)
+    let remotes =
+        git_opt(workspace, &["remote"], STATUS_TIMEOUT).map(|names| parse_remotes(&names));
+    let remote_count = remotes
+        .as_ref()
+        .map(|names| u32::try_from(names.len()).unwrap_or(u32::MAX));
+    let push_target = branch.as_deref().and_then(|branch| {
+        let names = remotes.as_ref().filter(|names| !names.is_empty())?;
+        let config = push_config(workspace, branch)?;
+        let remote = choose_remote(names, branch, config).ok()?;
+        push_target_on(workspace, branch, remote)
     });
+    if commit_target(workspace, &CommitBudget::start())? != start {
+        return Err(GitActionError::Conflict(
+            "HEAD changed while reading git status. Refresh and try again.".into(),
+        ));
+    }
 
     Ok(GitThreadStatus {
         branch,
@@ -1361,6 +1385,11 @@ pub(crate) fn push_target_blocking(workspace: &Path, branch: &str) -> Option<Git
         return None;
     }
     let remote = push_remote(workspace, branch).ok()?;
+    push_target_on(workspace, branch, remote)
+}
+
+fn push_target_on(workspace: &Path, branch: &str, remote: String) -> Option<GitPushTarget> {
+    validate_branch(branch).ok()?;
     validate_remote(&remote).ok()?;
     let url = effective_push_url(workspace, &remote)?;
     let tracking = format!("refs/remotes/{remote}/{branch}");
@@ -1569,15 +1598,17 @@ pub(crate) fn same_repo(a: &ForgeRepoRef, b: &ForgeRepoRef) -> bool {
 /// The workspace's remote names.
 fn remote_names(workspace: &Path) -> Vec<String> {
     git_opt(workspace, &["remote"], STATUS_TIMEOUT)
-        .map(|value| {
-            value
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(ToOwned::to_owned)
-                .collect()
-        })
+        .map(|value| parse_remotes(&value))
         .unwrap_or_default()
+}
+
+fn parse_remotes(value: &str) -> Vec<String> {
+    value
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 /// A remote's fetch URL as git resolves it (`insteadOf` applied), unredacted.
@@ -2640,17 +2671,58 @@ fn revert_in_progress(workspace: &Path) -> bool {
 /// rein creates; without `origin`, the branch's remote, else the only remote.
 fn push_remote(workspace: &Path, branch: &str) -> Result<String, GitActionError> {
     let remotes = remote_names(workspace);
-    let explicit = [
-        (
-            format!("branch.{branch}.pushRemote"),
-            raw_config(workspace, &format!("branch.{branch}.pushRemote")),
-        ),
-        (
-            "remote.pushDefault".to_owned(),
-            raw_config(workspace, "remote.pushDefault"),
-        ),
+    let config = [
+        raw_config(workspace, &format!("branch.{branch}.pushRemote")),
+        raw_config(workspace, "remote.pushDefault"),
+        branch_config(workspace, branch, "remote"),
+        branch_config(workspace, branch, "merge"),
     ];
-    for (key, value) in explicit {
+    choose_remote(&remotes, branch, config)
+}
+
+// A status needs just these four values. Git normalises section and key
+// case but preserves the branch name. The last value wins, as with --get.
+fn push_config(workspace: &Path, branch: &str) -> Option<[Option<String>; 4]> {
+    let (status, out, _) = git::run_raw_command_with_input(
+        git::command(workspace).args([
+            "config",
+            "-z",
+            "--get-regexp",
+            r"^(branch\..*\.(pushremote|remote|merge)|remote\.pushdefault)$",
+        ]),
+        None,
+        STATUS_TIMEOUT,
+    )
+    .ok()?;
+    if !status.success() && status.code() != Some(1) {
+        return None;
+    }
+    let keys = [
+        format!("branch.{branch}.pushremote"),
+        "remote.pushdefault".into(),
+        format!("branch.{branch}.remote"),
+        format!("branch.{branch}.merge"),
+    ];
+    let mut result = [None, None, None, None];
+    for line in String::from_utf8_lossy(&out).split('\0') {
+        let (key, value) = line.split_once('\n').unwrap_or((line, ""));
+        if let Some(i) = keys.iter().position(|k| k == key) {
+            let value = value.trim();
+            result[i] = (!value.is_empty() && (i < 2 || value != ".")).then(|| value.to_owned());
+        }
+    }
+    Some(result)
+}
+
+fn choose_remote(
+    remotes: &[String],
+    branch: &str,
+    [push, default, tracked, merge]: [Option<String>; 4],
+) -> Result<String, GitActionError> {
+    for (key, value) in [
+        (format!("branch.{branch}.pushRemote"), push),
+        ("remote.pushDefault".to_owned(), default),
+    ] {
         if let Some(remote) = value {
             if remotes.contains(&remote) {
                 return Ok(remote);
@@ -2660,10 +2732,8 @@ fn push_remote(workspace: &Path, branch: &str) -> Result<String, GitActionError>
             )));
         }
     }
-    let branch_remote =
-        branch_config(workspace, branch, "remote").filter(|remote| remotes.contains(remote));
-    let tracks_same_name = branch_config(workspace, branch, "merge").as_deref()
-        == Some(format!("refs/heads/{branch}").as_str());
+    let branch_remote = tracked.filter(|remote| remotes.contains(remote));
+    let tracks_same_name = merge.as_deref() == Some(format!("refs/heads/{branch}").as_str());
     if let Some(remote) = &branch_remote
         && tracks_same_name
     {
@@ -2829,13 +2899,71 @@ fn push_command_args(branch: &str, remote: &str) -> Vec<String> {
 }
 
 /// Pushes the current branch, blocking.
+fn network_guard(workspace: &Path, action: &str) -> Result<(), GitActionError> {
+    let mut args = vec!["rev-parse", "--is-inside-work-tree"];
+    for name in [
+        "rebase-merge",
+        "rebase-apply",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "sequencer",
+    ] {
+        args.extend(["--git-path", name]);
+    }
+    let raw = git_bytes(workspace, &args, STATUS_TIMEOUT)?;
+    let invalid = || GitActionError::Git("could not verify git operation state".into());
+    let text = std::str::from_utf8(&raw).map_err(|_| invalid())?;
+    let mut lines = text.lines();
+    if lines.next() != Some("true") {
+        return Err(invalid());
+    }
+    let mut exists = || {
+        let path = lines
+            .next()
+            .filter(|line| !line.is_empty())
+            .ok_or_else(invalid)?;
+        workspace.join(path).try_exists().map_err(|_| invalid())
+    };
+    let flags = [
+        exists()?,
+        exists()?,
+        exists()?,
+        exists()?,
+        exists()?,
+        exists()?,
+    ];
+    if lines.next().is_some() {
+        return Err(invalid());
+    }
+    let op = match flags {
+        [true, ..] | [_, true, ..] => "rebase",
+        [_, _, true, ..] => "merge",
+        [_, _, _, true, ..] => "cherry-pick",
+        [_, _, _, _, true, sequencer]
+            if sequencer
+                || !git_bytes(
+                    workspace,
+                    &["ls-files", "-u", "-z", "--", ":/"],
+                    STATUS_TIMEOUT,
+                )?
+                .is_empty() =>
+        {
+            "revert"
+        }
+        _ => return Ok(()),
+    };
+    Err(GitActionError::Conflict(format!(
+        "a {op} is in progress; finish or abort it before {action}"
+    )))
+}
+
 pub(crate) fn push_blocking(
     workspace: &Path,
     set_upstream: bool,
 ) -> Result<GitPushResult, GitActionError> {
-    let status = status_blocking(workspace)?;
-    refuse_in_progress(workspace, &status, "pushing")?;
-    let branch = status.branch.clone().ok_or_else(|| {
+    network_guard(workspace, "pushing")?;
+    let branch = current_branch(workspace).ok_or_else(|| {
         GitActionError::Conflict(
             "the workspace has a detached HEAD; check out a branch before pushing".into(),
         )
@@ -2855,11 +2983,29 @@ pub(crate) fn push_blocking(
     run_push(workspace, &push_args(&branch, &remote, set_upstream))?;
     let remote_branch = format!("{remote}/{branch}");
     // The push landed; a status that cannot be read does not undo it.
-    let status = status_blocking(workspace).unwrap_or_else(|error| {
+    let refreshed = status_blocking(workspace);
+    let status_unavailable = refreshed.is_err();
+    let status = refreshed.unwrap_or_else(|error| {
         tracing::warn!(%error, "a push landed, but the status after it could not be read");
-        status_after_push(status, &remote_branch, set_upstream)
+        let fallback = GitThreadStatus {
+            branch: Some(branch.clone()),
+            upstream: git_opt(
+                workspace,
+                &[
+                    "rev-parse",
+                    "--abbrev-ref",
+                    "--symbolic-full-name",
+                    "@{upstream}",
+                ],
+                STATUS_TIMEOUT,
+            ),
+            push_target: push_target_blocking(workspace, &branch),
+            ..GitThreadStatus::default()
+        };
+        status_after_push(fallback, &remote_branch, set_upstream)
     });
     Ok(GitPushResult {
+        status_unavailable,
         branch,
         remote_branch,
         status,
@@ -3256,8 +3402,7 @@ fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), Git
     if let Some(expect) = expect {
         check_target(workspace, expect, "pulled")?;
     }
-    let status = status_blocking(workspace)?;
-    refuse_in_progress(workspace, &status, "pulling")?;
+    network_guard(workspace, "pulling")?;
     let branch = target
         .branch
         .as_deref()
@@ -3655,12 +3800,12 @@ fn push_for_pull_request_blocking(
 ) -> Result<bool, GitActionError> {
     validate_branch(branch)?;
     validate_remote(remote)?;
-    let status = status_blocking(workspace)?;
-    refuse_in_progress(workspace, &status, "pushing")?;
-    if status.branch.as_deref() != Some(branch) {
+    network_guard(workspace, "pushing")?;
+    let current = current_branch(workspace);
+    if current.as_deref() != Some(branch) {
         return Err(GitActionError::Conflict(format!(
             "the workspace is on {}, not {branch}; check out {branch} before opening a pull request",
-            status.branch.as_deref().unwrap_or("a detached HEAD")
+            current.as_deref().unwrap_or("a detached HEAD")
         )));
     }
     // Compare the remote's own answer with `HEAD`, not the local tracking ref:
@@ -3671,7 +3816,18 @@ fn push_for_pull_request_blocking(
     // As for every push: never re-point an upstream on another remote, and
     // nothing to do when it already names the pushed branch.
     let target = format!("{remote}/{branch}");
-    let set_upstream = status.upstream.as_deref() != Some(target.as_str())
+    let set_upstream = git_opt(
+        workspace,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+        STATUS_TIMEOUT,
+    )
+    .as_deref()
+        != Some(target.as_str())
         && should_set_upstream(workspace, branch, remote);
     run_push_with(
         workspace,

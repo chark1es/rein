@@ -1614,6 +1614,7 @@ struct Connection {
     /// One filesystem watcher subscription per requested workspace.
     watches: HashMap<String, JoinHandle<()>>,
     reads: reads::Work,
+    git_view: handlers::git_actions::View,
     /// Workspace searches still forwarding results, by search id. Ending a
     /// task drops its receiver, which stops the search's walk (ADR-209).
     searches: HashMap<String, JoinHandle<()>>,
@@ -2250,6 +2251,7 @@ async fn handle_socket<S, E>(
         origin,
         watches: HashMap::new(),
         reads: reads::Work::default(),
+        git_view: Default::default(),
         searches: HashMap::new(),
         downloads: tokio::task::JoinSet::new(),
         blob_sends: tokio::task::JoinSet::new(),
@@ -2432,6 +2434,7 @@ async fn ordered_lane(
             // and cannot cancel a search whose id it never heard.
             connection.stop_watches();
             connection.reads.cancel();
+            connection.git_view.clear();
             connection.state.forge.forget_reads(connection.viewer_id);
             connection.downloads = tokio::task::JoinSet::new();
             connection.blob_sends = tokio::task::JoinSet::new();
@@ -2764,10 +2767,18 @@ impl Connection {
             let origin = self.origin.clone();
             let tx = self.replies();
             let frame_limit = self.frame_limit();
+            let view = self.git_view.clone();
+            let viewer = self.viewer_id;
             tokio::spawn(async move {
+                let change = view.arrive(&state, &body, &tx).await;
                 let frame =
                     match handlers::git_actions::handle_deferred(&state, &origin, body).await {
-                        Ok(body) => response_frame(id, body, frame_limit),
+                        Ok(body) => {
+                            if let Some(path) = change {
+                                let _ = state.fs.git_changes.send((viewer, path));
+                            }
+                            response_frame(id, body, frame_limit)
+                        }
                         Err(error) => error_frame(id, error),
                     };
                 let _ = tx.send(frame).await;
@@ -7578,6 +7589,7 @@ mod tests {
             origin: SessionOrigin::local(),
             watches: HashMap::new(),
             reads: reads::Work::default(),
+            git_view: Default::default(),
             searches: HashMap::new(),
             downloads: tokio::task::JoinSet::new(),
             blob_sends: tokio::task::JoinSet::new(),
@@ -8306,6 +8318,45 @@ mod tests {
         drop(pages);
         drop(connection);
         assert!(within("cancelled page", rx.recv()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn only_an_opted_in_viewer_hears_about_another_viewers_git_change() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (connection, mut rx) = replay_connection(&state, 4);
+        let task = handlers::git_actions::spawn(&connection);
+        let path = state
+            .manager
+            .thread_meta(&thread_id)
+            .await
+            .unwrap()
+            .workspace_path;
+        let tx = connection.replies();
+        let request = ClientRequest::GitStatus {
+            thread_id,
+            updates: true,
+        };
+        connection.git_view.arrive(&state, &request, &tx).await;
+        let other = connection.viewer_id + 1;
+        state
+            .fs
+            .git_changes
+            .send((other, "elsewhere".into()))
+            .unwrap();
+        state
+            .fs
+            .git_changes
+            .send((connection.viewer_id, path.clone()))
+            .unwrap();
+        state.fs.git_changes.send((other, path.clone())).unwrap();
+        let Some(Outbound::Text(text)) = within("git invalidation", rx.recv()).await else {
+            panic!("no hint")
+        };
+        assert_eq!(
+            serde_json::from_str::<ServerFrame>(&text).unwrap(),
+            ServerFrame::GitStatusChanged { workspace: path }
+        );
+        task.abort();
     }
 
     /// A workspace watcher runs only while a connection watches it: the

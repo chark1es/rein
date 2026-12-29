@@ -362,6 +362,10 @@ pub struct GitPushResult {
     #[serde(rename = "upstream")]
     #[ts(rename = "upstream")]
     pub remote_branch: String,
+    /// The push landed but its status could not be refreshed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub status_unavailable: bool,
     /// Fresh status after the push.
     pub status: GitThreadStatus,
 }
