@@ -30,6 +30,7 @@ type Props = {
   onChange?: (content: string) => void;
   onCursor?: (position: { line: number; column: number }) => void;
   openNonce?: number;
+  reveal?: { line: number; nonce: number };
   takesFocus?: (path: string) => boolean;
 };
 
@@ -42,8 +43,8 @@ function editor(props: Props) {
       {...(props.revision === undefined ? {} : { revision: props.revision })}
       content={props.content}
       readOnly={false}
-      revealLine={null}
-      revealNonce={0}
+      revealLine={props.reveal?.line ?? null}
+      revealNonce={props.reveal?.nonce ?? 0}
       {...(props.openNonce === undefined ? {} : { openNonce: props.openNonce })}
       {...(props.takesFocus === undefined ? {} : { takesFocus: props.takesFocus })}
       onChange={props.onChange ?? (() => undefined)}
@@ -360,9 +361,17 @@ describe("the focus after a file is opened", () => {
     rerender(editor({ path: "b.ts", content: "b", takesFocus }));
     expect(document.activeElement).toBe(view(container).contentDOM);
 
-    // Opening the file that is already shown asks again.
+    // A line revealed later shows itself and leaves the focus where it is.
     act(() => (document.activeElement as HTMLElement).blur());
-    rerender(editor({ path: "b.ts", content: "b", takesFocus, openNonce: 1 }));
+    const late = { path: "b.ts", content: "b\nc", revision: 1, reveal: { line: 2, nonce: 1 } };
+    wanted.path = null;
+    rerender(editor({ ...late, takesFocus }));
+    expect(view(container).state.selection.main.head).toBe(2);
+    expect(document.activeElement).toBe(document.body);
+    wanted.path = "b.ts";
+
+    // Opening the file that is already shown asks again.
+    rerender(editor({ ...late, takesFocus, openNonce: 1 }));
     expect(document.activeElement).toBe(view(container).contentDOM);
   });
 });

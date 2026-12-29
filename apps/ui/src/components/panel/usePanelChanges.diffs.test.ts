@@ -14,6 +14,8 @@ const mock = vi.hoisted(() => ({
   etags: {} as Record<string, string>,
   /** Holds every diff's answer until it resolves. */
   hold: null as Promise<void> | null,
+  /** Holds the next list's answer, which says what was so when it was asked for. */
+  holdList: null as Promise<void> | null,
   /** Makes the next requests of this type fail. */
   fail: null as string | null,
   ready: new Set<() => void>(),
@@ -58,7 +60,13 @@ vi.mock("@/lib/store/appStore", () => {
         ...("path" in request ? { path: request.path as string } : {}),
       });
       if (mock.fail === request.type) throw new Error("offline");
-      if (request.type === "fs_turn_changes") return { type: request.type, changes: changes() };
+      if (request.type === "fs_turn_changes") {
+        const answer = { type: request.type, changes: changes() };
+        const held = mock.holdList;
+        mock.holdList = null;
+        await held;
+        return answer;
+      }
       const path = (request as { path: string }).path;
       const after = `${path} at ${mock.etags[path]}\n`;
       await mock.hold;
@@ -104,6 +112,7 @@ beforeEach(() => {
   mock.seen = [];
   mock.etags = { "a.ts": "1", "b.ts": "1", "c.ts": "1" };
   mock.hold = null;
+  mock.holdList = null;
   mock.fail = null;
   Object.assign(turn(), { items: [], status: "completed", changes: null });
 });
@@ -218,8 +227,9 @@ describe("the Changes tab beside a working agent (ADR-294)", () => {
     expect(result.current.diffs).toBe(diffs);
   });
 
-  it("reads again when the turn ends: only the file that moved, whose old diff stays", async () => {
+  it("reads only the file that moved when a tool call ends, whose old diff stays", async () => {
     turn().status = "running";
+    turn().items = [tool("running")];
     const { result, rerender } = await shown();
     const before = result.current.diffs;
     mock.etags["b.ts"] = "2";
@@ -227,14 +237,38 @@ describe("the Changes tab beside a working agent (ADR-294)", () => {
     mock.hold = new Promise((resolve) => {
       answer = resolve;
     });
-    turn().status = "completed";
+    turn().items = [tool("completed")];
     rerender({});
-    await waitFor(() => expect(diffRequests()).toEqual(["b.ts"]));
+    await waitFor(() => expect(diffRequests()).toEqual(["b.ts"]), { timeout: REFRESH_MS * 2 });
     expect(result.current.diffs).toEqual(before);
     await act(async () => answer());
     await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 2\n"));
     expect(result.current.diffs["a.ts"]).toBe(before["a.ts"]);
     expect(listRequests()).toBe(1);
+  });
+
+  it("reads once more when the turn ends, for a file changed and changed back meanwhile", async () => {
+    turn().status = "running";
+    const { result, rerender } = await shown({ wanted: "none", live: true });
+    // The diff is read after its list, and the next list says the old etag again.
+    mock.etags["b.ts"] = "2";
+    rerender({ wanted: "all" });
+    mock.etags["b.ts"] = "1";
+    await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 2\n"));
+    const { "a.ts": untouched } = result.current.diffs;
+    turn().status = "completed";
+    rerender({ wanted: "all" });
+    await waitFor(() => expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 1\n"));
+    // The same diff read again is the same object, so nothing is drawn for it.
+    expect(result.current.diffs["a.ts"]).toBe(untouched);
+    await waitFor(() => expect(result.current.diffsLoading).toBe(false));
+    mock.seen = [];
+    act(() => {
+      for (const listener of mock.ready) listener();
+    });
+    await waitFor(() => expect(listRequests()).toBe(1));
+    await settle();
+    expect(diffRequests()).toEqual([]);
   });
 
   it("drops only the diff of a file that left the list", async () => {
@@ -244,7 +278,7 @@ describe("the Changes tab beside a working agent (ADR-294)", () => {
     turn().status = "completed";
     rerender({});
     await waitFor(() => expect(Object.keys(result.current.diffs)).toEqual(["b.ts", "c.ts"]));
-    expect(diffRequests()).toEqual([]);
+    expect(diffRequests()).not.toContain("a.ts");
   });
 
   it("reads once for a burst of tool calls, no sooner than the interval allows", async () => {
@@ -252,11 +286,21 @@ describe("the Changes tab beside a working agent (ADR-294)", () => {
     turn().items = [tool("running")];
     const { rerender } = await shown();
     vi.useFakeTimers();
-    for (let ended = 1; ended <= 5; ended += 1) {
-      turn().items = [...Array.from({ length: ended }, () => tool("completed")), tool("running")];
+    const end = (count: number) => {
+      turn().items = [...Array.from({ length: count }, () => tool("completed")), tool("running")];
       rerender({});
-    }
-    await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS));
+    };
+    // After a quiet stretch the first one is read at once, which starts the interval.
+    await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS * 2));
+    expect(listRequests()).toBe(0);
+    end(1);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(listRequests()).toBe(1);
+    mock.seen = [];
+    for (let ended = 2; ended <= 6; ended += 1) end(ended);
+    await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS - 1));
+    expect(listRequests()).toBe(0);
+    await act(() => vi.advanceTimersByTimeAsync(1));
     expect(listRequests()).toBe(1);
     await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS * 3));
     expect(listRequests()).toBe(1);
@@ -279,6 +323,28 @@ describe("the Changes tab beside a working agent (ADR-294)", () => {
     await waitFor(() => expect(listRequests()).toBe(1));
     await settle();
     expect(listRequests()).toBe(1);
+  });
+
+  it("keeps the ended turn's own list over an older one still on its way", async () => {
+    turn().status = "running";
+    const { "a.ts": only } = mock.etags;
+    mock.etags = {};
+    let answer: () => void = () => undefined;
+    mock.holdList = new Promise((resolve) => {
+      answer = resolve;
+    });
+    const { result, rerender } = renderHook(() => usePanelChanges(thread, "none"));
+    expect(result.current.loading).toBe(true);
+    mock.etags = { "a.ts": only as string };
+    turn().status = "completed";
+    turn().changes = changes();
+    rerender();
+    expect(result.current.changes?.files).toHaveLength(1);
+    expect(result.current.loading).toBe(false);
+    await act(async () => answer());
+    await settle();
+    expect(result.current.changes?.files).toHaveLength(1);
+    expect(result.current.error).toBeNull();
   });
 
   it("keeps what is on screen when a refresh fails, and reads again on reconnect", async () => {

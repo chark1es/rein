@@ -22054,7 +22054,10 @@ That accident was also the only thing that kept the tab current.
    its count and then takes the list the daemon sends with the end of the turn.
 3. **What is shown stays until its replacement lands.** The etags in the list say which files moved, and only
    those diffs are read. "vs HEAD" reads all of them, because a commit moves every diff and no etag. A
-   refresh that fails leaves the screen as it is, and the next one retries.
+   refresh that fails leaves the screen as it is, and the next one retries. A diff does not say which
+   bytes it read, so a file changed after its list and changed back before the next would keep the wrong
+   diff. One read while a turn runs is therefore read once more after the turn ends. A diff that carried
+   the etags it was read at would need no such second read.
 4. **A refresh nobody asked for does not switch Revert off.** The plan is still frozen from the list on
    screen, for its own thread, turn and client, and the daemon still compares each file with the etag
    shown, so a file that moved since is refused. A first load, or a reload after a revert, still
@@ -22065,7 +22068,7 @@ That accident was also the only thing that kept the tab current.
 6. **Turn diffs shown lately are kept in memory** (60, up to 4 million characters), shared by the Changes
    tab and the thread's change-set card. The key holds the etags the list named, but the daemon compares
    with the file as it is when it reads, so an entry is only something to show: the tab reads its files
-   again behind it, and Revert never uses one.
+   again behind it, and Revert never uses one. The card trusts one only when no turn ran while it was read.
 7. **The Files tab watches its workspace while it is on screen.** A change reads the open folder it is in,
    300 ms apart at the least and three folders at a time; a closed folder is forgotten and read when it
    opens. The last six workspaces' trees are kept in memory, shown at once and read again behind.

@@ -529,7 +529,10 @@ pub(crate) async fn establish(
         return Err("the peer has no reachable endpoint".into());
     }
     let session_id: [u8; SESSION_ID_LEN] = rand::random();
-    let timeout = if paths.iter().any(|path| path.kind == TransportPathKind::Relay) {
+    let timeout = if paths
+        .iter()
+        .any(|path| path.kind == TransportPathKind::Relay)
+    {
         Duration::from_secs(20)
     } else {
         CONNECT_TIMEOUT

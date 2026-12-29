@@ -83,7 +83,12 @@ vi.mock("@/lib/client/fsWatch", () => ({
   },
 }));
 
-import { forgetKeptTrees, TREE_REFRESH_MS, WorkspaceFiles } from "./WorkspaceFiles";
+import {
+  FIND_REFRESH_MS,
+  forgetKeptTrees,
+  TREE_REFRESH_MS,
+  WorkspaceFiles,
+} from "./WorkspaceFiles";
 
 await ensureNamespaces(["ide", "composer"]);
 beforeAll(installPopupStubs);
@@ -274,6 +279,28 @@ describe("the Files tree beside a working agent (ADR-294)", () => {
     expect(daemon.listed).toEqual([]);
   });
 
+  it("reads a folder again that changed while its first answer was on its way", async () => {
+    daemon.folders = { services: ["old.ts"] };
+    await show();
+    let answer: () => void = () => undefined;
+    daemon.hold = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    daemon.listed.length = 0;
+    fireEvent.click(screen.getByText("services"));
+    await waitFor(() => expect(daemon.listed).toEqual(["services"]));
+    await changed("services/new.ts");
+    await wait();
+    // Not beside the first: the older answer could land last.
+    expect(daemon.listed).toEqual(["services"]);
+    await act(async () => answer());
+    await screen.findByTitle("services/old.ts");
+    daemon.folders = { services: ["old.ts", "new.ts"] };
+    await screen.findByTitle("services/new.ts");
+    await wait();
+    expect(daemon.listed).toEqual(["services", "services"]);
+  });
+
   it("reads everything open again when changes were lost or missed", async () => {
     daemon.folders = { services: ["old.ts"] };
     await show();
@@ -289,6 +316,33 @@ describe("the Files tree beside a working agent (ADR-294)", () => {
     daemon.listed.length = 0;
     await act(async () => daemon.watched[0]?.missed?.());
     expect(daemon.listed.sort()).toEqual(["", "services"]);
+  });
+
+  it("looks for a typed filter's matches again when files are made, and on reconnect", async () => {
+    daemon.found = { paths: ["services/one.ts"], truncated: false };
+    await filter("one");
+    await screen.findByTitle("services/one.ts");
+    // An edit changes no name.
+    await emit({
+      type: "fs_changed",
+      workspace: "/work",
+      path: "services/one.ts",
+      change: "modified",
+    } as unknown as Event);
+    daemon.found = { paths: ["services/one.ts", "services/done.ts"], truncated: false };
+    await changed("services/done.ts");
+    // What was found stays on screen meanwhile.
+    expect(screen.getByTitle("services/one.ts")).toBeTruthy();
+    expect(daemon.queries).toEqual(["one"]);
+    await waitFor(() => expect(screen.getByTitle("services/done.ts")).toBeTruthy(), {
+      timeout: FIND_REFRESH_MS * 3,
+    });
+    expect(daemon.queries).toEqual(["one", "one"]);
+    daemon.found = { paths: ["services/done.ts"], truncated: false };
+    await act(async () => {
+      for (const listener of [...daemon.ready]) listener();
+    });
+    await waitFor(() => expect(screen.queryByTitle("services/one.ts")).toBeNull());
   });
 
   it("starts from the tree shown last time, reads it again, and watches only while shown", async () => {

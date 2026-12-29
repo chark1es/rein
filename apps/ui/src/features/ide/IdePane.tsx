@@ -350,10 +350,10 @@ export function IdePane() {
   // every letter typed in it.
   const openMatch = useCallback(
     (path: string, line: number) => {
-      openFile(path, line);
+      openForTyping(path, line);
       setPanel(null);
     },
-    [openFile],
+    [openForTyping],
   );
 
   /** Undoes the change on screen, or says why not and shows the file as it is. */

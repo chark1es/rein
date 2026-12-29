@@ -77,6 +77,8 @@ function fileEntry(path: string): FileEntry {
 
 /** Folder reads after files changed start at least this far apart. */
 export const TREE_REFRESH_MS = 300;
+/** With a filter typed, matches are looked for again at most this often. */
+export const FIND_REFRESH_MS = 1_000;
 /** Folders read at once. */
 const TREE_READS = 3;
 /** Workspaces whose tree is kept; the one used longest ago goes first. */
@@ -134,14 +136,20 @@ function parentOf(path: string): string {
  * The read folder whose rows a change at `path` can alter, or null for none:
  * its parent, or for something inside a folder that is new here, the nearest
  * one above. Inside a listed folder nobody opened, there is nothing to alter.
+ * A folder being read (`asked`) counts as read: its answer may be older.
  */
-function folderChanged(path: string, listings: Record<string, FsListing>): string | null {
+function folderChanged(
+  path: string,
+  listings: Record<string, FsListing>,
+  asked: ReadonlySet<string>,
+): string | null {
   let child = path;
   let folder = parentOf(path);
-  while (folder !== "" && !listings[folder]) {
+  while (folder !== "" && !listings[folder] && !asked.has(folder)) {
     child = folder;
     folder = parentOf(folder);
   }
+  if (asked.has(folder)) return folder;
   const listing = listings[folder];
   if (!listing) return null;
   const known = child !== path && listing.entries.some((entry) => entry.path === child);
@@ -363,6 +371,10 @@ function WorkspaceTree({
   const [loading, setLoading] = useState(kept?.listings[""] === undefined);
   const [error, setError] = useState<ProtoError | null>(null);
   const [query, setQuery] = useState("");
+  const filtering = useRef(false);
+  filtering.current = query.trim() !== "";
+  /** Counts the times files were made or deleted under a filter. */
+  const [revision, setRevision] = useState(0);
   const [input, setInput] = useState<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -399,6 +411,8 @@ function WorkspaceTree({
           path,
         });
         if (started !== generation.current || response.type !== "fs_listing") return;
+        // At once: a change that arrives before the next render must find it.
+        listingsRef.current = { ...listingsRef.current, [path]: response.listing };
         setListings((current) =>
           sameListing(current[path], response.listing)
             ? current
@@ -430,6 +444,16 @@ function WorkspaceTree({
     /** Folders to read in the next round. */
     let changed = new Set<string>();
     let reading = false;
+    let finding: ReturnType<typeof setTimeout> | null = null;
+    // The matches come from the whole workspace, so any file made or deleted
+    // counts, in a folder nobody opened too.
+    const findAgain = (wait: number) => {
+      if (!filtering.current || finding) return;
+      finding = setTimeout(() => {
+        finding = null;
+        setRevision((value) => value + 1);
+      }, wait);
+    };
 
     // Folders keep their rows until the new ones arrive. A few at a time, and
     // one round after another, so a build writing thousands of files costs a
@@ -438,8 +462,9 @@ function WorkspaceTree({
       timer = null;
       reading = true;
       const current = generation.current;
-      const folders = [...changed];
-      changed = new Set();
+      // One still being read waits a round, so its older answer never lands last.
+      const folders = [...changed].filter((folder) => !pending.current.has(folder));
+      for (const folder of folders) changed.delete(folder);
       const refresh = async () => {
         while (current === generation.current && folders.length > 0) {
           const folder = folders.shift();
@@ -471,6 +496,7 @@ function WorkspaceTree({
       pending.current = new Set();
       changed = new Set(["", ...Object.keys(expandedRef.current)]);
       forget(() => true);
+      findAgain(0);
       void readChanged();
     };
 
@@ -482,12 +508,16 @@ function WorkspaceTree({
         for (const path of ["", ...Object.keys(expandedRef.current)]) changed.add(path);
         forget(() => true);
       }
+      if (seen.rescan || seen.changes.some(({ change }) => change !== "modified")) {
+        findAgain(FIND_REFRESH_MS);
+      }
       const closed = new Set<string>();
       for (const { path } of seen.changes) {
-        const folder = folderChanged(path, listingsRef.current);
+        const folder = folderChanged(path, listingsRef.current, pending.current);
         if (folder === null) continue;
-        if (folder === "" || expandedRef.current[folder]) changed.add(folder);
-        else closed.add(folder);
+        if (folder === "" || expandedRef.current[folder] || pending.current.has(folder)) {
+          changed.add(folder);
+        } else closed.add(folder);
       }
       if (closed.size > 0) forget((path) => closed.has(path));
       if (changed.size > 0 && !timer && !reading) timer = setTimeout(readChanged, TREE_REFRESH_MS);
@@ -499,6 +529,7 @@ function WorkspaceTree({
       generation.current += 1;
       pending.current = new Set();
       if (timer) clearTimeout(timer);
+      if (finding) clearTimeout(finding);
       off();
       release();
       stop();
@@ -530,7 +561,7 @@ function WorkspaceTree({
   // The daemon looks through the whole workspace; an older one leaves only the
   // folders that are open here.
   const finds = daemonFindsFiles();
-  const found = useFoundFiles({ host, workspace }, finds && needle !== "", query);
+  const found = useFoundFiles({ host, workspace }, finds && needle !== "", query, revision);
   const matches = useMemo(() => {
     if (!needle) return null;
     if (finds) {

@@ -11,6 +11,8 @@ import {
   loadTurnChanges,
   type RevertPlan,
   revertFiles,
+  takeChangesTurn,
+  waitingChangesTurn,
 } from "@/features/changes/store";
 import type { FsDiff, FsTurnChanges, FsTurnFile, ThreadSummary, TurnId } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
@@ -95,6 +97,26 @@ function workDone(turns: readonly StreamTurn[] | undefined): string {
     if (item.kind === "tool" && item.toolCall.status !== "running") ended += 1;
   }
   return `${turn.id}|${turn.status}|${ended}`;
+}
+
+function isRunning(work: string): boolean {
+  return work.split("|")[1] === "running";
+}
+
+/** The same diff read again, which then draws nothing. */
+function sameDiff(a: FsDiff | null | undefined, b: FsDiff | null): boolean {
+  return (
+    !!a &&
+    !!b &&
+    a.before === b.before &&
+    a.after === b.after &&
+    a.label === b.label &&
+    a.note === b.note &&
+    a.binary === b.binary &&
+    a.too_large === b.too_large &&
+    a.old_path === b.old_path &&
+    a.baseline === b.baseline
+  );
 }
 
 function sameChanges(a: FsTurnChanges, b: FsTurnChanges): boolean {
@@ -185,7 +207,10 @@ export function usePanelChanges(
   );
 
   // null follows the latest turn. After a rewind, wait for an explicit pick.
-  const [pickedTurn, setPickedTurn] = useState<TurnId | null | undefined>(null);
+  // A card in the stream may have asked for one while the panel was closed.
+  const [pickedTurn, setPickedTurn] = useState<TurnId | null | undefined>(() =>
+    waitingChangesTurn(machine, threadId),
+  );
   const [mode, setMode] = useState<ChangeMode>("agent");
   const [loaded, setLoaded] = useState<LoadedChanges | null>(null);
   /** Counts the lists that landed, the same ones again included. */
@@ -219,21 +244,22 @@ export function usePanelChanges(
       ? changes
       : null;
 
-  // A different thread starts from its latest logged turn again.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset when the selection changes, not when the setter identity does.
+  // A different thread starts from its latest logged turn again, unless the
+  // stream's change-set card asked for one of its turns, before or from now on.
+  const pickedFor = useRef<string | null>(null);
   useEffect(() => {
-    setPickedTurn(null);
-  }, [threadId, machine]);
-
-  // The stream's change-set card asks for one turn through a window event.
-  useEffect(() => {
-    const select = (event: Event) => {
-      const detail = (event as CustomEvent<{ turnId: TurnId | null }>).detail;
-      setPickedTurn(detail?.turnId ?? null);
+    const owner = JSON.stringify([machine, threadId]);
+    const select = () => {
+      const asked = takeChangesTurn(machine, threadId);
+      if (asked) setPickedTurn(asked);
+      return asked !== null;
     };
+    // The same thread again is this effect run twice, not a change.
+    if (!select() && pickedFor.current !== owner) setPickedTurn(null);
+    pickedFor.current = owner;
     window.addEventListener(CHANGES_SELECT_EVENT, select);
     return () => window.removeEventListener(CHANGES_SELECT_EVENT, select);
-  }, []);
+  }, [threadId, machine]);
 
   /** Numbers the reads: only the newest one's answer counts. */
   const run = useRef(0);
@@ -306,8 +332,7 @@ export function usePanelChanges(
     if (before.work === work && !returned) return;
     // Hidden, one list is enough for the tab's count.
     if (!live && (hasList || !returned)) return;
-    const running = work.split("|")[1] === "running";
-    const wait = running ? Math.max(0, before.at + REFRESH_MS - Date.now()) : 0;
+    const wait = isRunning(work) ? Math.max(0, before.at + REFRESH_MS - Date.now()) : 0;
     const timer = setTimeout(() => read(hasList ? "refresh" : "load"), wait);
     return () => clearTimeout(timer);
   }, [reading, diffsLoading, place, turnId, work, recheck, live, hasList, read]);
@@ -319,6 +344,10 @@ export function usePanelChanges(
     if (asked.current.work === work) return;
     const source = machineRef(machine);
     if (!source) return;
+    // A list still on its way was asked for before this and says less.
+    run.current += 1;
+    setReading(null);
+    setError(null);
     setLoaded((current) => landed(current, { changes: reported, owner: source, thread: place }));
   }, [live, place, reported, turnId, work, machine]);
 
@@ -340,15 +369,20 @@ export function usePanelChanges(
   const scope = JSON.stringify([machine, threadId, host, workspace, turnId, mode]);
   const [kept, setKept] = useState({ scope: "", diffs: NO_DIFFS });
   const diffs = kept.scope === scope ? kept.diffs : NO_DIFFS;
-  /** Per path, the version of the file its diff was read for. */
+  /**
+   * Per path, the version of the file its diff was read for. A diff does not say
+   * which bytes it read: while an agent works, a file can change after its list
+   * and be changed back before the next. So one read then is `passing`, good
+   * until the turn has ended, and read once more after that.
+   */
   const have = useRef({
     scope: "",
-    read: new Map<string, string>(),
+    read: new Map<string, { version: string; passing: boolean }>(),
     /** The list a file's diff could not be read under; the next one retries. */
     failed: new Map<string, number>(),
   });
   /** Reads on their way, by comparison and version: a longer list joins them. */
-  const reads = useRef(new Map<string, Promise<FsDiff | null>>());
+  const reads = useRef(new Map<string, { work: string; diff: Promise<FsDiff | null> }>());
   useEffect(() => {
     if (!owner || !place || !listed || listed.files.length === 0 || wantedKey === "none") {
       setDiffsLoading(false);
@@ -375,10 +409,13 @@ export function usePanelChanges(
         : wantedKey === "near"
           ? listed.files.filter((file) => near.has(file.path))
           : [listed.files.find((file) => `path:${file.path}` === wantedKey) ?? listed.files[0]];
+    const working = isRunning(now.current.work);
+    const isRead = (file: FsTurnFile) => {
+      const last = done.get(file.path);
+      return last?.version === version(file) && (working || !last.passing);
+    };
     const stale = drawn.flatMap((file) =>
-      file && done.get(file.path) !== version(file) && failed.get(file.path) !== round
-        ? [file.path]
-        : [],
+      file && !isRead(file) && failed.get(file.path) !== round ? [file.path] : [],
     );
     const keyOf = (file: FsTurnFile) =>
       mode === "agent" ? turnDiffKey(machine, place, listed.turn_id, file) : null;
@@ -386,7 +423,7 @@ export function usePanelChanges(
     const lately = stale.flatMap((path) => {
       const file = files.get(path);
       const key = file && keyOf(file);
-      const diff = key ? recallTurnDiff(key) : null;
+      const diff = key ? recallTurnDiff(key)?.diff : null;
       return diff ? [[path, diff] as const] : [];
     });
     // Files that left the list go; every other diff stays until its new one lands.
@@ -410,33 +447,43 @@ export function usePanelChanges(
     let cancelled = false;
     const against = againstFor(mode, place, listed.turn_id);
     setDiffsLoading(true);
+    /** What the agent had done when each read here began. */
+    const began = new Map<string, string>();
     void loadDiffsBounded(
       stale,
       (path) => {
         const file = files.get(path);
         const key = `${scope}\n${path}\n${file ? version(file) : ""}`;
+        const { work: since } = now.current;
+        began.set(path, since);
         const under = reads.current.get(key);
-        if (under) return under;
-        const reading = loadFileDiff(
-          (request) => owner.client.request(request),
-          place,
-          path,
-          against,
-        ).finally(() => reads.current.delete(key));
+        // One that began before the agent's last step may be older than it.
+        if (under?.work === since) return under.diff;
+        const reading = {
+          work: since,
+          diff: loadFileDiff((request) => owner.client.request(request), place, path, against),
+        };
         reads.current.set(key, reading);
-        return reading;
+        const over = () => {
+          if (reads.current.get(key) === reading) reads.current.delete(key);
+        };
+        reading.diff.then(over, over);
+        return reading.diff;
       },
       (path, diff) => {
         const file = files.get(path);
         if (diff && file) {
-          done.set(path, version(file));
+          const since = began.get(path) ?? "";
+          const passing = isRunning(since) || since !== now.current.work;
+          done.set(path, { version: version(file), passing });
           const key = keyOf(file);
-          if (key) rememberTurnDiff(key, diff);
+          if (key) rememberTurnDiff(key, diff, passing);
         } else failed.set(path, round);
         setKept((current) => {
           if (current.scope !== scope) return current;
           // A failed read never takes away a diff that is on screen.
           if (!diff && path in current.diffs) return current;
+          if (sameDiff(current.diffs[path], diff)) return current;
           return { scope, diffs: { ...current.diffs, [path]: diff } };
         });
       },

@@ -41,6 +41,8 @@ vi.mock("@/features/changes/store", () => ({
   loadTurnChanges: vi.fn(async () => ({ turn_id: "turn_b", files: [] })),
   revertFiles: vi.fn(),
   revertFile: vi.fn(),
+  takeChangesTurn: () => null,
+  waitingChangesTurn: () => null,
 }));
 
 describe("usePanelChanges", () => {

@@ -177,23 +177,26 @@ describe("shared relay sockets", () => {
     expect(b.seen.messages).toEqual([{ ...refused, conn_id: "b" }]);
   });
 
-  it.each(["handoff", "silence", "busy", "sleep"])("rechecks a reservation after %s", async (reason) => {
-    const pool = new RelaySocketPool();
-    const first = await use(pool, "a");
-    socketAt(0).accept();
-    const reserved = await pool.join("b", mint);
-    if (reason === "handoff") relayLink.networkChanged();
-    if (reason === "silence") first.channel.distrust();
-    if (reason === "busy") socketAt(0).bufferedAmount = 128 * 1024;
-    if (reason === "sleep") await vi.advanceTimersByTimeAsync(6_000);
-    const retry = vi.fn();
-    reserved.onopen = vi.fn();
-    reserved.start(retry);
-    await flush();
-    expect(retry).toHaveBeenCalledTimes(1);
-    expect(reserved.onopen).not.toHaveBeenCalled();
-    expect(reserved.readyState).toBe(WebSocket.CLOSED);
-  });
+  it.each(["handoff", "silence", "busy", "sleep"])(
+    "rechecks a reservation after %s",
+    async (reason) => {
+      const pool = new RelaySocketPool();
+      const first = await use(pool, "a");
+      socketAt(0).accept();
+      const reserved = await pool.join("b", mint);
+      if (reason === "handoff") relayLink.networkChanged();
+      if (reason === "silence") first.channel.distrust();
+      if (reason === "busy") socketAt(0).bufferedAmount = 128 * 1024;
+      if (reason === "sleep") await vi.advanceTimersByTimeAsync(6_000);
+      const retry = vi.fn();
+      reserved.onopen = vi.fn();
+      reserved.start(retry);
+      await flush();
+      expect(retry).toHaveBeenCalledTimes(1);
+      expect(reserved.onopen).not.toHaveBeenCalled();
+      expect(reserved.readyState).toBe(WebSocket.CLOSED);
+    },
+  );
 
   it("accounts for a sibling upload ahead of a ping even after the OS takes it", async () => {
     const pool = new RelaySocketPool();

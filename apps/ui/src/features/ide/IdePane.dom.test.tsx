@@ -701,6 +701,49 @@ describe("the focus after a file is opened from the panel", () => {
     expect(mock.editor?.takesFocus?.("b.ts")).toBe(false);
   });
 
+  it("goes to the editor from a search match too, but not on a touch screen", async () => {
+    const plain = window.matchMedia;
+    await mount();
+    await waitFor(() => expect(mock.editor?.path).toBe("a.ts"));
+    const openMatch = async (path: string) => {
+      fireEvent.keyDown(window, { key: "F", ctrlKey: true, shiftKey: true });
+      const field = await screen.findByRole("textbox", { name: "Find in workspace" });
+      mock.requests.length = 0;
+      fireEvent.change(field, { target: { value: "word" } });
+      fireEvent.keyDown(field, { key: "Enter" });
+      await waitFor(() => expect(mock.requests.some((r) => r.type === "fs_search")).toBe(true));
+      for (let tick = 0; tick < 5; tick += 1) await settle();
+      const results = [{ path, line_number: 3, column: 1, preview: `a word in ${path}` }];
+      act(() => {
+        for (const listener of mock.events) {
+          listener({
+            event: {
+              type: "fs_search_batch",
+              search_id: "search-1",
+              results,
+              done: true,
+              truncated: false,
+            },
+          });
+        }
+      });
+      fireEvent.click(await screen.findByText(`a word in ${path}`));
+      await waitFor(() => expect(mock.editor).toMatchObject({ path, revealLine: 3 }));
+    };
+    await openMatch("b.ts");
+    expect(mock.editor?.takesFocus?.("b.ts")).toBe(true);
+    try {
+      window.matchMedia = ((query: string) => ({
+        ...plain(query),
+        matches: query === "(pointer: coarse)",
+      })) as typeof window.matchMedia;
+      await openMatch("a.ts");
+      expect(mock.editor?.takesFocus?.("a.ts")).toBe(false);
+    } finally {
+      window.matchMedia = plain;
+    }
+  });
+
   it("is left alone when the person moved on while the file loaded", async () => {
     await mount();
     await waitFor(() => expect(mock.editor?.path).toBe("a.ts"));

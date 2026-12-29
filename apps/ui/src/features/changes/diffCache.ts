@@ -10,13 +10,16 @@ import type { ChangesThread } from "./store";
  * diff knew them. The daemon compares with the file as it is when it reads, so
  * after a later edit an entry can hold newer lines than its key says. It is
  * something to show, never a base for Revert, and the Changes tab reads its
- * files again behind it. A diff against HEAD has no such key and is not kept.
+ * files again behind it. One read while an agent worked is marked `passing`:
+ * whoever shows it reads again. A diff against HEAD has no such key and is not kept.
  */
 const ENTRIES_MAX = 60;
 /** Characters of both sides together, over all entries. */
 const CHARS_MAX = 4_000_000;
 
-const entries = new Map<string, FsDiff>();
+type Kept = { diff: FsDiff; passing: boolean };
+
+const entries = new Map<string, Kept>();
 let chars = 0;
 
 function size(diff: FsDiff): number {
@@ -41,30 +44,32 @@ export function turnDiffKey(
   ]);
 }
 
-export function rememberTurnDiff(key: string, diff: FsDiff): void {
+export function rememberTurnDiff(key: string, diff: FsDiff, passing: boolean): void {
   const before = entries.get(key);
+  // Read with nothing changing, it is the better witness of what the key names.
+  if (before && !before.passing && passing) return;
   if (before) {
     entries.delete(key);
-    chars -= size(before);
+    chars -= size(before.diff);
   }
   // One huge file would push out everything else.
   if (size(diff) > CHARS_MAX / 4) return;
-  entries.set(key, diff);
+  entries.set(key, { diff, passing });
   chars += size(diff);
   for (const [oldest, old] of entries) {
     if (entries.size <= ENTRIES_MAX && chars <= CHARS_MAX) break;
     entries.delete(oldest);
-    chars -= size(old);
+    chars -= size(old.diff);
   }
 }
 
-export function recallTurnDiff(key: string): FsDiff | null {
-  const diff = entries.get(key);
-  if (!diff) return null;
+export function recallTurnDiff(key: string): Kept | null {
+  const kept = entries.get(key);
+  if (!kept) return null;
   // Used again: the last to go.
   entries.delete(key);
-  entries.set(key, diff);
-  return diff;
+  entries.set(key, kept);
+  return kept;
 }
 
 /** Forgets every diff; tests share this module. */
