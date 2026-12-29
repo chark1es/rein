@@ -5476,6 +5476,48 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_shared_thread_or_account_waits_for_the_earlier_delivery() {
+        for (second, account) in [("same", "acct_2"), ("other", "acct_1")] {
+            let (service, source, sink) = service().await;
+            watched(&service, &sink, &thread("same")).await;
+            let other = thread(second);
+            sink.add(&other);
+            service
+                .link_known(&other, account, &repo(), 8)
+                .await
+                .unwrap();
+            service.watch(&other, &repo(), 8).await.unwrap();
+            source.reset_calls();
+            source.set(|state| {
+                state.checks = checks(
+                    "sha-1",
+                    vec![check(
+                        "build",
+                        ForgeCheckStatus::Failure,
+                        Some(true),
+                        Some(3),
+                    )],
+                );
+            });
+            let (started, release) = sink.gate_next_wake();
+            let poll = tokio::spawn(async move { service.poll_once().await });
+            tokio::time::timeout(Duration::from_secs(5), started)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                source.get_pr_calls(),
+                1,
+                "still delivering the preceding key"
+            );
+            release.send(()).unwrap();
+            poll.await.unwrap();
+            assert_eq!(source.get_pr_calls(), 2);
+            assert_eq!(sink.wakes().len(), 2);
+        }
+    }
+
+    #[tokio::test]
     async fn one_stalled_account_does_not_delay_an_independent_wake() {
         let (service, source, sink) = service().await;
         watched(&service, &sink, &thread("first")).await;
