@@ -4527,19 +4527,27 @@ impl Connection {
         limits: ReplayLimits,
     ) -> Result<ResponseBody, ProtoError> {
         let manager = &self.state.manager;
+        // Queue behind a replay on this connection before reserving a
+        // reader. Never wait for either while excluding appends.
+        let gate = if since_seq.is_some() {
+            Some(self.replay_gate.write().await)
+        } else {
+            None
+        };
+        let journal_error = |error: crate::journal::JournalError| {
+            crate::threads::ManagerError::Internal(error.to_string()).into_proto()
+        };
+        let read = manager
+            .subscription_journal()
+            .reserve_head()
+            .await
+            .map_err(journal_error)?;
+        let guard = manager.lock_append().await;
+        let head = read.await.map_err(journal_error)?;
         let Some(since) = since_seq else {
-            // The append lock is held until the connection is live: an event
-            // appended after the head is read cannot land before `ready` and
-            // be skipped. This arm reads one row, so the hold is short.
-            let guard = manager.lock_append().await;
-            let head = manager.journal_head().await;
-            let replay_through = match head {
-                Ok(head) => head,
-                Err(error) => {
-                    drop(guard);
-                    return Err(error.into_proto());
-                }
-            };
+            // Keep the lane until live so an append cannot fall between
+            // the head and ready. The reader is already free.
+            let replay_through = head;
             #[cfg(test)]
             if let Some(pause) = &limits.pause {
                 pause.head_fixed.notify_one();
@@ -4556,14 +4564,7 @@ impl Connection {
             });
         };
 
-        // Taken before the head: a live event above it cannot be forwarded
-        // until the replay below it is queued.
-        let gate = self.replay_gate.write().await;
-        let head = {
-            let _append = manager.lock_append().await;
-            manager.journal_head().await
-        };
-        let head = head.map_err(crate::threads::ManagerError::into_proto)?;
+        drop(guard);
         #[cfg(test)]
         if let Some(pause) = &limits.pause {
             pause.head_fixed.notify_one();
@@ -9098,6 +9099,41 @@ mod tests {
             panic!("the connection closed before frame {seq}");
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn waiting_subscriptions_leave_the_append_lane_free() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            readers.push(
+                state
+                    .manager
+                    .subscription_journal()
+                    .reserve_head()
+                    .await
+                    .unwrap(),
+            );
+        }
+        let (live, _live_rx) = replay_connection(&state, 256);
+        let (replay, _replay_rx) = replay_connection(&state, 256);
+        let mut live = std::pin::pin!(live.subscribe(None, true));
+        let mut replay = std::pin::pin!(replay.subscribe(Some(0), true));
+        assert!(futures::poll!(&mut live).is_pending());
+        assert!(futures::poll!(&mut replay).is_pending());
+        let seq = within(
+            "append with every reader busy",
+            state
+                .manager
+                .append_wire_only(&thread_id, filler(&thread_id, 1, 8)),
+        )
+        .await
+        .unwrap();
+        drop(readers);
+        // The query starts after reservation, not when subscribe was called.
+        for answer in [live.await.unwrap(), replay.await.unwrap()] {
+            assert!(boundary(&answer).0 >= seq);
+        }
     }
 
     #[tokio::test]

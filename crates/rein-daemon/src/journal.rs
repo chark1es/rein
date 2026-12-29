@@ -1677,6 +1677,14 @@ pub trait Journal: Send + Sync {
     /// subscribe replay and live events.
     async fn head(&self) -> Result<u64, JournalError>;
 
+    /// Reserve a reader before taking the append lane. Poll the returned
+    /// future only under the lane so the query sees all preceding commits.
+    async fn reserve_head(
+        &self,
+    ) -> Result<futures::future::BoxFuture<'_, Result<u64, JournalError>>, JournalError> {
+        Ok(self.head())
+    }
+
     /// How many projected events lie in `(after, through]`, and their stored
     /// size in bytes, counting at most `max_events + 1` of them.
     ///
@@ -3902,6 +3910,13 @@ fn stored_event_json(event: &Event) -> Result<String, serde_json::Error> {
     }
 }
 
+async fn read_head(reader: &mut sqlx::SqliteConnection) -> Result<u64, JournalError> {
+    let head: Option<i64> = sqlx::query_scalar("SELECT MAX(seq) FROM daemon_wire_events")
+        .fetch_one(reader)
+        .await?;
+    Ok(head.unwrap_or(0) as u64)
+}
+
 /// Inserts wire events on any connection and returns their global sequences.
 async fn append_wire_on(
     conn: &mut sqlx::SqliteConnection,
@@ -4938,10 +4953,20 @@ impl Journal for SqliteJournal {
     }
 
     async fn head(&self) -> Result<u64, JournalError> {
-        let head: Option<i64> = sqlx::query_scalar("SELECT MAX(seq) FROM daemon_wire_events")
-            .fetch_one(&self.reader)
-            .await?;
-        Ok(head.unwrap_or(0) as u64)
+        let mut reader = self.reader.acquire().await?;
+        read_head(&mut reader).await
+    }
+
+    async fn reserve_head(
+        &self,
+    ) -> Result<futures::future::BoxFuture<'_, Result<u64, JournalError>>, JournalError> {
+        // In-memory tests share the writer's sole connection. Never take
+        // that connection before the lane, which would invert lock order.
+        if self.reader.options().get_max_connections() == 1 {
+            return Ok(self.head());
+        }
+        let mut reader = self.reader.acquire().await?;
+        Ok(Box::pin(async move { read_head(&mut reader).await }))
     }
 
     async fn global_gap(

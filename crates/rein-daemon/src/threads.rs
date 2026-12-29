@@ -10212,6 +10212,10 @@ impl ThreadManager {
         }
     }
 
+    pub(crate) fn subscription_journal(&self) -> &dyn Journal {
+        self.inner.journal.as_ref()
+    }
+
     /// The journal head, for the subscribe answer's replay boundary.
     ///
     /// The caller must hold [`ThreadManager::lock_append`] so no event can be
