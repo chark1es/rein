@@ -57,9 +57,9 @@ prints (a banner, a terminal title) and options such as `set -e` don't get in th
 the last answer in `login-env` in its data folder, readable by you only. When the shell is the
 same, rein starts with that answer and refreshes it in the background (up to 20 seconds).
 Without one it waits up to about five seconds, then retries a slow shell in the background.
-AppImage mount paths are left out of the saved answer. If the refresh changes what the daemon
-would get and the daemon is ready and idle (no turn, install or open terminal), it starts again
-once with the new environment. Otherwise the next start uses it. A launchd
+AppImage mount paths are left out of the saved answer. Once the daemon is ready, rein compares
+what it started with to the refreshed answer. If they differ and the daemon is idle (no turn,
+install or open terminal), it starts again once. Otherwise the next start uses the new answer. A launchd
 service (`reind service install`) reads the shell at start too, and waits for the second try. Set
 `REIN_NO_SHELL_ENV=1` to turn it off.
 

@@ -138,6 +138,8 @@ struct LoginEnv {
     started: AtomicBool,
     /// Finished with the first answer and updated when the refresh arrives.
     vars: rein_shell_env::Pending,
+    /// One chance to apply a refresh, after the sidecar answers.
+    refresh: Mutex<Option<Vec<(String, String)>>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -294,9 +296,10 @@ impl LoginEnv {
                 );
                 if let Some(late) = late {
                     // Every later start uses it, whatever happens now.
-                    this.vars.finish(late.vars);
+                    this.vars.finish(late.vars.clone());
                     if late.changed {
-                        restart_with_login_env(&app);
+                        *lock(&this.refresh) = Some(late.vars);
+                        check_login_env(&app, false);
                     }
                 }
             });
@@ -306,49 +309,95 @@ impl LoginEnv {
         }
     }
 
-    /// The variables, waiting up to `bound` for the shell to answer.
+    /// Give the shell up to `bound` to answer before entering the gate.
     /// Synchronous: call it off the async workers.
-    fn wait(&self, bound: Duration) -> Vec<(String, String)> {
-        self.vars.wait(bound).unwrap_or_else(|| {
+    fn wait(&self, bound: Duration) {
+        if self.vars.wait(bound).is_none() {
             diagnostics::info(
                 "the login shell is still answering; this reind start goes without it",
             );
-            Vec::new()
-        })
+        }
     }
 }
 
-/// Starts this shell's own daemon again with the environment the login shell
-/// gave late, seconds after the launch: agents would otherwise miss their
-/// tools until the app restarts. Only while it answers and runs nothing, an
-/// open terminal included; otherwise its next start has the environment.
-/// Synchronous.
-fn restart_with_login_env(app: &AppHandle) {
+/// What this child actually inherited. The shell may have finished refreshing
+/// between the launch taking its copy and the child being registered.
+struct SidecarEnv {
+    received: Vec<(String, String)>,
+    ready: bool,
+}
+
+impl SidecarEnv {
+    fn needs_restart(&mut self, login: &LoginEnv, answered: bool) -> bool {
+        self.ready |= answered;
+        self.ready
+            && lock(&login.refresh)
+                .take()
+                .is_some_and(|fresh| fresh != self.received)
+    }
+}
+
+/// Either the answer or readiness may come first. The second claims the
+/// comparison, even when several callers are waiting for the same child.
+fn check_login_env(app: &AppHandle, answered: bool) {
     let state = app.state::<DaemonState>();
-    let started = lock(&state.sidecar)
-        .as_ref()
-        .is_some_and(|sidecar| !sidecar.has_exited());
-    if !started || !app.state::<Quitting>().may_spawn_sidecar() {
-        return;
-    }
-    let idle = matches!(
-        probe_health(state.port(), TAKEOVER_HEALTH_TIMEOUT),
-        HealthProbe::Healthy(health) if health.is_idle()
-    );
-    if !idle {
-        diagnostics::info(
-            "reind is busy or still starting; its next start has the login shell's environment",
-        );
-        return;
-    }
-    diagnostics::info("starting reind again with the login shell's environment");
-    let deadline = Instant::now() + shutdown::QUIT_STOP_BUDGET;
-    state.stop_registered(deadline, &|| state.port_answers());
-    state.allow_respawn();
+    let exited = {
+        let mut child = lock(&state.sidecar);
+        let Some(child) = child.as_mut() else {
+            return;
+        };
+        if !child.env.needs_restart(&state.login_env, answered) {
+            return;
+        }
+        Arc::clone(&child.exited)
+    };
     let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        ensure_local(&app).await;
-    });
+    tauri::async_runtime::spawn_blocking(move || restart_with_login_env(&app, &exited));
+}
+
+/// Only restart the child we checked, and only while idle, including terminals.
+/// A busy daemon gets the new environment on its next start.
+fn restart_with_login_env(app: &AppHandle, exited: &Arc<AtomicBool>) {
+    let state = app.state::<DaemonState>();
+    let quitting = app.state::<Quitting>();
+    // Recheck the process under the launch gate. Another start may already
+    // have replaced it while the worker was being scheduled.
+    let stopped = state.spawn_gate.spawn_if_allowed(
+        &quitting,
+        || {
+            let same = lock(&state.sidecar)
+                .as_ref()
+                .is_some_and(|child| Arc::ptr_eq(&child.exited, exited) && !child.has_exited());
+            if !same {
+                return false;
+            }
+            let port = state.port();
+            if !matches!(
+                probe_health(port, TAKEOVER_HEALTH_TIMEOUT),
+                HealthProbe::Healthy(health) if health.is_idle()
+            ) {
+                diagnostics::info(
+                    "reind is busy or unavailable; its next start has the login shell's environment",
+                );
+                return false;
+            }
+            if !quitting.may_spawn_sidecar() || state.port() != port {
+                return false;
+            }
+            diagnostics::info("starting reind again with the login shell's environment");
+            let deadline = Instant::now() + shutdown::QUIT_STOP_BUDGET;
+            state.stop_registered(deadline, &|| state.port_answers());
+            state.allow_respawn();
+            true
+        },
+        |stopped, settle| stopped && settle == Settle::Keep,
+    );
+    if stopped == Some(true) {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            ensure_local(&app).await;
+        });
+    }
 }
 
 /// The local daemon's state, as the view's `rein://daemon-state` event and
@@ -366,6 +415,7 @@ pub struct DaemonStatePayload {
 
 /// The daemon process this shell spawned.
 struct Sidecar {
+    env: SidecarEnv,
     child: Option<CommandChild>,
     /// Signalled directly on Unix; Windows goes through the job and handle.
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -908,14 +958,18 @@ async fn ensure_local(app: &AppHandle) -> bool {
 async fn ensure_local_inline(app: &AppHandle) -> Option<ExitMark> {
     let daemon = app.state::<DaemonState>();
     let restarting = &daemon.restarting;
+    let ready = |mark| {
+        check_login_env(app, true);
+        Some(mark)
+    };
     let mut mark = restarting.mark();
     if take_over_leftovers(app).await {
-        return Some(mark);
+        return ready(mark);
     }
     loop {
         mark = restarting.mark();
         if own_daemon_answers(app).await {
-            return Some(mark);
+            return ready(mark);
         }
         let launch = launch_local(app).await?;
         if launch == Launch::Skipped {
@@ -938,7 +992,7 @@ async fn ensure_local_inline(app: &AppHandle) -> Option<ExitMark> {
         }
         mark = restarting.mark();
         match wait_for_start(app, launch).await {
-            Start::Healthy => return Some(mark),
+            Start::Healthy => return ready(mark),
             Start::TimedOut => return None,
             Start::Exited => {
                 let next = lock(&app.state::<DaemonState>().spawn_attempts).inline_retry_at();
@@ -1353,7 +1407,7 @@ async fn launch_local(app: &AppHandle) -> Option<Launch> {
         // Before the gate, so a stop never waits behind a slow login shell;
         // the start below reads the result without waiting (ADR-220).
         state.login_env.start(&handle);
-        let login_env = state.login_env.wait(LOGIN_ENV_WAIT);
+        state.login_env.wait(LOGIN_ENV_WAIT);
         let quitting = handle.state::<Quitting>();
         lifecycle::launch_if_due(
             &state.spawn_gate,
@@ -1364,7 +1418,11 @@ async fn launch_local(app: &AppHandle) -> Option<Launch> {
                     .as_ref()
                     .is_some_and(|sidecar| !sidecar.has_exited())
             },
-            || spawn_local(&handle, login_env),
+            // A refresh may have arrived while this caller waited at the gate.
+            || {
+                let vars = state.login_env.vars.wait(Duration::ZERO).unwrap_or_default();
+                spawn_local(&handle, vars)
+            },
             |spawned, settle| settle_local(&state, spawned, settle),
         )
     })
@@ -1501,7 +1559,7 @@ fn spawn_local(app: &AppHandle, login_env: Vec<(String, String)>) -> Result<Side
                     shell
                         .command(crate::legacy::LEGACY_DAEMON_BINARY)
                         .args(&args.list)
-                        .envs(login_env)
+                        .envs(login_env.clone())
                         .env(control_key, control_value)
                         .set_process_group(true)
                         .spawn()
@@ -1523,6 +1581,10 @@ fn spawn_local(app: &AppHandle, login_env: Vec<(String, String)>) -> Result<Side
     let pid = child.pid();
     tauri::async_runtime::spawn(drain(app.clone(), receiver, exited.clone()));
     Ok(Sidecar {
+        env: SidecarEnv {
+            received: login_env,
+            ready: false,
+        },
         child: Some(child),
         pid,
         exited,
@@ -2016,6 +2078,37 @@ mod tests {
             late,
             asked.into_inner(),
         )
+    }
+
+    #[test]
+    fn a_refresh_racing_launch_is_checked_once_against_the_environment_actually_used() {
+        let old = vec![("GH_CONFIG_DIR".into(), "/old".into())];
+        let fresh = vec![("GH_CONFIG_DIR".into(), "/new".into())];
+        let login = LoginEnv::default();
+        for refresh_first in [false, true] {
+            let mut child = SidecarEnv {
+                received: old.clone(),
+                ready: false,
+            };
+            if refresh_first {
+                *lock(&login.refresh) = Some(fresh.clone());
+            }
+            assert!(!child.needs_restart(&login, !refresh_first));
+            if !refresh_first {
+                *lock(&login.refresh) = Some(fresh.clone());
+            }
+            assert!(child.needs_restart(&login, refresh_first));
+            assert!(!child.needs_restart(&login, true));
+        }
+
+        // The refresh beat the launch itself. No second start is needed.
+        *lock(&login.refresh) = Some(fresh.clone());
+        let mut child = SidecarEnv {
+            received: fresh,
+            ready: false,
+        };
+        assert!(!child.needs_restart(&login, true));
+        assert!(lock(&login.refresh).is_none());
     }
 
     #[test]
