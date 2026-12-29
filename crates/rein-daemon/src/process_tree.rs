@@ -403,6 +403,10 @@ impl ChildTree {
         if self.reaped || self.child.is_none() {
             return;
         }
+        // If a leader already exited, its status can still establish that
+        // a write landed. Take it after the last group signal, even when a
+        // descendant already spent the whole cleanup budget.
+        let exited = self.exited().unwrap_or(false);
         #[cfg(unix)]
         let group = libc::pid_t::try_from(self.child().id())
             .ok()
@@ -433,6 +437,9 @@ impl ChildTree {
             job.terminate();
         }
         let _ = self.child().kill();
+        if exited && matches!(self.try_wait(), Ok(Some(_))) {
+            return;
+        }
         while Instant::now() < deadline {
             match self.try_wait() {
                 Ok(Some(_)) => return,
@@ -657,9 +664,9 @@ pub(crate) enum RunError {
     /// Its [`Cancel`] was set; the tree was ended (or never started).
     Cancelled,
     /// The child exited with this status, but a process it started (a hook's
-    /// `watcher &`) still held its output open once the output wait was over.
-    /// The status is real: a commit that exited 0 did commit. The holder is
-    /// left running, as a terminal would leave it.
+    /// `watcher &`) still held a pipe open once the output wait was over.
+    /// The status is real: a commit that exited 0 did commit. Output holders
+    /// may keep running. A blocked input writer requires ending the tree.
     OutputHeld(std::process::ExitStatus),
 }
 
@@ -857,6 +864,8 @@ fn run_tree(
                 tree.kill_until(output_deadline);
                 return Err(if cancelled() {
                     RunError::Cancelled
+                } else if let Ok(Some(status)) = tree.try_wait() {
+                    RunError::OutputHeld(status)
                 } else {
                     RunError::TimedOut
                 });
@@ -1267,10 +1276,10 @@ mod tests {
         let result = run_bounded(
             Command::new("sh").args(["-c", "exec 3<&0; sleep 20 <&3 >/dev/null 2>&1 & exit 0"]),
             Some(&vec![1; 4 * 1024 * 1024]),
-            Duration::from_millis(50),
+            Duration::from_secs(1),
             Command::spawn,
         );
-        assert!(matches!(result, Err(RunError::TimedOut)));
+        assert!(matches!(result, Err(RunError::OutputHeld(status)) if status.success()));
         assert!(start.elapsed() < Duration::from_secs(5));
 
         let registry = Box::leak(Box::new(Registry::new()));
