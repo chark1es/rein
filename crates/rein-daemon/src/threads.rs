@@ -1298,6 +1298,7 @@ struct Inner {
     /// event (the Labs switch above), so the tick re-checks quiet threads at
     /// once instead of on its slow lane (ADR-124).
     quiet_epoch: AtomicU64,
+    tick_set: std::sync::Mutex<TickSet>,
     /// Ticks since the manager opened; every [`QUIET_RECHECK_TICKS`]th one
     /// re-checks quiet threads too.
     ticks: AtomicU64,
@@ -1947,6 +1948,15 @@ enum ThreadSettingsChange {
 }
 
 type ThreadHandle = Arc<record_lock::ThreadCell>;
+
+/// Only a tick holding the record lock may put a thread to sleep. An append
+/// puts it back before releasing that same lock. A full pass repairs missed
+/// changes, including changes made outside the journal.
+#[derive(Default)]
+struct TickSet {
+    epoch: Option<u64>,
+    active: std::collections::BTreeSet<ThreadId>,
+}
 
 /// A thread's record lock, held by [`ThreadManager::hold_thread_record`].
 pub struct ThreadRecordHold {
@@ -8026,6 +8036,7 @@ impl ThreadManager {
             restore_reservations: std::sync::Mutex::new(Vec::new()),
             file_rewind: Arc::new(AtomicBool::new(false)),
             quiet_epoch: AtomicU64::new(0),
+            tick_set: Default::default(),
             ticks: AtomicU64::new(0),
             closing: tokio::sync::watch::channel(false).0,
             gathering: Arc::default(),
@@ -21653,6 +21664,7 @@ impl Inner {
     }
 
     fn broadcast(&self, thread_id: &ThreadId, wire: &[Event], seqs: &[u64]) {
+        self.tick_set().active.insert(thread_id.clone());
         // Clients drop any row at or below the last one they saw, so a row
         // published after a later one is lost to them: every publish holds
         // `emit_lock` from its append to here.
@@ -29639,13 +29651,9 @@ impl Inner {
     }
 
     /// Emits at most one `UsageTick` per second for each running turn.
-    async fn emit_usage_ticks(&self) {
+    async fn emit_usage_ticks(&self, handles: &[ThreadHandle]) {
         let Some(meter) = self.meter.get().cloned() else {
             return;
-        };
-        let handles: Vec<ThreadHandle> = {
-            let threads = self.threads.lock().await;
-            threads.values().cloned().collect()
         };
         let now = self.now();
         let prices = meter.prices();
@@ -30642,6 +30650,41 @@ impl Inner {
         }
     }
 
+    fn tick_set(&self) -> std::sync::MutexGuard<'_, TickSet> {
+        self.tick_set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Include every ancestor, even a settled one. A working grandchild
+    /// can keep a parent working through an otherwise quiet child.
+    async fn tick_handles(&self, full: bool, epoch: u64) -> Vec<ThreadHandle> {
+        let threads = self.threads.lock().await;
+        let mut set = self.tick_set();
+        if full || set.epoch != Some(epoch) {
+            set.active = threads.keys().cloned().map(ThreadId::new).collect();
+            set.epoch = Some(epoch);
+            return threads.values().cloned().collect();
+        }
+        let parents = self
+            .family_parents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ids = set.active.clone();
+        for id in &set.active {
+            let mut child = id;
+            while let Some(parent) = parents.get(child) {
+                if !ids.insert(parent.clone()) {
+                    break;
+                }
+                child = parent;
+            }
+        }
+        ids.iter()
+            .filter_map(|id| threads.get(id.as_str()).cloned())
+            .collect()
+    }
+
     /// Runs the auto-settle sweep every [`SETTLEMENT_SWEEP_INTERVAL`] of the
     /// manager's clock, or at once when something asked for it.
     async fn sweep_settlement_if_due(self: &Arc<Self>) {
@@ -30685,23 +30728,19 @@ impl Inner {
     /// sweep.
     async fn sweep_settlement(self: &Arc<Self>) {
         let mut refresh: Vec<(ThreadId, bool)> = Vec::new();
-        let handles: Vec<(String, ThreadHandle)> = {
-            let threads = self.threads.lock().await;
-            threads
-                .iter()
-                .map(|(id, handle)| (id.clone(), handle.clone()))
-                .collect()
-        };
+        let handles = self
+            .tick_handles(false, self.quiet_epoch.load(Ordering::SeqCst))
+            .await;
         // One record lock at a time: first learn which threads are settled
         // and who their parents are, so a child is judged without holding its
         // parent's lock, and after its parent in the same sweep.
         let mut settled_ids: HashSet<String> = HashSet::new();
         let mut ordered: Vec<(ThreadId, Option<ThreadId>, ThreadHandle)> =
             Vec::with_capacity(handles.len());
-        for (id, handle) in &handles {
-            let record = handle.lock().await;
+        for handle in &handles {
+            let record = handle.read().await;
             if record.state.is_settled() {
-                settled_ids.insert(id.clone());
+                settled_ids.insert(record.meta.thread_id.as_str().to_owned());
             }
             ordered.push((
                 record.meta.thread_id.clone(),
@@ -30734,7 +30773,7 @@ impl Inner {
             depth
         };
         ordered.sort_by_cached_key(|(id, _, _)| depth(id.as_str()));
-        let known: HashSet<&str> = handles.iter().map(|(id, _)| id.as_str()).collect();
+        let known: HashSet<&str> = ordered.iter().map(|(id, _, _)| id.as_str()).collect();
         for (thread_id, parent, handle) in &ordered {
             if self.closed.load(Ordering::Relaxed) {
                 return;
@@ -31232,10 +31271,6 @@ impl Inner {
             // rewrite every thread's summary on every tick.
             self.resync_meter_state().await;
         }
-        let handles: Vec<ThreadHandle> = {
-            let threads = self.threads.lock().await;
-            threads.values().cloned().collect()
-        };
         let mut settled: Vec<ThreadId> = Vec::new();
         // Settling fires the settle hooks where the `settled` event is
         // written. The first tick after a start also tells them about every
@@ -31244,12 +31279,20 @@ impl Inner {
         let after_restart = self
             .settle_hooks_after_restart
             .swap(false, Ordering::Relaxed);
-        self.count_working_children(&handles).await;
-        self.reap_idle_sessions(&handles).await;
-        // Quiet threads are re-checked on every QUIET_RECHECK_TICKS-th tick
-        // only; the first tick checks everything.
         let slow_lane = self.ticks.fetch_add(1, Ordering::Relaxed) % QUIET_RECHECK_TICKS == 0;
         let epoch = self.quiet_epoch.load(Ordering::SeqCst);
+        let handles = self.tick_handles(after_restart || slow_lane, epoch).await;
+        #[cfg(test)]
+        self.quiet_skips.fetch_add(
+            self.threads
+                .lock()
+                .await
+                .len()
+                .saturating_sub(handles.len()),
+            Ordering::Relaxed,
+        );
+        self.count_working_children(&handles).await;
+        self.reap_idle_sessions(&handles).await;
         // Held goals whose threads stopped waiting with nothing running
         // (ADR-144): each gets its next turn once this pass is done.
         let mut goals_due: Vec<ThreadId> = Vec::new();
@@ -31257,7 +31300,7 @@ impl Inner {
         // (ADR-201), ended once the pass releases every record.
         let mut stalled: Vec<(ThreadId, TurnId)> = Vec::new();
 
-        for handle in handles {
+        for handle in &handles {
             if self.closed.load(Ordering::Relaxed) {
                 self.spawn_held_goal_resumes(goals_due);
                 return;
@@ -31305,6 +31348,13 @@ impl Inner {
                 // that sees it end publishes it.
                 let snooze_pending = record.state.snoozed_until.is_some_and(|until| until > now);
                 record.quiet_since_epoch = (!snooze_pending).then_some(epoch);
+                if record.is_quiet(now, epoch)
+                    && matches!(record.session, SessionSlot::None)
+                    && !record.goal_held
+                    && record.dropped_approvals.is_empty()
+                {
+                    self.tick_set().active.remove(&record.meta.thread_id);
+                }
                 continue;
             }
             record.quiet_since_epoch = None;
@@ -31339,7 +31389,7 @@ impl Inner {
 
         self.sweep_settlement_if_due().await;
         self.compact_journal_if_due().await;
-        self.emit_usage_ticks().await;
+        self.emit_usage_ticks(&handles).await;
         self.fire_due_schedules().await;
     }
 }
@@ -32686,6 +32736,40 @@ mod tests {
                     } if id == item_id
                 )
             })
+    }
+
+    #[tokio::test]
+    async fn ordinary_ticks_and_sweeps_pass_a_locked_settled_thread() {
+        let host = HostId::new("host_test");
+        let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        let id = ThreadId::new("quiet");
+        let now = Utc::now();
+        let meta = ThreadMeta::for_tests(id.clone(), host.clone(), HarnessKind::ClaudeCode, now);
+        journal
+            .append(
+                &meta,
+                &[ThreadEvent::Settled {
+                    settled_at: now,
+                    auto: false,
+                    migrated: false,
+                    at: now,
+                }],
+                &[],
+            )
+            .await
+            .unwrap();
+        let manager = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+        manager.inner.tick().await;
+        let handle = manager.inner.handle(&id).await.unwrap();
+        let held = handle.read().await;
+        manager.inner.request_settlement_sweep();
+        tokio::time::timeout(Duration::from_secs(2), manager.inner.tick())
+            .await
+            .expect("ordinary tick skipped the record");
+        drop(held);
+        manager.unsettle_thread(&id, false, None).await.unwrap();
+        assert!(manager.inner.tick_set().active.contains(&id));
+        manager.shutdown().await;
     }
 
     #[tokio::test]

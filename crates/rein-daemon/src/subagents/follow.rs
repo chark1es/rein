@@ -478,14 +478,22 @@ impl Inner {
     async fn set_reachable(&self, host: &HostId, reachable: bool) {
         let changed: Vec<SubagentView> = {
             let mut records = self.records.lock().await;
-            records
-                .values_mut()
-                .filter(|record| &record.view.host == host)
-                .filter_map(|record| {
+            let ids: Vec<_> = records
+                .iter()
+                .filter(|(_, record)| {
+                    &record.view.host == host
+                        && record
+                            .view
+                            .remote
+                            .as_ref()
+                            .is_some_and(|remote| remote.reachable != reachable)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.iter()
+                .filter_map(|id| {
+                    let record = records.get_mut(id)?;
                     let remote = record.view.remote.as_mut()?;
-                    if remote.reachable == reachable {
-                        return None;
-                    }
                     remote.reachable = reachable;
                     if reachable {
                         remote.last_seen = Some(Utc::now());

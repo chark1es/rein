@@ -28,6 +28,7 @@ mod listing;
 mod machine_load;
 mod moves;
 pub mod provider;
+mod records;
 mod serve;
 mod store;
 pub mod wire;
@@ -259,7 +260,7 @@ struct Inner {
     data_dir: PathBuf,
     store: SubagentStore,
     options: SubagentOptions,
-    records: Mutex<HashMap<String, Record>>,
+    records: records::Book,
     /// Places held by starts whose record does not count yet (ADR-273).
     places: limit::Places,
     /// Serialises record writes. Without it a progress update that read the
@@ -508,7 +509,7 @@ impl SubagentManager {
                 store,
                 options,
                 moves: Default::default(),
-                records: Mutex::new(HashMap::new()),
+                records: Default::default(),
                 places: Default::default(),
                 persist_lock: Mutex::new(()),
                 events,
@@ -949,8 +950,7 @@ impl Inner {
         let mut subagents: Vec<SubagentView> = {
             let records = self.records.lock().await;
             records
-                .values()
-                .filter(|record| &record.view.parent_thread_id == child)
+                .children(child)
                 .map(|record| {
                     let mut view = record.view.clone();
                     view.progress.elapsed_ms = record.elapsed(now).as_millis() as u64;
@@ -983,11 +983,8 @@ impl Inner {
         let holder = {
             let records = self.records.lock().await;
             records
-                .values()
-                .find(|record| {
-                    record.view.remote.is_none()
-                        && record.view.child_thread_id.as_ref() == Some(thread)
-                })
+                .holders(thread)
+                .find(|record| record.view.remote.is_none())
                 .map(|record| {
                     let mut view = record.view.clone();
                     view.progress.elapsed_ms = record.elapsed(Instant::now()).as_millis() as u64;
@@ -1227,9 +1224,9 @@ impl Inner {
     async fn subagent_for_child(&self, child: &ThreadId) -> Option<String> {
         let records = self.records.lock().await;
         records
-            .iter()
-            .find(|(_, record)| record.view.child_thread_id.as_ref() == Some(child))
-            .map(|(id, _)| id.clone())
+            .holders(child)
+            .next()
+            .map(|record| record.view.subagent_id.as_str().to_owned())
     }
 
     async fn spawn(
@@ -1714,10 +1711,7 @@ impl Inner {
         // another computer and no parent link leads there (ADR-157).
         {
             let records = self.records.lock().await;
-            if let Some(record) = records
-                .values()
-                .find(|record| record.view.child_thread_id.as_ref() == Some(thread))
-            {
+            if let Some(record) = records.holders(thread).next() {
                 return record.view.depth;
             }
         }
@@ -1746,10 +1740,9 @@ impl Inner {
             } => {
                 let local = {
                     let records = self.records.lock().await;
-                    records.values().any(|record| {
-                        record.view.remote.is_none()
-                            && record.view.child_thread_id.as_ref() == Some(&thread_id)
-                    })
+                    records
+                        .holders(&thread_id)
+                        .any(|record| record.view.remote.is_none())
                 };
                 if !local {
                     return;
@@ -2012,10 +2005,9 @@ impl Inner {
     async fn work_owed(&self, child: &ThreadId) -> bool {
         let subagents = {
             let records = self.records.lock().await;
-            records.values().any(|record| {
-                &record.view.parent_thread_id == child
-                    && (!record.view.is_terminal() || record.wake_owed)
-            })
+            records
+                .pending()
+                .any(|(_, record)| &record.view.parent_thread_id == child)
         };
         subagents || self.threads.owes_turn(child).await
     }
@@ -2047,7 +2039,7 @@ impl Inner {
         let waiting: Vec<(String, ThreadId)> = {
             let records = self.records.lock().await;
             records
-                .iter()
+                .pending()
                 .filter(|(_, record)| record.waiting && !record.view.is_terminal())
                 .filter_map(|(id, record)| {
                     record
@@ -2222,9 +2214,10 @@ impl Inner {
     async fn tick(&self) {
         let now = Instant::now();
         let snapshot: Vec<(String, Option<ThreadId>)> = {
-            let records = self.records.lock().await;
+            let mut records = self.records.lock().await;
+            records.reconcile_if_due();
             records
-                .iter()
+                .pending()
                 // A child on another computer is metered and held to its
                 // budget there (ADR-157).
                 .filter(|(_, record)| !record.view.is_terminal() && record.view.remote.is_none())
@@ -2327,7 +2320,7 @@ impl Inner {
         let due: Vec<(String, Option<ThreadId>)> = {
             let records = self.records.lock().await;
             records
-                .iter()
+                .pending()
                 .filter(|(_, record)| {
                     !record.view.is_terminal()
                         && !record.waiting
@@ -2396,7 +2389,8 @@ impl Inner {
         let parents: std::collections::BTreeSet<ThreadId> = {
             let records = self.records.lock().await;
             records
-                .values()
+                .pending()
+                .map(|(_, record)| record)
                 .filter(|record| {
                     record.wake_owed && record.view.finished_at.is_none_or(|at| at <= due)
                 })
@@ -2433,10 +2427,15 @@ impl Inner {
         type Owed = (SubagentView, Option<rein_protocol::WorkGrant>, bool);
         let owed: Vec<Owed> = {
             let mut records = self.records.lock().await;
-            let mut owed: Vec<Owed> = records
-                .values_mut()
-                .filter(|record| record.wake_owed && &record.view.parent_thread_id == parent)
-                .map(|record| {
+            let ids: Vec<_> = records
+                .pending()
+                .filter(|(_, record)| record.wake_owed && &record.view.parent_thread_id == parent)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut owed: Vec<Owed> = ids
+                .iter()
+                .map(|id| {
+                    let record = records.get_mut(id).expect("selected under this lock");
                     record.wake_owed = false;
                     (
                         record.view.clone(),
@@ -2509,11 +2508,9 @@ impl Inner {
     /// answer nobody.
     async fn run_is_over(&self, thread: &ThreadId) -> bool {
         let records = self.records.lock().await;
-        records.values().any(|record| {
-            record.view.child_thread_id.as_ref() == Some(thread)
-                && record.view.remote.is_none()
-                && record.view.is_terminal()
-        })
+        records
+            .holders(thread)
+            .any(|record| record.view.remote.is_none() && record.view.is_terminal())
     }
 
     /// Folds a terminal turn into a result and cleans up the workspace.
@@ -3901,6 +3898,30 @@ mod tests {
             view.result.and_then(|result| result.error).as_deref(),
             Some(RESTARTED_NOT_CONTINUED)
         );
+    }
+
+    #[tokio::test]
+    async fn only_unfinished_or_owed_children_stay_on_the_tick() {
+        let book = records::Book::default();
+        {
+            let mut records = book.lock().await;
+            for n in 0..100 {
+                let id = format!("sa_{n}");
+                records.insert(
+                    id.clone(),
+                    test_record(finished(&id, SubagentState::Completed, "", None)),
+                );
+            }
+            records.get_mut("sa_5").unwrap().wake_owed = true;
+            records.get_mut("sa_6").unwrap().view.state = SubagentState::Running;
+        }
+        {
+            let mut records = book.lock().await;
+            assert_eq!(records.pending().count(), 2);
+            records.get_mut("sa_5").unwrap().wake_owed = false;
+            records.remove("sa_6");
+        }
+        assert_eq!(book.lock().await.pending().count(), 0);
     }
 
     pub(super) fn test_record(view: SubagentView) -> Record {
