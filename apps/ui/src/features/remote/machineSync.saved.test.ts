@@ -9,6 +9,7 @@ const app = vi.hoisted(() => ({
   keep: vi.fn(),
   release: vi.fn(),
   connected: ["local"] as string[],
+  front: "local",
   elsewhere: {} as Record<string, { daemonMachineId: string | null }>,
   remote: {
     user: { id: "u_1" } as { id: string } | null,
@@ -19,13 +20,14 @@ const app = vi.hoisted(() => ({
     lastSyncAt: null as number | null,
   },
   removed: new Set<string>(),
+  links: { linkedSupported: false, linkedMachines: [] as unknown[] },
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
   clientFor: () => null,
   connectedMachines: () => app.connected,
   focusMachine: () => true,
-  getState: () => ({ focus: "local", elsewhere: app.elsewhere, daemonMachineId: "desk" }),
+  getState: () => ({ focus: app.front, elsewhere: app.elsewhere, daemonMachineId: "desk" }),
   keepMachine: app.keep,
   onMachineReady: () => () => undefined,
   releaseMachine: app.release,
@@ -49,8 +51,7 @@ vi.mock("./remoteStore", () => ({
   remoteStore: {
     getState: () => ({
       verified: null,
-      linkedSupported: false,
-      linkedMachines: [],
+      ...app.links,
       ...app.remote,
     }),
     subscribe: () => () => undefined,
@@ -102,6 +103,7 @@ function relaunch(): void {
   app.remote.devices = [];
   app.remote.lastSyncAt = null;
   app.connected = ["local"];
+  app.front = "local";
   forgetRemoteDescriptors();
   app.keep.mockClear();
   app.release.mockClear();
@@ -113,6 +115,7 @@ beforeEach(() => {
   app.remote.user = { id: "u_1" };
   app.elsewhere = {};
   app.removed = new Set();
+  app.links = { linkedSupported: false, linkedMachines: [] };
   relaunch();
 });
 
@@ -142,6 +145,20 @@ describe("computers at a launch the account has not answered yet", () => {
     relaunch();
     syncMachines();
     expect(kept()).toEqual(["machine:atlas"]);
+  });
+
+  it("lets the one in front go too once rein-connect no longer links it", () => {
+    readAccount(["atlas"]);
+    relaunch();
+    syncMachines();
+    // The person opened it before the account answered.
+    app.connected = ["machine:atlas", "local"];
+    app.front = "machine:atlas";
+    readAccount(["atlas"]);
+    expect(app.release).not.toHaveBeenCalled();
+    app.links = { linkedSupported: true, linkedMachines: [] };
+    readAccount(["atlas"]);
+    expect(app.release.mock.calls).toEqual([["machine:atlas"]]);
   });
 
   it("decides nothing from a machine list read without the account's devices", () => {

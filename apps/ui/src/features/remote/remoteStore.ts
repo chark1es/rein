@@ -3106,7 +3106,12 @@ export async function confirmPairingSas(): Promise<boolean> {
       (approved ? state.sasConfirm === null : state.sasConfirm?.attempt === pending.attempt);
     return ours && state.activeMachineId === pending.active.machineId;
   };
-  const { device, codeChecks } = remoteStore.getState();
+  const { device, codeChecks, machines, linkedMachines } = remoteStore.getState();
+  // The claim linked this device on the relay; the list here is from before it.
+  const linked = machines.find((machine) => machine.id === pending.active.machineId);
+  if (linked && !linkedMachines.some((machine) => machine.id === linked.id)) {
+    patch({ linkedMachines: [...linkedMachines, linked] });
+  }
   // The demo must leave nothing behind that would outlive it (ADR-069).
   if (!mockFixtures && device) {
     addVerified(device.id, pending.active.machineId, pending.active.daemonNoiseKey);

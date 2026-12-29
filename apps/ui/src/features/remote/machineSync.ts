@@ -74,7 +74,7 @@ import {
   wslMachineKey,
 } from "@/lib/store/machines";
 import { readActiveRemote, rememberRemote, remoteDescriptor } from "./active";
-import { machineTrusted, type TrustInput } from "./machineReach";
+import { machineTrusted, type TrustInput, trustWithdrawn } from "./machineReach";
 import { remoteDescriptorFor, remoteStore, remoteUsesFixtures } from "./remoteStore";
 import { onRemovedMachinesChange, removedMachines } from "./removedMachines";
 import { type SavedMachinesOwner, savedMachines, saveMachines } from "./savedMachines";
@@ -115,9 +115,10 @@ export function wantedAccountMachines(input: WantedInput): MachineSummary[] {
 
 /**
  * Whether the computer in front should go: only when the account says so
- * (it left the account, was switched off, or removed here), never because
- * this device has not read its allowlist yet. A computer the person picked
- * was allowed when they picked it.
+ * (it left the account, was switched off, removed here, or its trust was
+ * withdrawn), never because this device has not read its allowlist yet. A
+ * computer the person picked was allowed when they picked it, and one shown
+ * from the last launch when that was read.
  */
 export function frontMachineGone(input: {
   machineId: string;
@@ -127,6 +128,8 @@ export function frontMachineGone(input: {
   removed: ReadonlySet<string>;
   ownMachineId: string | null;
   localConnected: boolean;
+  /** Whether the account's answer takes back the trust in it (`trustWithdrawn`). */
+  distrusted?: (machine: MachineSummary) => boolean;
 }): boolean {
   if (input.removed.has(input.machineId)) return true;
   // The desktop reached its own daemon through the account: the direct
@@ -134,7 +137,7 @@ export function frontMachineGone(input: {
   if (input.localConnected && input.machineId === input.ownMachineId) return true;
   if (!input.signedIn || !input.machinesRead) return false;
   const machine = input.machines.find((candidate) => candidate.id === input.machineId);
-  return !machine || !machineEnabled(machine);
+  return !machine || !machineEnabled(machine) || input.distrusted?.(machine) === true;
 }
 
 const OWN_MACHINE_KEY = "rein.local.machine";
@@ -330,9 +333,7 @@ export function syncMachines(): void {
     remote.lastSyncAt !== null && !(remote.machines.length > 0 && remote.devices?.length === 0);
   const overSsh = sshMachineIds();
   const overWsl = wslMachineIds();
-  const wanted = wantedAccountMachines({
-    signedIn,
-    machines: remote.machines,
+  const trust: TrustInput = {
     deviceId: remote.device?.id ?? null,
     verified: remote.verified,
     link: (machineId) =>
@@ -342,11 +343,16 @@ export function syncMachines(): void {
           ? "linked"
           : "unlinked",
     keyOf: (machineId) => remoteDescriptorFor(machineId)?.daemonNoiseKey ?? null,
+    fixtures,
+  };
+  const wanted = wantedAccountMachines({
+    ...trust,
+    signedIn,
+    machines: remote.machines,
     removed,
     ownMachineId: own,
     overSsh,
     overWsl,
-    fixtures,
   });
   const owner: SavedMachinesOwner | null =
     !fixtures && remote.user && remote.device
@@ -421,6 +427,9 @@ export function syncMachines(): void {
         removed,
         ownMachineId: own,
         localConnected: connectedMachines(getState()).includes(LOCAL_MACHINE),
+        // A code check on its way is what makes the trust.
+        distrusted: (machine) =>
+          remote.sasConfirm?.active.machineId !== machine.id && trustWithdrawn(trust, machine),
       });
       if (gone) releaseMachine(key);
       continue;
