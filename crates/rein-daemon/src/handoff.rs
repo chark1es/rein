@@ -293,9 +293,14 @@ pub(crate) fn select_numbered(
             text.len() + 2 + REQUEST_LEAD.len()
         }
     };
-    let cost = |m: HandoffMessage<'_>| {
+    let cost = |m: HandoffMessage<'_>, left: usize| {
         let text = m.text.trim_end();
-        if native && text.len() <= budget {
+        // Encoding can only add bytes. Reject a losing candidate before
+        // allocating the labelled text and the native JSON item.
+        if text.len() > left {
+            return None;
+        }
+        let size = if native {
             let text = format!("{}{text}", label(m.role));
             rein_harness::codex_history_item(m.role, &text)
                 .to_string()
@@ -303,13 +308,19 @@ pub(crate) fn select_numbered(
                 + 1
         } else {
             label(m.role).len() + text.len() + 2
-        }
+        };
+        (size <= left).then_some(size)
     };
     let mut header = format!("{}\n{HISTORY_GUIDANCE}", kind.header().trim_end());
     let base_cost = header_cost(&header);
     let mut remaining = budget.saturating_sub(base_cost);
     let all_fit = messages.len() <= MAX_HANDOFF_MESSAGES
-        && messages.iter().map(|(_, m)| cost(*m)).sum::<usize>() <= remaining;
+        && messages
+            .iter()
+            .try_fold(remaining, |left, (_, m)| {
+                cost(*m, left).map(|size| left - size)
+            })
+            .is_some();
     let mut selected = std::collections::BTreeSet::new();
     if !all_fit {
         let mut priority = Vec::new();
@@ -317,11 +328,10 @@ pub(crate) fn select_numbered(
             if selected.len() == MAX_HANDOFF_MESSAGES || selected.contains(&index) {
                 return;
             }
-            let size = cost(messages[index].1);
-            if size <= remaining {
+            if let Some(size) = cost(messages[index].1, remaining) {
                 remaining -= size;
                 selected.insert(index);
-                priority.push(index);
+                priority.push((index, size));
             }
         };
         for index in [
@@ -395,9 +405,9 @@ pub(crate) fn select_numbered(
                 header = full;
                 break;
             }
-            if let Some(index) = priority.pop() {
+            if let Some((index, size)) = priority.pop() {
                 selected.remove(&index);
-                remaining += cost(messages[index].1);
+                remaining += size;
             } else {
                 let note = format!("Earlier conversation history (context only) {omission}");
                 if kind != HandoffKind::Recovery && header_cost(&note) > budget {
@@ -497,6 +507,25 @@ mod tests {
         assert!(
             block.contains("last question\n\nActivity:\nlast result\n\nAssistant:\npartial reply")
         );
+    }
+
+    #[test]
+    fn oversized_native_entries_leave_the_same_room_as_larger_omissions() {
+        let build = |size| {
+            let large = "é".repeat(size);
+            let history = [
+                message(MessageRole::User, "first"),
+                message(MessageRole::Assistant, &large),
+                message(MessageRole::Assistant, "last"),
+                message(MessageRole::User, "now"),
+            ];
+            select(HandoffKind::Recovery, &history, 2048, true)
+                .unwrap()
+                .inline()
+        };
+        let inline = build(1000);
+        assert!(inline.contains("first") && inline.contains("last"));
+        assert_eq!(inline, build(100_000));
     }
 
     #[test]

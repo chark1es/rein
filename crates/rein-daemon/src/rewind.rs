@@ -171,6 +171,8 @@ pub(crate) struct LivePrompt {
 /// later prompt C is still live and can be edited.
 pub(crate) fn live_prompts(events: &[WireEvent]) -> Vec<LivePrompt> {
     let mut prompts: Vec<LivePrompt> = Vec::new();
+    let mut cues = HashSet::new();
+    let mut positions = HashMap::new();
     for wire in events {
         match &wire.event {
             Event::ItemCompleted {
@@ -185,9 +187,8 @@ pub(crate) fn live_prompts(events: &[WireEvent]) -> Vec<LivePrompt> {
                 at,
                 ..
             } => {
-                let cue = !prompts
-                    .iter()
-                    .any(|prompt| prompt.turn_id == turn_id.clone());
+                let cue = cues.insert(turn_id.clone());
+                positions.entry(item_id.clone()).or_insert(prompts.len());
                 prompts.push(LivePrompt {
                     item_id: item_id.clone(),
                     turn_id: turn_id.clone(),
@@ -198,11 +199,18 @@ pub(crate) fn live_prompts(events: &[WireEvent]) -> Vec<LivePrompt> {
                 });
             }
             Event::ThreadRewound { before_item_id, .. } => {
-                if let Some(index) = prompts
-                    .iter()
-                    .position(|prompt| &prompt.item_id == before_item_id)
-                {
-                    prompts.truncate(index);
+                if let Some(&index) = positions.get(before_item_id) {
+                    for prompt in prompts.drain(index..) {
+                        if prompt.cue {
+                            cues.remove(&prompt.turn_id);
+                        }
+                        if positions
+                            .get(&prompt.item_id)
+                            .is_some_and(|&at| at >= index)
+                        {
+                            positions.remove(&prompt.item_id);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -218,11 +226,12 @@ pub(crate) fn live_prompts(events: &[WireEvent]) -> Vec<LivePrompt> {
 /// to name a removed turn as removed instead of pretending the thread never had
 /// it.
 pub(crate) fn removed_turn_ids(events: &[WireEvent]) -> Vec<TurnId> {
-    let live: Vec<TurnId> = live_prompts(events)
+    let live: HashSet<TurnId> = live_prompts(events)
         .into_iter()
         .map(|prompt| prompt.turn_id)
         .collect();
     let mut removed: Vec<TurnId> = Vec::new();
+    let mut seen = HashSet::new();
     for wire in events {
         if let Event::ItemCompleted {
             item:
@@ -234,7 +243,7 @@ pub(crate) fn removed_turn_ids(events: &[WireEvent]) -> Vec<TurnId> {
             ..
         } = &wire.event
             && !live.contains(turn_id)
-            && !removed.contains(turn_id)
+            && seen.insert(turn_id)
         {
             removed.push(turn_id.clone());
         }
@@ -249,8 +258,9 @@ pub(crate) fn removed_turn_ids(events: &[WireEvent]) -> Vec<TurnId> {
 /// an older journal with one turn for several queued messages consistent.
 pub(crate) fn removed_turns(prompts: &[LivePrompt], index: usize) -> Vec<TurnId> {
     let mut turns: Vec<TurnId> = Vec::new();
+    let mut seen = HashSet::new();
     for prompt in prompts.iter().skip(index) {
-        if !turns.contains(&prompt.turn_id) {
+        if seen.insert(&prompt.turn_id) {
             turns.push(prompt.turn_id.clone());
         }
     }
@@ -271,6 +281,7 @@ pub(crate) fn removed_turns(prompts: &[LivePrompt], index: usize) -> Vec<TurnId>
 pub(crate) struct TurnCuts {
     /// The turns still part of the thread, oldest first.
     turns: Vec<TurnId>,
+    positions: HashMap<TurnId, usize>,
     /// The turn of each of the person's messages, by item id.
     prompts: HashMap<String, TurnId>,
     removed: HashSet<TurnId>,
@@ -299,8 +310,8 @@ impl TurnCuts {
 
     /// A row names `turn_id`. A late row never brings a removed turn back.
     pub(crate) fn turn(&mut self, turn_id: &TurnId) {
-        // Newest first: a row nearly always belongs to the last turn.
-        if !self.removed.contains(turn_id) && !self.turns.iter().rev().any(|turn| turn == turn_id) {
+        if !self.removed.contains(turn_id) && !self.positions.contains_key(turn_id) {
+            self.positions.insert(turn_id.clone(), self.turns.len());
             self.turns.push(turn_id.clone());
         }
     }
@@ -315,9 +326,12 @@ impl TurnCuts {
         let cut = self
             .prompts
             .get(before_item_id)
-            .and_then(|edited| self.turns.iter().position(|turn| turn == edited));
+            .and_then(|edited| self.positions.get(edited).copied());
         if let Some(cut) = cut {
-            self.removed.extend(self.turns.drain(cut..));
+            for turn in self.turns.drain(cut..) {
+                self.positions.remove(&turn);
+                self.removed.insert(turn);
+            }
         }
     }
 
@@ -1662,6 +1676,26 @@ mod tests {
                 at: chrono::Utc::now(),
             },
         )
+    }
+
+    #[test]
+    fn overlapping_rewinds_ignore_late_completions_and_reuse_drained_slots() {
+        let mut cuts = TurnCuts::default();
+        for wire in [
+            user(1, "a", "one", "first"),
+            user(2, "b", "two", "second"),
+            rewound(3, "b"),
+            user(4, "late", "two", "late"),
+            user(5, "c", "three", "third"),
+            rewound(6, "late"),
+        ] {
+            cuts.apply(&wire.event);
+        }
+        assert_eq!(cuts.positions.len(), 2);
+        assert_eq!(cuts.positions[&TurnId::new("three")], 1);
+        cuts.rewound("a");
+        assert!(cuts.positions.is_empty());
+        assert_eq!(cuts.into_removed().len(), 3);
     }
 
     #[test]
