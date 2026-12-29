@@ -31,6 +31,7 @@ use std::sync::{Mutex, RwLock};
 use rein_protocol::{HostId, PairScope, PairingConfirmation};
 use rein_transport::keys::{KEY_LEN, read_secret_file, write_secret_file};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// What a registered key is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +323,76 @@ enum ConnectGrant {
     Announced,
 }
 
+/// Preserve the array format older daemons read. Each entry in a replacement
+/// acknowledges the exact sidecar revision already applied to it. No marker,
+/// or disagreement between entries, means the removals still take precedence.
+#[derive(Serialize, Deserialize)]
+struct StoredEntry<T> {
+    #[serde(flatten)]
+    entry: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied_revocations: Option<Uuid>,
+}
+
+#[derive(Debug, Default)]
+struct Revocations {
+    revision: Option<Uuid>,
+    keys: BTreeSet<String>,
+    legacy: bool,
+    unreadable: bool,
+}
+
+impl Revocations {
+    fn load(path: &Path) -> Result<Self, PersistError> {
+        let mut notes = Self::default();
+        let Some(bytes) = read_secret_file(path).map_err(|e| PersistError::new(e.to_string()))?
+        else {
+            return Ok(notes);
+        };
+        for line in String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            if let Some(id) = line.strip_prefix("revision:") {
+                if notes.revision.is_some() {
+                    return Err(PersistError::new("duplicate revocation revision"));
+                }
+                notes.revision = Some(
+                    Uuid::parse_str(id)
+                        .map_err(|_| PersistError::new("invalid revocation revision"))?,
+                );
+                continue;
+            }
+            let key = line
+                .strip_prefix("connect:")
+                .or_else(|| line.strip_prefix("direct:"))
+                .unwrap_or(line);
+            if key.len() != KEY_LEN * 2 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err(PersistError::new("invalid device revocation"));
+            }
+            notes.keys.insert(line.to_ascii_lowercase());
+        }
+        notes.legacy = notes.revision.is_none() && !notes.keys.is_empty();
+        Ok(notes)
+    }
+
+    fn save(&mut self, path: &Path) -> Result<(), PersistError> {
+        // A new revision even for another removal of the very same key.
+        // Legacy readers still see the individual hex lines.
+        let revision = Uuid::now_v7();
+        let mut body = format!("revision:{revision}");
+        for key in &self.keys {
+            body.push('\n');
+            body.push_str(key);
+        }
+        write_secret_file(path, body.as_bytes()).map_err(|e| PersistError::new(e.to_string()))?;
+        self.revision = Some(revision);
+        self.legacy = false;
+        Ok(())
+    }
+}
+
 /// The persisted registry.
 #[derive(Debug, Default)]
 pub struct DeviceRegistry {
@@ -333,6 +404,8 @@ pub struct DeviceRegistry {
     /// A failed removal left memory ahead of disk. Read and written only
     /// under the entries write lock, like the revocation sidecar.
     dirty: AtomicBool,
+    /// Always taken after the entries lock.
+    revocations: Mutex<Revocations>,
     #[cfg(test)]
     writes: std::sync::atomic::AtomicUsize,
     /// Scopes the next direct pairing grants.
@@ -382,9 +455,18 @@ impl DeviceRegistry {
         let path = path.into();
         let mut entries = HashMap::new();
         let mut unread = false;
-        match crate::atomic_file::read_secret_json::<Vec<Entry>>(&path) {
+        let mut applied = None;
+        match crate::atomic_file::read_secret_json::<Vec<StoredEntry<Entry>>>(&path) {
             Ok(list) => {
-                for mut entry in list.into_iter().flatten() {
+                let list = list.unwrap_or_default();
+                applied = list
+                    .first()
+                    .and_then(|first| first.applied_revocations)
+                    .filter(|id| {
+                        list.iter()
+                            .all(|item| item.applied_revocations == Some(*id))
+                    });
+                for StoredEntry { mut entry, .. } in list {
                     entry.verified = entry.provenance == Provenance::Direct;
                     if let Some(key) = entry.key_bytes() {
                         entries.insert(key, entry);
@@ -400,8 +482,23 @@ impl DeviceRegistry {
                 )
             }
         }
+        let mut notes = match Revocations::load(&path.with_file_name("devices.revoked")) {
+            Ok(notes) => notes,
+            Err(error) => {
+                tracing::warn!(%error, "could not read pending revocations; refusing all devices until restart");
+                entries.clear();
+                Revocations {
+                    unreadable: true,
+                    ..Default::default()
+                }
+            }
+        };
+        if applied.is_some() && applied == notes.revision {
+            notes.keys.clear();
+        }
         let registry = Self {
             entries: RwLock::new(entries),
+            revocations: Mutex::new(notes),
             path: Some(path),
             unread: AtomicBool::new(unread),
             dirty: AtomicBool::new(false),
@@ -483,44 +580,43 @@ impl DeviceRegistry {
                 path.display()
             )));
         }
-        let mut list: Vec<&Entry> = entries.values().collect();
-        list.sort_by(|a, b| a.key.cmp(&b.key));
+        let mut notes = self.revocations.lock().unwrap_or_else(|p| p.into_inner());
+        if notes.unreadable {
+            return Err(PersistError::new(
+                "pending revocations could not be read at startup",
+            ));
+        }
+        if notes.legacy {
+            // Version legacy removals before a later pairing can supersede them.
+            notes.save(&path.with_file_name("devices.revoked"))?;
+        }
+        let mut list: Vec<_> = entries
+            .values()
+            .map(|entry| StoredEntry {
+                entry,
+                applied_revocations: notes.revision,
+            })
+            .collect();
+        list.sort_by(|a, b| a.entry.key.cmp(&b.entry.key));
         let body = serde_json::to_vec(&list).map_err(|error| {
             PersistError::new(format!("serialise the device registry: {error}"))
         })?;
         write_secret_file(path, &body)
             .map_err(|error| PersistError::new(format!("write the device registry: {error}")))?;
-        // A later successful write also covers prior removals. Do not let
-        // their sidecar undo a subsequent re-pairing on restart.
-        if self.dirty.swap(false, Ordering::Relaxed)
-            && let Some(sidecar) = self.revocation_path()
-            && let Err(error) = std::fs::remove_file(sidecar)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            self.dirty.store(true, Ordering::Relaxed);
-            tracing::warn!(%error, "could not clear the device revocation sidecar");
+        self.dirty.store(false, Ordering::Relaxed);
+        notes.keys.clear();
+        // The replacement itself acknowledges the removals. If cleanup
+        // fails, retain that acknowledgement on subsequent writes too.
+        if notes.revision.is_some() {
+            match std::fs::remove_file(path.with_file_name("devices.revoked")) {
+                Ok(()) => notes.revision = None,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => notes.revision = None,
+                Err(error) => {
+                    tracing::warn!(%error, "could not clear the device revocation sidecar")
+                }
+            }
         }
         Ok(())
-    }
-
-    /// The sidecar listing keys whose revocation could not be written into the
-    /// registry file. It is tiny, so it is the retry that survives a crash.
-    fn revocation_path(&self) -> Option<PathBuf> {
-        self.path
-            .as_ref()
-            .map(|path| path.with_file_name("devices.revoked"))
-    }
-
-    // Plain hex remains a whole-key revocation. A key paired both ways
-    // can lose just one grant, which must survive a restart independently.
-    fn read_revocations(path: &Path) -> BTreeSet<String> {
-        let Ok(Some(bytes)) = read_secret_file(path) else {
-            return BTreeSet::new();
-        };
-        String::from_utf8_lossy(&bytes)
-            .lines()
-            .map(|line| line.trim().to_ascii_lowercase())
-            .collect()
     }
 
     fn record_removals(
@@ -544,28 +640,31 @@ impl DeviceRegistry {
     }
 
     fn remember_revocations(&self, keys: impl IntoIterator<Item = String>) {
-        let Some(path) = self.revocation_path() else {
+        let Some(path) = &self.path else {
             return;
         };
         let mut keys = keys.into_iter().peekable();
         if keys.peek().is_none() {
             return;
         }
-        let mut revoked = Self::read_revocations(&path);
-        revoked.extend(keys);
-        let body = revoked.into_iter().collect::<Vec<_>>().join("\n");
-        if let Err(error) = write_secret_file(&path, body.as_bytes()) {
+        let mut notes = self.revocations.lock().unwrap_or_else(|p| p.into_inner());
+        if notes.unreadable {
+            return;
+        }
+        notes.keys.extend(keys);
+        if let Err(error) = notes.save(&path.with_file_name("devices.revoked")) {
             tracing::warn!(%error, "could not record a pending device revocation; a restart may re-admit it");
         }
     }
 
-    /// Drops keys a previous run failed to remove from the registry file, then
-    /// rewrites the file and clears the sidecar once that succeeds.
+    /// Apply unacknowledged removals before admitting any device.
     fn apply_pending_revocations(&self) {
-        let Some(path) = self.revocation_path() else {
-            return;
-        };
-        let revoked = Self::read_revocations(&path);
+        let revoked = self
+            .revocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys
+            .clone();
         if revoked.is_empty() {
             return;
         }
@@ -1738,6 +1837,57 @@ mod tests {
         assert!(registry.direct_devices().is_empty());
         registry.reconcile_connect(&[snapshot_entry(2)]).1.unwrap();
         assert!(registry.is_admitted(&key));
+    }
+
+    #[test]
+    fn a_stale_revocation_cannot_undo_a_saved_repairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let sidecar = path.with_file_name("devices.revoked");
+        let key = [7; KEY_LEN];
+        let other = [8; KEY_LEN];
+        let registry = open_registry(&path);
+        registry.insert_direct(key, vec![PairScope::View]).unwrap();
+        registry.fail_persist_once();
+        registry.remove_direct(&key).1.unwrap_err();
+        let stale = std::fs::read(&sidecar).unwrap();
+        registry.insert_direct(key, vec![PairScope::Files]).unwrap();
+        // A crash after registry replacement but before sidecar deletion.
+        std::fs::write(&sidecar, stale).unwrap();
+        let registry = open_registry(&path);
+        assert!(
+            registry
+                .scopes_for_key(&key)
+                .unwrap()
+                .contains(&PairScope::Files)
+        );
+        registry
+            .insert_direct(other, vec![PairScope::View])
+            .unwrap();
+        registry.fail_persist_once();
+        registry.remove_direct(&key).1.unwrap_err();
+        // A fresh removal of the same key supersedes the acknowledgement.
+        let registry = open_registry(&path);
+        assert!(registry.is_admitted(&other));
+        assert!(!registry.is_admitted(&key));
+    }
+
+    #[test]
+    fn legacy_or_unreadable_revocations_never_admit_a_removed_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let sidecar = path.with_file_name("devices.revoked");
+        let key = [8; KEY_LEN];
+        let registry = open_registry(&path);
+        registry.insert_direct(key, vec![PairScope::View]).unwrap();
+        write_secret_file(&sidecar, b"revision:broken").unwrap();
+        let registry = open_registry(&path);
+        assert!(!registry.is_admitted(&key));
+        registry
+            .insert_direct(key, vec![PairScope::View])
+            .unwrap_err();
+        write_secret_file(&sidecar, hex::encode(key).as_bytes()).unwrap();
+        assert!(!open_registry(&path).is_admitted(&key));
     }
 
     #[test]

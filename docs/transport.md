@@ -1023,7 +1023,10 @@ retry and removed access stays revoked. A failed local confirmation stays
 pending and the UI reports the error. The encrypted `devices.revoked` sidecar
 records removals, including which grant was removed from a key paired both
 directly and through Connect. The daemon applies it before admitting anyone
-on restart. The next successful registry write clears it (ADR-303).
+on restart. A registry replacement acknowledges the sidecar revision before
+deleting it. If cleanup fails, the leftover file cannot undo a later pairing.
+If the daemon cannot read the sidecar it refuses device access until the
+problem is fixed and the daemon restarts (ADR-303).
 
 `--direct` skips connect: the CLI writes `<data_dir>/direct-pairing.json`
 (mode `0600`) with a fresh PSK, expiry and address candidates. The running
