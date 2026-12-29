@@ -10,7 +10,8 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { StrictMode } from "react";
+import { StrictMode, useLayoutEffect } from "react";
+import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RECONNECT_GRACE_MS, resetPendingSends } from "@/features/attachments/pendingSends";
 import { threadTrayKey } from "@/features/attachments/persistence";
@@ -5392,5 +5393,91 @@ describe("Enter and Shift+Enter like T3 Code", () => {
         expect.anything(),
       ),
     );
+  });
+});
+
+/** Looks once a render that changed `of` is over, before effects that wait for the paint. */
+function Seen({ of: shown, look }: { of: string; look: () => void }) {
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `of` is the trigger
+  useLayoutEffect(() => {
+    queueMicrotask(look);
+  }, [shown]);
+  return null;
+}
+
+describe("the box when its thread or its text changes", () => {
+  it("never shows one thread's draft in another, not even for a frame", async () => {
+    writeThreadDraft(HOST, THREAD, "words of the first");
+    writeThreadDraft(HOST, "thread_other", "words of the other");
+    flushDrafts();
+    const container = document.body.appendChild(document.createElement("div"));
+    const box = () => container.querySelector("textarea")?.value;
+    /** What the person would see in each thread's first frame. */
+    const seen: Array<string | undefined> = [];
+    const pane = (threadId: string) => (
+      <>
+        <WorkspaceFilesContext.Provider value={fileLister}>
+          <Composer summary={{ ...summary, thread_id: threadId }} />
+        </WorkspaceFilesContext.Provider>
+        <Seen of={threadId} look={() => seen.push(box())} />
+      </>
+    );
+    const root = createRoot(container);
+    act(() => root.render(pane(THREAD)));
+    expect(box()).toBe("words of the first");
+    // Outside `act`, which would run every effect before anything looks.
+    const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    const inAct = env.IS_REACT_ACT_ENVIRONMENT;
+    env.IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      seen.length = 0;
+      root.render(pane("thread_other"));
+      await vi.waitFor(() => expect(seen).toHaveLength(1));
+      expect(seen).toEqual(["words of the other"]);
+    } finally {
+      env.IS_REACT_ACT_ENVIRONMENT = inAct ?? true;
+      act(() => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("measures nothing on a key press where the browser sizes the box", () => {
+    vi.stubGlobal("CSS", { supports: (property: string) => property === "field-sizing" });
+    const measured = vi
+      .spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get")
+      .mockReturnValue(63);
+    try {
+      renderComposer();
+      measured.mockClear();
+      typeInto(textarea(), "one\ntwo\nthree");
+      fireEvent.input(textarea());
+      expect(measured).not.toHaveBeenCalled();
+      expect(textarea().style.height).toBe("");
+    } finally {
+      vi.unstubAllGlobals();
+      measured.mockRestore();
+    }
+  });
+
+  it("keeps the box's room while it is measured elsewhere, so the thread stays at its end", () => {
+    const rooms: string[] = [];
+    vi.spyOn(HTMLTextAreaElement.prototype, "offsetHeight", "get").mockReturnValue(63);
+    const measured = vi
+      .spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get")
+      .mockImplementation(function (this: HTMLTextAreaElement) {
+        rooms.push(this.style.marginBottom);
+        return 84;
+      });
+    try {
+      renderComposer();
+      rooms.length = 0;
+      fireEvent.input(textarea(), { target: { value: "one\ntwo\nthree\nfour" } });
+      expect(rooms.length).toBeGreaterThan(0);
+      expect(new Set(rooms)).toEqual(new Set(["63px"]));
+      expect(textarea().style.height).toBe("84px");
+      expect(textarea().style.marginBottom).toBe("");
+    } finally {
+      measured.mockRestore();
+    }
   });
 });

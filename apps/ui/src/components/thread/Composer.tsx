@@ -135,6 +135,7 @@ import {
 } from "@/lib/store/appStore";
 import { scopedThreadId } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
+import { sizesItself } from "./AnswerField";
 import { composerMessage } from "./composerMessage";
 import {
   boxMetrics,
@@ -183,16 +184,39 @@ function boxCap(element: HTMLTextAreaElement, phone: boolean): number {
 }
 
 /**
+ * Whether the stylesheet sizes the desktop's box to its text (`field-sizing`),
+ * so a key press measures nothing. A height left by the phone's layout goes.
+ */
+function boxSizesItself(element: HTMLTextAreaElement, phone: boolean): boolean {
+  if (phone || !sizesItself()) return false;
+  if (element.style.height !== "") element.style.height = "";
+  return true;
+}
+
+/**
+ * Sets the box to the height `measure` reads from it at its natural one. The
+ * room it had stays taken meanwhile: a shorter box makes the thread above
+ * taller for a moment, and the browser would scroll it off its end.
+ */
+function resizeBox(element: HTMLTextAreaElement, measure: () => string): void {
+  element.style.marginBottom = `${element.offsetHeight}px`;
+  element.style.height = "auto";
+  element.style.height = measure();
+  element.style.marginBottom = "";
+}
+
+/**
  * Makes the box as tall as its text, up to its cap. Put away while a card over
  * it is answered, or for the terminal (quiet.css), it measures as nothing and
  * keeps the height it had.
  */
 function fitBox(element: HTMLTextAreaElement, phone: boolean): void {
+  if (boxSizesItself(element, phone)) return;
   const before = element.style.height;
-  element.style.height = "auto";
-  const { scrollHeight } = element;
-  element.style.height =
-    scrollHeight === 0 ? before : `${Math.min(scrollHeight, boxCap(element, phone))}px`;
+  resizeBox(element, () => {
+    const { scrollHeight } = element;
+    return scrollHeight === 0 ? before : `${Math.min(scrollHeight, boxCap(element, phone))}px`;
+  });
 }
 
 /** Takes the chips a send carried out of a draft; one added meanwhile stays. */
@@ -497,7 +521,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     dropRoot: rootRef,
   });
 
-  useEffect(() => {
+  // Before paint: the thread left must not show its words in this one.
+  useLayoutEffect(() => {
     shownThread.current = { host: summary.host, threadId: summary.thread_id };
     const entry = readThreadDraftEntry(summary.host, summary.thread_id);
     box.show(entry.text);
@@ -708,11 +733,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     setPhoneExpanded(next);
   };
 
-  const autosize = () => {
-    const element = ref.current;
-    if (!element) return;
-    const before = element.style.height;
-    element.style.height = "auto";
+  /** The height its words ask for, read at its natural one; null when not laid out. */
+  const naturalHeight = (element: HTMLTextAreaElement): string | null => {
     // An empty box showing a suggestion is as tall as the suggestion's words.
     // On a phone an empty box with a plain placeholder is one line, however
     // a browser measures a placeholder that would wrap (it is cut with an
@@ -725,9 +747,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           ? phoneBoxLine(element)
           : element.scrollHeight;
     if (isPhone) layoutPhoneRow(element);
-    // Not laid out, like `fitBox`.
-    element.style.height =
-      element.scrollHeight === 0 ? before : `${Math.min(shown, boxCap(element, isPhone))}px`;
+    return element.scrollHeight === 0 ? null : `${Math.min(shown, boxCap(element, isPhone))}px`;
+  };
+
+  const autosize = () => {
+    const element = ref.current;
+    if (!element || boxSizesItself(element, isPhone)) return;
+    const before = element.style.height;
+    resizeBox(element, () => naturalHeight(element) ?? before);
   };
 
   // On a phone the box's text decides its layout, however the text arrived

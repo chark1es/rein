@@ -3832,6 +3832,15 @@ textarea.q-ask-q-in {
   padding: 0;
   color: var(--fg);
 }
+/* As tall as its words, up to the cap, with nothing measured on a key press.
+   Browsers without `field-sizing` get the height from Composer. */
+@supports (field-sizing: content) {
+  .q-composer:not(.q-draft-comp) .q-comp-in > textarea {
+    field-sizing: content;
+    height: auto;
+    min-height: 1lh;
+  }
+}
 .q-composer textarea::placeholder {
   color: var(--fg-3);
 }
