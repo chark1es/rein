@@ -5410,14 +5410,88 @@ it("writes in the direction of the words in the box", () => {
   expect(textarea().getAttribute("dir")).toBe("auto");
 });
 
-describe("Cmd/Ctrl+Enter in an empty box", () => {
-  it("is left to the shortcut that approves, since focus may be here unasked", () => {
+describe("the approve and deny shortcuts from the composer", () => {
+  const approve = { key: "Enter", code: "Enter", ctrlKey: true };
+  const deny = { key: "Backspace", code: "Backspace", ctrlKey: true };
+
+  /** Whether a key pressed on `target` gets to the page's shortcuts. */
+  function reachesPage(target: Element, chord: typeof approve): boolean {
+    let reached = false;
+    const page = (event: KeyboardEvent) => {
+      reached = !event.defaultPrevented;
+    };
+    window.addEventListener("keydown", page);
+    try {
+      fireEvent.keyDown(target, chord);
+    } finally {
+      window.removeEventListener("keydown", page);
+    }
+    return reached;
+  }
+
+  it("work from a box nothing was written in, since focus may be there unasked", () => {
     renderComposer({ agent_state: "awaiting_approval" });
-    // `fireEvent` is false for a key that was taken.
-    expect(fireEvent.keyDown(textarea(), { key: "Enter", ctrlKey: true })).toBe(true);
-    typeInto(textarea(), "words");
-    expect(fireEvent.keyDown(textarea(), { key: "Enter", ctrlKey: true })).toBe(false);
+    expect(reachesPage(textarea(), approve)).toBe(true);
+    expect(reachesPage(textarea(), deny)).toBe(true);
   });
+
+  it("never answer for someone who is writing, or has just deleted what they wrote", () => {
+    const view = renderComposer({ agent_state: "awaiting_approval" });
+    typeInto(textarea(), "words");
+    expect(reachesPage(textarea(), deny)).toBe(false);
+    typeInto(textarea(), "");
+    expect(reachesPage(textarea(), deny)).toBe(false);
+    expect(reachesPage(textarea(), approve)).toBe(false);
+    // Deleting is still the browser's to do.
+    expect(fireEvent.keyDown(textarea(), deny)).toBe(true);
+    // Another thread's box is another box.
+    view.rerender(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer
+          summary={{ ...summary, thread_id: "thread_other", agent_state: "awaiting_approval" }}
+        />
+      </WorkspaceFilesContext.Provider>,
+    );
+    expect(reachesPage(textarea(), approve)).toBe(true);
+  });
+
+  it("never answer from a box a saved draft was in", () => {
+    writeThreadDraft(HOST, THREAD, "a draft");
+    renderComposer({ agent_state: "awaiting_approval" });
+    typeInto(textarea(), "");
+    expect(reachesPage(textarea(), approve)).toBe(false);
+  });
+
+  it.each(["", "wait for the build"])(
+    "never answer while a queued message (%j) is edited, emptied or closed again",
+    (words) => {
+      const message = {
+        message_id: "qm_one",
+        text: words,
+        attachments: [],
+        queued_at: "2026-01-01T00:00:00.000Z",
+        steerable: true,
+        delivery_unknown: false,
+      };
+      mock.state.queues = {
+        ...mock.state.queues,
+        [THREAD]: { queued: [message], total: 1, revision: 1 },
+      };
+      renderComposer({ agent_state: "awaiting_approval", queued_count: 1 });
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent("rein:edit-queued", { detail: { threadId: THREAD, message } }),
+        );
+      });
+      typeInto(textarea(), "");
+      expect(reachesPage(textarea(), approve)).toBe(false);
+      expect(reachesPage(textarea(), deny)).toBe(false);
+      const cancel = screen.getByRole("button", { name: "Cancel" });
+      expect(reachesPage(cancel, approve)).toBe(false);
+      fireEvent.click(cancel);
+      expect(reachesPage(textarea(), approve)).toBe(false);
+    },
+  );
 });
 
 describe("the box when its thread or its text changes", () => {

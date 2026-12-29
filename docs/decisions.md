@@ -22111,8 +22111,10 @@ header, which the code never did.
   output is then the same by construction. Math blocks are left out: their formulas load separately.
 - **Focus follows a person's own action.** The composer takes it when a press or a key in the last
   1.5 seconds opened the thread, or when a character is typed with focus nowhere, on devices whose
-  main pointer is fine. Everything that uses the keyboard keeps it. `⌘↵` in an empty composer is left
-  to the approval shortcut, since the person may not have put focus there.
+  main pointer is fine. Everything that uses the keyboard keeps it. The approve and deny shortcuts
+  work from a composer nothing was written in, since the person may not have put focus there. Once it
+  has held words or a queued message they stop at the composer until another thread is opened, also
+  when it is empty again: approving a command by mistake costs more than a second key press.
 - **A terminal panel is mounted only for the thread it was opened on.** A hidden panel asks the
   daemon for nothing, so it can never start a shell. Terminals already outlive their panel (ADR-258).
 

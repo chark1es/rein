@@ -482,7 +482,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     onReferencesChange: setReferences,
     attachments,
     enterAlwaysSends: editing !== null,
-    nothingToSend: () => !blocked && !sendable,
+    nothingToSend: () => editing === null && !blocked && !sendable,
     // While a turn runs the other chord is the opposite of queue or steer;
     // with nothing running there is no opposite, so it sends and goes to the
     // next thread (T3's "Send and go to next", ADR-110).

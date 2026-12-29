@@ -238,9 +238,9 @@ export type ComposerEditorOptions = {
   enterAlwaysSends?: boolean;
   onSubmit: (opposite: boolean) => void;
   /**
-   * Whether the box is empty. Cmd/Ctrl+Enter then goes on to the shortcut
-   * that approves the open thread's request: focus may be here without the
-   * person having put it (`autofocus.ts`).
+   * Whether there is nothing here to send or save. Only then, and only in a
+   * box nothing was written in, do the approve and deny shortcuts work from
+   * it: focus may be here without the person having put it (`autofocus.ts`).
    */
   nothingToSend?: () => boolean;
   /**
@@ -409,6 +409,27 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       window.removeEventListener(KEYBOARD_CHANGE_EVENT, later);
     };
   }, [menu, isPhone, inputRef]);
+
+  /**
+   * Whether the box has held words, or a queued message, since its thread was
+   * opened. Emptied again it still counts: whoever deletes the last word with
+   * Cmd/Ctrl+Backspace, or empties an edit, is not answering an approval.
+   */
+  const written = useRef(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another thread is the trigger
+  useLayoutEffect(() => {
+    written.current = false;
+  }, [currentThreadId]);
+  const editingQueued = options.enterAlwaysSends ?? false;
+  useLayoutEffect(() => {
+    if (text !== "" || editingQueued) written.current = true;
+  }, [text, editingQueued]);
+  const untouched = (): boolean =>
+    !written.current &&
+    !latest.current.enterAlwaysSends &&
+    latest.current.box.text === "" &&
+    (inputRef.current?.value ?? "") === "" &&
+    (latest.current.nothingToSend?.() ?? false);
 
   const closeRecall = box.closeRecall;
 
@@ -655,7 +676,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     if (current.onKeyDown?.(event)) return;
     if (event.key === "Enter") {
       const mod = event.metaKey || event.ctrlKey;
-      if (mod && !event.shiftKey && !element.value.trim() && current.nothingToSend?.()) return;
+      if (command === "approval.approve" && untouched()) return;
       if (current.enterAlwaysSends) {
         if (!event.shiftKey) {
           event.preventDefault();
@@ -717,6 +738,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       menu && rows.length > 0 ? `${listId}-option-${activeIndex}` : undefined,
     onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => {
       const next = event.target.value;
+      written.current = true;
       change(next);
       if (!composing.current) syncMenu(next, event.target.selectionStart);
     },
@@ -832,6 +854,17 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   const dropTargetProps = {
     "data-composer-drop": options.menusEnabled ? "" : undefined,
     "data-composer-thread": currentThreadId ?? undefined,
+    /**
+     * The approve and deny shortcuts stop here unless the box is untouched,
+     * whichever of its keys or buttons they were pressed on. The key itself is
+     * left alone, so Cmd/Ctrl+Backspace still deletes a word.
+     */
+    onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
+      const chord = chordFromEvent(event);
+      const command = chord ? matchCommand(chord) : null;
+      if (command !== "approval.approve" && command !== "approval.deny") return;
+      if (!untouched()) event.stopPropagation();
+    },
   };
 
   return {
