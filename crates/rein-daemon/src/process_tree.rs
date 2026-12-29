@@ -680,7 +680,7 @@ pub(crate) fn run_bounded(
     limit: Duration,
     spawn: impl FnMut(&mut Command) -> io::Result<Child>,
 ) -> Result<Finished, RunError> {
-    run_tree(command, input, limit, None, spawn)
+    run_tree(command, input, limit, None, u64::MAX, spawn)
 }
 
 /// [`run_bounded`] for a long local write that runs someone's own code (a
@@ -694,7 +694,23 @@ pub(crate) fn run_cancellable(
     cancel: &Cancel,
     spawn: impl FnMut(&mut Command) -> io::Result<Child>,
 ) -> Result<Finished, RunError> {
-    run_tree(command, input, ceiling, Some(cancel), spawn)
+    run_tree(command, input, ceiling, Some(cancel), u64::MAX, spawn)
+}
+
+/// Like run_bounded, rejecting either pipe past the byte limit.
+pub(crate) fn limited_output(
+    command: &mut Command,
+    limit: Duration,
+    bytes: u64,
+    spawn: impl FnMut(&mut Command) -> io::Result<Child>,
+) -> Result<Finished, RunError> {
+    let output = run_tree(command, None, limit, None, bytes.saturating_add(1), spawn)?;
+    if output.stdout.len() as u64 > bytes || output.stderr.len() as u64 > bytes {
+        return Err(RunError::Wait(io::Error::other(
+            "command output exceeded its limit",
+        )));
+    }
+    Ok(output)
 }
 
 fn run_tree(
@@ -702,6 +718,7 @@ fn run_tree(
     input: Option<&[u8]>,
     limit: Duration,
     cancel: Option<&Cancel>,
+    bytes: u64,
     spawn: impl FnMut(&mut Command) -> io::Result<Child>,
 ) -> Result<Finished, RunError> {
     use std::io::Write as _;
@@ -730,8 +747,14 @@ fn run_tree(
     };
     // Drain both pipes while the child runs: a command whose output fills the
     // pipe buffer would otherwise never exit and look like a timeout.
-    let stdout = child.stdout.take().map(spawn_reader);
-    let stderr = child.stderr.take().map(spawn_reader);
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| spawn_reader(std::io::Read::take(pipe, bytes)));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| spawn_reader(std::io::Read::take(pipe, bytes)));
     let deadline = Instant::now() + limit;
     // The leader is only looked at here, never reaped (Unix): until the
     // output is collected its group id stays reserved, so a cancel that
@@ -1174,6 +1197,15 @@ mod tests {
 
     #[test]
     fn a_bounded_run_answers_or_ends_at_its_deadline() {
+        assert!(
+            limited_output(
+                Command::new("sh").args(["-c", "printf abcdef"]),
+                Duration::from_secs(2),
+                4,
+                Command::spawn
+            )
+            .is_err()
+        );
         let done = run_bounded(
             Command::new("sh").args(["-c", "echo out; echo err >&2; exit 3"]),
             None,

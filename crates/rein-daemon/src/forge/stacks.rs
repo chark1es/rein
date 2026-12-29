@@ -465,10 +465,7 @@ fn first_remote(
     hosts: &rein_forge::ForgeHosts,
     wanted: &ForgeRepoRef,
 ) -> Option<String> {
-    let remote = rein_forge::detect_repos(path, hosts)
-        .ok()?
-        .into_iter()
-        .next()?;
+    let remote = super::detect_repos(path, hosts).ok()?.into_iter().next()?;
     let pushes_to = rein_forge::detect_remote(
         &remote.remote,
         &effective_push_url(path, &remote.remote)?,

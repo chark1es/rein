@@ -1889,7 +1889,7 @@ impl AgentToolsProvider {
                 number: record.number,
             })
             .collect();
-        let remotes = match self.forge.detect_repo(&meta.workspace_path) {
+        let remotes = match self.forge.detect_repo_async(&meta.workspace_path).await {
             Ok(remotes) => remotes,
             // A workspace without a readable repository still has its links.
             Err(_) if !linked.is_empty() => Vec::new(),
