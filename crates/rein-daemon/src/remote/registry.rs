@@ -339,6 +339,7 @@ struct Revocations {
     revision: Option<Uuid>,
     keys: BTreeSet<String>,
     legacy: bool,
+    unsaved: bool,
     unreadable: bool,
 }
 
@@ -389,6 +390,7 @@ impl Revocations {
         write_secret_file(path, body.as_bytes()).map_err(|e| PersistError::new(e.to_string()))?;
         self.revision = Some(revision);
         self.legacy = false;
+        self.unsaved = false;
         Ok(())
     }
 }
@@ -402,7 +404,7 @@ pub struct DeviceRegistry {
     /// damaged. Nothing is saved over it in this run, unless it is gone by then.
     unread: AtomicBool,
     /// A failed removal left memory ahead of disk. Read and written only
-    /// under the entries write lock, like the revocation sidecar.
+    /// under the entries lock, like the revocation sidecar.
     dirty: AtomicBool,
     /// Always taken after the entries lock.
     revocations: Mutex<Revocations>,
@@ -543,12 +545,14 @@ impl DeviceRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let before = guard.clone();
         let result = change(&mut guard);
-        let persisted = self.persist(&guard);
-        if persisted.is_err() {
+        let mut persisted = self.persist(&guard);
+        if let Err(error) = &persisted {
             if rollback {
                 *guard = before;
-            } else {
-                self.record_removals(&before, &guard);
+            } else if let Err(sidecar) = self.record_removals(&before, &guard) {
+                persisted = Err(PersistError::new(format!(
+                    "The removal holds only until rein restarts. Rein will retry saving it within a minute. Registry error: {error}. Revocation file error: {sidecar}"
+                )));
             }
         }
         (result, persisted)
@@ -605,6 +609,7 @@ impl DeviceRegistry {
             .map_err(|error| PersistError::new(format!("write the device registry: {error}")))?;
         self.dirty.store(false, Ordering::Relaxed);
         notes.keys.clear();
+        notes.unsaved = false;
         // The replacement itself acknowledges the removals. If cleanup
         // fails, retain that acknowledgement on subsequent writes too.
         if notes.revision.is_some() {
@@ -623,7 +628,7 @@ impl DeviceRegistry {
         &self,
         before: &HashMap<[u8; KEY_LEN], Entry>,
         after: &HashMap<[u8; KEY_LEN], Entry>,
-    ) {
+    ) -> Result<(), PersistError> {
         self.dirty.store(true, Ordering::Relaxed);
         let removed = before.iter().filter_map(|(key, old)| {
             let prefix = match after.get(key) {
@@ -636,24 +641,49 @@ impl DeviceRegistry {
             };
             Some(format!("{prefix}{}", hex::encode(key)))
         });
-        self.remember_revocations(removed);
+        self.remember_revocations(removed)
     }
 
-    fn remember_revocations(&self, keys: impl IntoIterator<Item = String>) {
+    fn remember_revocations(
+        &self,
+        keys: impl IntoIterator<Item = String>,
+    ) -> Result<(), PersistError> {
         let Some(path) = &self.path else {
-            return;
+            return Ok(());
         };
         let mut keys = keys.into_iter().peekable();
         if keys.peek().is_none() {
-            return;
+            return Ok(());
         }
         let mut notes = self.revocations.lock().unwrap_or_else(|p| p.into_inner());
         if notes.unreadable {
-            return;
+            return Err(PersistError::new(
+                "pending revocations could not be read at startup",
+            ));
         }
         notes.keys.extend(keys);
-        if let Err(error) = notes.save(&path.with_file_name("devices.revoked")) {
-            tracing::warn!(%error, "could not record a pending device revocation; a restart may re-admit it");
+        notes.unsaved = true;
+        notes.save(&path.with_file_name("devices.revoked"))
+    }
+
+    /// Direct pairings can be removed while signed out, with no future
+    /// relay snapshot to retry the write. Save only the current grants.
+    pub(super) fn retry_revocations(&self) {
+        if !self.dirty.load(Ordering::Relaxed) {
+            return;
+        }
+        let entries = self.read();
+        if self.dirty.load(Ordering::Relaxed)
+            && let Err(error) = self.persist(&entries)
+        {
+            tracing::warn!(%error, "device registry retry failed");
+            let mut notes = self.revocations.lock().unwrap_or_else(|p| p.into_inner());
+            if notes.unsaved
+                && let Some(path) = &self.path
+                && let Err(error) = notes.save(&path.with_file_name("devices.revoked"))
+            {
+                tracing::warn!(%error, "pending device removals still only hold until restart");
+            }
         }
     }
 
@@ -1389,7 +1419,9 @@ impl DeviceRegistry {
                 }
                 true
             });
-            self.record_removals(&current, &safe);
+            if let Err(error) = self.record_removals(&current, &safe) {
+                tracing::warn!(%error, "could not save pending device revocations; will retry");
+            }
             next = safe;
         }
         let removed = current
@@ -1560,7 +1592,9 @@ mod tests {
                 .insert_direct(key, vec![PairScope::View])
                 .expect("persist");
         }
-        devices.remember_revocations([hex::encode(revoked)]);
+        devices
+            .remember_revocations([hex::encode(revoked)])
+            .unwrap();
         drop(devices);
         let list = read_secret_file(&path).expect("read").expect("a list");
 
@@ -1599,7 +1633,9 @@ mod tests {
                 .insert_direct(key, vec![PairScope::View])
                 .expect("persist");
         }
-        devices.remember_revocations([hex::encode(revoked)]);
+        devices
+            .remember_revocations([hex::encode(revoked)])
+            .unwrap();
         drop(devices);
         let list = std::fs::read(&path).expect("list");
 
@@ -1837,6 +1873,40 @@ mod tests {
         assert!(registry.direct_devices().is_empty());
         registry.reconcile_connect(&[snapshot_entry(2)]).1.unwrap();
         assert!(registry.is_admitted(&key));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_direct_removal_that_fails_both_writes_warns_and_retries_while_signed_out() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let sidecar = path.with_file_name("devices.revoked");
+        let registry = Arc::new(open_registry(&path));
+        let key = [7; KEY_LEN];
+        registry.insert_direct(key, vec![PairScope::View]).unwrap();
+        registry.fail_persist_once();
+        std::fs::create_dir(&sidecar).unwrap();
+        let (removed, error) = registry.remove_direct(&key);
+        let message = error.unwrap_err().to_string();
+        assert!(removed && !registry.is_admitted(&key));
+        assert!(message.contains("only until rein restarts") && message.contains("retry"));
+        std::fs::remove_dir(&sidecar).unwrap();
+        let options = rein_transport::server::SecureOptions::new(
+            rein_transport::keys::DeviceIdentity::generate().unwrap(),
+        );
+        let task = tokio::spawn(super::super::run_grant_expiry(
+            Arc::new(rein_transport::server::SecureService::new(options)),
+            registry.clone(),
+        ));
+        tokio::time::timeout(super::super::EXPIRY_TICK * 2, async {
+            while registry.dirty.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("retry before the second tick");
+        assert!(!open_registry(&path).is_admitted(&key));
+        task.abort();
     }
 
     #[test]

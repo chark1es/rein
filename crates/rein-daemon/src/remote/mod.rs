@@ -121,6 +121,9 @@ pub async fn run_grant_expiry(
     service: std::sync::Arc<rein_transport::server::SecureService>,
     devices: std::sync::Arc<DeviceRegistry>,
 ) {
+    let mut retry =
+        tokio::time::interval_at(tokio::time::Instant::now() + EXPIRY_TICK, EXPIRY_TICK);
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let wait = devices.next_expiry().map_or(EXPIRY_TICK, |at| {
             (at - devices.now())
@@ -134,6 +137,7 @@ pub async fn run_grant_expiry(
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
             () = devices.expiry_changed().notified() => {}
+            _ = retry.tick() => devices.retry_revocations(),
         }
         expire_account_grants(&service, &devices);
     }

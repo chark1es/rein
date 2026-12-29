@@ -138,7 +138,7 @@ pub(super) async fn handle(
                 ProtoError::new(
                     ProtoErrorCode::Internal,
                     format!("the removal could not be saved: {error}"),
-                    "Free disk space or fix the data directory, then try again. The device stays blocked until the daemon restarts.",
+                    "Free disk space or fix the data directory before restarting. Rein will retry saving the removal.",
                 )
             })?;
             Ok(direct_devices(conn))
