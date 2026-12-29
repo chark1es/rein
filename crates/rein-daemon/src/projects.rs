@@ -253,7 +253,7 @@ impl ProjectService {
                                 "Type a folder name for the clone.",
                             )
                         })?;
-                        derived_folder(&name, "Type a folder name for the clone.")?
+                        derived_folder(&name)?
                     }
                 };
                 let path = parent.join(&folder);
@@ -1029,7 +1029,6 @@ async fn clone_destination(
     reserved: &Path,
     reclaim: &(dyn Fn(&Unfinished) -> bool + Send + Sync),
 ) -> Result<Destination, ProtoError> {
-    const TYPE_ONE: &str = "Open Advanced and type a folder name.";
     let explicit = folder.is_some();
     let name = match folder {
         Some(folder) => folder.to_owned(),
@@ -1040,7 +1039,7 @@ async fn clone_destination(
                     "Type a folder name for the clone.",
                 )
             })?;
-            derived_folder(&name, TYPE_ONE)?
+            derived_folder(&name)?
         }
     };
     let mut candidates = vec![name.clone()];
@@ -1051,7 +1050,7 @@ async fn clone_destination(
         let candidate = if explicit {
             candidate
         } else {
-            derived_folder(&candidate, TYPE_ONE)?
+            derived_folder(&candidate)?
         };
         let path = parent.join(&candidate);
         if same_folder(&path, reserved) {
@@ -1085,11 +1084,7 @@ async fn clone_destination(
     let path = parent.join(&name);
     Err(invalid(
         format!("{} already exists and holds something else", path.display()),
-        if explicit {
-            "Choose another folder name."
-        } else {
-            "Open Advanced and choose another folder name."
-        },
+        "Choose another folder name.",
     ))
 }
 
@@ -1245,11 +1240,11 @@ pub(crate) fn windows_safe(name: &str) -> bool {
 /// A folder name worked out from the URL (not typed), checked like a typed
 /// one. A name no platform can use is refused rather than changed, with a
 /// hint to type one.
-fn derived_folder(name: &str, hint: &str) -> Result<String, ProtoError> {
+fn derived_folder(name: &str) -> Result<String, ProtoError> {
     segment(name).map(str::to_owned).map_err(|_| {
         invalid(
             format!("the repository name “{name}” cannot be used as a folder name"),
-            hint,
+            "Type a folder name for the clone.",
         )
     })
 }

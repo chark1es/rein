@@ -150,8 +150,8 @@ const projectsStore = vi.hoisted(() => ({
   ),
 }));
 
-vi.mock("./store", () => ({
-  shortPath: (path: string) => path,
+vi.mock("./store", async (importOriginal) => ({
+  shortPath: (await importOriginal<typeof import("./store")>()).shortPath,
   useProjects: (selector: (state: { home: string | null }) => unknown) =>
     selector({ home: "/home/me" }),
   getProjectsState: () => ({ home: "/home/me" }),
@@ -536,7 +536,7 @@ describe("AddProjectDialog clone", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Repository" }), {
       target: { value: "torvalds/linux" },
     });
-    expect(screen.getByText("Clones into /home/me/rein/linux.")).toBeDefined();
+    expect(screen.getByText("Clones into ~/rein/linux.")).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: "Clone" }));
 
     await waitFor(() =>
@@ -550,6 +550,78 @@ describe("AddProjectDialog clone", () => {
       ),
     );
     expect(await screen.findByRole("alert")).toBeDefined();
+  });
+
+  it("lets the user rename a managed clone without choosing a different parent", async () => {
+    render(<AddProjectDialog />);
+    fireEvent.click(screen.getByRole("radio", { name: /Clone repository/ }));
+    const repo = screen.getByRole("textbox", { name: "Repository" });
+    const folder = screen.getByRole("textbox", { name: "Folder name" }) as HTMLInputElement;
+    fireEvent.change(repo, { target: { value: "acme/website" } });
+    expect(folder.value).toBe("website");
+    fireEvent.change(folder, { target: { value: "website-acme" } });
+    expect(screen.getByText("Clones into ~/rein/website-acme.")).toBeDefined();
+
+    const advanced = screen.getByRole("button", { name: "Advanced" });
+    fireEvent.click(advanced);
+    expect(await screen.findByText("Clones into /code/website-acme.")).toBeDefined();
+    fireEvent.click(advanced);
+    expect(screen.getByText("Clones into ~/rein/website-acme.")).toBeDefined();
+    fireEvent.keyDown(folder, { key: "Enter" });
+    await waitFor(() =>
+      expect(clones.startClone).toHaveBeenCalledWith(
+        { url: "acme/website", parent: null, folder: "website-acme" },
+        null,
+      ),
+    );
+  });
+
+  it("restores automatic naming when the custom folder is cleared", async () => {
+    render(<AddProjectDialog />);
+    fireEvent.click(screen.getByRole("radio", { name: /Clone repository/ }));
+    const repo = screen.getByRole("textbox", { name: "Repository" });
+    const folder = screen.getByRole("textbox", { name: "Folder name" }) as HTMLInputElement;
+    fireEvent.change(repo, { target: { value: "acme/api" } });
+    fireEvent.change(folder, { target: { value: "api-copy" } });
+    fireEvent.change(folder, { target: { value: "" } });
+    fireEvent.blur(folder);
+    fireEvent.change(repo, { target: { value: "acme/server.git" } });
+    expect(folder.value).toBe("server");
+    fireEvent.click(screen.getByRole("button", { name: "Clone" }));
+    await waitFor(() =>
+      expect(clones.startClone).toHaveBeenCalledWith(
+        { url: "acme/server.git", parent: null, folder: null },
+        null,
+      ),
+    );
+  });
+
+  it("keeps Windows separators in clone and new folder previews under ~", async () => {
+    const settings = cloneState.settings;
+    const home = "C:\\Users\\me";
+    const root = `${home}\\rein`;
+    cloneState.settings = { managed_root: root, default_managed_root: root };
+    projectsStore.browseDirectories.mockResolvedValueOnce({
+      listing: { path: home, home, parent: "C:\\Users", entries: [], git: false },
+    });
+    try {
+      render(<AddProjectDialog />);
+      await screen.findByDisplayValue("~");
+      fireEvent.click(screen.getByRole("radio", { name: /Clone repository/ }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Repository" }), {
+        target: { value: "https://github.com/acme/website" },
+      });
+      expect(screen.getByText("Clones into ~\\rein\\website.")).toBeDefined();
+      fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+      expect(screen.getByText("Clones into ~\\website.")).toBeDefined();
+      fireEvent.click(screen.getByRole("radio", { name: /New folder/ }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Name" }), {
+        target: { value: "website" },
+      });
+      expect(screen.getByText("Creates ~\\website and runs git init.")).toBeDefined();
+    } finally {
+      cloneState.settings = settings;
+    }
   });
 
   it("picks another folder for one clone under Advanced", async () => {
