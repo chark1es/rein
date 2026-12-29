@@ -33,7 +33,7 @@ pub(crate) fn peek(path: &Path) -> Option<Peek> {
     let mut cwd: Option<PathBuf> = None;
     let mut session_id: Option<String> = None;
     let mut has_visible = false;
-    let mut first_prompt: Option<String> = None;
+    let mut titles = Titles::default();
     loop {
         let outcome = records.next::<TranscriptRecord>();
         count += 1;
@@ -63,11 +63,10 @@ pub(crate) fn peek(path: &Path) -> Option<Peek> {
                 .filter(|session| !session.is_empty())
                 .map(str::to_owned);
         }
-        if !has_visible && record.is_visible_message() {
-            has_visible = true;
-        }
-        if first_prompt.is_none() {
-            first_prompt = record.prompt_title();
+        titles.observe(&record);
+        if let Some(turn) = record.turn() {
+            titles.observe_request(&turn);
+            has_visible |= !matches!(turn, Turn::Local(_));
         }
     }
     let cwd = cwd?;
@@ -77,7 +76,7 @@ pub(crate) fn peek(path: &Path) -> Option<Peek> {
         session_id: session_id.or_else(|| file_session(path)),
         named_session,
         has_visible,
-        first_prompt,
+        first_prompt: titles.finish(),
     })
 }
 
@@ -101,6 +100,18 @@ struct TranscriptRecord {
     #[serde(rename = "isCompactSummary")]
     is_compact_summary: Option<bool>,
     message: Option<TranscriptMessage>,
+    attachment: Option<Attachment>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Attachment {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    command_mode: Option<String>,
+    is_meta: Option<bool>,
+    #[serde(default, deserialize_with = "Content::deserialize")]
+    prompt: Option<Content>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -118,29 +129,107 @@ impl TranscriptRecord {
             || self.is_compact_summary == Some(true)
     }
 
-    /// The first line of what the person asked in this record.
-    fn prompt_title(&self) -> Option<String> {
-        if self.is_hidden() || self.kind.as_deref() != Some("user") {
+    /// Both discovery and import see a queued prompt where Claude wrote it,
+    /// even if it never appears as an ordinary user message.
+    fn turn(&self) -> Option<Turn<'_>> {
+        if self.is_hidden() {
             return None;
         }
-        let turn = claude_user_text(self.message.as_ref()?.content.as_ref()?)?;
-        Some(derive_title(&turn.text)).filter(|title| turn.is_prompt && !title.is_empty())
+        let content = match self.kind.as_deref()? {
+            "user" => self.message.as_ref()?.content.as_ref()?,
+            "attachment" => {
+                let attachment = self.attachment.as_ref()?;
+                if attachment.kind.as_deref() != Some("queued_command")
+                    || attachment.command_mode.as_deref() != Some("prompt")
+                    || attachment.is_meta == Some(true)
+                {
+                    return None;
+                }
+                attachment.prompt.as_ref()?
+            }
+            "assistant" => {
+                let message = self.message.as_ref()?;
+                let text = message.content.as_ref()?.visible_text();
+                if text.is_empty() {
+                    return None;
+                }
+                let model = message
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty());
+                return Some(match model {
+                    Some(SYNTHETIC_MODEL) => Turn::Local(text),
+                    _ => Turn::Reply { text, model },
+                });
+            }
+            _ => return None,
+        };
+        claude_user_text(content)
+            .filter(|turn| !turn.text.trim().is_empty())
+            .map(Turn::User)
+    }
+}
+
+enum Turn<'a> {
+    User(UserTurn),
+    Reply {
+        text: String,
+        model: Option<&'a str>,
+    },
+    Local(String),
+}
+
+#[derive(Default)]
+struct Titles {
+    custom: Option<String>,
+    ai: Option<String>,
+    request: Option<String>,
+}
+
+impl Titles {
+    fn observe(&mut self, record: &TranscriptRecord) {
+        if let Some(value) = record.ai_title.as_deref().map(str::trim)
+            && !value.is_empty()
+        {
+            self.ai = title_is_visible(value).then(|| value.to_owned());
+        }
+        // Claude flushes the AI title after a rename. An empty rename clears it.
+        if let Some(value) = record.custom_title.as_deref().map(str::trim) {
+            self.custom = title_is_visible(value).then(|| value.to_owned());
+        }
     }
 
-    /// Whether this record carries a visible message, used to tell a real
-    /// conversation from a session that only wrote setup metadata.
-    fn is_visible_message(&self) -> bool {
-        if self.is_hidden() {
-            return false;
+    fn observe_request(&mut self, turn: &Turn<'_>) {
+        if self.request.is_none()
+            && let Turn::User(user) = turn
+            && user.is_prompt
+        {
+            let title = request_title(&user.text);
+            self.request = (!title.is_empty()).then_some(title);
         }
-        if !matches!(self.kind.as_deref(), Some("user" | "assistant")) {
-            return false;
-        }
-        self.message
-            .as_ref()
-            .and_then(|message| message.content.as_ref())
-            .is_some_and(|content| !content.visible_text().is_empty())
     }
+
+    fn finish(self) -> Option<String> {
+        self.custom.or(self.ai).or(self.request)
+    }
+}
+
+/// Only for naming. The message itself keeps every byte of context.
+fn request_title(mut text: &str) -> String {
+    const BLOCKS: &[(&str, &str)] = &[
+        ("<system-reminder>", "</system-reminder>"),
+        ("<ide_opened_file>", "</ide_opened_file>"),
+        ("<ide_selection>", "</ide_selection>"),
+    ];
+    while let Some(rest) = BLOCKS.iter().find_map(|(open, close)| {
+        let body = text.trim_start().strip_prefix(open)?;
+        let (_, rest) = body.split_once(close)?;
+        Some(rest)
+    }) {
+        text = rest;
+    }
+    derive_title(text)
 }
 
 /// Parses one conversation, streaming its records one at a time.
@@ -154,8 +243,7 @@ pub(crate) fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
     // a fallback for one that records no id.
     let mut session_id: Option<String> = None;
     let mut model: Option<String> = None;
-    let mut custom_title: Option<Option<String>> = None;
-    let mut ai_title: Option<String> = None;
+    let mut titles = Titles::default();
     let mut last_seen: Option<DateTime<Utc>> = None;
     let mut history = History::new();
     let mut has_model_reply = false;
@@ -193,58 +281,33 @@ pub(crate) fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
         {
             session_id = Some(value.to_owned());
         }
-        if let Some(value) = record.ai_title.as_deref() {
-            let value = value.trim();
-            if !value.is_empty() {
-                ai_title = Some(value.to_owned()).filter(|title| title_is_visible(title));
-            }
-        }
-        if let Some(value) = record.custom_title.as_deref() {
-            let value = value.trim();
-            // Claude flushes the AI title after a rename; an empty rename clears
-            // the custom title.
-            custom_title = Some(if value.is_empty() || !title_is_visible(value) {
-                None
-            } else {
-                Some(value.to_owned())
-            });
-        }
+        titles.observe(&record);
         if let Some(at) = parse_time(record.timestamp.as_deref()) {
             last_seen = Some(last_seen.map_or(at, |seen| seen.max(at)));
         }
-        if record.is_hidden() {
-            continue;
-        }
-        let kind = record.kind.as_deref().unwrap_or_default();
-        if kind != "user" && kind != "assistant" {
-            continue;
-        }
-        let Some(message) = record.message else {
+        let Some(turn) = record.turn() else {
             continue;
         };
-        let Some(content) = message.content else {
-            continue;
-        };
-        let text = content.visible_text();
-        if text.is_empty() {
-            continue;
-        }
+        titles.observe_request(&turn);
         let at = parse_time(record.timestamp.as_deref()).unwrap_or(fallback);
-        let (role, text) = if kind == "user" {
-            let Some(turn) = claude_user_text(&content) else {
-                continue;
-            };
-            if turn.is_prompt {
-                has_real_prompt = true;
+        let (role, text) = match turn {
+            Turn::User(user) => {
+                has_real_prompt |= user.is_prompt;
+                (MessageRole::User, user.text)
             }
-            (MessageRole::User, turn.text)
-        } else {
-            let recorded = message.model.as_deref().map(str::trim).unwrap_or_default();
-            if !recorded.is_empty() && recorded != SYNTHETIC_MODEL {
-                model = Some(recorded.to_owned());
+            Turn::Reply {
+                text,
+                model: recorded,
+            } => {
+                if let Some(recorded) = recorded {
+                    model = Some(recorded.to_owned());
+                }
                 has_model_reply = true;
+                (MessageRole::Assistant, text)
             }
-            (MessageRole::Assistant, text)
+            // Preserve local errors without attributing them to a model or
+            // including them in a later handoff.
+            Turn::Local(text) => (MessageRole::System, text),
         };
         history.push(KeptMessage { role, text, at });
     }
@@ -258,12 +321,8 @@ pub(crate) fn parse(path: &Path) -> Result<ParsedConversation, SkipReason> {
         return Err(SkipReason::OnlyCommands);
     }
     let first_message_at = history.first_at();
-    let first_user = history.first_text();
-    let title = custom_title
-        .flatten()
-        .or(ai_title)
-        .or_else(|| first_user.as_deref().map(derive_title))
-        .filter(|title| !title.trim().is_empty())
+    let title = titles
+        .finish()
         .unwrap_or_else(|| "Imported thread".to_owned());
     let gaps = history.gaps();
     let messages = history.finish()?;
@@ -481,6 +540,106 @@ mod tests {
             value["message"]["model"] = json!(model);
         }
         value
+    }
+
+    #[test]
+    fn queued_prompts_keep_their_place_and_can_start_a_conversation() {
+        let queued = |prompt: serde_json::Value| {
+            json!({
+                "type": "attachment", "cwd": "/home/user/code/api",
+                "timestamp": "2026-11-20T10:00:02Z",
+                "attachment": {"type":"queued_command", "commandMode":"prompt", "prompt": prompt}
+            })
+        };
+        let follow = queued(json!("  and the docs\n"));
+        let (_dir, path) = write_transcript(std::slice::from_ref(&follow));
+        assert!(peek(&path).unwrap().has_visible);
+        assert_eq!(
+            peek(&path).unwrap().first_prompt.as_deref(),
+            Some("and the docs")
+        );
+        let parsed = parse(&path).unwrap();
+        assert_eq!(parsed.title, "and the docs");
+        assert_eq!(
+            parsed.messages[0].at,
+            parse_time(Some("2026-11-20T10:00:02Z")).unwrap()
+        );
+
+        let mut lines = vec![
+            record("user", "Start", None),
+            follow,
+            queued(json!([{"type":"image"}, {"type":"text","text":"Then finish"}])),
+            queued(json!("<task-notification>done</task-notification>")),
+        ];
+        for flag in ["isSidechain", "isMeta", "isCompactSummary"] {
+            let mut hidden = queued(json!("hidden"));
+            hidden[flag] = json!(true);
+            lines.push(hidden);
+        }
+        for (key, value) in [
+            ("isMeta", json!(true)),
+            ("commandMode", json!("bash")),
+            ("type", json!("notification")),
+        ] {
+            let mut hidden = queued(json!("hidden"));
+            hidden["attachment"][key] = value;
+            lines.push(hidden);
+        }
+        lines.push(record("assistant", "done", None));
+        let (_dir, path) = write_transcript(&lines);
+        let parsed = parse(&path).unwrap();
+        let texts: Vec<_> = parsed.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["Start", "  and the docs\n", "Then finish", "done"]);
+    }
+
+    #[test]
+    fn only_the_title_skips_leading_context_and_commands() {
+        let request =
+            " <ide_selection>code</ide_selection>\n<ide_opened_file>lib</ide_opened_file> Fix it\n";
+        let mut lines = vec![
+            record("user", "<command-name>/clear</command-name>", None),
+            record("user", "<system-reminder>info</system-reminder>", None),
+            record("user", request, None),
+        ];
+        for expected in ["Fix it", "Saved", "Automatic"] {
+            let (_dir, path) = write_transcript(&lines);
+            let parsed = parse(&path).unwrap();
+            assert_eq!(parsed.title, expected);
+            assert_eq!(peek(&path).unwrap().first_prompt.as_deref(), Some(expected));
+            assert_eq!(parsed.messages[2].text, request);
+            if expected == "Fix it" {
+                lines.push(json!({"customTitle":"Saved"}));
+                lines.push(json!({"aiTitle":"Automatic"}));
+            } else {
+                lines.push(json!({"customTitle":""}));
+            }
+        }
+        for literal in [
+            "<system-reminder>unfinished",
+            "`<ide_selection>code</ide_selection>`",
+        ] {
+            assert_eq!(request_title(literal), literal);
+        }
+    }
+
+    #[test]
+    fn a_local_error_is_a_notice_even_when_a_retry_succeeds() {
+        let mut lines = vec![
+            record("user", "Help", None),
+            record("assistant", "Invalid API key", Some("<synthetic>")),
+        ];
+        let (_dir, path) = write_transcript(&lines);
+        let parsed = parse(&path).unwrap();
+        assert_eq!(parsed.messages[0].text, "Help");
+        assert_eq!(parsed.messages[1].role, MessageRole::System);
+        assert_eq!(parsed.model, None);
+        lines.push(record("assistant", "No model field", None));
+        lines.push(record("assistant", "done", Some("sonnet")));
+        let (_dir, path) = write_transcript(&lines);
+        let parsed = parse(&path).unwrap();
+        assert_eq!(parsed.messages[2].role, MessageRole::Assistant);
+        assert_eq!(parsed.messages[3].role, MessageRole::Assistant);
+        assert_eq!(parsed.model.as_deref(), Some("sonnet"));
     }
 
     #[test]
