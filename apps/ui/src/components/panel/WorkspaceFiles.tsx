@@ -134,14 +134,20 @@ function parentOf(path: string): string {
  * The read folder whose rows a change at `path` can alter, or null for none:
  * its parent, or for something inside a folder that is new here, the nearest
  * one above. Inside a listed folder nobody opened, there is nothing to alter.
+ * A folder being read (`asked`) counts as read: its answer may be older.
  */
-function folderChanged(path: string, listings: Record<string, FsListing>): string | null {
+function folderChanged(
+  path: string,
+  listings: Record<string, FsListing>,
+  asked: ReadonlySet<string>,
+): string | null {
   let child = path;
   let folder = parentOf(path);
-  while (folder !== "" && !listings[folder]) {
+  while (folder !== "" && !listings[folder] && !asked.has(folder)) {
     child = folder;
     folder = parentOf(folder);
   }
+  if (asked.has(folder)) return folder;
   const listing = listings[folder];
   if (!listing) return null;
   const known = child !== path && listing.entries.some((entry) => entry.path === child);
@@ -399,6 +405,8 @@ function WorkspaceTree({
           path,
         });
         if (started !== generation.current || response.type !== "fs_listing") return;
+        // At once: a change that arrives before the next render must find it.
+        listingsRef.current = { ...listingsRef.current, [path]: response.listing };
         setListings((current) =>
           sameListing(current[path], response.listing)
             ? current
@@ -438,8 +446,9 @@ function WorkspaceTree({
       timer = null;
       reading = true;
       const current = generation.current;
-      const folders = [...changed];
-      changed = new Set();
+      // One still being read waits a round, so its older answer never lands last.
+      const folders = [...changed].filter((folder) => !pending.current.has(folder));
+      for (const folder of folders) changed.delete(folder);
       const refresh = async () => {
         while (current === generation.current && folders.length > 0) {
           const folder = folders.shift();
@@ -484,10 +493,11 @@ function WorkspaceTree({
       }
       const closed = new Set<string>();
       for (const { path } of seen.changes) {
-        const folder = folderChanged(path, listingsRef.current);
+        const folder = folderChanged(path, listingsRef.current, pending.current);
         if (folder === null) continue;
-        if (folder === "" || expandedRef.current[folder]) changed.add(folder);
-        else closed.add(folder);
+        if (folder === "" || expandedRef.current[folder] || pending.current.has(folder)) {
+          changed.add(folder);
+        } else closed.add(folder);
       }
       if (closed.size > 0) forget((path) => closed.has(path));
       if (changed.size > 0 && !timer && !reading) timer = setTimeout(readChanged, TREE_REFRESH_MS);

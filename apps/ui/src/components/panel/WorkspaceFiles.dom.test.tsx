@@ -274,6 +274,28 @@ describe("the Files tree beside a working agent (ADR-294)", () => {
     expect(daemon.listed).toEqual([]);
   });
 
+  it("reads a folder again that changed while its first answer was on its way", async () => {
+    daemon.folders = { services: ["old.ts"] };
+    await show();
+    let answer: () => void = () => undefined;
+    daemon.hold = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    daemon.listed.length = 0;
+    fireEvent.click(screen.getByText("services"));
+    await waitFor(() => expect(daemon.listed).toEqual(["services"]));
+    await changed("services/new.ts");
+    await wait();
+    // Not beside the first: the older answer could land last.
+    expect(daemon.listed).toEqual(["services"]);
+    await act(async () => answer());
+    await screen.findByTitle("services/old.ts");
+    daemon.folders = { services: ["old.ts", "new.ts"] };
+    await screen.findByTitle("services/new.ts");
+    await wait();
+    expect(daemon.listed).toEqual(["services", "services"]);
+  });
+
   it("reads everything open again when changes were lost or missed", async () => {
     daemon.folders = { services: ["old.ts"] };
     await show();
