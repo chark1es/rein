@@ -310,7 +310,15 @@ reset_at: string | null,
 /**
  * Whether the daemon has armed auto-resume.
  */
-auto_resume: boolean, } | { "type": "error", 
+auto_resume: boolean, } | { "type": "system_notice", 
+/**
+ * Thread whose session reported the notice.
+ */
+thread_id: ThreadId, 
+/**
+ * What the harness reported.
+ */
+message: string, } | { "type": "error", 
 /**
  * Thread, when the error belongs to one.
  */

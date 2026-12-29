@@ -121,6 +121,7 @@ describe("savedLogFrom", () => {
                 completed_at: "2026-12-01T00:00:01.000Z",
               },
             },
+            { kind: "system_notice", itemId: "n", message: `check ${key}` },
           ],
         } as StreamTurn,
       ]),
@@ -129,8 +130,9 @@ describe("savedLogFrom", () => {
     const saved = savedLogFrom(withSecrets);
     const json = JSON.stringify(saved?.log);
     expect(json).not.toContain(key);
-    const [message, tool] = saved?.log.turns[0]?.items ?? [];
+    const [message, tool, notice] = saved?.log.turns[0]?.items ?? [];
     expect(message).toMatchObject({ kind: "message", text: "use [redacted] please" });
+    expect(notice).toMatchObject({ kind: "system_notice", message: "check [redacted]" });
     // A shell tool's summary is its command line: only name and status stay.
     expect(tool).toMatchObject({
       kind: "tool",

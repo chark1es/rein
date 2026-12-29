@@ -523,7 +523,9 @@ fn redact_known_text(mut event: Event, values: &[Zeroizing<String>]) -> Event {
         }
     };
     match &mut event {
-        Event::MessageDelta { text: chunk, .. } => text(chunk),
+        Event::MessageDelta { text: chunk, .. } | Event::SystemNotice { message: chunk, .. } => {
+            text(chunk)
+        }
         Event::ItemCompleted { item, .. } => match item {
             Item::Message { text: body, .. } => text(body),
             Item::ToolCall { tool_call, .. } => tool(tool_call),

@@ -213,6 +213,8 @@ function savedItem(item: TurnItem): TurnItem {
           })),
         })),
       };
+    case "system_notice":
+      return { ...item, message: redactSecrets(item.message) };
     case "error":
       return {
         ...item,

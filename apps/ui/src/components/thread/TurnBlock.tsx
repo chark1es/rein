@@ -8,6 +8,7 @@ import {
   CornerDownLeftIcon,
   GitForkIcon,
   GoalIcon,
+  InfoIcon,
   MoreHorizontalIcon,
   PauseIcon,
   PencilLineIcon,
@@ -42,7 +43,7 @@ import type {
   ToolItem,
   TurnItem,
 } from "@/lib/store/projection";
-import { harnessUpdateWait, localizeThreadError } from "@/lib/threadErrors";
+import { harnessUpdateWait, isLegacyHookNotice, localizeThreadError } from "@/lib/threadErrors";
 import { useThreadToolCallMode, visibleTurnItems } from "@/lib/toolCallMode";
 import { stoppedNotice } from "@/lib/turn";
 import { cn } from "@/lib/utils";
@@ -245,6 +246,16 @@ export function LimitItemView({
   );
 }
 
+/** A session diagnostic stays in the transcript after the turn finishes. */
+export function SystemNotice({ message }: { message: string }) {
+  return (
+    <div className="q-system-notice" role="status">
+      <InfoIcon className="q-icon s14" aria-hidden />
+      <span>{message}</span>
+    </div>
+  );
+}
+
 function ErrorItemView({
   message,
   hint,
@@ -410,7 +421,10 @@ const Item = memo(function Item({
       return <NativeSubagentLine item={item} threadId={threadId} />;
     case "plan":
       return <PlanItemView item={item} />;
+    case "system_notice":
+      return <SystemNotice message={item.message} />;
     case "error":
+      if (isLegacyHookNotice(item)) return <SystemNotice message={item.message} />;
       return <ErrorItemView message={item.message} hint={item.hint} retryable={item.retryable} />;
     case "harness_switch":
       return <HarnessSwitchLine item={item} />;

@@ -29,6 +29,7 @@ import {
   splitThreadId,
   stableThreadId,
 } from "@/lib/store/machines";
+import { isLegacyHookNotice } from "@/lib/threadErrors";
 
 import {
   type NotificationChannel,
@@ -487,7 +488,7 @@ export class NotificationRuntime {
       }
       if (envelope.replayed && session?.resumed) envelope = { seq: envelope.seq, event };
     }
-    if (event.type === "error") {
+    if (event.type === "error" && !isLegacyHookNotice(event)) {
       this.memory.rememberError(event.thread_id, event.message, this.now());
     }
     if (event.type === "turn_started") {

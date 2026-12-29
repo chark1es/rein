@@ -117,3 +117,39 @@ describe("a turn waiting for its CLI's update (ADR-227)", () => {
     expect(container.textContent).not.toContain("being updated");
   });
 });
+
+describe("session notices", () => {
+  const message = "A hook didn't answer in time, so it didn't check this action.";
+  const legacy = { type: "error", thread_id: "t1", message, hint: null, retryable: false } as const;
+
+  it("shows a live diagnostic as a status line", () => {
+    const { container } = view(
+      folded([started, { type: "system_notice", thread_id: "t1", message }]),
+    );
+    expect(container.querySelector('.q-system-notice[role="status"]')?.textContent).toBe(message);
+    expect(container.querySelector(".q-banner.err")).toBeNull();
+  });
+
+  it("keeps both new and legacy notices visible after a successful turn", () => {
+    const { container } = view(
+      folded([
+        started,
+        legacy,
+        { type: "system_notice", thread_id: "t1", message: "Another notice." },
+        replied,
+        completed,
+      ]),
+    );
+    const rows = container.querySelectorAll(".q-system-notice");
+    expect(Array.from(rows, (row) => row.textContent)).toEqual([message, "Another notice."]);
+    expect(container.querySelector(".q-banner.err")).toBeNull();
+    expect(container.textContent).toContain("Done.");
+  });
+
+  it("still shows a hook failure with a recovery hint as an error", () => {
+    const { container } = view(
+      folded([started, { ...legacy, hint: "Check the hook configuration." }]),
+    );
+    expect(container.querySelector(".q-banner.err")?.textContent).toContain(message);
+  });
+});

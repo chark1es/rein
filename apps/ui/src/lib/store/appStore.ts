@@ -109,7 +109,7 @@ import {
   planAssignments,
   planMove,
 } from "@/lib/threadDrop";
-import { harnessUpdateWait } from "@/lib/threadErrors";
+import { harnessUpdateWait, isLegacyHookNotice } from "@/lib/threadErrors";
 import {
   beginUndoClaim,
   executeThreadUndo,
@@ -5365,8 +5365,12 @@ export function summaryAfter(summary: ThreadSummary, event: Event): ThreadSummar
     patch.agent_state = "rate_limited";
     patch.needs_attention = !event.auto_resume;
   }
-  // A turn waiting for its CLI's update is no failure to look at (ADR-227).
-  if (event.type === "error" && harnessUpdateWait(event.message) === null) {
+  // Older error rows can also carry a non-blocking notice.
+  if (
+    event.type === "error" &&
+    harnessUpdateWait(event.message) === null &&
+    !isLegacyHookNotice(event)
+  ) {
     patch.needs_attention = true;
   }
   if (event.type === "turn_completed") {

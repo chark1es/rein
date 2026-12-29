@@ -850,6 +850,13 @@ pub enum JournaledItem {
         /// Every step, in the agent's order.
         entries: Vec<rein_protocol::PlanStep>,
     },
+    /// A session notice carried into a fork without turning it into an error.
+    SystemNotice {
+        /// What the harness reported.
+        message: String,
+        /// When it was shown.
+        at: DateTime<Utc>,
+    },
     /// A failure the turn showed as its own row.
     Error {
         /// What happened.
@@ -1189,7 +1196,7 @@ impl TailScan {
                 self.below_must_reach = None;
             }
         }
-        if turn.is_none() && matches!(kind, "usage_limit_hit" | "error") {
+        if turn.is_none() && matches!(kind, "usage_limit_hit" | "system_notice" | "error") {
             self.notice = true;
         }
         if let Some(turn) = turn {
@@ -5432,6 +5439,17 @@ impl Journal for SqliteJournal {
                 // The open turn is the one whose start has no end yet; falling
                 // back to the newest turn only when nothing is open keeps a
                 // queued prompt's turn from taking an earlier turn's row.
+                Event::SystemNotice { message, .. } => {
+                    if let Some(turn) = attach_turn(&mut turns, open_turn) {
+                        turn.push_item(
+                            seq,
+                            JournaledItem::SystemNotice {
+                                message,
+                                at: recorded_at,
+                            },
+                        );
+                    }
+                }
                 Event::Error {
                     message,
                     hint,
@@ -7986,6 +8004,9 @@ mod tests {
     /// with a notice that has no turn to sit in.
     #[test]
     fn a_tail_cut_keeps_a_trailing_notice_with_its_turn() {
+        let mut rows = plain_turns(1, 3);
+        rows.push((16, "system_notice", None, None));
+        assert_eq!(scan(&rows, 1), Some(9), "t2 comes along with its notice");
         let mut rows = plain_turns(1, 3);
         rows.push((16, "usage_limit_hit", None, None));
         assert_eq!(scan(&rows, 1), Some(9), "t2 comes along with its limit");

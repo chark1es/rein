@@ -3491,6 +3491,10 @@ mod tests {
         let mut parser = ClaudeStreamParser::new();
         for (line, shown) in [
             (
+                r#"{"type":"system","subtype":"informational","level":"warning","content":"A hook didn't answer in time, so it didn't check this action."}"#,
+                Some("A hook didn't answer in time, so it didn't check this action."),
+            ),
+            (
                 r#"{"type":"system","subtype":"informational","level":"warning","content":"Prompt dropped by a hook: frozen.","prevent_continuation":true}"#,
                 Some("Prompt dropped by a hook: frozen."),
             ),

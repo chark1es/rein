@@ -210,8 +210,10 @@ fn origin_remote(repo: &Path) -> Result<String, String> {
         .map(str::trim)
         .filter(|r| !r.is_empty())
         .collect();
-    if remotes.is_empty() {
-        return Err("this repository has no remote to start from".to_owned());
+    match remotes.as_slice() {
+        [] => return Err("this repository has no remote to start from".to_owned()),
+        [only] => return Ok((*only).to_owned()),
+        _ => {}
     }
     let tracked = git::current_branch(repo, step_limit())
         .ok()
@@ -232,18 +234,16 @@ fn origin_remote(repo: &Path) -> Result<String, String> {
     if remotes.contains(&"origin") {
         return Ok("origin".to_owned());
     }
-    match remotes.as_slice() {
-        [only] => Ok((*only).to_owned()),
-        _ => Err(format!(
-            "this repository has several remotes ({}) and none is named origin",
-            remotes.join(", ")
-        )),
-    }
+    Err(format!(
+        "this repository has several remotes ({}) and none is named origin",
+        remotes.join(", ")
+    ))
 }
 
-/// The remote's default branch, asked of the remote itself; when it does not
-/// say (some servers do not), the `refs/remotes/<remote>/HEAD` a clone left.
-fn origin_default_branch(repo: &Path, remote: &str) -> Result<String, String> {
+/// The remote's default branch and the tip it advertised in the same reply.
+/// When the server omits the symbolic ref, the clone's default is only a
+/// guess, so fetch that branch even if the advertised HEAD is already here.
+fn origin_default_branch(repo: &Path, remote: &str) -> Result<(String, Option<String>), String> {
     let listed = git::run_network_read(
         repo,
         &["ls-remote", "--symref", "--", remote, "HEAD"],
@@ -265,7 +265,11 @@ fn origin_default_branch(repo: &Path, remote: &str) -> Result<String, String> {
             .map(str::to_owned)
     });
     if let Some(branch) = advertised {
-        return Ok(branch);
+        let tip = listed.lines().find_map(|line| {
+            let (oid, name) = line.split_once(char::is_whitespace)?;
+            (name.trim() == "HEAD").then(|| oid.to_owned())
+        });
+        return Ok((branch, tip));
     }
     let local = git::run_with_timeout(
         repo,
@@ -282,7 +286,9 @@ fn origin_default_branch(repo: &Path, remote: &str) -> Result<String, String> {
             .strip_prefix(&format!("refs/remotes/{remote}/"))
             .map(str::to_owned)
     });
-    local.ok_or_else(|| format!("the remote `{remote}` does not name a default branch"))
+    local
+        .map(|branch| (branch, None))
+        .ok_or_else(|| format!("the remote `{remote}` does not name a default branch"))
 }
 
 /// Fetches the remote's default branch and returns the commit it names now.
@@ -299,8 +305,8 @@ pub fn resolve_origin_base(repo: &Path) -> Result<OriginBase, String> {
 /// its override, ADR-147).
 pub fn resolve_origin_base_on(repo: &Path, branch: Option<&str>) -> Result<OriginBase, String> {
     let remote = origin_remote(repo)?;
-    let branch = match branch {
-        Some(branch) => branch.to_owned(),
+    let (branch, advertised) = match branch {
+        Some(branch) => (branch.to_owned(), None),
         None => origin_default_branch(repo, &remote)?,
     };
     if !is_valid_branch_name(&branch) {
@@ -309,6 +315,29 @@ pub fn resolve_origin_base_on(repo: &Path, branch: Option<&str>) -> Result<Origi
         ));
     }
     let tracking = format!("refs/remotes/{remote}/{branch}");
+    let tracking_commit = || {
+        git::run_with_timeout(
+            repo,
+            [
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{tracking}^{{commit}}"),
+            ],
+            step_limit(),
+        )
+    };
+    // ls-remote already checked freshness. Only skip the second connection
+    // when the exact tracking ref resolves to that commit locally.
+    if let Some(commit) = advertised
+        && tracking_commit().as_ref() == Ok(&commit)
+    {
+        return Ok(OriginBase {
+            remote,
+            branch,
+            commit,
+        });
+    }
     fetch_coalesced(repo, &remote, &branch, || {
         git::run_network_read(
             repo,
@@ -316,6 +345,8 @@ pub fn resolve_origin_base_on(repo: &Path, branch: Option<&str>) -> Result<Origi
                 "fetch",
                 "--quiet",
                 "--no-tags",
+                "--no-recurse-submodules",
+                "--refmap=",
                 "--",
                 &remote,
                 &format!("+refs/heads/{branch}:{tracking}"),
@@ -334,17 +365,8 @@ pub fn resolve_origin_base_on(repo: &Path, branch: Option<&str>) -> Result<Origi
     // Daemon git never starts Git's auto gc (ADR-207), so what fetches add is
     // packed here now and then, in the background.
     git::repack_fetched_objects_when_due(repo);
-    let commit = git::run_with_timeout(
-        repo,
-        [
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{tracking}^{{commit}}"),
-        ],
-        step_limit(),
-    )
-    .map_err(|_| format!("the remote `{remote}` has no commit on `{branch}` yet"))?;
+    let commit = tracking_commit()
+        .map_err(|_| format!("the remote `{remote}` has no commit on `{branch}` yet"))?;
     Ok(OriginBase {
         remote,
         branch,
@@ -1534,8 +1556,6 @@ pub struct WorktreeCreator {
     asked: Arc<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>,
     /// Per-project base branch and submodules (ADR-147).
     project_config: Option<Arc<crate::project_config::ProjectConfigStore>>,
-    /// Branch names a model gave to starts under way (ADR-280).
-    names: branch_naming::Names,
 }
 
 impl WorktreeCreator {
@@ -1548,23 +1568,20 @@ impl WorktreeCreator {
             restoring: Arc::default(),
             asked: Arc::default(),
             project_config: None,
-            names: branch_naming::Names::default(),
         }
     }
 
     /// Asks the model for a branch name before a person's start makes its
     /// checkouts, when their settings hold naming rules (ADR-280). Never
     /// fails: without an answer the name comes from the prompt.
-    pub(crate) async fn prepare_name(
+    pub(crate) async fn suggest_name(
         &self,
         service: &dyn crate::text_generation::TextGeneration,
         request: &WorktreeRequest,
         prompt: &str,
         harness: rein_protocol::HarnessKind,
-    ) {
-        self.names
-            .prepare(&self.settings.get(), service, request, prompt, harness)
-            .await;
+    ) -> Option<String> {
+        branch_naming::suggest(&self.settings.get(), service, request, prompt, harness).await
     }
 
     /// Resolves each project's base branch and submodules from `store`.
@@ -1600,6 +1617,28 @@ impl WorktreeCreator {
         base: WorktreeBase,
         foreign: bool,
     ) -> Result<CreatedWorktree, CreateError> {
+        self.create_with_name(
+            workspace,
+            request,
+            prompt,
+            base,
+            foreign,
+            std::future::ready(None),
+        )
+        .await
+    }
+
+    /// Resolve the base while the optional branch naming model runs. A failed
+    /// fetch returns immediately, dropping the suggestion future with it.
+    pub(crate) async fn create_with_name(
+        &self,
+        workspace: &str,
+        request: &WorktreeRequest,
+        prompt: &str,
+        base: WorktreeBase,
+        foreign: bool,
+        suggestion: impl Future<Output = Option<String>>,
+    ) -> Result<CreatedWorktree, CreateError> {
         if lock(&self.pending.admission).closed {
             return Err(CreateError::Failed(
                 "the daemon is shutting down; no worktree was created".to_owned(),
@@ -1616,13 +1655,13 @@ impl WorktreeCreator {
         let moving = matches!(base, WorktreeBase::Moved(_));
         // Nor is a fork's code run on checkout, by a command or a hook.
         let strangers = foreign || matches!(&base, WorktreeBase::PullRequest(pull) if pull.fork);
-        let suggested_name = self.names.get(&settings, &prompt);
+        let (send_name, receive_name) = tokio::sync::oneshot::channel();
         // Set by a shutdown, or by dropping this future: the checkout and
         // submodule steps then end at once and the create rolls back.
         let running = self.pending.running();
         let cancel = running.cancel.clone();
         // Every probe and `git worktree add` shells out and blocks.
-        let mut created = tokio::task::spawn_blocking(move || {
+        let mut create = tokio::task::spawn_blocking(move || {
             let mut options = match project_config {
                 // A move and a stranger's checkout never run the command, so
                 // an unapproved one does not stop them.
@@ -1637,7 +1676,6 @@ impl WorktreeCreator {
                 Some(store) => ProjectWorktreeOptions::resolve(&store, &workspace)?,
                 None => ProjectWorktreeOptions::default(),
             };
-            options.suggested_name = suggested_name;
             options.foreign = foreign;
             let created = create_blocking_cancellable(
                 &workspace,
@@ -1647,7 +1685,8 @@ impl WorktreeCreator {
                 &data_dir,
                 dirs::home_dir().as_deref(),
                 base,
-                &options,
+                options,
+                Some(receive_name),
                 &cancel,
             )?;
             // Cancelled after the last long step: nobody will adopt this
@@ -1659,8 +1698,14 @@ impl WorktreeCreator {
                 )));
             }
             Ok(created)
-        })
-        .await
+        });
+        let mut created = tokio::select! {
+            result = &mut create => result,
+            name = suggestion => {
+                let _ = send_name.send(name);
+                create.await
+            }
+        }
         .map_err(|error| {
             CreateError::Failed(format!("the worktree setup task failed: {error}"))
         })??;
@@ -1809,7 +1854,8 @@ pub fn create_blocking_with(
         data_dir,
         home,
         base,
-        options,
+        options.clone(),
+        None,
         &crate::process_tree::Cancel::new(),
     )
 }
@@ -1825,7 +1871,8 @@ pub(crate) fn create_blocking_cancellable(
     data_dir: &Path,
     home: Option<&Path>,
     base: WorktreeBase,
-    options: &ProjectWorktreeOptions,
+    mut options: ProjectWorktreeOptions,
+    pending_name: Option<tokio::sync::oneshot::Receiver<Option<String>>>,
     cancel: &crate::process_tree::Cancel,
 ) -> Result<CreatedWorktree, CreateError> {
     let base_branch = options.base_branch.as_deref();
@@ -1895,20 +1942,34 @@ pub(crate) fn create_blocking_cancellable(
         }
         WorktreeBase::Origin => None,
     };
-    let created = create_at(
-        workspace,
-        request,
-        prompt,
-        settings,
-        data_dir,
-        home,
-        origin.as_ref(),
-        options,
-        moving,
-        foreign,
-        cancel,
-    )
-    .map_err(CreateError::Failed);
+    // Only claiming the branch needs its name. The fetch above can proceed
+    // without it. A dropped start must still release any private PR ref.
+    if let Some(name) = pending_name {
+        match name.blocking_recv() {
+            Ok(suggestion) => options.suggested_name = suggestion,
+            Err(_) => cancel.cancel(),
+        }
+    }
+    let created = if cancel.is_cancelled() {
+        Err(CreateError::Failed(
+            "the worktree setup was cancelled".into(),
+        ))
+    } else {
+        create_at(
+            workspace,
+            request,
+            prompt,
+            settings,
+            data_dir,
+            home,
+            origin.as_ref(),
+            &options,
+            moving,
+            foreign,
+            cancel,
+        )
+        .map_err(CreateError::Failed)
+    };
     // The new branch keeps the commit now, or nothing needs it.
     if let Some((repo, kept)) = fetched {
         drop_ref(&repo, &kept);
@@ -5192,7 +5253,8 @@ exec git "$@"
                     &data,
                     None,
                     WorktreeBase::Head,
-                    &ProjectWorktreeOptions::default(),
+                    ProjectWorktreeOptions::default(),
+                    None,
                     &cancel,
                 )
             })
@@ -5396,7 +5458,8 @@ exec git "$@"
                         &data,
                         None,
                         WorktreeBase::Head,
-                        &ProjectWorktreeOptions::default(),
+                        ProjectWorktreeOptions::default(),
+                        None,
                         &cancel,
                     )
                 })
@@ -7710,6 +7773,86 @@ exec git "$@"
         fn rev(dir: &Path, rev: &str) -> String {
             git::run_with_timeout(dir, ["rev-parse", rev], CREATE_TIMEOUT).expect("rev-parse")
         }
+    }
+
+    #[tokio::test]
+    async fn the_origin_fetch_runs_while_the_custom_branch_name_is_pending() {
+        let fixture = Upstream::new();
+        let data = tempfile::tempdir().expect("data");
+        let creator = WorktreeCreator::new(
+            data.path().to_path_buf(),
+            Arc::new(WorktreeSettingsStore::in_memory()),
+        );
+        let tip = Upstream::rev(&fixture.upstream, "HEAD");
+        let suggestion = async {
+            // The naming service cannot answer until the updated tracking
+            // ref is visible. Serial preparation would deadlock here.
+            while Upstream::rev(&fixture.project, "refs/remotes/origin/trunk") != tip {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Some("custom-name".to_owned())
+        };
+        let created = tokio::time::timeout(
+            Duration::from_secs(10),
+            creator.create_with_name(
+                fixture.project.to_str().expect("path"),
+                &WorktreeRequest::Generated(true),
+                "First prompt",
+                WorktreeBase::Origin,
+                false,
+                suggestion,
+            ),
+        )
+        .await
+        .expect("fetch proceeded before the name was ready")
+        .expect("create");
+        assert_eq!(created.branch, "rein/custom-name");
+        assert_eq!(Upstream::rev(&created.path, "HEAD"), tip);
+        created.keep();
+    }
+
+    #[test]
+    fn a_changed_remote_default_wins_over_the_clones_head() {
+        let fixture = Upstream::new();
+        run(&fixture.upstream, &["checkout", "-q", "-b", "new-default"]);
+        let base = resolve_origin_base(&fixture.project).expect("resolve");
+        assert_eq!(base.branch, "new-default");
+        assert_eq!(base.commit, Upstream::rev(&fixture.upstream, "HEAD"));
+        assert_eq!(
+            base.commit,
+            Upstream::rev(&fixture.project, "refs/remotes/origin/new-default")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_current_origin_needs_only_the_remote_head_lookup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Upstream::new();
+        let dir = tempfile::tempdir().expect("wrapper");
+        let wrapper = dir.path().join("git");
+        std::fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+case " $* " in
+    *" ls-remote "*) echo lookup >> "$0.calls";;
+    *" fetch "*) echo fetch >> "$0.calls";;
+esac
+exec git "$@"
+"#,
+        )
+        .expect("wrapper");
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        git::network_unix_tests::with_git(wrapper, || {
+            let fresh = resolve_origin_base(&fixture.project).expect("fetch new tip");
+            let again = resolve_origin_base(&fixture.project).expect("check tip");
+            assert_eq!(fresh, again);
+        });
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("git.calls")).expect("calls"),
+            "lookup\nfetch\nlookup\n"
+        );
     }
 
     #[test]

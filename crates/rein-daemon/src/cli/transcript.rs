@@ -56,6 +56,9 @@ pub(super) enum Body {
     Waiting {
         prompt: String,
     },
+    SystemNotice {
+        message: String,
+    },
     Error {
         message: String,
     },
@@ -248,6 +251,15 @@ impl Transcript {
                 let turn = self.turn(seq, &turn_id);
                 turn.status = Some(status);
                 turn.usage = usage;
+            }
+            Event::SystemNotice { message, .. } => {
+                let turn_id = self.rows.last().and_then(|row| row.turn_id.clone());
+                self.put(
+                    seq,
+                    turn_id,
+                    format!("seq:{seq}"),
+                    Body::SystemNotice { message },
+                );
             }
             Event::Error { message, .. } => {
                 let turn_id = self.rows.last().and_then(|row| row.turn_id.clone());

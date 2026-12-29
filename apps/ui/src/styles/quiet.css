@@ -3961,6 +3961,20 @@ textarea.q-ask-q-in {
 .q-ctx-foot .q-harness-switch > .truncate {
   min-width: 3ch;
 }
+.q-system-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-bottom: 12px;
+  color: var(--fg-2);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+.q-system-notice > .q-icon {
+  margin-top: 2px;
+  color: var(--warn);
+}
 /* A harness switch is a seam in the transcript, not a turn. */
 .q-switch-line {
   display: flex;

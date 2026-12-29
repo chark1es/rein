@@ -21,6 +21,8 @@ pub(super) struct FolderStart {
     /// The checkout asked of each repository; `None` uses folders in place.
     worktree: Option<WorktreeRequest>,
     from_origin: bool,
+    /// The same model suggestion as the primary checkout (ADR-280).
+    pub(super) suggested_name: Option<String>,
 }
 
 /// The folders of a thread that does not exist yet. Dropping it takes back
@@ -109,6 +111,7 @@ impl ThreadManager {
                 plan,
                 worktree: Some(plain),
                 from_origin: request.start_from_origin,
+                suggested_name: None,
             });
         }
         let in_worktree = request
@@ -161,7 +164,14 @@ impl ThreadManager {
                         .worktree_is_foreign(&folder.path, Some(request), start.from_origin)
                         .await;
                     let created = creator
-                        .create_for_thread_from(source, request, prompt, base, foreign)
+                        .create_with_name(
+                            source,
+                            request,
+                            prompt,
+                            base,
+                            foreign,
+                            std::future::ready(start.suggested_name.clone()),
+                        )
                         .await
                         .map_err(|error| match error {
                             CreateError::OriginUnavailable(message) => {

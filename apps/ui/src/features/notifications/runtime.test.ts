@@ -857,6 +857,33 @@ describe("notification runtime wiring", () => {
     expect(h.shown[0]?.body).toBe("Finished: the turn is done.");
   });
 
+  it("keeps the actual failure reason when notices follow it", async () => {
+    vi.useFakeTimers();
+    const h = harness({});
+    h.runtime.start();
+
+    h.emit({
+      type: "error",
+      thread_id: THREAD,
+      message: "The agent disconnected.",
+      hint: null,
+      retryable: true,
+    });
+    h.emit({
+      type: "error",
+      thread_id: THREAD,
+      message: "A hook didn't answer in time, so it didn't check this action.",
+      hint: null,
+      retryable: false,
+    });
+    h.emit({ type: "system_notice", thread_id: THREAD, message: "A session notice." });
+    h.emit(turnCompleted(THREAD, "failed"));
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toHaveLength(1);
+    expect(h.shown[0]?.body).toContain("The agent disconnected.");
+  });
+
   it("still alerts on a failure while the thread is pinned to Working", async () => {
     vi.useFakeTimers();
     const h = harness({});
