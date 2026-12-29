@@ -58,10 +58,21 @@ const modalSurfaceClassName = cn(
   "shadow-modal",
 );
 
+/**
+ * Where a dialog's top edge sits: the command palette's place, or the window's
+ * edge while the keyboard is up. Held there, not centred, a dialog that fills
+ * in (a list arriving, an error, a longer step) grows downwards and its title
+ * never moves (ADR-299). A small question does not change, so `AlertDialog`
+ * stays centred.
+ */
+const dialogTopClassName =
+  "[--dialog-top:min(var(--dialog-gap,6rem),clamp(1rem,12dvh,6rem))] top-(--dialog-top)";
+
 const dialogContentVariants = cva(
   [
     modalSurfaceClassName,
-    "fixed inset-0 bottom-[var(--rein-keyboard,0px)] m-auto h-fit max-h-[calc(100dvh-var(--dialog-gap,4rem)-var(--rein-keyboard,0px))] w-[calc(100%-2rem)] rounded-2xl",
+    dialogTopClassName,
+    "fixed inset-x-0 bottom-auto mx-auto my-0 h-fit max-h-[calc(100dvh-var(--dialog-top)-1rem-var(--rein-keyboard,0px))] w-[calc(100%-2rem)] rounded-2xl",
     "transition-[opacity,translate] duration-modal ease-enter",
     "data-starting-style:translate-y-2 data-starting-style:opacity-0",
     "data-ending-style:translate-y-1 data-ending-style:opacity-0 data-ending-style:duration-modal-exit data-ending-style:ease-exit",

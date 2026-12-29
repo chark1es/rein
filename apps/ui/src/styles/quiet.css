@@ -22,7 +22,8 @@
 }
 :root[data-keyboard="open"] {
   --safe-bottom: 0px;
-  /* A centred dialog keeps 16 px from the edges then, not 64 (dialog.tsx). */
+  /* A dialog starts 16 px from the top then, and a centred question keeps 16 px
+     from both edges, not 64 (dialog.tsx, alert-dialog.tsx). */
   --dialog-gap: 1rem;
 }
 
@@ -11039,7 +11040,10 @@ button.q-upd-notes {
 }
 
 /* Git actions: the branch's own state, quiet enough to sit in a dialog. */
+/* The room of a short status with its files, held while it is read. */
 .q-git-status {
+  min-height: 116px;
+  align-content: start;
   display: grid;
   gap: 10px;
   padding: 10px 12px;

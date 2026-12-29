@@ -61,6 +61,33 @@ function Example({ onSave = () => undefined }: { onSave?: () => void }) {
 }
 
 describe("Dialog", () => {
+  it("is held by its top edge, so filling in never moves its title (ADR-299)", async () => {
+    render(<Example />);
+    fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    const dialog = await screen.findByRole("dialog", { name: "Rename thread" });
+    const classes = dialog.className.split(/\s+/);
+    expect(classes).toContain("top-(--dialog-top)");
+    expect(classes).toContain("bottom-auto");
+    // Neither centres it again.
+    expect(classes).not.toContain("m-auto");
+    expect(classes).not.toContain("inset-0");
+  });
+
+  it("keeps a small question centred: it does not change while it is open", async () => {
+    render(
+      <ConfirmDialog
+        open
+        title="Delete it?"
+        description="It is gone at once."
+        confirmLabel="Delete"
+        onOpenChange={() => undefined}
+        onConfirm={() => undefined}
+      />,
+    );
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog.className.split(/\s+/)).toContain("m-auto");
+  });
+
   it("opens from its trigger, named and described, with the close button on the title row", async () => {
     render(<Example />);
     fireEvent.click(screen.getByRole("button", { name: "Rename" }));
