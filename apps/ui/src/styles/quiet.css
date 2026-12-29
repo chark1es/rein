@@ -12817,6 +12817,12 @@ button.q-upd-notes {
   font-weight: 500;
   color: var(--fg-3);
   white-space: nowrap;
+  /* Room for the ⋯, kept while it is hidden, so the words never move. It covers
+     a count instead, as it does a project folder's (groupHeading.test.ts). */
+  margin-inline-end: 26px;
+}
+.q-tg-ph .q-tg-urg {
+  margin-inline-end: 0;
 }
 .q-tg-urg.needsYou,
 .q-tg-urg.unread {
@@ -12873,13 +12879,6 @@ button.q-upd-notes {
 .q-tg-h:focus-within .q-tg-more,
 .q-tg-more[data-state="open"] {
   opacity: 1;
-}
-/* The ⋯ never covers a folded group's status or count: they make room. */
-.q-tg-h:hover .q-tg-urg,
-.q-tg-h:focus-within .q-tg-urg,
-.q-tg-h:hover .q-tg-ct,
-.q-tg-h:focus-within .q-tg-ct {
-  margin-inline-end: 26px;
 }
 @media (hover: hover) {
   .q-tg-more:hover {
