@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
-import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
+import { LoadingState, SkeletonFields, SwitchSkeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { DefaultModelSettings } from "@/features/models/DefaultModelSettings";
 import {
@@ -176,6 +176,16 @@ const SUBAGENTS_FIELD: FieldSpec<ThreadLifecycleSettings> = {
  */
 function hasField(field: ScopedSettings<ThreadLifecycleSettings>): boolean {
   return field.skipped.length < field.writable.length;
+}
+
+/**
+ * Whether a group has nothing to draw: its read failed, which the auto-settle
+ * group above says, with the retry. While the read runs the group stands with
+ * its heading, its words and a skeleton for the switch, so nothing below it
+ * moves when the answer comes (ADR-299).
+ */
+function unread(field: ScopedSettings<ThreadLifecycleSettings>): boolean {
+  return field.value === null && !field.loading;
 }
 
 /** Who locks a setting on the computer in front, or `null` when it can be changed. */
@@ -353,7 +363,7 @@ export function AutoSettleSettings() {
  * default; a thread can opt out from its menu.
  */
 export function RestartSettings() {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation(["settings", "common"]);
   const restart = useScopedSettings(lifecycleResource, RESTART_FIELD);
   const supported = hasField(restart);
   const { value: settings, saving, mixed } = restart;
@@ -366,10 +376,8 @@ export function RestartSettings() {
       </div>
     );
   }
-  // The auto-settle group above shows the loading and error states for the
-  // settings both groups share.
-  if (!settings) return null;
-  const enabled = settings.continue_after_restart !== false;
+  if (unread(restart)) return null;
+  const enabled = settings?.continue_after_restart !== false;
   return (
     <div className="q-group">
       <h2>{t("threads.restarts.title")}</h2>
@@ -379,13 +387,17 @@ export function RestartSettings() {
           <div className="s">{t("threads.restarts.continueHint")}</div>
         </div>
         <div className="ctl">
-          <ScopedSwitch
-            checked={enabled}
-            mixed={mixed((value) => value.continue_after_restart !== false)}
-            label={t("threads.restarts.continue")}
-            disabled={saving || !restart.canEdit}
-            onChange={(next) => void restart.save({ continue_after_restart: next })}
-          />
+          {settings ? (
+            <ScopedSwitch
+              checked={enabled}
+              mixed={mixed((value) => value.continue_after_restart !== false)}
+              label={t("threads.restarts.continue")}
+              disabled={saving || !restart.canEdit}
+              onChange={(next) => void restart.save({ continue_after_restart: next })}
+            />
+          ) : (
+            <SwitchSkeleton label={t("common:loading")} />
+          )}
         </div>
       </div>
       <OutdatedNote computers={restart.skipped} readOnly={restart.readOnly} />
@@ -400,13 +412,12 @@ export function RestartSettings() {
  * named and left out of the write.
  */
 export function KeepAwakeSettings() {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation(["settings", "common"]);
   const awake = useScopedSettings(lifecycleResource, AWAKE_FIELD);
   const { value: settings, saving, mixed, writable, targets, skipped } = awake;
   if (writable.length === 0) return null;
   const supported = targets.length > 0;
-  // The auto-settle group above shows the loading and error states the groups share.
-  if (supported && !settings) return null;
+  if (supported && unread(awake)) return null;
   return (
     <div className="q-group">
       <h2>{t("threads.sleep.title")}</h2>
@@ -417,13 +428,17 @@ export function KeepAwakeSettings() {
             <div className="s">{t("threads.sleep.keepAwakeHint")}</div>
           </div>
           <div className="ctl">
-            <ScopedSwitch
-              checked={settings?.keep_awake === true}
-              mixed={mixed((value) => value.keep_awake === true)}
-              label={t("threads.sleep.keepAwake")}
-              disabled={saving}
-              onChange={(next) => void awake.save({ keep_awake: next })}
-            />
+            {settings ? (
+              <ScopedSwitch
+                checked={settings?.keep_awake === true}
+                mixed={mixed((value) => value.keep_awake === true)}
+                label={t("threads.sleep.keepAwake")}
+                disabled={saving}
+                onChange={(next) => void awake.save({ keep_awake: next })}
+              />
+            ) : (
+              <SwitchSkeleton label={t("common:loading")} />
+            )}
           </div>
         </div>
       ) : null}
@@ -444,7 +459,7 @@ export function KeepAwakeSettings() {
  * per computer; one that sends no value predates it and is named instead.
  */
 export function SubagentLimitSettings() {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation(["settings", "common"]);
   const limited = useScopedSettings(lifecycleResource, SUBAGENTS_FIELD);
   const { value: settings, saving, mixed, writable, targets, skipped } = limited;
   if (writable.length === 0) return null;
@@ -456,10 +471,9 @@ export function SubagentLimitSettings() {
       </div>
     );
   }
-  // The auto-settle group above shows the loading and error states the groups share.
-  if (!settings) return null;
+  if (unread(limited)) return null;
   // 0 is no limit.
-  const limit = settings.max_active_subagents ?? 0;
+  const limit = settings?.max_active_subagents ?? 0;
   const switchMixed = mixed((value) => (value.max_active_subagents ?? 0) > 0);
   return (
     <div className="q-group">
@@ -470,15 +484,21 @@ export function SubagentLimitSettings() {
           <div className="s">{t("threads.subagents.limitHint")}</div>
         </div>
         <div className="ctl">
-          <ScopedSwitch
-            checked={limit > 0}
-            mixed={switchMixed}
-            label={t("threads.subagents.limit")}
-            disabled={saving}
-            onChange={(on) =>
-              void limited.save({ max_active_subagents: on ? limit || SUBAGENT_LIMIT_DEFAULT : 0 })
-            }
-          />
+          {settings ? (
+            <ScopedSwitch
+              checked={limit > 0}
+              mixed={switchMixed}
+              label={t("threads.subagents.limit")}
+              disabled={saving}
+              onChange={(on) =>
+                void limited.save({
+                  max_active_subagents: on ? limit || SUBAGENT_LIMIT_DEFAULT : 0,
+                })
+              }
+            />
+          ) : (
+            <SwitchSkeleton label={t("common:loading")} />
+          )}
         </div>
       </div>
       {limit > 0 || switchMixed ? (
@@ -512,7 +532,7 @@ export function SubagentLimitSettings() {
  * update rein there.
  */
 export function SuggestionSettings() {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation(["settings", "common"]);
   // A daemon that predates suggestions sends no value: it is named and left
   // out of the write. One still answering is written to, and shown once it has.
   const suggest = useScopedSettings(lifecycleResource, SUGGEST_FIELD);
@@ -526,9 +546,8 @@ export function SuggestionSettings() {
       </div>
     );
   }
-  // The auto-settle group above shows the loading and error states the groups share.
-  if (!settings) return null;
-  const enabled = settings.suggest_next_prompt === true;
+  if (unread(suggest)) return null;
+  const enabled = settings?.suggest_next_prompt === true;
   return (
     <div className="q-group">
       <h2>{t("threads.suggestions.title")}</h2>
@@ -538,13 +557,17 @@ export function SuggestionSettings() {
           <div className="s">{t("threads.suggestions.suggestHint")}</div>
         </div>
         <div className="ctl">
-          <ScopedSwitch
-            checked={enabled}
-            mixed={mixed((value) => value.suggest_next_prompt === true)}
-            label={t("threads.suggestions.suggest")}
-            disabled={saving || !suggest.canEdit}
-            onChange={(next) => void suggest.save({ suggest_next_prompt: next })}
-          />
+          {settings ? (
+            <ScopedSwitch
+              checked={enabled}
+              mixed={mixed((value) => value.suggest_next_prompt === true)}
+              label={t("threads.suggestions.suggest")}
+              disabled={saving || !suggest.canEdit}
+              onChange={(next) => void suggest.save({ suggest_next_prompt: next })}
+            />
+          ) : (
+            <SwitchSkeleton label={t("common:loading")} />
+          )}
         </div>
       </div>
       <OutdatedNote computers={skipped} readOnly={suggest.readOnly} />

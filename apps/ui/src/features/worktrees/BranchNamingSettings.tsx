@@ -121,19 +121,18 @@ function BranchNamingForm({ scoped }: { scoped: ScopedSettings<WorktreeSettings>
           {scoped.error.message}
         </div>
       ) : null}
-      {dirty ? (
-        <div className="flex justify-end">
-          <button
-            type="button"
-            className="q-btn primary"
-            disabled={disabled}
-            aria-label={t("worktrees.naming.saveInstructions")}
-            onClick={saveRules}
-          >
-            <SwapLabel labels={[t("common:save"), t("common:saving")]} on={scoped.saving} />
-          </button>
-        </div>
-      ) : null}
+      {/* Always there: the first letter typed must not push what is below. */}
+      <div className="flex justify-end">
+        <button
+          type="button"
+          className="q-btn primary"
+          disabled={disabled || !dirty}
+          aria-label={t("worktrees.naming.saveInstructions")}
+          onClick={saveRules}
+        >
+          <SwapLabel labels={[t("common:save"), t("common:saving")]} on={scoped.saving} />
+        </button>
+      </div>
     </div>
   );
 }
