@@ -486,16 +486,26 @@ export function ThreadStream({
     if (sent) follow.follow();
   }, [pending, follow]);
 
+  // The frames still putting the reader back after older turns joined above.
+  // A move of their own ends them, or they would pull the view off it.
+  const placing = useRef(0);
+  const stopPlacing = useCallback(() => {
+    cancelAnimationFrame(placing.current);
+    placing.current = 0;
+  }, []);
+  useEffect(() => stopPlacing, [stopPlacing]);
+
   const goToTurn = useCallback(
     (next: number) => {
       // The reader chose a turn: the next token must not pull them away. A
       // landing at the end follows again.
+      stopPlacing();
       follow.release({ cancel: false });
       focusTurn.current = next;
       focusTurnId.current = turnsRef.current[next]?.id ?? null;
       virtualizer.scrollToIndex(next, { align: "start" });
     },
-    [virtualizer, follow],
+    [virtualizer, follow, stopPlacing],
   );
 
   useEffect(() => {
@@ -529,8 +539,6 @@ export function ThreadStream({
   // rows are laid out at an estimate first and shrink or grow as they are
   // measured, so the place is set again over a few frames until it holds.
   const shown = useRef<{ firstKey: string; key: string; inView: number } | null>(null);
-  const placing = useRef(0);
-  useEffect(() => () => cancelAnimationFrame(placing.current), []);
   useLayoutEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller) return;
@@ -540,12 +548,13 @@ export function ThreadStream({
       const index = oldFirst > 0 ? rows.findIndex((row) => row.key === previous.key) : -1;
       const place = (left: number) => {
         const start = virtualizer.measurementsCache[index]?.start;
-        if (start === undefined) return;
+        // Sent, End or Jump to latest since: the end is where they want to be.
+        if (start === undefined || follow.following) return;
         const wanted = start - previous.inView;
         if (Math.abs(scroller.scrollTop - wanted) > 1) virtualizer.scrollToOffset(wanted);
         if (left > 0) placing.current = requestAnimationFrame(() => place(left - 1));
       };
-      cancelAnimationFrame(placing.current);
+      stopPlacing();
       if (index >= 0) place(8);
     }
     // The first row on screen, and how far into the view it starts.
@@ -588,12 +597,13 @@ export function ThreadStream({
     const handler = (event: Event) => {
       const detail = (event as CustomEvent<{ threadId: string; row: number }>).detail;
       if (!detail || detail.threadId !== threadId) return;
+      stopPlacing();
       follow.release({ cancel: false });
       virtualizer.scrollToIndex(detail.row, { align: "center" });
     };
     window.addEventListener("rein:find-row", handler);
     return () => window.removeEventListener("rein:find-row", handler);
-  }, [threadId, virtualizer, follow]);
+  }, [threadId, virtualizer, follow, stopPlacing]);
 
   return (
     <div ref={scrollRef} className="q-stream" aria-label={t("stream.label")} role="log">
