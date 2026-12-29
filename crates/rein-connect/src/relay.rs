@@ -170,18 +170,17 @@ pub struct Unregistered {
     pub sessions: Vec<Session>,
 }
 
-/// A daemon's queued hello still belongs to it after a normal disconnect.
-/// A replacement takes over immediately, even if it also closes before
-/// this writer drains. Forget only our own generation on exit or cancellation.
-struct DrainingGeneration<'a> {
-    hub: &'a RelayHub,
+/// A replacement can take over while the previous socket drains. Forget
+/// only our own generation on exit or cancellation.
+struct GenerationGuard<'a> {
+    generations: &'a StdRwLock<HashMap<Uuid, u64>>,
     device: Uuid,
     generation: u64,
 }
 
-impl Drop for DrainingGeneration<'_> {
+impl Drop for GenerationGuard<'_> {
     fn drop(&mut self) {
-        let mut generations = write_lock(&self.hub.generations);
+        let mut generations = write_lock(self.generations);
         if generations.get(&self.device) == Some(&self.generation) {
             generations.remove(&self.device);
         }
@@ -525,6 +524,9 @@ pub struct RelayHub {
     /// with its last socket once its writer drains (ADR-127). A later socket
     /// never matches an older one's number.
     generations: StdRwLock<HashMap<Uuid, u64>>,
+    /// Last generation that actually published online, independent of a
+    /// replacement still checking credentials. Access under the presence lock.
+    published: StdRwLock<HashMap<Uuid, u64>>,
     next_generation: AtomicU64,
     /// One presence lock per device: presence is read, checked and written as
     /// one step, so online and offline updates cannot pass each other. An
@@ -657,6 +659,7 @@ impl Default for RelayHub {
             peers: StdRwLock::default(),
             sessions: StdRwLock::default(),
             generations: StdRwLock::default(),
+            published: StdRwLock::default(),
             next_generation: AtomicU64::new(0),
             presence_locks: PresenceLocks::default(),
             guests: RwLock::default(),
@@ -850,14 +853,20 @@ impl RelayHub {
         self.generation(device_id).await == generation
     }
 
-    /// Whether the closing connection `generation` may report the device
-    /// offline: it is still the current one, or the device has no connection
-    /// left at all (its entry went with its last socket). A replacement holds
-    /// a newer generation, so its online state is never overwritten.
+    /// Called under the presence lock when committing to the online write
+    /// and broadcast. A registration alone cannot take over offline cleanup.
+    fn publish_online(&self, device: Uuid, generation: u64) -> GenerationGuard<'_> {
+        write_lock(&self.published).insert(device, generation);
+        GenerationGuard {
+            generations: &self.published,
+            device,
+            generation,
+        }
+    }
+
+    /// Only the most recent publisher may now send the offline update.
     pub async fn may_publish_offline(&self, device_id: Uuid, generation: u64) -> bool {
-        read_lock(&self.generations)
-            .get(&device_id)
-            .is_none_or(|current| *current == generation)
+        read_lock(&self.published).get(&device_id) == Some(&generation)
     }
 
     /// Drops a device's generation once it has no socket left.
@@ -908,7 +917,7 @@ impl RelayHub {
         &self,
         device_id: Uuid,
         connection: Uuid,
-    ) -> (Unregistered, Option<DrainingGeneration<'_>>) {
+    ) -> (Unregistered, Option<GenerationGuard<'_>>) {
         // The check and the removal are one critical section, so a socket that
         // reconnects in this instant cannot be erased by the old one closing.
         let (removed, draining) = {
@@ -919,8 +928,8 @@ impl RelayHub {
                 if peer.is_daemon() {
                     draining = read_lock(&self.generations)
                         .get(&device_id)
-                        .map(|&generation| DrainingGeneration {
-                            hub: self,
+                        .map(|&generation| GenerationGuard {
+                            generations: &self.generations,
                             device: device_id,
                             generation,
                         });
@@ -2656,6 +2665,7 @@ where
     );
     let _ = log_tx.try_send(RelayLogOp::TouchDevice(device.id));
     let mut work = SocketWork::new(&authed, log_tx);
+    let mut publication = None;
     if is_daemon {
         // The presence write is serialized per device and checks the
         // connection's generation, so a socket a reconnect already replaced
@@ -2663,6 +2673,7 @@ where
         // socket's writer has already ended, so the loop below stops at once.
         let _presence = state.relay.presence_guard(device.id).await;
         if state.relay.owns_presence(device.id, generation).await {
+            publication = Some(state.relay.publish_online(device.id, generation));
             let _ = state
                 .store
                 .set_presence(device.id, user_id, machine_id, true, connected_at)
@@ -2788,18 +2799,14 @@ where
         }
     }
 
-    // A socket that a reconnect already replaced must not report the device
-    // offline: the new connection is the device's presence now. Its sessions
-    // still go, though, so frames stop routing to the replacement under a
-    // `conn_id` the replacement never opened.
+    // Stop routing sessions immediately. The last publisher still owes
+    // an offline update if a replacement fails its credential check.
     if is_daemon {
         state.relay.forget_heartbeat(device.id, connection);
     }
-    let (closed, mut draining) = state.relay.unregister_for_drain(device.id, connection);
-    if end == SocketEnd::CredentialEnded {
-        // Discard pending capability changes from a sign-in that ended.
-        draining = None;
-    }
+    let (closed, draining) = state.relay.unregister_for_drain(device.id, connection);
+    // Discard pending capability changes from a sign-in that ended.
+    let draining = draining.filter(|_| end != SocketEnd::CredentialEnded);
     state
         .relay
         .close_partners(connection, closed.sessions)
@@ -2808,20 +2815,14 @@ where
     // or recording `relay.disconnected`, preserving audit order.
     drop(work);
     let _ = log_writer.await;
-    if !closed.live || !is_daemon {
+    drop(draining);
+    let Some(_publication) = publication else {
         return end;
-    }
-
-    // The offline write holds the device's presence lock and re-checks the
-    // connection generation: a replacement that registered (and published
-    // online) since `unregister` must not be overwritten by this socket's
-    // close, and one that registers now publishes after this write.
+    };
+    // A replacement can publish while this writer drains, or register and
+    // leave without publishing anything. Serialize this check with its write.
     let _presence = state.relay.presence_guard(device.id).await;
-    if draining.is_some() {
-        if !state.relay.owns_presence(device.id, generation).await {
-            return end;
-        }
-    } else if !state.relay.may_publish_offline(device.id, generation).await {
+    if !state.relay.may_publish_offline(device.id, generation).await {
         return end;
     }
     let _ = state
@@ -4752,18 +4753,47 @@ mod tests {
                 let _guard = hub.presence_guard(socket.device_id).await;
                 assert!(hub.owns_presence(socket.device_id, generation).await);
             }
-            live.push((socket.device_id, socket.connection_id, generation));
+            let publication = socket
+                .is_daemon()
+                .then(|| hub.publish_online(socket.device_id, generation));
+            live.push((
+                socket.device_id,
+                socket.connection_id,
+                generation,
+                publication,
+            ));
             outboxes.push(rx);
         }
         assert_eq!(read_lock(&hub.peers).index_sizes(), [50, 50, 50, 25]);
-        for (device, connection, generation) in live {
+        for (device, connection, generation, publication) in live {
             assert!(hub.unregister(device, connection).await.live);
-            // The closing socket may still report the device offline.
-            assert!(hub.may_publish_offline(device, generation).await);
+            assert_eq!(
+                hub.may_publish_offline(device, generation).await,
+                publication.is_some()
+            );
         }
         assert_eq!(read_lock(&hub.peers).index_sizes(), [0, 0, 0, 0]);
         assert!(read_lock(&hub.generations).is_empty());
+        assert!(read_lock(&hub.published).is_empty());
         assert!(hub.presence_locks.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_replacement_that_fails_credentials_leaves_cleanup_to_the_last_publisher() {
+        let hub = RelayHub::new();
+        let (device, user, machine) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let (first, _rx) = peer(device, user, Some(machine), 4);
+        let old = hub.register(first.clone()).await;
+        let _published = hub.publish_online(device, old);
+        let (_, _drain) = hub.unregister_for_drain(device, first.connection_id);
+        let (second, _rx) = peer(device, user, Some(machine), 4);
+        let new = hub.register(second.clone()).await;
+        assert!(hub.may_publish_offline(device, old).await);
+        assert!(!hub.may_publish_offline(device, new).await);
+        // The failed credential recheck unregisters without publishing.
+        hub.unregister(device, second.connection_id).await;
+        assert!(hub.may_publish_offline(device, old).await);
+        assert!(!hub.may_publish_offline(device, new).await);
     }
 
     #[tokio::test]
@@ -4772,10 +4802,12 @@ mod tests {
         let (device, user, machine) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         let (first, _first_rx) = peer(device, user, Some(machine), 4);
         let old = hub.register(first.clone()).await;
+        let _first = hub.publish_online(device, old);
         hub.unregister(device, first.connection_id).await;
         // A new socket registers before the old one's offline write runs.
         let (second, _second_rx) = peer(device, user, Some(machine), 4);
         let new = hub.register(second).await;
+        let _second = hub.publish_online(device, new);
         assert_ne!(old, new, "generations are never reused");
         assert!(!hub.may_publish_offline(device, old).await);
         assert!(hub.owns_presence(device, new).await);
