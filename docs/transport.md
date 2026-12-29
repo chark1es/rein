@@ -207,11 +207,14 @@ Follow-up rules for the first record:
 - A device that is already allowlisted and presents the correct secret is
   admitted as usual but does **not** consume it: only a new device pairs
   through the secret, and paired devices leave it armed (the round-5 rule).
-- The whole pre-attach phase of `SecureService::accept` (handshake, first
-  record, `Welcome`) is bounded by `SecureOptions::handshake_timeout`
-  (default 10 s), and the wait for the `IKpsk2` restart after a `NotPaired`
-  reject by `restart_timeout` (default 5 s). An unauthenticated peer cannot
-  hold a daemon task open by going silent.
+- The initial handshake through `Welcome` is bounded by
+  `SecureOptions::handshake_timeout` (default 10 s, with a 20 s floor on
+  relay links to match the browser's slow-link budget). The `IKpsk2` restart
+  after a `NotPaired` reject has its own `restart_timeout` (default 5 s).
+  Once an allowed device has been sent a one-round-trip relay `Welcome`,
+  the daemon waits up to 30 s by default for the final proof. This covers
+  a reply queued behind other sessions. The daemon still checks that proof
+  and rechecks authorization before attaching the path.
 
 The device has two static keys:
 
@@ -302,7 +305,7 @@ default 1 048 576 messages or 128 MiB, whichever comes first). Rekeying uses
 Noise's handshake rekey and never restarts the session sequence space.
 
 The session layer rejects records whose sequence is older than the receive
-window and tracks the 64-sequence ack bitmap for out-of-order delivery.
+window and tracks the 32-bit ack bitmap for out-of-order delivery.
 Duplicate ciphertext is **not** replayed: Noise nonces are strict, so a
 retransmission is always freshly sealed under the next nonce, with the same
 session sequence and message id. The receiver deduplicates by session
@@ -313,8 +316,8 @@ sequence, never by ciphertext.
 Reliability is owned by the session, not by a socket:
 
 - Each direction has a monotonically increasing 64-bit sequence.
-- Every record carries a cumulative ack and a 64-bit bitmap of the sequences
-  below it, so selective retransmission is possible.
+- A cumulative ack covers consecutive records received so far. The 32-bit
+  bitmap reports later records held beyond the first gap.
 - Unacknowledged records stay in a bounded retransmit buffer (1024 records /
   16 MiB by default). Acks are coalesced for 40 ms, or piggybacked on the next
   data record.
@@ -371,8 +374,8 @@ pinged only once it has carried no authenticated packet for a third of its
 timeout (500 ms for a LAN path, 1 s for Tailscale, about 1.3 s for the relay);
 any data or acknowledgement proves it alive, so a busy session pings it only
 to refresh its RTT every 3 s. A standby is pinged every 3 s
-(`standby_probe_interval_ms`), under the daemon's 5 s idle cut in every
-shipped daemon, and is failed when a ping goes unanswered for its timeout.
+(`standby_probe_interval_ms`), under the 5 s idle cut of
+daemons before ADR-293, and is failed when a ping goes unanswered for its timeout.
 Once promoted, a standby's silence is counted from the promotion, and one that has been quiet
 for longer than an active path may be is pinged at once and must answer like a wake probe
 (within 1.5 s, or its own timeout if shorter), so a standby that died between its slow pings is
@@ -389,7 +392,8 @@ with `ClientConfig::tick` (25 ms) only as the shortest gap between ticks.
 Rules:
 
 - **Failover is immediate.** If the active path fails, the next ready path is
-  promoted and every unacknowledged record is retransmitted on it.
+  promoted and every unacknowledged record is retransmitted once on it.
+  A standby joining or leaving does not force a replay on the same path.
 - **Switch-back is hysteretic.** A better-ranked path must beat the current
   path's smoothed RTT by `switch_margin_ms` (40 ms default) for
   `switch_confirmations` probes (2) before it is promoted. A 2 ms wobble
@@ -398,15 +402,26 @@ Rules:
   authenticated packet for its kind's timeout is declared failed, which also
   removes half-open sockets: direct 1.5 s (`path_timeout_ms`, also the floor
   for the others), Tailscale 3 s, relay 4 s, so a relay over cellular can
-  stall for a few seconds without losing the session. A socket that closes
+  stall for a few seconds without losing the session. In the app a poor relay
+  link gets longer (ADR-293). An active relay counts authenticated packets
+  as progress even when the Pong is queued behind a download. Once a
+  pending probe is a full timeout old, new data lets the next probe go out.
+  A socket that closes
   fails its path at once whatever the timeout. A handshake in flight, and a
-  re-dial waiting for its socket, are bounded by the 10 s establish timeout.
+  re-dial waiting for its socket, normally have a 10 s establish timeout.
+  The native driver allows at least 20 s for relay establishment.
 - **Lost paths are re-dialed.** Once the session is established, a failed path
   is re-dialed (`Effect::Redial`: the caller replaces that path's socket and the
   new channel resumes the session with its ticket). The backoff is half-jittered
   from 250 ms to 5 s while no path is usable, and up to 30 s for a failed
-  standby while another path carries the session. With no usable path the
-  session is `degraded`, not over: frames are queued, the browser transport
+  standby while another path carries the session. A packet error that fails
+  a path without scheduling a retry makes the next driver tick due immediately.
+  While the relay carries a session, the browser also bounds closed LAN and
+  Tailscale retries in real time, starting at 2 s and doubling up to 30 s.
+  A retry already opening its socket keeps its turn. Once the socket opens,
+  the standby has 10 s of real time to finish the handshake while the relay
+  is active. This keeps faster paths reachable even when a transfer slows
+  the engine clock. With no usable path the session is `degraded`. Frames queue, the browser transport
   stays open and `ReinClient` keeps its session. Only when no path came back
   within the resume grace (120 s from the last authenticated packet) does the
   engine report `offline`. Nothing is re-dialed before the first `Welcome`;
@@ -522,10 +537,59 @@ path timeout. An evicted session's application loop is told to stop. A
 resume with an unknown or wrong token is answered with the `session expired`
 reject and the client starts a fresh session.
 
+Each attached path keeps its own round-trip estimate and send position
+(ADR-293). On direct paths the daemon retransmits after the measured
+round trip plus four deviations, from 250 ms to 60 s. The first timeout
+is 1 s. The wait doubles on retries and resets on cumulative progress.
+An acknowledgement of replayed data cannot become a new latency sample.
+An incoming acknowledgement never cancels one owed in the other direction.
+
+The relay path starts with 64 KiB ahead of the client's cumulative
+acknowledgement. Two machines sharing a socket can each send one full
+record in about 16 seconds total at 64 kbit/s before framing and latency.
+The record count stays capped at 192 as the byte budget grows. This covers replies, events and
+resume replays as well as downloads. Each record counts for at least
+512 bytes to allow for framing and padding. Prompt bulk delivery can add
+64 KiB at a time, up to 512 KiB. Small replies give the daemon a baseline
+round trip. The daemon estimates throughput from bulk delivery time above
+that baseline and aims for a round trip of data plus one fragment.
+It halves the budget if delivery is slower than expected by more than
+half the baseline or 250 ms, whichever is greater. A sample over two
+seconds, a gap or a path change resets it to 64 KiB. After 30 seconds
+without progress the limit falls to at most 128 KiB, then to 64 KiB
+after a minute.
+
+On an ordered relay a timeout sends a small Ping asking for the browser's
+receive position. The initial wait uses the path estimate clamped to
+500 ms through 5 s. Unanswered probes double it up to 10 s. The daemon
+also sends a Ping after a repair or when a batch brings the total sent
+since the last probe or cumulative progress to 48 records or 32 KiB.
+The browser immediately sends its receive position in the Pong even
+while its upload clock is paused. Only an echo of one of the last eight
+outstanding probes on the active relay can advance this window.
+A selective acknowledgement or a matching Pong showing a gap triggers
+repair of the oldest missing record. The repair invalidates earlier probes
+so a delayed Pong cannot trigger another copy. A Pong cannot switch
+the session to a standby path.
+
+This repair applies to gaps in session sequence numbers on a working
+path. If a relay drops an already sealed packet, the next packet on that
+ordered Noise stream fails authentication. The client replaces the path
+and resumes at the authenticated receive position, sealing outstanding
+records again on the new path.
+
+The larger application queue stays on the daemon. Two such windows leave
+room for framing in the default 4 MiB and 1024-frame relay queue. Slower
+peers and relays configured with smaller queues can still drop packets.
+These limits apply per daemon. Machine discovery does not advertise the
+send window, so an older daemon sharing the socket can still fill the queue
+and delay other machines. Update each daemon for the full benefit.
+
 The daemon closes a path that has carried no authenticated packet for
-`SecureOptions::path_timeout` (5 s, above every client path timeout so the
-client decides when a path is dead). A health probe is an authenticated control
-record, so it counts: a session with no application traffic keeps its path open
+`SecureOptions::path_timeout` (15 s in the shipped daemon, with a floor of
+35 s for the relay idle check to accommodate the shared-socket watchdog).
+A health probe is an authenticated control record, so a session with no
+application traffic keeps its path open
 for as long as the client keeps probing (at most every 3 s on a standby).
 Each path task sleeps until its next retransmit, coalesced ack or idle cut
 instead of waking every 25 ms (`SecureOptions::tick` is now only the shortest
@@ -543,6 +607,10 @@ session to admit each binary chunk before taking another from the queue. The
 budget is shared by workspace files and attachments on every path of the same
 session. Each chunk fits in one record including its binary header. After
 admission, all unacknowledged traffic must fit within 768 KiB and 256 records.
+On a relay, admission allows up to 16 KiB beyond the current send budget
+so a full fragment can take its place behind a steady stream of small
+events. The extra room stays in the daemon queue. A fragment still waits
+for earlier records to be acknowledged before it can cross the wire.
 Download chunks wait outside the overflow queue, leaving capacity for replies,
 Stop and live traffic. One piece can wait for admission while another sits in
 the queue. Readers then wait for space. High latency can reduce throughput.
@@ -797,8 +865,8 @@ stable again (a relay still starting) counts as a failure and backs off, and a
 failed token refresh is never retried sooner than 5 s (ADR-127). A relay error only ends the
 session it names when it says the session is over
 (`peer_offline`, `session_not_found` and the like); `relay_backpressure` and
-unknown codes leave it running, and a session whose queue is full loses that
-packet to the Noise retransmit instead of stalling the socket. Logical
+unknown codes leave it running. A full session queue drops the packet to
+avoid stalling the socket. The affected path recovers through session resume. Logical
 sessions stay resumable in `SecureService` while the relay is away (ADR-090).
 
 Those timers run on the monotonic clock, which stops while a laptop sleeps
@@ -1024,7 +1092,8 @@ sent and stays answerable until the replayed `approval_resolved` clears it.
 A slow daemon request can delay the app's liveness check. Before replacing the session the
 client checks the last packet the encryption engine accepted on the active path. While it is
 within that path's timeout the client waits up to a minute from the last application frame,
-without adding more probes to the daemon's queue. After that it retries the path and replaces
+or two minutes with ongoing bulk traffic, without adding more probes to the daemon's queue.
+After that it retries the path and replaces
 an unresponsive session. Relay presence messages and rejected packets do not count.
 
 A failing client listener leaves the other listeners and the reconnect timer running. If the
@@ -1103,15 +1172,18 @@ socket asked for, so a session between a current and an older peer works in
 both directions (ADR-211). The relay still cannot read the packets.
 
 Direct and Tailscale sockets open at once; the relay never holds them up.
-Every relay socket, including a re-dial, gets a URL minted when it is dialed
-and its own `conn_id`. Minting refreshes an access token that expires within
+Every relay socket gets a URL minted when it is dialed, and every relay path,
+including a re-dial, its own `conn_id`. Minting refreshes an access token that expires within
 60 s; a mint that fails says why (`signed_out` only when rein-connect answers
 `invalid_grant` or `invalid_token`, otherwise `network`) and fails only the
 relay path, which is re-dialed later. The minted URL is only dialed; the path's
 status label stays `relay`, so the token never reaches the status bar. A relay
 error `peer_offline`, `daemon_offline` or `daemon_missing` for the path's
-`conn_id` (or with no `conn_id`, from an older relay) fails the relay path at
-once. A daemon can still be registering after a relay restart, so a single refusal
+`conn_id` fails the relay path at once. When an older relay omits the id on
+a shared socket, a refusal applies only if exactly one open is pending and
+no earlier pending open was cancelled on that socket.
+Otherwise each handshake keeps its own deadline.
+A daemon can still be registering after a relay restart, so a single refusal
 keeps the normal retry schedule. When the relay is the only route, an offline presence
 report or repeated refusals at least eight seconds apart move retries to the client,
 even for an established session. It tries again on an online signal or after three minutes.
@@ -1119,8 +1191,9 @@ Any other error naming the path's `conn_id` means the relay refused that
 `open` (busy, `conn_id` in use) or a frame on it (`session_not_found`,
 `session_forbidden`), so it fails the path too and the engine re-dials it. The
 exception is `relay_backpressure` once a session exists: an older relay (2.1.x)
-names the `conn_id` when it drops a data frame on a live session, and the
-session layer retransmits it, so it ends nothing. An error without a `conn_id`
+names the `conn_id` when it drops a data frame on a live session. The
+error itself is advisory. The transport replaces a path that subsequently
+fails authentication. An error without a `conn_id`
 (rate limits) is informational too.
 
 A path's named failure (`relayHostOffline`, `relaySignedOut`,
@@ -1144,6 +1217,109 @@ A browser cannot read the status of a refused WebSocket upgrade, so an HTTP 503
 Every socket has an identity from one counter for the transport's life,
 checked before any of its events or timers is handled, so a late event from a
 replaced socket never reaches its successor.
+
+**Shared relay sockets** (ADR-292). `relaySockets.ts` keeps the relay sockets
+of the signed-in session, and up to two sessions, to any of its computers,
+share one. A path that finds a live socket sends its `open` and first Noise
+packet at once, with no token refresh or new connection. A socket heard from in
+the last 2 s is used as it is. After a network change, the socket must
+be heard on that network first. The client checks this again when it uses a
+reserved channel, including how long the socket has been quiet or dialing.
+New opens avoid a socket with at least 16 KiB queued or,
+on a weak link, one that just delivered a large packet.
+All clients share the same handoff, including
+related browser notifications within 250 ms. A quiet socket gets a ping and 250 ms to answer,
+then a new one is dialed. A dial can be joined for its first second. A socket
+that left a resumed path unanswered takes no new session until it is heard from
+again. An unused socket stays open for 30 s. Signing out or changing accounts
+closes all old sockets. When the relay reports a computer online, a session
+waiting to re-dial its relay path does so at once.
+
+**Poor links** (ADR-293). On a relay path the browser adapter gives the engine a
+clock that runs slower than real time (`linkPace.ts`), so its 250 ms retransmit
+and 4 s silence limits suit the link. It then judges silence itself, in real time:
+4 s on a good link and 10 s after a ping on a poor one. For a thread read or
+a file download the first record gets up to 15 s even when the handshake
+was quick. Transmitting 64 KiB at 64 kbit/s takes over 8 s. This grace also
+covers a waiting probe on the same physical socket. Each machine still
+needs its own authenticated response to refresh its path. The wait rises to 25 s
+when another session has received data since the probe, during a recent bulk
+transfer or for two minutes after a slow-link stall. A wake probe has its own
+shorter limit. A draining upload cannot restart the watchdog or postpone an
+idle session's ping. When a ping enters the queue, the browser estimates
+the delay from earlier writes, including data already passed to the OS.
+The allowance is capped at 25 s and later writes cannot extend it.
+While a bulk upload drains, the browser caps engine time before the first retry,
+with a 25 s real-time limit on silence or a stuck queue. When the OS has
+already accepted a full attachment chunk or a bulk write on a weak link,
+the adapter allows time for a 64 kbit/s upload with framing overhead and a round trip for the reply,
+capped at 25 s. Short acknowledgement deadlines immediately
+after an incoming packet run at normal speed within that cap.
+Attachment uploads share one budget per client. Files take turns and start
+with one 32 KiB chunk in flight across all files. Prompt acknowledgements
+allow up to 16 chunks or 512 KiB of payload. The estimate accounts for the
+round trip and the bytes already ahead of each chunk. Excess delay halves
+the budget once per flight. An acknowledgement over 2 s, a path change,
+a failed transfer or 30 s idle returns the budget to one chunk. Direct and relay paths use the same chunk
+size so switching paths and resuming preserve sequence numbers and offsets.
+The browser engine replays at most 64 KiB at a time on a relay handoff. The
+adapter accounts for the actual bytes written after framing, including
+replayed packets and partial chunks. The oldest unconfirmed chunk gets
+90 s, with one extension of 90 s if the client is still receiving upload
+acknowledgements. During session recovery the uploader pauses the timer
+and new sends while still accepting acknowledgements. A session ending
+triggers a query for the accepted byte count. Only a `not_found` reply
+causes the client to start the upload over.
+
+Downloads share the daemon's sending budget. A started stream normally
+times out after 30 s without a chunk. When other file chunks or authenticated
+bulk records keep arriving on the same session, it can wait between two and
+eight minutes for its next chunk. The limit accounts for up to eight
+workspace files and eight attachments. Each gets 15 to 30 s per turn based
+on the observed gaps between chunks, including delays from a shared socket.
+
+Each path keeps its own round trip and late answers. The device uses the
+lowest recent round trip across active relay paths, so one distant machine
+cannot slow down a nearby one. A round trip of at least 400 ms or a reply
+taking over 2.5 s indicates a slow path. A socket open over 2.5 s counts
+device-wide. If a machine goes silent, the browser probes the relay itself
+while replacing that path. Only a failed relay probe counts device-wide.
+These observations expire after two minutes. Browser estimates of 3G
+or slower or at most 1 Mbps also count. On a poor link the adapter allows
+
+- 20 s to open a relay socket instead of 8 s, and as long for an engine re-dial;
+- two round trips (1.5 to 3 s) for a quiet shared socket's ping, 5 s instead of 2 s
+  before it counts as quiet, and 4 s in which a dial can be joined;
+- 1.5 round trips (1 to 2.5 s) before a resume dials a replacement;
+- 15 s more for the default request timeout, the hello and subscription.
+  Application probes allow at least 28 s so the transport can recover first.
+  Explicit application deadlines stay fixed.
+
+Default `get_thread`, `list_threads`, `get_blob`, `fs_download`, `begin_upload`,
+`query_upload` and `commit_upload` requests allow 25 s from the latest bulk
+progress, capped at two minutes from the original request. Progress includes
+authenticated bulk records on the active relay and partial response chunks.
+Fragments arrive before the request id is known, so another large reply on
+the same session can also extend the wait.
+
+An acknowledgement of a chunk sent ahead of the request also counts as
+progress. The time from dispatch to the last such acknowledgement adds up to
+two minutes to the cap, leaving time for a large reply after a slow upload
+replay. Chunks sent later and traffic on other sessions cannot extend it.
+These allowances do not change replay eligibility or explicit deadlines.
+
+The engine has one clock per session. While a relay is active, pacing also
+affects standby paths. Once a direct or Tailscale path is active the clock runs
+at normal speed. The app estimates the RTT in real milliseconds from the
+engine's smoothed samples.
+
+The native client uses a monotonic clock. On a relay it shares the daemon's
+64–512 KiB window and probes for a gap before repeating payload. Its probes
+share a nonce counter with health checks. Other paths keep their configured
+retry interval. Native relay handshakes get at least 20 s, including outbound
+MCP tunnels. On an established active relay, the native client
+allows at least 15 s of silence for a full record to arrive ahead of a
+Pong. Explicit wake probes and socket closures still trigger fast recovery.
 
 **Cold start** (ADR-113). The app dials the machine it last used as soon as
 it starts. Nothing waits on rein-connect first: the switch check (ADR-057)

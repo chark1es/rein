@@ -141,7 +141,8 @@ impl Client {
     /// Progress is reported through [`Client::recv`]: the first
     /// [`ClientEvent::Established`] means the session is usable.
     pub fn connect(config: ClientConfig) -> Result<Self, ClientError> {
-        let engine = TransportEngine::new(config.engine)?;
+        let mut engine = TransportEngine::new(config.engine)?;
+        engine.enable_native_relay_pacing();
         let session_id = *engine.session_id();
         let (commands_tx, commands_rx) = mpsc::channel(64);
         let (events_tx, events_rx) = mpsc::channel(256);
@@ -297,7 +298,8 @@ async fn supervise(
     events: mpsc::Sender<ClientEvent>,
     tick: Duration,
 ) {
-    let start = Instant::now();
+    // The engine and sleep_until must use the same monotonic clock.
+    let start = tokio::time::Instant::now();
     let now = || start.elapsed().as_millis() as u64;
     let session_id = *engine.session_id();
     let (path_tx, mut path_rx) = mpsc::channel(256);
@@ -331,7 +333,7 @@ async fn supervise(
             let floor = last_tick.saturating_add(tick.as_millis() as u64);
             // A closed engine has no deadline; the loop is about to end.
             let due = engine.next_deadline(current).unwrap_or(current + 60_000);
-            tokio::time::Instant::from_std(start + Duration::from_millis(due.max(floor)))
+            start + Duration::from_millis(due.max(floor))
         };
         tokio::select! {
             event = path_rx.recv() => {
@@ -785,6 +787,8 @@ async fn run_relay(
 mod tests {
     use super::*;
     use crate::keys::DeviceIdentity;
+    use crate::relay::{MockRelayConnector, MockRelayLink, RelayLink};
+    use crate::server::{AcceptOutcome, Link, LinkError, SecureOptions, SecureService};
 
     struct RestartingRelay;
 
@@ -827,6 +831,160 @@ mod tests {
             }
         }
         assert!(restarting, "the status names the relay restart");
+    }
+
+    enum Delivery {
+        Slow,
+        DropFirst,
+        Normal,
+    }
+
+    struct TestRelay(MockRelayLink, SessionId, Delivery);
+
+    #[async_trait::async_trait]
+    impl Link for TestRelay {
+        fn is_relay(&self) -> bool {
+            true
+        }
+
+        async fn send_packet(&mut self, packet: Vec<u8>) -> Result<(), LinkError> {
+            if packet.len() >= crate::MAX_FRAGMENT_BYTES {
+                match self.2 {
+                    Delivery::Slow => tokio::time::sleep(Duration::from_secs(9)).await,
+                    Delivery::DropFirst => {
+                        self.2 = Delivery::Normal;
+                        return Ok(());
+                    }
+                    Delivery::Normal => {}
+                }
+            }
+            self.0
+                .send(RelayFrame::Data {
+                    session_id: self.1,
+                    packet,
+                })
+                .await
+                .map_err(|_| LinkError::Closed)
+        }
+
+        async fn recv_packet(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
+            match self.0.recv().await {
+                Ok(Some(RelayFrame::Data { packet, .. })) => Ok(Some(packet)),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_relay_waits_for_a_slow_full_record_ahead_of_the_pong() {
+        let service = Arc::new(SecureService::new(SecureOptions::new(
+            DeviceIdentity::generate().unwrap(),
+        )));
+        let device = DeviceIdentity::generate().unwrap();
+        service.allow(device.public().noise_public);
+        let session_id = [9u8; crate::wire::SESSION_ID_LEN];
+        let engine = EngineConfig::new(session_id, device, service.public_identity().noise_public);
+        let relay = Arc::new(MockRelayConnector::default());
+        let server = relay
+            .relay()
+            .connect(RelayRequest {
+                endpoint: "relay".into(),
+                session_id,
+                role: RelayRole::Daemon,
+                token: None,
+            })
+            .unwrap();
+        let path = ClientPath::relay(relay, "relay", None);
+        let mut client = Client::connect(ClientConfig::new(engine, vec![path])).unwrap();
+        let outcome = service
+            .accept(Box::new(TestRelay(server, session_id, Delivery::Slow)))
+            .await
+            .unwrap();
+        let AcceptOutcome::New(handle) = outcome else {
+            panic!("expected a new session");
+        };
+        let payload = AppFrame::binary(vec![7; crate::MAX_FRAGMENT_BYTES]);
+        handle.send(payload.clone()).unwrap();
+        let started = tokio::time::Instant::now();
+        let received = tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                match client.recv().await.unwrap() {
+                    ClientEvent::Frame(frame) => break frame,
+                    ClientEvent::Error { message, .. } => panic!("path failed: {message}"),
+                    ClientEvent::Closed { reason } => panic!("closed: {reason}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(9));
+        assert_eq!(received, payload);
+        client.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_driver_redials_and_replays_after_a_lost_relay_packet() {
+        // Each dial gets its own pair. The first socket stays open even
+        // after losing a packet, so only the driver's deadline can help.
+        struct Dials(mpsc::UnboundedSender<MockRelayLink>);
+
+        #[async_trait::async_trait]
+        impl RelayConnector for Dials {
+            async fn connect(
+                &self,
+                request: RelayRequest,
+            ) -> Result<Box<dyn RelayLink>, RelayError> {
+                let relay = MockRelayConnector::default();
+                let server = relay.relay().connect(RelayRequest {
+                    role: RelayRole::Daemon,
+                    ..request.clone()
+                })?;
+                self.0.send(server).map_err(|_| RelayError::Closed)?;
+                relay.connect(request).await
+            }
+        }
+
+        let service = Arc::new(SecureService::new(SecureOptions::new(
+            DeviceIdentity::generate().unwrap(),
+        )));
+        let device = DeviceIdentity::generate().unwrap();
+        service.allow(device.public().noise_public);
+        let session_id = [8u8; crate::wire::SESSION_ID_LEN];
+        let engine = EngineConfig::new(session_id, device, service.public_identity().noise_public);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let path = ClientPath::relay(Arc::new(Dials(tx)), "relay", None);
+        let mut client = Client::connect(ClientConfig::new(engine, vec![path])).unwrap();
+        let first = TestRelay(rx.recv().await.unwrap(), session_id, Delivery::DropFirst);
+        let AcceptOutcome::New(handle) = service.accept(Box::new(first)).await.unwrap() else {
+            panic!("expected a new session");
+        };
+        // Losing the sealed data record makes the following Ping fail.
+        let payload = AppFrame::binary(vec![5; crate::MAX_FRAGMENT_BYTES]);
+        handle.send(payload.clone()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let next = TestRelay(rx.recv().await.unwrap(), session_id, Delivery::Normal);
+            assert!(matches!(
+                service.accept(Box::new(next)).await.unwrap(),
+                AcceptOutcome::Resumed { session_id: resumed } if resumed == session_id
+            ));
+            let mut saw_error = false;
+            loop {
+                match client.recv().await.unwrap() {
+                    ClientEvent::Error { .. } => saw_error = true,
+                    ClientEvent::Frame(frame) => {
+                        assert!(saw_error);
+                        assert_eq!(frame, payload);
+                        break;
+                    }
+                    ClientEvent::Closed { reason } => panic!("closed: {reason}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("recovery must not sleep until the resume grace expires");
+        client.close().await;
     }
 
     #[test]

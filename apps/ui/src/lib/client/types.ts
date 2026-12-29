@@ -227,8 +227,15 @@ export interface Transport {
    * in use may have died without a close: when it has not answered within
    * 150 ms (40 ms on the local network) a replacement is dialed beside it on
    * the same route, and whichever answers first carries the session (ADR-113).
+   * On a slow relay link the wait is longer (ADR-293).
    */
   resume?: () => void;
+  /** Extra time an answer may take on the link in use; 0 on a good one (ADR-293). */
+  slackMs?: () => number;
+  /** Reserve time for the first large record until the reply or a stream handoff. */
+  expectBulk?: () => (stream: boolean) => void;
+  /** Wall-clock time of the last authenticated bulk record on this relay path. */
+  lastBulkAt?: () => number | undefined;
 }
 
 export type TransportContext = {

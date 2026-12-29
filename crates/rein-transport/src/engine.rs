@@ -289,6 +289,11 @@ struct PathRuntime {
 /// One client transport session across several paths.
 pub struct TransportEngine {
     config: EngineConfig,
+    /// The native driver uses wall time. Browser adapters already pace
+    /// the engine clock, so their retransmit interval must stay fixed.
+    native_relay_pacing: bool,
+    #[cfg(feature = "native")]
+    relay_flight: Option<Box<crate::server_session::Retransmit>>,
     session: SessionLayer,
     paths: BTreeMap<PathId, PathRuntime>,
     next_path_id: PathId,
@@ -352,6 +357,9 @@ impl TransportEngine {
             .map_err(|_| EngineError::Protocol("could not generate engine id"))?;
         let engine_id = u64::from_le_bytes(engine_id_bytes);
         Ok(Self {
+            native_relay_pacing: false,
+            #[cfg(feature = "native")]
+            relay_flight: None,
             session: SessionLayer::new(),
             paths: BTreeMap::new(),
             next_path_id: 1,
@@ -1175,6 +1183,17 @@ impl TransportEngine {
         plaintext.fill(0);
         match record.kind {
             RecordKind::Data | RecordKind::Ack => {
+                // A lost relay Pong must not suppress all future probes.
+                // Retire its sample only after authenticated progress and
+                // a full timeout, leaving the next probe to the normal tick.
+                if self.active == Some(path)
+                    && let Some(runtime) = self.paths.get_mut(&path)
+                    && runtime.spec.kind == TransportPathKind::Relay
+                    && let Some((_, sent)) = runtime.pending_ping
+                    && now_ms.saturating_sub(sent) >= self.config.path_timeout_for(runtime.spec.kind)
+                {
+                    runtime.pending_ping = None;
+                }
                 if let Some(runtime) = self.paths.get_mut(&path)
                     && let Some(since) = runtime.ready_since_ms
                     && now_ms.saturating_sub(since) >= STABLE_CONNECTION_MS
@@ -1198,6 +1217,14 @@ impl TransportEngine {
                     ack_bits: record.ack_bits,
                     payload: record.payload,
                 };
+                #[cfg(feature = "native")]
+                if let Some(flight) = &mut self.relay_flight {
+                    let advanced = incoming.ack > self.session.peer_ack();
+                    if self.active == Some(path) || advanced {
+                        let bits = if self.active == Some(path) { incoming.ack_bits } else { 0 };
+                        flight.on_ack(incoming.ack, bits, now_ms, advanced);
+                    }
+                }
                 self.session.on_record(incoming, now_ms)?;
                 for frame in self.session.take_deliveries() {
                     effects.push(Effect::Frame(frame));
@@ -1210,14 +1237,31 @@ impl TransportEngine {
             }
             RecordKind::Control => {
                 let control = Control::decode(&record.payload)?;
+                #[cfg(feature = "native")]
+                if self.active == Some(path)
+                    && let Some(flight) = &mut self.relay_flight
+                    && let Control::Pong { nonce, sent_ms } = &control
+                {
+                    flight.on_pong(
+                        &mut self.session,
+                        record.ack,
+                        record.ack_bits,
+                        (*nonce, *sent_ms),
+                        now_ms,
+                    );
+                }
                 self.on_control(path, control, record.ack, now_ms, &mut effects)?;
             }
         }
         Ok(effects)
     }
 
-    fn apply_peer_ack(&mut self, ack: u64) {
-        if ack > 0 {
+    fn apply_peer_ack(&mut self, ack: u64, _now_ms: u64) {
+        if ack > self.session.peer_ack() && ack < self.session.next_seq() {
+            #[cfg(feature = "native")]
+            if let Some(flight) = &mut self.relay_flight {
+                flight.on_ack(ack, 0, _now_ms, true);
+            }
             self.session.apply_peer_position(ack + 1);
         }
     }
@@ -1251,8 +1295,7 @@ impl TransportEngine {
                         self.maybe_emit_status(effects, false, None, true);
                         return Ok(());
                     }
-                    self.session.apply_peer_position(recv_next);
-                    self.apply_peer_ack(header_ack);
+                    self.apply_peer_ack(header_ack.max(recv_next.saturating_sub(1)), now_ms);
                 } else {
                     // Before establishment writes are held in queued, outside
                     // the sequence window. A legacy 2-RTT daemon may still
@@ -1276,16 +1319,21 @@ impl TransportEngine {
                 if first {
                     effects.push(Effect::Established(ticket));
                 }
+                // switch_to owns the replay. A standby Welcome can free
+                // window space, but does not invalidate any in-flight sends.
+                let previous = self.active;
                 self.evaluate_active(now_ms, effects);
-                self.flush(now_ms, true, effects);
+                if self.active == previous {
+                    self.flush(now_ms, false, effects);
+                }
                 self.maybe_emit_status(effects, true, Some("session established"), true);
             }
             Control::Ping { nonce, sent_ms } => {
-                self.apply_peer_ack(header_ack);
+                self.apply_peer_ack(header_ack, now_ms);
                 self.send_control(path, &Control::Pong { nonce, sent_ms }, effects)?;
             }
             Control::Pong { nonce, sent_ms } => {
-                self.apply_peer_ack(header_ack);
+                self.apply_peer_ack(header_ack, now_ms);
                 if let Some(runtime) = self.paths.get_mut(&path)
                     && runtime
                         .pending_ping
@@ -1331,6 +1379,42 @@ impl TransportEngine {
     // Sending
     // ------------------------------------------------------------------
 
+    #[cfg(feature = "native")]
+    pub(crate) fn enable_native_relay_pacing(&mut self) {
+        self.native_relay_pacing = true;
+    }
+
+    fn outgoing_batch(
+        &mut self,
+        now_ms: u64,
+        all: bool,
+    ) -> (Vec<crate::session::Outgoing>, Option<Control>) {
+        #[cfg(feature = "native")]
+        if let Some(flight) = &mut self.relay_flight {
+            // Allocate from the same counter as health checks so a late
+            // health Pong cannot be mistaken for a missing record.
+            let batch = flight.send_batch(&mut self.session, now_ms, all, Some(self.next_nonce));
+            if batch.1.is_some() {
+                self.next_nonce += 1;
+            }
+            return batch;
+        }
+        if all {
+            let relay = self.active.and_then(|id| self.paths.get(&id))
+                .is_some_and(|path| path.spec.kind == TransportPathKind::Relay);
+            self.session.begin_client_replay(relay);
+        }
+        (self.session.sendable(now_ms, self.config.rto_ms, all), None)
+    }
+
+    fn session_deadline(&self) -> Option<u64> {
+        #[cfg(feature = "native")]
+        if let Some(flight) = &self.relay_flight {
+            return flight.next_deadline(&self.session, self.config.ack_delay_ms);
+        }
+        self.session.next_deadline(self.config.rto_ms, self.config.ack_delay_ms)
+    }
+
     fn flush(&mut self, now_ms: u64, all: bool, effects: &mut Vec<Effect>) {
         if !self.established {
             return;
@@ -1341,7 +1425,8 @@ impl TransportEngine {
             return;
         };
         let (ack, ack_bits) = self.session.ack_state();
-        for outgoing in self.session.sendable(now_ms, self.config.rto_ms, all) {
+        let (records, probe) = self.outgoing_batch(now_ms, all);
+        for outgoing in records {
             let record = Record {
                 kind: RecordKind::Data,
                 binary: outgoing.binary,
@@ -1357,31 +1442,17 @@ impl TransportEngine {
             };
             if let Err(error) = self.send_record(active, record, effects) {
                 self.fail_path(active, format!("write failed: {error}"));
+                // Recovery replays the window on the replacement path.
                 self.recover(now_ms, effects);
-                // Retry once on the new active path.
-                if let Some(next) = self.active
-                    && next != active
-                {
-                    let (ack, ack_bits) = self.session.ack_state();
-                    for outgoing in self.session.sendable(now_ms, 0, true) {
-                        let record = Record {
-                            kind: RecordKind::Data,
-                            binary: outgoing.binary,
-                            compressed: outgoing.compressed,
-                            inflates: true,
-                            msg_id: outgoing.msg_id,
-                            frag_index: outgoing.frag_index,
-                            frag_last: outgoing.frag_last,
-                            seq: outgoing.seq,
-                            ack,
-                            ack_bits,
-                            payload: outgoing.payload.to_vec(),
-                        };
-                        let _ = self.send_record(next, record, effects);
-                    }
-                }
                 return;
             }
+        }
+        if let Some(probe) = probe
+            && let Err(error) = self.send_control(active, &probe, effects)
+        {
+            self.fail_path(active, format!("probe failed: {error}"));
+            self.recover(now_ms, effects);
+            return;
         }
         if self.session.should_ack(now_ms, self.config.ack_delay_ms) {
             let record = Record::ack(ack, ack_bits);
@@ -1491,7 +1562,10 @@ impl TransportEngine {
             return None;
         }
         let path_limit = self.config.path_timeout_for(runtime.spec.kind);
-        let establish_limit = self.config.establish_timeout_ms.max(path_limit);
+        let mut establish_limit = self.config.establish_timeout_ms.max(path_limit);
+        if self.native_relay_pacing && runtime.spec.kind == TransportPathKind::Relay {
+            establish_limit = establish_limit.max(20_000);
+        }
         if let Some(since) = runtime.dialing_since {
             // The caller is opening a socket for a re-dial. Bound it, so a
             // dial that never resolves cannot stall recovery.
@@ -1508,15 +1582,32 @@ impl TransportEngine {
             // answers in time. Counted from the promotion too: a standby that
             // was quiet between its pings is not dead the moment it is chosen
             // (a stale one gets a wake deadline instead, in `switch_to`). A
-            // ping still owed from its standby days counts as well.
+            // ping still owed from its standby days counts on direct paths.
+            // Native links deliver a packet only once the whole record
+            // has arrived. At 64 kbit/s a full record takes over 8 s
+            // (11 s with base64). Keep the early ping and explicit wake
+            // deadline, but give a queued Pong time to follow that record.
+            let silence_limit = if self.native_relay_pacing
+                && runtime.spec.kind == TransportPathKind::Relay
+            {
+                path_limit.max(15_000)
+            } else {
+                path_limit
+            };
             let heard = runtime
                 .last_packet_ms
                 .max(runtime.active_since_ms)
-                .saturating_add(path_limit);
-            let ping = runtime
-                .pending_ping
-                .map(|(_, sent)| sent.saturating_add(path_limit));
-            Some(ping.map_or(heard, |ping| ping.min(heard)))
+                .saturating_add(silence_limit);
+            if runtime.spec.kind == TransportPathKind::Relay {
+                // A relay Pong can be behind a whole download window. Each
+                // authenticated record is evidence of progress on this path.
+                Some(heard)
+            } else {
+                let ping = runtime
+                    .pending_ping
+                    .map(|(_, sent)| sent.saturating_add(path_limit));
+                Some(ping.map_or(heard, |ping| ping.min(heard)))
+            }
         } else {
             // A standby is quiet between its pings: an unanswered ping fails
             // it after the limit, and long silence is a backstop.
@@ -1555,6 +1646,14 @@ impl TransportEngine {
             }
             if let Some(at) = runtime.redial_at {
                 consider(at);
+            } else if self.established
+                && runtime.state == TransportPathState::Failed
+                && runtime.dialing_since.is_none()
+            {
+                // A packet handler can fail the path and return an error
+                // without scheduling recovery. Wake the driver to select
+                // a standby or arrange a re-dial before the grace expires.
+                consider(now_ms);
             }
             if let Some(at) = self.probe_due_at(*id) {
                 consider(at);
@@ -1568,10 +1667,7 @@ impl TransportEngine {
                 );
             }
             if self.active.is_some() {
-                if let Some(at) = self
-                    .session
-                    .next_deadline(self.config.rto_ms, self.config.ack_delay_ms)
-                {
+                if let Some(at) = self.session_deadline() {
                     consider(at);
                 }
                 if self
@@ -1787,8 +1883,6 @@ impl TransportEngine {
             Some(best) => {
                 if self.active != Some(best) {
                     self.switch_to(best, now_ms, effects, "failover");
-                } else {
-                    self.flush(now_ms, true, effects);
                 }
             }
             None => {
@@ -1802,6 +1896,12 @@ impl TransportEngine {
 
     fn switch_to(&mut self, path: PathId, now_ms: u64, effects: &mut Vec<Effect>, reason: &str) {
         self.active = Some(path);
+        #[cfg(feature = "native")]
+        {
+            self.relay_flight = self.paths.get(&path)
+                .filter(|p| self.native_relay_pacing && p.spec.kind == TransportPathKind::Relay)
+                .map(|p| Box::new(crate::server_session::Retransmit::native_relay(p.rtt_ms)));
+        }
         for (id, runtime) in &mut self.paths {
             if runtime.state == TransportPathState::Ready {
                 runtime.state = if *id == path {
@@ -2114,6 +2214,48 @@ mod tests {
         assert_ne!(direct, relay);
     }
 
+    #[cfg(feature = "native")]
+    #[test]
+    fn native_relay_probes_without_duplicating_a_slow_upload() {
+        let mut engine = TransportEngine::new(EngineConfig::new(
+            [1u8; SESSION_ID_LEN],
+            DeviceIdentity::generate().unwrap(),
+            DeviceIdentity::generate().unwrap().public().noise_public,
+        ))
+        .unwrap();
+        let relay = engine.add_path(PathSpec {
+            kind: TransportPathKind::Relay,
+            endpoint: "relay".into(),
+        });
+        engine.seed_path_rtt(relay, 1_500);
+        engine.enable_native_relay_pacing();
+        engine.switch_to(relay, 0, &mut Vec::new(), "test");
+        engine.session.enqueue(AppFrame::binary(vec![7; 128 * 1024]), 0).unwrap();
+        let mut now = 0;
+        let mut bytes = 0;
+        while engine.session.unacked_records() > 0 {
+            let (flight, _) = engine.outgoing_batch(now, false);
+            assert!(!flight.is_empty());
+            let len = flight.iter().map(|r| r.payload.len()).sum::<usize>();
+            assert!(len <= 64 * 1024);
+            bytes += len;
+            // 64 kbit/s and 1.5 s RTT. Each expired timer can only
+            // produce a small Ping while the record is still in transit.
+            let arrives = now + (len as u64).div_ceil(8) + 1_500;
+            while let Some(at) = engine.session_deadline().filter(|at| *at < arrives) {
+                let (repeated, probe) = engine.outgoing_batch(at, false);
+                assert!(repeated.is_empty());
+                assert!(matches!(probe, Some(Control::Ping { .. })));
+                assert!(engine.session_deadline().unwrap() > at);
+            }
+            now = arrives;
+            engine.apply_peer_ack(flight.last().unwrap().seq, now);
+        }
+        assert_eq!(bytes, 128 * 1024);
+        assert_eq!(engine.session.retransmits(), 0);
+        assert_eq!(engine.session_deadline(), None);
+    }
+
     #[test]
     fn all_zero_daemon_key_is_rejected() {
         let identity = DeviceIdentity::generate().unwrap();
@@ -2305,6 +2447,15 @@ mod tests {
 
     #[test]
     fn slow_welcome_cannot_rewind_established_client_receive_position() {
+        delayed_welcome_during_upload(false);
+    }
+
+    #[test]
+    fn a_welcome_that_replaces_a_failed_path_replays_each_fragment_once() {
+        delayed_welcome_during_upload(true);
+    }
+
+    fn delayed_welcome_during_upload(fail_active: bool) {
         use crate::wire::encode_handshake_welcome;
         let daemon = DeviceIdentity::generate().unwrap();
         let identity = DeviceIdentity::generate().unwrap();
@@ -2420,6 +2571,15 @@ mod tests {
         }
         assert_eq!(engine.session.recv_next(), 3);
 
+        // A fully grown browser upload on a fast direct path.
+        for _ in 0..16 {
+            engine.send(AppFrame::binary(vec![7; 32 * 1024 + 16]), 35).unwrap();
+        }
+        let fragments = engine.session.unacked_records() as u64;
+        assert_eq!(fragments, 16);
+        if fail_active {
+            engine.on_path_closed(path_a, 40);
+        }
         // Now path B's delayed Welcome(send_next=1) arrives: it must NOT rewind recv_next!
         engine
             .on_packet(
@@ -2438,6 +2598,30 @@ mod tests {
             3,
             "slow Welcome on an established session must not rewind client recv_next"
         );
+        if fail_active {
+            assert_eq!(engine.active_path(), Some(path_b));
+            // Two framed chunks do not fit in 64 KiB. Each acknowledgement
+            // admits the next chunk even before the old path's retry timer.
+            assert_eq!(engine.session.retransmits(), 1);
+            for seq in 1..=fragments {
+                assert!(engine.session_deadline().unwrap() > 50);
+                assert!(engine.outgoing_batch(50, false).0.is_empty());
+                engine.apply_peer_ack(seq, 50);
+                let (batch, _) = engine.outgoing_batch(50, false);
+                if seq < fragments {
+                    assert_eq!(batch.len(), 1);
+                    assert_eq!(batch[0].seq, seq + 1);
+                } else {
+                    assert!(batch.is_empty());
+                }
+            }
+            assert_eq!(engine.session.retransmits(), fragments);
+        } else {
+            assert_eq!(engine.active_path(), Some(path_a));
+            assert_eq!(engine.session.retransmits(), 0);
+            engine.on_path_closed(path_b, 55);
+            assert_eq!(engine.session.retransmits(), 0);
+        }
     }
 
     #[test]

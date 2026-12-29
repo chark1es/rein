@@ -18,8 +18,10 @@ import { forgetSavedTarget } from "@/lib/store/cache/instance";
 import { markColdStart, markFrame, markResume } from "./connectTiming";
 import { directEndpointUrl, normalizeSecureUrl } from "./endpoint";
 import { type ClientErrorSource, clientProto, clientSource, ReinRequestError } from "./errors";
+import { LATE_MS, RelayPace, relayLink } from "./linkPace";
 import { decodeBinaryRelayData, encodeBinaryRelayData, withBinaryRelayFrames } from "./relayFrames";
-import { emitRelayMachineRenamed, emitRelayPresence } from "./relayPresence";
+import { emitRelayMachineRenamed, emitRelayPresence, onRelayPresence } from "./relayPresence";
+import type { PathSocket, RelayChannel, RelaySocketPool } from "./relaySockets";
 import type { Transport, TransportContext, TransportFactory, TransportHandlers } from "./types";
 import { loadTransportWasm } from "./wasm";
 
@@ -104,6 +106,18 @@ function pageHidden(): boolean {
  * session never reports offline, so `ReinClient` never reconnects.
  */
 const OPEN_TIMEOUT_MS = 8_000;
+/** Match the direct handshake limit even while a relay slows engine time. */
+const STANDBY_HANDSHAKE_MS = 10_000;
+
+/**
+ * The same for a relay socket on a poor link (ADR-293), where TCP, TLS and
+ * the upgrade take several slow round trips. Giving up sooner starts them
+ * all again.
+ */
+const SLOW_OPEN_TIMEOUT_MS = 20_000;
+
+/** Extra time an application request gets on a poor relay link. */
+const SLOW_LINK_SLACK_MS = 15_000;
 
 /**
  * The engine's close reason when the daemon refused the resume ticket because
@@ -182,13 +196,13 @@ export type PathConfig = {
  *
  * Unlike a QR pairing this carries no one-time PSK: the device's Noise key was
  * already allowlisted by the daemon when the pairing was claimed. The relay
- * URL is minted fresh for every attempt because its access token and DPoP proof
+ * URL is minted fresh for every new socket because its access token and DPoP proof
  * are short-lived.
  */
 export type RemoteTransportConfig = {
   /** Daemon X25519 static public key, hex. */
   daemonPublic: string;
-  /** Candidate paths; a `relay` path's endpoint is replaced per attempt. */
+  /** Candidate paths. A `relay` path's endpoint is only a label. */
   paths: PathConfig[];
   /** Machine id sent in the relay's `open` frame. */
   machineId: string;
@@ -231,11 +245,16 @@ export type SecureTransportOptions = {
   /** Explicit remote machine, bypassing the local pairing pin. */
   remote?: RemoteTransportConfig | null;
   /**
-   * Mints an authenticated `wss://.../relay` URL. Called before every attempt
-   * and every relay re-dial, so an expired access token never becomes a dead
-   * transport. Throws {@link RelayMintError} to say why it could not.
+   * Mints an authenticated `wss://.../relay` URL for a new socket.
+   * Throws {@link RelayMintError} to say why it could not.
    */
   mintRelayUrl?: (() => Promise<string | null>) | null;
+  /**
+   * The account's shared relay sockets (ADR-292), read on every relay dial.
+   * `mintRelayUrl` then runs only when a new socket is needed. Without it
+   * each relay path opens a socket of its own.
+   */
+  relaySockets?: (() => RelaySocketPool) | null;
   /**
    * Says whether the remote machine may be dialed at all, before any path is
    * tried. A refusal closes this attempt with `relayHostDisabled` and opens
@@ -413,7 +432,7 @@ export class SecureTransport implements Transport {
 
   private handlers: TransportHandlers | null = null;
   private wasm: WasmSecureTransport | null = null;
-  private sockets: Array<WebSocket | null> = [];
+  private sockets: Array<PathSocket | null> = [];
   /**
    * The identity of each path's current socket (0: none). Identities come
    * from one counter for the life of this transport, so an event from a
@@ -424,11 +443,16 @@ export class SecureTransport implements Transport {
   /** Open timeouts, by socket identity. */
   private openTimers = new Map<number, ReturnType<typeof setTimeout>>();
   private outbound: Array<Uint8Array[]> = [];
+  // WASM flushes packets before status changes, including handoff replays.
+  // Account for them after the new active path is known.
+  private readonly relayWrites = new Map<number, number>();
   private paths: PathConfig[] = [];
   /** Paths the machine stopped advertising; their indexes stay retired. */
   private retired = new Set<number>();
   /** Paths whose socket is gone and that the engine has not re-dialed. */
   private closedPaths = new Set<number>();
+  /** Real-time bounds on re-dial of failed LAN and Tailscale standbys. */
+  private readonly standbyRetries = new Map<number, { at: number; delay: number }>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   /** The delay the pending tick was set with. */
   private timerDelay = 0;
@@ -487,18 +511,47 @@ export class SecureTransport implements Transport {
   /** Packets received per path, so a resume can tell whether a path answered. */
   private inbound: number[] = [];
   private readonly authenticatedAt = new Map<number, number>();
+  /** The engine's clock, slowed on a relay path over a poor link (ADR-293). */
+  private readonly pace = new RelayPace(
+    relayLink,
+    () => this.activeIndex !== null && !!this.sockets[this.activeIndex]?.siblingBulk,
+  );
 
-  /** Path deadlines from rein-transport's EngineConfig. Raw socket traffic,
-   * including relay presence and failed Noise records, is not proof of life. */
+  /** The time every call into the engine is given. */
+  private engineNow(): number {
+    return this.pace.now(nowMs());
+  }
+
+  /** Path deadlines from rein-transport's EngineConfig, and the longer one a
+   * poor relay link gets. Raw socket traffic, including relay presence and
+   * failed Noise records, is not proof of life. */
   hasFreshPacket(): boolean {
     const index = this.activeIndex;
     if (index === null || !this.established) return false;
     const at = this.authenticatedAt.get(index);
     if (at === undefined) return false;
     const kind = this.paths[index]?.kind;
-    const timeout = kind === "relay" ? 4_000 : kind === "tailscale" ? 3_000 : 1_500;
+    const timeout = kind === "relay" ? this.pace.freshMs : kind === "tailscale" ? 3_000 : 1_500;
     const age = Date.now() - at;
     return age >= 0 && age < timeout;
+  }
+
+  /**
+   * How much longer than usual an answer may take. A request that ran out of
+   * time over a poor relay link would only be asked again behind its own late
+   * answer.
+   */
+  slackMs(): number {
+    const relay = this.activeIndex === null ? this.relayOnly : this.isRelay(this.activeIndex);
+    return relay && this.pace.needsSlack ? SLOW_LINK_SLACK_MS : 0;
+  }
+
+  expectBulk(): (stream: boolean) => void {
+    return this.pace.expectBulk();
+  }
+
+  lastBulkAt(): number | undefined {
+    return this.pace.lastBulkAt;
   }
 
   /** The replacement timer a resume armed (ADR-113). */
@@ -526,12 +579,15 @@ export class SecureTransport implements Transport {
   send(data: string | ArrayBuffer | Uint8Array): void {
     if (!this.wasm) throw new ReinRequestError(clientProto("internal", "transportStarting"));
     this.noteTraffic();
-    if (typeof data === "string") {
-      this.wasm.send(textEncoder.encode(data), false, nowMs());
-    } else {
-      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-      this.wasm.send(bytes, true, nowMs());
-    }
+    const bytes =
+      typeof data === "string"
+        ? textEncoder.encode(data)
+        : data instanceof Uint8Array
+          ? data
+          : new Uint8Array(data);
+    const now = this.engineNow();
+    this.pace.sent();
+    this.wasm.send(bytes, typeof data !== "string", now);
     this.syncEngineTick();
   }
 
@@ -546,8 +602,9 @@ export class SecureTransport implements Transport {
     if (!this.wasm || this.notifiedClose || this.closedByUs) return;
     // The probes it sends must be answered within a second or two: tick fast.
     this.noteTraffic();
+    this.pace.woke(nowMs());
     try {
-      this.wasm.redial_now(nowMs());
+      this.wasm.redial_now(this.engineNow());
     } catch (error) {
       this.reportFailure(error);
       return;
@@ -559,7 +616,8 @@ export class SecureTransport implements Transport {
    * The app came back from the background (ADR-113). Like `redialNow`, and
    * if the path carrying the session has not answered within
    * {@link RESUME_REPLACEMENT_AFTER_MS} (sooner on the local network,
-   * {@link RESUME_REPLACEMENT_AFTER_DIRECT_MS}), a replacement socket is dialed on
+   * {@link RESUME_REPLACEMENT_AFTER_DIRECT_MS}; later on a slow relay link,
+   * where a live path needs longer to answer), a replacement socket is dialed on
    * the same route beside it. Both belong to the one session: the engine
    * moves it to whichever answers first, unacknowledged frames go with it
    * and the daemon drops any copy delivered twice, and the loser is
@@ -577,7 +635,9 @@ export class SecureTransport implements Transport {
     const wait =
       this.paths[active]?.kind === "direct"
         ? RESUME_REPLACEMENT_AFTER_DIRECT_MS
-        : RESUME_REPLACEMENT_AFTER_MS;
+        : this.isRelay(active)
+          ? relayLink.wait(1.5, RESUME_REPLACEMENT_AFTER_MS, 2_500, 1_000)
+          : RESUME_REPLACEMENT_AFTER_MS;
     this.resumeTimer = setTimeout(() => {
       this.resumeTimer = null;
       this.replaceAfterResume(active, seen);
@@ -599,7 +659,8 @@ export class SecureTransport implements Transport {
     }
     this.registerPath(index, path);
     this.replacement = { index, of };
-    this.dial(index);
+    // Not on the socket that has just failed to answer.
+    this.dial(index, this.sockets[of]);
     this.syncEngineTick();
   }
 
@@ -649,12 +710,13 @@ export class SecureTransport implements Transport {
   private withdrawPath(index: number): void {
     if (!this.wasm || this.notifiedClose || this.closedByUs || this.retired.has(index)) return;
     this.retired.add(index);
+    this.standbyRetries.delete(index);
     this.retireSocket(index);
     this.closedPaths.delete(index);
     this.pathFailures[index] = null;
     if (this.lastActiveIndex === index) this.lastActiveIndex = this.activeIndex;
     try {
-      this.wasm.remove_path(index, nowMs());
+      this.wasm.remove_path(index, this.engineNow());
     } catch {
       // The engine may already be closed.
     }
@@ -671,8 +733,9 @@ export class SecureTransport implements Transport {
     this.closedByUs = true;
     this.clearResumeRace();
     this.stopTimer();
+    this.dropPrefetchedRelay();
     try {
-      this.wasm?.close(nowMs());
+      this.wasm?.close(this.engineNow());
     } catch {
       // The core may already be closed; the sockets below still need closing.
     }
@@ -686,6 +749,40 @@ export class SecureTransport implements Transport {
   // ---------------------------------------------------------------------
 
   private prefetchedRelayMint: Promise<string | null> | null = null;
+  /** The first relay dial's place on a shared socket (ADR-292). */
+  private prefetchedRelay: Promise<RelayChannel> | null = null;
+
+  /**
+   * Reserve a shared socket or start minting a new URL as soon as the
+   * switch allows it. A new proof still needs the wasm core (ADR-178).
+   */
+  private prefetchRelay(): void {
+    const remote = this.options.remote;
+    const mint = this.options.mintRelayUrl;
+    if (!remote || !mint) return;
+    const latest = remote.latestPaths?.() ?? null;
+    const candidates = latest && latest.length > 0 ? latest : remote.paths;
+    if (!candidates.some((path) => path.kind === "relay")) return;
+    // The noop catches keep a failure before `dialRelay` reads it from
+    // surfacing as an unhandled rejection.
+    if (this.options.relaySockets) {
+      this.prefetchedRelay = this.options.relaySockets().join(randomHex(16), mint);
+      void this.prefetchedRelay.catch(() => undefined);
+    } else {
+      this.prefetchedRelayMint = mint();
+      void this.prefetchedRelayMint.catch(() => undefined);
+    }
+  }
+
+  /** Gives back a place on a shared socket that no path took. */
+  private dropPrefetchedRelay(): void {
+    const prefetched = this.prefetchedRelay;
+    this.prefetchedRelay = null;
+    void prefetched?.then(
+      (channel) => channel.close(),
+      () => undefined,
+    );
+  }
 
   private async run(): Promise<void> {
     const handlers = this.handlers;
@@ -698,7 +795,11 @@ export class SecureTransport implements Transport {
         this.options.remote && this.options.admit && !this.restartedFresh
           ? this.options.admit()
           : Promise.resolve(true);
-      const [, admitted] = await Promise.all([wasmPromise, admitPromise]);
+      const relayPromise = admitPromise.then((admitted) => {
+        if (admitted && !this.closedByUs && !this.notifiedClose) this.prefetchRelay();
+        return admitted;
+      });
+      const [, admitted] = await Promise.all([wasmPromise, relayPromise]);
       if (this.closedByUs) return;
 
       if (this.options.remote && this.options.admit && !this.restartedFresh) {
@@ -710,21 +811,6 @@ export class SecureTransport implements Transport {
         }
         // Connect's first answer arrives while the paths are dialed.
         this.confirmInBackground();
-      }
-
-      // Overlap relay URL minting with async secret-storage reads when a remote
-      // machine already advertises a relay path (ADR-178).
-      if (this.options.remote && this.options.mintRelayUrl) {
-        const latest = this.options.remote.latestPaths?.() ?? null;
-        const candidatePaths = latest && latest.length > 0 ? latest : this.options.remote.paths;
-        if (candidatePaths.some((path) => path.kind === "relay")) {
-          const mint = this.options.mintRelayUrl;
-          const prefetched = mint();
-          // Attach a noop catch so a failed mint before `dialRelay` consumes it
-          // never surfaces as an unhandled rejection.
-          void prefetched.catch(() => undefined);
-          this.prefetchedRelayMint = prefetched;
-        }
       }
 
       const resolved = await this.resolveConfig();
@@ -786,12 +872,33 @@ export class SecureTransport implements Transport {
       wasm.on_closed((reason: string) => this.onEngineClosed(reason));
 
       this.openSockets();
+      // Taken by the relay path just dialed, unless the relay was withdrawn.
+      this.dropPrefetchedRelay();
       this.noteTraffic();
       this.syncEngineTick();
-      this.stopWatching = this.options.remote?.watchPaths?.(() => this.reconcilePaths()) ?? null;
+      const stopPaths = this.options.remote?.watchPaths?.(() => this.reconcilePaths());
+      const stopPresence = onRelayPresence((presence) => {
+        if (presence.online) this.hostCameBack(presence.machineId);
+      });
+      this.stopWatching = () => {
+        stopPaths?.();
+        stopPresence();
+      };
     } catch (error) {
       this.reportFailure(error);
     }
+  }
+
+  /**
+   * This machine's daemon is on the relay again: a session waiting to re-dial
+   * its relay path does so now rather than after its backoff.
+   */
+  private hostCameBack(machineId: string): void {
+    if (machineId !== this.options.remote?.machineId || !this.established) return;
+    const waiting = this.livePaths().some(
+      (index) => this.isRelay(index) && this.closedPaths.has(index),
+    );
+    if (waiting) this.redialNow();
   }
 
   private pinned: PairingPin | null = null;
@@ -957,6 +1064,7 @@ export class SecureTransport implements Transport {
    */
   private openSockets(): void {
     this.closedPaths.clear();
+    this.standbyRetries.clear();
     this.sockets = this.paths.map(() => null);
     this.socketIds = this.paths.map(() => 0);
     this.outbound = this.paths.map(() => []);
@@ -1003,16 +1111,50 @@ export class SecureTransport implements Transport {
     this.sockets[index] = null;
   }
 
-  /** Dials path `index` afresh: mints a relay URL first, if it is a relay. */
-  private dial(index: number): void {
+  /**
+   * Dials path `index` afresh: mints a relay URL first, if it is a relay that
+   * needs one. `avoid` is a socket that stopped answering.
+   */
+  private dial(index: number, avoid?: PathSocket | null): void {
     const path = this.paths[index];
     if (!path || this.retired.has(index)) return;
     const id = this.claimSocket(index);
     if (path.kind === "relay" && this.options.mintRelayUrl) {
-      void this.dialRelay(index, id);
+      if (this.options.relaySockets) void this.dialSharedRelay(index, id, avoid);
+      else void this.dialRelay(index, id);
       return;
     }
     this.openPath(index, id, path.endpoint);
+  }
+
+  /** Takes a place on one of the account's relay sockets (ADR-292). */
+  private async dialSharedRelay(
+    index: number,
+    id: number,
+    avoid?: PathSocket | null,
+  ): Promise<void> {
+    const prefetched = this.prefetchedRelay;
+    this.prefetchedRelay = null;
+    const mint = this.options.mintRelayUrl;
+    const pool = this.options.relaySockets?.();
+    if (!mint || !pool) return;
+    let channel: RelayChannel | null = null;
+    let failure: unknown = null;
+    try {
+      channel = await (prefetched ?? pool.join(randomHex(16), mint, avoid));
+    } catch (error) {
+      failure = error;
+    }
+    if (this.closedByUs || this.notifiedClose || this.socketIds[index] !== id) {
+      channel?.close();
+      return;
+    }
+    if (!channel) {
+      this.noteMintFailure(index, failure);
+      this.pathLost(index, id, "relay URL could not be minted");
+      return;
+    }
+    this.openPath(index, id, this.paths[index]?.endpoint ?? "relay", channel);
   }
 
   private async dialRelay(index: number, id: number): Promise<void> {
@@ -1035,22 +1177,25 @@ export class SecureTransport implements Transport {
     try {
       return await (prefetched ?? (mint ? mint() : Promise.resolve(null)));
     } catch (error) {
-      if (error instanceof RelayMintError) {
-        this.pathFailures[index] =
-          error.reason === "signed_out"
-            ? { kind: "relaySignedOut", params: { reason: "signed_out" } }
-            : { kind: "relayUnreachable", params: { reason: "network" } };
-      }
+      this.noteMintFailure(index, error);
       return null;
     }
   }
 
-  /** Opens `url` as socket `id` of path `index`. */
-  private openPath(index: number, id: number, url: string): void {
+  private noteMintFailure(index: number, error: unknown): void {
+    if (!(error instanceof RelayMintError)) return;
+    this.pathFailures[index] =
+      error.reason === "signed_out"
+        ? { kind: "relaySignedOut", params: { reason: "signed_out" } }
+        : { kind: "relayUnreachable", params: { reason: "network" } };
+  }
+
+  /** Opens `url`, or uses `shared` in its place, as socket `id` of path `index`. */
+  private openPath(index: number, id: number, url: string, shared?: RelayChannel): void {
     const current = () => !this.closedByUs && this.socketIds[index] === id;
     const relay = this.isRelay(index);
     if (relay) {
-      this.relayConnIds[index] = randomHex(16);
+      this.relayConnIds[index] = shared?.connId ?? randomHex(16);
       this.relayBinary[index] = false;
     }
 
@@ -1066,7 +1211,7 @@ export class SecureTransport implements Transport {
     let upgradeHandshake: Uint8Array | null = null;
     if (!relay && this.wasm && typeof this.wasm.prepare_upgrade_handshake === "function") {
       try {
-        const packet = this.wasm.prepare_upgrade_handshake(index, nowMs());
+        const packet = this.wasm.prepare_upgrade_handshake(index, this.engineNow());
         if (packet.length > 0 && packet.length * 2 <= 4096) {
           upgradeHandshake = packet;
           const sep = url.includes("?") ? "&" : "?";
@@ -1079,9 +1224,10 @@ export class SecureTransport implements Transport {
     }
 
     const dialStarted = nowMs();
-    let socket: WebSocket;
+    const openTimeout = relay && relayLink.weak ? SLOW_OPEN_TIMEOUT_MS : OPEN_TIMEOUT_MS;
+    let socket: PathSocket;
     try {
-      socket = new WebSocket(dialUrl);
+      socket = shared ?? new WebSocket(dialUrl);
     } catch (error) {
       this.handlers?.onError(
         error instanceof Error
@@ -1093,15 +1239,20 @@ export class SecureTransport implements Transport {
     }
     socket.binaryType = "arraybuffer";
     this.sockets[index] = socket;
+    if (shared) {
+      shared.expectingBulk = () =>
+        current() && this.activeIndex === index && this.pace.expectingBulk(nowMs());
+    }
     this.openTimers.set(
       id,
       setTimeout(() => {
         this.openTimers.delete(id);
         if (!current()) return;
+        if (relay) relayLink.noteTrouble();
         // Failing the path wakes the engine, which either selects another
         // path, re-dials it later, or reports the session offline.
         this.pathLost(index, id, "socket did not open in time");
-      }, OPEN_TIMEOUT_MS),
+      }, openTimeout),
     );
 
     socket.onopen = () => {
@@ -1111,9 +1262,21 @@ export class SecureTransport implements Transport {
         // A relay that accepted this socket is reachable and this device is
         // signed in: an older mint or presence failure no longer applies.
         this.pathFailures[index] = null;
+        if (nowMs() - dialStarted > LATE_MS) relayLink.noteTrouble();
         // The relay routes by conn_id, so the open frame must precede the
         // first Noise packet on the same socket.
         this.sendRelayOpen(index, socket);
+      } else if (this.paths.some((path) => path.kind === "relay")) {
+        // An intermediary can accept a WebSocket but never return the
+        // handshake. The engine's own timeout can pause behind an upload.
+        this.openTimers.set(
+          id,
+          setTimeout(() => {
+            this.openTimers.delete(id);
+            if (!current() || this.activeIndex === null || !this.isRelay(this.activeIndex)) return;
+            this.pathLost(index, id, "standby handshake timed out");
+          }, STANDBY_HANDSHAKE_MS),
+        );
       }
       if (upgradeHandshake) {
         // Message 2 can arrive in the same flight as the upgrade, so
@@ -1129,7 +1292,7 @@ export class SecureTransport implements Transport {
         this.sendPathPacket(index, socket, upgradeHandshake);
       } else {
         try {
-          this.wasm?.path_open(index, nowMs());
+          this.wasm?.path_open(index, this.engineNow());
         } catch (error) {
           this.reportFailure(error);
           return;
@@ -1181,6 +1344,10 @@ export class SecureTransport implements Transport {
       }
       this.pathLost(index, id, event.reason || "socket closed");
     };
+    // A shared socket may be open already: it reports that from here on.
+    shared?.start(() => {
+      if (current() && !this.notifiedClose) this.dial(index);
+    });
   }
 
   /**
@@ -1191,8 +1358,12 @@ export class SecureTransport implements Transport {
     if (this.closedByUs || this.socketIds[index] !== id) return;
     this.retireSocket(index);
     this.closedPaths.add(index);
+    if (!this.isRelay(index)) {
+      const delay = Math.min(30_000, (this.standbyRetries.get(index)?.delay ?? 1_000) * 2);
+      this.standbyRetries.set(index, { at: nowMs() + delay, delay });
+    }
     try {
-      this.wasm?.path_closed(index, reason, nowMs());
+      this.wasm?.path_closed(index, reason, this.engineNow());
     } catch {
       // The engine may already be closed.
     }
@@ -1234,7 +1405,7 @@ export class SecureTransport implements Transport {
     try {
       // Fails the path and schedules its re-dial after 0–3 s; the status it
       // emits arrives through `onStatus` before this returns.
-      this.wasm?.path_restarting(index, nowMs());
+      this.wasm?.path_restarting(index, this.engineNow());
     } catch {
       // The engine may already be closed.
     }
@@ -1271,6 +1442,10 @@ export class SecureTransport implements Transport {
    * wasm from here would re-enter it.
    */
   private onRedial(index: number): void {
+    // The engine and the real-time bound may request the same path on
+    // the same tick. Only one socket should be opened for that attempt.
+    const retry = this.standbyRetries.get(index);
+    if (retry) retry.at = Infinity;
     // Whatever the old socket still had queued belongs to a dead channel.
     this.outbound[index] = [];
     // The re-dialed path's handshake runs on the core's tick: tick fast.
@@ -1280,7 +1455,18 @@ export class SecureTransport implements Transport {
       // A re-dial is a good moment to pick up addresses the machine has
       // started or stopped advertising.
       this.reconcilePaths();
-      this.dial(index);
+      // A real-time retry can beat the engine to a closed standby. The
+      // pending socket will call path_open or fail on its own open timer.
+      if (
+        retry &&
+        this.sockets[index]?.readyState === WebSocket.CONNECTING &&
+        this.openTimers.has(this.socketIds[index] ?? 0)
+      ) {
+        return;
+      }
+      // If the engine timed out before the browser closed the old
+      // WebSocket, the replacement cannot safely reuse that socket.
+      this.dial(index, this.sockets[index]);
     });
   }
 
@@ -1302,12 +1488,13 @@ export class SecureTransport implements Transport {
       const path = this.paths[index];
       if (!path || latest.some((candidate) => same(candidate, path))) continue;
       this.retired.add(index);
+      this.standbyRetries.delete(index);
       this.retireSocket(index);
       this.closedPaths.delete(index);
       this.pathFailures[index] = null;
       mutated = true;
       try {
-        this.wasm.remove_path(index, nowMs());
+        this.wasm.remove_path(index, this.engineNow());
       } catch {
         // The engine may already be closed.
       }
@@ -1356,6 +1543,7 @@ export class SecureTransport implements Transport {
     for (const timer of this.openTimers.values()) clearTimeout(timer);
     this.openTimers.clear();
     this.sockets = [];
+    this.relayWrites.clear();
   }
 
   private onPacket(index: number, bytes: Uint8Array): void {
@@ -1373,7 +1561,7 @@ export class SecureTransport implements Transport {
   }
 
   /** Writes one Noise packet directly or inside a relay `data` frame. */
-  private sendPathPacket(index: number, socket: WebSocket, bytes: Uint8Array): void {
+  private sendPathPacket(index: number, socket: PathSocket, bytes: Uint8Array): void {
     if (!this.isRelay(index)) {
       sendSocket(socket, bytes);
       return;
@@ -1383,14 +1571,15 @@ export class SecureTransport implements Transport {
     // (ADR-211); JSON with a base64 payload otherwise.
     const binary = this.relayBinary[index] ? encodeBinaryRelayData(connId, bytes) : null;
     try {
-      socket.send(
+      const packet =
         binary ??
-          JSON.stringify({
-            conn_id: connId,
-            kind: "data",
-            payload: encodeBase64Url(bytes),
-          }),
-      );
+        JSON.stringify({
+          conn_id: connId,
+          kind: "data",
+          payload: encodeBase64Url(bytes),
+        });
+      socket.send(packet);
+      this.relayWrites.set(index, (this.relayWrites.get(index) ?? 0) + packet.length);
     } catch {
       // A racing close is handled by `onclose`.
     }
@@ -1411,7 +1600,7 @@ export class SecureTransport implements Transport {
     this.receive(index, frame.payload);
   }
 
-  private sendRelayOpen(index: number, socket: WebSocket): void {
+  private sendRelayOpen(index: number, socket: PathSocket): void {
     const machineId = this.options.remote?.machineId ?? "";
     const payload = encodeBase64Url(textEncoder.encode(JSON.stringify({ machine_id: machineId })));
     try {
@@ -1432,7 +1621,7 @@ export class SecureTransport implements Transport {
     this.handlers?.onError(error);
   }
 
-  private handleRelayEvent(index: number, id: number, socket: WebSocket, text: string): void {
+  private handleRelayEvent(index: number, id: number, socket: PathSocket, text: string): void {
     type RelayEvent = {
       type?: string;
       conn_id?: string | null;
@@ -1480,9 +1669,9 @@ export class SecureTransport implements Transport {
       // the session, so fail it now and let the engine re-dial it. One
       // exception: an older relay (2.1.x) also names the `conn_id` on
       // `relay_backpressure` for a dropped DATA frame on a live session.
-      // Once a session exists that is informational, like an error without a
-      // `conn_id` (a rate limit): the session layer retransmits whatever the
-      // relay dropped, and dropping a working path would only add a re-dial.
+      // Treat the advisory alone like an unscoped rate limit. If a sealed
+      // record was lost, authentication of the next packet fails and the
+      // session resumes on a replacement path.
       const informational = this.established && code === "relay_backpressure";
       if (event.conn_id && event.conn_id === connId && !informational) {
         this.pathLost(index, id, "relay refused the open");
@@ -1549,9 +1738,12 @@ export class SecureTransport implements Transport {
     let failed = false;
     try {
       if (!this.wasm) return;
-      this.wasm.receive(index, bytes, nowMs());
-      if (this.established && this.activeIndex === index)
+      this.wasm.receive(index, bytes, this.engineNow());
+      if (!this.isRelay(index)) this.standbyRetries.delete(index);
+      if (this.established && this.activeIndex === index) {
         this.authenticatedAt.set(index, Date.now());
+        this.pace.heard(nowMs(), bytes.length);
+      }
     } catch (error) {
       // A malformed or unauthenticated packet fails only its own path inside
       // the engine; the session goes on over the others (or a re-dial).
@@ -1564,22 +1756,54 @@ export class SecureTransport implements Transport {
     this.syncEngineTick();
   }
 
+  /** Relay pacing can stop the engine clock during an upload. Keep the
+   * engine's ordinary retries, but bound the wait for a closed, faster
+   * route in real time without putting a wake deadline on the relay. */
+  private nextStandbyRetry(): { index: number; at: number } | undefined {
+    if (!this.established || this.activeIndex === null || !this.isRelay(this.activeIndex)) {
+      return;
+    }
+    let first: { index: number; at: number } | undefined;
+    for (const [index, { at }] of this.standbyRetries) {
+      if (this.closedPaths.has(index) && at < (first?.at ?? Infinity)) first = { index, at };
+    }
+    return first;
+  }
+
   private tick(): void {
     this.timer = null;
     this.timerDeadline = 0;
     if (!this.wasm) return;
-    const now = nowMs();
-    this.lastTickAt = now;
+    this.dropSilentRelay();
+    // Dropping the last path can end the session, and may have set a timer.
+    if (!this.wasm || this.notifiedClose || this.closedByUs) return;
+    this.lastTickAt = nowMs();
     this.tickSoon = false;
     try {
-      this.wasm.tick(now);
+      this.wasm.tick(this.engineNow());
     } catch (error) {
       this.reportFailure(error);
       return;
     }
     // Closed from inside the tick: the close stopped the timer for good.
     if (!this.wasm || this.notifiedClose || this.closedByUs) return;
+    const retry = this.nextStandbyRetry();
+    if (retry && retry.at <= this.lastTickAt) this.onRedial(retry.index);
     this.scheduleTick();
+  }
+
+  /**
+   * Fails the active relay path once it has owed an answer for too long. The
+   * engine's own limit runs on its slowed clock, so on a relay path this one
+   * decides, in real time.
+   */
+  private dropSilentRelay(): void {
+    const active = this.activeIndex;
+    // A core that cannot say what it waits for runs on real time throughout.
+    if (active === null || typeof this.wasm?.next_deadline !== "function") return;
+    if (!this.pace.gaveUp(nowMs(), this.sockets[active]?.heardAgo)) return;
+    this.sockets[active]?.distrust?.();
+    this.pathLost(active, this.socketIds[active] ?? 0, "path stopped answering probes");
   }
 
   /**
@@ -1612,10 +1836,25 @@ export class SecureTransport implements Transport {
     const now = nowMs();
     let deadline: number | undefined;
     try {
-      deadline = this.wasm.next_deadline(now);
+      deadline = this.wasm.next_deadline(this.engineNow());
     } catch {
       return;
     }
+    const active = this.activeIndex;
+    const written = active === null ? 0 : (this.relayWrites.get(active) ?? 0);
+    this.relayWrites.clear();
+    const socket = active === null ? null : this.sockets[active];
+    this.pace.settle(now, {
+      written,
+      deadline,
+      aheadMs: socket?.aheadMs ?? 0,
+      buffered: socket?.bufferedAmount ?? 0,
+      dialing:
+        active === null &&
+        this.livePaths().some((index) => this.isRelay(index) && !this.closedPaths.has(index)),
+    });
+    // From here on in real time.
+    if (deadline !== undefined) deadline = this.pace.tickAt(deadline, now);
     // Nothing due: still tick now and then, as the native client does
     // (`rein_transport::client`), so a state the engine forgot to schedule
     // cannot leave the session stuck forever.
@@ -1628,6 +1867,8 @@ export class SecureTransport implements Transport {
     if (!this.established || now - this.lastTrafficAt < ACTIVE_TICK_WINDOW_MS) {
       deadline = Math.min(deadline, now + TICK_MS);
     }
+    const retry = this.nextStandbyRetry();
+    if (retry) deadline = Math.min(deadline, retry.at);
     if (this.tickSoon) deadline = Math.min(deadline, now);
     const floor = this.lastTickAt > 0 ? this.lastTickAt + MIN_TICK_GAP_MS : now;
     const target = Math.max(deadline, floor);
@@ -1693,10 +1934,30 @@ export class SecureTransport implements Transport {
     } catch {
       return;
     }
-    this.lastStatus = status;
+    const previous = this.activeIndex;
     this.activeIndex = status.active ? this.activeFrom(status) : null;
+    if (this.activeIndex !== previous) {
+      const relay = this.activeIndex !== null && this.isRelay(this.activeIndex);
+      this.pace.activate(relay, nowMs());
+    }
+    status = this.inRealTime(status);
+    this.lastStatus = status;
     if (this.activeIndex !== null) this.lastActiveIndex = this.activeIndex;
-    this.settleReplacement((status.candidates ?? []).map((candidate) => candidate.state));
+    const states = (status.candidates ?? []).map((candidate) => candidate.state);
+    // Match by position, as in settleReplacement. A socket opening or
+    // receiving the first handshake packet alone cannot prove readiness.
+    if (this.openTimers.size) {
+      const live = this.livePaths();
+      if (states.length === live.length) {
+        live.forEach((index, position) => {
+          if (states[position] !== "ready" && states[position] !== "active") return;
+          if (!this.isRelay(index) && this.sockets[index]?.readyState === WebSocket.OPEN) {
+            this.clearOpenTimer(this.socketIds[index] ?? 0);
+          }
+        });
+      }
+    }
+    this.settleReplacement(states);
     const handlers = this.handlers;
     queueMicrotask(() => {
       if (!this.notifiedClose) handlers?.onTransportStatus?.(status);
@@ -1713,6 +1974,21 @@ export class SecureTransport implements Transport {
       const { reason, error } = noSecurePathClose(status.detail);
       this.finishClose(1011, reason, false, this.closeFailure() ?? error);
     });
+  }
+
+  /** `status` with the active relay path's round trip in real milliseconds. */
+  private inRealTime(status: TransportStatus): TransportStatus {
+    const active = status.active;
+    if (this.activeIndex === null || !this.isRelay(this.activeIndex)) return status;
+    if (active?.rtt_ms == null) return status;
+    const rtt_ms = this.pace.realRtt(active.rtt_ms, nowMs());
+    return {
+      ...status,
+      active: { ...active, rtt_ms },
+      candidates: (status.candidates ?? []).map((candidate) =>
+        candidate.state === "active" ? { ...candidate, rtt_ms } : candidate,
+      ),
+    };
   }
 
   /**
@@ -1801,6 +2077,7 @@ export class SecureTransport implements Transport {
     this.freshSession = true;
     this.clearResumeRace();
     this.stopTimer();
+    this.dropPrefetchedRelay();
     this.dropSockets();
     try {
       this.wasm?.free();
@@ -1817,6 +2094,7 @@ export class SecureTransport implements Transport {
     this.activeIndex = null;
     this.lastActiveIndex = null;
     this.lastStatus = null;
+    this.pace.activate(false, nowMs());
     void this.run();
   }
 
@@ -1834,6 +2112,7 @@ export class SecureTransport implements Transport {
     this.notifiedClose = true;
     this.clearResumeRace();
     this.stopTimer();
+    this.dropPrefetchedRelay();
 
     // A failed resume must not poison every later attempt: drop the ticket so
     // the next transport starts a fresh logical session. A first handshake
@@ -1949,7 +2228,7 @@ function hasPendingPairing(): boolean {
   }
 }
 
-function sendSocket(socket: WebSocket, bytes: Uint8Array): void {
+function sendSocket(socket: PathSocket, bytes: Uint8Array): void {
   try {
     socket.send(bytes);
   } catch {
@@ -1958,7 +2237,7 @@ function sendSocket(socket: WebSocket, bytes: Uint8Array): void {
   }
 }
 
-function closeSocket(socket: WebSocket | null): void {
+function closeSocket(socket: PathSocket | null): void {
   if (!socket) return;
   if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
     try {

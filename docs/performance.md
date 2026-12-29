@@ -60,9 +60,17 @@ otherwise load it lazily (see below).
 - **The thread projection is copy-on-write.** Folding an event copies only the turn it touches, and
   a page of a replay folds into one draft, so a replay costs time proportional to its events, not
   events × turns. Turns an event did not touch keep their identity.
-- **A long thread opens at its newest turns (ADR-229).** A client with nothing saved asks the
-  daemon for the newest 20 turns (`get_thread` with `tail_turns`, when `hello.thread_tail` says the
-  daemon reads it). The daemon cuts where no turn was running, so each turn arrives whole, and
+- **On slow links, the conversation on screen comes first.** At a measured round trip of 400 ms
+  or more, the app skips speculative thread reads and drops subscriptions for unpinned threads
+  read ahead but never opened. Relay and Tailscale connections also use this behavior when the
+  browser reports data saver, a 3G or slower connection, or at most 1 Mbps of download bandwidth.
+  Relay sessions also share recent evidence of a slow connection, such as a stalled dial.
+  If the first page is short, older messages wait for the reader to scroll back or tap the
+  button. After a reconnect, the app requests the visible conversation before other retained
+  transcripts.
+- **A long thread opens at its newest turns (ADR-229).** The client asks for the newest 20 turns,
+  or 6 on a slow link, with `get_thread` and `tail_turns` when the daemon advertises `hello.thread_tail`.
+  The daemon cuts where no turn was running, so each turn arrives whole, and
   says where older events end (`earlier`). A quiet line at the top of the thread reads the 20
   turns before when it scrolls into view, and the store puts them in front of what is shown. So
   opening a thread costs what is on screen, not the thread's age: a 2,000-turn thread opens from

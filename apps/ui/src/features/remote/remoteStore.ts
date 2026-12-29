@@ -119,7 +119,6 @@ import {
   onDeviceRevoked,
   pollDeviceGrant,
   type RemoteCredentials,
-  readCredentials,
   startDeviceGrant,
   startLogin,
   writeCredentials,
@@ -810,19 +809,19 @@ export function initializeRemote(): void {
 
   void (async () => {
     try {
-      const credentials = await readSavedAccount();
-      if (!credentials) {
+      const client = await loadSavedClient();
+      if (client !== currentConnectClient()) return;
+      if (!client) {
         // No account, no switches to wait for.
         noteReadSettled();
         patch({ phase: "signed_out", connectUrl: initialConnectUrl() });
         return;
       }
-      setConnectClient(new ConnectClient(credentials));
       patch({
         phase: "signed_in",
-        connectUrl: credentials.connectUrl,
-        user: credentials.user,
-        device: credentials.device,
+        connectUrl: client.connectUrl,
+        user: client.user,
+        device: client.device,
         error: null,
       });
       await refresh();
@@ -861,15 +860,15 @@ export function initializeRemote(): void {
 const SAVED_ACCOUNT_RETRY_MS = [1_000, 3_000, 8_000] as const;
 
 /**
- * Reads the saved account at start (ADR-100). A secret store that can't
- * answer yet (a keystore still starting) is asked again a few times before
- * the start gives up with an error; it never reads as signed out, which
- * would hide a session that is still there.
+ * Share the first credential read and any token refresh with the relay dial.
+ * Replacing its client mid-dial can make the first attempt look signed out.
+ * Retry a secret store that is still starting (ADR-100). An unreadable
+ * session must never be mistaken for a sign-out.
  */
-async function readSavedAccount(): Promise<RemoteCredentials | null> {
+async function loadSavedClient(): Promise<ConnectClient | null> {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await readCredentials();
+      return await loadConnectClient();
     } catch (error) {
       const wait = SAVED_ACCOUNT_RETRY_MS[attempt];
       if (wait === undefined) throw error;

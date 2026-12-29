@@ -21893,3 +21893,141 @@ app's (ADR-098).
 
 A client that let the relay exchange the code has to call `/complete` itself. An operator can take
 `/v1/auth/<id>/callback` off the provider's list.
+
+## ADR-292: Relay sockets are shared between computers, and the daemon races the relay's addresses
+
+**Status:** accepted. Extends ADR-113, ADR-115 and ADR-178.
+
+### Context
+
+The app connects to every computer of the account at once (ADR-115), and each relay path opened a
+socket of its own. Each one cost a signed proof, TCP, TLS, a WebSocket upgrade and the relay's
+sign-in checks before its `open` could be sent. The same was paid again whenever a daemon restarted,
+although the app's own link to the relay was fine. The relay also keeps at most eight sockets per
+device and drops the oldest, so more computers than that pushed each other out.
+
+The relay never needed this. A socket is authenticated as the device, each `open` is authorised by
+itself, and frames route by `conn_id`. Daemons already share theirs (ADR-037).
+
+On the daemon's side, the relay's addresses were tried one after another. Where IPv6 goes nowhere, the
+first could use the whole 10 s dial deadline on every attempt.
+
+### Decision
+
+- **Up to two sessions share a relay socket** (`relaySockets.ts`). Updated daemons start
+  with 64 KiB per session for all traffic including replay. The two initial windows
+  together take about 16 seconds at 64 kbit/s. Only prompt bulk delivery allows
+  the window to grow (ADR-293). Each session keeps its own `conn_id`, Noise channel and resume ticket.
+- **A socket is shared only while it looks alive.** Heard from in the last 2 s, it is used at once.
+  Quieter, it is pinged, and a new one is dialed after 250 ms. A resume's replacement never uses the
+  socket it replaces, and a dial older than a second is not joined.
+- **An unused socket stays for 30 s** so a daemon that restarts can be reached over it. It continues
+  to receive presence updates for the account. Signing out or replacing the account closes all its
+  sockets immediately.
+- **An "online" report wakes a waiting relay path** so it can reconnect before its next retry.
+- **Relay setup starts as soon as the switch check allows it.** Account startup and the first dial
+  share a credential read and any token refresh. Signing a new proof still needs the wasm core.
+- **The daemon starts the next address after 250 ms,** alternating IPv6 and IPv4 (RFC 8305).
+
+### Consequences
+
+On a warm socket the relay path starts with its `open`. The handshake and the app's own first requests
+still cross the relay. A cold start still needs a new socket. If a shared socket drops, up to two
+sessions reconnect together. A large download from one computer can delay another's frames.
+The wire format is unchanged.
+
+## ADR-293: The transport paces itself to a poor relay link
+
+**Status:** accepted. Extends ADR-091, ADR-113, ADR-127 and ADR-292.
+
+### Context
+
+On a slow link such as airplane Wi-Fi, a round trip can take a second or more.
+The transport's fixed timers could make that worse.
+
+- Both ends sent every unacknowledged record again after 250 ms. A relay path is a chain of
+  WebSockets, which neither lose nor reorder, so on a slow link those were copies that joined the same
+  queue. A page of a thread could cross the link several times.
+- A relay path failed when a ping went unanswered for 4 s, even while data was arriving. A pong
+  behind a 768 KiB download waits longer than that below about 1.5 Mbit/s. The new path was then sent
+  the whole window again.
+- A new relay socket had 8 s, and a hello 6 s. Giving up started the same round trips over.
+
+### Decision
+
+- **The adapter slows the engine's clock on a relay path.** The engine takes the time as an argument,
+  so pacing works with the existing wasm API. How far it slows follows the measured round trip, unsent bytes in the
+  browser and downloads in progress. The adapter also checks for a silent relay path in real time.
+- **Relay acknowledgements can bypass the paced timer.** After sending 32 KiB or
+  48 records without progress or retrying a record, the daemon requests the browser's current
+  acknowledgement with a transport Ping. The existing engine returns it in the Pong without
+  waiting for a tick. Smaller attachment chunks also bound how much upload data goes ahead
+  of a reply on the same socket.
+- **High delay can coexist with high bandwidth.** Prompt bulk acknowledgements allow the
+  daemon to increase its relay window to 512 KiB. It accounts for transmission time
+  before inferring queueing delay. The daemon reserves 16 KiB of extra queue space so
+  small live events cannot keep a whole download fragment waiting for admission.
+  All uploads to a machine share a budget starting at one 32 KiB
+  chunk and growing to at most 16 chunks or 512 KiB. Uploads estimate the transmission
+  time for all bytes outstanding at each send before reducing the budget for excess delay.
+  Direct paths use the same chunks so a handoff does not strand an oversized upload
+  on a slow relay. The browser engine
+  limits replay to 64 KiB at once and the adapter accounts for the framed bytes,
+  including replays. Uploads keep their acknowledgement listeners during session
+  recovery and query the accepted byte count after a session ends. A started download
+  can wait two to eight minutes between chunks while other files or thread fragments
+  arrive. The limit depends on stream count and observed delivery intervals. Each machine measures
+  its own latency. The device uses the lowest recent relay latency and checks the relay
+  separately when a machine stops answering.
+- **The native client uses the daemon's relay window and probes.** A delayed
+  acknowledgement triggers a Ping. Repeating data requires evidence of a gap.
+  Native relay handshakes get at least 20 seconds, including outbound MCP tunnels.
+  An established active relay gets at least 15 seconds to deliver a full record before
+  silence triggers a reconnect. A closed socket still fails immediately.
+- **The client engine replays the window only when the active path changes.** A standby
+  failure or a handshake on another path leaves in-flight uploads alone. Authenticated
+  traffic on an active relay keeps it alive while a Pong waits behind a long download.
+  Browser clients pick up these engine changes when the transport wasm is regenerated.
+- **The daemon measures each path separately.** Moving between attached paths preserves
+  their measurements and sends records that the newly active path has never carried.
+  A relay timeout sends a small Ping. Unanswered probes back off to ten seconds.
+  Only a selective acknowledgement or a matching Pong showing a gap triggers a retry
+  of the oldest missing session record. A repair invalidates earlier probes. If the relay
+  drops a sealed packet, the next one fails authentication and a new path resumes the
+  session. An unscheduled failure makes the next driver tick due immediately. While
+  the browser slows engine time, closed LAN and Tailscale paths still get a retry
+  within 30 seconds of real time. Receiving a bare acknowledgement leaves any acknowledgement owed in the
+  other direction pending.
+- **The daemon keeps silent relay paths for at least 35 s** to leave room for the client's
+  25 s watchdog. The default for other paths in the shipped daemon is 15 s.
+- **The browser allows more time on a poor link** for opening, probing, resuming and requests.
+  Once the daemon has answered a known device's one-round-trip relay handshake, it allows
+  30 s by default for the final proof. The initial relay handshake has a 20 s minimum
+  to match the browser's slow-link budget. Direct paths keep their existing deadline.
+  Thread reads and file downloads allow 15 s for the first large record even when
+  latency is low. The other channel sharing that socket gets the same grace for a
+  pending probe. When sending a ping the client also accounts for earlier uploads
+  on the socket. Later writes cannot extend the allowance. Wake deadlines and
+  authenticated receive times stay independent. Default thread reads, download
+  announcements and upload setup, query and commit requests allow up to two
+  minutes while bulk data arrives. Acknowledgements for chunks sent ahead of
+  the request can add up to two minutes for upload replay. Both allowances
+  expire after 25 s without progress. An explicit request deadline stays fixed.
+
+### Consequences
+
+On a poor link a dead path can look online for about 12 s, or about 27 s during bulk transfers,
+after a previous stall or when other sessions still receive traffic on the same socket. The browser
+estimates how long queued uploads will take to drain at 64 kbit/s. That estimate can persist for
+up to 25 s after a fast upload. A silent failure on a second machine sharing the socket can take
+longer to detect during that period. Socket close events and explicit wake probes remain prompt.
+
+Bulk progress extends the wait for an answer within a session. If the entire session ends after
+the original request deadline, the client does not automatically resend that request. Switching
+paths within the same session keeps the read alive.
+
+The first long stall on a link that was good until then can still cost one re-dial. An older daemon
+still sends copies after 250 ms and closes a path after 5 s without a packet, so it needs the
+update for most of the saving. A record is up to 64 KiB, and a small answer behind one waits
+for all of it. A link that cannot deliver even one record within the extended wait can still
+stall and reconnect repeatedly. The wire format is unchanged.

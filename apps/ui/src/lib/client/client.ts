@@ -53,6 +53,7 @@ import {
   emitScheduleFrame,
   emitUsageFrame,
 } from "./frames";
+import { relayLink } from "./linkPace";
 import { isRepeatableRead } from "./repeatable";
 import type {
   ClientOptions,
@@ -847,6 +848,8 @@ function isNotificationEvent(event: Event): boolean {
 type Pending = {
   id: number;
   body: ClientRequest;
+  /** Last acknowledgement of an upload chunk sent ahead of this request. */
+  uploadAckAt?: number;
   resolve: (body: ResponseBody) => void;
   reject: (error: ReinRequestError) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -927,6 +930,27 @@ function onceRequestType(body: ClientRequest): ClientRequest["type"] {
   return body.type === "once" ? body.request.type : body.type;
 }
 
+/** Reads that can wait behind a large, partially reassembled reply. */
+function bulkRead(type: ClientRequest["type"]): boolean {
+  return (
+    type === "get_thread" || type === "list_threads" || type === "get_blob" || type === "fs_download"
+  );
+}
+
+/** Upload control replies also queue behind reads on the same session. */
+function waitsForBulk(type: ClientRequest["type"]): boolean {
+  return (
+    bulkRead(type) || type === "begin_upload" || type === "query_upload" || type === "commit_upload"
+  );
+}
+
+/** Later blob ranges can queue behind the same traffic as their bytes. */
+function defaultRequestMs(body: ClientRequest, timeoutMs: number): number {
+  return body.type === "get_blob" && (body.range?.offset ?? 0) > 0
+    ? Math.max(timeoutMs, 30_000)
+    : timeoutMs;
+}
+
 /** Whether `body` is sent wrapped in `once` to a daemon that takes it (ADR-210). */
 export function sentOnce(body: ClientRequest): boolean {
   return ONCE_ACTIONS.has(body.type);
@@ -983,6 +1007,9 @@ const IDLE_PROBE_MS = 10_000;
 const LIVENESS_DEAD_MS = 15_000;
 /** Allow slow daemon work, but control traffic alone cannot sustain a session. */
 const BUSY_LIMIT_MS = 60_000;
+/** A large reply can take over a minute to cross a 64 kbit/s relay. */
+const BULK_READ_LIMIT_MS = 120_000;
+const BULK_PROGRESS_MS = 25_000;
 /**
  * The same two checks for a connection kept in the background (ADR-115): a
  * computer whose threads are listed but not open. Its daemon still sends every
@@ -1237,7 +1264,7 @@ export class ReinClient {
   private heldAppearance: MachineAppearance | undefined;
   private readonly pending = new Map<number, Pending>();
   /** The server frame being joined from chunks, if any. */
-  private receivedChunk: { index: number; text: string } | null = null;
+  private receivedChunk: { index: number; text: string; at: number } | null = null;
 
   private transport:
     | (Transport & { hasFreshPacket?: () => boolean; readonly relayOnly?: boolean })
@@ -1315,18 +1342,21 @@ export class ReinClient {
   private wakeListenersInstalled = false;
   private readonly onWake = (): void => this.wake();
   /** A network change: the paths may be gone, re-dial them. */
-  private readonly onNetworkWake = (): void => this.wake({ redial: true });
+  private readonly onNetworkWake = (event: globalThis.Event): void => {
+    relayLink.networkChanged(event);
+    this.wake({ redial: true });
+  };
   /**
    * `navigator.connection` also fires for new speed estimates (`rtt`,
    * `downlink`), often while a slow dial is still under way. Only another
    * `type` is a network change. Anything else at most probes a finished
    * session, which re-dials if nothing answers, and leaves a dial alone.
    */
-  private readonly onNetworkInfoChange = (): void => {
+  private readonly onNetworkInfoChange = (event: globalThis.Event): void => {
     const type = this.networkInfo?.type;
     if (type !== this.networkType) {
       this.networkType = type;
-      this.onNetworkWake();
+      this.onNetworkWake(event);
     } else if (this.handshaken) {
       this.wake();
     }
@@ -1824,6 +1854,23 @@ export class ReinClient {
     return () => this.terminalListeners.delete(listener);
   }
 
+  /**
+   * Call the returned function when this chunk is acknowledged. During
+   * handoff the engine can replay an entire upload window ahead of a read.
+   * Later chunks must never keep an older request alive.
+   */
+  trackUploadChunk(): () => void {
+    const transport = this.transport;
+    const before = this.frameId;
+    return () => {
+      if (!transport || transport !== this.transport || before === this.frameId) return;
+      const now = Date.now();
+      for (const pending of this.pending.values()) {
+        if (pending.id > before) pending.uploadAckAt = now;
+      }
+    };
+  }
+
   /** Sends one binary frame, such as PTY input or a blob chunk. */
   sendBinary(data: Uint8Array | ArrayBuffer): void {
     if (!this.socketOpen || !this.transport) {
@@ -2185,8 +2232,13 @@ export class ReinClient {
     if (body.type === "hello" || body.type === "subscribe") {
       return this.dispatch(body, options);
     }
-    const timeoutMs = options.timeoutMs ?? this.options.requestTimeoutMs;
-    const deadline = Date.now() + timeoutMs;
+    // An explicit application deadline (e.g. an install hold) stays fixed.
+    const fixed = options.timeoutMs !== undefined;
+    const slack = fixed ? 0 : (this.transport?.slackMs?.() ?? 0);
+    const timeoutMs =
+      (options.timeoutMs ?? defaultRequestMs(body, this.options.requestTimeoutMs)) + slack;
+    const started = Date.now();
+    const deadline = started + timeoutMs;
     if (options.pipelineAfterHello) {
       await this.untilHelloSent(timeoutMs);
     } else {
@@ -2303,6 +2355,8 @@ export class ReinClient {
         return (await this.dispatch(wire as typeof body, {
           timeoutMs: Math.max(1, deadline - Date.now()),
           allowedMs: timeoutMs,
+          final: fixed || slack > 0,
+          ...(!fixed && waitsForBulk(body.type) ? { bulkUntil: started + BULK_READ_LIMIT_MS } : {}),
         })) as ResponseOf<T>;
       } catch (error) {
         if (written && neverDispatched(error)) throw written;
@@ -2453,8 +2507,9 @@ export class ReinClient {
   private async dispatch<T extends ClientRequest["type"]>(
     body: Extract<ClientRequest, { type: T }>,
     // `allowedMs` is all the time the caller gave, for the error to name: a
-    // copy sent again after a drop has only what is left of it.
-    options: { timeoutMs?: number; allowedMs?: number } = {},
+    // copy sent again after a drop has only what is left of it. `final` is a
+    // deadline that cannot be extended again.
+    options: { timeoutMs?: number; allowedMs?: number; final?: boolean; bulkUntil?: number } = {},
   ): Promise<ResponseOf<T>> {
     if (!this.socketOpen || !this.transport) {
       throw new ReinRequestError(clientProto("internal", "notConnected"));
@@ -2470,6 +2525,7 @@ export class ReinClient {
       this.subscribeSince = subscribe.since_seq ?? null;
     }
     const timeoutMs = options.timeoutMs ?? this.options.requestTimeoutMs;
+    const sentAt = Date.now();
     const pending: Pending = {
       id,
       body,
@@ -2482,7 +2538,23 @@ export class ReinClient {
     const promise = new Promise<ResponseBody>((resolve, reject) => {
       pending.resolve = resolve;
       pending.reject = reject;
-      pending.timer = setTimeout(() => {
+      const expire = (slack: number) => {
+        // A secure frame is delivered only after reassembly. Its fragments
+        // have no request id, so only opt-in requests get this bounded grace.
+        // An ordinary ping, presence or data for a sibling never extends it.
+        if (options.bulkUntil !== undefined) {
+          const ackAt = pending.uploadAckAt ?? Number.NEGATIVE_INFINITY;
+          const progress = Math.max(this.bulkProgressAt(), ackAt);
+          const now = Date.now();
+          // Preserve the reply budget after a slow replay, charging at most
+          // another two minutes for the time spent behind earlier chunks.
+          const queued = Math.min(BULK_READ_LIMIT_MS, Math.max(0, ackAt - sentAt));
+          const until = Math.min(options.bulkUntil + queued, progress + BULK_PROGRESS_MS);
+          if (progress >= sentAt && progress <= now && until > now) {
+            pending.timer = setTimeout(() => expire(until - sentAt - timeoutMs), until - now);
+            return;
+          }
+        }
         this.pending.delete(id);
         reject(
           new ReinRequestError(
@@ -2490,20 +2562,29 @@ export class ReinClient {
               // A `once` copy is named by the action it carries (ADR-210).
               params: {
                 request: onceRequestType(body),
-                seconds: Math.round((options.allowedMs ?? timeoutMs) / 1000),
+                seconds: Math.round(((options.allowedMs ?? timeoutMs) + slack) / 1000),
               },
             }),
             id,
           ),
         );
+      };
+      // The link may turn out to be a poor one only while this waits: then
+      // the answer gets the extra time once, now (ADR-293).
+      pending.timer = setTimeout(() => {
+        const slack = options.final ? 0 : (this.transport?.slackMs?.() ?? 0);
+        if (slack > 0) pending.timer = setTimeout(() => expire(slack), slack);
+        else expire(0);
       }, timeoutMs);
     });
 
     this.pending.set(id, pending);
 
+    const finishRead = bulkRead(onceRequestType(body)) ? this.transport.expectBulk?.() : undefined;
     try {
       this.sendFrame(JSON.stringify(frame), id);
     } catch (error) {
+      finishRead?.(false);
       clearTimeout(pending.timer);
       this.pending.delete(id);
       throw new ReinRequestError(
@@ -2516,7 +2597,14 @@ export class ReinClient {
       );
     }
 
-    return (await promise) as ResponseOf<T>;
+    let streaming = false;
+    try {
+      const result = await promise;
+      streaming = result?.type === "blob" || result?.type === "fs_download";
+      return result as ResponseOf<T>;
+    } finally {
+      finishRead?.(streaming);
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -3100,7 +3188,7 @@ export class ReinClient {
       return false;
     }
     if (frame.index === 0) {
-      this.receivedChunk = { index: 0, text: frame.data };
+      this.receivedChunk = { index: 0, text: frame.data, at: Date.now() };
     } else if (this.receivedChunk === null || frame.index !== this.receivedChunk.index + 1) {
       this.receivedChunk = null;
       this.patchSnapshot({
@@ -3110,6 +3198,7 @@ export class ReinClient {
     } else {
       this.receivedChunk.index = frame.index;
       this.receivedChunk.text += frame.data;
+      this.receivedChunk.at = Date.now();
     }
     if (frame.last && this.receivedChunk !== null) {
       const joined = this.receivedChunk.text;
@@ -4019,16 +4108,19 @@ export class ReinClient {
    * since the probe went out proves the link, and a deadline that passed
    * while the device slept is retried, never judged (ADR-092).
    */
-  private probeLink(deadlineMs: number, redialBefore = false, afterRedial = false): void {
+  private probeLink(waitMs: number, redialBefore = false, afterRedial = false): void {
     if (this.probing || !this.socketOpen || !this.handshaken) return;
     if (this.busySince !== null && this.keepFreshPath()) return;
     const transport = this.transport;
     if (!transport) return;
     this.probing = true;
+    // On a poor relay link the transport judges the path itself, sooner.
+    const slack = transport.slackMs?.() ?? 0;
+    const deadlineMs = slack > 0 ? Math.max(waitMs + slack, 28_000) : waitMs;
     if (redialBefore) transport.redialNow?.();
     const redialed = afterRedial || (redialBefore && transport.redialNow !== undefined);
     const started = Date.now();
-    this.dispatch(this.probeRequest(), { timeoutMs: Math.max(1, deadlineMs) }).then(
+    this.dispatch(this.probeRequest(), { timeoutMs: Math.max(1, deadlineMs), final: true }).then(
       () => {
         if (this.transport !== transport) return;
         this.probing = false;
@@ -4073,12 +4165,24 @@ export class ReinClient {
     return this.pingSupported ? { type: "ping" } : { type: "list_hosts" };
   }
 
+  /** Latest bulk record or reply fragment on this session, excluding pings and siblings. */
+  bulkProgressAt(): number {
+    return Math.max(
+      this.transport?.lastBulkAt?.() ?? Number.NEGATIVE_INFINITY,
+      this.receivedChunk?.at ?? Number.NEGATIVE_INFINITY,
+    );
+  }
+
   /** Authenticated control packets can still arrive while a daemon request
    * blocks list_hosts. Recheck path freshness without queuing more requests
    * or moving the deadline forward until an application frame arrives. */
   private keepFreshPath(): boolean {
     const since = this.busySince ?? this.lastInboundAt;
-    if (Date.now() - since >= BUSY_LIMIT_MS || !this.transport?.hasFreshPacket?.()) return false;
+    const now = Date.now();
+    const age = now - this.bulkProgressAt();
+    const downloading = age >= 0 && age < BULK_PROGRESS_MS;
+    if (now - since >= (downloading ? BULK_READ_LIMIT_MS : BUSY_LIMIT_MS)) return false;
+    if (!downloading && !this.transport?.hasFreshPacket?.()) return false;
     this.busySince = since;
     this.scheduleLiveness();
     return true;

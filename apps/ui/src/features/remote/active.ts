@@ -156,7 +156,7 @@ export function pathsFor(active: ActiveRemote): PathConfig[] {
   const relay = active.relay || active.addresses.some((address) => address.startsWith("relay:"));
   for (const address of active.addresses) {
     // `relay:<connect base>` is a marker, not a dialable endpoint: the
-    // authenticated URL is minted per attempt.
+    // authenticated URL is minted per socket.
     if (!address.trim() || address.startsWith("relay:")) continue;
     let endpoint: string;
     try {
@@ -169,8 +169,7 @@ export function pathsFor(active: ActiveRemote): PathConfig[] {
     paths.push({ kind: kindForEndpoint(endpoint), endpoint });
   }
   if (relay) {
-    // The endpoint is a label; `SecureTransport` replaces it with a freshly
-    // minted authenticated URL before every attempt.
+    // The endpoint is a label. A path can join an existing relay socket.
     paths.push({ kind: "relay", endpoint: "relay" });
   }
   return paths;

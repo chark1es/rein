@@ -179,6 +179,8 @@ pub struct SessionLayer {
     next_msg_id: u64,
     send: VecDeque<SendSlot>,
     send_bytes: usize,
+    /// Last record carried over to a browser relay from the previous path.
+    replay_through: Option<u64>,
     max_window_records: usize,
     max_window_bytes: usize,
     recv_next: u64,
@@ -222,6 +224,7 @@ impl SessionLayer {
             next_msg_id: 1,
             send: VecDeque::new(),
             send_bytes: 0,
+            replay_through: None,
             max_window_records: DEFAULT_WINDOW_RECORDS,
             max_window_bytes: DEFAULT_WINDOW_BYTES,
             recv_next: 1,
@@ -275,6 +278,7 @@ impl SessionLayer {
     /// below its reported position (for example after a client restart).
     pub fn reset_outgoing(&mut self, next_seq: u64) {
         self.send.clear();
+        self.replay_through = None;
         self.send_bytes = 0;
         self.next_seq = next_seq.max(1);
     }
@@ -387,18 +391,38 @@ impl SessionLayer {
         Ok(())
     }
 
+    /// On a browser handoff the attachment scheduler cannot take back
+    /// frames already in the session. Replay one small flight at a time.
+    pub(crate) fn begin_client_replay(&mut self, relay: bool) {
+        self.replay_through = if relay {
+            self.send.back().map(|slot| slot.record.seq)
+        } else {
+            None
+        };
+        // Every carried slot becomes due as soon as it fits the new path,
+        // even if its last send on the previous path was only a moment ago.
+        for slot in &mut self.send {
+            slot.sent = false;
+        }
+    }
+
+    fn client_window(&self) -> usize {
+        self.server_window(self.replay_through.map(|_| 64 * 1024))
+    }
+
     /// Records that can go out now.
     ///
     /// `all` ignores the retransmit timer and re-sends every unacknowledged
     /// record, which is exactly what a path switch needs.
     pub fn sendable(&mut self, now_ms: u64, rto_ms: u64, all: bool) -> Vec<Outgoing> {
         let mut out = Vec::new();
-        for slot in &mut self.send {
+        let count = self.client_window();
+        for slot in self.send.iter_mut().take(count) {
             let due = all || !slot.sent || now_ms.saturating_sub(slot.last_sent_ms) >= rto_ms;
             if !due {
                 continue;
             }
-            if slot.sent {
+            if slot.attempts > 0 {
                 self.retransmits += 1;
             }
             slot.sent = true;
@@ -438,13 +462,10 @@ impl SessionLayer {
     pub fn on_record(&mut self, record: Incoming, now_ms: u64) -> Result<(), SessionError> {
         self.apply_peer_ack(record.ack);
         match record.kind {
-            IncomingKind::Ack => {
-                self.ack_due = false;
-                self.last_ack_at_ms = now_ms;
-                Ok(())
-            }
             IncomingKind::Data => self.accept_data(record, now_ms),
-            IncomingKind::Control => Ok(()),
+            // An acknowledgement concerns the opposite direction. It
+            // neither creates nor cancels the ack owed for incoming data.
+            IncomingKind::Ack | IncomingKind::Control => Ok(()),
         }
     }
 
@@ -472,6 +493,7 @@ impl SessionLayer {
         let retransmit = self
             .send
             .iter()
+            .take(self.client_window())
             .map(|slot| {
                 if slot.sent {
                     slot.last_sent_ms.saturating_add(rto_ms)
@@ -532,6 +554,9 @@ impl SessionLayer {
     }
 
     fn apply_peer_ack(&mut self, ack: u64) {
+        if self.replay_through.is_some_and(|through| ack >= through) {
+            self.replay_through = None;
+        }
         if ack > self.peer_ack {
             self.peer_ack = ack;
         }
@@ -761,6 +786,67 @@ pub enum SessionError {
     BadTicket,
 }
 
+impl SessionLayer {
+    /// Bound replies and resume replays as well as downloads. Charge
+    /// tiny records for their padding and framing too.
+    fn server_window(&self, relay_bytes: Option<usize>) -> usize {
+        let Some(limit) = relay_bytes else {
+            return self.send.len();
+        };
+        let mut bytes = 0;
+        self.send
+            .iter()
+            .take(192)
+            .take_while(|slot| {
+                bytes += slot.record.payload.len().max(512);
+                bytes <= limit
+            })
+            .count()
+    }
+
+    /// Returns the eligible records and whether the last one is being sent
+    /// for the first time on any path (an unambiguous RTT sample).
+    pub(crate) fn server_sendable(
+        &mut self,
+        relay_bytes: Option<usize>,
+        now_ms: u64,
+        due_at: impl Fn(&Outgoing) -> Option<u64>,
+    ) -> (Vec<Outgoing>, bool) {
+        let count = self.server_window(relay_bytes);
+        let mut records = Vec::new();
+        let mut fresh = false;
+        for slot in self.send.iter_mut().take(count) {
+            if !due_at(&slot.record).is_some_and(|at| at <= now_ms) {
+                continue;
+            }
+            fresh = !slot.sent;
+            if slot.sent {
+                self.retransmits += 1;
+            }
+            slot.sent = true;
+            slot.attempts += 1;
+            records.push(slot.record.clone());
+        }
+        (records, fresh)
+    }
+
+    /// Use exactly the same eligible prefix for scheduling. An unsent slot
+    /// beyond it waits for an acknowledgement, not a timer that spins.
+    pub(crate) fn server_deadline(
+        &self,
+        relay_bytes: Option<usize>,
+        ack_delay_ms: u64,
+        due_at: impl Fn(&Outgoing) -> Option<u64>,
+    ) -> Option<u64> {
+        self.send
+            .iter()
+            .take(self.server_window(relay_bytes))
+            .filter_map(|slot| due_at(&slot.record))
+            .chain(self.ack_due.then(|| self.last_ack_at_ms.saturating_add(ack_delay_ms)))
+            .min()
+    }
+}
+
 /// How full the retransmit buffer may be, in bytes, once a download frame has
 /// joined it: one frame of the largest size and 256 KiB more.
 ///
@@ -780,10 +866,14 @@ impl SessionLayer {
     /// window now: it fits, and leaves everything retained within
     /// [`DOWNLOAD_WINDOW_BYTES`] and [`DOWNLOAD_WINDOW_RECORDS`].
     pub fn has_room_for_download(&self, payload_len: usize) -> bool {
+        self.has_room_for_download_with_limit(payload_len, DOWNLOAD_WINDOW_BYTES)
+    }
+
+    pub(crate) fn has_room_for_download_with_limit(&self, payload_len: usize, limit: usize) -> bool {
         let fragments = payload_len.div_ceil(MAX_FRAGMENT_BYTES).max(1);
         self.has_room_for(payload_len)
             && self.send.len() + fragments <= DOWNLOAD_WINDOW_RECORDS
-            && self.send_bytes + payload_len <= DOWNLOAD_WINDOW_BYTES
+            && self.send_bytes + payload_len <= limit.min(DOWNLOAD_WINDOW_BYTES)
     }
 }
 
@@ -841,6 +931,22 @@ mod tests {
         assert_eq!(delivered[0].as_text(), Some("one"));
         assert_eq!(delivered[1].as_text(), Some("two"));
         assert_eq!(sender.unacked_records(), 0);
+    }
+
+    #[test]
+    fn a_crossing_ack_does_not_cancel_or_delay_the_ack_for_data() {
+        let mut layer = SessionLayer::new();
+        let mut incoming = data(false, b"reply".to_vec());
+        incoming.seq = 1;
+        incoming.msg_id = 1;
+        layer.on_record(incoming, 10).unwrap();
+        let mut ack = data(false, Vec::new());
+        ack.kind = IncomingKind::Ack;
+        ack.seq = 0;
+        layer.on_record(ack, 35).unwrap();
+        assert_eq!(layer.next_deadline(250, 40), Some(40));
+        assert!(layer.should_ack(40, 40));
+        assert_eq!(layer.next_deadline(250, 40), None);
     }
 
     #[test]

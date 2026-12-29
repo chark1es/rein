@@ -728,6 +728,63 @@ fn path_timeouts_depend_on_the_kind_of_path() {
 }
 
 #[test]
+fn a_missing_sealed_relay_record_requires_a_new_path_and_replay() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Relay);
+    let now = harness.now;
+    harness.peer.queue(AppFrame::text("before"), now);
+    harness.peer.queue(AppFrame::text("missing"), now);
+    let mut outgoing = harness.peer.session.as_mut().unwrap().sendable(now, false).into_iter();
+    let server = harness.peer.paths.get_mut(&path).unwrap();
+    let first = seal_outgoing(server, CLIENT_SESSION, outgoing.next().unwrap());
+    // A full relay queue loses a packet *after* the sender sealed it.
+    let _lost = seal_outgoing(server, CLIENT_SESSION, outgoing.next().unwrap());
+    let probe = seal(
+        server,
+        CLIENT_SESSION,
+        Record::control(&Control::Ping { nonce: 2, sent_ms: now }),
+    );
+    let effects = harness.engine.on_packet(path, &first, now).unwrap();
+    harness.apply(effects, now);
+    assert_eq!(harness.texts(), vec!["before"]);
+    assert!(matches!(
+        harness.engine.on_packet(path, &probe, now),
+        Err(rein_transport::engine::EngineError::Noise(_))
+    ));
+    assert_eq!(harness.engine.path_state(path), Some(TransportPathState::Failed));
+    harness.peer.session.as_mut().unwrap().detach(path);
+    tick_until(&mut harness, 5_000, |h| h.frames.len() >= 2);
+    assert_eq!(harness.redials.len(), 1);
+    assert_eq!(harness.active(), path);
+    assert_eq!(harness.texts(), vec!["before", "missing"]);
+    let end = harness.now + 500;
+    harness.advance(end);
+    assert_eq!(harness.peer.session.as_ref().unwrap().layer.unacked_records(), 0);
+    assert_eq!(harness.frames.len(), 2);
+}
+
+#[test]
+fn an_active_relay_can_make_progress_while_its_pong_is_queued() {
+    let (mut harness, path) = single_path_harness(TransportPathKind::Relay);
+    let start = harness.now;
+    // Withhold the response to a probe, but deliver authenticated records
+    // every 2 s for longer than the original 4 s ping deadline.
+    harness.engine.tick(start + 1_500);
+    for n in 1..=6 {
+        let now = start + n * 2_000;
+        let packet = seal(
+            harness.peer.paths.get_mut(&path).unwrap(),
+            CLIENT_SESSION,
+            Record::ack(0, 0),
+        );
+        harness.engine.on_packet(path, &packet, now).unwrap();
+        harness.engine.tick(now);
+        assert_eq!(harness.engine.active_path(), Some(path));
+    }
+    harness.engine.tick(start + 16_001);
+    assert_eq!(harness.engine.active_path(), None);
+}
+
+#[test]
 fn a_closed_socket_fails_its_path_at_once_whatever_the_timeout() {
     let (client, daemon) = identities();
     let peer = Peer::new(daemon.clone(), client.public().noise_public);

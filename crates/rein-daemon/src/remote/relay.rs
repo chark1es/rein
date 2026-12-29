@@ -175,8 +175,8 @@ enum RelayInbound {
 /// Relay error codes that end the session they name.
 ///
 /// Everything else is informational for a live session: `relay_backpressure`
-/// in particular only means the relay could not queue one frame, which the
-/// Noise session layer retransmits. An unknown code is treated the same way,
+/// in particular means the relay could not queue one frame. A lost sealed
+/// record requires path replacement and resume. Unknown codes are advisory,
 /// so a newer relay's advisory errors never cut a session; a newer relay's
 /// refusal of an `open` then costs the dialler its establish timeout instead
 /// of failing at once.
@@ -1220,14 +1220,10 @@ impl RelayDial for WebSocketDial {
             .binary_relay_websocket_url()
             .await
             .map_err(|error| session_failure(client, &error))?;
-        let dialled = tokio::time::timeout(
-            DIAL_TIMEOUT,
-            tokio_tungstenite::connect_async_with_config(url.as_str(), None, true),
-        )
-        .await;
+        let dialled = tokio::time::timeout(DIAL_TIMEOUT, open_socket(&url)).await;
         match dialled {
             Err(_) => Err(DialFailure::failed(RelayLinkError::Timeout)),
-            Ok(Ok((socket, _))) => Ok(Box::new(socket)),
+            Ok(Ok(socket)) => Ok(Box::new(socket)),
             Ok(Err(error)) => Err(upgrade_failure(&error)),
         }
     }
@@ -1239,6 +1235,28 @@ impl RelayDial for WebSocketDial {
             .map(|_| ())
             .map_err(|error| session_failure(client, &error))
     }
+}
+
+/// Opens the relay's WebSocket on whichever of its addresses answers first.
+async fn open_socket(
+    url: &str,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    WsError,
+> {
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let parsed = url::Url::parse(url).map_err(|_| invalid())?;
+    let port = parsed.port_or_known_default().ok_or_else(invalid)?;
+    let host = match parsed.host().ok_or_else(invalid)? {
+        url::Host::Domain(name) => name.to_owned(),
+        url::Host::Ipv4(address) => address.to_string(),
+        url::Host::Ipv6(address) => address.to_string(),
+    };
+    let stream = super::dial::connect(&host, port).await?;
+    stream.set_nodelay(true)?;
+    let (socket, _) =
+        tokio_tungstenite::client_async_tls_with_config(url, stream, None, None).await?;
+    Ok(socket)
 }
 
 /// Maps a failed WebSocket dial to a reason without keeping its text: a
@@ -2048,8 +2066,8 @@ async fn handle_event(
                     .cloned();
                 // Never wait here: this loop also routes every other
                 // session, the pings and the silence deadline. A session too
-                // slow to keep up loses this packet, and its Noise layer
-                // retransmits it.
+                // slow to keep up loses this packet. The next record fails
+                // authentication and the session can resume on a new path.
                 if let Some(sender) = sender {
                     match sender.try_send(RelayInbound::Data(frame.payload)) {
                         Ok(()) => {}
@@ -2398,6 +2416,10 @@ struct RelayLink {
 
 #[async_trait]
 impl Link for RelayLink {
+    fn is_relay(&self) -> bool {
+        true
+    }
+
     async fn send_packet(&mut self, packet: Vec<u8>) -> Result<(), LinkError> {
         self.outbound
             .send(RelayFrame::data(self.conn_id.clone(), packet))

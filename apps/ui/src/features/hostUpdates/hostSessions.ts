@@ -14,7 +14,7 @@ import {
   remoteDescriptorFor,
   remoteUsesFixtures,
 } from "@/features/remote/remoteStore";
-import { mintRelayUrlFor } from "@/features/remote/session";
+import { mintRelayUrlFor, relaySockets } from "@/features/remote/session";
 import { machineAdmitted } from "@/features/remote/switchGate";
 import type {
   ClientRequest,
@@ -179,13 +179,9 @@ export const liveSessions: HostSessionOpener = {
             sessionKey: sideSessionKey(remote.machineId, purpose),
           },
           admit: () => machineAdmitted(remote.machineId),
-          mintRelayUrl: async () => {
-            try {
-              return await mintRelayUrlFor(remote.machineId);
-            } catch {
-              return null;
-            }
-          },
+          relaySockets,
+          // It may dial for other computers too, so its error says why.
+          mintRelayUrl: () => mintRelayUrlFor(remote.machineId),
         }),
     });
     client.start();

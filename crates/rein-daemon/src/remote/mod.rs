@@ -9,6 +9,7 @@
 pub mod audit;
 pub mod connect;
 pub mod credentials;
+mod dial;
 pub mod network;
 pub mod pairing;
 pub mod peer_relay;

@@ -14,6 +14,7 @@ import { formatDuration } from "@/lib/i18n";
 import { isSettled, isWorking } from "@/lib/inbox";
 import {
   discardUnsentMessage,
+  limitThreadReads,
   loadEarlierTurns,
   retryUnsentMessage,
   useApp,
@@ -218,12 +219,13 @@ export function ThreadStream({
     if (log.loadingEarlier) return "loading";
     if (log.earlierFailed) return "failed";
     // The log is being read again or caught up: older turns wait for it.
-    return log.loading || log.cached ? "blocked" : "ready";
+    if (log.loading || log.cached) return "blocked";
+    return limitThreadReads(state.connection) ? "limited" : "ready";
   });
   const earlier = earlierState !== "none";
   const loadingEarlier = earlierState === "loading";
   const earlierFailed = earlierState === "failed";
-  const earlierReady = earlierState === "ready";
+  const earlierReady = earlierState === "ready" || earlierState === "limited";
   const basePadding = isPhone ? 8 : 28;
   const paddingStart = basePadding + (earlier ? EARLIER_ROW : 0);
 
@@ -464,12 +466,14 @@ export function ThreadStream({
         : null;
   });
 
-  // The earlier line loads the turns before once it scrolls into view.
+  // A short opening page can already be inside the observer's margin.
+  // On a slow link wait for the reader to leave the end or tap the button.
+  const autoEarlier = earlierReady && (earlierState !== "limited" || jumpShown);
   const earlierRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     const element = earlierRef.current;
     const root = scrollRef.current;
-    if (!earlierReady || !element || !root) return;
+    if (!autoEarlier || !element || !root) return;
     if (typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver(
       (entries) => {
@@ -479,7 +483,7 @@ export function ThreadStream({
     );
     observer.observe(element);
     return () => observer.disconnect();
-  }, [earlierReady, threadId]);
+  }, [autoEarlier, threadId]);
   const earlierStatus = loadingEarlier
     ? t("stream.loadingEarlier")
     : earlierFailed
