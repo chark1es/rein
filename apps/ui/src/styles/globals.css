@@ -14,6 +14,12 @@
   min-height: 0;
 }
 
+/* Where the focus waits when its control went away (`focusPlace`): a part of the
+   page, not something to press, so no ring is drawn around it. */
+[data-focus-place]:focus {
+  outline: none;
+}
+
 /* Tailwind preflight leaves buttons UA-centred; the prototype inherits. */
 button {
   text-align: inherit;
