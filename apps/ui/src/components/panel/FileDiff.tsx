@@ -1,10 +1,11 @@
 import { Code2Icon, FileDigitIcon } from "lucide-react";
-import { useMemo } from "react";
+import { memo, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { collapseDiff, computeDiff, type DiffLine, type DiffRow } from "@/features/ide/diff";
 import { diffBaseline, diffSummary } from "@/features/ide/diffNotes";
+import { firstLines, LINE_PAGE } from "@/features/ide/diffPages";
 import { renderTokens, useDiffTokens } from "@/features/ide/highlight";
 import type { FsDiff } from "@/gen";
 import { cn } from "@/lib/utils";
@@ -14,14 +15,50 @@ function firstHunk(rows: DiffRow[]): DiffRow[] {
   return second < 0 ? rows : rows.slice(0, second);
 }
 
-/** One file in the right panel's diff stream. */
-export function FileDiff({
+const SKELETON_WIDTHS = ["46%", "72%", "58%", "80%", "38%", "64%"];
+/** Bars drawn in a placeholder; below them it only keeps its height. */
+const SKELETON_BARS = 24;
+/** The unchanged lines around one change: four before it, four after. */
+const CONTEXT_LINES = 8;
+
+/**
+ * As tall as the diff it stands for, from the counts the list already has, so
+ * the files below stay where they are when it arrives. A change in several
+ * places has more context than this, so it is a floor, not a promise.
+ */
+function DiffSkeleton({ label, lines, later }: { label: string; lines: number; later: boolean }) {
+  // One more for the hunk header.
+  const rows = lines + 1;
+  // Only its room: hundreds of files off screen need no bars that pulse and no
+  // announcement each.
+  if (later) return <div className="q-hunk q-hunk-skel" style={{ height: rows * 18 + 12 }} />;
+  const bars = Math.min(rows, SKELETON_BARS);
+  return (
+    <LoadingState label={label} bodyClassName="q-hunk q-hunk-skel">
+      {Array.from({ length: bars }, (_, index) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: static placeholder lines
+        <div key={index} className="q-hunk-skel-line">
+          <Skeleton width={18} height={8} />
+          <Skeleton width={SKELETON_WIDTHS[index % SKELETON_WIDTHS.length]} height={8} />
+        </div>
+      ))}
+      {rows > bars ? <div style={{ height: (rows - bars) * 18 }} /> : null}
+    </LoadingState>
+  );
+}
+
+/**
+ * One file in the right panel's diff stream. Memoised: another file's diff
+ * landing, or the thread's state changing, does not draw this one again.
+ */
+export const FileDiff = memo(function FileDiff({
   path,
   diff,
   added,
   removed,
   loading,
   onOpen,
+  created = false,
   compact = false,
   bare = false,
 }: {
@@ -29,8 +66,15 @@ export function FileDiff({
   diff: FsDiff | null;
   added: number;
   removed: number;
-  loading: boolean;
-  onOpen: () => void;
+  /**
+   * The diff has not been read yet: it is on its way, or it is read `"later"`,
+   * once it nears the view. False with no diff means it could not be read.
+   */
+  loading: boolean | "later";
+  /** Keep it stable, or the memo is for nothing. */
+  onOpen: (path: string) => void;
+  /** The turn made the file, so its diff has no unchanged lines around it. */
+  created?: boolean;
   /** The phone sheet shows the first hunk; the full stream stays on desktop. */
   compact?: boolean;
   /** The phone sheet labels the file itself, so skip the sticky header. */
@@ -63,12 +107,23 @@ export function FileDiff({
       row,
     }));
   }, [diff, flat, compact]);
+  const [pages, setPages] = useState(1);
+  const page = useMemo(
+    () => firstLines(rows, ({ row }) => row.kind === "hunk", pages * LINE_PAGE),
+    [rows, pages],
+  );
+  const changed = added + removed;
+  const expected = Math.min(
+    changed === 0 ? 0 : changed + (created ? 0 : CONTEXT_LINES),
+    // The preview is five rows, its hunk header among them.
+    compact ? 4 : LINE_PAGE,
+  );
   const split = path.lastIndexOf("/");
   const directory = split >= 0 ? path.slice(0, split + 1) : "";
   const name = split >= 0 ? path.slice(split + 1) : path;
 
   return (
-    <div className="q-dfile">
+    <div className="q-dfile" data-diff-path={path}>
       {bare ? null : (
         <div className="q-dfile-h">
           <FileDigitIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />
@@ -87,7 +142,7 @@ export function FileDiff({
               type="button"
               className="q-ibtn"
               aria-label={t("changes.diff.open", { name })}
-              onClick={onOpen}
+              onClick={() => onOpen(path)}
             >
               <Code2Icon className="q-icon s14" strokeWidth={1.5} aria-hidden />
             </button>
@@ -95,21 +150,18 @@ export function FileDiff({
         </div>
       )}
       {loading && !diff ? (
-        <LoadingState label={t("changes.diff.loading")} bodyClassName="q-hunk q-hunk-skel">
-          {["46%", "72%", "58%", "80%", "38%"].map((width) => (
-            <div key={width} className="q-hunk-skel-line">
-              <Skeleton width={18} height={8} />
-              <Skeleton width={width} height={8} />
-            </div>
-          ))}
-        </LoadingState>
+        <DiffSkeleton
+          label={t("changes.diff.loading")}
+          lines={expected}
+          later={loading === "later"}
+        />
       ) : diff && !diff.binary && rows.length > 0 ? (
         <div
           className="q-hunk"
           style={{ font: "12px/18px var(--mono)", background: "var(--bg-sunk)" }}
         >
           {summary?.endings ? <div className="hh">{summary.endings}</div> : null}
-          {rows.map(({ key, row }) =>
+          {page.rows.map(({ key, row }) =>
             row.kind === "hunk" ? (
               <div key={key} className="hh">
                 {`@@ -${row.oldStart},${row.oldCount} +${row.newStart},${row.newCount} @@`}
@@ -132,6 +184,17 @@ export function FileDiff({
               </div>
             ),
           )}
+          {page.hidden > 0 ? (
+            <div className="q-diff-more">
+              <button
+                type="button"
+                className="q-btn ghost"
+                onClick={() => setPages((count) => count + 1)}
+              >
+                {t("ide:diff.showMore", { count: page.hidden })}
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : (
         <div className="q-hunk">
@@ -145,4 +208,4 @@ export function FileDiff({
       )}
     </div>
   );
-}
+});

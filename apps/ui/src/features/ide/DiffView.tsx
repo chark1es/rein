@@ -39,6 +39,7 @@ import { formatNumber, i18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { collapseDiff, computeDiff, type DiffLine, diffStats, sideLines } from "./diff";
 import { diffBaseline, diffSummary } from "./diffNotes";
+import { LINE_PAGE } from "./diffPages";
 import { renderTokens, useDiffTokens } from "./highlight";
 import {
   addReviewComment,
@@ -134,8 +135,6 @@ function fileTitle(file: FsDiffFile): string {
 
 type LineSelection = { anchor: number; focus: number };
 
-/** Diff lines mounted per page; "Show more" adds another page. */
-export const LINE_PAGE = 2_000;
 /** Lines kept mounted either side of a commented or focused line past the pages. */
 const MOUNT_WINDOW = 20;
 
@@ -424,9 +423,7 @@ export function DiffView({
   /** Counts the times a comment box was opened here, each of which takes the focus. */
   const [draftOpened, setDraftOpened] = useState(0);
   const edits = useReviewEdits();
-  // A large new file (a lockfile, a generated bundle) is tens of thousands of
-  // rows; mounting them all at once holds the page for seconds, so they arrive
-  // a page at a time. These are the line ranges "Show more" clicks mounted,
+  // A long diff arrives a page at a time (`diffPages.ts`). These are the line ranges "Show more" clicks mounted,
   // one page per click from the start of the gap clicked; the first page is
   // always mounted.
   const [expanded, setExpanded] = useState<Array<[number, number]>>([]);

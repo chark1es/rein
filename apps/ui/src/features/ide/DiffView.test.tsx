@@ -7,7 +7,8 @@ import { ensureNamespaces } from "@/lib/i18n";
 
 import { expectSkeletonLoad } from "@/test/loading";
 
-import { DiffView, LINE_PAGE } from "./DiffView";
+import { DiffView } from "./DiffView";
+import { LINE_PAGE } from "./diffPages";
 import {
   addReviewComment,
   deleteReviewComment,

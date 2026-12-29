@@ -22059,9 +22059,17 @@ That accident was also the only thing that kept the tab current.
    screen, for its own thread, turn and client, and the daemon still compares each file with the etag
    shown, so a file that moved since is refused. A first load, or a reload after a revert, still
    switches Revert off until it lands.
+5. **A diff is read when it nears the view**, within one panel height, still four at a time. Until then the
+   file keeps the room its line counts call for, and a long diff mounts 2,000 lines at a time, as in the
+   IDE (`diffPages.ts`).
+6. **Turn diffs shown lately are kept in memory** (60, up to 4 million characters), shared by the Changes
+   tab and the thread's change-set card. The key holds the etags the list named, but the daemon compares
+   with the file as it is when it reads, so an entry is only something to show: the tab reads its files
+   again behind it, and Revert never uses one.
 
 ### Consequences
 
 - A file changed outside the agent's turn while the tab is open (an edit in another program) shows with
   the next refresh, not at once.
+- The browser's own find does not see a diff that was never near the view.
 - Between a change and its refresh, a revert can be refused because the file moved. Nothing is lost.

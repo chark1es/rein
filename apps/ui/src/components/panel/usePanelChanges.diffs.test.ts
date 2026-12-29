@@ -2,6 +2,7 @@
 
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { forgetTurnDiffs } from "@/features/changes/diffCache";
 import type { ClientRequest, FsTurnChanges, ThreadSummary } from "@/gen";
 import { type DiffsWanted, REFRESH_MS, usePanelChanges } from "./usePanelChanges";
 
@@ -99,6 +100,7 @@ const turn = () => mock.state.logs.th_1.turns[0] as (typeof mock.state.logs.th_1
 const tool = (status: string): Tool => ({ kind: "tool", toolCall: { status } });
 
 beforeEach(() => {
+  forgetTurnDiffs();
   mock.seen = [];
   mock.etags = { "a.ts": "1", "b.ts": "1", "c.ts": "1" };
   mock.hold = null;
@@ -166,6 +168,40 @@ describe("usePanelChanges diff loading", () => {
     await waitFor(() => expect(Object.keys(result.current.diffs)).toHaveLength(3));
     await waitFor(() => expect(result.current.diffsLoading).toBe(false));
     expect(diffRequests().sort()).toEqual(["a.ts", "b.ts", "c.ts"]);
+  });
+});
+
+describe("a long list of diffs", () => {
+  it("reads a file once it nears the view, and one already on its way only once", async () => {
+    let answer: () => void = () => undefined;
+    mock.hold = new Promise((resolve) => {
+      answer = resolve;
+    });
+    const { result } = renderHook(() => usePanelChanges(thread, "near"));
+    await waitFor(() => expect(result.current.changes?.files).toHaveLength(3));
+    await settle();
+    expect(diffRequests()).toEqual([]);
+    act(() => result.current.showNear(["b.ts"]));
+    await waitFor(() => expect(diffRequests()).toEqual(["b.ts"]));
+    act(() => result.current.showNear(["b.ts", "a.ts"]));
+    await waitFor(() => expect(diffRequests()).toEqual(["b.ts", "a.ts"]));
+    await act(async () => answer());
+    await waitFor(() => expect(Object.keys(result.current.diffs).sort()).toEqual(["a.ts", "b.ts"]));
+    await settle();
+    expect(diffRequests()).toEqual(["b.ts", "a.ts"]);
+  });
+
+  it("starts from the diffs shown last time, and still reads them again", async () => {
+    const first = await shown();
+    first.unmount();
+    let answer: () => void = () => undefined;
+    mock.hold = new Promise((resolve) => {
+      answer = resolve;
+    });
+    const { result } = renderHook(() => usePanelChanges(thread, "all"));
+    await waitFor(() => expect(Object.keys(result.current.diffs)).toHaveLength(3));
+    expect(diffRequests()).toEqual(["a.ts", "b.ts", "c.ts"]);
+    await act(async () => answer());
   });
 });
 

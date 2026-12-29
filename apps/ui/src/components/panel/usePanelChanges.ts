@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-
+import { recallTurnDiff, rememberTurnDiff, turnDiffKey } from "@/features/changes/diffCache";
 import {
   againstFor,
   CHANGES_SELECT_EVENT,
@@ -30,12 +30,13 @@ import { isRealTurn, latestRealTurn, type StreamTurn } from "@/lib/store/project
 export type ChangeMode = "agent" | "head";
 
 /**
- * Which files' diffs the view on screen draws: every file (the desktop
- * panel's diff stream), one file (the phone sheet; `null` is the first), or
- * none (another tab, or the IDE, which reads files itself). Diffs nobody
- * draws are never requested.
+ * Which files' diffs the view on screen draws: every file, those scrolled near
+ * the view so far (the desktop panel's diff stream, which reports them through
+ * `showNear`), one file (the phone sheet; `null` is the first), or none
+ * (another tab, or the IDE, which reads files itself). Diffs nobody draws are
+ * never requested.
  */
-export type DiffsWanted = "all" | "none" | { path: string | null };
+export type DiffsWanted = "all" | "near" | "none" | { path: string | null };
 
 export type PanelChanges = {
   turns: Array<{ id: TurnId; label: string }>;
@@ -53,6 +54,10 @@ export type PanelChanges = {
   /** A list the person waits for: the first, or a reload they asked for. */
   loading: boolean;
   diffsLoading: boolean;
+  /** The files that were at or near the view so far, for `wanted: "near"`. */
+  near: ReadonlySet<string>;
+  /** Says that these files are at or near the view. */
+  showNear: (paths: readonly string[]) => void;
   error: string | null;
   added: number;
   removed: number;
@@ -75,6 +80,7 @@ export type PanelChanges = {
 export const REFRESH_MS = 2_000;
 
 const NO_DIFFS: Record<string, FsDiff | null> = {};
+const NO_PATHS: ReadonlySet<string> = new Set();
 
 /**
  * What the agent has done so far, as one string: it changes when a tool call
@@ -316,6 +322,20 @@ export function usePanelChanges(
     setLoaded((current) => landed(current, { changes: reported, owner: source, thread: place }));
   }, [live, place, reported, turnId, work, machine]);
 
+  // Files stay wanted once they were near: scrolling back shows them at once.
+  const nearScope = JSON.stringify([machine, threadId, turnId]);
+  const [nearSeen, setNearSeen] = useState({ scope: "", paths: NO_PATHS });
+  const near = nearSeen.scope === nearScope ? nearSeen.paths : NO_PATHS;
+  const showNear = useCallback(
+    (paths: readonly string[]) =>
+      setNearSeen((current) => {
+        const seen = current.scope === nearScope ? current.paths : NO_PATHS;
+        if (paths.every((path) => seen.has(path))) return current;
+        return { scope: nearScope, paths: new Set([...seen, ...paths]) };
+      }),
+    [nearScope],
+  );
+
   // The diffs on screen belong to one comparison: its thread, turn and mode.
   const scope = JSON.stringify([machine, threadId, host, workspace, turnId, mode]);
   const [kept, setKept] = useState({ scope: "", diffs: NO_DIFFS });
@@ -327,6 +347,8 @@ export function usePanelChanges(
     /** The list a file's diff could not be read under; the next one retries. */
     failed: new Map<string, number>(),
   });
+  /** Reads on their way, by comparison and version: a longer list joins them. */
+  const reads = useRef(new Map<string, Promise<FsDiff | null>>());
   useEffect(() => {
     if (!owner || !place || !listed || listed.files.length === 0 || wantedKey === "none") {
       setDiffsLoading(false);
@@ -350,21 +372,35 @@ export function usePanelChanges(
     const drawn =
       wantedKey === "all"
         ? listed.files
-        : [listed.files.find((file) => `path:${file.path}` === wantedKey) ?? listed.files[0]];
+        : wantedKey === "near"
+          ? listed.files.filter((file) => near.has(file.path))
+          : [listed.files.find((file) => `path:${file.path}` === wantedKey) ?? listed.files[0]];
     const stale = drawn.flatMap((file) =>
       file && done.get(file.path) !== version(file) && failed.get(file.path) !== round
         ? [file.path]
         : [],
     );
+    const keyOf = (file: FsTurnFile) =>
+      mode === "agent" ? turnDiffKey(machine, place, listed.turn_id, file) : null;
+    // A diff shown before stands in until the daemon's answer lands.
+    const lately = stale.flatMap((path) => {
+      const file = files.get(path);
+      const key = file && keyOf(file);
+      const diff = key ? recallTurnDiff(key) : null;
+      return diff ? [[path, diff] as const] : [];
+    });
     // Files that left the list go; every other diff stays until its new one lands.
     setKept((current) => {
-      if (current.scope !== scope) return { scope, diffs: NO_DIFFS };
-      const paths = Object.keys(current.diffs);
+      const shown = current.scope === scope ? current.diffs : NO_DIFFS;
+      const paths = Object.keys(shown);
       const still = paths.filter((path) => files.has(path));
-      if (still.length === paths.length) return current;
+      const fill = lately.filter(([path]) => !shown[path]);
+      if (current.scope === scope && still.length === paths.length && fill.length === 0) {
+        return current;
+      }
       return {
         scope,
-        diffs: Object.fromEntries(still.map((path) => [path, current.diffs[path] ?? null])),
+        diffs: Object.fromEntries([...still.map((path) => [path, shown[path] ?? null]), ...fill]),
       };
     });
     if (stale.length === 0) {
@@ -376,11 +412,27 @@ export function usePanelChanges(
     setDiffsLoading(true);
     void loadDiffsBounded(
       stale,
-      (path) => loadFileDiff((request) => owner.client.request(request), place, path, against),
+      (path) => {
+        const file = files.get(path);
+        const key = `${scope}\n${path}\n${file ? version(file) : ""}`;
+        const under = reads.current.get(key);
+        if (under) return under;
+        const reading = loadFileDiff(
+          (request) => owner.client.request(request),
+          place,
+          path,
+          against,
+        ).finally(() => reads.current.delete(key));
+        reads.current.set(key, reading);
+        return reading;
+      },
       (path, diff) => {
         const file = files.get(path);
-        if (diff && file) done.set(path, version(file));
-        else failed.set(path, round);
+        if (diff && file) {
+          done.set(path, version(file));
+          const key = keyOf(file);
+          if (key) rememberTurnDiff(key, diff);
+        } else failed.set(path, round);
         setKept((current) => {
           if (current.scope !== scope) return current;
           // A failed read never takes away a diff that is on screen.
@@ -395,7 +447,7 @@ export function usePanelChanges(
     return () => {
       cancelled = true;
     };
-  }, [owner, place, listed, mode, wantedKey, round, scope]);
+  }, [owner, machine, place, listed, mode, wantedKey, near, round, scope]);
 
   const reload = useCallback(() => setNonce((value) => value + 1), []);
 
@@ -504,6 +556,8 @@ export function usePanelChanges(
     diffs,
     loading,
     diffsLoading,
+    near,
+    showNear,
     error,
     added,
     removed,

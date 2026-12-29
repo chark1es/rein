@@ -123,7 +123,7 @@ export function RightPanel({
   // The Files tab names the turn's files and lines, so it keeps the list fresh too.
   const changes = usePanelChanges(
     thread,
-    tab === "changes" && !ide ? "all" : "none",
+    tab === "changes" && !ide ? "near" : "none",
     tab === "changes" || tab === "files",
   );
   const changeCount = changes.changes?.files.length ?? 0;

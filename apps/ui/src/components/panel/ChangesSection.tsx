@@ -1,6 +1,6 @@
 import type { TFunction } from "i18next";
 import { ChevronDownIcon, Code2Icon, FileIcon, RotateCcwIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
@@ -55,6 +55,34 @@ export function ChangesSection({
   const hostName = useApp((state) => state.hosts[thread.host]?.name ?? thread.host);
   const { mode, setMode, turns, turnId, changes: turnChanges, diffs, loading, error } = changes;
   const files = turnChanges?.files ?? [];
+  // A turn can touch hundreds of files: each diff is read when it is within one
+  // panel height of the view.
+  const body = useRef<HTMLDivElement>(null);
+  const { showNear } = changes;
+  useEffect(() => {
+    const root = body.current;
+    if (!root || ide || !turnChanges) return;
+    if (typeof IntersectionObserver === "undefined") {
+      showNear(turnChanges.files.map((file) => file.path));
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const seen = entries.flatMap((entry) => {
+          const path = (entry.target as HTMLElement).dataset.diffPath;
+          return entry.isIntersecting && path !== undefined ? [path] : [];
+        });
+        if (seen.length > 0) showNear(seen);
+      },
+      { root, rootMargin: "100% 0px" },
+    );
+    for (const element of root.children) {
+      if (element instanceof HTMLElement && element.dataset.diffPath !== undefined) {
+        observer.observe(element);
+      }
+    }
+    return () => observer.disconnect();
+  }, [turnChanges, ide, showNear]);
   const revertable = files.filter(canRevert).length;
   const blocked = files.length - revertable;
   // A daemon from before Revert baselines marks every file "update": the
@@ -109,7 +137,7 @@ export function ChangesSection({
         </span>
       </div>
 
-      <div className="q-rp-body q-scroll">
+      <div ref={body} className="q-rp-body q-scroll">
         {error ? (
           <div className="q-sub-empty">
             <p style={{ margin: 0, fontWeight: 500, color: "var(--fg)" }}>
@@ -238,8 +266,11 @@ export function ChangesSection({
                   diff={diffs[file.path] ?? null}
                   added={file.added}
                   removed={file.removed}
-                  loading={!(file.path in diffs)}
-                  onOpen={() => openInIde(file.path)}
+                  created={shownAsNew(file)}
+                  loading={
+                    file.path in diffs ? false : changes.near.has(file.path) ? true : "later"
+                  }
+                  onOpen={openInIde}
                 />
               ))
             )}
