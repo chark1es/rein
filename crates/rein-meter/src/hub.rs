@@ -780,7 +780,8 @@ impl MeterHub {
         self.inner.store.due_schedules(now).await
     }
 
-    /// Scheduled and waiting resumes to reattach at startup.
+    /// Scheduled and waiting resumes to reattach at startup. Includes
+    /// resets in the future so a parked prompt keeps its delivery owner.
     pub async fn live_schedules(&self) -> Result<Vec<ResumeSchedule>, StoreError> {
         self.inner.store.live_schedules().await
     }

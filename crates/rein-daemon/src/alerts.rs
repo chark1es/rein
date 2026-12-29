@@ -647,7 +647,7 @@ impl AgentAlertService {
         };
         let service = Arc::clone(self);
         *slot = Some(tokio::spawn(async move {
-            let mut events = manager.subscribe_shared();
+            let mut events = manager.subscribe();
             // Handling one event can wait for a thread's lock or the disk, and
             // the channel holds only so many: an approval that fell out of it
             // never reached a phone. So it is emptied here at once, and only
@@ -663,7 +663,7 @@ impl AgentAlertService {
                     match events.recv().await {
                         Ok(event) if is_stream_detail(&event.event) => {}
                         Ok(event) => {
-                            if matters.send((*event).clone()).is_err() {
+                            if matters.send(event).is_err() {
                                 return;
                             }
                         }

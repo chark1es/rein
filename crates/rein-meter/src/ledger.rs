@@ -1311,6 +1311,7 @@ impl MeterStore {
     }
 
     /// Everything a restart must reattach, including future resets.
+    /// A due check applies its clock after this indexed state filter.
     pub(crate) async fn live_schedules(&self) -> Result<Vec<ResumeSchedule>, StoreError> {
         self.injected_schedule_read_failure()?;
         let rows = sqlx::query(concat!(
