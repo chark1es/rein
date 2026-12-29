@@ -25983,6 +25983,19 @@ impl Inner {
         }
         .await;
         drop(write_ticket);
+        // Take the adapter's answer before another delivery can acquire
+        // this session and replace the boundary it reports.
+        let mut boundary = sent
+            .is_ok()
+            .then(|| {
+                let provider = guard.provider_turn();
+                crate::journal::ProviderTurnRecord {
+                    turn_id: provider.turn_id,
+                    last_message_id: provider.last_message_id,
+                    provider_session: guard.session_id(),
+                }
+            })
+            .filter(|provider| provider.turn_id.is_some() || provider.last_message_id.is_some());
         drop(guard);
         match sent {
             Ok(()) => {
@@ -26027,57 +26040,15 @@ impl Inner {
                     )
                     .await;
                 }
-                // Record which provider message or turn this prompt really
-                // became, so a rewind names the provider's boundary instead of
-                // counting local prompts. This happens before the write is
-                // accepted, because accepting it releases the output the pump
-                // was holding: a fast completion can settle the turn at once,
-                // and a settlement followed by a restart must still name this
-                // boundary. The boundary gets its own durable write for the
-                // same reason; the next append would otherwise be the only
-                // copy, and there may be no next append.
-                let (provider, provider_session) = {
-                    let session = session.lock().await;
-                    (session.provider_turn(), session.session_id())
-                };
-                if provider.turn_id.is_some() || provider.last_message_id.is_some() {
-                    let mut record = handle.lock().await;
-                    let mut accepted = record.meta.clone();
-                    // The boundary belongs to the session that recorded it. A
-                    // fresh session's id can arrive just after its prompt was
-                    // written, so adopt it here too: a later rewind must never
-                    // pair this boundary with a different session.
-                    if accepted.resume_id.is_none() {
-                        // An output-confirmed native fork never named a
-                        // session: the copy is already in front of this live
-                        // session, and the borrowed id was spent on purpose.
-                        // Adopting the process's local id here would make the
-                        // next start resume a conversation that was never
-                        // reported, and it would overwrite that durable spend.
-                        let satisfied = record.session.generation().is_some_and(|generation| {
-                            record.handoff_satisfied_by == Some(generation)
-                        });
-                        if !satisfied {
-                            accepted.resume_id = provider_session.clone();
-                        }
-                    }
-                    accepted.provider_turns = crate::journal::ProviderTurns::Accepted(
-                        turn_id.clone(),
-                        crate::journal::ProviderTurnRecord {
-                            turn_id: provider.turn_id,
-                            last_message_id: provider.last_message_id,
-                            provider_session,
-                        },
-                    );
-                    if let Err(error) = self.journal.upsert_thread(&accepted).await {
-                        tracing::warn!(
-                            %error,
-                            thread = %record.meta.thread_id,
-                            "could not record the provider boundary of a prompt"
-                        );
-                    } else {
-                        record.meta.resume_id = accepted.resume_id;
-                    }
+                // Give the boundary its own write before acceptance. On
+                // failure, keep only this attempt's ids for the durability
+                // retry, never a stale copy of the whole thread row.
+                if let Some(provider) = &boundary
+                    && self
+                        .save_provider_boundary(&handle, &dispatch, generation, attempt, provider)
+                        .await
+                {
+                    boundary = None;
                 }
                 // The harness took the prompt: everything it reported during the
                 // write belongs to this turn. Its acceptance is recorded here,
@@ -26097,8 +26068,10 @@ impl Inner {
                 }
                 // It also ends a promoted claim, before the turn's held
                 // completion is released.
-                self.record_accepted_write(&handle, &dispatch, attempt, rewind)
-                    .await;
+                self.record_accepted_write(
+                    &handle, &dispatch, generation, attempt, rewind, boundary,
+                )
+                .await;
                 #[cfg(test)]
                 self.pause_accepted(&dispatch.original_text()).await;
             }
@@ -26374,6 +26347,44 @@ impl Inner {
             record.handoff_block(&dispatch.input, recovery, &messages);
     }
 
+    /// Save the ids that a native rewind of this exact prompt may use.
+    /// Rebuild the staged row under the lock on each retry, and never
+    /// restore a session or a turn a later edit or retry has replaced.
+    async fn save_provider_boundary(
+        &self,
+        handle: &ThreadHandle,
+        dispatch: &Arc<TurnDispatch>,
+        generation: u64,
+        attempt: u64,
+        provider: &crate::journal::ProviderTurnRecord,
+    ) -> bool {
+        let mut record = handle.lock().await;
+        if dispatch.write_attempt() != attempt
+            || !record
+                .active
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(&active.dispatch, dispatch))
+            || record.session.generation() != Some(generation)
+        {
+            return true;
+        }
+        let mut accepted = record.meta.clone();
+        // A fresh session's id can arrive with its first prompt. An
+        // output-confirmed native fork already spent its borrowed id and
+        // never reported a session, so it must not adopt a process-local id.
+        if accepted.resume_id.is_none() && record.handoff_satisfied_by != Some(generation) {
+            accepted.resume_id = provider.provider_session.clone();
+        }
+        accepted.provider_turns =
+            crate::journal::ProviderTurns::Accepted(dispatch.turn_id.clone(), provider.clone());
+        if let Err(error) = self.journal.upsert_thread(&accepted).await {
+            tracing::warn!(%error, thread = %record.meta.thread_id, "could not record the provider boundary of a prompt");
+            return false;
+        }
+        record.meta.resume_id = accepted.resume_id;
+        true
+    }
+
     /// Records the acceptance of `attempt`'s prompt, and the handoff clear that
     /// belongs to it, before the attempt is marked durable.
     ///
@@ -26391,8 +26402,10 @@ impl Inner {
         &self,
         handle: &ThreadHandle,
         dispatch: &Arc<TurnDispatch>,
+        generation: u64,
         attempt: u64,
         rewind: Option<u64>,
+        mut boundary: Option<crate::journal::ProviderTurnRecord>,
     ) {
         let prompt_item = dispatch.prompt_item_id();
         let mut delay = ACCEPTED_WRITE_RETRY;
@@ -26409,7 +26422,15 @@ impl Inner {
                 dispatch.note_write_settled();
                 return;
             }
-            let accepted = self.mark_item_accepted(handle, prompt_item.clone()).await;
+            if let Some(provider) = &boundary
+                && self
+                    .save_provider_boundary(handle, dispatch, generation, attempt, provider)
+                    .await
+            {
+                boundary = None;
+            }
+            let accepted =
+                boundary.is_none() && self.mark_item_accepted(handle, prompt_item.clone()).await;
             let cleared = if accepted && dispatch.handoff_applied() {
                 match dispatch.handoff_generation() {
                     Some(generation) => self.clear_handoff_pending(handle, generation).await,
@@ -33116,6 +33137,7 @@ mod tests {
     /// deterministic test. Everything except `append` is delegated.
     struct FlakyJournal {
         inner: Arc<dyn Journal>,
+        fail_next_boundary: std::sync::atomic::AtomicBool,
         fail_next_appends: std::sync::atomic::AtomicUsize,
         fail_next_reads: std::sync::atomic::AtomicUsize,
         skip_next_appends: std::sync::atomic::AtomicUsize,
@@ -33184,6 +33206,7 @@ mod tests {
         async fn in_memory() -> Arc<Self> {
             Arc::new(Self {
                 inner: Arc::new(SqliteJournal::in_memory().await.expect("journal")),
+                fail_next_boundary: std::sync::atomic::AtomicBool::new(false),
                 fail_next_appends: std::sync::atomic::AtomicUsize::new(0),
                 fail_next_reads: std::sync::atomic::AtomicUsize::new(0),
                 skip_next_appends: std::sync::atomic::AtomicUsize::new(0),
@@ -33305,6 +33328,15 @@ mod tests {
             &self,
             meta: &ThreadMeta,
         ) -> Result<(), crate::journal::JournalError> {
+            if matches!(
+                meta.provider_turns,
+                crate::journal::ProviderTurns::Accepted(..)
+            ) && self.fail_next_boundary.swap(false, Ordering::SeqCst)
+            {
+                return Err(crate::journal::JournalError::Io(std::io::Error::other(
+                    "injected boundary failure",
+                )));
+            }
             self.inner.upsert_thread(meta).await
         }
 
@@ -60950,6 +60982,53 @@ mod tests {
             Some(record.summary(settings, later))
         );
         drop(record);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_boundary_is_retried_before_acceptance_without_resending() {
+        let journal = FlakyJournal::in_memory().await;
+        let host = HostId::new("host_test");
+        let (harness, prompts) = FakeHarness::new().with_native_rewind().with_sent_prompts();
+        let manager = open_test_manager_with_journal(harness, host.clone(), journal.clone()).await;
+        let workspace = tempfile::tempdir().unwrap();
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "A"))
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+
+        journal.fail_next_boundary.store(true, Ordering::SeqCst);
+        let gate = journal.hold_next_accept();
+        let b = manager
+            .send_message(&created.thread_id, "B".into(), vec![])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), gate.reached.notified())
+            .await
+            .unwrap();
+        assert!(!journal.fail_next_boundary.load(Ordering::SeqCst));
+        let boundary = journal
+            .provider_turn(&created.thread_id, &b.turn_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            boundary.last_message_id.as_deref(),
+            Some("provider-message-1")
+        );
+        gate.resume.notify_one();
+        assert_eq!(
+            settled_turn(&mut events, &b.turn_id).await,
+            TurnStatus::Completed
+        );
+        assert_eq!(prompts.get().len(), 2);
+        let edit = manager
+            .rewind_thread(&created.thread_id, &user_item_id(&b.turn_id), false)
+            .await
+            .unwrap();
+        assert_eq!(edit.method, rein_protocol::RewindMethod::Native);
         manager.shutdown().await;
     }
 
