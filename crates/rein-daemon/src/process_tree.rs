@@ -163,7 +163,7 @@ pub fn end_running_trees() -> usize {
 /// A child process and, where the platform has one, the group or job that
 /// holds every process it starts.
 pub(crate) struct ChildTree {
-    child: Child,
+    child: Option<Child>,
     registry: &'static Registry,
     id: Option<u64>,
     /// Set once the child is reaped: its id may name another process then,
@@ -206,7 +206,7 @@ impl ChildTree {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
             Self {
-                child: spawn(command)?,
+                child: Some(spawn(command)?),
                 registry,
                 id: None,
                 reaped: false,
@@ -235,7 +235,7 @@ impl ChildTree {
                 },
             )?;
             Self {
-                child,
+                child: Some(child),
                 registry,
                 id: None,
                 reaped: false,
@@ -244,7 +244,7 @@ impl ChildTree {
         };
         #[cfg(not(any(unix, windows)))]
         let tree = Self {
-            child: spawn(command)?,
+            child: Some(spawn(command)?),
             registry,
             id: None,
             reaped: false,
@@ -289,7 +289,7 @@ impl ChildTree {
             return Err(error);
         }
         Self {
-            child,
+            child: Some(child),
             registry: &RUNNING,
             id: None,
             reaped: false,
@@ -302,13 +302,13 @@ impl ChildTree {
     fn register(mut self) -> io::Result<Self> {
         let killer = Killer {
             #[cfg(unix)]
-            group: libc::pid_t::try_from(self.child.id()).unwrap_or(0),
+            group: libc::pid_t::try_from(self.child().id()).unwrap_or(0),
             #[cfg(windows)]
             job: self.job.clone(),
             #[cfg(windows)]
             process: if self.job.is_none() {
                 use std::os::windows::io::AsHandle;
-                self.child
+                self.child()
                     .as_handle()
                     .try_clone_to_owned()
                     .ok()
@@ -336,7 +336,9 @@ impl ChildTree {
     /// never on the child: it leaves the registry as it reaps the child, so
     /// a closing registry never signals a reused id.
     pub(crate) fn child(&mut self) -> &mut Child {
-        &mut self.child
+        self.child
+            .as_mut()
+            .expect("child already handed to the reaper")
     }
 
     /// Whether the child has exited, without reaping it on Unix.
@@ -353,12 +355,12 @@ impl ChildTree {
             if self.reaped {
                 return Ok(true);
             }
-            let pid = libc::pid_t::try_from(self.child.id()).unwrap_or(0);
+            let pid = libc::pid_t::try_from(self.child().id()).unwrap_or(0);
             Ok(pid <= 0 || leader_exited(pid))
         }
         #[cfg(not(unix))]
         {
-            self.child.try_wait().map(|status| status.is_some())
+            self.child().try_wait().map(|status| status.is_some())
         }
     }
 
@@ -367,7 +369,11 @@ impl ChildTree {
         // Under the registry's lock: a close cannot signal the group between
         // the reap and the removal. `try_wait` does not block.
         let mut inner = self.registry.lock();
-        let status = self.child.try_wait()?;
+        let status = self
+            .child
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "child is still being reaped"))?
+            .try_wait()?;
         if status.is_some() {
             self.reaped = true;
             if let Some(id) = self.id.take() {
@@ -384,15 +390,25 @@ impl ChildTree {
     /// left after that, the child's own helpers included, is killed (ADR-194).
     /// Windows has no such signal: the job is ended at once.
     pub(crate) fn kill(&mut self) {
+        self.kill_until(Instant::now() + TERM_GRACE + Duration::from_millis(100));
+    }
+
+    fn kill_until(&mut self, deadline: Instant) {
+        if self.reaped || self.child.is_none() {
+            return;
+        }
         #[cfg(unix)]
-        let group = libc::pid_t::try_from(self.child.id())
+        let group = libc::pid_t::try_from(self.child().id())
             .ok()
             .filter(|pid| *pid > 0 && !self.reaped);
         #[cfg(unix)]
         if let Some(group) = group {
             // Still registered meanwhile, so a daemon that stops during the
             // grace ends the tree too.
-            terminate_group(group, TERM_GRACE);
+            terminate_group(
+                group,
+                TERM_GRACE.min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
         // Leave the registry while the child is not reaped yet.
         if let Some(id) = self.id.take() {
@@ -410,9 +426,32 @@ impl ChildTree {
         if let Some(job) = &self.job {
             job.terminate();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        self.reaped = true;
+        let _ = self.child().kill();
+        while Instant::now() < deadline {
+            match self.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                Err(_) => break,
+            }
+        }
+        // Registration was removed before the final signal. Only the
+        // reaper owns the child now, and it can wait but never signal.
+        if let Some(mut child) = self.child.take() {
+            #[cfg(windows)]
+            let job = self.job.take();
+            if let Err(error) = std::thread::Builder::new()
+                .name("child-reaper".into())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    let _job = job;
+                    if let Err(error) = child.wait() {
+                        tracing::warn!(%error,"could not reap terminated helper");
+                    }
+                })
+            {
+                tracing::warn!(%error,"could not start helper reaper");
+            }
+        }
     }
 }
 
@@ -739,9 +778,12 @@ fn run_tree(
     let writer = match (input, child.stdin.take()) {
         (Some(bytes), Some(mut pipe)) => {
             let bytes = bytes.to_vec();
-            Some(std::thread::spawn(move || {
+            let (sent, finished) = channel();
+            std::thread::spawn(move || {
                 let _ = pipe.write_all(&bytes);
-            }))
+                let _ = sent.send(());
+            });
+            Some(finished)
         }
         _ => None,
     };
@@ -761,12 +803,16 @@ fn run_tree(
     // comes while a hook's helper still holds the pipes can end that helper
     // too (ADR-208).
     let mut polls = 0;
-    let exited = loop {
+    loop {
         match tree.exited() {
-            Ok(true) => break true,
+            Ok(true) => break,
             Ok(false) if Instant::now() >= deadline || cancelled() => {
                 tree.kill();
-                break false;
+                return Err(if cancelled() {
+                    RunError::Cancelled
+                } else {
+                    RunError::TimedOut
+                });
             }
             Ok(false) => {
                 std::thread::sleep(exit_poll_delay(polls));
@@ -777,10 +823,6 @@ fn run_tree(
                 return Err(RunError::Wait(error));
             }
         }
-    };
-    // The child is gone, so its stdin pipe is closed and the writer finishes.
-    if let Some(writer) = writer {
-        let _ = writer.join();
     }
     // Collecting output is bounded too: a descendant (a background process a
     // git alias or a hook left running) can keep the pipes open long after
@@ -794,12 +836,24 @@ fn run_tree(
     let stdout = read_output(stdout, output_deadline, cancel);
     let stderr = read_output(stderr, output_deadline, cancel);
     let held = stdout.is_err() || stderr.is_err();
-    if !exited {
-        return Err(if cancelled() {
-            RunError::Cancelled
-        } else {
-            RunError::TimedOut
-        });
+    // A helper may inherit stdin even when the leader already exited.
+    // It shares the readers' deadline. Kill while we still own the group.
+    if let Some(writer) = writer {
+        while matches!(
+            writer.recv_timeout(
+                POLL_INTERVAL.min(output_deadline.saturating_duration_since(Instant::now()))
+            ),
+            Err(RecvTimeoutError::Timeout)
+        ) {
+            if cancelled() || Instant::now() >= output_deadline {
+                tree.kill_until(output_deadline);
+                return Err(if cancelled() {
+                    RunError::Cancelled
+                } else {
+                    RunError::TimedOut
+                });
+            }
+        }
     }
     if held && cancelled() {
         // Cancelled while the leader's helpers still run: end them through
@@ -811,6 +865,10 @@ fn run_tree(
     let status = loop {
         match tree.try_wait() {
             Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= output_deadline => {
+                tree.kill_until(output_deadline);
+                return Err(RunError::TimedOut);
+            }
             Ok(None) => std::thread::sleep(Duration::from_millis(1)),
             Err(error) => {
                 tree.kill();
@@ -1193,6 +1251,29 @@ mod tests {
             assert!(Instant::now() < deadline, "the grandchild survived");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn inherited_stdin_and_a_deferred_reap_do_not_hold_the_caller() {
+        let start = Instant::now();
+        let result = run_bounded(
+            Command::new("sh").args(["-c", "exec 3<&0; sleep 20 <&3 >/dev/null 2>&1 & exit 0"]),
+            Some(&vec![1; 4 * 1024 * 1024]),
+            Duration::from_millis(50),
+            Command::spawn,
+        );
+        assert!(matches!(result, Err(RunError::TimedOut)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        let registry = Box::leak(Box::new(Registry::new()));
+        let mut tree =
+            ChildTree::spawn_in(registry, Command::new("sleep").arg("20"), Command::spawn).unwrap();
+        let pid = tree.child().id() as libc::pid_t;
+        tree.kill_until(Instant::now());
+        assert!(tree.child.is_none());
+        tree.kill();
+        assert_eq!(registry.close(), 0);
+        wait_gone(pid);
     }
 
     #[test]
