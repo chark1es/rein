@@ -1,13 +1,13 @@
 # Thread titles written by a model
 
 A new thread appears as soon as its first prompt is accepted, with the first line of that prompt
-(or the workspace folder name when the prompt starts with a blank line) as its title. A moment
-later, rein can replace that title with a shorter one written by a model.
+(or the workspace folder name when the prompt starts with a blank line) as its title. The agent
+can start immediately while rein checks the title settings and generates a shorter title in the
+background.
 
 Picked in **Settings → Threads → Title model**:
 
-- **Off** keeps the first-line title. Nothing leaves the machine, and no title job starts: there
-  is nothing to attempt and nothing to log per thread.
+- **Off** keeps the first-line title. Rein skips the title model and sends it no data.
 - **Coding agent** runs an installed CLI once, non-interactively. Only **Claude Code**
   (`claude -p`) is used. The picker's first choice, **Follow the thread's agent**, is the default:
   a Claude Code thread is titled by its own harness, and a thread on any other harness keeps its

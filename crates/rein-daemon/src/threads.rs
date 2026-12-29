@@ -7973,8 +7973,9 @@ async fn resolve_agent_references(
 /// When one journaled record was shown, for the copied transcript's own times.
 fn journaled_item_at(item: &crate::journal::JournaledItem) -> Option<DateTime<Utc>> {
     match item {
-        crate::journal::JournaledItem::Item { at, .. } => Some(*at),
-        crate::journal::JournaledItem::Error { at, .. }
+        crate::journal::JournaledItem::Item { at, .. }
+        | crate::journal::JournaledItem::SystemNotice { at, .. }
+        | crate::journal::JournaledItem::Error { at, .. }
         | crate::journal::JournaledItem::Limit { at, .. } => Some(*at),
         crate::journal::JournaledItem::ToolCall { tool_call } => {
             Some(tool_call.completed_at.unwrap_or(tool_call.started_at))
@@ -10468,7 +10469,7 @@ impl ThreadManager {
             request.parent_thread_id.is_none() && request.subagent_id.is_none() && grant.is_none();
         // The project's other folders (ADR-278), read while `workspace_path`
         // still names the project.
-        let folder_start = self.plan_folders(&mut request, person_started).await?;
+        let mut folder_start = self.plan_folders(&mut request, person_started).await?;
         let in_worktree = request
             .worktree
             .as_ref()
@@ -10505,19 +10506,22 @@ impl ThreadManager {
             };
             worktree_admission = Some(creator.admit().map_err(ManagerError::Conflict)?);
             let prompt = agent_delivery::without_attribution(&request.prompt);
-            // The person's own naming rules, when they set any (ADR-280).
-            // Every checkout of this start then gets the same name. A pull
-            // request names its branch itself.
-            if let Some(service) = self
+            // Only a person's own branch naming rules ask a model (ADR-280).
+            // Start Git at the same time and share the answer across this
+            // start's repositories. A pull request names its own branch.
+            let naming = self
                 .inner
                 .text_generation
                 .get()
-                .filter(|_| person_started && pull.is_none())
-            {
-                creator
-                    .prepare_name(service.as_ref(), worktree, prompt, request.harness)
+                .filter(|_| person_started && pull.is_none());
+            let suggestion = async {
+                let service = naming?;
+                let name = creator
+                    .suggest_name(service.as_ref(), worktree, prompt, request.harness)
                     .await;
-            }
+                folder_start.suggested_name.clone_from(&name);
+                name
+            };
             // A generated branch is named after the prompt, or the pull request.
             let (base, name) = match pull {
                 Some(pull) => {
@@ -10537,7 +10541,14 @@ impl ThreadManager {
                 ),
             };
             let created = creator
-                .create_for_thread_from(&request.workspace_path, worktree, &name, base, foreign)
+                .create_with_name(
+                    &request.workspace_path,
+                    worktree,
+                    &name,
+                    base,
+                    foreign,
+                    suggestion,
+                )
                 .await
                 .map_err(|error| match error {
                     crate::worktrees::create::CreateError::OriginUnavailable(message) => {
@@ -10847,18 +10858,15 @@ impl ThreadManager {
             folder.keep();
         }
 
-        if title_eligible {
-            self.inner
-                .spawn_title_job(
-                    thread_id.clone(),
-                    title_prompt,
-                    title_workspace,
-                    title_harness,
-                )
-                .await;
-        }
-
         self.inner.spawn_session(handle);
+        if title_eligible {
+            self.inner.spawn_title_job(
+                thread_id.clone(),
+                title_prompt,
+                title_workspace,
+                title_harness,
+            );
+        }
         Ok(CreatedThread {
             thread_id,
             turn_id,
@@ -11663,6 +11671,12 @@ impl ThreadManager {
                         turn_id: turn.turn_id.clone(),
                         entries: entries.clone(),
                     },
+                    crate::journal::JournaledItem::SystemNotice { message, .. } => {
+                        Event::SystemNotice {
+                            thread_id: thread_id.clone(),
+                            message: message.clone(),
+                        }
+                    }
                     crate::journal::JournaledItem::Error {
                         message,
                         hint,
@@ -19732,9 +19746,9 @@ impl Inner {
     /// rename that lands first wins and a rename that lands later overwrites
     /// the generated title.
     ///
-    /// Off returns before a job exists: nothing is attempted and nothing is
-    /// logged per thread.
-    async fn spawn_title_job(
+    /// Even the settings check runs in the background so a busy title
+    /// service cannot delay the first turn or the reply to Start.
+    fn spawn_title_job(
         self: &Arc<Self>,
         thread_id: ThreadId,
         prompt: String,
@@ -19744,9 +19758,6 @@ impl Inner {
         let Some(service) = self.text_generation.get().cloned() else {
             return;
         };
-        if !service.titles_enabled().await {
-            return;
-        }
         {
             let mut jobs = self
                 .title_jobs
@@ -19772,20 +19783,21 @@ impl Inner {
             // A title job takes a place before it starts its model call, so a
             // burst runs a few at a time next to the agents themselves, and
             // the call's own timeout starts only once it really runs.
-            let place = inner.title_places.acquire().await.ok();
-            // Only top-level threads are eligible for a generated title.
-            let result = rein_harness::agent_process::in_family(
-                thread_id.to_string(),
-                service.thread_title(&prompt, &workspace, harness),
-            )
-            .await;
+            let result = if service.titles_enabled().await {
+                let _place = inner.title_places.acquire().await.ok();
+                rein_harness::agent_process::in_family(
+                    thread_id.to_string(),
+                    service.thread_title(&prompt, &workspace, harness),
+                )
+                .await
+            } else {
+                Err(TextGenerationError::Disabled)
+            };
             match result {
                 Ok(title) => {
-                    drop(place);
                     inner.apply_generated_title(&thread_id, title).await;
                 }
-                // Titles were turned off after the job started: still nothing
-                // to report, and nothing to attempt.
+                // Titles were off or turned off while waiting for a place.
                 Err(TextGenerationError::Disabled) => {}
                 Err(error) => {
                     // One line per failed attempt; the fallback title stays.
@@ -28461,11 +28473,9 @@ impl Inner {
                     // A notice describes the session, not a failure: it is its
                     // own row, and the turn keeps its outcome.
                     if record.session.is_live(&session) {
-                        wire.push(Event::Error {
-                            thread_id: Some(thread_id.clone()),
+                        wire.push(Event::SystemNotice {
+                            thread_id: thread_id.clone(),
                             message,
-                            hint: None,
-                            retryable: false,
                         });
                     }
                 }
@@ -36252,12 +36262,14 @@ mod tests {
             let status = loop {
                 let wire = next_event(&mut events).await;
                 match wire.event {
-                    Event::Error {
-                        message,
-                        hint,
-                        retryable,
-                        ..
-                    } => row = Some((message, hint, retryable)),
+                    Event::SystemNotice { message, .. } => {
+                        assert!(!raises, "a failure was downgraded to a notice");
+                        row = Some(message);
+                    }
+                    Event::Error { message, .. } => {
+                        assert!(raises, "a notice was reported as an error");
+                        row = Some(message);
+                    }
                     Event::ThreadUpserted(summary) => {
                         failure_shown |= summary.agent_state == AgentState::Error;
                     }
@@ -36266,13 +36278,8 @@ mod tests {
                 }
             };
             assert_eq!(status, TurnStatus::Completed);
-            let (message, hint, retryable) = row.expect("the row is shown");
-            assert_eq!(message, "running on the limited transport");
-            assert!(!retryable);
+            assert_eq!(row.as_deref(), Some("running on the limited transport"));
             assert_eq!(failure_shown, raises, "raises a failure: {raises}");
-            if !raises {
-                assert_eq!(hint, None, "a notice asks nothing of the person");
-            }
         }
     }
 
@@ -40400,7 +40407,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn off_starts_no_title_job_and_never_calls_the_backend() {
+    async fn starting_and_sending_the_first_prompt_do_not_wait_for_title_settings() {
+        #[derive(Default)]
+        struct SlowSettings {
+            checking: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl TextGeneration for SlowSettings {
+            async fn titles_enabled(&self) -> bool {
+                self.checking.notify_one();
+                self.release.notified().await;
+                true
+            }
+
+            async fn thread_title(
+                &self,
+                _: &str,
+                _: &str,
+                _: HarnessKind,
+            ) -> Result<String, TextGenerationError> {
+                Ok("Generated title".into())
+            }
+        }
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let (harness, sends) = FakeHarness::new().with_send_count();
+        let host = HostId::new("host_title");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let backend = Arc::new(SlowSettings::default());
+        manager.set_text_generation(backend.clone());
+        let created = tokio::time::timeout(Duration::from_secs(5), async {
+            let created = manager
+                .create_thread(new_thread(host, workspace.path(), "First prompt"))
+                .await
+                .expect("create");
+            backend.checking.notified().await;
+            assert!(wait_until(|| sends.get() == 1).await);
+            created
+        })
+        .await
+        .expect("start and send while the title service is blocked");
+        assert_eq!(created.summary.title, "First prompt");
+        backend.release.notify_one();
+        manager.inner.wait_for_titles().await;
+        let meta = manager
+            .thread_meta(&created.thread_id)
+            .await
+            .expect("thread");
+        assert_eq!(meta.title, "Generated title");
+    }
+
+    #[tokio::test]
+    async fn off_never_calls_the_title_backend() {
         let workspace = tempfile::tempdir().expect("workspace");
         let manager = open_test_manager(FakeHarness::new(), HostId::new("host_title")).await;
         let (backend, calls) = TestTitles::off();
@@ -40426,7 +40486,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .is_empty(),
-            "Off registers no job"
+            "Off leaves no job pending"
         );
         let meta = manager
             .thread_meta(&created.thread_id)
@@ -62156,6 +62216,9 @@ mod tests {
             HarnessEvent::Plan {
                 entries: plan.clone(),
             },
+            HarnessEvent::Notice {
+                message: "A hook did not check this action.".into(),
+            },
             HarnessEvent::Error {
                 message: "a tool failed".into(),
                 retryable: true,
@@ -62287,6 +62350,12 @@ mod tests {
                 Event::ItemCompleted { .. } => "item",
                 Event::ToolCall { .. } => "tool",
                 Event::Plan { .. } => "plan",
+                Event::SystemNotice { thread_id, message }
+                    if thread_id == &forked.thread_id
+                        && message == "A hook did not check this action." =>
+                {
+                    "notice"
+                }
                 Event::Error { .. } => "error",
                 Event::TurnCompleted { .. } => "completed",
                 _ => "other",
@@ -62304,6 +62373,7 @@ mod tests {
                 "item",
                 "tool",
                 "plan",
+                "notice",
                 "error",
                 "item",
                 "completed",

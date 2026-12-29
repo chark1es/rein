@@ -167,7 +167,11 @@ describe("the Side chat tab", () => {
       side_1: [
         ...parentTurns,
         turn("cue:q", [say("q1", "why is CI red?", "user")], { forkTurnId: "t9" }),
-        turn("t9", [say("a8", "Checking the logs."), say("a9", "The lint step fails.")]),
+        turn("t9", [
+          say("a8", "Checking the logs."),
+          { kind: "system_notice", itemId: "n1", message: "A hook skipped this check." },
+          say("a9", "The lint step fails."),
+        ]),
       ],
     });
     selectSideChat("parent", "side_1");
@@ -176,8 +180,9 @@ describe("the Side chat tab", () => {
 
     expect(screen.queryByText("Looking into it.")).toBeNull();
     expect(screen.getByText("why is CI red?", { selector: ".q-side-q" })).toBeTruthy();
-    // The side chat's own mode, Zen here: the final reply only.
+    // Zen keeps the notice alongside the final reply.
     expect(screen.queryByText("Checking the logs.")).toBeNull();
+    expect(screen.getByText("A hook skipped this check.").closest('[role="status"]')).toBeTruthy();
     expect(screen.getByText("The lint step fails.")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Add to chat" }));

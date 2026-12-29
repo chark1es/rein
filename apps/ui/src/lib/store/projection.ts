@@ -63,6 +63,12 @@ export type LimitItem = {
   autoResume: boolean;
 };
 
+export type SystemNoticeItem = {
+  kind: "system_notice";
+  itemId: string;
+  message: string;
+};
+
 export type ErrorItem = {
   kind: "error";
   itemId: string;
@@ -143,6 +149,7 @@ export type TurnItem =
   | ToolItem
   | ApprovalItem
   | LimitItem
+  | SystemNoticeItem
   | ErrorItem
   | DelegatedItem
   | NativeSubagentItem
@@ -1254,12 +1261,21 @@ function foldInto(draft: Draft, event: Event, at: string): void {
       return;
     }
 
+    case "system_notice":
     case "error": {
-      // Same as a limit row: a copied error belongs to the turn it followed,
+      // Same as a limit row: a copied diagnostic belongs to the turn it followed,
       // which the replay has already settled. A prompt cue is never that turn.
       const index = pickTurnForNotice(draft.log);
       if (index < 0) return;
       const turn = ownTurnAt(draft, index);
+      if (event.type === "system_notice") {
+        turn.items.push({
+          kind: "system_notice",
+          itemId: `notice:${turn.id}:${turn.items.length}`,
+          message: event.message,
+        });
+        return;
+      }
       turn.items.push({
         kind: "error",
         itemId: `error:${turn.id}:${turn.items.length}`,

@@ -334,6 +334,7 @@ fn conversation(transcript: &Transcript, tools: bool) -> String {
             Body::Waiting { prompt } => {
                 format!("Waiting for you\n{}", output::indented(prompt))
             }
+            Body::SystemNotice { message } => format!("Notice\n{}", output::indented(message)),
             Body::Error { message } => format!("Error\n{}", output::indented(message)),
             Body::Switched { from, to } => {
                 format!("— Switched from {} to {} —", from.slug(), to.slug())

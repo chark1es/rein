@@ -18,6 +18,7 @@ type FakeClient = {
   name: string;
   handlers: Handlers;
   requests: Body[];
+  follow: (() => readonly string[]) | null;
   background: boolean;
   started: number;
   stopped: number;

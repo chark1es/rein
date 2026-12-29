@@ -3761,6 +3761,16 @@ describe("tail-first thread reads (ADR-229)", () => {
   });
 });
 
+it("keeps notices from asking for attention, including older skipped hook checks", () => {
+  const summary = threadSummary({ threadId: "thread_wait", host: "atlas" });
+  const thread_id = summary.thread_id;
+  const message = "A hook didn't answer in time, so it didn't check this action.";
+  expect(summaryAfter(summary, { type: "system_notice", thread_id, message })).toBe(summary);
+  const legacy = { type: "error", thread_id, message, hint: null, retryable: false } as const;
+  expect(summaryAfter(summary, legacy)).toBe(summary);
+  expect(summaryAfter(summary, { ...legacy, retryable: true }).needs_attention).toBe(true);
+});
+
 describe("a turn waiting for its CLI's update (ADR-227)", () => {
   const error = (message: string, retryable: boolean) =>
     ({ type: "error", thread_id: "thread_wait", message, hint: null, retryable }) as const;

@@ -13,13 +13,15 @@ In the row under the new-thread draft's composer, open **Local** and choose
 registered git project on the thread's host. The daemon names the branch.
 
 **From origin** (on by default; the choice is remembered on each device)
-starts the new branch from the remote's default branch, fetched first, like
-T3 Code's `startFromOrigin`. The daemon picks the remote the current branch
-tracks, else `origin`, else the only remote; asks it for its default branch
-(`git ls-remote --symref`, falling back to `refs/remotes/<remote>/HEAD`);
-fetches just that branch; and creates the new branch at the fetched commit
-with `--no-track`, so a later push goes to the thread's own branch and never
-to `main`. The project's own checkout and branches are not touched. Any git
+starts the new branch at the remote's current default branch. The daemon
+picks the remote the current branch tracks, else `origin`, else the only
+remote. It asks for the default branch and its tip with `git ls-remote --symref`.
+If the local tracking branch already resolves to that commit, the check is
+enough. Otherwise rein fetches just that branch. If the server omits the
+branch name, rein fetches the branch named by `refs/remotes/<remote>/HEAD`.
+The new branch is created with `--no-track`, so a later push goes to the
+thread's own branch and never to `main`. The project's own checkout and
+branches are not touched. Any git
 remote works, not only GitHub. With **From origin** off, or for a branch that
 already exists, the worktree starts from the project's current `HEAD` as
 before. A local thread (no worktree) never fetches, as in T3 Code.
@@ -225,8 +227,12 @@ computer:
   first message before the worktree is made. The fixed prefix still goes in front; with **By kind of
   work** the model picks the kind, and your rules may name kinds of their own (`bugfix/…`).
 
-The model gets 15 seconds, so a start can take that much longer. Its answer is only ever a name: rein
-keeps letters, digits, `-`, `_`, `.` and `/`, at most 60 characters, and adds a suffix when the name is taken.
+The branch naming model runs alongside the remote check and fetch. If the model is still
+working when Git is ready, the checkout waits for its answer up to the model's 15-second
+limit. The thread title is generated separately in the background.
+
+For a suggested branch name, rein keeps letters, digits, `-`, `_`, `.` and `/`, up to 60
+characters, and adds a suffix when the name is taken.
 With no usable answer (commit messages are **Off**, or the thread's agent cannot write text) the name
 comes from your first message as usual. A thread in several repositories gets one name for all of
 them. A thread another agent starts never asks a model for its branch name.

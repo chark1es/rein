@@ -11,9 +11,6 @@
 //! branch may hold, still gets a free suffix, and anything unusable (or no
 //! answer in time) falls back to the name worked out here.
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
-
 use rein_protocol::{
     BranchNaming, BranchPrefixStyle, HarnessKind, MAX_BRANCH_INSTRUCTIONS, WorktreeRequest,
     WorktreeSettings,
@@ -26,8 +23,6 @@ use crate::text_generation::TextGeneration;
 const MAX_NAME_CHARS: usize = 60;
 /// A longer answer is a model that ignored the question.
 const REJECT_CHARS: usize = 240;
-/// How many starts' names are remembered at once.
-const KEEP_NAMES: usize = 16;
 /// How many words of the prompt say what kind of work it is.
 const WORDS_READ: usize = 40;
 
@@ -70,7 +65,7 @@ pub(super) fn prefix(settings: &WorktreeSettings, prompt: &str) -> String {
 }
 
 /// The name to try first for `prompt`. `suggested` is a model's cleaned-up
-/// answer ([`Names::get`]).
+/// answer ([`suggest`]).
 pub(super) fn base_name(
     settings: &WorktreeSettings,
     prompt: &str,
@@ -282,67 +277,35 @@ fn clean(answer: &str) -> Option<String> {
     is_valid_branch_name(name).then(|| name.to_owned())
 }
 
-/// Names a model gave to starts under way, by first prompt.
-///
-/// The name is asked for once per start and used by each checkout the start
-/// makes, so a thread in several repositories has one branch name.
-#[derive(Clone, Default)]
-pub(super) struct Names(Arc<Mutex<VecDeque<(String, String)>>>);
-
-impl Names {
-    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<(String, String)>> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Ask once per start. The caller shares the answer with that start's
+/// other checkouts, even when another start has the same first prompt.
+pub(super) async fn suggest(
+    settings: &WorktreeSettings,
+    service: &dyn TextGeneration,
+    request: &WorktreeRequest,
+    prompt: &str,
+    harness: HarnessKind,
+) -> Option<String> {
+    let prompt = prompt.trim();
+    if prompt.is_empty() || request.branch().is_some_and(|name| !name.trim().is_empty()) {
+        return None;
     }
-
-    /// Asks the model for a name when the settings hold instructions and
-    /// `request` leaves the name to rein. Never fails: without an answer the
-    /// create uses the name worked out here.
-    pub(super) async fn prepare(
-        &self,
-        settings: &WorktreeSettings,
-        service: &dyn TextGeneration,
-        request: &WorktreeRequest,
-        prompt: &str,
-        harness: HarnessKind,
-    ) {
-        let prompt = prompt.trim();
-        self.lock().retain(|(known, _)| known != prompt);
-        let named = request.branch().is_some_and(|name| !name.trim().is_empty());
-        let Some(instructions) = instructions(settings).filter(|_| !named && !prompt.is_empty())
-        else {
-            return;
-        };
-        let answer = service
-            .branch_name(harness, prompt, semantic(settings), instructions)
-            .await;
-        let name = match answer {
-            Ok(answer) => clean(&answer),
-            Err(error) => {
-                tracing::info!(%error, "no model named the branch; using the first prompt");
-                return;
+    let instructions = instructions(settings)?;
+    match service
+        .branch_name(harness, prompt, semantic(settings), instructions)
+        .await
+    {
+        Ok(answer) => {
+            let name = clean(&answer);
+            if name.is_none() {
+                tracing::info!("the model's branch name is not usable; using the first prompt");
             }
-        };
-        let Some(name) = name else {
-            tracing::info!("the model's branch name is not usable; using the first prompt");
-            return;
-        };
-        let mut names = self.lock();
-        names.push_back((prompt.to_owned(), name));
-        while names.len() > KEEP_NAMES {
-            names.pop_front();
+            name
         }
-    }
-
-    /// The prepared name for `prompt`, while the instructions still stand.
-    pub(super) fn get(&self, settings: &WorktreeSettings, prompt: &str) -> Option<String> {
-        instructions(settings)?;
-        let prompt = prompt.trim();
-        self.lock()
-            .iter()
-            .find(|(known, _)| known == prompt)
-            .map(|(_, name)| name.clone())
+        Err(error) => {
+            tracing::info!(%error, "no model named the branch; using the first prompt");
+            None
+        }
     }
 }
 
@@ -477,24 +440,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_model_is_asked_only_with_instructions_and_for_a_name_rein_makes() {
-        let names = Names::default();
         let generated = WorktreeRequest::Generated(true);
         let model = Model(Ok("ABC-12-login"));
         let with = settings(BranchPrefixStyle::Fixed, Some("ticket first"));
-        let ask = |settings: WorktreeSettings, request: WorktreeRequest, model: Model| {
-            let names = names.clone();
-            async move {
-                names
-                    .prepare(
-                        &settings,
-                        &model,
-                        &request,
-                        " Fix ABC-12 ",
-                        HarnessKind::ClaudeCode,
-                    )
-                    .await;
-                names.get(&settings, "Fix ABC-12")
-            }
+        let ask = |settings: WorktreeSettings, request: WorktreeRequest, model: Model| async move {
+            suggest(
+                &settings,
+                &model,
+                &request,
+                " Fix ABC-12 ",
+                HarnessKind::ClaudeCode,
+            )
+            .await
         };
         assert_eq!(
             ask(
@@ -518,9 +475,6 @@ mod tests {
             ask(with.clone(), generated.clone(), model).await.as_deref(),
             Some("ABC-12-login")
         );
-        // Turned off since: the remembered name is not used.
-        assert_eq!(names.get(&WorktreeSettings::default(), "Fix ABC-12"), None);
-        // A failed ask forgets the earlier answer.
         assert_eq!(ask(with, generated, Model(Err(()))).await, None);
     }
 }

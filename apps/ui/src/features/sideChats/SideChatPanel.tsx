@@ -23,7 +23,7 @@ import { Markdown } from "@/components/thread/Markdown";
 import { useTypedAnswersBack } from "@/components/thread/questionDraft";
 import { AT_END_PX, StreamFollow } from "@/components/thread/streamFollow";
 import { ToolGroup } from "@/components/thread/ToolCard";
-import { LimitItemView } from "@/components/thread/TurnBlock";
+import { LimitItemView, SystemNotice } from "@/components/thread/TurnBlock";
 import { VisitWhileViewed } from "@/components/thread/VisitWhileViewed";
 import { Textarea } from "@/components/ui/textarea";
 import { Tip } from "@/components/ui/tooltip";
@@ -39,6 +39,7 @@ import { isImeKey, isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
 import { ensureThread, getState, openThread, sendMessage, useApp } from "@/lib/store/appStore";
 import { stableThreadId } from "@/lib/store/machines";
 import type { StreamTurn, ToolItem } from "@/lib/store/projection";
+import { isLegacyHookNotice } from "@/lib/threadErrors";
 import { pushToast } from "@/lib/toast";
 import { type ToolCallMode, useThreadToolCallMode, visibleTurnItems } from "@/lib/toolCallMode";
 import { selectSideChat, useSelectedSideChat } from "./sideChatStore";
@@ -434,6 +435,12 @@ function sideTurnContent(turn: StreamTurn, threadId: string, mode: ToolCallMode)
           />
         ),
       );
+    } else if (
+      item.kind === "system_notice" ||
+      (item.kind === "error" && isLegacyHookNotice(item))
+    ) {
+      flush();
+      content.push(<SystemNotice key={item.itemId} message={item.message} />);
     } else if (item.kind === "error") {
       flush();
       content.push(

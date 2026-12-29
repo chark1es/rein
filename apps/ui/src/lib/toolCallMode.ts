@@ -9,7 +9,7 @@
  *   your prompt and, once it ends, the agent's final reply (plus any reply it
  *   finished before you steered it).
  *
- * Approvals, questions, limits and errors are always shown. The choice lives
+ * Approvals, questions, limits, notices and errors are always shown. The choice lives
  * on this device; a thread can override it from its header for this device.
  */
 import { useSyncExternalStore } from "react";
@@ -233,6 +233,7 @@ export function visibleTurnItems(
             return item.role !== "assistant" || replies.has(index);
           case "approval":
           case "limit":
+          case "system_notice":
           case "error":
           case "harness_switch":
           case "thread_moved":

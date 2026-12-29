@@ -160,8 +160,8 @@ const UNTRUSTED_CLOSE: &str = "</untrusted_request";
 pub trait TextGeneration: Send + Sync {
     /// Whether titles are generated at all.
     ///
-    /// Off starts no job: there is nothing to attempt, nothing to log and no
-    /// per-thread work. Implementations that are always on keep the default.
+    /// Off skips the model call and logs nothing. Implementations that are
+    /// always on keep the default.
     async fn titles_enabled(&self) -> bool {
         true
     }

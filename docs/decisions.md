@@ -15219,9 +15219,10 @@ rein does not show OpenCode forms yet.
 2. **A fallback says so.** The stream-json session's event stream starts with a new
    `HarnessEvent::Notice` naming what is missing, agy's own usage line (redacted, at most 200
    characters), and the fix: update agy when its version is below 1.5 or unreadable, otherwise
-   "rein's launch flags were rejected by agy". Then `ControlsChanged`. The daemon publishes a notice
-   as an `Event::Error` row with no hint and `retryable: false`, and never marks the turn failed or
-   raises `FailureRaised`. No protocol change: the row reuses the existing event.
+   "rein's launch flags were rejected by agy". Then `ControlsChanged`. The daemon originally sent
+   notices as `Event::Error` rows with no hint and `retryable: false`. It now sends
+   `Event::SystemNotice` so clients can keep the diagnostic visible without requesting attention
+   or replacing a failure message. A notice never marks the turn failed or raises `FailureRaised`.
 3. **Skip what is not a frame.** The ACP reader skips a line that is not JSON, or JSON with neither
    `method` nor `id`, without publishing anything. It warns once per shape per reader (the line's
    byte count, never its text), then logs at debug. A real frame resets a streak counter; 64 skipped

@@ -2601,6 +2601,14 @@ pub enum Event {
         /// Whether the daemon has armed auto-resume.
         auto_resume: bool,
     },
+    /// A harness diagnostic shown in the transcript without raising a failure
+    /// or requesting attention.
+    SystemNotice {
+        /// Thread whose session reported the notice.
+        thread_id: ThreadId,
+        /// What the harness reported.
+        message: String,
+    },
     /// A daemon or harness error that the user should see.
     Error {
         /// Thread, when the error belongs to one.
