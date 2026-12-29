@@ -192,6 +192,8 @@
     }
   },
   "accountLimits": {
+    "unnamed": "账户 {{number, number}}",
+    "count_other": "{{count, number}} 个账户",
     "refresh": "刷新限额",
     "checked": "检查于 {{when}}",
     "thisMachine": "本机",

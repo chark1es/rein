@@ -42,9 +42,10 @@ import {
   WelcomePage,
 } from "@/components/shell/lazyPanes";
 import { OfflineBanner } from "@/components/shell/OfflineBanner";
+import { PhoneConnectionStatus } from "@/components/shell/PhoneConnectionStatus";
 import { PhoneNav } from "@/components/shell/PhoneNav";
 import { QuitQuestion } from "@/components/shell/QuitQuestion";
-import { DesktopReconnectToast, PhoneReconnectToast } from "@/components/shell/ReconnectToast";
+import { DesktopReconnectToast } from "@/components/shell/ReconnectToast";
 import { ShellSplit } from "@/components/shell/ShellSplit";
 import { Sidebar, SidebarRail } from "@/components/shell/Sidebar";
 import { WindowControls } from "@/components/shell/WindowControls";
@@ -360,21 +361,29 @@ function ShellLayout() {
   if (isPhone) {
     return (
       <div className="q-app q-ph" style={{ flexDirection: "column", height: "100%", minHeight: 0 }}>
-        {guard(
-          "banners",
-          routeKey,
-          <>
-            <DemoBanner />
-            {surface ? <OfflineBanner needsPersonOnly /> : null}
-            {noComputer ? null : <PhoneReconnectToast threadsOnScreen={!surface && !drafting} />}
-          </>,
-        )}
+        {guard("banners", routeKey, <DemoBanner />)}
         {guard("app-update", updating, <AppUpdateRestartDialog />, () =>
           setRestartConfirming(false),
         )}
         {guard("mcp-approval", routeKey, <McpApprovalCard />)}
         <div className="q-ph-content relative flex min-h-0 flex-1 flex-col">
-          {guard("notices", routeKey, <NoticeFloat />)}
+          <div className="q-ph-indicators">
+            {guard("devices", routeKey, <NewDeviceNotice phone />)}
+            {noComputer
+              ? null
+              : guard(
+                  "connection",
+                  routeKey,
+                  <PhoneConnectionStatus threadsOnScreen={!surface && !drafting} />,
+                )}
+          </div>
+          {guard(
+            "notices",
+            routeKey,
+            <div className="q-notice-float">
+              <WslFallbackNotice />
+            </div>,
+          )}
           <RegionBoundary
             region="main"
             resetKey={`${routeKey}${drafting}`}

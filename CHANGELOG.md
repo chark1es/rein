@@ -5,6 +5,14 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
+### Changed
+
+- **Phone alerts.** Saved threads and projects stay visible while machines connect. Tap the
+  status icon in the top right for details or to retry. You can dismiss any toast, including
+  progress updates, without interrupting the work.
+- **Account limits.** Desktop and phone now show linked accounts together by provider across
+  machines and proxies. Turn off **Group accounts by provider** in Settings to see separate rows.
+
 ## 2.10.0 — 2026-12-28
 
 ### Added

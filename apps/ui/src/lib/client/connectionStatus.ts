@@ -276,9 +276,7 @@ export function problemDelayMs(problem: ConnectionProblem): number {
 /**
  * Whether a problem waits on the person rather than on time: a blocked
  * reason, a device its computer has not let in yet, or a client that stopped
- * retrying (only a Retry brings it back). The phone shows only these as a
- * bar; one rein is still retrying it says with a toast, and only once
- * reconnecting has failed for a while (ADR-160).
+ * retrying (only a Retry brings it back).
  */
 export function problemNeedsPerson(problem: ConnectionProblem): boolean {
   return (

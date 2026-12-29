@@ -1644,6 +1644,8 @@
     "failoverOff": "故障转移已关闭",
     "savePolicy": "保存策略",
     "accountLimits": "账户限额",
+    "groupLimits": "按提供商分组显示账户",
+    "groupLimitsHint": "在此设备上将关联的账户按提供商分组显示。关闭后将单独列出每个账户。",
     "checkLimits": "检查账户限额",
     "checkLimitsHint": "rein 在后台读取每个账户的频率",
     "checkLimitsAdminOnly": "只有拥有管理员权限的设备才能更改此项",

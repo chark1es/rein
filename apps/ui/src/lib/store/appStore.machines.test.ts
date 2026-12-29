@@ -460,6 +460,27 @@ describe("every computer at once (ADR-115)", () => {
     expect(state.machines[LAPTOP]).toMatchObject({ name: "Laptop", alwaysOn: false });
   });
 
+  it("retries the named computer's failed list without switching focus", async () => {
+    const laptop = clientNamed("laptop");
+    const front = clientNamed("local");
+    const before = front.requests.length;
+    vi.mocked(laptop.request as () => Promise<unknown>).mockRejectedValueOnce(
+      new Error("list failed"),
+    );
+    store.retryThreadList(LAPTOP);
+    await settle();
+    expect(store.getState().elsewhere[LAPTOP]?.threadsError).toBeTruthy();
+    expect(store.getState().elsewhere[LAPTOP]?.threads.t_1?.title).toBe("On the laptop");
+    fake.lists.laptop = [thread("t_1", "host_laptop", "Refreshed")];
+    store.retryThreadList(LAPTOP);
+    expect(store.getState().elsewhere[LAPTOP]?.loadingThreads).toBe(true);
+    await settle();
+    expect(store.getState().elsewhere[LAPTOP]?.threadsError).toBeNull();
+    expect(store.getState().elsewhere[LAPTOP]?.threads.t_1?.title).toBe("Refreshed");
+    expect(front.requests).toHaveLength(before);
+    expect(store.getState().focus).toBe("local");
+  });
+
   it("keeps each computer's offered release current as its daemon finds one (ADR-138)", async () => {
     const updatable = {
       method: "daemon" as const,

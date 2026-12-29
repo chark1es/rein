@@ -1700,6 +1700,8 @@
     "failoverOff": "conmutación desactivada",
     "savePolicy": "Guardar política",
     "accountLimits": "Límites de cuenta",
+    "groupLimits": "Agrupar cuentas por proveedor",
+    "groupLimitsHint": "Muestra las cuentas vinculadas bajo cada proveedor en este dispositivo. Desactívalo para ver cada cuenta por separado.",
     "checkLimits": "Comprobar límites de cuenta",
     "checkLimitsHint": "Cada cuánto lee rein cada cuenta en segundo plano",
     "checkLimitsAdminOnly": "Solo un dispositivo con acceso de administrador puede cambiar esto",

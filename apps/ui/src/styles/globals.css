@@ -427,9 +427,35 @@ button {
   transition: opacity var(--duration-popup) var(--ease-enter);
 }
 
+/* An enabled X must not intercept taps through a hidden or departing toast. */
+[data-sonner-toaster]
+  [data-sonner-toast]:is([data-visible="false"], [data-removed="true"])
+  [data-close-button] {
+  pointer-events: none;
+}
+
 /* Sonner only hides the content of toasts stacked behind on styled toasts. */
 [data-sonner-toaster] [data-sonner-toast][data-expanded="false"][data-front="false"] > * {
+  pointer-events: none;
   opacity: 0;
+}
+
+/* Keep short phone notifications compact, with room for the close control.
+   Sonner normally stretches the stack across the entire viewport. */
+@media (max-width: 639px) {
+  [data-sonner-toaster][data-x-position="center"][data-y-position="top"] {
+    width: min(21rem, calc(100% - 2rem));
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    top: var(--mobile-offset-top);
+  }
+  [data-sonner-toaster][data-x-position="center"] [data-sonner-toast] {
+    width: fit-content;
+    max-width: 100%;
+    margin-inline: auto;
+    inset-inline: 0;
+  }
 }
 
 /* Sonner paints its dark-theme close button even on unstyled toasts. */

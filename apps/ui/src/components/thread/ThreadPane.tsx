@@ -335,6 +335,9 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   const hostOnline = host?.online ?? false;
   const stale = connection === "offline" || connection === "degraded";
   const offline = stale || !hostOnline;
+  // On a phone the connection icon already explains a dropped link and
+  // offers recovery. Keep the cached stream clear while it reconnects.
+  const showThreadWarning = !isPhone || connection === "online";
   const seenAt =
     lastSyncAt !== null
       ? format.time(new Date(lastSyncAt).toISOString())
@@ -393,11 +396,14 @@ export function ThreadPane({ threadId }: { threadId: string }) {
       {loaded ? <ThreadFindBar threadId={threadId} turns={turns} root={mainEl} /> : null}
       <ThreadCite threadId={threadId} container={mainEl} />
 
-      {loaded && (connection !== "online" || !hostOnline) && isWorking(summary) ? (
+      {loaded &&
+      showThreadWarning &&
+      (connection !== "online" || !hostOnline) &&
+      isWorking(summary) ? (
         <UnreachableBanner host={hostName} seenAt={seenAt} />
       ) : null}
 
-      {threadError && log?.loaded ? (
+      {threadError && log?.loaded && showThreadWarning ? (
         <div
           className="q-banner err"
           style={{ margin: "12px auto 0", maxWidth: 656, width: "calc(100% - 64px)" }}

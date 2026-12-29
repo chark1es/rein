@@ -2,10 +2,17 @@
  * The new-device notice on the account's apps, and the waiting screen on a
  * device that needs approval (ADR-121).
  */
-import { ShieldAlertIcon } from "lucide-react";
+import { ShieldAlertIcon, XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import {
+  Popover,
+  PopoverClose,
+  PopoverContent,
+  PopoverTitle,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import type { ConnectDevice, DeviceApproval } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { useVisibleInterval } from "@/hooks/use-visible-interval";
@@ -70,7 +77,8 @@ export function WaitingForApproval({ wait }: { wait: DeviceApproval }) {
  * A quiet notice above the app on the account's other devices: who is
  * waiting for approval, and who signed in since this app last looked.
  */
-export function NewDeviceNotice() {
+export function NewDeviceNotice({ phone = false }: { phone?: boolean }) {
+  const { t: common } = useTranslation("common");
   const { t } = useTranslation("shell", { keyPrefix: "deviceApproval" });
   const phase = useRemote((state) => state.phase);
   const user = useRemote((state) => state.user);
@@ -102,7 +110,7 @@ export function NewDeviceNotice() {
   if (pending.length === 0 && fresh.length === 0) return null;
   const nameOf = (id: string) => devices.find((device) => device.id === id)?.name ?? t("unnamed");
 
-  return (
+  const notice = (
     <section className="q-device-notice" aria-label={t("region")}>
       {pending.map((entry) => (
         <div key={entry.device_id} className="q-device-notice-row">
@@ -158,5 +166,23 @@ export function NewDeviceNotice() {
         </div>
       ))}
     </section>
+  );
+  if (!phone) return notice;
+  return (
+    <Popover>
+      <PopoverTrigger className="q-ph-device" aria-label={t("region")}>
+        <ShieldAlertIcon className="size-5" aria-hidden />
+        <span className="absolute end-1 top-1 size-2 rounded-full bg-danger" aria-hidden />
+      </PopoverTrigger>
+      <PopoverContent align="end" className="p-0">
+        <div className="flex items-center gap-2 ps-3">
+          <PopoverTitle className="flex-1">{t("region")}</PopoverTitle>
+          <PopoverClose className="grid size-11 place-items-center" aria-label={common("close")}>
+            <XIcon className="size-4" aria-hidden />
+          </PopoverClose>
+        </div>
+        {notice}
+      </PopoverContent>
+    </Popover>
   );
 }

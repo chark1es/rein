@@ -1644,6 +1644,8 @@
     "failoverOff": "フェイルオーバー オフ",
     "savePolicy": "ポリシーを保存",
     "accountLimits": "アカウントの上限",
+    "groupLimits": "プロバイダー別にアカウントをまとめる",
+    "groupLimitsHint": "このデバイスでは、リンクしたアカウントをプロバイダーごとにまとめて表示します。オフにすると個別に表示します。",
     "checkLimits": "アカウントの上限を確認",
     "checkLimitsHint": "rein がバックグラウンドで各アカウントを読み取る間隔",
     "checkLimitsAdminOnly": "これを変更できるのは管理者権限を持つデバイスだけです",

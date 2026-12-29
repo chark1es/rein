@@ -202,6 +202,10 @@
     }
   },
   "accountLimits": {
+    "unnamed": "Cuenta {{number, number}}",
+    "count_one": "{{count, number}} cuenta",
+    "count_many": "{{count, number}} cuentas",
+    "count_other": "{{count, number}} cuentas",
     "refresh": "Actualizar límites",
     "checked": "Comprobado {{when}}",
     "thisMachine": "Esta máquina",

@@ -3324,9 +3324,22 @@ function dropSliceView(slice: MachineSlice): Partial<MachineSlice> {
   };
 }
 
+/** Retry the list for the computer named in the phone's status popover. */
+export function retryThreadList(key: MachineKey | null): void {
+  if (key === getState().focus) {
+    void loadThreads();
+  } else if (key !== null) {
+    const entry = background.get(key);
+    if (entry) void listBackground(key, entry.client);
+  }
+}
+
 /** Reads a background computer's thread list into its copy. */
 async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
   const forBoot = background.get(key)?.ready?.daemonBootId ?? null;
+  patchBackground(app, (slice) =>
+    slice.threadsError ? { threadsError: null, loadingThreads: true } : null,
+  );
   try {
     const prefetched = prefetchedLists.get(app);
     if (prefetched) prefetchedLists.delete(app);
