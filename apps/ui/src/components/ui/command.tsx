@@ -221,7 +221,7 @@ function CommandItem({
       aria-keyshortcuts={command ? ariaKeyShortcut(bindingFor(command)) : undefined}
       className={cn(
         "relative flex h-8 min-w-0 cursor-default items-center gap-2.5 rounded-md px-2.5 text-sm outline-none select-none",
-        "data-highlighted:bg-sel data-disabled:opacity-45 data-pending:cursor-progress",
+        "data-highlighted:bg-sel data-disabled:opacity-(--disabled-opacity) data-pending:cursor-progress",
         "in-data-has-icons:not-data-has-icon:ps-8.5 phone:h-11 phone:text-base",
         "[&_svg]:pointer-events-none [&_svg]:shrink-0",
         className,

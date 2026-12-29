@@ -1,5 +1,6 @@
 import { type ReactNode, useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { EmptyState } from "@/components/common/EmptyState";
 import { NoComputer } from "@/components/inbox/NoComputer";
 import { PhoneInbox } from "@/components/inbox/PhoneInbox";
 import { RegionBoundary } from "@/components/shell/ErrorBoundaries";
@@ -129,15 +130,16 @@ function PhoneIdeNotice() {
   const { t } = useTranslation("shell");
   return (
     <main className="q-main" aria-label="IDE">
-      <div className="q-center-empty">
-        <div className="q-empty" style={{ width: 340, padding: 0 }}>
-          <h3 style={{ fontSize: 16, lineHeight: "24px" }}>{t("phoneIde.title")}</h3>
-          <p className="m-0">{t("phoneIde.body")}</p>
+      <EmptyState
+        fill
+        title={t("phoneIde.title")}
+        description={t("phoneIde.body")}
+        action={
           <button type="button" className="q-btn secondary" onClick={() => goUp({ kind: "inbox" })}>
             {t("phoneIde.back")}
           </button>
-        </div>
-      </div>
+        }
+      />
     </main>
   );
 }

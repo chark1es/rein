@@ -276,7 +276,7 @@ body {
 }
 .q-btn[disabled],
 .q-btn[aria-disabled="true"] {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 /* A primary that cannot be pressed is neutral, not a faded blue. */
@@ -337,7 +337,7 @@ body {
 }
 /* A binding this computer cannot use (window capture on X11, ADR-154). */
 .q-keybind:disabled {
-  opacity: 0.5;
+  opacity: var(--disabled-opacity);
 }
 .q-btn.primary [data-slot="kbd"] {
   color: var(--accent-fg);
@@ -388,7 +388,7 @@ body {
 }
 .q-ibtn[disabled],
 .q-ibtn[aria-disabled="true"] {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -466,7 +466,7 @@ input[type="radio"]:checked {
   background-image: radial-gradient(circle, var(--accent-fg) 3px, transparent 3.5px);
 }
 input:where([type="checkbox"], [type="radio"]):disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
 }
 input:where([type="checkbox"], [type="radio"]):focus-visible {
   outline: 2px solid var(--focus);
@@ -2516,7 +2516,7 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
   text-underline-offset: 3px;
 }
 .q-find .q-ibtn[aria-disabled="true"] {
-  opacity: 0.4;
+  opacity: var(--disabled-opacity);
 }
 /* "Quote in composer", under a selection in a reply or plan. */
 .q-cite {
@@ -2630,7 +2630,7 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
   transition: background-color var(--duration-micro) var(--ease-enter);
 }
 .q-viewer-btn:disabled {
-  opacity: 0.35;
+  opacity: var(--disabled-opacity);
 }
 .q-viewer-btn:focus-visible {
   outline: 2px solid var(--viewer-fg);
@@ -3922,7 +3922,7 @@ textarea.q-ask-q-in {
   }
 }
 .q-model:disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
 }
 /* The composer's thread controls: one small trigger each, toolbar-tight. */
 .q-tctrls {
@@ -4530,7 +4530,7 @@ textarea.q-ask-q-in {
   min-height: 0;
   overflow-y: auto;
   scrollbar-width: thin;
-  scrollbar-color: var(--fill) transparent;
+  scrollbar-color: var(--scroll-thumb) transparent;
 }
 .q-ttabs-v {
   display: flex;
@@ -4652,7 +4652,7 @@ textarea.q-ask-q-in {
 /* xterm owns its own scroll strip; keep it quiet and match the palette. */
 .terminal-surface .xterm-viewport {
   scrollbar-width: thin;
-  scrollbar-color: var(--fill) transparent;
+  scrollbar-color: var(--scroll-thumb) transparent;
 }
 .terminal-surface .xterm-viewport::-webkit-scrollbar {
   width: 6px;
@@ -4662,7 +4662,7 @@ textarea.q-ask-q-in {
   background: transparent;
 }
 .terminal-surface .xterm-viewport::-webkit-scrollbar-thumb {
-  background: var(--fill);
+  background: var(--scroll-thumb);
   border-radius: 4px;
 }
 .terminal-surface .xterm .scrollbar.vertical {
@@ -4672,10 +4672,10 @@ textarea.q-ask-q-in {
   width: 6px !important;
   left: 0 !important;
   border-radius: 4px;
-  background: var(--fill) !important;
+  background: var(--scroll-thumb) !important;
 }
 .terminal-surface .xterm-viewport::-webkit-scrollbar-thumb:hover {
-  background: var(--fill-2);
+  background: var(--fg-3);
 }
 .q-term-body .p {
   color: var(--accent-tx);
@@ -6595,7 +6595,7 @@ textarea.q-ask-q-in {
   color: var(--accent);
 }
 .q-resume-act:disabled {
-  opacity: 0.5;
+  opacity: var(--disabled-opacity);
 }
 .q-resume-act:focus-visible {
   outline: 2px solid var(--accent);
@@ -11927,7 +11927,7 @@ button.q-upd-notes {
   cursor: grab;
 }
 .q-arrange-handle:disabled {
-  opacity: 0.35;
+  opacity: var(--disabled-opacity);
   cursor: default;
 }
 .q-arrange-handle:focus-visible {
@@ -12070,7 +12070,7 @@ button.q-upd-notes {
 .q-ph-selbar .q-ph-tab:disabled,
 .q-ph-selbar .q-ph-tab[data-disabled] {
   color: var(--fg-3);
-  opacity: 0.5;
+  opacity: var(--disabled-opacity);
 }
 .q-drag-bound {
   position: absolute;
@@ -12984,7 +12984,7 @@ button.q-upd-notes {
   outline-offset: -2px;
 }
 .q-tg-pick-row:disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
 }
 .q-tg-create {
   color: var(--fg-2);
@@ -13056,7 +13056,7 @@ button.q-upd-notes {
 }
 .q-ssh-field > .q-ac-input:disabled,
 .q-ssh-server > .q-ac-input:disabled {
-  opacity: 0.6;
+  opacity: var(--disabled-opacity);
 }
 .q-ssh-field-hint {
   margin: 8px 0 0;

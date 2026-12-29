@@ -15,6 +15,7 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { EmptyState } from "@/components/common/EmptyState";
 import { ModalLoadFailed, PendingModalFrame } from "@/components/shell/PendingModalFrame";
 import { PhoneBackBar, PhoneThreadBar } from "@/components/shell/PhoneBack";
 import {
@@ -492,15 +493,14 @@ export class PaneLoadBoundary extends Component<BoundaryProps, BoundaryState> {
 function LoadFailed({ retry, retrying }: { retry: () => void; retrying: boolean }) {
   const { t } = useTranslation("common");
   return (
-    <div className="q-center-empty">
-      <div className="q-empty w-fit max-w-115" style={{ padding: 0 }} role="alert">
-        <span className="q-danger">
-          <CircleAlertIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-        </span>
-        <h3 style={{ fontSize: 16, lineHeight: "24px", marginTop: 10 }}>
-          {t("paneLoadFailed.title")}
-        </h3>
-        <p className="m-0">{t("paneLoadFailed.body")}</p>
+    <EmptyState
+      fill
+      tone="error"
+      role="alert"
+      icon={CircleAlertIcon}
+      title={t("paneLoadFailed.title")}
+      description={t("paneLoadFailed.body")}
+      action={
         <button type="button" className="q-btn primary" onClick={retry} disabled={retrying}>
           <RefreshCwIcon
             className={cn("q-icon s14", retrying && "q-spin")}
@@ -509,8 +509,8 @@ function LoadFailed({ retry, retrying }: { retry: () => void; retrying: boolean 
           />
           {t("retry")}
         </button>
-      </div>
-    </div>
+      }
+    />
   );
 }
 

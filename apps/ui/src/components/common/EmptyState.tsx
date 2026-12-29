@@ -3,49 +3,59 @@ import type { ReactNode } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Kbd } from "@/components/ui/kbd";
 import { cn } from "@/lib/utils";
+import "./EmptyState.css";
 
-/** An empty state teaches what would appear here and offers one next action. */
+/**
+ * What a place shows when it has nothing to show (ADR-299): it is empty, or
+ * what belongs there could not be read. One block for both, with one icon size
+ * and one title size, so the same news looks the same on every screen. An empty
+ * state says what would appear here and offers one next action; an error says
+ * what is known and offers Retry.
+ */
 export function EmptyState({
   icon: Icon,
+  tone = "empty",
   title,
   description,
   action,
   shortcut,
+  children,
+  fill = false,
+  role,
   className,
-  compact = false,
 }: {
-  icon: LucideIcon;
+  icon?: LucideIcon;
+  tone?: "empty" | "error";
   title: string;
-  description: string;
+  description?: ReactNode;
+  /** The buttons, the main one first. */
   action?: ReactNode;
   shortcut?: string;
+  /** Anything under the buttons, such as the error's details. */
+  children?: ReactNode;
+  /** Centred in the whole pane, for a screen with nothing else on it. */
+  fill?: boolean;
+  role?: "alert" | "status";
   className?: string;
-  compact?: boolean;
 }) {
   const { t } = useTranslation("common");
-  return (
-    <div
-      className={cn(
-        "flex flex-col items-center justify-center px-6 text-center",
-        compact ? "gap-2 py-8" : "gap-3 py-12",
-        className,
-      )}
-    >
-      <span className="flex size-10 items-center justify-center rounded-xl bg-fill text-fg-2">
-        <Icon className="size-5" strokeWidth={1.5} aria-hidden />
-      </span>
-      <div className="max-w-[44ch] space-y-1.5 text-pretty wrap-anywhere">
-        <p className="text-headline text-fg">{title}</p>
-        <p className="text-sm leading-5 text-fg-2">{description}</p>
-      </div>
-      {action ? (
-        <div className="mt-1 flex flex-wrap items-center justify-center gap-2">{action}</div>
+  const block = (
+    <div className={cn("q-empty q-state", className)} role={role}>
+      {Icon ? (
+        <span className={tone === "error" ? "q-danger" : "q-faint"}>
+          <Icon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+        </span>
       ) : null}
+      <h3>{title}</h3>
+      {description ? <p>{description}</p> : null}
+      {action ? <div className="q-state-actions">{action}</div> : null}
       {shortcut ? (
-        <p className="flex items-center gap-1 text-small text-fg-3">
+        <p className="q-state-keys">
           <Trans t={t} i18nKey="orPress" components={{ kbd: <Kbd>{shortcut}</Kbd> }} />
         </p>
       ) : null}
+      {children}
     </div>
   );
+  return fill ? <div className="q-center-empty">{block}</div> : block;
 }

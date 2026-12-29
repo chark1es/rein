@@ -22,7 +22,7 @@ button {
 /* Browser surfaces belong to the system: scrollbars, caret, selection. */
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--line-2) transparent;
+  scrollbar-color: var(--scroll-thumb) transparent;
 }
 
 ::-webkit-scrollbar {
@@ -35,7 +35,7 @@ button {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--line-2);
+  background: var(--scroll-thumb);
   border: 3px solid transparent;
   background-clip: content-box;
   border-radius: 999px;
@@ -377,6 +377,8 @@ button {
   .stream-prose pre {
     margin: 0;
     overflow-x: auto;
+    /* A sideways swipe at the end of the code is not the browser's Back. */
+    overscroll-behavior-x: contain;
   }
 
   .stream-prose pre code {

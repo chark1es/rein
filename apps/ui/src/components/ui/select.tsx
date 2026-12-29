@@ -36,7 +36,7 @@ const selectTriggerVariants = cva(
     "transition-[border-color,box-shadow,background-color] duration-micro ease-enter",
     "hover:bg-hover focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/25",
     "data-open:border-ring data-placeholder:text-fg-3",
-    "data-disabled:cursor-not-allowed data-disabled:opacity-45",
+    "data-disabled:cursor-not-allowed data-disabled:opacity-(--disabled-opacity)",
     "aria-invalid:border-destructive",
     "[&_svg]:pointer-events-none [&_svg]:shrink-0",
   ],

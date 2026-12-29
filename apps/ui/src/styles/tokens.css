@@ -88,6 +88,11 @@
   --ease-enter: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-exit: cubic-bezier(0.4, 0, 1, 1);
 
+  /* A control that cannot be used now, everywhere. */
+  --disabled-opacity: 0.45;
+  /* A scrollbar's thumb: 3:1 on the page and on code, the edge of a control. */
+  --scroll-thumb: var(--line-strong);
+
   /* What a reserved scrollbar gutter takes (scrollbarRoom.ts); nothing where
      bars overlay or the webview reserves none. */
   --bar-room: 0px;
