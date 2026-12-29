@@ -2,7 +2,7 @@
 //!
 //! A file is hashed as it arrives, so it is only ever kept when it is exactly
 //! the one in the catalog. A connection that breaks continues where it
-//! stopped within the same download; nothing is kept for a later one.
+//! stopped, including after cancellation or a restart.
 
 use std::io::Read as _;
 use std::path::Path;
@@ -13,7 +13,7 @@ use reqwest::StatusCode;
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 
 use super::LocalSpeechError;
 use super::catalog::{FileDigest, RemoteFile};
@@ -115,7 +115,11 @@ impl Partial<'_> {
                 .headers()
                 .get(CONTENT_RANGE)
                 .and_then(|value| value.to_str().ok());
-            if given != Some(wanted.as_str()) {
+            if given != Some(wanted.as_str())
+                || response
+                    .content_length()
+                    .is_some_and(|length| length != size - self.held)
+            {
                 return Err(unexpected());
             }
         } else if status == StatusCode::OK {
@@ -180,19 +184,55 @@ pub(super) fn disk(error: std::io::Error) -> LocalSpeechError {
     })
 }
 
-/// Downloads `file` to the new file `to`, adding to `received` as it goes.
+/// The catalog pins both the origin and the exact bytes. A different
+/// revision cannot pick up an old download even when the name is reused.
+pub(super) fn key(file: &RemoteFile) -> String {
+    let mut hash = Sha256::new();
+    hash.update(file.name);
+    hash.update([0]);
+    hash.update(&file.url);
+    hash.update(file.size.to_le_bytes());
+    match &file.digest {
+        FileDigest::Sha256(value) | FileDigest::GitBlob(value) => hash.update(value),
+    }
+    hex::encode(hash.finalize())
+}
+
+/// Downloads `file` into its private cache entry. A file already complete
+/// still goes through the same digest check before it can be installed.
 pub(super) async fn fetch(
     http: &reqwest::Client,
     file: &RemoteFile,
     to: &Path,
     received: &AtomicU64,
+    stopped: &mut tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), LocalSpeechError> {
-    let out = tokio::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(to)
-        .await
-        .map_err(disk)?;
+    // A cancelled job no longer owns the download, so its result is
+    // discarded. Let outstanding disk writes finish before a retry opens it.
+    let cancelled = || LocalSpeechError::Download("download cancelled".into());
+    let mut options = tokio::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut out = options.open(to).await.map_err(disk)?;
+    let metadata = out.metadata().await.map_err(disk)?;
+    if !metadata.is_file() {
+        return Err(LocalSpeechError::Local(
+            "invalid speech download file".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(LocalSpeechError::Local(
+                "unexpected link to a speech download".into(),
+            ));
+        }
+    }
+    if metadata.len() > file.size {
+        out.set_len(0).await.map_err(disk)?;
+    }
     let mut partial = Partial {
         file,
         out,
@@ -200,22 +240,55 @@ pub(super) async fn fetch(
         held: 0,
         received,
     };
+    if metadata.len() > 0 && metadata.len() <= file.size {
+        let mut buffer = vec![0; 256 * 1024];
+        while partial.held < metadata.len() {
+            let read = tokio::select! {
+                biased;
+                _ = &mut *stopped => return Err(cancelled()),
+                read = partial.out.read(&mut buffer) => read.map_err(disk)?,
+            };
+            if read == 0 || partial.held + read as u64 > metadata.len() {
+                return Err(LocalSpeechError::Local(
+                    "a speech download changed while reading it".into(),
+                ));
+            }
+            partial.hasher.update(&buffer[..read]);
+            partial.held += read as u64;
+            received.fetch_add(read as u64, Ordering::Relaxed);
+        }
+    }
     let mut failures = 0;
-    loop {
+    while partial.held < file.size {
         let before = partial.held;
-        match partial.attempt(http).await {
+        let attempt = tokio::select! {
+            biased;
+            _ = &mut *stopped => {
+                partial.out.flush().await.map_err(disk)?;
+                return Err(cancelled());
+            }
+            attempt = partial.attempt(http) => attempt,
+        };
+        match attempt {
             Ok(()) => break,
-            Err(Stop::Final(error)) => return Err(error),
+            Err(Stop::Final(error)) => {
+                partial.out.flush().await.map_err(disk)?;
+                return Err(error);
+            }
             Err(Stop::Brief(error)) => {
                 failures = if partial.held > before {
                     1
                 } else {
                     failures + 1
                 };
+                partial.out.flush().await.map_err(disk)?;
                 if failures >= MAX_FAILURES {
                     return Err(error);
                 }
-                tokio::time::sleep(RETRY_WAIT * 2_u32.pow(failures - 1)).await;
+                tokio::select! {
+                    _ = &mut *stopped => return Err(cancelled()),
+                    _ = tokio::time::sleep(RETRY_WAIT * 2_u32.pow(failures - 1)) => {}
+                }
             }
         }
     }
@@ -225,6 +298,8 @@ pub(super) async fn fetch(
     if partial.hasher.matches(file) {
         Ok(())
     } else {
+        drop(partial.out);
+        tokio::fs::remove_file(to).await.map_err(disk)?;
         Err(LocalSpeechError::Download(
             "a downloaded file failed its integrity check".into(),
         ))

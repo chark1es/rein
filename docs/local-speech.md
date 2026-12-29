@@ -29,8 +29,9 @@ or detects it; Parakeet covers European languages and always detects it.
 If a recording is still being transcribed, a download can stay at 100% while rein waits to install
 the files. You can cancel during that wait.
 
-- **Cancel** stops a download and deletes everything it fetched. A download that fails does the
-  same and says why. A connection that only breaks for a moment continues where it stopped.
+- **Cancel** stops the download. Press **Download** again to continue, even after a restart or
+  a network failure. rein checks the saved bytes again and requests the rest if the server
+  supports it. A file that fails its digest check is discarded.
 - **Remove** asks first, says how much space it frees, and deletes the model. Removing the last
   model deletes the program too. If the model was in use, dictation on the host goes back to the
   generator in **On the host**, when one is set up.
@@ -83,7 +84,8 @@ Everything is in `<data_dir>/local-speech`:
 | `settings.json`      | The model in use and the language.                          |
 | `models/<id>/`       | One model.                                                  |
 | `runtime/<version>/` | The program, its libraries and the voice detector.          |
-| `tmp/`               | Downloads and recordings in progress; emptied on each start. |
+| `partial/<id>/`      | Files saved for a retry, cleared on installation or removal. |
+| `tmp/`               | Files being installed and recordings, emptied on each start. |
 
 A download is finished and checked in `tmp/` and then renamed into place, so a folder under
 `models/` or `runtime/` is always whole. When rein moves to another version of the program, the old

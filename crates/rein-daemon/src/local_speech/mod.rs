@@ -11,6 +11,7 @@
 //! - `settings.json`: the picked model and language.
 //! - `models/<id>/`: one finished model.
 //! - `runtime/<version>/`: the program, there while any model is.
+//! - `partial/<id>/`: pinned downloads kept across restarts.
 //! - `tmp/`: downloads and recordings in progress. It is emptied on start, and
 //!   each download and recording deletes its own part when it ends.
 //!
@@ -50,6 +51,7 @@ const MODELS: &str = "models";
 const RUNTIME: &str = "runtime";
 /// Work in progress.
 const TMP: &str = "tmp";
+const PARTIAL: &str = "partial";
 
 /// How long one transcription may take, waiting for another included. A
 /// client waits a little longer than this for the answer.
@@ -178,6 +180,7 @@ struct Job {
     runtime: Option<Runtime>,
     received: Arc<AtomicU64>,
     staging: PathBuf,
+    partial: PathBuf,
 }
 
 /// The computer's speech models.
@@ -191,6 +194,8 @@ pub struct LocalSpeechService {
     /// Waiting for it is only allowed before taking `state`: a transcription
     /// reads `state` while it holds this. With `state` held, only try.
     files: Arc<tokio::sync::RwLock<()>>,
+    /// A retry waits for a cancelled writer to finish closing its files.
+    downloads: tokio::sync::Mutex<()>,
     /// One transcription at a time: each uses half the processor.
     turn: tokio::sync::Semaphore,
 }
@@ -234,6 +239,7 @@ impl LocalSpeechService {
         runtime: Option<Runtime>,
     ) -> Self {
         remove_tree(&root.join(TMP));
+        prune_downloads(&root.join(PARTIAL), &models, runtime.as_ref());
         // A program from another version of rein is no use to this one.
         if let Ok(entries) = std::fs::read_dir(root.join(RUNTIME)) {
             for entry in entries.flatten() {
@@ -268,6 +274,7 @@ impl LocalSpeechService {
                 ..State::default()
             }),
             files: Arc::new(tokio::sync::RwLock::new(())),
+            downloads: tokio::sync::Mutex::new(()),
             turn: tokio::sync::Semaphore::new(1),
         }
     }
@@ -402,6 +409,7 @@ impl LocalSpeechService {
         });
         let job = Job {
             id: uuid,
+            partial: self.root.join(PARTIAL).join(model.id),
             model,
             with_model,
             runtime,
@@ -417,7 +425,7 @@ impl LocalSpeechService {
         Ok(view)
     }
 
-    /// Stops the running download, whose files are then deleted.
+    /// Stops the download. Downloading the same model resumes it.
     pub fn cancel_download(&self) -> LocalSpeechView {
         let mut state = self.lock();
         state.download = None;
@@ -425,10 +433,24 @@ impl LocalSpeechService {
     }
 
     async fn run_download(self: Arc<Self>, job: Job, mut stopped: oneshot::Receiver<()>) {
-        let fetched = tokio::select! {
-            // Ends when the sender is dropped: a cancel.
-            _ = &mut stopped => None,
-            result = self.fetch_all(&job) => Some(result),
+        let _writer = self.downloads.lock().await;
+        // Serialise creation with Remove. A cancelled job may still have
+        // been waiting behind another writer when its files were removed.
+        let service = Arc::clone(&self);
+        let id = job.id;
+        let partial = job.partial.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            let state = service.lock();
+            if state.download.as_ref().is_none_or(|active| active.id != id) {
+                return None;
+            }
+            Some(std::fs::create_dir_all(partial).map_err(disk))
+        })
+        .await;
+        let fetched = match prepared {
+            Ok(Some(Ok(()))) => Some(self.fetch_all(&job, &mut stopped).await),
+            Ok(result) => result,
+            Err(error) => Some(Err(LocalSpeechError::Local(error.to_string()))),
         };
         let job = Arc::new(job);
         let unpacked = match fetched {
@@ -470,7 +492,29 @@ impl LocalSpeechService {
         }
     }
 
-    async fn fetch_all(&self, job: &Job) -> Result<(), LocalSpeechError> {
+    async fn fetch_file(
+        &self,
+        job: &Job,
+        file: &catalog::RemoteFile,
+        into: &Path,
+        stopped: &mut oneshot::Receiver<()>,
+    ) -> Result<(), LocalSpeechError> {
+        let cached = job.partial.join(download::key(file));
+        download::fetch(&self.http, file, &cached, &job.received, stopped).await?;
+        // Stage only files verified during this attempt. Keep the cached
+        // link until the whole model is installed. Some volumes lack links.
+        let to = into.join(file.name);
+        if tokio::fs::hard_link(&cached, &to).await.is_err() {
+            tokio::fs::copy(&cached, &to).await.map_err(disk)?;
+        }
+        Ok(())
+    }
+
+    async fn fetch_all(
+        &self,
+        job: &Job,
+        stopped: &mut oneshot::Receiver<()>,
+    ) -> Result<(), LocalSpeechError> {
         // Each holds only downloaded files until everything has arrived.
         let model = job.staging.join(MODELS);
         let runtime = job.staging.join(RUNTIME);
@@ -480,20 +524,14 @@ impl LocalSpeechService {
         }
         if let Some(program) = &job.runtime {
             for file in &program.archives {
-                download::fetch(&self.http, file, &archives.join(file.name), &job.received).await?;
+                self.fetch_file(job, file, &archives, stopped).await?;
             }
-            let detector = &program.detector;
-            download::fetch(
-                &self.http,
-                detector,
-                &runtime.join(detector.name),
-                &job.received,
-            )
-            .await?;
+            self.fetch_file(job, &program.detector, &runtime, stopped)
+                .await?;
         }
         if job.with_model {
             for file in &job.model.files {
-                download::fetch(&self.http, file, &model.join(file.name), &job.received).await?;
+                self.fetch_file(job, file, &model, stopped).await?;
             }
         }
         Ok(())
@@ -522,6 +560,7 @@ impl LocalSpeechService {
             if job.with_model {
                 install(&job.staging.join(MODELS), &self.model_dir(job.model.id))?;
             }
+            remove_tree(&job.partial);
             Ok(())
         });
         state.download = None;
@@ -576,6 +615,7 @@ impl LocalSpeechService {
             self.save(&saved)?;
             state.saved = saved;
         }
+        remove_tree(&self.root.join(PARTIAL).join(model));
         let dir = self.model_dir(model);
         if dir.exists() {
             // Moved aside first: a deletion that stops half-way leaves no
@@ -745,6 +785,46 @@ fn unpack_runtime(job: &Job) -> Result<(), LocalSpeechError> {
         Err(LocalSpeechError::Local(
             "the download did not hold the speech program".into(),
         ))
+    }
+}
+
+/// Retain at most one file per pinned artifact per model. Never carry
+/// over a file from a retired catalog entry or follow a link in the cache.
+fn prune_downloads(root: &Path, models: &[Model], runtime: Option<&Runtime>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Some(model) = models.iter().find(|model| entry.file_name() == model.id) else {
+            remove_tree(&dir);
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = std::fs::remove_file(dir);
+            continue;
+        }
+        let expected: std::collections::HashMap<_, _> = model
+            .files
+            .iter()
+            .chain(
+                runtime
+                    .into_iter()
+                    .flat_map(|runtime| runtime.archives.iter().chain([&runtime.detector])),
+            )
+            .map(|file| (download::key(file), file.size))
+            .collect();
+        if let Ok(files) = std::fs::read_dir(dir) {
+            for file in files.flatten() {
+                let size = expected.get(file.file_name().to_string_lossy().as_ref());
+                if !file.file_type().is_ok_and(|kind| kind.is_file())
+                    || !size
+                        .is_some_and(|size| file.metadata().is_ok_and(|meta| meta.len() <= *size))
+                {
+                    let _ = std::fs::remove_file(file.path());
+                }
+            }
+        }
     }
 }
 
