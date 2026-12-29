@@ -86,7 +86,7 @@ final class ReinAppLife {
 
   /// Use the launch screen's dynamic colour until WebKit has its own page.
   /// Never wait on the page to release a failed or stalled start.
-  private func coverLaunch(_ view: WKWebView) {
+  func coverLaunch(_ view: WKWebView) {
     let ground = UIColor(named: "ReinGround") ?? .systemBackground
     view.window?.backgroundColor = ground
     view.superview?.backgroundColor = ground
@@ -96,7 +96,9 @@ final class ReinAppLife {
     let cover = UIView(frame: view.bounds)
     cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     cover.backgroundColor = ground
-    cover.isUserInteractionEnabled = false
+    // A tap during launch must not press a control hidden behind the cover.
+    cover.isUserInteractionEnabled = true
+    cover.accessibilityViewIsModal = true
     view.addSubview(cover)
     launchCover = cover
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in

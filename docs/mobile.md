@@ -23,8 +23,8 @@ iOS needs the notification plugin and its platform permission flow, which is a l
 The launch screen, window and WebView start on Quiet's light or dark ground, following the
 system. The page applies the saved theme. Android keeps the starting window and iOS covers the
 WebView until the first screen has painted (inbox rows, an empty state or another screen), for
-at most 1.5 seconds even if the page fails. This signal is independent of the longer health check
-for interface updates (ADR-304).
+at most 1.5 seconds even if the page fails. The iOS cover absorbs taps until it is gone. This
+signal is independent of the longer health check for interface updates (ADR-304).
 
 The phone opens on its thread list every time, the way T3 Code's app does (ADR-083). There is no
 setup screen in front of it:
