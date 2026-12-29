@@ -170,6 +170,24 @@ pub struct Unregistered {
     pub sessions: Vec<Session>,
 }
 
+/// A daemon's queued hello still belongs to it after a normal disconnect.
+/// A replacement takes over immediately, even if it also closes before
+/// this writer drains. Forget only our own generation on exit or cancellation.
+struct DrainingGeneration<'a> {
+    hub: &'a RelayHub,
+    device: Uuid,
+    generation: u64,
+}
+
+impl Drop for DrainingGeneration<'_> {
+    fn drop(&mut self) {
+        let mut generations = write_lock(&self.hub.generations);
+        if generations.get(&self.device) == Some(&self.generation) {
+            generations.remove(&self.device);
+        }
+    }
+}
+
 /// The connected sockets, by connection, device, account and machine.
 ///
 /// Every lookup a frame, a presence broadcast or a machine list makes goes
@@ -504,8 +522,8 @@ pub struct RelayHub {
     /// a socket a reconnect already replaced cannot report the device offline
     /// after the replacement published it online. Generations come from one
     /// relay-wide counter and are never reused, so a device's entry is dropped
-    /// with its last socket (ADR-127) without a later socket ever matching an
-    /// older one's number.
+    /// with its last socket once its writer drains (ADR-127). A later socket
+    /// never matches an older one's number.
     generations: StdRwLock<HashMap<Uuid, u64>>,
     next_generation: AtomicU64,
     /// One presence lock per device: presence is read, checked and written as
@@ -883,15 +901,34 @@ impl RelayHub {
     /// were opened on a socket that is gone, and leaving them would route
     /// frames to the replacement under a `conn_id` it never opened.
     pub async fn unregister(&self, device_id: Uuid, connection: Uuid) -> Unregistered {
+        self.unregister_for_drain(device_id, connection).0
+    }
+
+    fn unregister_for_drain(
+        &self,
+        device_id: Uuid,
+        connection: Uuid,
+    ) -> (Unregistered, Option<DrainingGeneration<'_>>) {
         // The check and the removal are one critical section, so a socket that
         // reconnects in this instant cannot be erased by the old one closing.
-        let removed = {
+        let (removed, draining) = {
             let mut peers = write_lock(&self.peers);
             let removed = peers.remove(connection);
-            if removed.is_some() {
-                self.forget_generation_if_gone(device_id, &peers);
+            let mut draining = None;
+            if let Some(peer) = &removed {
+                if peer.is_daemon() {
+                    draining = read_lock(&self.generations)
+                        .get(&device_id)
+                        .map(|&generation| DrainingGeneration {
+                            hub: self,
+                            device: device_id,
+                            generation,
+                        });
+                } else {
+                    self.forget_generation_if_gone(device_id, &peers);
+                }
             }
-            removed
+            (removed, draining)
         };
         if let Some(peer) = &removed {
             peer.tx.release();
@@ -912,7 +949,7 @@ impl RelayHub {
         // keeps waiting for the grace it was given; no one is left asleep.
         self.greeted_now.notify_waiters();
         let sessions = write_lock(&self.sessions).remove_for_connection(connection);
-        Unregistered { live, sessions }
+        (Unregistered { live, sessions }, draining)
     }
 
     /// Tells each session's other end that the session is gone.
@@ -2758,7 +2795,11 @@ where
     if is_daemon {
         state.relay.forget_heartbeat(device.id, connection);
     }
-    let closed = state.relay.unregister(device.id, connection).await;
+    let (closed, mut draining) = state.relay.unregister_for_drain(device.id, connection);
+    if end == SocketEnd::CredentialEnded {
+        // Discard pending capability changes from a sign-in that ended.
+        draining = None;
+    }
     state
         .relay
         .close_partners(connection, closed.sessions)
@@ -2776,7 +2817,11 @@ where
     // online) since `unregister` must not be overwritten by this socket's
     // close, and one that registers now publishes after this write.
     let _presence = state.relay.presence_guard(device.id).await;
-    if !state.relay.may_publish_offline(device.id, generation).await {
+    if draining.is_some() {
+        if !state.relay.owns_presence(device.id, generation).await {
+            return end;
+        }
+    } else if !state.relay.may_publish_offline(device.id, generation).await {
         return end;
     }
     let _ = state
@@ -4262,6 +4307,31 @@ mod tests {
             hub.online(daemon).await,
             "closing the replaced socket marked the live one offline"
         );
+    }
+
+    #[tokio::test]
+    async fn a_queued_hello_survives_disconnect_but_never_a_replacement() {
+        let hub = RelayHub::new();
+        let machine = Uuid::now_v7();
+        let daemon = Uuid::now_v7();
+        let user = Uuid::now_v7();
+        let (old, _rx) = peer(daemon, user, Some(machine), 8);
+        let connection = old.connection_id;
+        let generation = hub.register(old).await;
+        let (_, drain) = hub.unregister_for_drain(daemon, connection);
+        assert!(!hub.online(daemon).await);
+        assert!(hub.owns_presence(daemon, generation).await);
+
+        let (new, _rx) = peer(daemon, user, Some(machine), 8);
+        let connection = new.connection_id;
+        let replacement = hub.register(new).await;
+        assert!(!hub.owns_presence(daemon, generation).await);
+        drop(drain);
+        assert!(hub.owns_presence(daemon, replacement).await);
+        let (_, drain) = hub.unregister_for_drain(daemon, connection);
+        drop(drain);
+        assert_eq!(hub.generation(daemon).await, 0);
+        assert!(!hub.owns_presence(daemon, generation).await);
     }
 
     #[tokio::test]
