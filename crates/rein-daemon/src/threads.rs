@@ -4390,7 +4390,7 @@ impl ThreadFact {
     }
 }
 
-/// The provider boundary a rewind of the prompt at `index` would record.
+/// The provider boundary a rewind of `target` would record.
 ///
 /// `None` when only a bounded handoff can honestly be used: an imported
 /// conversation whose provider ids rein never chose, a thread that has no
@@ -61323,6 +61323,39 @@ mod tests {
             .await
             .expect("fork the latest turn");
         assert_eq!(latest.summary.context_tokens, source.context_tokens);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn restore_overlap_checks_use_the_live_watch_even_without_a_stored_link() {
+        struct LiveWatch;
+        #[async_trait::async_trait]
+        impl LinkFactsSource for LiveWatch {
+            async fn link_facts(&self, _: &ThreadId) -> rein_core::LinkFacts {
+                rein_core::LinkFacts::default()
+            }
+            fn is_watched(&self, _: &ThreadId) -> bool {
+                true
+            }
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "A"))
+            .await
+            .unwrap();
+        next_turn_completion(&mut events).await;
+        wait_for_idle(&manager, &created.thread_id).await;
+        manager.set_link_facts_source(Arc::new(LiveWatch));
+        let facts = manager.inner.thread_facts(&ThreadId::new("editing")).await;
+        let other = facts
+            .iter()
+            .find(|fact| fact.thread_id == created.thread_id)
+            .unwrap();
+        assert!(other.background);
+        assert!(!other.idle());
         manager.shutdown().await;
     }
 
