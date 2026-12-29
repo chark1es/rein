@@ -312,6 +312,8 @@ struct HeartbeatQueue {
     pending: std::sync::Mutex<HashMap<Uuid, (Uuid, DateTime<Utc>)>>,
     wake: Notify,
     started: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    batches: AtomicU64,
     written: AtomicU64,
     failed: AtomicU64,
     timed_out: AtomicU64,
@@ -352,6 +354,8 @@ async fn write_heartbeats(queue: Arc<HeartbeatQueue>, store: crate::store::Store
         // to share one statement, even when Postgres answers at once.
         tokio::time::sleep(HEARTBEAT_GATHER).await;
         for batch in queue.take().chunks(HEARTBEAT_BATCH) {
+            #[cfg(test)]
+            queue.batches.fetch_add(1, Ordering::Relaxed);
             let count = batch.len() as u64;
             // Never put a failed batch back over fresher queued work.
             match tokio::time::timeout(HEARTBEAT_WRITE_TIMEOUT, store.touch_presence_batch(batch))
@@ -7420,6 +7424,10 @@ mod tests {
         })
         .await
         .expect("both batches finished");
+        assert_eq!(
+            state.relay.heartbeat_queue.batches.load(Ordering::Relaxed),
+            2
+        );
         assert_eq!(state.relay.heartbeats_failed(), HEARTBEAT_BATCH as u64 + 1);
         assert_eq!(state.relay.heartbeats_written(), 0);
         assert_eq!(state.relay.heartbeats_timed_out(), 0);

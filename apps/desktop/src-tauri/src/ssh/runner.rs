@@ -1614,10 +1614,12 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            let expected = b"GET /healthz?probe=1 HTTP/1.1\r\n";
-            let mut request = [0; 1024];
-            socket.read_exact(&mut request[..expected.len()]).unwrap();
-            assert_eq!(&request[..expected.len()], expected);
+            let expected = format!(
+                "GET /healthz?probe=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            let mut request = vec![0; expected.len()];
+            socket.read_exact(&mut request).unwrap();
+            assert_eq!(request, expected.as_bytes());
             // An older daemon ignores the query and includes diagnostics.
             let body = r#"{"status":"ok","version":"2.7.0","threads":25}"#;
             let _ = write!(
