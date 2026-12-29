@@ -268,6 +268,19 @@ impl Inner {
             if self.closed.load(Ordering::Relaxed) || self.reclaim.running.load(Ordering::SeqCst) {
                 return;
             }
+            match self.journal.backfill_event_headers().await {
+                Ok(true) => tokio::task::yield_now().await,
+                Ok(false) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "could not backfill journal event headers");
+                    break;
+                }
+            }
+        }
+        for _ in 0..COMPACTION_BATCHES {
+            if self.closed.load(Ordering::Relaxed) || self.reclaim.running.load(Ordering::SeqCst) {
+                return;
+            }
             match self.journal.release_free_space().await {
                 Ok(true) => {}
                 Ok(false) => return,

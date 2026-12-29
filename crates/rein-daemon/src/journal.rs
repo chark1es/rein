@@ -31,6 +31,7 @@ use sqlx::{Row, SqlitePool};
 use crate::issue_links::IssueLinkRecord;
 use crate::pr_links::{PrLinkEnd, PrLinkOutcome, PrLinkRecord, StoredPrWatch};
 
+mod headers;
 mod upkeep;
 
 /// The answer a send under a client message id got, kept with the append
@@ -1347,8 +1348,8 @@ fn followed_rows_sql() -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "(json_extract(event_json, '$.type') NOT IN ({types})
-          OR json_extract(event_json, '$.thread_id') IN (SELECT value FROM json_each(?)))"
+        "(kind NOT IN ({types})
+          OR COALESCE(other_thread, thread_id) IN (SELECT value FROM json_each(?)))"
     )
 }
 
@@ -1525,6 +1526,11 @@ pub trait Journal: Send + Sync {
     /// that must not outlive it. Best effort: a long read can put it off.
     async fn sync(&self) -> Result<(), JournalError> {
         Ok(())
+    }
+
+    /// Convert one batch of older events. True while there are more.
+    async fn backfill_event_headers(&self) -> Result<bool, JournalError> {
+        Ok(false)
     }
 
     /// Build the receipt expiry index on an older populated file during upkeep.
@@ -2805,6 +2811,8 @@ impl SqliteJournal {
         .bind(format!("jrn_{}", uuid::Uuid::now_v7().simple()))
         .execute(&self.pool)
         .await?;
+
+        self.ensure_headers().await?;
 
         // Each thread's lifecycle log folded up to `through_seq` (ADR-263), so
         // a start does not replay every tool call ever made. Only a shortcut:
@@ -4165,6 +4173,10 @@ const REPLACED_SUMMARIES: &str = "SELECT old.seq FROM daemon_wire_events AS old
 
 #[async_trait]
 impl Journal for SqliteJournal {
+    async fn backfill_event_headers(&self) -> Result<bool, JournalError> {
+        self.backfill_headers().await
+    }
+
     async fn ensure_receipt_index(&self) -> Result<(), JournalError> {
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_daemon_receipts_expiry ON daemon_send_receipts(recorded_at)")
             .execute(&self.pool).await?;
@@ -4200,11 +4212,8 @@ impl Journal for SqliteJournal {
         // far back as its tail reaches. Only the tags are parsed.
         loop {
             let rows = sqlx::query(
-                "SELECT seq,
-                        json_extract(event_json, '$.type') AS kind,
-                        json_extract(event_json, '$.turn_id') AS turn_id,
-                        json_extract(event_json, '$.before_item_id') AS rewound
-                   FROM daemon_wire_events
+                "SELECT seq, kind, turn_id, rewound
+                   FROM daemon_wire_with_headers
                   WHERE thread_id = ?1 AND seq > ?2 AND seq < ?3
                   ORDER BY seq DESC
                   LIMIT ?4",
@@ -5011,7 +5020,7 @@ impl Journal for SqliteJournal {
                         COALESCE(SUM(CASE WHEN followed THEN size ELSE 0 END), 0) AS bytes
                    FROM (SELECT octet_length(event_json) AS size,
                                 {} AS followed
-                           FROM daemon_wire_events
+                           FROM daemon_wire_with_headers
                           WHERE seq > ? AND seq <= ?
                           ORDER BY seq ASC
                           LIMIT ?)",
@@ -5078,7 +5087,7 @@ impl Journal for SqliteJournal {
             }
             Some(followed) => {
                 let sql = format!(
-                    "SELECT seq, thread_id, event_json FROM daemon_wire_events
+                    "SELECT seq, thread_id, event_json FROM daemon_wire_with_headers
                       WHERE seq > ? AND seq <= ? AND {}
                       ORDER BY seq ASC LIMIT ?",
                     followed_rows_sql()
@@ -8361,6 +8370,38 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // An upgrade with half its rows still unconverted. Both the
+        // fallback and a completed backfill must find the same cut.
+        let original = journal.tail_cut(&thread, 0, None, 3, None).await.unwrap();
+        sqlx::query("DELETE FROM daemon_event_headers WHERE seq % 2 = 0")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM daemon_journal_meta WHERE key = 'headers_remaining'")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        journal.ensure_headers().await.unwrap();
+        let missing = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM daemon_wire_events e
+                LEFT JOIN daemon_event_headers h ON h.seq = e.seq WHERE h.seq IS NULL",
+            )
+            .fetch_one(&journal.pool)
+            .await
+            .unwrap()
+        };
+        assert!(missing().await > 0, "opening didn't backfill");
+        assert_eq!(
+            original,
+            journal.tail_cut(&thread, 0, None, 3, None).await.unwrap()
+        );
+        while journal.backfill_event_headers().await.unwrap() {}
+        assert_eq!(missing().await, 0);
+        assert_eq!(
+            original,
+            journal.tail_cut(&thread, 0, None, 3, None).await.unwrap()
+        );
         let whole = journal.read_wire_since(&thread, 0).await.unwrap();
         let turns_of = |events: &[WireEvent]| -> Vec<String> {
             let mut turns: Vec<String> = Vec::new();
@@ -10743,6 +10784,30 @@ mod tests {
             .unwrap();
 
         sqlite_largest_allocation(true);
+        // Both the backward scan and the lookahead visit the big row.
+        // Neither may read its payload to decide where the page ends.
+        assert_eq!(
+            journal
+                .tail_cut(&thread_id, 0, None, 1, None)
+                .await
+                .unwrap(),
+            None
+        );
+        let followed = HashSet::from([thread_id.clone()]);
+        let gap = journal
+            .global_gap(
+                0,
+                2,
+                10,
+                Some(FollowedThreads {
+                    threads: &followed,
+                    max_scanned: 10,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gap.events, 2);
+        assert!(gap.bytes > BIG as u64);
         let rows = journal
             .page_rows(&thread_id, 0, 4096, 256 * 1024, false)
             .await
