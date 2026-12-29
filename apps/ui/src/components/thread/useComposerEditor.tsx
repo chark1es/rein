@@ -110,6 +110,8 @@ export function caretAnchor(
   ]) {
     mirror.style.setProperty(property, computed.getPropertyValue(property));
   }
+  // `auto` reads the same words, so the caret is measured from their own side.
+  mirror.dir = element.dir;
   mirror.style.position = "absolute";
   mirror.style.visibility = "hidden";
   mirror.style.top = "0";

@@ -5405,6 +5405,11 @@ function Seen({ of: shown, look }: { of: string; look: () => void }) {
   return null;
 }
 
+it("writes in the direction of the words in the box", () => {
+  renderComposer();
+  expect(textarea().getAttribute("dir")).toBe("auto");
+});
+
 describe("Cmd/Ctrl+Enter in an empty box", () => {
   it("is left to the shortcut that approves, since focus may be here unasked", () => {
     renderComposer({ agent_state: "awaiting_approval" });

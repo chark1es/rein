@@ -1492,6 +1492,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       ref={ref}
       value={text}
       rows={1}
+      dir="auto"
       aria-label={replyTo}
       placeholder={boxReason ?? (isPhone ? phoneGhost : null) ?? suggestion.text ?? replyTo}
       data-suggestion={suggestion.text !== null ? "" : undefined}
