@@ -19921,7 +19921,7 @@ impl Inner {
         let Some(meter) = self.meter.get().cloned() else {
             return;
         };
-        let schedules = match meter.schedules().await {
+        let schedules = match meter.live_schedules().await {
             Ok(schedules) => schedules,
             Err(error) => {
                 tracing::warn!(%error, "could not re-read auto-resume schedules");
@@ -22124,6 +22124,21 @@ impl Inner {
                 .is_none_or(|threads| threads.contains(thread_id))
         };
 
+        let mut states = HashMap::new();
+        let mut native = None;
+        if let Some(reader) = self.journal.recovery_reader() {
+            if !migrate {
+                states = crate::journal::upkeep::restore_states(reader, &metas)
+                    .await
+                    .map_err(|error| ManagerError::Internal(error.to_string()))?;
+            }
+            native = Some(
+                crate::journal::upkeep::native_threads(reader)
+                    .await
+                    .map_err(|error| ManagerError::Internal(error.to_string()))?,
+            );
+        }
+
         for mut meta in metas {
             if let Some(reading) = &meta.context
                 && let Some(window) = reading.window
@@ -22165,6 +22180,8 @@ impl Inner {
                     }
                 }
                 apply_all(ThreadState::new(meta.created_at), &domain)
+            } else if let Some(state) = states.remove(&meta.thread_id) {
+                state
             } else {
                 // From the state the last pass stored and the events after it
                 // when that fits the log, from the whole log otherwise
@@ -22340,17 +22357,22 @@ impl Inner {
             // task outlives the turn that started it, and its last record must
             // not say it is still working. Their stopped records go out with
             // the next append below, or on their own.
-            match self
-                .journal
-                .read_native_subagent_updates(&record.meta.thread_id)
-                .await
+            if native
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&record.meta.thread_id))
             {
-                Ok(events) => {
-                    record.native_live = live_native_subagents(&events);
-                    record.orphan_native_subagents(self.now());
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "could not find subagents a restart stopped");
+                match self
+                    .journal
+                    .read_native_subagent_updates(&record.meta.thread_id)
+                    .await
+                {
+                    Ok(events) => {
+                        record.native_live = live_native_subagents(&events);
+                        record.orphan_native_subagents(self.now());
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not find subagents a restart stopped");
+                    }
                 }
             }
             if !record.native_orphans.is_empty()

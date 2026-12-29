@@ -31,7 +31,7 @@ use sqlx::{Row, SqlitePool};
 use crate::issue_links::IssueLinkRecord;
 use crate::pr_links::{PrLinkEnd, PrLinkOutcome, PrLinkRecord, StoredPrWatch};
 
-mod upkeep;
+pub(crate) mod upkeep;
 
 /// The answer a send under a client message id got, kept with the append
 /// that accepted it (ADR-093).
@@ -2349,6 +2349,11 @@ pub trait Journal: Send + Sync {
         Ok(None)
     }
 
+    /// Read-only SQLite access for indexed recovery queries, when available.
+    fn recovery_reader(&self) -> Option<&SqlitePool> {
+        None
+    }
+
     /// The SQLite pool backing this journal, when it has one.
     ///
     /// Guest links live in the same database file as the thread journal
@@ -4315,6 +4320,10 @@ impl Journal for SqliteJournal {
                 Err(error)
             }
         }
+    }
+
+    fn recovery_reader(&self) -> Option<&SqlitePool> {
+        Some(&self.reader)
     }
 
     fn sql_pool(&self) -> Option<&SqlitePool> {

@@ -188,6 +188,96 @@ pub(super) fn rewound_turns<'a>(events: impl IntoIterator<Item = &'a Event>) -> 
     removed
 }
 
+/// Read snapshots and ordered log tails in bounded groups on startup. A
+/// misfit or undecodable row goes through the ordinary single-thread path,
+/// including its replay, snapshot repair and quarantine decisions.
+pub(crate) async fn restore_states(
+    reader: &sqlx::SqlitePool,
+    threads: &[super::ThreadMeta],
+) -> Result<HashMap<ThreadId, ThreadState>, JournalError> {
+    let mut states = HashMap::with_capacity(threads.len());
+    for batch in threads.chunks(64) {
+        let ids: Vec<_> = batch.iter().map(|meta| meta.thread_id.as_str()).collect();
+        let rows = sqlx::query(
+            "SELECT ids.key AS slot, s.through_seq, s.state_json, s.mark, e.event_json
+               FROM json_each(?) AS ids
+               LEFT JOIN daemon_lifecycle_states AS s ON s.thread_id = ids.value
+               LEFT JOIN thread_events AS e ON e.thread_id = ids.value AND e.seq = s.through_seq",
+        )
+        .bind(serde_json::to_string(&ids)?)
+        .fetch_all(reader)
+        .await?;
+        let mut tails = Vec::with_capacity(batch.len());
+        let mut folds = Vec::with_capacity(batch.len());
+        for row in rows {
+            let meta = &batch[row.try_get::<i64, _>("slot")? as usize];
+            let id = &meta.thread_id;
+            let (through, state) = match row.try_get::<Option<i64>, _>("through_seq") {
+                Ok(None) => (-1, ThreadState::new(meta.created_at)),
+                Ok(Some(through)) => {
+                    let (Ok(last), Ok(json), Ok(mark)) = (
+                        row.try_get::<&str, _>("event_json"),
+                        row.try_get::<&str, _>("state_json"),
+                        row.try_get::<&str, _>("mark"),
+                    ) else {
+                        continue;
+                    };
+                    if mark != lifecycle_mark(id, through, last, json) {
+                        continue;
+                    }
+                    let Ok(state) = serde_json::from_str::<ThreadState>(json) else {
+                        continue;
+                    };
+                    if state.created_at != meta.created_at {
+                        continue;
+                    }
+                    (through, state)
+                }
+                Err(_) => continue,
+            };
+            tails.push((id.as_str(), through));
+            folds.push((id, Some(state)));
+        }
+        let rows = sqlx::query(
+            "SELECT ids.key AS slot, e.event_json FROM json_each(?) AS ids
+               CROSS JOIN thread_events AS e
+              WHERE e.thread_id = json_extract(ids.value, '$[0]')
+                AND e.seq > json_extract(ids.value, '$[1]')
+              ORDER BY ids.key, e.seq",
+        )
+        .bind(serde_json::to_string(&tails)?)
+        .fetch_all(reader)
+        .await?;
+        for row in rows {
+            let (_, fold) = &mut folds[row.try_get::<i64, _>("slot")? as usize];
+            if let Some(state) = fold.take()
+                && let Ok(json) = row.try_get::<&str, _>("event_json")
+                && let Ok(event) = ThreadEvent::from_stored(json)
+            {
+                *fold = Some(state.apply(&event));
+            }
+        }
+        states.extend(
+            folds
+                .into_iter()
+                .filter_map(|(id, fold)| Some((id.clone(), fold?))),
+        );
+    }
+    Ok(states)
+}
+
+pub(crate) async fn native_threads(
+    reader: &sqlx::SqlitePool,
+) -> Result<HashSet<ThreadId>, JournalError> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT thread_id FROM daemon_wire_events
+          WHERE json_extract(event_json, '$.type') = 'native_subagent_updated'",
+    )
+    .fetch_all(reader)
+    .await?;
+    Ok(ids.into_iter().map(ThreadId::new).collect())
+}
+
 impl SqliteJournal {
     /// A thread's lifecycle events from `from` on, as stored.
     async fn lifecycle_rows(
@@ -863,6 +953,52 @@ mod tests {
             .fetch_one(&journal.pool)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn batched_recovery_matches_replay_and_leaves_misfits_for_repair() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        for n in 0..70 {
+            let thread = meta(&format!("th_{n}"));
+            if n < 2 {
+                journal
+                    .append(&thread, &working_turn(150), &[])
+                    .await
+                    .unwrap();
+                journal
+                    .store_lifecycle_state(&thread.thread_id)
+                    .await
+                    .unwrap();
+            }
+            journal
+                .append(&thread, &working_turn(n), &[])
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE daemon_lifecycle_states SET mark = 'broken' WHERE thread_id = 'th_1'")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        let metas = journal.list_threads().await.unwrap();
+        let states = restore_states(&journal.reader, &metas).await.unwrap();
+        assert_eq!(states.len(), 69);
+        for meta in metas {
+            if meta.thread_id.as_str() == "th_1" {
+                assert!(!states.contains_key(&meta.thread_id));
+            } else {
+                assert_eq!(states[&meta.thread_id], replayed(&journal, &meta).await);
+            }
+        }
+        sqlx::query("DROP TABLE daemon_lifecycle_states")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            journal
+                .read_lifecycle(&ThreadId::new("th_1"), Utc::now())
+                .await,
+            Err(JournalError::Database(_))
+        ));
     }
 
     #[tokio::test]

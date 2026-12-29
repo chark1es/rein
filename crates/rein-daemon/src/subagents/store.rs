@@ -156,6 +156,21 @@ impl SubagentStore {
 
     /// Inserts or replaces one record.
     pub async fn upsert(&self, record: &StoredRecord) -> Result<(), sqlx::Error> {
+        Self::write(&self.pool, record).await
+    }
+
+    pub(super) async fn upsert_batch(&self, records: &[StoredRecord]) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        for record in records {
+            Self::write(&mut *tx, record).await?;
+        }
+        tx.commit().await
+    }
+
+    async fn write<'a>(
+        executor: impl sqlx::Executor<'a, Database = sqlx::Sqlite>,
+        record: &StoredRecord,
+    ) -> Result<(), sqlx::Error> {
         let json =
             serde_json::to_string(record).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
         sqlx::query(
@@ -177,7 +192,7 @@ impl SubagentStore {
         .bind(record.view.created_at.to_rfc3339())
         .bind(record.updated_at().to_rfc3339())
         .bind(json)
-        .execute(&self.pool)
+        .execute(executor)
         .await?;
         Ok(())
     }

@@ -1302,6 +1302,16 @@ impl MeterStore {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<ResumeSchedule>, StoreError> {
+        Ok(self
+            .live_schedules()
+            .await?
+            .into_iter()
+            .filter(|schedule| schedule.resume_at <= now)
+            .collect())
+    }
+
+    /// Everything a restart must reattach, including future resets.
+    pub(crate) async fn live_schedules(&self) -> Result<Vec<ResumeSchedule>, StoreError> {
         self.injected_schedule_read_failure()?;
         let rows = sqlx::query(concat!(
             "SELECT ",
@@ -1314,18 +1324,7 @@ impl MeterStore {
         .await?;
         self.due_rows_read
             .fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
-        Ok(rows
-            .iter()
-            .map(schedule_from_sql)
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter(|schedule| {
-                matches!(
-                    schedule.state,
-                    ResumeState::Scheduled | ResumeState::Waiting
-                ) && schedule.resume_at <= now
-            })
-            .collect())
+        rows.iter().map(schedule_from_sql).collect()
     }
 
     /// Removes one thread's schedule.
@@ -2168,5 +2167,12 @@ mod tests {
             2,
             "only the two live rows are decoded"
         );
+        let mut future = schedule(1002, ResumeState::Scheduled);
+        future.resume_at = now + chrono::Duration::hours(1);
+        store.upsert_schedule(&future).await.unwrap();
+        let restored = store.live_schedules().await.unwrap();
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored.last().unwrap().schedule_id, future.schedule_id);
+        assert_eq!(store.due_schedules(now).await.unwrap().len(), 2);
     }
 }

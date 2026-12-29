@@ -999,38 +999,61 @@ impl Inner {
         }
     }
 
-    /// Writes one record through to SQLite, logging rather than failing the
-    /// live update: a transient write error must not strand a running child.
-    async fn persist(&self, record: &Record) {
-        if let Err(error) = self.store.upsert(&record.stored()).await {
-            tracing::warn!(%error, subagent = %record.view.subagent_id, "could not persist a subagent record");
-        }
-    }
-
-    /// Writes every live record through to the store, in map order.
+    /// Persist only records touched since their last successful write.
+    /// Re-read under the write lane. A concurrent edit stays dirty, including
+    /// when the writer is cancelled before acknowledging a committed batch.
     async fn flush(&self) {
-        let ids: Vec<String> = {
-            let records = self.records.lock().await;
-            records.keys().cloned().collect()
-        };
-        for id in ids {
-            self.persist_id(&id).await;
+        let _writing = self.persist_lock.lock().await;
+        let mut failed = std::collections::HashSet::new();
+        loop {
+            let batch: Vec<_> = {
+                let records = self.records.lock().await;
+                records
+                    .dirty
+                    .iter()
+                    .filter(|(id, version)| !failed.contains(&((*id).clone(), **version)))
+                    .take(64)
+                    .map(|(id, generation)| ((id.clone(), *generation), records[id].stored()))
+                    .collect()
+            };
+            if batch.is_empty() {
+                return;
+            }
+            let (versions, rows): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+            if let Err(error) = self.store.upsert_batch(&rows).await {
+                tracing::warn!(%error, "could not flush subagent batch, retrying individually");
+                for ((id, version), row) in versions.into_iter().zip(rows) {
+                    match self.store.upsert(&row).await {
+                        Ok(()) => self.records.lock().await.committed(&id, version),
+                        Err(error) => {
+                            tracing::warn!(%error, subagent = id, "could not persist a subagent record");
+                            failed.insert((id, version));
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut records = self.records.lock().await;
+            for (id, version) in versions {
+                records.committed(&id, version);
+            }
         }
     }
 
-    /// Persists one record by id, if it still exists.
-    ///
-    /// Writes are serialised and each one re-reads the live record, so the last
-    /// write always carries the newest state: a snapshot taken before a
-    /// terminal transition can never overwrite it.
     async fn persist_id(&self, id: &str) {
         let _writing = self.persist_lock.lock().await;
-        let record = {
+        let (version, row) = {
             let records = self.records.lock().await;
-            records.get(id).cloned()
+            let Some(&generation) = records.dirty.get(id) else {
+                return;
+            };
+            (generation, records[id].stored())
         };
-        if let Some(record) = record {
-            self.persist(&record).await;
+        match self.store.upsert(&row).await {
+            Ok(()) => self.records.lock().await.committed(id, version),
+            Err(error) => {
+                tracing::warn!(%error, subagent = id, "could not persist a subagent record")
+            }
         }
     }
 
@@ -1099,6 +1122,11 @@ impl Inner {
                 grant_recorded: stored.grant_recorded,
                 request_hash: stored.request_hash,
             };
+            let changed = record
+                .view
+                .remote
+                .as_ref()
+                .map_or_else(|| !record.view.is_terminal(), |remote| remote.reachable);
             if let Some(remote) = record.view.remote.as_mut() {
                 // A child on another computer kept running there while this
                 // daemon was down: it is followed again once the link is up,
@@ -1201,16 +1229,18 @@ impl Inner {
                     record.wake_owed = record.origin.is_none();
                 }
             }
-            restored.push(record);
+            restored.push((record, changed));
         }
         let mut records = self.records.lock().await;
-        for record in &restored {
-            records.insert(record.view.subagent_id.as_str().to_owned(), record.clone());
+        for (record, changed) in restored {
+            let id = record.view.subagent_id.as_str().to_owned();
+            records.insert(id.clone(), record);
+            if !changed {
+                records.dirty.remove(&id);
+            }
         }
         drop(records);
-        for record in &restored {
-            self.persist(record).await;
-        }
+        self.flush().await;
     }
 
     /// Drops a peer child's usage pause without running anything it held.
@@ -3898,6 +3928,28 @@ mod tests {
             view.result.and_then(|result| result.error).as_deref(),
             Some(RESTARTED_NOT_CONTINUED)
         );
+    }
+
+    #[tokio::test]
+    async fn finished_records_stay_clean_and_a_late_write_cannot_clean_a_newer_change() {
+        let data = tempfile::tempdir().unwrap();
+        let manager = supervisor(data.path()).await;
+        let record = test_record(finished("sa_1", SubagentState::Completed, "answer", None));
+        manager.inner.store.upsert(&record.stored()).await.unwrap();
+        manager.inner.restore().await;
+        {
+            let mut records = manager.inner.records.lock().await;
+            assert!(records.dirty.is_empty());
+            records.get_mut("sa_1").unwrap().wake_owed = true;
+            let writing = records.dirty["sa_1"];
+            records.get_mut("sa_1").unwrap().last_error = Some("later".into());
+            records.committed("sa_1", writing);
+            assert!(records.dirty.contains_key("sa_1"));
+        }
+        manager.shutdown().await;
+        let saved = manager.inner.store.load().await.unwrap();
+        assert_eq!(saved[0].last_error.as_deref(), Some("later"));
+        assert!(saved[0].wake_owed);
     }
 
     #[tokio::test]

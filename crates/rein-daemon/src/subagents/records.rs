@@ -27,6 +27,8 @@ pub(super) struct Records {
     holders: HashMap<ThreadId, BTreeSet<String>>,
     pending: BTreeSet<String>,
     ticks: u32,
+    generation: u64,
+    pub(super) dirty: std::collections::BTreeMap<String, u64>,
 }
 
 // Deliberately no DerefMut. Every mutable borrow must go through get_mut.
@@ -93,10 +95,22 @@ impl Records {
         }
     }
 
+    fn mark_dirty(&mut self, id: &str) {
+        self.generation = self.generation.wrapping_add(1);
+        self.dirty.insert(id.to_owned(), self.generation);
+    }
+
+    pub(super) fn committed(&mut self, id: &str, generation: u64) {
+        if self.dirty.get(id) == Some(&generation) {
+            self.dirty.remove(id);
+        }
+    }
+
     pub(super) fn get_mut(&mut self, id: &str) -> Option<&mut Record> {
         if !self.all.contains_key(id) {
             return None;
         }
+        self.mark_dirty(id);
         if self.changed.insert(id.to_owned()) {
             self.forget(id);
         }
@@ -105,12 +119,14 @@ impl Records {
 
     pub(super) fn insert(&mut self, id: String, record: Record) {
         self.remove(&id);
+        self.mark_dirty(&id);
         self.changed.insert(id.clone());
         self.all.insert(id, record);
     }
 
     pub(super) fn remove(&mut self, id: &str) -> Option<Record> {
         self.forget(id);
+        self.dirty.remove(id);
         self.changed.remove(id);
         self.all.remove(id)
     }
