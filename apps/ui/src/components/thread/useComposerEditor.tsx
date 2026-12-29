@@ -416,6 +416,9 @@ export function useComposerEditor(options: ComposerEditorOptions) {
    * Cmd/Ctrl+Backspace, or empties an edit, is not answering an approval.
    */
   const written = useRef(false);
+  // A box that kept the focus from the thread before is one somebody writes
+  // in: "Send and go to next" pressed twice must not approve the next thread's
+  // command.
   // biome-ignore lint/correctness/useExhaustiveDependencies: another thread is the trigger
   useLayoutEffect(() => {
     written.current = inputRef.current !== null && inputRef.current === document.activeElement;
@@ -626,6 +629,12 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     const element = event.currentTarget;
     const current = latest.current;
+    // A held key goes on typing, deleting and moving, but a send, a stash or a
+    // pick answers one press: its repeats are taken and do nothing.
+    const submit = (opposite: boolean) => {
+      event.preventDefault();
+      if (!event.repeat) current.onSubmit(opposite);
+    };
     // While the picker is open its arrows and accept keys belong to it,
     // not to history recall or send.
     if (menu) {
@@ -644,7 +653,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       const accepts = rows.length > 0 || menu.trigger.kind !== "pr";
       if (accepts && (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey))) {
         event.preventDefault();
-        if (rows.length > 0) choose(activeIndex);
+        if (rows.length > 0 && !event.repeat) choose(activeIndex);
         return;
       }
       // Shift+↵ is a newline even with the menu open; it falls through to
@@ -663,14 +672,14 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     const command = chord ? matchCommand(chord) : null;
     if (command === "composer.stash" && current.onStash) {
       event.preventDefault();
-      current.onStash();
+      if (!event.repeat) current.onStash();
       return;
     }
     // Only the new-thread draft starts in the background. A thread's composer
     // swallows the chord too: falling through would send it as Cmd+Enter.
     if (command === "composer.startInBackground") {
       event.preventDefault();
-      current.onBackground?.();
+      if (!event.repeat) current.onBackground?.();
       return;
     }
     if (current.onKeyDown?.(event)) return;
@@ -678,10 +687,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       const mod = event.metaKey || event.ctrlKey;
       if (command === "approval.approve" && untouched()) return;
       if (current.enterAlwaysSends) {
-        if (!event.shiftKey) {
-          event.preventDefault();
-          current.onSubmit(false);
-        }
+        if (!event.shiftKey) submit(false);
         return;
       }
       if (multiline) {
@@ -690,20 +696,12 @@ export function useComposerEditor(options: ComposerEditorOptions) {
           // the opposite action. With nothing typed, let the global "steer
           // the oldest queued message" shortcut have it.
           if (event.shiftKey && !element.value.trim()) return;
-          event.preventDefault();
-          current.onSubmit(event.shiftKey);
+          submit(event.shiftKey);
         }
         return;
       }
-      if (mod && !event.shiftKey) {
-        event.preventDefault();
-        current.onSubmit(true);
-        return;
-      }
-      if (!mod && !event.shiftKey) {
-        event.preventDefault();
-        current.onSubmit(false);
-      }
+      // Shift+↵ is a newline, and Cmd/Ctrl+Shift+↵ a shortcut of the page.
+      if (!event.shiftKey) submit(mod);
       return;
     }
     if (

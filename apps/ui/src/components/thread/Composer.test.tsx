@@ -5410,6 +5410,49 @@ it("writes in the direction of the words in the box", () => {
   expect(textarea().getAttribute("dir")).toBe("auto");
 });
 
+describe("a key held down in the composer", () => {
+  const stashChord = { key: "s", code: "KeyS", ctrlKey: true };
+
+  it("stashes once, and does not bring the draft back while it is held", () => {
+    renderComposer();
+    typeInto(textarea(), "a draft");
+    fireEvent.keyDown(textarea(), stashChord);
+    expect(textarea().value).toBe("");
+    for (let held = 0; held < 3; held += 1) {
+      // Still taken: the browser's own Save must not open.
+      expect(fireEvent.keyDown(textarea(), { ...stashChord, repeat: true })).toBe(false);
+      expect(textarea().value).toBe("");
+    }
+    fireEvent.keyDown(textarea(), stashChord);
+    expect(textarea().value).toBe("a draft");
+  });
+
+  it.each([
+    ["Enter", { key: "Enter", code: "Enter" }],
+    ["Cmd/Ctrl+Enter", { key: "Enter", code: "Enter", ctrlKey: true }],
+  ])("sends only on the press of %s", async (_name, chord) => {
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer();
+    typeInto(textarea(), "once");
+    expect(fireEvent.keyDown(textarea(), { ...chord, repeat: true })).toBe(false);
+    await act(async () => undefined);
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+    fireEvent.keyDown(textarea(), chord);
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+  });
+
+  it("goes on typing, deleting and adding lines", () => {
+    renderComposer();
+    typeInto(textarea(), "words");
+    for (const key of ["w", "Backspace", "ArrowLeft"]) {
+      expect(fireEvent.keyDown(textarea(), { key, repeat: true }), key).toBe(true);
+    }
+    expect(
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", shiftKey: true, repeat: true }),
+    ).toBe(true);
+  });
+});
+
 describe("the approve and deny shortcuts from the composer", () => {
   const approve = { key: "Enter", code: "Enter", ctrlKey: true };
   const deny = { key: "Backspace", code: "Backspace", ctrlKey: true };
