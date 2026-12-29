@@ -271,7 +271,12 @@ function CleanupGroup({ host }: { host: string }) {
 export function WordsSettings() {
   const { t } = useTranslation("settings");
   const removed = useFillersRemoved();
-  const online = useApp((state) => state.connection.status === "online");
+  // A drop that rein is reconnecting keeps what was typed here (ADR-297).
+  const gone = useApp(
+    ({ connection }) =>
+      connection.status === "offline" ||
+      (connection.status !== "online" && connection.lastConnectedAt === null),
+  );
   const host = useApp((state) => state.localHostId);
   return (
     <>
@@ -291,7 +296,7 @@ export function WordsSettings() {
           </div>
         </div>
       </div>
-      {!online || !host ? null : voiceWordsSupported() ? (
+      {gone || !host ? null : voiceWordsSupported() ? (
         <>
           <SpellingsGroup host={host} />
           <CleanupGroup host={host} />
