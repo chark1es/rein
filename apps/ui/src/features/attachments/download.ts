@@ -328,7 +328,10 @@ function collect(
       if (activity.last !== null) {
         // Leave room for jitter, up to one idle period per active stream.
         const gap = now - activity.last;
-        activity.recordMs = Math.min(DOWNLOAD_IDLE_TIMEOUT_MS, Math.max(activity.recordMs, gap * 1.5));
+        activity.recordMs = Math.min(
+          DOWNLOAD_IDLE_TIMEOUT_MS,
+          Math.max(activity.recordMs, gap * 1.5),
+        );
       }
       activity.last = now;
       rotation = rotationIntervals(activity);

@@ -211,7 +211,9 @@ class SharedSocket {
   private async dial(mint: Mint): Promise<void> {
     try {
       const url = await mint();
+      // i18n-ignore-next-line: only decides that this path retries; never shown
       if (url === null) throw new Error("no relay URL could be minted");
+      // i18n-ignore-next-line: ends a dial nobody waits for any more; never shown
       if (this.gone || this.pool.retired) throw new Error("the relay socket is no longer needed");
       const socket = new WebSocket(withBinaryRelayFrames(url));
       socket.binaryType = "arraybuffer";
@@ -500,6 +502,7 @@ export class RelaySocketPool {
     const fresh = () => this.sockets.find((socket) => socket !== old && socket.fresh);
     const quiet = !fresh() && this.sockets.find((socket) => socket !== old && socket.quiet);
     if (quiet) await quiet.probe();
+    // i18n-ignore-next-line: ends a join nobody waits for any more; never shown
     if (this.retired) throw new Error("the relay session ended");
     // Recheck capacity after the probe. Even if the old socket answered
     // meanwhile, the replacement must use a different connection.
