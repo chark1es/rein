@@ -74,10 +74,7 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
 /// Whether the request answers from its own task: each is several requests to
 /// the forge, and a merge can take the forge many seconds (ADR-266).
 pub(crate) fn defers_reply(request: &ClientRequest) -> bool {
-    matches!(
-        request,
-        ClientRequest::ForgePrActions { .. } | ClientRequest::ForgeActOnPr { .. }
-    )
+    matches!(request, ClientRequest::ForgeActOnPr { .. })
 }
 
 /// Handles one deferred forge request (see [`defers_reply`]).
@@ -87,16 +84,6 @@ pub(crate) async fn handle_deferred(
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match request {
-        ClientRequest::ForgePrActions {
-            account_id,
-            repo,
-            number,
-        } => state
-            .forge
-            .pr_actions(account_id.as_deref(), &repo, number)
-            .await
-            .map(|actions| ResponseBody::ForgePrActions { actions })
-            .map_err(ForgeServiceError::into_proto),
         ClientRequest::ForgeActOnPr {
             account_id,
             repo,
@@ -140,6 +127,7 @@ pub(crate) fn independent_read(request: &ClientRequest) -> bool {
     matches!(
         request,
         ClientRequest::ForgeDetectRepo { .. }
+            | ClientRequest::ForgePrActions { .. }
             | ClientRequest::ForgeListPrs { .. }
             | ClientRequest::ForgeRepoInfo { .. }
             | ClientRequest::ForgeGetPr { .. }
@@ -163,6 +151,16 @@ pub(crate) async fn read(
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match request {
+        ClientRequest::ForgePrActions {
+            account_id,
+            repo,
+            number,
+        } => state
+            .forge
+            .pr_actions(account_id.as_deref(), &repo, number)
+            .await
+            .map(|actions| ResponseBody::ForgePrActions { actions })
+            .map_err(ForgeServiceError::into_proto),
         ClientRequest::ForgeDetectRepo { workspace } => state
             .forge
             .detect_repo_async(&workspace)

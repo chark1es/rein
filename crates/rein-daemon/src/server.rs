@@ -8321,6 +8321,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_full_read_queue_refuses_more_work_without_holding_stop() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 4);
+        let (gate, wait) = oneshot::channel();
+        connection.reads.pages = Some(wait);
+        for id in 1..=33 {
+            let frame = ClientFrame {
+                id,
+                body: ClientRequest::GetThread {
+                    thread_id: thread_id.clone(),
+                    since_seq: 0,
+                    skip_summaries: false,
+                    tail_turns: Some(1),
+                    before_seq: Some(10),
+                },
+            };
+            let result = connection
+                .handle_text(&serde_json::to_string(&frame).unwrap())
+                .await;
+            if id == 33 {
+                let frame: ServerFrame = serde_json::from_str(&result.unwrap()).unwrap();
+                assert!(matches!(
+                    frame,
+                    ServerFrame::Response {
+                        id: 33,
+                        result: Err(ProtoError {
+                            code: ProtoErrorCode::RateLimited,
+                            ..
+                        })
+                    }
+                ));
+            } else {
+                assert!(result.is_none());
+            }
+        }
+        let stop = ClientFrame {
+            id: 34,
+            body: ClientRequest::Interrupt {
+                thread_id,
+                turn_id: None,
+            },
+        };
+        let text = serde_json::to_string(&stop).unwrap();
+        assert!(
+            within("Stop", connection.handle_text(&text))
+                .await
+                .is_some()
+        );
+        connection.reads.cancel();
+        drop(connection);
+        drop(gate);
+        assert!(within("no obsolete answers", rx.recv()).await.is_none());
+    }
+
+    #[tokio::test]
     async fn only_an_opted_in_viewer_hears_about_another_viewers_git_change() {
         let (_data, state, thread_id) = replay_fixture().await;
         let (connection, mut rx) = replay_connection(&state, 4);

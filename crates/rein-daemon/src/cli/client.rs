@@ -431,7 +431,6 @@ impl Client {
             next_id: 1,
             host: HostId::new(""),
             thread_tail: false,
-            workspace_updates: false,
             account_limits: false,
             message_ids: false,
             workflows: false,

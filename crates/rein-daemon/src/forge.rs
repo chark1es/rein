@@ -1929,8 +1929,7 @@ impl ForgeService {
                 .await;
         }
         let ForgeRemote { repo, remote, .. } = remote_to_open_on(
-            self.detect_repo_async(&snapshot.summary.workspace_path)
-                .await?,
+            self.detect_repo_async(&workspace.to_string_lossy()).await?,
             repo.as_ref(),
         )?;
 
@@ -3179,6 +3178,16 @@ pub(crate) mod tests {
         assert_eq!(readers(1), Some(0), "the oldest read no longer counts");
         assert_eq!(readers(2), Some(1));
         assert_eq!(readers(READS_PER_LISTENER as u32 + 1), Some(1));
+
+        service.forget_reads(9);
+        service.note_reader_if(9, &watch_key(2).1, 2, || false);
+        assert_eq!(
+            readers(2),
+            Some(0),
+            "a replaced engine cannot resume a watch"
+        );
+        service.note_reader_if(9, &watch_key(2).1, 2, || true);
+        assert_eq!(readers(2), Some(1), "the new engine may subscribe");
 
         drop(listener);
         let live = service.listeners.lock().unwrap().live.clone();

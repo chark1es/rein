@@ -2536,7 +2536,7 @@ pub enum ClientRequest {
         /// Thread whose workspace is read.
         thread_id: ThreadId,
         /// Receive invalidations with hello.workspace_updates.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         updates: bool,
     },

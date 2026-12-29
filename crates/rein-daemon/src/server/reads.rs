@@ -249,6 +249,7 @@ impl Connection {
         let viewer = self.viewer_id;
         let device = self.device_id().map(|id| id.as_str().to_owned());
         let limit = self.frame_limit();
+        let scope = body.required_scope();
         tokio::spawn(async move {
             let _slot = slot;
             if let Some(previous) = previous {
@@ -257,6 +258,7 @@ impl Connection {
             let generation = cancel.clone();
             let current = || {
                 matches!(generation.has_changed(), Ok(false))
+                    && crate::remote::authorize_scope(&state.devices, &origin, scope).is_ok()
                     && tx
                         .paired
                         .as_ref()
@@ -356,9 +358,20 @@ impl Connection {
                     ),
                 );
             }
-            let _budget = tokio::select! {
-                _ = cancel.changed() => return,
-                bytes = replies.acquire_many(text.len() as u32) => bytes,
+            // Never queue a large answer behind the byte limit. The one
+            // ordered write may wait for room so a save that landed is never
+            // reported as refused. Other readers can retry on overload.
+            let budget = match replies.try_acquire_many(text.len() as u32) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    if !write {
+                        text = busy(id);
+                    }
+                    tokio::select! {
+                        _ = cancel.changed() => return,
+                        bytes = replies.acquire_many(text.len() as u32) => bytes.expect("connection budget"),
+                    }
+                }
             };
             let (written, accepted) = oneshot::channel();
             let reply = Outbound::Reply {
@@ -372,11 +385,13 @@ impl Connection {
                 _ = tx.tx.send(reply) => {}
             }
             drop(done);
-            // Charge a queued frame until the writer actually takes it.
-            if accepted.await.is_err() {
-                return;
+            // Hold the charge through the actual write, including a
+            // fragmented reply. A replacement drops the old writer.
+            tokio::select! {
+                _ = cancel.changed() => return,
+                result = accepted => if result.is_err() { return; }
             }
-            drop(_budget);
+            drop(budget);
             if let Some((late, host, workspace, path, listing_id)) = pending {
                 let badges = tokio::select! {
                     _ = cancel.changed() => return,
@@ -410,8 +425,24 @@ impl Connection {
                 if let Ok(text) = serde_json::to_string(&frame)
                     && text.len() <= MAX_RESPONSE_BYTES
                     && current()
+                    && let Ok(_budget) = replies.try_acquire_many(text.len() as u32)
                 {
-                    let _ = tx.tx.try_send(tx.reply(text));
+                    let (written, accepted) = oneshot::channel();
+                    if tx
+                        .tx
+                        .try_send(Outbound::Reply {
+                            text,
+                            paired: tx.paired.clone().map(Box::new),
+                            bulk: false,
+                            written: Some(written),
+                        })
+                        .is_ok()
+                    {
+                        tokio::select! {
+                            _ = cancel.changed() => {},
+                            _ = accepted => {},
+                        }
+                    }
                 }
             }
         });
