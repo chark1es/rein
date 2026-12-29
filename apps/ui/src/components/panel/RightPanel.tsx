@@ -11,7 +11,7 @@ import {
   SmartphoneIcon,
   XIcon,
 } from "lucide-react";
-import { lazy, type ReactNode, Suspense } from "react";
+import { lazy, type ReactNode, Suspense, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { BrowserPane, DevicePanel } from "@/components/shell/lazyPanes";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -35,6 +35,7 @@ import {
 } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { ChangesSection } from "./ChangesSection";
+import { usePanelFocusReturn } from "./panelFocus";
 import { usePanelChanges } from "./usePanelChanges";
 import { WorkspaceFiles } from "./WorkspaceFiles";
 
@@ -118,6 +119,8 @@ export function RightPanel({
 }) {
   const { t } = useTranslation("thread");
   const tab = useApp((state) => state.ui.layout.panelTab);
+  const panel = useRef<HTMLElement>(null);
+  usePanelFocusReturn(panel);
   const ideActivePath = useApp((state) => state.ui.ideActivePath);
   // Diffs only for the Changes tab's own diff stream; the IDE reads files itself.
   // The Files tab names the turn's files and lines, so it keeps the list fresh too.
@@ -139,7 +142,7 @@ export function RightPanel({
   const crowded = sideChatTab || deviceTab;
 
   return (
-    <aside className="q-rp" aria-label={t("panel.label")}>
+    <aside ref={panel} className="q-rp" aria-label={t("panel.label")}>
       {/* Windows only: the empty top strip the window controls sit over (ADR-131). */}
       <div className="q-rp-strip" aria-hidden="true" />
       <Tabs

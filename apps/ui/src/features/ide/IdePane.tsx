@@ -44,6 +44,7 @@ import { machineSeed } from "@/lib/entities";
 import { monogram } from "@/lib/grouping";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { goUp } from "@/lib/platform/goBack";
+import { isTouchPrimary } from "@/lib/softwareKeyboard";
 import {
   ensureThread,
   openNewThread,
@@ -179,6 +180,27 @@ export function IdePane() {
     }
   }, [openEditorKeys]);
 
+  // A file opened by Enter or a click is one the person wants to type in, once
+  // its text is there. Not after they moved on meanwhile, and not where the
+  // focus would raise an on-screen keyboard.
+  const opened = useRef<{ path: string; from: Element | null } | null>(null);
+  const [openNonce, setOpenNonce] = useState(0);
+  const openForTyping = useCallback(
+    (path: string, line: number | null = null) => {
+      opened.current = isTouchPrimary() ? null : { path, from: document.activeElement };
+      setOpenNonce((value) => value + 1);
+      openFile(path, line);
+    },
+    [openFile],
+  );
+  const takesFocus = useCallback((path: string) => {
+    const waiting = opened.current;
+    if (!waiting || waiting.path !== path) return false;
+    opened.current = null;
+    const now = document.activeElement;
+    return now === null || now === document.body || now === waiting.from;
+  }, []);
+
   // A click in the panel's Files tab asks the IDE to open that file; the IDE
   // consumes the request here so the panel never needs the editor's state.
   // A file reference in an agent's message also names the line (ADR-128).
@@ -189,8 +211,8 @@ export function IdePane() {
     if (!pendingIdePath || !sessionReady) return;
     const line = pendingIdeLine;
     const path = takePendingIdePath();
-    if (path) openFile(path, line);
-  }, [pendingIdePath, pendingIdeLine, openFile, sessionReady]);
+    if (path) openForTyping(path, line);
+  }, [pendingIdePath, pendingIdeLine, openForTyping, sessionReady]);
 
   // The panel's tree highlights the file the editor is showing.
   useEffect(() => {
@@ -552,6 +574,8 @@ export function IdePane() {
         readOnly={readOnly}
         revealLine={active.revealLine}
         revealNonce={active.revealNonce}
+        openNonce={openNonce}
+        takesFocus={takesFocus}
         onChange={(content) => session.setTabContent(active.path, content)}
         onSave={save}
         onCursor={setCursor}
@@ -837,7 +861,7 @@ export function IdePane() {
                 }
                 onSelectFile={(path) => void session.openDiff(path, state.diffSource)}
                 onOpenFile={(path) => {
-                  session.openFile(path);
+                  openForTyping(path);
                   setPanel(null);
                 }}
                 onRevert={(diff) => void revert(diff)}

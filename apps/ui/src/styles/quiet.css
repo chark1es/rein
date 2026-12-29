@@ -3035,6 +3035,8 @@ dl.q-tool-io-in {
   font: 12px / 20px var(--mono);
   background: var(--bg-sunk);
   overflow: auto;
+  /* The end of a long line is not a swipe back in the browser's history. */
+  overscroll-behavior-x: contain;
   tab-size: 4;
 }
 .q-hunk .hh {
@@ -5994,6 +5996,7 @@ textarea.q-ask-q-in {
 .q-code {
   flex: 1;
   overflow: auto;
+  overscroll-behavior-x: contain;
   background: var(--bg-sunk);
   font: 12.5px / 20px var(--mono);
   padding: 8px 0;

@@ -29,6 +29,8 @@ type Props = {
   revision?: number;
   onChange?: (content: string) => void;
   onCursor?: (position: { line: number; column: number }) => void;
+  openNonce?: number;
+  takesFocus?: (path: string) => boolean;
 };
 
 function editor(props: Props) {
@@ -42,6 +44,8 @@ function editor(props: Props) {
       readOnly={false}
       revealLine={null}
       revealNonce={0}
+      {...(props.openNonce === undefined ? {} : { openNonce: props.openNonce })}
+      {...(props.takesFocus === undefined ? {} : { takesFocus: props.takesFocus })}
       onChange={props.onChange ?? (() => undefined)}
       onSave={() => undefined}
       onCursor={props.onCursor ?? (() => undefined)}
@@ -343,5 +347,22 @@ describe("find in the file", () => {
       });
       expect(event.defaultPrevented).toBe(false);
     }
+  });
+});
+
+describe("the focus after a file is opened", () => {
+  it("goes to the editor for the file that was asked for, and not for another", () => {
+    const wanted = { path: null as string | null };
+    const takesFocus = (path: string) => path === wanted.path;
+    const { container, rerender } = render(editor({ path: "a.ts", content: "a", takesFocus }));
+    expect(document.activeElement).toBe(document.body);
+    wanted.path = "b.ts";
+    rerender(editor({ path: "b.ts", content: "b", takesFocus }));
+    expect(document.activeElement).toBe(view(container).contentDOM);
+
+    // Opening the file that is already shown asks again.
+    act(() => (document.activeElement as HTMLElement).blur());
+    rerender(editor({ path: "b.ts", content: "b", takesFocus, openNonce: 1 }));
+    expect(document.activeElement).toBe(view(container).contentDOM);
   });
 });
