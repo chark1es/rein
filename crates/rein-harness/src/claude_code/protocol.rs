@@ -19,7 +19,7 @@
 //! never panic the session (ADR-023).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, TimeZone, Utc};
 use rein_protocol::{
@@ -266,6 +266,7 @@ pub fn parse_control_response(line: &str) -> Option<ControlReply> {
 pub struct ClaudeStreamParser {
     /// Claude orders run ids within one task in a session.
     task_runs: HashMap<String, String>,
+    retired_sessions: HashSet<String>,
     session_id: Option<String>,
     model: Option<String>,
     tools: Vec<String>,
@@ -512,6 +513,7 @@ impl ClaudeStreamParser {
         Self {
             steer_echo: None,
             task_runs: HashMap::new(),
+            retired_sessions: HashSet::new(),
             session_id: None,
             model: None,
             tools: Vec::new(),
@@ -968,12 +970,28 @@ impl ClaudeStreamParser {
     }
 
     fn on_system(&mut self, frame: SystemFrame) -> Vec<HarnessEvent> {
-        if let Some(session_id) = frame.session_id {
-            if frame.subtype == "init" && self.session_id.as_ref() != Some(&session_id) {
-                self.task_runs.clear();
+        let mut events = Vec::new();
+        // Status, task and child frames can still name the previous session.
+        // Only a root init announces a change of conversation.
+        if frame.subtype == "init" {
+            if frame.agent_id.is_some() || frame.parent_tool_use_id.is_some() {
+                return events;
             }
-            self.subagents.set_session(&session_id);
-            self.session_id = Some(session_id);
+            if let Some(id) = frame.session_id {
+                if !crate::native_session_id(&id) || self.retired_sessions.contains(&id) {
+                    return events;
+                }
+                if self.session_id.as_ref() != Some(&id) {
+                    if let Some(previous) = self.session_id.replace(id.clone()) {
+                        self.retired_sessions.insert(previous);
+                        self.task_runs.clear();
+                        events.push(HarnessEvent::SessionChanged {
+                            session_id: id.clone(),
+                        });
+                    }
+                    self.subagents.set_session(&id);
+                }
+            }
         }
         if let Some(model) = frame.model {
             self.model = Some(model);
@@ -992,7 +1010,6 @@ impl ClaudeStreamParser {
             frame.subtype.as_str(),
             "status" | "thinking_tokens" | "compact_boundary"
         );
-        let mut events = Vec::new();
         match frame.subtype.as_str() {
             "init" => {
                 if let Some(version) = frame.claude_code_version.as_deref() {
@@ -2435,6 +2452,8 @@ struct PromptSuggestionFrame {
 
 #[derive(Debug, Default, Deserialize)]
 struct SystemFrame {
+    #[serde(default)]
+    parent_tool_use_id: Option<Value>,
     #[serde(default)]
     task_id: Option<Value>,
     #[serde(default)]

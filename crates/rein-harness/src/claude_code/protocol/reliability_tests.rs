@@ -993,3 +993,31 @@ fn late_task_frames_leave_both_the_resumed_card_and_roster_running() {
     assert!(!parser.push_line(&task("task_started", "01")).is_empty());
     assert!(!parser.push_line(r#"{"type":"system","subtype":"task_notification","task_id":"t","status":"completed"}"#).is_empty());
 }
+
+#[test]
+fn only_a_new_root_init_changes_the_resume_id() {
+    let mut parser = ClaudeStreamParser::new();
+    let init = |id: &str| {
+        serde_json::json!({"type":"system","subtype":"init","session_id":id}).to_string()
+    };
+    assert!(matches!(
+        parser.push_line(&init("one")).as_slice(),
+        [HarnessEvent::SessionStarted { .. }]
+    ));
+    assert!(
+        matches!(parser.push_line(&init("two")).as_slice(), [HarnessEvent::SessionChanged { session_id }] if session_id == "two")
+    );
+    for line in [
+        init("two"),
+        init("one"),
+        init("../bad"),
+        init("--help"),
+        r#"{"type":"system","subtype":"status","session_id":"one"}"#.to_owned(),
+        r#"{"type":"system","subtype":"init","session_id":"child","agent_id":"child"}"#.to_owned(),
+        r#"{"type":"system","subtype":"init","session_id":"child","parent_tool_use_id":"tool"}"#
+            .to_owned(),
+    ] {
+        assert!(parser.push_line(&line).is_empty(), "{line}");
+        assert_eq!(parser.session_id(), Some("two"));
+    }
+}

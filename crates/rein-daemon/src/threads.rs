@@ -27449,6 +27449,19 @@ impl Inner {
                         continue;
                     }
                 }
+                HarnessEvent::SessionChanged { session_id } => {
+                    // This pump still owns the live generation. Only change
+                    // where the next launch resumes. The initial start spent
+                    // any native fork, import and rewind exactly once.
+                    if record.started_generation != Some(generation)
+                        || record.history_rejected == Some(generation)
+                        || record.handoff_satisfied_by == Some(generation)
+                        || record.meta.resume_id.as_ref() == Some(&session_id)
+                    {
+                        continue;
+                    }
+                    record.meta.resume_id = Some(session_id);
+                }
                 HarnessEvent::SessionStarted { session_id } => {
                     let fork_id = record.meta.thread_id.clone();
                     let release_copy = record
