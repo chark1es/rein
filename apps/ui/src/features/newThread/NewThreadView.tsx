@@ -125,6 +125,7 @@ import {
   subscribeReferences,
   writeReferences,
 } from "@/lib/composerReferences";
+import { cutText } from "@/lib/cutText";
 import { DEFAULT_NEW_THREAD_WORKSPACE, drafts, normalizeWorkspace } from "@/lib/drafts";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { projectName } from "@/lib/grouping";
@@ -244,7 +245,7 @@ const slotOf = ({ host, slotWorkspace }: PendingDraftStart["submission"]) =>
 /** A saved start's first line, short enough for one note. */
 function savedStartPrompt(start: PendingDraftStart): string {
   const line = start.input.prompt.split("\n")[0]?.trim() ?? "";
-  return line.length > 80 ? `${line.slice(0, 79)}…` : line;
+  return line.length > 80 ? `${cutText(line, 79)}…` : line;
 }
 
 /** A path with one separator style and no trailing separators, for comparison. */

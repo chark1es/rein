@@ -18,6 +18,7 @@ import {
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { shortPath } from "@/features/projects/store";
+import { cutText } from "@/lib/cutText";
 import { openNewThread } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { type ChooserTarget, useProjectChooser } from "./ProjectChooser";
@@ -181,7 +182,7 @@ export function fitName(
     if ((rights[index] ?? 0) + ellipsis > room) break;
     fit = index + 1;
   }
-  return `${label.slice(0, fit)}…`;
+  return `${cutText(label, fit)}…`;
 }
 
 /**
