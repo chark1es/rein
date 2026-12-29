@@ -63,7 +63,7 @@ pub use diff::{paginate, parse_unified_diff, unified_diff};
 pub use error::{ForgeError, Result};
 pub use gitcafe::GitCafeClient;
 pub use gitea::GiteaClient;
-pub use github::GitHubClient;
+pub use github::{GitHubClient, pr_snapshot};
 pub use gitlab::GitLabClient;
 pub use http::{
     DEFAULT_REQUESTS_PER_MINUTE, ForgeHttp, HttpResponse, MAX_BODY_BYTES, Priority, background,
