@@ -3277,8 +3277,8 @@ async fn finish_open(state: AppState, job: OpenJob) {
         pending,
     } = job;
     loop {
-        let next = match open_session(&state, opener, &conn_id, request, connection, &log_tx).await
-        {
+        let open = open_session(&state, opener, &conn_id, request, connection);
+        let next = match audit_open(&log_tx, opener, &conn_id, request, open).await {
             Ok(()) => route_held(&state, connection, &conn_id, &pending).await,
             Err(error) => {
                 // What was held for a refused open goes with it.
@@ -3720,7 +3720,6 @@ async fn open_session(
     conn_id: &str,
     request: OpenRequest,
     connection: Uuid,
-    log_tx: &mpsc::Sender<RelayLogOp>,
 ) -> Result<()> {
     let OpenRequest {
         machine_id,
@@ -3828,24 +3827,34 @@ async fn open_session(
             },
             frame,
         )
-        .await?;
-    // Queue the audit row onto this socket's bounded ordered writer so
-    // the pipelined `Data(Noise msg1)` frame behind `Open` forwards
-    // immediately while preserving `relay.opened` before close/disconnect
-    // and applying backpressure under DB saturation (ADR-178).
-    let _ = log_tx
-        .send(RelayLogOp::Audit {
-            user_id: Some(opener.user_id),
-            device_id: Some(opener.device_id),
-            event: "relay.opened",
-            target_kind: Some("machine"),
-            target_id: Some(machine_id.to_string()),
-            details: serde_json::json!({
-                "conn_id": conn_id,
-                "service": service.as_str(),
-            }),
-        })
-        .await;
+        .await
+}
+
+/// Reserve before authorisation so a full queue cannot leave an already
+/// authorised open waiting across a revocation. Once the session is visible
+/// there is no cancellation point before the audit reaches the writer.
+async fn audit_open(
+    log_tx: &mpsc::Sender<RelayLogOp>,
+    opener: Opener,
+    conn_id: &str,
+    request: OpenRequest,
+    open: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    let permit = log_tx.reserve().await.map_err(|_| {
+        AppError::unavailable("relay_backpressure", "the relay audit writer stopped")
+    })?;
+    open.await?;
+    permit.send(RelayLogOp::Audit {
+        user_id: Some(opener.user_id),
+        device_id: Some(opener.device_id),
+        event: "relay.opened",
+        target_kind: Some("machine"),
+        target_id: Some(request.machine_id.to_string()),
+        details: serde_json::json!({
+            "conn_id": conn_id,
+            "service": request.service.as_str(),
+        }),
+    });
     Ok(())
 }
 
@@ -4115,6 +4124,59 @@ mod tests {
         let mut want = vec![newest, other_connection];
         want.sort();
         assert_eq!(listed, want);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_open_waiting_for_audit_space_leaves_no_session() {
+        let hub = RelayHub::new();
+        let (user, device, machine) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let (daemon, mut rx) = peer(device, user, Some(machine), 8);
+        let opener = Opener {
+            user_id: user,
+            device_id: Uuid::now_v7(),
+            own_machine: None,
+            is_daemon: false,
+        };
+        let request = OpenRequest {
+            machine_id: machine,
+            service: RelayService::Secure,
+        };
+        let session = Session {
+            conn_id: "open".to_owned(),
+            client_device_id: opener.device_id,
+            daemon_device_id: device,
+            machine_id: machine,
+            user_id: user,
+            client_connection: Uuid::now_v7(),
+            daemon_connection: daemon.connection_id,
+        };
+        hub.register(daemon).await;
+        let (tx, mut log) = mpsc::channel(1);
+        tx.send(RelayLogOp::TouchDevice(device)).await.unwrap();
+        let open = || {
+            hub.open(
+                session.clone(),
+                RelayFrame::open("open", machine.to_string()),
+            )
+        };
+        {
+            let mut blocked = std::pin::pin!(audit_open(&tx, opener, "open", request, open()));
+            assert!(futures::poll!(&mut blocked).is_pending());
+        }
+        assert!(!hub.has_session("open"));
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(log.try_recv(), Ok(RelayLogOp::TouchDevice(_))));
+        audit_open(&tx, opener, "open", request, open())
+            .await
+            .unwrap();
+        assert!(hub.has_session("open"));
+        assert!(matches!(
+            log.try_recv(),
+            Ok(RelayLogOp::Audit {
+                event: "relay.opened",
+                ..
+            })
+        ));
     }
 
     #[tokio::test]
