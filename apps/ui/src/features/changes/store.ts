@@ -12,6 +12,7 @@ import type {
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import type { MachineRef } from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
 
 /**
  * The Changes tab's data layer.
@@ -30,13 +31,38 @@ export type ChangesRequest = (request: ClientRequest) => Promise<ResponseBody>;
 export type ChangesThread = Pick<ThreadSummary, "thread_id" | "host" | "workspace_path">;
 
 /**
- * Window event used by the stream's change-set card to ask the right panel to
- * open one turn. A DOM event keeps the stream and panel independent.
+ * Window event by which the stream's change-set card tells the right panel that
+ * a turn waits to be opened. A DOM event keeps the stream and panel independent.
  */
 export const CHANGES_SELECT_EVENT = "rein:changes-turn";
 
-export function requestChangesTurn(turnId: TurnId | null): void {
-  window.dispatchEvent(new CustomEvent(CHANGES_SELECT_EVENT, { detail: { turnId } }));
+/**
+ * The turn a card asked for that no panel has taken yet. A closed panel hears no
+ * event, and one that opened on the latest turn instead would offer Revert on
+ * other files than the person asked to review.
+ */
+let waitingTurn: { machine: MachineKey; threadId: ThreadId; turnId: TurnId } | null = null;
+
+export function requestChangesTurn(machine: MachineKey, threadId: ThreadId, turnId: TurnId): void {
+  waitingTurn = { machine, threadId, turnId };
+  window.dispatchEvent(new CustomEvent(CHANGES_SELECT_EVENT));
+}
+
+/** The turn waiting for this thread's panel, left waiting. */
+export function waitingChangesTurn(machine: MachineKey, threadId: ThreadId | null): TurnId | null {
+  return waitingTurn?.machine === machine && waitingTurn.threadId === threadId
+    ? waitingTurn.turnId
+    : null;
+}
+
+/**
+ * Takes the turn waiting for this thread's panel, once. One that waited for
+ * another thread is dropped: the person has moved on from it.
+ */
+export function takeChangesTurn(machine: MachineKey, threadId: ThreadId | null): TurnId | null {
+  const turnId = waitingChangesTurn(machine, threadId);
+  waitingTurn = null;
+  return turnId;
 }
 
 export type RevertOutcome = "reverted" | "deleted" | "skipped" | "failed";

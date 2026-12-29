@@ -11,6 +11,8 @@ import {
   loadTurnChanges,
   type RevertPlan,
   revertFiles,
+  takeChangesTurn,
+  waitingChangesTurn,
 } from "@/features/changes/store";
 import type { FsDiff, FsTurnChanges, FsTurnFile, ThreadSummary, TurnId } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
@@ -185,7 +187,10 @@ export function usePanelChanges(
   );
 
   // null follows the latest turn. After a rewind, wait for an explicit pick.
-  const [pickedTurn, setPickedTurn] = useState<TurnId | null | undefined>(null);
+  // A card in the stream may have asked for one while the panel was closed.
+  const [pickedTurn, setPickedTurn] = useState<TurnId | null | undefined>(() =>
+    waitingChangesTurn(machine, threadId),
+  );
   const [mode, setMode] = useState<ChangeMode>("agent");
   const [loaded, setLoaded] = useState<LoadedChanges | null>(null);
   /** Counts the lists that landed, the same ones again included. */
@@ -219,21 +224,22 @@ export function usePanelChanges(
       ? changes
       : null;
 
-  // A different thread starts from its latest logged turn again.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset when the selection changes, not when the setter identity does.
+  // A different thread starts from its latest logged turn again, unless the
+  // stream's change-set card asked for one of its turns, before or from now on.
+  const pickedFor = useRef<string | null>(null);
   useEffect(() => {
-    setPickedTurn(null);
-  }, [threadId, machine]);
-
-  // The stream's change-set card asks for one turn through a window event.
-  useEffect(() => {
-    const select = (event: Event) => {
-      const detail = (event as CustomEvent<{ turnId: TurnId | null }>).detail;
-      setPickedTurn(detail?.turnId ?? null);
+    const owner = JSON.stringify([machine, threadId]);
+    const select = () => {
+      const asked = takeChangesTurn(machine, threadId);
+      if (asked) setPickedTurn(asked);
+      return asked !== null;
     };
+    // The same thread again is this effect run twice, not a change.
+    if (!select() && pickedFor.current !== owner) setPickedTurn(null);
+    pickedFor.current = owner;
     window.addEventListener(CHANGES_SELECT_EVENT, select);
     return () => window.removeEventListener(CHANGES_SELECT_EVENT, select);
-  }, []);
+  }, [threadId, machine]);
 
   /** Numbers the reads: only the newest one's answer counts. */
   const run = useRef(0);

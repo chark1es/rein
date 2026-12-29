@@ -83,7 +83,7 @@ export function ChangeSetCard({
     window.dispatchEvent(
       new CustomEvent("rein:open-panel", { detail: { tab: "changes", turnId: changes.turn_id } }),
     );
-    requestChangesTurn(changes.turn_id);
+    requestChangesTurn(machine, summary.thread_id, changes.turn_id);
   };
 
   return (
