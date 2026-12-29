@@ -75,6 +75,7 @@ struct TextBlock {
     /// Deltas after reconnect may be missing a middle. Wait for this
     /// block's complete text before committing them to the journal.
     resumed: Option<String>,
+    interleaved: bool,
     ended: bool,
 }
 
@@ -84,6 +85,9 @@ impl TextBlock {
     }
 
     fn suffix<'a>(&self, full: &'a str) -> Option<&'a str> {
+        if self.interleaved {
+            return None;
+        }
         let suffix = full.strip_prefix(&self.shown)?;
         // A stale saved copy must not discard later live deltas.
         if self
@@ -938,12 +942,25 @@ impl OpenCodeParser {
             .last()
             .is_some_and(|block| block.matches(message, ordinal))
         {
-            if self
+            if let Some(index) = self
                 .reply
                 .iter()
-                .any(|block| block.matches(message, ordinal))
+                .position(|block| block.matches(message, ordinal))
             {
-                // A later block is already on screen.
+                // More than one block can be open. Preserve live deltas in
+                // arrival order. History cannot extend an interleaved prefix.
+                if !self.reply[index].ended {
+                    if ended {
+                        self.reply[index].ended = true;
+                    } else {
+                        events.extend(self.flush_resumed_text());
+                        self.reply[index].interleaved = true;
+                        self.reply.last_mut().expect("the later block").interleaved = true;
+                        events.push(HarnessEvent::TextDelta {
+                            text: text.to_owned(),
+                        });
+                    }
+                }
                 return events;
             }
             events.extend(self.flush_resumed_text());

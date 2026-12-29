@@ -1871,6 +1871,40 @@ mod tests {
         );
     }
 
+    fn saved_blocks(id: &str, blocks: &[&str]) -> HistoryEnd {
+        let content: Vec<_> = blocks
+            .iter()
+            .map(|text| json!({"type":"text", "text":text}))
+            .collect();
+        let reply = json!({
+            "id":id, "type":"assistant", "time":{"created":200}, "content":content
+        });
+        history_end(&[idle("succeeded", 300), reply], Some(100)).unwrap()
+    }
+
+    #[test]
+    fn overlapping_blocks_keep_live_deltas_in_arrival_order() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        for (ordinal, delta) in [(0, "one"), (1, "two"), (0, "three")] {
+            let events = parser.push_value(&json!({
+                "type":"session.text.delta",
+                "data":{"assistantMessageID":"a", "ordinal":ordinal, "delta":delta}
+            }));
+            assert!(
+                matches!(events.as_slice(), [HarnessEvent::TextDelta { text }] if text == delta)
+            );
+        }
+        let end = saved_blocks("a", &["onethree", "two"]);
+        assert!(matches!(
+            parser
+                .settle_from_history(&parser.turn_probe().unwrap(), &end)
+                .as_slice(),
+            [HarnessEvent::TurnCompleted { .. }]
+        ));
+    }
+
     #[test]
     fn a_reconnect_in_the_middle_of_a_block_keeps_its_end_once() {
         for source in ["live", "saved", "missing"] {
@@ -1885,7 +1919,7 @@ mod tests {
                 events.extend(parser.push_value(&json!({"type":"session.text.ended","data":{"assistantMessageID":"a","text":"one二three"}})));
             }
             if source == "saved" {
-                let end = history_end(&[idle("succeeded",300),json!({"id":"a","type":"assistant","time":{"created":200},"content":[{"type":"text","text":"one二three"}]})],Some(100)).unwrap();
+                let end = saved_blocks("a", &["one二three"]);
                 events.extend(parser.settle_from_history(&probe, &end));
             } else {
                 events.extend(parser.push_value(&own("session.execution.succeeded")));
@@ -1918,8 +1952,11 @@ mod tests {
             parser.push_value(
                 &json!({"type":"session.text.delta","data":{"assistantMessageID":"a","delta":"é"}}),
             );
-            let mut events = parser.push_value(&json!({"type":"session.text.ended","data":{"assistantMessageID":"a","text":if id == "a" { full } else { "" }}}));
-            let end = history_end(&[idle("succeeded",300),json!({"id":id,"type":"assistant","time":{"created":200},"content":[{"type":"text","text":full}]})],Some(100)).unwrap();
+            let mut events = parser.push_value(&json!({
+                "type":"session.text.ended",
+                "data":{"assistantMessageID":"a","text":if id == "a" { full } else { "" }}
+            }));
+            let end = saved_blocks(id, &[full]);
             events.extend(parser.settle_from_history(&parser.turn_probe().unwrap(), &end));
             let tail: String = events
                 .iter()
