@@ -40,7 +40,7 @@ use rein_transport::keys::{DeviceIdentity, KEY_LEN};
 use rein_transport::server::SecureService;
 use rein_transport::wire::SESSION_ID_LEN;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
@@ -529,7 +529,10 @@ pub(crate) async fn establish(
         return Err("the peer has no reachable endpoint".into());
     }
     let session_id: [u8; SESSION_ID_LEN] = rand::random();
-    let timeout = if paths.iter().any(|path| path.kind == TransportPathKind::Relay) {
+    let timeout = if paths
+        .iter()
+        .any(|path| path.kind == TransportPathKind::Relay)
+    {
         Duration::from_secs(20)
     } else {
         CONNECT_TIMEOUT
@@ -537,17 +540,27 @@ pub(crate) async fn establish(
     let engine = EngineConfig::new(session_id, identity.clone(), daemon_public);
     let mut client =
         Client::connect(ClientConfig::new(engine, paths)).map_err(|error| error.to_string())?;
-    loop {
-        match tokio::time::timeout(timeout, client.recv()).await {
-            Ok(Some(ClientEvent::Established(_))) => return Ok(client),
+    wait_for_handshake(timeout, async || client.recv().await).await?;
+    Ok(client)
+}
+
+async fn wait_for_handshake(
+    timeout: Duration,
+    mut recv: impl AsyncFnMut() -> Option<ClientEvent>,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, recv()).await {
+            Ok(Some(ClientEvent::Established(_))) => return Ok(()),
             Ok(Some(ClientEvent::Closed { reason })) => {
                 return Err(format!("the secure MCP tunnel closed: {reason}"));
             }
             Ok(Some(_)) => {}
             Ok(None) => return Err("the secure MCP client stopped during connect".into()),
-            Err(_) => return Err("timed out opening the secure MCP tunnel".into()),
+            Err(_) => break,
         }
     }
+    Err("timed out opening the secure MCP tunnel".into())
 }
 
 /// A tunnel that always opens `remote`, whatever local alias it is registered
@@ -666,6 +679,28 @@ impl PeerLinks {
     }
 }
 
+struct GrantRetries(Duration);
+
+impl GrantRetries {
+    fn next_delay(&mut self, jitter: f64) -> Duration {
+        let delay = self.0.mul_f64(0.5 + jitter * 0.5);
+        self.0 = (self.0 * 2).min(MAX_BACKOFF);
+        delay
+    }
+
+    // A valid snapshot (even an empty one) proves the session worked.
+    // Establishing a socket alone does not.
+    fn snapshot(&mut self, text: &str) -> Option<Vec<WireGrant>> {
+        #[derive(Deserialize)]
+        struct Snapshot {
+            grants: Vec<WireGrant>,
+        }
+        let snapshot: Snapshot = serde_json::from_str(text).ok()?;
+        self.0 = MIN_BACKOFF;
+        Some(snapshot.grants)
+    }
+}
+
 /// Follows one peer: connect, mirror its grants, clean up, back off, repeat.
 async fn run_peer(
     peer: Peer,
@@ -676,10 +711,10 @@ async fn run_peer(
     mut stop: watch::Receiver<bool>,
 ) {
     let registered: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
-    let mut backoff = MIN_BACKOFF;
+    let mut retries = GrantRetries(MIN_BACKOFF);
     loop {
         let outcome = tokio::select! {
-            outcome = follow(&peer, &hub, &identity, &local_host, &registered, relay.as_ref()) => outcome,
+            outcome = follow(&peer, &hub, &identity, &local_host, &registered, relay.as_ref(), &mut retries) => outcome,
             _ = stop.changed() => Err(String::new()),
         };
         // A closed session or a stop both drop everything the peer granted;
@@ -690,15 +725,13 @@ async fn run_peer(
         if *stop.borrow() {
             return;
         }
-        match outcome {
-            Ok(()) => backoff = MIN_BACKOFF,
-            Err(error) => tracing::debug!(peer = %peer.host, %error, "grants session ended"),
+        if let Err(error) = outcome {
+            tracing::debug!(peer = %peer.host, %error, "grants session ended");
         }
         tokio::select! {
-            _ = tokio::time::sleep(backoff) => {}
+            _ = tokio::time::sleep(retries.next_delay(rand::random())) => {}
             _ = stop.changed() => return,
         }
-        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
@@ -709,6 +742,7 @@ async fn follow(
     local_host: &HostId,
     registered: &Arc<Mutex<HashMap<String, String>>>,
     relay: Option<&Arc<RelayDialer>>,
+    retries: &mut GrantRetries,
 ) -> Result<(), String> {
     let paths = peer_paths(peer, relay);
     let mut client = establish(paths.clone(), identity, peer.noise_public).await?;
@@ -724,13 +758,7 @@ async fn follow(
                 let Some(text) = frame.as_text() else {
                     continue;
                 };
-                let Ok(value) = serde_json::from_str::<Value>(text) else {
-                    continue;
-                };
-                let Some(grants) = value.get("grants").cloned() else {
-                    continue;
-                };
-                let Ok(grants) = serde_json::from_value::<Vec<WireGrant>>(grants) else {
+                let Some(grants) = retries.snapshot(text) else {
                     continue;
                 };
                 reconcile(peer, hub, identity, local_host, registered, &paths, &grants).await;
@@ -867,6 +895,35 @@ mod tests {
             .await
             .unwrap(),
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incidental_events_never_renew_the_handshake_budget() {
+        let start = tokio::time::Instant::now();
+        let error = wait_for_handshake(CONNECT_TIMEOUT, async || {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            (start.elapsed() < CONNECT_TIMEOUT * 2).then(|| ClientEvent::Error {
+                path: None,
+                message: "still dialing".into(),
+            })
+        })
+        .await
+        .unwrap_err();
+        assert!(error.contains("timed out"));
+        assert_eq!(start.elapsed(), CONNECT_TIMEOUT);
+    }
+
+    #[test]
+    fn only_a_valid_grants_snapshot_resets_the_jittered_retry() {
+        let mut retries = GrantRetries(MIN_BACKOFF);
+        for _ in 0..12 {
+            retries.next_delay(1.0);
+        }
+        assert!(retries.snapshot(r#"{"grants":[{}]}"#).is_none());
+        assert_eq!(retries.next_delay(1.0), MAX_BACKOFF);
+        assert_eq!(retries.next_delay(0.0), MAX_BACKOFF / 2);
+        assert!(retries.snapshot(r#"{"grants":[]}"#).unwrap().is_empty());
+        assert_eq!(retries.next_delay(0.5), MIN_BACKOFF.mul_f64(0.75));
     }
 
     fn grant(server: &str, revision: &str) -> WireGrant {
