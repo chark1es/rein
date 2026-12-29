@@ -312,6 +312,16 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
   }
 }
 
+/** The commands a held key keeps running: steps through a list, harmless to overshoot. */
+const REPEATS: ReadonlySet<CommandId> = new Set<CommandId>([
+  "thread.next",
+  "thread.previous",
+  "turn.next",
+  "turn.previous",
+  "focus.next",
+  "focus.previous",
+]);
+
 const MODIFIER_KEYS = new Set(["Meta", "Control", "Shift", "Alt"]);
 
 /** Global keyboard map. Every command is a Cmd/Ctrl chord (see `lib/keybindings`). */
@@ -379,8 +389,9 @@ export function useKeyboardShortcuts(): void {
       if (chord && claimsBrowserChord(formatChord(chord))) event.preventDefault();
       if (isTypingTarget(event.target) && !commandSpec(id).inInputs) return;
       if (id === "thread.undo" && isTypingTarget(event.target) && !undoClaimsShortcut()) return;
-      // A held key answers one request, never the ones that come after it.
-      if (event.repeat && (id === "approval.approve" || id === "approval.deny")) {
+      // A held key runs its command once: the next repeat would settle the
+      // thread that just opened, or answer the request that came after.
+      if (event.repeat && !REPEATS.has(id)) {
         event.preventDefault();
         return;
       }

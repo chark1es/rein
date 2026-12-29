@@ -361,6 +361,8 @@ Shortcuts and the ⌘/ sheet show the bindings in effect on this device.
 | Find a file | `⌘P` | `Ctrl+P` |  | Panels |
 | Maximize or restore the right panel (opens it if closed) | `⌘⌥E` | `Ctrl+Alt+E` |  | Panels |
 
+A held shortcut runs its command once, except Next and Previous thread, Next and Previous turn, and moving focus between areas, which keep stepping.
+
 Focus previous area is `F7` rather than `⇧F6` because `⌘⇧F6` already takes focus out of the
 terminal.
 
