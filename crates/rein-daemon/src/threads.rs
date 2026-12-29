@@ -25430,6 +25430,15 @@ impl Inner {
         self.spawn_guarded(handle, guarded::GuardScope::Thread, "queue advance", future);
     }
 
+    /// Both lookups run after inheritance, outside the record lock. Neither
+    /// waits for the other or outlives the delivery that requested them.
+    async fn prompt_inputs<M, I>(
+        memory: impl std::future::Future<Output = M>,
+        instructions: impl std::future::Future<Output = I>,
+    ) -> (M, I) {
+        tokio::join!(memory, instructions)
+    }
+
     /// Writes a turn's prompt on the session that is attached now.
     ///
     /// The session lock is held across the claim and the write, so a Stop is
@@ -25551,39 +25560,46 @@ impl Inner {
         // Keyword retrieval only, under the turn's one deadline: a slow or
         // failing memory store leaves the prompt exactly as the person sent
         // it.
-        let memory = match (memory_request, self.memory.get()) {
-            (Some(request), Some(source)) => {
-                // Keyed by the session key the request was read for: a retry
-                // after a compaction cut the context (a new key) gets its own
-                // budget, a retry in the same one shares the first.
-                let deadline = dispatch.memory_deadline(source.budget(), &request.session_key);
-                if tokio::time::Instant::now() >= deadline {
-                    None
-                } else {
-                    match tokio::time::timeout_at(deadline, source.prompt_context(request)).await {
-                        Ok(prepared) => prepared,
-                        Err(_) => {
-                            source.note_timeout();
-                            None
+        let memory = async {
+            match (memory_request, self.memory.get()) {
+                (Some(request), Some(source)) => {
+                    // Keyed by the session key the request was read for: a retry
+                    // after a compaction cut the context (a new key) gets its own
+                    // budget, a retry in the same one shares the first.
+                    let deadline = dispatch.memory_deadline(source.budget(), &request.session_key);
+                    if tokio::time::Instant::now() >= deadline {
+                        None
+                    } else {
+                        match tokio::time::timeout_at(deadline, source.prompt_context(request))
+                            .await
+                        {
+                            Ok(prepared) => prepared,
+                            Err(_) => {
+                                source.note_timeout();
+                                None
+                            }
                         }
                     }
                 }
+                _ => None,
             }
-            _ => None,
         };
         // The block as it stands now, composed outside every lock: the
         // project lookup may ask git (bounded, and cached).
         let instruction_claude = instruction_request
             .as_ref()
             .is_some_and(|(_, _, claude)| *claude);
-        let instruction_session = match (instruction_request, self.instructions.get()) {
-            (Some(((thread_id, workspace), window, _)), Some(service)) => {
-                let mut session = service.for_workspace(&workspace, window).await;
-                self.note_folders(&thread_id, &mut session);
-                Some(session)
+        let instructions = async {
+            match (instruction_request, self.instructions.get()) {
+                (Some(((thread_id, workspace), window, _)), Some(service)) => {
+                    let mut session = service.for_workspace(&workspace, window).await;
+                    self.note_folders(&thread_id, &mut session);
+                    Some(session)
+                }
+                _ => None,
             }
-            _ => None,
         };
+        let (memory, instruction_session) = Self::prompt_inputs(memory, instructions).await;
         // A checkpoint a daemon restart left owed (ADR-245) is read back
         // from the journal before the bundle's slots are filled.
         // One still being built in the background is waited for (bounded),
@@ -60799,6 +60815,26 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         let _ = next_turn_status(&mut events).await;
         manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn prompt_lookups_both_start_before_either_finishes() {
+        let both = tokio::sync::Barrier::new(2);
+        let memory = async {
+            both.wait().await;
+            "memory"
+        };
+        let instructions = async {
+            both.wait().await;
+            "workspace"
+        };
+        let inputs = tokio::time::timeout(
+            Duration::from_secs(2),
+            Inner::prompt_inputs(memory, instructions),
+        )
+        .await
+        .expect("one lookup waited for the other");
+        assert_eq!(inputs, ("memory", "workspace"));
     }
 
     #[tokio::test]
