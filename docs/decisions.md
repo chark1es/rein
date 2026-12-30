@@ -24188,7 +24188,9 @@ clones and any folder with other entries for manual inspection. Compare remotes
 as the project list does (including non-default ports and case-sensitive paths).
 For local file URLs accept an optional `.git` suffix unless the two paths
 name different directories or the comparison fails.
-Recheck Files access after waits and before creating, initializing or registering a project.
+Keep the new folder's handle across Git initialization and verify it again
+at registration. Recheck Files access after waits and before creating,
+initializing or registering a project.
 
 Registry changes keep their arrival order. Clone cancellation has reserved capacity
 and can pass a waiting project list. Read up to four remote names concurrently,

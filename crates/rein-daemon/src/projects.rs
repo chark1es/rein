@@ -289,8 +289,7 @@ impl ProjectService {
         source: ProjectSource,
         name: Option<String>,
     ) -> Result<Project, ProtoError> {
-        let mut cloned = None;
-        let folder = match source {
+        let (path, expected) = match source {
             ProjectSource::Existing { path } => {
                 let path = self.expand(&path)?;
                 if !path.is_dir() {
@@ -299,7 +298,10 @@ impl ProjectService {
                         "Pick an existing folder, or choose New folder to create one.",
                     ));
                 }
-                path
+                let path = canonical(&path).map_err(|error| {
+                    internal(format!("could not open {}: {error}", path.display()))
+                })?;
+                (path, None)
             }
             ProjectSource::NewFolder {
                 parent,
@@ -328,10 +330,11 @@ impl ProjectService {
                         )));
                     }
                 }
-                if canonical(&path).ok().as_ref() != Some(&path) {
-                    return Err(internal(
-                        "The project folder changed before it could be opened.",
-                    ));
+                let opened =
+                    same_file::Handle::from_path(&path).map_err(|e| internal(e.to_string()))?;
+                check_destination(&path, &opened)?;
+                if !is_empty_dir(&path) {
+                    return Err(changed_folder());
                 }
                 // This destination was just created or verified empty. A
                 // record from before the folder disappeared no longer applies.
@@ -339,7 +342,7 @@ impl ProjectService {
                 if git_init {
                     git(&path, &["init", "--quiet"], Duration::from_secs(30)).await?;
                 }
-                path
+                (path, Some(opened))
             }
             ProjectSource::Clone {
                 url,
@@ -427,16 +430,10 @@ impl ProjectService {
                     return Err(error);
                 }
                 self.note_checkout(record);
-                cloned = Some(opened);
-                path
+                (path, Some(opened))
             }
         };
-        if cloned.is_some() {
-            return self.register(folder, name, cloned).await;
-        }
-        let path = canonical(&folder)
-            .map_err(|error| internal(format!("could not open {}: {error}", folder.display())))?;
-        self.register(path, name, None).await
+        self.register(path, name, expected).await
     }
 
     async fn register(
@@ -449,7 +446,7 @@ impl ProjectService {
             check_destination(&path, opened)?;
         }
         let retry = self.unfinished_at(&path).filter(|r| r.checked_out);
-        let cloned = expected.is_some() || retry.is_some();
+        let recheck = expected.is_some() || retry.is_some();
         let opened = match expected {
             Some(handle) => handle,
             None => same_file::Handle::from_path(&path).map_err(|e| internal(e.to_string()))?,
@@ -469,7 +466,7 @@ impl ProjectService {
         // A wait for a competing edit can outlive the selected folder.
         let mut projects = match self.projects.try_lock() {
             Ok(projects) => {
-                if cloned {
+                if recheck {
                     check_destination(&path, &opened)?;
                 }
                 projects
@@ -2167,6 +2164,37 @@ mod tests {
         assert_eq!(add.await.unwrap_err().code, ProtoErrorCode::Forbidden);
         assert!(projects.list().await.is_empty());
         assert!(!data.path().join(FILE).exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_project_cannot_register_a_replacement_during_git_init() {
+        use crate::server::{Permission, checked_task};
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let projects = service(data.path(), home.path());
+        let created = home.path().join("fresh");
+        let moved = home.path().join("moved");
+        // Git checks the request's permission just before it starts.
+        // Replace the directory there, without racing the child process.
+        let swap = Permission::new(move || {
+            if created.exists() && !moved.exists() {
+                std::fs::rename(&created, &moved).unwrap();
+                std::fs::create_dir(&created).unwrap();
+            }
+            Ok(())
+        });
+        let source = ProjectSource::NewFolder {
+            parent: "~".into(),
+            name: "fresh".into(),
+            git_init: true,
+        };
+        let error = checked_task(Some(swap), projects.add(source, None))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ProtoErrorCode::Conflict);
+        assert!(home.path().join("moved").is_dir());
+        assert!(projects.list().await.is_empty());
     }
 
     #[tokio::test]
