@@ -24078,7 +24078,9 @@ failure count, keeping the original due time if the Once schedule and time
 zone are unchanged. Keep the original due time even when a pause cancels
 the first launch. Save it and the failure count with the slot identity.
 Save the retry deadline with the task revision so restart keeps the remaining
-wait. Pause after eight unsuccessful starts,
+wait. Spend a returned Once slot with the history entry for a successful
+manual start. A refused manual attempt leaves its deadline alone.
+Pause after eight unsuccessful starts,
 when the next delay would reach an hour. A late history write applies a retry
 delay only to its own task revision. A recovered manual request cancelled by an
 edit gives back its slot and retires the launch under the task lock. A failed

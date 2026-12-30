@@ -200,10 +200,10 @@ It skips slots that passed while it was paused.
 
 If the journal confirms that a **Once** prompt failed before acceptance,
 the task gets its original due time back. That includes a wake-up you tried
-to run early. The first retry waits at least 30 seconds. If **Run now** creates
-the task's first continuing thread during that wait, the scheduled retry still
-runs at its deadline and can queue behind the manual run. The wait doubles
-after each failure. Restarting rein preserves both the remaining wait and the
+to run early. The first retry waits at least 30 seconds. If **Run now** starts
+the prompt while a retry is pending, it uses that slot. A refused manual
+attempt keeps the original retry deadline. The wait doubles after each failed
+automatic retry. Restarting rein preserves both the remaining wait and the
 failure count. After eight failed starts the task pauses. Saving a
 change clears the wait and failure count. You can fix the prompt or model
 without moving the original date, even if it has passed. Pausing keeps the

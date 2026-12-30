@@ -1701,8 +1701,11 @@ impl ScheduleService {
                 return Err(AdmissionError::Held);
             }
             if !in_flight.insert(task_id.clone()) {
+                // A manual start can still spend this retry. A busy skip
+                // would lose the slot if the manual prompt is refused.
                 if trigger == Trigger::Scheduled
-                    && lock(&self.inner.starting).get(task_id) == slot.as_ref()
+                    && (task.once_retry.is_some()
+                        || lock(&self.inner.starting).get(task_id) == slot.as_ref())
                 {
                     return Err(AdmissionError::StaleSlot);
                 }
@@ -1741,7 +1744,11 @@ impl ScheduleService {
         // arms a new slot and the repeated fall-back hour is still one slot.
         // A wake-up run by hand spends its one slot too: it already woke the
         // thread, and its clock run must not wake it a second time.
-        let manual_wakeup = matches!(trigger, Trigger::Manual) && is_wakeup(&task);
+        // A returned slot waits for the manual run's receipt instead.
+        // Refusing the prompt must leave the original deadline intact.
+        let manual_wakeup = trigger == Trigger::Manual
+            && is_wakeup(&task)
+            && (task.once_retry.is_none() || task.once_consumed);
         let mut once_spent = None;
         if (matches!(trigger, Trigger::Scheduled) || manual_wakeup)
             && let Some(slot_id) = task.schedule.once_slot(&task.timezone)
@@ -2582,11 +2589,23 @@ impl ScheduleService {
                 "test: the journal commit failed".into(),
             )));
         }
-        // Only the failed prompt's own unaccepted launch can give back
-        // a Once slot. Do not publish this copy before the receipt guard,
-        // history and clock have committed, including on a history retry.
-        let mut refunded = None;
-        if run.outcome == ScheduleRunOutcome::Failed
+        // Stage the slot change with history, including on a write retry.
+        // A Once run without a clock time is manual. Its accepted prompt
+        // satisfies a returned slot, even if it bound the first thread.
+        let mut once_update = None;
+        if run.outcome == ScheduleRunOutcome::Started
+            && run.scheduled_for.is_none()
+            && task.once_retry.is_some()
+            && let Some(slot) = task.schedule.once_slot(&task.timezone)
+        {
+            let mut candidate = task.clone();
+            candidate.once_consumed_slot = Some(slot);
+            candidate.once_consumed = true;
+            candidate.next_run_at = None;
+            candidate.once_retry = None;
+            candidate.once_retry_at = None;
+            once_update = Some(candidate);
+        } else if run.outcome == ScheduleRunOutcome::Failed
             && task.once_consumed
             && let Some(key) = launch
         {
@@ -2613,25 +2632,26 @@ impl ScheduleService {
                 {
                     candidate.once_retry_at = Some(self.inner.clock.now() + backoff_for(failures));
                 }
-                refunded = Some(candidate);
+                once_update = Some(candidate);
             }
         }
         self.inner
             .journal
             .commit_schedule_run(
                 run,
-                refunded.as_ref().unwrap_or(task),
+                once_update.as_ref().unwrap_or(task),
                 HISTORY_LIMIT,
                 launch,
             )
             .await?;
-        if let Some(saved) = refunded {
+        if let Some(saved) = once_update {
             *task = saved;
             if let (Some((_, failures)), Some(at)) = (task.once_retry, task.once_retry_at) {
                 lock(&self.inner.retries).insert(task.task_id.clone(), failures);
                 lock(&self.inner.admission_retry).insert(task.task_id.clone(), at);
                 return Ok(());
             }
+            lock(&self.inner.admission_retry).remove(&task.task_id);
         }
         lock(&self.inner.retries).remove(&task.task_id);
         Ok(())
