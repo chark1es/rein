@@ -420,25 +420,28 @@ impl Revocations {
 
     /// Keep the acknowledgement across writes if cleanup fails. An older
     /// daemon cannot interpret it, so retry cleanup before a downgrade.
-    fn clear_acknowledged(&mut self, registry: &Path) {
-        if self.revision.is_none() || !self.keys.is_empty() || self.unsaved {
+    fn retry_cleanup(&mut self, registry: &Path) {
+        if self.revision.is_none()
+            || self.revision != self.applied
+            || !self.keys.is_empty()
+            || self.unsaved
+        {
             return;
         }
         let path = registry.with_file_name("devices.revoked");
         // A retry may be much later. Never clear a different file that
         // appeared after the registry acknowledged our revision.
         match Self::load(&path) {
-            Ok(current) if current.revision == self.revision => {}
-            Ok(_) if matches!(path.try_exists(), Ok(false)) => {
-                self.revision = None;
-                return;
-            }
+            Ok(current) if current.revision == self.revision => self.clear_acknowledged(&path),
+            Ok(_) if matches!(path.try_exists(), Ok(false)) => self.revision = None,
             _ => {
                 tracing::warn!(path = %path.display(), "could not verify the acknowledged revocation file");
-                return;
             }
         }
-        match std::fs::remove_file(&path) {
+    }
+
+    fn clear_acknowledged(&mut self, path: &Path) {
+        match std::fs::remove_file(path) {
             Ok(()) => self.revision = None,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.revision = None,
             Err(error) => {
@@ -778,11 +781,18 @@ impl DeviceRegistry {
         write_secret_file(path, &body)
             .map_err(|error| PersistError::new(format!("write the device registry: {error}")))?;
         self.dirty.store(false, Ordering::Relaxed);
+        let just_applied = notes.applied != applied_revocations;
         notes.applied = applied_revocations;
         notes.removed_keys = removed_keys;
         notes.keys.clear();
         notes.unsaved = false;
-        notes.clear_acknowledged(path);
+        if just_applied {
+            // We just committed this revision under the registry lock. Its
+            // decryption key may already be gone, and we no longer need it.
+            notes.clear_acknowledged(&path.with_file_name("devices.revoked"));
+        } else {
+            notes.retry_cleanup(path);
+        }
         Ok(())
     }
 
@@ -868,7 +878,7 @@ impl DeviceRegistry {
                 self.revocations
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .clear_acknowledged(path);
+                    .retry_cleanup(path);
             }
             return;
         }
@@ -2312,6 +2322,26 @@ mod tests {
         let registry = open_registry(&path);
         assert!(registry.is_admitted(&other));
         assert!(!registry.is_admitted(&key));
+    }
+
+    #[test]
+    fn saving_the_removal_clears_the_sidecar_even_if_its_key_was_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let registry = open_registry(&path);
+        let removed = [1; KEY_LEN];
+        let kept = [2; KEY_LEN];
+        for key in [removed, kept] {
+            registry.insert_direct(key, vec![PairScope::View]).unwrap();
+        }
+        registry.fail_persist_once();
+        registry.remove_direct(&removed).1.unwrap_err();
+        std::fs::remove_file(dir.path().join("devices.revoked.key")).unwrap();
+        registry.retry_revocations();
+        assert!(!dir.path().join("devices.revoked").exists());
+        let registry = open_registry(&path);
+        assert!(registry.is_admitted(&kept));
+        assert!(!registry.is_admitted(&removed));
     }
 
     #[test]
