@@ -8,7 +8,7 @@
 //! the PTY itself. A viewer that falls outside the broadcast ring is resynced
 //! from a fresh snapshot instead of replaying history.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -2891,9 +2891,9 @@ struct Paste {
 #[derive(Default)]
 struct InputState {
     items: VecDeque<QueuedInput>,
-    /// Older apps send no paste id. A bracketed paste can still be
-    /// recognized until the final marker, even after refusing its prefix.
-    legacy: HashSet<ViewerId>,
+    /// Length of a possible closing marker at the end of an older
+    /// viewer's last frame. Keep no clipboard text after a refusal.
+    legacy: HashMap<ViewerId, usize>,
     /// Bytes queued or being written.
     bytes: usize,
     /// Why input is no longer taken, once it is not.
@@ -2901,6 +2901,34 @@ struct InputState {
 }
 
 impl InputState {
+    /// Older apps split bracketed text into unmarked frames. Track the
+    /// terminator independently of the reservation so a refused paste
+    /// cannot leak its tail or keep swallowing keys after a split marker.
+    fn legacy_part(&mut self, viewer: ViewerId, data: &[u8]) -> Option<PastePart> {
+        let previous = self.legacy.remove(&viewer);
+        if previous.is_none() && !data.starts_with(PASTE_START) {
+            return None;
+        }
+        let mut matched = previous.unwrap_or_default();
+        for byte in &data[data.len().saturating_sub(PASTE_END.len())..] {
+            if PASTE_END.get(matched) == Some(byte) {
+                matched += 1;
+            } else {
+                matched = usize::from(*byte == PASTE_END[0]);
+            }
+        }
+        if matched == PASTE_END.len() {
+            // A complete single-frame paste can take the ordinary path.
+            return previous.map(|_| PastePart::End);
+        }
+        self.legacy.insert(viewer, matched);
+        Some(if previous.is_some() {
+            PastePart::Continue
+        } else {
+            PastePart::Begin
+        })
+    }
+
     fn pending_paste(&self, viewer: ViewerId) -> Option<usize> {
         self.items
             .iter()
@@ -2963,8 +2991,7 @@ impl InputState {
         }
         paste.data.extend_from_slice(data);
         self.bytes += data.len();
-        if part == PastePart::End || (id == 0 && paste.data.ends_with(PASTE_END)) {
-            self.legacy.remove(&viewer);
+        if part == PastePart::End {
             let data = std::mem::take(&mut paste.data);
             self.items[index] = QueuedInput::Frame(InputItem {
                 source: InputSource::Viewer {
@@ -2993,26 +3020,13 @@ impl InputQueue {
             reply: QueryReply::No,
         } = item.source
         {
-            // Older xterm clients split bracketed text into unmarked
-            // frames. Use reserved id zero and never write a fragment.
-            if state.legacy.contains(&id) {
-                let result = state.paste(id, 0, PastePart::Continue, &item.data, Instant::now());
-                if item.data.ends_with(PASTE_END) {
-                    state.legacy.remove(&id);
-                }
+            if let Some(part) = state.legacy_part(id, &item.data) {
+                let result = state.paste(id, 0, part, &item.data, Instant::now());
                 self.ready.notify_one();
                 return result;
             }
-            if item.data.starts_with(PASTE_START) {
-                if !item.data.ends_with(PASTE_END) {
-                    state.legacy.insert(id);
-                    let result = state.paste(id, 0, PastePart::Begin, &item.data, Instant::now());
-                    self.ready.notify_one();
-                    return result;
-                }
-                if item.data.len() > INPUT_QUEUE_BYTES {
-                    return Err(ViewerInputError::PasteTooLarge);
-                }
+            if item.data.starts_with(PASTE_START) && item.data.len() > INPUT_QUEUE_BYTES {
+                return Err(ViewerInputError::PasteTooLarge);
             }
         }
         let bytes = item.data.len();
@@ -5067,6 +5081,32 @@ mod tests {
             queue.done(item.data.len());
             assert!(send(PastePart::End, b"late").is_err());
             assert_eq!(queue.queued_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn a_refused_legacy_paste_with_a_split_end_marker_does_not_swallow_the_next_key() {
+        for cut in 1..PASTE_END.len() {
+            let queue = InputQueue::default();
+            let send = |data: &[u8]| {
+                queue.push(InputItem {
+                    source: InputSource::Viewer {
+                        id: 1,
+                        reply: QueryReply::No,
+                    },
+                    data: data.to_vec(),
+                })
+            };
+            send(PASTE_START).unwrap();
+            assert!(matches!(
+                send(&vec![b'x'; INPUT_QUEUE_BYTES]),
+                Err(ViewerInputError::PasteTooLarge)
+            ));
+            assert!(send(b"discard me").is_err());
+            assert!(send(&PASTE_END[..cut]).is_err());
+            assert!(send(&PASTE_END[cut..]).is_err());
+            send(b"k").unwrap();
+            assert_eq!(queue.next().unwrap().data, b"k");
         }
     }
 
