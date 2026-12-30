@@ -291,8 +291,9 @@ export function groupSubagents(rows: SubagentRow[]): SubagentGroups {
 
 /** The status word for a row, in the panel's vocabulary. */
 export function rowStatusLabel(row: SubagentRow): string {
-  if (row.source.kind === "rein") return i18n.t(`thread:subagents.state.${row.source.view.state}`);
-  return i18n.t(`thread:subagents.native.status.${row.status}`);
+  if (row.source.kind === "rein")
+    return i18n.t(`threadShell:subagents.state.${row.source.view.state}`);
+  return i18n.t(`threadShell:subagents.native.status.${row.status}`);
 }
 
 /** Elapsed time as `m:ss` (or `h:mm:ss`), from start to finish or to `now`. */
@@ -350,5 +351,5 @@ export function unreachableLabel(view: Pick<SubagentView, "remote" | "state">): 
   ) {
     return null;
   }
-  return i18n.t("thread:subagents.remote.unreachable", { name: view.remote.machine_name });
+  return i18n.t("threadShell:subagents.remote.unreachable", { name: view.remote.machine_name });
 }

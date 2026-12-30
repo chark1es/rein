@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn, ThreadLog } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
 
@@ -17,6 +18,8 @@ vi.mock("@/lib/store/appStore", () => ({
 
 import { closeThreadFind, openThreadFind } from "./store";
 import { ThreadFindBar } from "./ThreadFindBar";
+
+await ensureNamespaces(["thread"]);
 
 beforeAll(() => installPopupStubs());
 

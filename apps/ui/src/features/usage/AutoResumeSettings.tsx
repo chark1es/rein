@@ -12,7 +12,8 @@ import {
 import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
 import type { AccountLimitsInterval, AutoResumePolicy } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
-import { formatDuration, formatNumber } from "@/lib/i18n";
+import { formatNumber } from "@/lib/i18n";
+import { formatDuration } from "@/lib/i18n/durations";
 import { setGroupLimitsByProvider, useGroupLimitsByProvider } from "./limitDisplay";
 import {
   accountLimitsSettingsResource,

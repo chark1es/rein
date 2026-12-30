@@ -226,10 +226,6 @@
     "rename": "Cambiar nombre del grupo…",
     "pin": "Fijar grupo",
     "unpin": "Desfijar grupo",
-    "unpinConfirm": {
-      "title": "¿Desfijar «{{name}}»?",
-      "body": "Todos los hilos fijados de este grupo salen de «Fijados», en cada computadora que tenga alguno."
-    },
     "newThread": "Nuevo hilo en el grupo",
     "ungroup": "Desagrupar",
     "urgency": {
@@ -241,27 +237,11 @@
     "moveToGroup": "Mover a otro grupo…",
     "removeFromGroup": "Quitar del grupo",
     "dialog": {
-      "addTitle": "Añadir a un grupo",
-      "moveTitle": "Mover a otro grupo",
-      "description": "Un grupo reúne hilos con un mismo objetivo, entre proyectos y computadoras.",
-      "search": "Nombre del grupo",
-      "placeholder": "Busca un grupo o escribe el nombre de uno nuevo",
-      "create": "Crear el grupo «{{name}}»",
-      "createShort": "Crear grupo",
-      "none": "Aún no hay grupos. Escribe un nombre para crear uno.",
-      "noMatch": "Ningún grupo se llama así. Créalo abajo.",
-      "add": "Añadir",
-      "move": "Mover"
+      "addTitle": "Añadir a un grupo"
     },
     "renameDialog": {
-      "title": "Cambiar nombre del grupo",
-      "description": "El nuevo nombre aparece en todas las computadoras con un hilo de este grupo.",
-      "name": "Nombre",
-      "save": "Cambiar nombre"
+      "title": "Cambiar nombre del grupo"
     },
-    "draft": "Se une a {{name}}",
-    "draftRemove": "Empezarlo fuera del grupo",
-    "draftSkipped": "Empieza fuera de {{name}}. Este ordenador tiene los grupos de hilos desactivados.",
     "toasts": {
       "joinFailed": "No se pudo añadir el hilo al grupo",
       "leaveFailed": "No se pudo quitar el hilo de su grupo",
@@ -324,26 +304,6 @@
     "titleMany_many": "¿Desfijar {{count, number}} hilos?",
     "titleMany_other": "¿Desfijar {{count, number}} hilos?"
   },
-  "customSnooze": {
-    "title": "Posponer hasta…",
-    "description": "Elige cuándo vuelve este hilo a tu lista.",
-    "mode": "Posponer por",
-    "dateMode": "Fecha y hora",
-    "durationMode": "Duración",
-    "date": "Fecha",
-    "time": "Hora",
-    "amount": "Posponer durante",
-    "unit": "Unidad",
-    "units": {
-      "minutes": "Minutos",
-      "hours": "Horas",
-      "days": "Días"
-    },
-    "invalidDate": "Elige una fecha y hora futuras que existan en tu zona horaria.",
-    "invalidDuration": "Introduce una duración mayor que cero.",
-    "wakes": "Vuelve: {{when}}",
-    "editOptions": "Editar opciones de posponer"
-  },
   "drag": {
     "verbs": {
       "pin": "Fijar",
@@ -355,17 +315,6 @@
       "group": "Añadir al grupo",
       "ungroup": "Quitar del grupo"
     }
-  },
-  "arrange": {
-    "title": "Ordenar hilos",
-    "hint": "Arrastra un asa para reordenar, fijar o resolver. Cada cambio se guarda al soltar.",
-    "handle": "Mover «{{title}}»",
-    "handleHint": "Arrástralo o usa las acciones para moverlo.",
-    "emptyPinned": "Suelta un hilo aquí para fijarlo",
-    "emptyActive": "No hay hilos activos",
-    "settledDrop": "Suelta aquí para resolver",
-    "timeOrdered": "Con la sección En curso activada, Activos se ordena por cuándo volvieron los hilos, así que solo cuentan los cambios entre secciones.",
-    "done": "Listo"
   },
   "chats": {
     "title": "Chats",
@@ -392,14 +341,7 @@
     "turnIntoProjectFailed": "No se pudo convertir el chat en proyecto",
     "sideChatFailed": "No se pudo abrir el chat lateral",
     "undo": "Deshacer",
-    "moveTitle": "Mover a proyecto",
-    "moveDescription": "La conversación pasa a otro proyecto de este equipo. Su siguiente turno se ejecuta en la carpeta de ese proyecto.",
-    "noOtherProjects": "Este equipo aún no tiene otro proyecto. Añade uno desde el selector de proyectos.",
-    "moveTo": "Proyecto",
-    "pickProject": "Elige un proyecto",
-    "moveNote": "Los archivos se quedan donde están, incluido un worktree que creó el hilo. El siguiente turno abre allí una sesión nueva con la conversación hasta ahora.",
-    "moveChatNote": "La carpeta del chat se queda donde está. Para seguir trabajando en ella como proyecto, elige Convertir en proyecto.",
-    "move": "Mover"
+    "moveTitle": "Mover a proyecto"
   },
   "load": {
     "label": "Carga del ordenador",

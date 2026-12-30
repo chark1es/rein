@@ -1,0 +1,1726 @@
+/* biome-ignore-all lint/complexity/noImportantStyles: moved with their rules from the startup sheets */
+/*
+ * Parts that several screens loaded on first use share: badges, tables, chips,
+ * tool output, diffs. Each of those screens imports this sheet itself.
+ * Loads with them, not at startup (docs/performance.md).
+ */
+
+.q-sep {
+  color: var(--line-2);
+  margin: 0 6px;
+}
+.q-inline-start {
+  margin-inline-start: -6px;
+}
+@media (hover: hover) {
+  label:hover .q-check:not(.on) {
+    box-shadow: inset 0 0 0 1px var(--input-hover);
+  }
+}
+
+.q-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-2);
+  background: var(--fill);
+  white-space: nowrap;
+}
+/* Sized and outlined like the small secondary buttons beside it (Stop,
+   Snooze); the state keeps its tone in the text only. */
+.q-badge.q-pr-badge {
+  height: 28px;
+  padding: 0 8px;
+  gap: 6px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--bg-raised);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+}
+.q-pr-more {
+  color: var(--fg-3);
+}
+/* A diff that is still loading: gutter and code bars at the hunk's line height. */
+.q-hunk-skel {
+  padding: 6px 0;
+  background: var(--bg-sunk);
+}
+.q-hunk-skel-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 18px;
+  padding: 0 10px;
+}
+/* The title bar wears the open thread's computer colour, faintly, when the
+   person turned the tint on. */
+.q-th-head.q-tinted,
+.q-ph-nav.q-tinted {
+  background: color-mix(in oklch, var(--mc) 9%, var(--bg));
+}
+/* A thread's title and its pull request, which follows the title's last word. */
+.q-th-lead {
+  flex: 1 1 120px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.q-th-lead > .q-th-titles {
+  flex: 0 1 auto;
+}
+.q-th-crumb > .q-sep {
+  flex: none;
+  margin: 0 8px;
+}
+.q-prov .q-sep {
+  margin: 0 2px;
+}
+.q-th-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+/* A short form stands in for a collapsed label; it is hidden until then. */
+.q-cshort {
+  display: none;
+}
+
+@container q-head (max-width: 1019px) {
+  .q-th-head .q-pr-badge .q-cshort {
+    display: inline;
+  }
+}
+
+@container q-head (max-width: 640px) {
+  .q-th-actions {
+    gap: 4px;
+  }
+}
+.q-bubble {
+  background: var(--fill);
+  padding: 10px 16px;
+  border-radius: 12px;
+  font-size: 14px;
+  line-height: 22px;
+  max-width: 84%;
+  white-space: pre-wrap;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.q-fork-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.q-fork-link {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-3);
+  text-align: left;
+}
+.q-fork-link bdi {
+  color: var(--fg-2);
+}
+/* Copy on every message (ADR-110): quiet until the message is hovered,
+   always there where nothing hovers. */
+.q-msg-act {
+  width: 22px;
+  height: 22px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--fg-3);
+  opacity: 0;
+  transition:
+    opacity var(--duration-micro),
+    background var(--duration-micro),
+    color var(--duration-micro);
+}
+.q-msg:hover .q-msg-act,
+.q-you-msg:hover .q-msg-act,
+.q-msg-act:focus-visible,
+.q-msg-act[aria-expanded="true"],
+.q-msg-act[data-copied],
+.q-msg-act[data-reading] {
+  opacity: 1;
+}
+@media (hover: none) {
+  .q-msg-act {
+    opacity: 1;
+  }
+}
+/* Under a reply from its first word on, so its actions push nothing when
+   they come. While the turn runs its last one holds the live line. */
+.q-msg-foot {
+  display: flex;
+  align-items: center;
+  min-height: 22px;
+  margin: -2px 0 6px -4px;
+}
+/* Message actions take a thumb on touch: the icon stays small, the target grows. */
+@media (pointer: coarse) {
+  .q-msg-foot {
+    min-height: 36px;
+    gap: 4px;
+    margin: -4px 0 4px -10px;
+  }
+  .q-msg-foot .q-msg-act {
+    width: 36px;
+    height: 36px;
+    border-radius: 8px;
+  }
+}
+/* ── Tool calls ──────────────────────────────────────────────────────────
+   T3 Code's work log: each call is one quiet line (kind icon, the tool's
+   name as words, what it worked on, what came of it). A finished call has
+   no status glyph; a failed one tints its icon faintly red and says so. */
+.q-tools {
+  margin: 4px 0 14px;
+}
+.q-tool {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 8px;
+  margin: 0 -8px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--fg-2);
+  width: calc(100% + 16px);
+  text-align: left;
+  transition: background-color var(--duration-micro);
+}
+.q-changes {
+  position: relative;
+  border-radius: 12px;
+  margin: 4px 0 16px;
+  overflow: hidden;
+  padding-bottom: 4px;
+  background: var(--bg);
+}
+/* The outline is drawn over the card's rows: an inset shadow on the card
+   itself sits under the file header and diff rows, which hide its sides. */
+.q-changes::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--line);
+  pointer-events: none;
+}
+.q-ch-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  padding: 0 16px;
+  background: var(--bg-sunk);
+}
+.q-add {
+  color: var(--add-tx);
+}
+.q-del {
+  color: var(--del-tx);
+}
+.q-ch-file {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 32px;
+  padding: 0 16px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+}
+.q-ch-file .p span {
+  color: var(--fg-3);
+}
+.q-hunk {
+  border-top: 1px solid var(--line);
+  font: 12px / 20px var(--mono);
+  background: var(--bg-sunk);
+  overflow: auto;
+  /* Past the end of a line a sideways swipe stops, instead of going Back. */
+  overscroll-behavior-x: contain;
+  tab-size: 4;
+}
+.q-ln {
+  display: flex;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  white-space: pre;
+  cursor: pointer;
+}
+.q-ln.a .sg {
+  color: var(--add-tx);
+}
+.q-ln.d .sg {
+  color: var(--del-tx);
+}
+.q-diff-scroll {
+  flex: 1;
+  min-width: 0;
+  border-top: 0;
+}
+.q-diff-more {
+  padding: 8px 16px 12px;
+  font-family: var(--font-sans);
+}
+/* git's "\ No newline at end of file", beside the line it is about. */
+.q-nonl {
+  margin-left: 12px;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  color: var(--fg-3);
+  user-select: none;
+}
+.q-cx {
+  white-space: pre;
+}
+.q-live-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--fg-3);
+  margin-top: -2px;
+}
+.q-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--line);
+  margin: 6px 0 14px;
+  font-size: 13px;
+  width: 100%;
+  text-align: left;
+}
+/* Subagents launched together read as one list: one outline, hairlines
+   between the rows. */
+.q-sub-row:has(+ .q-sub-row) {
+  margin-bottom: 0;
+  border-end-start-radius: 0;
+  border-end-end-radius: 0;
+}
+.q-sub-row + .q-sub-row {
+  margin-top: -1px;
+  border-start-start-radius: 0;
+  border-start-end-radius: 0;
+}
+/* Status, model and time: on a phone this moves under the title (phone.css). */
+.q-sub-row-meta {
+  font-size: 12px;
+  white-space: nowrap;
+}
+/* A subagent waiting on the person reads as the one to look at (ADR-155). */
+.q-sub-row.q-sub-row-wait {
+  background: var(--accent-soft);
+}
+.q-guest-off {
+  display: flex;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg-sunk);
+  color: var(--fg-2);
+  font-size: 13px;
+}
+.q-guest-off svg {
+  flex: none;
+  margin-top: 2px;
+}
+.q-ask-h {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.q-ask-sub {
+  font-size: 12px;
+  color: var(--fg-2);
+  margin: 2px 0 0 24px;
+  overflow-wrap: anywhere;
+}
+/* The subagent that asks, named on the parent's card (ADR-155). Kept on
+   narrow screens, where the folder line is hidden. */
+.q-ask-who {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--fg-2);
+  margin: 2px 0 6px 24px;
+}
+.q-ph-ask .q-ask-who,
+.q-ph-sheet-who {
+  margin-left: 0;
+}
+.q-cmd {
+  font: 13px / 20px var(--mono);
+  background: var(--fill);
+  padding: 10px 12px;
+  border-radius: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin-top: 12px;
+}
+.q-ask > .q-cmd {
+  min-height: 40px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.q-ask-f {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 0;
+  flex-wrap: wrap;
+}
+.q-ask-qs {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 12px;
+}
+.q-ask-q {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.q-ask-q-t {
+  font-size: 13px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.q-ask-q-h {
+  display: inline-block;
+  margin-inline-end: 6px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--fg-2);
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--fill);
+}
+.q-ask-q-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.q-ask-opt {
+  height: auto;
+  min-height: 32px;
+  max-width: 100%;
+  flex-direction: column;
+  align-items: flex-start;
+  padding-block: 5px;
+  white-space: normal;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.q-ask-opt[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 1.5px var(--focus);
+}
+.q-ask-q-in {
+  height: 32px;
+}
+.q-ask-plan {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--fill);
+  min-height: 40px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.dark .q-ask-plan {
+  background: var(--bg-sunk);
+}
+.q-ask-plan + .q-ask-q-in {
+  margin-top: 10px;
+}
+.q-resolved {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--fg-2);
+  padding: 4px 2px;
+}
+.q-comp-f {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: -6px;
+}
+/* The PR comment box: a note under the text's left edge, the action right. */
+.q-pr-comp-f {
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 0;
+}
+/* The composer's model control: the compact Select size, borderless. */
+.q-model {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  color: var(--fg-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+.q-model:disabled {
+  opacity: var(--disabled-opacity);
+}
+/* A mode asked for and not in force yet. It takes no room, and says so without
+   the busy mark's motion too. */
+.q-model[data-pending]:not(:focus-visible) {
+  outline: 1px dashed var(--fg-3);
+  outline-offset: -1px;
+}
+.q-tctrls > .q-model:first-child {
+  min-width: 0;
+}
+/* The header's harness name is a quiet control that opens the switch panel. */
+.q-harness-switch {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  white-space: nowrap;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  margin-left: -6px;
+  border-radius: 6px;
+  color: var(--fg-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+/* The picker's hover pad hangs into the gaps on both sides, so its label
+   keeps the same spacing to the separators as plain text. */
+.q-ctx-foot .q-harness-switch {
+  margin-right: -6px;
+}
+/* The chevron's glyph sits inset in its box; pull it in so the gap after it
+   reads like the gap after text. */
+.q-ctx-foot .q-harness-switch > svg:last-child {
+  margin-right: -4px;
+}
+.q-tctrl-head {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--fg-2);
+  margin-top: 10px;
+  margin-bottom: 4px;
+}
+.q-tctrl-note {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fg-3);
+  margin: 0 0 4px;
+}
+.q-tctrl-quiet {
+  max-width: 150px;
+  color: var(--fg-3);
+  font-weight: 400;
+}
+.q-ctx-foot > .q-sep {
+  margin: 0 2px;
+  flex: none;
+}
+/* xterm owns its own scroll strip; keep it quiet and match the palette. Its
+   thumb (`--scroll-thumb`) stands out from the ground by 3:1. */
+.terminal-surface .xterm-viewport {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+}
+.terminal-surface .xterm-viewport::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.terminal-surface .xterm-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+.terminal-surface .xterm-viewport::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: 4px;
+}
+.terminal-surface .xterm .scrollbar.vertical {
+  width: 6px !important;
+}
+.terminal-surface .xterm .scrollbar.vertical .slider {
+  width: 6px !important;
+  left: 0 !important;
+  border-radius: 4px;
+  background: var(--scroll-thumb) !important;
+}
+.terminal-surface .xterm-viewport::-webkit-scrollbar-thumb:hover {
+  background: var(--fg-3);
+}
+.q-term-cur {
+  display: inline-block;
+  width: 7.5px;
+  height: 15px;
+  background: var(--fg);
+  vertical-align: -3px;
+  animation: q-blink 1s steps(1) infinite;
+}
+.q-ph-li .grow {
+  flex: 1;
+  min-width: 0;
+}
+.q-signin-err {
+  margin: 12px 0;
+  align-items: flex-start;
+  font-size: 13px;
+  line-height: 18px;
+}
+.q-signin-err .ic {
+  margin-top: 2px;
+}
+.q-signin-details {
+  margin-top: 4px;
+  color: var(--fg-3);
+}
+.q-center-empty .q-box {
+  width: min(680px, 100%);
+  min-width: 0;
+}
+.q-draft-comp .q-comp-f {
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0 8px 8px;
+  gap: 4px 2px;
+}
+.q-ch-diffhead {
+  position: sticky;
+  top: 0;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  padding: 0 14px;
+  font-size: 12px;
+  color: var(--fg-2);
+  background: var(--bg-sunk);
+  border-top: 1px solid var(--line);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-chip.q-chip-field {
+  padding: 0 6px 0 7px;
+  cursor: text;
+}
+.q-chip.q-chip-field:focus-within {
+  box-shadow:
+    inset 0 0 0 1px var(--focus),
+    0 0 0 3px color-mix(in oklch, var(--focus) 18%, transparent);
+}
+.q-pal-kbd {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+/* IDE */
+.q-ftree {
+  width: 244px;
+  flex: none;
+  border-right: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg);
+}
+.q-code {
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior-x: contain;
+  background: var(--bg-sunk);
+  font: 12.5px / 20px var(--mono);
+  padding: 8px 0;
+}
+.q-code .q-ln {
+  padding-right: 16px;
+}
+.q-sk {
+  color: var(--syn-kw);
+}
+.q-ss {
+  color: var(--syn-str);
+}
+.q-sf {
+  color: var(--syn-fn);
+}
+.q-sc {
+  color: var(--syn-cm);
+}
+.q-ttab-wrap:hover .q-etab .dirty,
+.q-ttab-wrap:focus-within .q-etab .dirty {
+  display: none;
+}
+
+@media (any-pointer: coarse), (hover: none) {
+  .q-etab .dirty,
+  .q-ttab-wrap:hover .q-etab .dirty,
+  .q-ttab-wrap:focus-within .q-etab .dirty {
+    display: block;
+    position: static;
+    margin-top: 0;
+  }
+}
+.q-code > .cm-editor {
+  height: 100%;
+}
+.q-code > div {
+  min-height: 0;
+  height: 100%;
+}
+/* The words set the box's baseline, so a presence cell shares a table row's
+   baseline with the plain cells beside it; the dot or icon centres on them. */
+.q-health {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+.q-health > .q-dot,
+.q-health > svg {
+  align-self: center;
+}
+.q-quote {
+  margin: 4px 0 12px;
+  border-radius: 6px;
+  overflow: hidden;
+  font: 12px / 18px var(--mono);
+  background: var(--bg-sunk);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+/* A field whose control sits below its label rather than beside it. */
+.q-field-block {
+  display: block;
+}
+.q-qr {
+  width: 168px;
+  height: 168px;
+  padding: 10px;
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: inset 0 0 0 1px var(--line);
+  flex: none;
+}
+/* Centres the 16px box on the 18px label line. */
+.q-pair-scope .q-check {
+  margin-top: 1px;
+}
+.q-skill-manage .q-check {
+  margin-top: 1px;
+}
+.q-skill-manage:has(input:focus-visible) .q-check,
+.q-li:has(input:focus-visible) .q-check {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.q-pair-scope:has(input:focus-visible) .q-check {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.q-sas-code {
+  font: 500 28px / 36px var(--mono);
+  letter-spacing: 0.08em;
+  padding: 16px 0 8px;
+  font-variant-numeric: tabular-nums;
+}
+.q-sas-host .q-sas-code {
+  font-size: 24px;
+  line-height: 28px;
+  padding: 2px 0 2px;
+}
+.q-code-big {
+  font: 500 22px / 28px var(--mono);
+  letter-spacing: 0.06em;
+}
+.q-preview {
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--line);
+  background: var(--bg-sunk);
+  font: 12px / 20px var(--mono);
+  padding: 8px 0;
+  margin-top: 10px;
+}
+
+@media (max-width: 639px) {
+  .q-pane {
+    width: 100%;
+    border-right: 0;
+  }
+  .q-pane-head {
+    height: 44px;
+    padding: 0 8px;
+  }
+  .q-snoozed {
+    min-height: 66px;
+    padding: 0 16px;
+    font-size: 16px;
+  }
+  .q-rows .q-inbox-vrow {
+    left: 0;
+    right: 0;
+  }
+  .q-fork-line {
+    margin-top: 3px;
+    font-size: 13px;
+  }
+  .q-ph-th-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
+    font-size: 14px;
+    color: var(--fg-2);
+    margin-top: 4px;
+    min-width: 0;
+  }
+  .q-ph-th-meta > .q-ph-th-host {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  /* Follows the harness on the same line, or starts the second line at the
+     left edge when it wraps, like every other phone meta line. */
+  .q-ph-th-status {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .q-ph-th-meta .q-th-state {
+    font-size: 14px;
+    padding-right: 0;
+  }
+  .q-bubble {
+    font-size: 16px;
+    line-height: 23px;
+  }
+  .q-tool {
+    height: 36px;
+    font-size: 14px;
+  }
+  .q-composer .q-comp-f {
+    margin-left: -4px;
+  }
+  .q-composer .q-model {
+    max-width: 150px;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .q-ask-f {
+    flex-wrap: wrap;
+    margin-left: 0;
+  }
+  .q-ask-f [data-slot="kbd-group"] {
+    display: none;
+  }
+  .q-ask-sub,
+  .q-ask .q-ask-h .q-faint {
+    display: none;
+  }
+}
+/* In dark the group's fill is close to a sheet's raised surface, so it keeps
+   the light theme's 1px edge to stay distinct on any surface. */
+.dark .q-ph-group {
+  background: var(--fill);
+}
+.q-ph-gh {
+  font-size: 13px;
+  color: var(--fg-2);
+  padding: 0 32px 8px;
+  font-weight: 500;
+}
+.q-ph-li + .q-ph-li::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 0;
+  height: 1px;
+  background: var(--line);
+}
+.q-ph-sheet-cmd {
+  margin: 0 16px;
+  padding: 12px;
+}
+.q-ph-sheet .q-ph-group {
+  margin-top: 16px;
+}
+.q-ph-sheet-cmd + .q-ph-group {
+  margin-block: 0;
+  flex-shrink: 0;
+}
+.q-grab {
+  width: 36px;
+  height: 5px;
+  border-radius: 4px;
+  background: var(--line-2);
+  margin: 0 auto 10px;
+}
+.q-ph-sheet.q-comp-sheet .q-grab {
+  display: none;
+}
+.q-ph-group + .q-pair-note {
+  margin: -8px 0 18px;
+}
+.q-pair-note + .q-pair-note {
+  margin-top: 6px;
+}
+.q-ac-sec > .q-ph-group {
+  margin-bottom: 0;
+}
+.q-ac-sec > .q-pair-note {
+  margin-top: 8px;
+}
+/* The server row under the sign-in block takes the list's inset hairline. */
+.q-ac-signin + .q-ph-li::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 0;
+  height: 1px;
+  background: var(--line);
+}
+.q-ph-group:has(.q-ac-input:focus-visible) {
+  box-shadow:
+    inset 0 0 0 1px var(--focus),
+    0 0 0 3px color-mix(in oklch, var(--focus) 25%, transparent);
+}
+
+/* ── Layout v2: main header view cluster, right panel, IDE ──────────────── */
+.q-th-head.bare {
+  padding-left: 12px;
+}
+.q-pm {
+  font-size: 12px;
+  white-space: nowrap;
+}
+.q-rp-note {
+  margin: 4px 16px 16px;
+  font-size: 12px;
+  color: var(--fg-3);
+  line-height: 17px;
+}
+.q-dfile {
+  border-top: 1px solid var(--line);
+}
+.q-dfile-h {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 8px 0 16px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+/* Stats and the open button sit on the changes list's columns above: its rows
+   end their stats 10px before the row's icon button. */
+.q-dfile-h > .q-pm {
+  margin-inline-end: 2px;
+}
+.q-rp .q-hunk {
+  border-top: 0;
+}
+
+@media (max-width: 639px) {
+  .q-ln .q-cx {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    min-width: 0;
+    flex: 1;
+    padding-right: 12px;
+  }
+}
+.q-ph-diff .q-hunk {
+  border-top: 0;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* Harness CLI versions and app update notice (ADR-043). */
+.q-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+/* A heading with a group of actions wraps on a phone rather than pushing the
+   last action past the screen edge (longer labels in some languages). */
+@media (max-width: 639px) {
+  .q-group-head {
+    flex-wrap: wrap;
+  }
+  .q-group-head > div {
+    flex-wrap: wrap;
+  }
+}
+/* A harness row, as T3 Code lists providers: name, version and the update
+   arrow on one line; where it stands below. */
+.q-harness-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.q-harness-adv,
+.q-harness-copy {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  justify-content: center;
+}
+.q-harness-ctl {
+  justify-content: flex-end;
+}
+.q-harness-cmd {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 2px 2px 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg-sunk);
+}
+/* Folder browser */
+.q-fb {
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--line);
+  overflow: hidden;
+}
+.q-fb-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+/* The header's git button: the one action the branch needs, and a chevron
+   for each step on its own. One raised surface with a hairline, like the PR
+   badge beside it; the two halves share it and split at a 1px rule. It is a
+   fieldset for its group semantics, so the browser's frame is reset. */
+.q-git-split {
+  display: inline-flex;
+  align-items: stretch;
+  min-width: 0;
+  height: 28px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: var(--bg-raised);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+.q-git-part {
+  height: 28px;
+  font-size: 12px;
+  background: transparent;
+  color: var(--fg);
+}
+.q-git-part.main {
+  max-width: 220px;
+  padding: 0 10px 0 8px;
+  border-radius: 6px 0 0 6px;
+}
+@media (hover: hover) {
+  .q-git-part.menu:not(:disabled):hover {
+    color: var(--fg);
+  }
+}
+.q-git-split.busy > .q-git-part.main {
+  color: var(--fg-2);
+}
+.q-git-part:disabled {
+  cursor: default;
+}
+.q-switch-sheet {
+  max-height: min(72dvh, calc(100dvh - 64px - var(--rein-keyboard, 0px)));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-bottom: max(12px, var(--safe-bottom));
+}
+/* The title row over the grouped model list, lined up with its group labels. */
+.q-switch-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 6px 4px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.q-switch-sheet .q-switch-head {
+  padding-top: 0;
+}
+.q-switch-head .q-tctrl-head {
+  margin: 0;
+}
+/* What a section's switches mean once they are off: one quiet line under
+   the last row, the same in every section. */
+.q-field-note {
+  margin: 8px 0 0;
+  max-width: 36rem;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+}
+/* A field with its label above it, as the Custom snooze dialog lays them out. */
+.q-stack-label {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-2);
+}
+.q-stack-label > .q-input {
+  width: 100%;
+}
+/* A validation message under a form, in the danger tone and nothing louder. */
+.q-field-error {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--danger);
+}
+/* Device-code sign-in: the QR a phone scans beside the code to type, its
+   actions and what the app is waiting for, all on one left edge. */
+.q-devcode {
+  display: flex;
+  align-items: flex-start;
+  gap: 24px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--line);
+}
+.q-devcode .q-qr {
+  width: auto;
+  height: auto;
+  padding: 8px;
+}
+.q-devcode-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+.q-devcode-label {
+  font-weight: 500;
+  font-size: 13px;
+  color: var(--fg-2);
+}
+.q-devcode-body > .q-code-big {
+  margin: 2px 0 4px;
+  font-size: 28px;
+  line-height: 36px;
+}
+.q-devcode-hint {
+  margin: 0 0 14px;
+  max-width: 44ch;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.q-devcode-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.q-devcode-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 12px 0 0;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+@container (max-width: 36rem) {
+  .q-devcode {
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+  }
+  .q-devcode-body {
+    align-items: center;
+  }
+  .q-devcode-actions {
+    justify-content: center;
+  }
+}
+/* Inside the phone's grouped list the group's edge closes the panel. */
+.q-ac-devcode .q-devcode {
+  border-bottom: 0;
+}
+.q-form label.q-field-block > textarea.q-input {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-top: 8px;
+  resize: vertical;
+}
+/* A phone keeps phone.css's padding and line height for its 16 px text. */
+@media (min-width: 640px) {
+  .q-form label.q-field-block > textarea.q-input {
+    padding: 6px 10px;
+    line-height: 18px;
+  }
+}
+/* Add to group: the groups to pick, then Create group. */
+.q-tg-pick {
+  display: flex;
+  flex-direction: column;
+  max-height: 240px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+.q-tg-pick-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--fg);
+  font-size: 13px;
+  text-align: left;
+}
+.q-tg-pick-nm {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.q-tg-pick-row:disabled {
+  opacity: var(--disabled-opacity);
+}
+.q-tg-create {
+  color: var(--fg-2);
+}
+@media (pointer: coarse) {
+  .q-tg-pick-row {
+    min-height: 44px;
+    font-size: 16px;
+  }
+}
+
+@layer components {
+  .stream-prose {
+    max-width: 720px;
+    color: var(--fg);
+    font-size: 14px;
+    line-height: 22px;
+    margin: 0 0 12px;
+    text-wrap: pretty;
+    overflow-wrap: anywhere;
+  }
+
+  /* Zero specificity, and before the gap rule, so the reset cannot win over
+     it: every block in a message, paragraphs included, keeps its gap from
+     the one before. Headings keep their own larger top margin below. */
+  .stream-prose :where(p) {
+    margin: 0;
+  }
+
+  .stream-prose h1,
+  .stream-prose h2,
+  .stream-prose h3 {
+    margin: 1.25rem 0 0;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: -0.01em;
+  }
+
+  .stream-prose h1 {
+    font-size: 16px;
+  }
+
+  .stream-prose h2 {
+    font-size: 14px;
+  }
+
+  .stream-prose h3 {
+    font-size: 14px;
+  }
+
+  .stream-prose ul,
+  .stream-prose ol {
+    margin: 0;
+    padding-inline-start: 1.25rem;
+  }
+
+  .stream-prose ul {
+    list-style: disc;
+  }
+
+  .stream-prose ol {
+    list-style: decimal;
+  }
+
+  .stream-prose li + li {
+    margin-top: 0.25rem;
+  }
+
+  .stream-prose a {
+    color: var(--accent-tx);
+    text-underline-offset: 3px;
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+  }
+
+  .stream-prose strong {
+    font-weight: 600;
+  }
+
+  .stream-prose blockquote {
+    margin: 0;
+    padding-inline-start: 0.75rem;
+    border-inline-start: 2px solid var(--line);
+    color: var(--fg-2);
+  }
+
+  /* Forge bodies (Dependabot, release notes) fold long sections into
+     <details>: a quiet disclosure row, the body indented under a hairline. */
+  .stream-prose details > summary {
+    width: fit-content;
+    cursor: pointer;
+    color: var(--fg-2);
+    font-weight: 500;
+    border-radius: 4px;
+  }
+
+  @media (hover: hover) {
+    .stream-prose details > summary:hover {
+      color: var(--fg);
+    }
+  }
+
+  .stream-prose details > summary:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  .stream-prose details[open] > summary {
+    margin-bottom: 8px;
+  }
+
+  /* The body sits under the summary's text, past its disclosure marker. */
+  .stream-prose details > :not(summary) {
+    margin-left: 16px;
+  }
+
+  .stream-prose details > :not(summary) + :not(summary) {
+    margin-top: 8px;
+  }
+
+  .stream-prose blockquote > * + * {
+    margin-top: 8px;
+  }
+
+  .stream-prose blockquote > :first-child {
+    margin-top: 0;
+  }
+
+  .stream-prose img {
+    display: inline-block;
+    max-width: 100%;
+  }
+
+  /* A remote image the app does not fetch: its alt text, marked as an image. */
+  .stream-prose .md-img-alt {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .stream-prose .md-img-alt::before {
+    content: "";
+    width: 12px;
+    height: 12px;
+    flex: none;
+    background: currentColor;
+    opacity: 0.7;
+    mask:
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='18' height='18' x='3' y='3' rx='2'/%3E%3Ccircle cx='9' cy='9' r='2'/%3E%3Cpath d='m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21'/%3E%3C/svg%3E")
+      center / contain no-repeat;
+  }
+
+  .stream-prose hr {
+    margin: 1rem 0;
+    border: 0;
+    border-top: 1px solid var(--line);
+  }
+
+  /* A wide table scrolls sideways in place. Its cells keep whole words (the
+     prose's own rule would break them letter by letter), and text without
+     spaces, such as Chinese, still gets a few characters a line. */
+  .stream-prose .md-table {
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+  }
+
+  .stream-prose .md-table:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  .stream-prose table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.8125rem;
+  }
+
+  .stream-prose th,
+  .stream-prose td {
+    min-width: 8ch;
+    overflow-wrap: break-word;
+    border: 1px solid var(--line);
+    padding: 6px 10px;
+    vertical-align: top;
+    text-align: start;
+  }
+
+  .stream-prose th {
+    background: var(--bg-side);
+    font-weight: 600;
+  }
+
+  /* An image an agent showed by path (ADR-128): the daemon's 256 px preview
+     in a fixed 4:3 frame, so loading never moves the text around it. The
+     frame is the one hairline; the picture is letterboxed, never cropped. */
+  .stream-prose .md-img-frame {
+    position: relative;
+    display: inline-block;
+    vertical-align: top;
+    width: min(100%, 256px);
+    aspect-ratio: 4 / 3;
+    margin: 4px 8px 4px 0;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--bg-sunk);
+  }
+
+  .stream-prose button.md-img-frame {
+    cursor: zoom-in;
+    transition: border-color var(--duration-micro) var(--ease-enter);
+  }
+
+  @media (hover: hover) {
+    .stream-prose button.md-img-frame:hover {
+      border-color: var(--line-2);
+    }
+  }
+
+  .stream-prose .md-img-frame:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  .stream-prose .md-img-frame img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+
+  .stream-prose .md-img-skel {
+    position: absolute;
+    inset: 0;
+  }
+
+  /* Nothing to show: the file's name and why, at the weight of metadata. */
+  .stream-prose .md-img-missing {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    color: var(--fg-2);
+  }
+
+  .stream-prose .md-img-missing > svg {
+    width: 14px;
+    height: 14px;
+    flex: none;
+    color: var(--fg-3);
+  }
+
+  .stream-prose .md-img-missing-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+
+  .stream-prose .md-img-missing-why {
+    color: var(--fg-3);
+  }
+
+  .stream-prose .md-img-missing-why::before {
+    content: "·";
+    margin-right: 6px;
+  }
+
+  /* A file the agent cites: a link in the sentence, led by a file glyph.
+     A raw path reads as the file's name and line, in mono like any path. */
+  .stream-prose .md-file-ref {
+    color: var(--accent-tx);
+    cursor: pointer;
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+    text-decoration-color: color-mix(in oklch, var(--accent-tx) 45%, transparent);
+    border-radius: 3px;
+    transition: text-decoration-color var(--duration-micro) var(--ease-enter);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  @media (hover: hover) {
+    .stream-prose .md-file-ref:hover {
+      text-decoration-color: currentColor;
+    }
+  }
+
+  .stream-prose .md-file-ref:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  /* A path in inline code stays code; a faint rule says that it opens. */
+  .stream-prose .md-file-ref[data-code] {
+    color: inherit;
+    text-decoration-color: var(--fg-3);
+  }
+
+  /* Outside the workspace it only copies its path: no accent, a dotted rule. */
+  .stream-prose .md-file-ref[data-outside] {
+    color: var(--fg);
+    text-decoration-style: dotted;
+    text-decoration-color: var(--fg-3);
+  }
+
+  .stream-prose .md-file-ref > svg {
+    display: inline;
+    width: 0.86em;
+    height: 0.86em;
+    margin-right: 0.25em;
+    vertical-align: -0.08em;
+    opacity: 0.8;
+  }
+
+  .stream-prose .md-file-ref-path {
+    font-family: var(--mono);
+    font-size: 0.9em;
+  }
+
+  .stream-prose :not(pre) > code {
+    font-family: var(--mono);
+    font-size: 0.9em;
+    background: var(--fill);
+    border-radius: 4px;
+    padding: 1px 5px;
+  }
+
+  .stream-prose pre {
+    margin: 0;
+    overflow-x: auto;
+    /* A sideways swipe at the end of the code is not the browser's Back. */
+    overscroll-behavior-x: contain;
+  }
+
+  .stream-prose pre code {
+    display: block;
+    min-width: max-content;
+    padding: 0.75rem;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.6;
+  }
+
+  /* Preserve the paragraph rhythm around lists, quotes and code as well. */
+  .stream-prose > :where(* + *):not(h1, h2, h3, hr) {
+    margin-top: 12px;
+  }
+
+  .shiki,
+  .shiki span {
+    background: transparent !important;
+  }
+
+  .shiki {
+    color: var(--fg);
+  }
+}
+
+/* The phone pass: phone.css for the parts above. */
+
+@media (max-width: 639px) {
+  .q-pr-meta-flow > .q-badge {
+    display: inline-flex;
+    height: 18px;
+    vertical-align: 1px;
+  }
+  .q-pr-meta-flow > .mono {
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 639px) {
+  /* A stat wraps inside its third instead of running into the next one. */
+  .q-ph .q-tbl td[data-label] .q-health {
+    white-space: normal;
+  }
+  .q-ph .q-tbl td[data-label] .q-health > .q-dot {
+    align-self: auto;
+    flex: none;
+    translate: 0 -1px;
+  }
+}
+
+@media (max-width: 639px) {
+  /* Keep the harness switcher at the same 14 px scale as its host and status
+     siblings in the phone thread header. */
+  .q-ph-th-meta .q-harness-switch {
+    font-size: 14px;
+  }
+}
+
+@media (max-width: 639px) {
+  .q-draft-ph-dock .q-model {
+    height: 36px;
+    padding: 0 10px;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 400;
+  }
+  .q-ph-hero-row .q-model,
+  .q-ph-hero-chip {
+    height: 44px;
+    max-width: 220px;
+    padding: 0 10px;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 400;
+    color: var(--fg-2);
+  }
+  .q-draft-ph-dock .q-draft-strip .q-model {
+    height: 44px;
+  }
+  .q-draft-comp .q-comp-f {
+    flex-wrap: nowrap;
+    padding: 0 8px 8px;
+  }
+}
+
+@media (max-width: 639px) {
+  /* A "Delegated …" line in the timeline: the title keeps the first line and
+     the status, model and time go under it, so the title is not cut to a
+     word while the meta takes the row. */
+  .q-sub-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    column-gap: 10px;
+    row-gap: 2px;
+    height: auto;
+    min-height: 32px;
+    padding: 6px 10px;
+  }
+  .q-sub-row > :first-child {
+    grid-row: 1 / 3;
+  }
+  .q-sub-row > .t {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .q-sub-row > .q-sub-row-meta {
+    grid-column: 2;
+    grid-row: 2;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .q-sub-row > .q-btn {
+    grid-column: 3;
+    grid-row: 1 / 3;
+  }
+}
+
+@media (max-width: 639px) {
+  .q-ph-tools .q-model {
+    height: 44px;
+    min-width: 44px;
+    justify-content: center;
+    gap: 4px;
+    padding: 0 8px;
+    border-radius: 22px;
+    font-size: 14px;
+  }
+  .q-ph-tools .q-model > svg:first-of-type {
+    width: 16px;
+    height: 16px;
+  }
+  /* In the one row the model is a 44 px target like its neighbours (T3's is
+     a bare circle): its logo and a small chevron, so the text keeps 40% of
+     the row at 320 px. */
+  .q-ph-pill:not([data-expanded]) .q-ph-tools .q-model {
+    width: 44px;
+    padding-inline: 0;
+    gap: 2px;
+  }
+  .q-ph-pill:not([data-expanded]) .q-ph-tools .q-model > .lucide-chevron-down {
+    width: 10px;
+    height: 10px;
+  }
+}

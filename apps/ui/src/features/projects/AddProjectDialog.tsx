@@ -1,3 +1,4 @@
+import "@/styles/viewParts.css";
 import "@/styles/projectDialogs.css";
 
 import { Radio, RadioGroup } from "@ui-sdk/react/radio";

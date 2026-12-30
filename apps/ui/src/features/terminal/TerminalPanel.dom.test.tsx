@@ -4,6 +4,7 @@ import { useEffect } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ProjectActionRun, TerminalInfo, TerminalShell } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
 
 type ViewProps = {
@@ -128,6 +129,8 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts";
 import { resetTerminalAttachesForTests, showTerminal } from "./attachQueue";
 import { TerminalPanel } from "./TerminalPanel";
+
+await ensureNamespaces(["thread"]);
 
 /** The app's global shortcut handler, as the shell mounts it. */
 function Shortcuts() {

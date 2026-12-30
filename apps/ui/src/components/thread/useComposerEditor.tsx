@@ -57,7 +57,6 @@ import {
   REFERENCE_THREAD_EVENT,
   type ReferenceThreadDetail,
   removeReference,
-  threadIdFromLink,
 } from "@/lib/composerReferences";
 import {
   type ComposerRow,
@@ -73,6 +72,7 @@ import { useActiveLocale } from "@/lib/i18n";
 import { chordFromEvent, isAltGraph, isApplePlatform, matchCommand } from "@/lib/keybindings";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { KEYBOARD_CHANGE_EVENT } from "@/lib/platform/keyboardInset";
+import { threadIdFromLink } from "@/lib/referenceText";
 import { isImeKey, isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
 import { getState, useApp } from "@/lib/store/appStore";
 import { ComposerMenu } from "./ComposerMenu";

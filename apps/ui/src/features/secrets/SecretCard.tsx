@@ -4,7 +4,7 @@ import "@/styles/secrets.css";
 import { ExternalLinkIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, LockIcon } from "lucide-react";
 import { type FormEvent, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { HeldButton } from "@/components/ui/tooltip";
+import { HeldButton } from "@/components/ui/tips";
 import type { SecretRequestField } from "@/gen";
 import { errorWords, ReinRequestError } from "@/lib/client/errors";
 import { absoluteTime } from "@/lib/format";

@@ -64,12 +64,12 @@ export async function runSetup(
   changed();
   try {
     noteWorktreeStatus(threadId, await git.setUpWorktree(threadId));
-    pushToast({ variant: "success", title: i18n.t("thread:worktreeSetup.done") });
+    pushToast({ variant: "success", title: i18n.t("threadShell:worktreeSetup.done") });
   } catch (cause) {
     const { message, hint } = toProtoError(cause);
     pushToast({
       variant: "error",
-      title: i18n.t("thread:worktreeSetup.failed"),
+      title: i18n.t("threadShell:worktreeSetup.failed"),
       description: joinSentences([message, hint]),
     });
   } finally {

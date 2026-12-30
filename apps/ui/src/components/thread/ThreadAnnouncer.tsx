@@ -11,7 +11,7 @@ import { type News, TurnNews } from "./turnNews";
 /** Most of a reply that is read out by itself; the whole of it is in the thread. */
 const SPOKEN_CHARS = 1_000;
 
-function words(news: News, t: TFunction<"thread">): string {
+function words(news: News, t: TFunction<["thread", "threadShell"]>): string {
   switch (news.kind) {
     case "message": {
       const text = speakableText(news.text);
@@ -20,7 +20,7 @@ function words(news: News, t: TFunction<"thread">): string {
     case "step":
       return t("announce.step", { tool: toolLabel(news.tool) });
     case "approval":
-      return t("approval.label");
+      return t("threadShell:approval.label");
     case "ended":
       if (news.status === "failed" || news.status === "interrupted") {
         return t(`turn.${news.status}`);
@@ -36,7 +36,7 @@ function words(news: News, t: TFunction<"thread">): string {
  * stream.
  */
 export function ThreadAnnouncer({ turns }: { turns: readonly StreamTurn[] }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const [told] = useState(() => new TurnNews(turns));
   const [said, setSaid] = useState<{ key: number; text: string }[]>([]);
   useEffect(() => {

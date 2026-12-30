@@ -17,7 +17,7 @@ import {
   GitDefaultBranchConfirmDialog,
 } from "@/components/shell/lazyDialogs";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
-import { CollapsedLabelTip } from "@/components/ui/tooltip";
+import { CollapsedLabelTip } from "@/components/ui/tips";
 import { ForgeApi, forgeLabel } from "@/features/forge/store";
 import { notifyThreadLinks } from "@/features/forge/threadLinks";
 import { useMissingWorktree } from "@/features/worktrees/missingWorktree";

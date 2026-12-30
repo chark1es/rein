@@ -18,7 +18,6 @@ import type {
   ResponseBody,
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
-
 import { sendMemoryRequest, sendMemoryTo } from "./store";
 
 async function text(

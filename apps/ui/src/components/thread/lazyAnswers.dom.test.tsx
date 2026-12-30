@@ -7,10 +7,13 @@ vi.mock("./ApprovalAnswer", () => {
   throw new TypeError("Failed to fetch dynamically imported module");
 });
 
+import { ensureNamespaces } from "@/lib/i18n";
 import type { ApprovalItem } from "@/lib/store/projection";
 
 import { PlanBody, QuestionFields } from "./lazyAnswers";
 import type { QuestionDraft } from "./questionDraft";
+
+await ensureNamespaces(["thread"]);
 
 beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => {});

@@ -43,7 +43,7 @@ vi.mock("@tanstack/react-virtual", () => ({
 
 import { ThreadStream } from "./ThreadStream";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 const usage: Usage = {
   input_tokens: 0,

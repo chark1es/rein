@@ -14,7 +14,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 
 import { forkThread } from "@/lib/store/appStore";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 const summary: ThreadSummary = {
   thread_id: "thread_1",

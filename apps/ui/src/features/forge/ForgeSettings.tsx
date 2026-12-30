@@ -29,7 +29,8 @@ import type {
   ThreadSummary,
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
-import { formatList, formatRelativeTime, i18n } from "@/lib/i18n";
+import { formatList, i18n } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { getClient, getState, pushToast, sliceFor, useApp } from "@/lib/store/appStore";
 
 const NO_THREADS: Record<string, ThreadSummary> = {};

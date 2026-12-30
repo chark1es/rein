@@ -49,7 +49,7 @@ vi.mock("@/features/attachments/use-blob", () => ({
 import { Markdown } from "./Markdown";
 import { MessageThreadContext } from "./MessageMedia";
 
-await ensureNamespaces(["ide"]);
+await ensureNamespaces(["ide", "thread"]);
 
 beforeAll(installPopupStubs);
 

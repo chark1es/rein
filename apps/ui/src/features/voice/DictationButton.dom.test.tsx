@@ -22,7 +22,7 @@ import { DICTATE_EVENT, DictationButton } from "./DictationButton";
 import { resetHostDictationForTests } from "./dictationStore";
 import { resetDictationPreferenceForTests, setDictationPreference } from "./engine";
 
-await ensureNamespaces(["composer"]);
+await ensureNamespaces(["composer", "thread"]);
 
 type Handler = ((event: never) => void) | null;
 

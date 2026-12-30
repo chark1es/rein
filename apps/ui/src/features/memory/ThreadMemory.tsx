@@ -11,16 +11,10 @@ import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatNumber } from "@/lib/i18n";
 import { pushToast } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
+import { markNotRelevant, setThreadMemoryDisabled } from "./changes";
 import { reasonLabel } from "./labels";
 import { openMemory } from "./routes";
-import {
-  loadThreadMemory,
-  markNotRelevant,
-  setThreadMemoryDisabled,
-  useMemory,
-  useMemoryCanWrite,
-  useMemoryOn,
-} from "./store";
+import { loadThreadMemory, useMemory, useMemoryCanWrite, useMemoryOn } from "./store";
 
 /**
  * The thread's quiet memory indicator under the composer: how many memories

@@ -1,7 +1,10 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { ensureNamespaces, i18n, localePreference, setLocalePreference } from "@/lib/i18n";
-import { harnessUpdateWait, localizeThreadError } from "./threadErrors";
+import { harnessUpdateWait } from "./threadErrors";
+import { localizeThreadError } from "./threadErrorText";
+
+await ensureNamespaces(["thread"]);
 
 const t = i18n.getFixedT("en", "thread");
 

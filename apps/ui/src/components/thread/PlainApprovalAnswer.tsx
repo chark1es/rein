@@ -30,7 +30,7 @@ export function PlainApprovalAnswer({
   retry: () => void;
   onDone: () => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const place = useApprovalPlaceText(thread, approval, thread.thread_id);
   const asker = useApprovalAskerLine(thread.thread_id, approval);
   const unreachable = useApprovalUnreachable(thread.thread_id, approval);

@@ -1,18 +1,14 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-
+import { formatClock, formatClockUnit, formatDuration, formatRelativeTime } from "./durations";
 import {
   activeLocale,
   englishResources,
   ensureNamespaces,
   formatAge,
-  formatClock,
-  formatClockUnit,
   formatDateTime,
-  formatDuration,
   formatNumber,
-  formatRelativeTime,
   i18n,
   localePreference,
   matchLocale,

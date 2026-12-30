@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { TruncatedText } from "@/components/ui/tooltip";
+import { TruncatedText } from "@/components/ui/tips";
 import type { SkillSummary } from "@/gen";
 import { formatList } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";

@@ -232,8 +232,9 @@ otherwise load it lazily (see below).
     Attachment downloads and dictation register their own sign-out cleanup when first loaded.
     The phone push watcher starts after paint, while sign-out can turn off alerts immediately.
   - Screen-specific CSS loads with its owning views. The shell and loading skeletons keep their
-    styles in the startup sheets.
-  - Translations: only the four startup English namespaces (`common`, `shell`, `sidebar`, `thread`)
+    styles in the startup sheets. What several screens share is in `styles/viewParts.css`,
+    `conversation.css`, `panels.css`, `pages.css` and `connect.css` (ADR-320).
+  - Translations: only the four startup English namespaces (`common`, `shell`, `sidebar`, `threadShell`)
     ship in the startup bundle; all other namespaces load in parallel with the lazy pane or dialog
     that uses them (`ensureNamespaces` in `lib/i18n/index.ts`), and non-English locales fetch only
     the active namespaces.
@@ -317,7 +318,10 @@ first paint stays fast across desktop, phone and `/app/`:
 3. **Keep tiny helpers out of heavy modules.** Never import a 10-line helper from a large page or
    feature file (for example, `gitBadge` from `useIdeSession.ts`, `openMemory` from `MemoryPage.tsx`,
    or `previewPathFromLink` from `htmlPreview.ts`): static imports pull the whole file and its
-   dependencies back into startup. Put shared routes and predicates in small leaf modules.
+   dependencies back into startup. Put shared routes and predicates in small leaf modules. It holds the
+   other way round too: startup loads a module whole, so what only a later screen calls goes in a file
+   beside it (`lib/snoozeChoices.ts` beside `lib/snooze.ts`, `features/memory/changes.ts` beside
+   `store.ts`). What sends, answers, signs out or removes stays where startup has it.
 4. **Never import heavy parsers, editors, viewers or mock fixtures statically on the startup path.**
    Vite emits every chunk's module IDs and static imports into `dist/.vite/bundle-modules.json`, and
    `bun run --cwd apps/ui bundle:check` walks the static startup graph against `forbiddenInStartup`
@@ -325,7 +329,7 @@ first paint stays fast across desktop, phone and `/app/`:
    `qrcode-generator`, `@tanstack/react-virtual`, `@ui-sdk/core/tree`, `ImageAnnotator` and
    `lib/client/mock.ts`), and rejects every locale catalogue other than the four startup English
    files, even one imported without a `t()` call. The startup budget sits at **524 KB gzip**.
-5. **Keep startup i18n limited to `STARTUP_NAMESPACES`** (`common`, `shell`, `sidebar`, `thread`).
+5. **Keep startup i18n limited to `STARTUP_NAMESPACES`** (`common`, `shell`, `sidebar`, `threadShell`).
    `bundle:check` fails if any `src/` module in the static startup graph reads a lazy namespace:
    `i18n.t("<ns>:…")`, `t("key", { ns: "<ns>" })`, `getFixedT(lng, "<ns>")` or
    `useTranslation("<ns>")`. Put boot/shell/error copy in a startup namespace, or use
@@ -349,7 +353,15 @@ first paint stays fast across desktop, phone and `/app/`:
    saves data. The lazy modal wrappers keep the element that opened them for the
    modal's whole life and return focus to it after every close, through the pending frame, an error
    frame, Retry and the real dialog.
-8. **Defer post-paint background watchers.** Subscriptions that only react to daemon/relay events
+8. **Put a rule where the first frame needs it, or with its screen.** `quiet.css` and `phone.css` load
+   before the app draws, so a rule goes there only when a module of the static startup graph uses its
+   classes, skeletons included. Otherwise it goes in the sheet of its feature, or in one of the five
+   shared ones above, which each lazy screen, dialog or panel imports itself: `import()` waits for the
+   sheet, so nothing shows unstyled. `styles/screenSheets.test.ts` fails when a screen uses such a rule
+   and does not load it. A sheet that loads later wins a tie, and two of them load in no fixed order. So
+   a rule that must lose to one in `quiet.css` with the same specificity stays there, and two rules that
+   tie on one element share a file.
+9. **Defer post-paint background watchers.** Subscriptions that only react to daemon/relay events
    after `startConnection()` belong in `apps/ui/src/bootWatchers.ts`, not statically in `App.tsx`.
    Keep handshake-sensitive listeners (such as local-daemon identity seeding) eager or seeded from
    `currentConnectionReady()`.

@@ -82,13 +82,15 @@ export function clipLabel(text: string, max: number = WAIT_LABEL_MAX): string {
 export function waitLabel(wait: ThreadWait, now: number = Date.now()): string {
   switch (wait.kind) {
     case "pull_request":
-      return i18n.t("thread:wait.pullRequest", { number: wait.number });
+      return i18n.t("threadShell:wait.pullRequest", { number: wait.number });
     case "subagents":
-      return i18n.t("thread:wait.subagents", { count: wait.count });
+      return i18n.t("threadShell:wait.subagents", { count: wait.count });
     case "task":
-      return wait.label?.trim() ? clipLabel(wait.label) : i18n.t(`thread:wait.task.${wait.task}`);
+      return wait.label?.trim()
+        ? clipLabel(wait.label)
+        : i18n.t(`threadShell:wait.task.${wait.task}`);
     case "wakeup":
-      return i18n.t("thread:wait.wakeup", {
+      return i18n.t("threadShell:wait.wakeup", {
         time: sameDay(wait.at, now) ? absoluteTime(wait.at) : absoluteDateTime(wait.at),
       });
   }
@@ -104,7 +106,7 @@ export function waitsPhrase(waits: ThreadWait[], now: number = Date.now()): stri
   const label = waitLabel(first, now);
   return rest.length === 0
     ? label
-    : i18n.t("thread:wait.more", { what: label, count: rest.length });
+    : i18n.t("threadShell:wait.more", { what: label, count: rest.length });
 }
 
 /** Every wait, for a tooltip or an accessible label. */

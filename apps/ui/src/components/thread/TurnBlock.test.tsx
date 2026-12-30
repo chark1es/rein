@@ -6,7 +6,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 import { createThreadLog, foldEvent, type StreamTurn, type TurnItem } from "@/lib/store/projection";
 import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 const usage: Usage = {
   input_tokens: 0,

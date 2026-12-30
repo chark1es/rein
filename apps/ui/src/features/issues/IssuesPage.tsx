@@ -1,3 +1,5 @@
+import "@/styles/viewParts.css";
+
 import { toProtoError } from "@/lib/client/errors";
 import "./issues.css";
 import {

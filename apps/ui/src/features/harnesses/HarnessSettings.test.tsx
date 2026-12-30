@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 
-import { readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ensureNamespaces } from "@/lib/i18n";
 import { openComputers, renderOpen } from "@/test/computers";
+import { quietCss } from "@/test/sheets";
 
 /** The app's front connection: `focus` is `local` or `machine:<id>`. */
 const app = vi.hoisted(() => ({
@@ -272,9 +272,12 @@ describe("ACP agent form layout", () => {
 
     // The phone breakpoint stacks the three controls and gives each a
     // comfortable 44 px target; a single row would squeeze them.
-    const css = readFileSync("src/styles/quiet.css", "utf8");
+    const css = quietCss();
     expect(css).toMatch(
-      /@media \(max-width: 639px\) \{[\s\S]*?\.q-acp-row \{[\s\S]*?flex-direction: column;[\s\S]*?\.q-acp-row \.q-input,[\s\S]*?\.q-acp-row \.q-btn \{[\s\S]*?min-height: 44px;/,
+      /@media \(max-width: 639px\) \{\s*\.q-acp-row \{\s*flex-direction: column;/,
+    );
+    expect(css).toMatch(
+      /@media \(max-width: 639px\) \{[^@]*\.q-acp-row \.q-input,\s*\.q-acp-row \.q-btn \{\s*min-height: 44px;/,
     );
     expect(css).toContain(".q-acp-row .q-acp-name");
     expect(css).toContain(".q-acp-row .q-acp-value");
