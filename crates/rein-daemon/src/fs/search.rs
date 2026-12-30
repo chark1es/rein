@@ -145,29 +145,63 @@ impl Matcher for LineMatcher {
     }
 }
 
-// An escaped backslash followed by r is literal text, not a request
-// to include the carriage return in the line.
-fn names_carriage_return(pattern: &str) -> bool {
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\r' => return true,
-            '\\' => match chars.next() {
-                Some('r') => return true,
-                Some('x')
-                    if chars.as_str().starts_with("0d") || chars.as_str().starts_with("0D") =>
-                {
-                    return true;
+// The matcher accepts hex escapes directly. Translate the control-letter
+// spelling only in regexes, skipping escaped backslashes in every case.
+fn cr_pattern(pattern: &str) -> (std::borrow::Cow<'_, str>, bool) {
+    let mut explicit = false;
+    let mut rewritten = String::new();
+    let mut start = 0;
+    let mut chars = pattern.char_indices();
+    while let Some((at, c)) = chars.next() {
+        if c == '\r' {
+            explicit = true;
+        } else if c == '\\' {
+            let Some((_, escape)) = chars.next() else {
+                break;
+            };
+            let rest = chars.as_str();
+            match escape {
+                'r' => explicit = true,
+                'c' if rest.starts_with('M') => {
+                    explicit = true;
+                    rewritten.push_str(&pattern[start..at]);
+                    rewritten.push_str(r"\r");
+                    let _ = chars.next();
+                    start = at + 3;
+                }
+                'x' | 'u' | 'U' => {
+                    let width = match escape {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 8,
+                    };
+                    explicit |= match rest.strip_prefix('{') {
+                        Some(braced) => braced
+                            .trim_start_matches('0')
+                            .get(..2)
+                            .is_some_and(|end| end.eq_ignore_ascii_case("d}")),
+                        None => rest.get(..width).is_some_and(|digits| {
+                            digits.trim_start_matches('0').eq_ignore_ascii_case("d")
+                        }),
+                    };
                 }
                 _ => {}
-            },
-            _ => {}
+            }
         }
     }
-    false
+    if start == 0 {
+        return (pattern.into(), explicit);
+    }
+    rewritten.push_str(&pattern[start..]);
+    (rewritten.into(), explicit)
 }
 
 fn matcher(options: &SearchOptions) -> Result<LineMatcher, FsError> {
+    let (pattern, explicit_cr) = if options.regex {
+        cr_pattern(&options.query)
+    } else {
+        (options.query.as_str().into(), false)
+    };
     RegexMatcherBuilder::new()
         .case_insensitive(!options.case_sensitive)
         .fixed_strings(!options.regex)
@@ -175,11 +209,11 @@ fn matcher(options: &SearchOptions) -> Result<LineMatcher, FsError> {
         // own would refuse a portable pattern such as foo\r?$.
         .crlf(options.regex)
         .line_terminator(None)
-        .build(&options.query)
+        .build(&pattern)
         .map(|inner| LineMatcher {
             inner,
             regex: options.regex,
-            explicit_cr: options.regex && names_carriage_return(&options.query),
+            explicit_cr,
         })
         .map_err(|error| FsError::Invalid(format!("invalid search pattern: {error}")))
 }
@@ -580,11 +614,22 @@ mod tests {
             assert_eq!(hit.column, 3);
             assert!(hit.preview.ends_with("1;"));
         }
-        for query in [r"1;\r$", r"1;\x0d$", r"1;\x0D$", "1;\r$"] {
+        for query in [
+            r"1;\r$",
+            r"1;\x0d$",
+            r"1;\x0D$",
+            r"1;\u000D$",
+            r"1;\U0000000d$",
+            r"1;\u{D}$",
+            r"1;\x{0d}$",
+            r"1;\cM$",
+            "1;\r$",
+        ] {
             assert_eq!(find(query), &hits[..1], "{query:?}");
         }
         assert!(find(r"\s$").is_empty());
-        assert!(find(r"\\r|\s$").is_empty());
+        assert!(find(r"\\r|\\cM|\\u000D|\s$").is_empty());
+        assert_eq!(cr_pattern(r"\\cM\cM\cM").0, r"\\cM\r\r");
         assert!(find("1;.$").is_empty());
         // Without an anchor the whole buffer is searched at once.
         assert!(find("1;.").is_empty());
