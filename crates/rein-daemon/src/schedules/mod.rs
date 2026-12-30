@@ -202,6 +202,10 @@ pub enum WebhookOutcome {
     /// Another delivery for this task is starting; this one was recorded as a
     /// skip.
     Skipped,
+    /// The task is waiting for recovery, and this delivery was skipped.
+    Held,
+    /// The daemon could not save this delivery for launch.
+    Unavailable,
     /// No enabled webhook task owns this path (or it was rotated away).
     NotFound,
     /// The task is over its per-minute delivery limit.
@@ -820,6 +824,9 @@ impl ScheduleService {
             Err(AdmissionError::Held) => Err(ScheduleServiceError::Conflict(
                 "This task is waiting for its launch receipt or previous thread to be verified. Check the daemon log.".into(),
             )),
+            Err(AdmissionError::Storage) => Err(ScheduleServiceError::Internal(
+                "Rein could not save this launch. Check available disk space and try again.".into(),
+            )),
             Err(AdmissionError::Pending) => Err(ScheduleServiceError::Conflict(
                 "The daemon is still saving the previous run. Try again in a moment.".into(),
             )),
@@ -950,7 +957,7 @@ impl ScheduleService {
                 {
                     tracing::warn!(%task_id, %error, "could not save a skipped webhook");
                 }
-                return WebhookOutcome::Skipped;
+                return WebhookOutcome::Held;
             }
             result.map(|(task, reservation)| (task, reservation, prompt))
         };
@@ -964,6 +971,7 @@ impl ScheduleService {
             // The previous run is still waiting for its journal write. Do not
             // queue another delivery behind it.
             Err(AdmissionError::Pending) => return WebhookOutcome::Skipped,
+            Err(AdmissionError::Storage) => return WebhookOutcome::Unavailable,
             Err(_) => return WebhookOutcome::NotFound,
         };
         let service = self.clone();
@@ -1745,7 +1753,7 @@ impl ScheduleService {
             if matches!(trigger, Trigger::Scheduled) {
                 self.defer_admission(task_id);
             }
-            return Err(AdmissionError::Pending);
+            return Err(AdmissionError::Storage);
         }
         lock(&self.inner.admission_retry).remove(task_id);
         if once_spent.is_some() {
@@ -2947,10 +2955,10 @@ enum AdmissionError {
     Held,
     NotDue,
     StaleSlot,
-    /// The task's previous write has not landed yet: a run waiting for its own
-    /// retry, or a once marker that could not be made durable. Nothing new is
-    /// dispatched behind it.
+    /// The previous run is waiting for its history write.
     Pending,
+    /// This launch could not be saved.
+    Storage,
     /// The schedule cannot name the slot after this one, so the run is not
     /// dispatched and the task is disarmed with a visible reason.
     Uncomputable(String),

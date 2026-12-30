@@ -1141,6 +1141,23 @@ fn event(secret: &str, action: &str) -> WebhookRequest {
 }
 
 #[tokio::test]
+async fn an_unsaved_webhook_launch_is_retryable() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let (task, secret) = opened_only(&f).await;
+    f.service.fail_next_upsert();
+    assert_eq!(
+        deliver(&f.service, &secret, event(&secret, "opened")).await,
+        WebhookOutcome::Unavailable
+    );
+    assert!(f.service.runs(&task.task_id).await.unwrap().is_empty());
+    assert_eq!(
+        deliver(&f.service, &secret, event(&secret, "opened")).await,
+        WebhookOutcome::Accepted
+    );
+    wait_runs(&f.service, &task.task_id, 1).await;
+}
+
+#[tokio::test]
 async fn an_interrupted_launch_announces_its_hold_and_records_a_skipped_webhook() {
     let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
     let (task, secret) = opened_only(&f).await;
@@ -1162,7 +1179,7 @@ async fn an_interrupted_launch_announces_its_hold_and_records_a_skipped_webhook(
     assert!(f.service.runs(&task.task_id).await.unwrap().is_empty());
     assert_eq!(
         deliver(&f.service, &secret, event(&secret, "opened")).await,
-        WebhookOutcome::Skipped
+        WebhookOutcome::Held
     );
     let history = f.service.runs(&task.task_id).await.unwrap();
     assert_eq!(history.len(), 1);
