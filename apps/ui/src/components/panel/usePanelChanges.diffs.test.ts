@@ -580,29 +580,32 @@ it("asks for four diffs at once over two comparisons as well", async () => {
   expect(diffRequests()).toEqual([...paths.slice(0, 4), ...paths]);
 });
 
-it("asks once more for a file that was too large only for a moment", async () => {
-  mock.named = true;
-  mock.large = "b.ts";
-  const { result } = await shown();
-  const list = async (count: number) => {
-    act(() => {
-      for (const listener of mock.ready) listener();
-    });
-    await waitFor(() => expect(listRequests()).toBe(count));
-    await settle();
-  };
-  await list(1);
-  expect(diffRequests()).toEqual(["b.ts"]);
-  // Asked twice for this version, it is not asked with every list from then on.
-  await list(2);
-  expect(diffRequests()).toEqual(["b.ts"]);
-  mock.etags["b.ts"] = "2";
-  await list(3);
-  mock.large = null;
-  await list(4);
-  expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 2\n");
-  expect(result.current.planRevert("b.ts")?.files[0]?.after_etag).toBe("2");
-});
+it.each([true, false])(
+  "asks once more for a file that was too large only for a moment (versions named: %s)",
+  async (named) => {
+    mock.named = named;
+    mock.large = "b.ts";
+    const { result } = await shown();
+    const list = async (count: number) => {
+      act(() => {
+        for (const listener of mock.ready) listener();
+      });
+      await waitFor(() => expect(listRequests()).toBe(count));
+      await settle();
+    };
+    await list(1);
+    expect(diffRequests()).toEqual(["b.ts"]);
+    // Asked twice for this version, it is not asked with every list from then on.
+    await list(2);
+    expect(diffRequests()).toEqual(["b.ts"]);
+    mock.etags["b.ts"] = "2";
+    await list(3);
+    mock.large = null;
+    await list(4);
+    expect(result.current.diffs["b.ts"]?.after).toBe("b.ts at 2\n");
+    expect(result.current.planRevert("b.ts")?.files[0]?.after_etag).toBe("2");
+  },
+);
 
 it("reads the files that neared the view last before those that wait since longer", async () => {
   const paths = ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts"];

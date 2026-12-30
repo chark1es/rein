@@ -525,15 +525,16 @@ export function usePanelChanges(
       if (diff && file) {
         const since = began.get(path) ?? "";
         const seen = JSON.stringify([path, file.after_etag, diff.after_etag]);
-        // Of a file too large to show the daemon names no version. The next list asks
+        // Of a file too large to show no daemon names the version. The next list asks
         // once more, as it can have grown only for a moment; then that is the answer.
-        const proven =
-          etags &&
-          (diff.too_large ? chased.has(seen) : showsListed(diff, file, { etags, asked: true }));
+        const proven = diff.too_large
+          ? chased.has(seen)
+          : etags && showsListed(diff, file, { etags, asked: true });
         const passing = etags ? !proven : isRunning(since) || since !== now.current.work;
         const key = keyOf(file);
         if (key) rememberTurnDiff(key, diff, passing || diff.too_large);
-        if (proven || !etags) done.set(path, { version: version(file), passing, proven });
+        if (proven || !(etags || diff.too_large))
+          done.set(path, { version: version(file), passing, proven });
         else {
           // It moved after its list, which is behind now: both are read again. What
           // was read before is not on screen any more, so it counts no longer.
