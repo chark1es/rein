@@ -190,33 +190,46 @@ describe("announcing a request", () => {
   const line = () => document.querySelector("[data-mcp-approval-live]") as HTMLElement;
   const later = () => act(() => vi.advanceTimersByTime(150));
 
-  it("says each one as it arrives, in a line that was there before it", () => {
+  const resolve = (id: string) =>
+    act(() =>
+      applyMcpEvent({ type: "mcp_share_approval_resolved", approval_id: id, decision: "deny" }),
+    );
+
+  it("says a request as its card appears, in a line that was there before it", () => {
     render(<McpApprovalAnnouncer />);
     const live = line();
     expect(live.getAttribute("aria-live")).toBe("polite");
     expect(live.textContent).toBe("");
-    arrive(request("one", "read_file"));
+    arrive(request("one", "read_file"), request("two", "read_file"));
     later();
     expect(line()).toBe(live);
     expect(live.textContent).toBe("Shared tool approval: atlas wants to run github__read_file");
     // The same tool again reads the same, so the line is emptied in between.
-    arrive(request("two", "read_file"));
+    resolve("one");
     expect(live.textContent).toBe("");
     later();
     expect(live.textContent).toContain("github__read_file");
   });
 
-  it("says nothing again for one it already said", () => {
-    render(<McpApprovalAnnouncer />);
-    arrive(request("one", "read_file"), request("two", "write_file"));
+  it("names the request the card shows, and the next once that one can be answered", () => {
+    render(
+      <>
+        <McpApprovalCard />
+        <McpApprovalAnnouncer />
+      </>,
+    );
+    arrive(request("one", "read_file"), request("two", "write_file"), request("three", "ls"));
     later();
-    act(() =>
-      applyMcpEvent({ type: "mcp_share_approval_resolved", approval_id: "two", decision: "deny" }),
-    );
+    expect(screen.getByText("github__read_file")).toBeTruthy();
+    expect(line().textContent).toContain("github__read_file");
+    // One further back that goes changes nothing for the first.
+    resolve("three");
+    expect(line().textContent).toContain("github__read_file");
+    act(() => foldMcpApproval("one"));
+    later();
+    expect(screen.getByText("github__write_file")).toBeTruthy();
     expect(line().textContent).toContain("github__write_file");
-    act(() =>
-      applyMcpEvent({ type: "mcp_share_approval_resolved", approval_id: "one", decision: "deny" }),
-    );
+    resolve("two");
     expect(line().textContent).toBe("");
   });
 });
