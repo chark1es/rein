@@ -312,8 +312,8 @@ function ThreadGitActions({
       // The one-click chain always gets words: a model's, or plain ones from
       // the change when no model can write them (generation off, an agent
       // rein does not run for text). The toast says which.
-      generateCommitMessage: (id, includeUnstaged, expect) =>
-        git.writeCommitMessage(id, includeUnstaged, null, true, expect),
+      generateCommitMessage: (id, includeUnstaged, expect, paths, whole) =>
+        git.writeCommitMessage(id, includeUnstaged, paths ?? null, true, expect, whole),
       commit: (id, message, includeUnstaged, expect, paths, whole) =>
         git.commit(id, message, includeUnstaged, paths ?? null, expect, whole),
       push: (id, setUpstream, expect) => git.push(id, setUpstream, expect),

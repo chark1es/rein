@@ -176,9 +176,13 @@ fn an_older_git_request_has_no_pinned_target_or_fallback() {
         r#"{"id":1,"body":{"type":"generate_git_commit_message","thread_id":"th_1","include_unstaged":true}}"#,
     ) {
         ClientRequest::GenerateGitCommitMessage {
-            fallback, expect, ..
+            fallback,
+            expect,
+            whole,
+            ..
         } => {
             assert!(!fallback);
+            assert_eq!(whole, None);
             assert_eq!(expect, None);
         }
         other => panic!("unexpected request: {other:?}"),

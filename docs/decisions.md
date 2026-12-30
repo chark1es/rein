@@ -23560,8 +23560,9 @@ A forge request after a push retains its own time allowance. Closing the
 app after dispatch does not cancel either step. Revoking access still does.
 
 For a staged-only selection, name the files the panel warned would be taken
-whole. Before staging and before committing by name, refuse other selected
-files with unstaged changes. Older clients omit this check.
+whole. Refuse other selected files with unstaged changes before and after
+reading the input for a commit message, before staging and before committing
+by name. Older clients omit this check.
 
 Keep the original index before a staged-only commit too. A rejecting hook
 can reset it even when rein never ran add. Offer inspection if that index

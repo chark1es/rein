@@ -56,6 +56,8 @@ export type ChainDeps = {
     threadId: string,
     includeUnstaged: boolean,
     expect: GitTarget,
+    paths?: string[],
+    whole?: string[],
   ): Promise<{ message: string; fallback: boolean }>;
   commit(
     threadId: string,
@@ -283,11 +285,20 @@ export async function runGitChain(
   });
 
   if (steps.includes("commit")) {
+    // Describe and commit the same selection, including any whole-file warning.
+    const files: [paths?: string[], whole?: string[]] = input.paths
+      ? [input.paths, input.whole ?? []]
+      : [];
     let message = input.message?.trim() ?? "";
     if (!message) {
       onPhase("generating_message");
       try {
-        const written = await deps.generateCommitMessage(input.threadId, includeUnstaged, target);
+        const written = await deps.generateCommitMessage(
+          input.threadId,
+          includeUnstaged,
+          target,
+          ...files,
+        );
         message = written.message.trim();
         if (written.fallback) done.plainText = { ...done.plainText, message: true };
       } catch (cause) {
@@ -297,16 +308,7 @@ export async function runGitChain(
     }
     onPhase("committing");
     try {
-      done.commit = input.paths
-        ? await deps.commit(
-            input.threadId,
-            message,
-            includeUnstaged,
-            target,
-            input.paths,
-            input.whole,
-          )
-        : await deps.commit(input.threadId, message, includeUnstaged, target);
+      done.commit = await deps.commit(input.threadId, message, includeUnstaged, target, ...files);
     } catch (cause) {
       return failed("commit", cause, target);
     }

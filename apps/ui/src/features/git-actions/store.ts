@@ -225,8 +225,10 @@ export class GitActionsApi {
     includeUnstaged: boolean,
     paths: string[] | null = null,
     expect: GitTarget | null = null,
+    whole: string[] = [],
   ): Promise<string> {
-    return (await this.writeCommitMessage(threadId, includeUnstaged, paths, false, expect)).message;
+    return (await this.writeCommitMessage(threadId, includeUnstaged, paths, false, expect, whole))
+      .message;
   }
 
   /**
@@ -239,6 +241,7 @@ export class GitActionsApi {
     paths: string[] | null,
     fallback: boolean,
     expect: GitTarget | null = null,
+    whole: string[] = [],
   ): Promise<CommitText> {
     const response = await this.call(
       {
@@ -246,6 +249,7 @@ export class GitActionsApi {
         thread_id: threadId,
         include_unstaged: includeUnstaged,
         paths,
+        ...(paths && !includeUnstaged ? { whole } : {}),
         fallback,
         ...(expect ? { expect } : {}),
       },

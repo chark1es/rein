@@ -604,6 +604,9 @@ describe("what the panel sends is what it shows", () => {
     push.mockReset().mockImplementation(() => ({ status: now }));
     respond((body) => {
       if (body.type === "git_status") return { type: "git_status", status: now };
+      if (body.type === "generate_git_commit_message") {
+        return { type: "generated_commit_message", message: "Mine" };
+      }
       if (body.type === "git_commit") {
         now = { ...now, head_commit: MADE, staged: { count: 0, paths: [], truncated: false } };
         const result = { commit: MADE, short_commit: "bbbbbbb", subject: "s", status: now };
@@ -860,6 +863,12 @@ describe("what the panel sends is what it shows", () => {
     it("protects every staged path when the excluded file is now only unstaged", async () => {
       await without({ staged: list("src/widget.ts"), unstaged: list("private.env") });
       await waitFor(() => expect(box("Unstaged", "private.env").disabled).toBe(true));
+      fireEvent.click(button("Generate"));
+      await waitFor(() => expect(sent("generate_git_commit_message")).toHaveLength(1));
+      expect(sent("generate_git_commit_message")[0]).toMatchObject({
+        paths: ["src/widget.ts"],
+        whole: [],
+      });
       fireEvent.click(button("Commit & push"));
       await waitFor(() => expect(sent("git_commit")).toHaveLength(1));
       expect(sent("git_commit")[0]).toMatchObject({ paths: ["src/widget.ts"], whole: [] });

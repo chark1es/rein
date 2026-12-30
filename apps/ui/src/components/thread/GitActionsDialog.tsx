@@ -478,6 +478,7 @@ export function GitActionsDialog({
         includeUnstaged,
         paths,
         generationTarget(status, false),
+        whole,
       );
       if (generated) write(generated);
       // Off never touches what the person typed; it only says why nothing

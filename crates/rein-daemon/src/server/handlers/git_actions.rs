@@ -376,6 +376,7 @@ async fn run(
             thread_id,
             include_unstaged,
             paths,
+            whole,
             fallback,
             expect,
         } => {
@@ -391,6 +392,7 @@ async fn run(
                 &thread_id,
                 include_unstaged,
                 paths.clone(),
+                whole.clone(),
                 expect.clone(),
             )
             .await?;
@@ -416,6 +418,7 @@ async fn run(
                         &thread_id,
                         include_unstaged,
                         paths,
+                        whole,
                         expect,
                     )
                     .await?

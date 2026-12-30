@@ -2849,6 +2849,30 @@ fn a_message_for_named_paths_works_before_the_first_commit() {
 }
 
 #[test]
+fn generation_discards_unseen_edits_to_a_staged_selection() {
+    let repo = Repo::new();
+    repo.write("a.txt", "staged\n");
+    repo.git(&["add", "a.txt"]);
+    let paths = ["a.txt".to_owned()];
+    let staged = Some((paths.as_slice(), &[][..]));
+    let result = generation_input(repo.path(), None, staged, || {
+        repo.write("a.txt", "private edit\n");
+        commit_input_blocking(repo.path(), false, Some(&paths))
+    });
+    assert!(matches!(result, Err(GitActionError::Conflict(_))));
+    let result = generation_input::<()>(repo.path(), None, staged, || {
+        panic!("an unseen edit must be refused before collecting the diff")
+    });
+    assert!(matches!(result, Err(GitActionError::Conflict(_))));
+    let warned = Some((paths.as_slice(), paths.as_slice()));
+    let input = generation_input(repo.path(), None, warned, || {
+        commit_input_blocking(repo.path(), false, Some(&paths))
+    })
+    .expect("the whole file was requested");
+    assert!(input.diff.contains("private edit"));
+}
+
+#[test]
 fn generation_discards_input_if_the_checkout_moves_during_collection() {
     let repo = Repo::new();
     let pin = GitTarget {
@@ -2859,12 +2883,12 @@ fn generation_discards_input_if_the_checkout_moves_during_collection() {
         fetch_url: None,
         base_repo: None,
     };
-    let result = generation_input(repo.path(), Some(&pin), || {
+    let result = generation_input(repo.path(), Some(&pin), None, || {
         repo.git(&["switch", "-c", "private"]);
         Ok("other branch")
     });
     assert!(matches!(result, Err(GitActionError::Conflict(_))));
-    let result = generation_input(repo.path(), Some(&pin), || -> Result<(), GitActionError> {
+    let result = generation_input::<()>(repo.path(), Some(&pin), None, || {
         panic!("a stale request must not collect anything")
     });
     assert!(matches!(result, Err(GitActionError::Conflict(_))));
