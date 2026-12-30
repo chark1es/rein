@@ -5197,6 +5197,36 @@ async fn skips_cannot_evict_the_overlap_guard() {
 }
 
 #[tokio::test]
+async fn editing_a_recovered_manual_wakeup_retires_its_launch_and_returns_the_slot() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let thread = a_finished_thread(&f).await;
+    let wake = wakeup_for(&f, &thread, 10).await;
+    let (_, reservation) = f
+        .service
+        .admit(&wake.task_id, Trigger::Manual, None)
+        .await
+        .unwrap();
+    drop(reservation);
+    let restarted = reopen_dispatch(&f).await;
+    let mut edit = wake.draft();
+    edit.prompt = "corrected wake-up".into();
+    restarted.update(&wake.task_id, edit).await.unwrap();
+    restarted.run_due_settled().await;
+    let saved = f.journal.schedule(&wake.task_id).await.unwrap().unwrap();
+    assert!(!saved.once_consumed);
+    assert_eq!(saved.next_run_at, wake.next_run_at);
+    assert_eq!(restarted.next_due().await, wake.next_run_at);
+    assert!(restarted.runs(&wake.task_id).await.unwrap().is_empty());
+    let launch: Option<String> =
+        sqlx::query_scalar("SELECT launch FROM daemon_schedules WHERE task_id=?")
+            .bind(wake.task_id.as_str())
+            .fetch_one(f.journal.sql_pool().unwrap())
+            .await
+            .unwrap();
+    assert!(launch.is_none());
+}
+
+#[tokio::test]
 async fn an_unaccepted_manual_request_survives_without_spending_the_clock_slot() {
     let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
     let task = f

@@ -976,6 +976,7 @@ impl ScheduleService {
         // of any clock slot. Resume only the stored, unaccepted request.
         let resumed = std::mem::take(&mut *lock(&self.inner.resumed));
         for (id, (launch, intent)) in resumed {
+            let write = self.write_lock(&id).await;
             let Some(task) = self.task(&id).await else {
                 lock(&self.inner.in_flight).remove(&id);
                 continue;
@@ -983,9 +984,13 @@ impl ScheduleService {
             if (!task.enabled && intent.trigger != Trigger::Manual)
                 || task.updated_at != intent.task.updated_at
             {
+                if let Err(error) = self.cancel_launch(task, &launch).await {
+                    tracing::warn!(task=%id,%error,"could not return a cancelled launch");
+                }
                 lock(&self.inner.in_flight).remove(&id);
                 continue;
             }
+            drop(write);
             if self.held(&task, &*self.inner.started_threads.lock().await) {
                 lock(&self.inner.resumed).insert(id, (launch, intent));
                 continue;
@@ -2179,6 +2184,25 @@ impl ScheduleService {
         }
     }
 
+    /// Both a resumed request and a live start may lose to an edit.
+    /// The caller owns the task write lock and its reservation.
+    async fn cancel_launch(&self, mut task: ScheduleTask, key: &str) -> Result<(), JournalError> {
+        if let Err(error) = dispatch::cancel(self.inner.journal.as_ref(), &mut task, key).await {
+            self.inner.hold_interrupted(&task.task_id);
+            return Err(error);
+        }
+        self.inner
+            .tasks
+            .lock()
+            .await
+            .insert(task.task_id.clone(), task.clone());
+        self.inner.announce(ScheduleEvent::Upserted {
+            task: Box::new(task),
+        });
+        self.wake();
+        Ok(())
+    }
+
     /// Appends a run and advances the task's clock, then tells every client.
     ///
     /// The task's post-run state goes live before the journal write: if the
@@ -2233,16 +2257,7 @@ impl ScheduleService {
             && task.updated_at != snapshot.updated_at
             && let Some(key) = launch.as_deref()
         {
-            dispatch::cancel(self.inner.journal.as_ref(), &mut task, key).await?;
-            self.inner
-                .tasks
-                .lock()
-                .await
-                .insert(task_id.clone(), task.clone());
-            self.inner.announce(ScheduleEvent::Upserted {
-                task: Box::new(task),
-            });
-            self.wake();
+            self.cancel_launch(task, key).await?;
             return Err(ScheduleServiceError::Conflict(
                 "The task changed before this run started.".into(),
             ));
@@ -2854,13 +2869,7 @@ impl Drop for Reservation {
         // of acceptance. Only the durable receipt can tell which.
         let mut in_flight = lock(&self.inner.in_flight);
         if !self.finished && !self.inner.closed.load(Ordering::SeqCst) {
-            lock(&self.inner.held_launches).insert(
-                self.task_id.clone(),
-                LaunchHold {
-                    retry_at: self.inner.clock.now() + backoff_for(1),
-                    reason: HELD_INTERRUPTED,
-                },
-            );
+            self.inner.hold_interrupted(&self.task_id);
         }
         lock(&self.inner.starting).remove(&self.task_id);
         in_flight.remove(&self.task_id);
@@ -3062,6 +3071,17 @@ impl crate::threads::WakeupSource for ScheduleService {
 }
 
 impl Inner {
+    fn hold_interrupted(&self, id: &ScheduleTaskId) {
+        lock(&self.held_launches).insert(
+            id.clone(),
+            LaunchHold {
+                retry_at: self.clock.now() + backoff_for(1),
+                reason: HELD_INTERRUPTED,
+            },
+        );
+        self.wake.notify_one();
+    }
+
     /// Records a task change in the wake-up snapshot, then announces it.
     fn announce(&self, event: ScheduleEvent) {
         {
