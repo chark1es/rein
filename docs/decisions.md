@@ -22092,7 +22092,9 @@ That accident was also the only thing that kept the tab current.
    300 ms apart at the least and three folders at a time; a closed folder is forgotten and read when it
    opens. The last six workspaces' trees are kept in memory, shown at once and read again behind.
 8. **How far a long diff was opened is kept beside the place in the list**, for that comparison and file.
-   With the first page alone, a place further down could not be reached again.
+   With the first page alone, a place further down could not be reached again. The place belongs to one
+   comparison on one computer. The file it is in is asked for by name when the tab opens: a placeholder can be
+   shorter than its diff, so until then the view may be on the next file, and that one alone would be read.
 9. **What is kept in memory belongs to a computer**, not to its machine key, and goes with it (ADR-321).
 
 ### Consequences

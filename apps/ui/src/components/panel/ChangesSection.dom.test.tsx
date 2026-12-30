@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RevertPlan } from "@/features/changes/store";
 import type { FsTurnFile, ThreadSummary, TurnId } from "@/gen";
+import { forgetKeptScroll } from "@/hooks/use-kept-scroll";
 import { ensureNamespaces } from "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
 import { ChangesSection } from "./ChangesSection";
@@ -168,5 +169,59 @@ describe("Changes Revert buttons", () => {
     expect(container.textContent).toContain(
       "1 more file can’t be reverted until you update rein on this computer",
     );
+  });
+});
+
+describe("the place in the Changes tab", () => {
+  it("asks first for the file it was in, whichever one the view is on until then", async () => {
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const original = Element.prototype.getBoundingClientRect;
+    // Each file starts 100 px after the one before it.
+    Element.prototype.getBoundingClientRect = function () {
+      const parent = this.parentElement;
+      const path = this instanceof HTMLElement ? this.dataset.diffPath : undefined;
+      if (path === undefined || !parent) return { top: 0 } as DOMRect;
+      const at = [...parent.querySelectorAll("[data-diff-path]")].indexOf(this);
+      return { top: at * 100 - parent.scrollTop } as DOMRect;
+    };
+    try {
+      const near: string[][] = [];
+      const files = ["a.ts", "b.ts", "c.ts"].map((path) => ({ ...modified, path }));
+      const open = async (mode: PanelChanges["mode"]) => {
+        container = document.createElement("div");
+        document.body.appendChild(container);
+        root = createRoot(container);
+        const changes = {
+          ...panel(files),
+          mode,
+          showNear: (paths: readonly string[]) => near.push([...paths]),
+        };
+        await act(async () =>
+          root?.render(<ChangesSection thread={thread} changes={changes} ide={false} />),
+        );
+      };
+      await open("agent");
+      const body = container.querySelector(".q-rp-body") as HTMLElement;
+      body.scrollTop = 150;
+      body.dispatchEvent(new Event("scroll"));
+      act(() => root?.unmount());
+      expect(near).toEqual([]);
+      await open("agent");
+      expect(near).toEqual([["b.ts"]]);
+      act(() => root?.unmount());
+      // Another comparison has a place of its own.
+      await open("head");
+      expect(near).toEqual([["b.ts"]]);
+    } finally {
+      Element.prototype.getBoundingClientRect = original;
+      vi.unstubAllGlobals();
+      forgetKeptScroll();
+    }
   });
 });

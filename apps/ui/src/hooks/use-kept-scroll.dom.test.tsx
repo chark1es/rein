@@ -4,7 +4,9 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { useRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { forgetKeptScroll, useKeptScroll } from "./use-kept-scroll";
+import { tellThreadsForgotten } from "@/lib/store/cache/forgotten";
+import { ownedKey, pageOwner } from "@/lib/store/pageOwner";
+import { forgetKeptScroll, keptPart, useKeptScroll } from "./use-kept-scroll";
 
 /** Each part's height; jsdom lays nothing out, so the tests say what is where. */
 let heights: Record<string, number> = {};
@@ -77,6 +79,25 @@ describe("a panel's scroll place", () => {
     heights = { a: 400, b: 500 };
     render(<Panel of="one" parts={["a", "b"]} />);
     expect(panel().scrollTop).toBe(450);
+  });
+
+  it("names the part it was in, and goes with the computer it was of", () => {
+    heights = { a: 100, b: 500 };
+    const here = ownedKey(pageOwner("machine:m_1"), "changes");
+    const there = ownedKey(pageOwner("machine:m_2"), "changes");
+    for (const of of [here, there]) {
+      render(<Panel of={of} parts={["a", "b"]} />);
+      scrollTo(150);
+      cleanup();
+    }
+    expect(keptPart(here)).toBe("b");
+    render(<Panel of={here} parts={["a", "b"]} />);
+    tellThreadsForgotten((target) => target === "machine:m_1");
+    expect(keptPart(here)).toBeNull();
+    // Still on screen: its next scroll is not kept either.
+    scrollTo(20);
+    expect(keptPart(here)).toBeNull();
+    expect(keptPart(there)).toBe("b");
   });
 
   it("waits for a part that loads later", async () => {

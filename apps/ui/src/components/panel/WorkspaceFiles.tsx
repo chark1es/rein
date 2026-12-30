@@ -410,7 +410,7 @@ function WorkspaceTree({
   const { t } = useTranslation(["ide", "common"]);
   const focusNonce = useApp((state) => state.ui.focusFilesNonce);
   const body = useRef<HTMLDivElement>(null);
-  useKeptScroll(body, JSON.stringify(["files", treeKey]));
+  useKeptScroll(body, `${treeKey}\nfiles`);
   const [kept] = useState(() => {
     const tree = keptTrees.get(treeKey);
     if (!tree) return undefined;
