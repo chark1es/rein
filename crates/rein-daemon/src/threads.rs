@@ -20702,7 +20702,7 @@ impl Inner {
             return Err(ManagerError::Refused {
                 message: format!("Thread {thread_id} exists but its saved data could not be read."),
                 hint: Some(
-                    "Keep the journal and restore it from a verified backup before retrying."
+                    "Keep a copy of the journal. Have the saved data repaired before retrying."
                         .into(),
                 ),
             });

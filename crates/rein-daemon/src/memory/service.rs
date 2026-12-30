@@ -641,6 +641,10 @@ impl MemoryService {
         let mut removed = Vec::new();
         let mut archived = Vec::new();
         let actor = Actor::System("retention");
+        let held = |memory: &Memory| {
+            memory.scope.kind == MemoryScopeKind::Thread
+                && self.manager.quarantined(&ThreadId::new(&memory.scope.id))
+        };
         let cutoff = now - chrono::TimeDelta::days(i64::from(settings.working_retention_days));
         match self.store.working_memories_before(cutoff).await {
             Ok(rows) => {
@@ -664,9 +668,7 @@ impl MemoryService {
             Ok(ids) => {
                 for id in ids {
                     let still = |memory: &Memory| {
-                        Ok(memory.expires_at.is_some_and(|at| at <= now)
-                            && !(memory.scope.kind == MemoryScopeKind::Thread
-                                && self.manager.quarantined(&ThreadId::new(&memory.scope.id))))
+                        Ok(memory.expires_at.is_some_and(|at| at <= now) && !held(memory))
                     };
                     if let Ok(Some(_)) = self.store.delete_checked(&id, &actor, still).await {
                         removed.push(id);
@@ -684,7 +686,8 @@ impl MemoryService {
                             let last = memory
                                 .last_used_at
                                 .map_or(memory.updated_at, |used| used.max(memory.updated_at));
-                            let unused = memory.status == MemoryStatus::Active
+                            let unused = !held(memory)
+                                && memory.status == MemoryStatus::Active
                                 && !memory.pinned
                                 && !memory.accepted
                                 && !memory.origin.is_from_person()
