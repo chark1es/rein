@@ -453,7 +453,7 @@ describe("a daemon that takes a repeat as a second message", () => {
     busy.mockRestore();
     await vi.waitFor(() => expect(second.rows()).toEqual([]), { timeout: 4_000 });
     expect(second.sent()).toEqual([]);
-    expect(localStorage.getItem(`${HELD}host.t_1.c_1`)).toBeNull();
+    expect(localStorage.getItem(`${HELD}host.t_1.c_1`) ?? "").not.toContain("still to send");
   });
 
   it("gets nothing by a Retry in a window that did not hear that another one's went", async () => {
@@ -471,6 +471,27 @@ describe("a daemon that takes a repeat as a second message", () => {
     await settled();
     expect(second.sent()).toEqual([]);
     expect(second.rows()).toEqual([]);
+  });
+
+  it("gets nothing by such a Retry without a database either, but a discarded reply again", async () => {
+    vi.stubGlobal("indexedDB", undefined);
+    keep({ status: "gaveUp" });
+    const first = await openWindow();
+    const second = await openWindow();
+    const third = await openWindow();
+    for (const page of [first, second, third]) page.connect("jrn_a");
+    first.app.retryUnsentMessage("t_1", first.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(first.sent()).toHaveLength(1));
+    await settled();
+    // One window that did not hear of it discards its row, and another asks again.
+    third.app.discardUnsentMessage("t_1", third.rows()[0]?.id ?? "");
+    second.app.retryUnsentMessage("t_1", second.rows()[0]?.id ?? "");
+    await settled();
+    expect(second.sent()).toEqual([]);
+    expect(second.rows()).toEqual([]);
+    // The words are not kept for that, and nothing comes back at the next start.
+    expect(localStorage.getItem(`${HELD}host.t_1.c_1`)).not.toContain("still to send");
+    expect((await openWindow()).rows()).toEqual([]);
   });
 
   it("gets a reply that only this window has, though no storage takes anything", async () => {

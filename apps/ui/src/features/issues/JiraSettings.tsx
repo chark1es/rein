@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { type ChipOption, ChipSelect } from "@/components/common/ChipSelect";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { SwapLabel, SwapText } from "@/components/common/SwapLabel";
+import { noteAccountRemoved } from "@/features/forge/removedAccounts";
 import { useProjects } from "@/features/projects/store";
 import type { JiraAccount, JiraProject, JiraProjectBinding, Project } from "@/gen";
 import { formatRelativeTime } from "@/lib/i18n/durations";
@@ -207,6 +208,7 @@ export function JiraSettings({
                     onClick={() =>
                       void run(t("jira.toast.removeFailed"), async () => {
                         await api.remove(account.account_id);
+                        noteAccountRemoved(account.account_id);
                         forgetIssueEdits(account.account_id);
                         load();
                       })

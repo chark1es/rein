@@ -67,6 +67,23 @@ describe("words on their way to a forge", () => {
     expect(later.box.current.read()).toBe("");
   });
 
+  it("are not stored late for an account that another window removed", async () => {
+    const { box } = await openApp();
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    act(() => box.current.write("Not stored yet"));
+    window.dispatchEvent(new Event("pagehide"));
+    full.mockRestore();
+    const key = "rein.forge.removed-accounts.v1";
+    window.localStorage.setItem(key, JSON.stringify(["acct_1"]));
+    act(() => void window.dispatchEvent(new StorageEvent("storage", { key })));
+    window.dispatchEvent(new Event("pagehide"));
+    expect(box.current.read()).toBe("");
+    cleanup();
+    expect((await openApp()).box.current.read()).toBe("");
+  });
+
   it("do not come back for an account that was removed meanwhile", async () => {
     const { box, forgetAccountDrafts } = await openApp();
     let settle: (posted: boolean) => void = () => undefined;

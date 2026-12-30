@@ -23204,7 +23204,7 @@ covered only a browser tab, and not a process that is killed.
 | Stored by both with the same words, as when its lines moved | the first one's row | takes that row for its own |
 | Its edit is opened, and nothing typed | nothing | nothing. If B changes the comment, the open edit in A shows the new words |
 | Its edit is typed | a row for the edit, and the comment's month starts anew | nothing. A copy of A's edit that B had read, and nobody typed in there, goes on with it. An edit of B's own is not stored beside A's: B asks before it is left |
-| Its edit is saved | the comment's row, by its revision | shows the new words. An open edit stays only with words typed in B that are not stored. If nothing told it, its next claim says that the comment changed, and it reads the comment and its edit then. So it does where A only gave the edit up. A new place in the file that B could not store does not count as B's own words, and is found again. Words that B saved and could not store do, until just those are stored, whatever is typed in the next edit |
+| Its edit is saved | the comment's row, by its revision | shows the new words. An open edit stays only with words typed in B that are not stored. If nothing told it, its next claim says that the comment changed, and it reads the comment and its edit then. So it does where A only gave the edit up. A new place in the file that B could not store does not count as B's own words, and is found again. Words that B saved over ones it had not seen are joined with those: one comment, with what each window saved |
 | Claimed (Send to agent) | a mark: A has it, renewed every few seconds | hides the comment, unless its edit is open here. Can neither claim nor change it |
 | Claimed by both at once | the mark of the first one | is told that it is taken |
 | A's claim gets no answer | nothing, or a mark that A can use | nothing changes |
@@ -23260,11 +23260,17 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   has it when the words arrive, they join the thread's draft. Dropping them loses speech, and T3
   Code's owner per target needs a place to show words for a text that is closed.
 - **One save of a queued message at a time, per thread.** The claim lives outside the composer, so
-  leaving and coming back cannot save twice. Newer words stay in the box. Two windows share one place for an unsaved
-  edit: one of another message that is there is stashed, never written over or deleted. Of the same message the
-  later words count, and Cancel deletes only what its own box wrote or read there. What became of the edit is read from
+  leaving and coming back cannot save twice. Newer words stay in the box. What became of the edit is read from
   what is kept of it, under the place named at the press, never from the box: that can be closed by the time of the
   answer, and whichever box shows the thread then is told.
+- **An unsaved edit belongs to its queued message, not to a window,** as a draft belongs to its thread. Each message
+  has a place of its own for it, so edits of two messages never meet, whichever window they are typed in. Every window
+  with the same message open shows the same words, goes on from them, and closes the edit when it was saved or given up
+  in another one. What is typed is stored as soon as a window loses the focus, so the next one finds it.
+- **An edit is over only when its message says those words.** The queue says that while the message waits, and
+  the transcript once it started. So a Save whose answer was lost is noted with the edit. Words the message does not
+  say, also the ones from before typed again, are handed back, by one window: as the draft, or in the stash beside
+  one. Where nothing tells what the message said, as when it was removed, they are handed back too.
 - **Typed words that an answer leaves out go to the message box.** Every way to answer goes through
   `answerApproval`, which notes the words the answer carried. Once the approval is resolved the
   others are handed back. A lost reply decides nothing, so until then they stay on the card. A plan's
@@ -23333,7 +23339,8 @@ turn, because every place rein keeps is a row, and a turn is one row.
   replies, the hold ends the same way, with a notice of its own. A stored copy that cannot be read at the moment of a send is not
   taken for one that never left, by a press on Retry neither: another window may have noted there that it went. One that is gone once
   it can be read was settled by another window, and is not written back. What ended a reply is noted beside it: one that
-  a daemon has never goes again by a Retry in a window that did not hear of it, also when another one discards its row, and
+  a daemon has never goes again by a Retry in a window that did not hear of it, also when another one discards its row (without
+  a database, a note in place of the stored copy says so for a week), and
   one that was only discarded does. The copy is
   not written over, and a daemon that takes repeats twice gets nothing until it can be read. After two minutes the
   reply is May have been delivered, and only Send again sends it. Where the
@@ -23525,8 +23532,12 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   Where storage is blocked for good,
   nobody could review at all, so **Keep until reload** takes the comment anyway, and a browser tab asks before
   it is left. That question now covers everything of a started review that is not stored. A changed comment that
-  waits for storage is a draft of its own once another window has submitted or removed the comment it changed. A
-  comment or summary that is discarded while storage refuses goes only as it was then: words another window gave it since stay.
+  waits for storage is a draft of its own once another window has submitted or removed the comment it changed, or gave it
+  other words. A change made late undoes nothing that another window chose or wrote since the press: a discard takes only
+  the words that were on screen, a summary goes below the other window's, and a shortcut, or **Reset all**, leaves later
+  choices as they are.
+- **A removed account is noted,** by its id, which is never given again. Whatever a window could not store yet for it is
+  dropped then, and not brought back by a late write.
 - **The latest thing opened stays in front.** An image link notes what is open at the press: the view, the
   panel, the preview, the draft, dialogs and menus. If something was opened by the time its image comes, the
   viewer stays closed. What was closed meanwhile does not count.

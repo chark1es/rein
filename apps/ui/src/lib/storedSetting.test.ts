@@ -16,6 +16,7 @@ import {
   chordTakenFrom,
   commandRunBy,
   reloadKeybindings,
+  resetAllBindings,
   resetBinding,
 } from "@/lib/keybindings";
 import { changeKey, readKey } from "@/lib/sharedKey";
@@ -220,6 +221,31 @@ describe("a store that does not say what it holds", () => {
       "theme.toggle": "mod+alt+y",
     });
     expect(bindingFor("thread.pin")).toBe("");
+  });
+
+  it.each([
+    ["Reset all", () => resetAllBindings(), {}],
+    ["a reset", () => resetBinding("theme.toggle"), { "thread.pin": "mod+shift+u" }],
+    [
+      "a choice",
+      () => void applyRebind("theme.toggle", "mod+alt+o"),
+      { "thread.pin": "mod+shift+u" },
+    ],
+  ])("undoes no later choice of another window by %s that is stored late", (_what, act, left) => {
+    otherTabWrites("rein.keybindings", {
+      "theme.toggle": "mod+alt+y",
+      "thread.pin": "mod+shift+u",
+    });
+    reloadKeybindings();
+    const full = refuse("setItem");
+    act();
+    full.mockRestore();
+    otherTabWrites("rein.keybindings", {
+      "theme.toggle": "mod+alt+k",
+      "thread.pin": "mod+shift+u",
+    });
+    window.dispatchEvent(new Event("pagehide"));
+    expect(stored("rein.keybindings")).toEqual({ "theme.toggle": "mod+alt+k", ...left });
   });
 
   it("runs a refused change on what another tab stored since", () => {
