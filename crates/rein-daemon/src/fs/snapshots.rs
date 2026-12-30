@@ -352,9 +352,17 @@ impl SnapshotStore {
         protected: &HashSet<String>,
     ) -> PruneReport {
         let mut report = PruneReport::default();
-        let journals = fs::read_dir(self.restores_dir())
+        let dir = self.restores_dir();
+        let journals = fs::read_dir(&dir)
             .map(|mut entries| entries.next().is_some())
-            .unwrap_or_else(|error| error.kind() != std::io::ErrorKind::NotFound);
+            .unwrap_or_else(|error| {
+                // A dangling link can point at an unavailable inventory.
+                // Only a missing directory means there is nothing to keep.
+                error.kind() != std::io::ErrorKind::NotFound
+                    || !dir
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            });
         if journals {
             return report;
         }
@@ -2056,6 +2064,16 @@ mod tests {
             PruneReport::default()
         );
         fs::remove_file(&journal).unwrap();
+        #[cfg(unix)]
+        {
+            fs::remove_dir(store.restores_dir()).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("offline"), store.restores_dir()).unwrap();
+            assert_eq!(
+                store.prune(later, Retention::default()),
+                PruneReport::default()
+            );
+            fs::remove_file(store.restores_dir()).unwrap();
+        }
 
         // Past the age cap the turn goes. Its blob was written just now, so
         // the grace keeps it for a later prune.
