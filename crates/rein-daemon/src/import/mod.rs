@@ -9,6 +9,7 @@
 //! Nothing here invents data: a project appears only when a real transcript
 //! names its folder, and a conversation appears only when its file parses.
 
+mod cache;
 mod claude;
 mod codex;
 mod input;
@@ -175,6 +176,7 @@ pub(crate) enum SkipReason {
     /// No record named a working directory.
     NoWorkingDirectory,
     DifferentProject,
+    DifferentSession,
     UnresolvedFolder,
     /// The conversation has no visible message.
     Empty,
@@ -200,6 +202,7 @@ impl SkipReason {
             Self::ByteLimit => "a transcript exceeded the 4 GiB file or project limit",
             Self::Unreadable => "a transcript could not be read",
             Self::UnresolvedFolder => "a conversation’s working folder could not be resolved",
+            Self::DifferentSession => "a transcript changed sessions after discovery",
             Self::DifferentProject => "a conversation did not belong to the selected project",
             Self::NoWorkingDirectory => "a transcript named no working folder",
             Self::Empty => "an empty conversation was skipped",
@@ -697,6 +700,7 @@ fn observe_cwd(current: &mut Option<PathBuf>, value: &str) -> Result<(), SkipRea
 /// One accepted transcript in a project group.
 #[derive(Clone, Debug)]
 struct ConversationFile {
+    identity: Option<blake3::Hash>,
     candidate: Candidate,
     already_imported: bool,
     codex_names: Option<Arc<names::CodexNames>>,
@@ -787,6 +791,7 @@ pub struct ImportService {
     /// Held while one conversation is imported on its own, so a repeated call
     /// waits for the first and finds its thread instead of parsing again.
     single: Mutex<()>,
+    cache: cache::HeadCache,
 }
 
 struct ImportState {
@@ -860,6 +865,7 @@ impl ImportService {
                 retry_last: Arc::default(),
             })),
             single: Mutex::new(()),
+            cache: cache::HeadCache::default(),
         }
     }
 
@@ -913,7 +919,10 @@ impl ImportService {
         let claude_home = self.claude_home.clone();
         let codex_home = self.codex_home.clone();
         let home_warnings = self.home_warnings.clone();
-        let heads = Heads::default();
+        let heads = Heads {
+            cache: self.cache.clone(),
+            ..Heads::default()
+        };
         let _stop = StopOnDrop(heads.cancel.clone());
         let result = tokio::task::spawn_blocking(move || {
             scan_blocking(
@@ -1017,6 +1026,7 @@ impl ImportService {
             progress: progress.clone(),
         });
         let service = ImportRunner {
+            cache: self.cache.clone(),
             projects: Arc::clone(&self.projects),
             threads: Arc::clone(&self.threads),
             host: self.host.clone(),
@@ -1046,6 +1056,7 @@ async fn owned_keys(journal: &dyn Journal) -> HashSet<String> {
 }
 
 struct ImportRunner {
+    cache: cache::HeadCache,
     projects: Arc<ProjectService>,
     threads: Arc<ThreadManager>,
     host: HostId,
@@ -1155,7 +1166,8 @@ impl ImportRunner {
         file: &ConversationFile,
         remaining: &mut u64,
     ) -> Result<Imported, ImportFailure> {
-        let Some(request) = prepare(file, &self.host, &self.home, remaining).await? else {
+        let Some(request) = prepare(file, &self.host, &self.home, remaining, &self.cache).await?
+        else {
             return Ok(Imported::Nothing);
         };
         // The journal checks the parsed session under the claim's write lock.
@@ -1209,6 +1221,7 @@ async fn prepare(
     host: &HostId,
     home: &Path,
     remaining: &mut u64,
+    cache: &cache::HeadCache,
 ) -> Result<Option<NewImportedThread>, ImportFailure> {
     // Parsing streams a whole transcript from disk. It runs off the async
     // runtime, the same way a discovery scan does, so a long conversation
@@ -1252,17 +1265,19 @@ async fn prepare(
             },
         );
     }
-    // The claim uses the identity the full parse found, not the scan's
-    // provisional one: a record the scan's head did not reach may name the
-    // conversation's session id, and two copies of it must still import
-    // once. The unique claim inside the import transaction is the last
-    // check, so a concurrent run cannot slip between them.
+    // Even a replacement with the same size and timestamp must not let
+    // a cached preview select a different session. Check the full parse
+    // before trying to claim it under the journal's write lock.
     let claim_key = imported_key(
         parsed.source,
         parsed.session_id.as_deref(),
         &file.candidate.path,
         file.candidate.size,
     );
+    if file.identity != Some(blake3::hash(claim_key.as_bytes())) {
+        cache.forget(&file.candidate);
+        return Err(ImportFailure::Skipped(SkipReason::DifferentSession));
+    }
     Ok(Some(NewImportedThread {
         host: host.clone(),
         harness: file.candidate.source.harness(),
@@ -1508,6 +1523,8 @@ fn scan_blocking(
                 && let Some(group) = groups.get_mut(key)
             {
                 group.files.push(ConversationFile {
+                    // Counted only. This file will never be parsed.
+                    identity: None,
                     candidate,
                     already_imported: true,
                     codex_names: None,
@@ -1572,6 +1589,7 @@ fn scan_blocking(
             continue;
         }
         group.files.push(ConversationFile {
+            identity: Some(blake3::hash(located.head_key.as_bytes())),
             already_imported,
             codex_names: (candidate.source == ImportSource::Codex)
                 .then(|| Arc::clone(&codex_names)),
@@ -1728,6 +1746,7 @@ enum Examined {
 /// process launch, even for an archive containing many rollouts.
 #[derive(Default)]
 struct Heads {
+    cache: cache::HeadCache,
     identities: HashMap<PathBuf, Result<Checkout, SkipReason>>,
     cancel: Cancel,
     missing_decoder: bool,
@@ -1747,14 +1766,14 @@ fn examine(
         remaining: MAX_FILE_BYTES.into(),
         cancel: heads.cancel.clone(),
     };
-    let peek = match candidate.source {
+    let peek = heads.cache.preview(candidate, || match candidate.source {
         _ if candidate.size > MAX_FILE_BYTES => Err(SkipReason::ByteLimit),
         ImportSource::ClaudeCode => claude::peek(&candidate.path, &bytes),
         ImportSource::Codex if heads.missing_decoder && input::compressed(&candidate.path) => {
             Err(SkipReason::MissingDecoder)
         }
         ImportSource::Codex => codex::peek(&candidate.path, &bytes),
-    };
+    });
     // Use the native filename only to withhold older revisions when a
     // damaged rewind cannot even supply its header. Never claim by that name.
     let session = peek

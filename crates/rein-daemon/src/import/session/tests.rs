@@ -1161,3 +1161,57 @@ async fn an_unreadable_compressed_rewind_withholds_its_original() {
     );
     f.manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn an_unchanged_idless_preview_is_read_once_across_list_lookup_and_start() {
+    let f = Fixture::new().await;
+    let file = f.claude("copy", None, "Before", 200);
+    let old = std::fs::metadata(&file).unwrap().modified().unwrap();
+    assert_eq!(f.import.scan().await.projects.len(), 1);
+    assert_eq!(
+        f.page(0, 10).await.sessions[0].title.as_deref(),
+        Some("Before")
+    );
+    f.find(Some("copy")).await.unwrap();
+    assert_eq!(f.import.cache.reads(), 1);
+    f.claude("copy", None, "Longer prompt", 100);
+    File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert_eq!(
+        f.page(0, 10).await.sessions[0].title.as_deref(),
+        Some("Longer prompt")
+    );
+    f.claude("copy", None, "Newest prompt", 10);
+    assert_eq!(
+        f.page(0, 10).await.sessions[0].title.as_deref(),
+        Some("Newest prompt")
+    );
+    f.import_project().await;
+    assert_eq!(f.import.cache.reads(), 3);
+    assert_eq!(f.threads().await, 1);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_cached_head_cannot_claim_another_session_at_the_same_size_and_time() {
+    let f = Fixture::new().await;
+    let path = f.claude("copy", Some("A"), "Help", 10);
+    let old = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(ids(&f.page(0, 10).await), ["A"]);
+    f.claude("copy", Some("B"), "Help", 10);
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    f.import_project().await;
+    assert!(f.import.claims().await.unwrap().keys.is_empty());
+    assert_eq!(f.threads().await, 0);
+    assert_eq!(ids(&f.page(0, 10).await), ["B"]);
+    f.manager.shutdown().await;
+}

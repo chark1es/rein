@@ -104,6 +104,7 @@ struct Walk {
 
 /// Everything a lookup reads, so it can run off the async runtime.
 struct Lookup {
+    cache: cache::HeadCache,
     cancel: Cancel,
     home: PathBuf,
     claude_home: PathBuf,
@@ -137,6 +138,7 @@ impl Lookup {
             ..Walk::default()
         };
         let mut heads = Heads {
+            cache: self.cache.clone(),
             cancel: self.cancel.clone(),
             ..Heads::default()
         };
@@ -200,6 +202,7 @@ impl Lookup {
                 },
                 project,
                 file: ConversationFile {
+                    identity: Some(blake3::hash(located.head_key.as_bytes())),
                     candidate,
                     already_imported: located.claim.is_some(),
                     codex_names,
@@ -443,18 +446,25 @@ impl ImportService {
     ) -> Result<ImportedSession, ProtoError> {
         let _one_at_a_time = self.single.lock().await;
         let mut remaining = MAX_PROJECT_BYTES;
-        let request = prepare(&found.file, &self.host, &self.home, &mut remaining)
-            .await
-            .map_err(|failure| match failure {
-                ImportFailure::Skipped(SkipReason::DifferentProject) => changed_session(),
-                ImportFailure::Skipped(reason) => nothing_to_import(reason.message()),
-                ImportFailure::Failed => nothing_to_import("its transcript could not be read"),
-            })?
-            .ok_or_else(|| nothing_to_import("there is nothing in it to import"))?;
+        let request = prepare(
+            &found.file,
+            &self.host,
+            &self.home,
+            &mut remaining,
+            &self.cache,
+        )
+        .await
+        .map_err(|failure| match failure {
+            ImportFailure::Skipped(SkipReason::DifferentProject | SkipReason::DifferentSession) => {
+                changed_session()
+            }
+            ImportFailure::Skipped(reason) => nothing_to_import(reason.message()),
+            ImportFailure::Failed => nothing_to_import("its transcript could not be read"),
+        })?
+        .ok_or_else(|| nothing_to_import("there is nothing in it to import"))?;
         if found.check_id && request.resume_id != found.session.session_id {
             return Err(changed_session());
         }
-        // The full parse can find a session id the head did not show.
         let key = request.source_key.clone();
         let imported = self.claims().await?;
         if let Some(thread_id) = imported.threads.get(&key) {
@@ -565,6 +575,7 @@ impl ImportService {
 
     async fn lookup(&self) -> Result<Lookup, ProtoError> {
         Ok(Lookup {
+            cache: self.cache.clone(),
             cancel: Cancel::new(),
             home: self.home.clone(),
             claude_home: self.claude_home.clone(),
