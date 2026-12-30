@@ -87,15 +87,26 @@ type WorkRow = CacheRow & Stored;
 const DROPPED = "origins dropped\n";
 const droppedKey = (target: string): string => `${DROPPED}${target}`;
 
+/**
+ * Beside the work too: which window sends a waiting reply by itself
+ * ({@link claimReply}). It says no more than the reply's id.
+ */
+const CLAIMED = "reply claimed\n";
+type ReplyClaim = CacheRow & { takenBy: string; updatedAt: number };
+
 const work = (rows: readonly CacheRow[]) =>
-  rows.filter((row) => !isGeneration(row) && !row.key.startsWith(DROPPED)) as IndexRow[];
+  rows.filter(
+    (row) => !isGeneration(row) && !row.key.startsWith(DROPPED) && !row.key.startsWith(CLAIMED),
+  ) as IndexRow[];
+const claims = (rows: readonly CacheRow[]) =>
+  rows.filter((row) => row.key.startsWith(CLAIMED)) as ReplyClaim[];
 
 const bothRows = ({ key }: CacheRow) => [
   { store: "work" as const, key },
   { store: "workIndex" as const, key },
 ];
 
-const isExpired = (row: IndexRow) => Date.now() - row.updatedAt > DRAFT_MAX_AGE_MS;
+const isExpired = (row: { updatedAt: number }) => Date.now() - row.updatedAt > DRAFT_MAX_AGE_MS;
 
 // ---------------------------------------------------------------------------
 // The database, and the other windows
@@ -187,7 +198,10 @@ async function dropExpired(): Promise<void> {
     backend.change("workIndex", (rows) => {
       const expired = work(rows).filter(isExpired);
       old = expired.map((row) => row.key);
-      return expired.length > 0 ? { drop: expired.flatMap(bothRows) } : null;
+      // A reply that waits is not sent by itself any more long before this.
+      const over = claims(rows).filter(isExpired);
+      const drop = [...expired, ...over].flatMap(bothRows);
+      return drop.length > 0 ? { drop } : null;
     }),
   ).catch(() => undefined);
   if (old.length === 0) return;
@@ -447,6 +461,40 @@ export function useUnsentWork(target: string): {
 /** Tells this page's rows from another window's. */
 let page = Math.random().toString(36).slice(2);
 let written = 0;
+
+/**
+ * Claims a waiting reply for this window, before it goes by itself to a computer
+ * that would take a repeat as a second message (ADR-321). False when another
+ * window claimed it, or a run of the app that has ended: it may have been sent.
+ * Rejects where a claim cannot be stored.
+ */
+export async function claimReply(id: string): Promise<boolean> {
+  const answer: { isMine?: boolean } = {};
+  await inTurn(async ({ backend, fence }) => {
+    const account = await fence.take([]);
+    return backend.change("workIndex", (rows) => {
+      if (!allows(rows, account)) return null;
+      const key = `${CLAIMED}${id}`;
+      const claim = claims(rows).find((row) => row.key === key);
+      answer.isMine = !claim || claim.takenBy === page;
+      const row: ReplyClaim = { key, takenBy: page, updatedAt: Date.now() };
+      return claim ? null : { put: [{ store: "workIndex", row }] };
+    });
+  });
+  // i18n-ignore-next-line: the reply is kept as Not sent; never shown
+  if (answer.isMine === undefined) throw new Error("kept work: signed out");
+  return answer.isMine;
+}
+
+/** Gives a claim back: the reply never left this window. */
+export async function unclaimReply(id: string): Promise<void> {
+  await inTurn(({ backend }) =>
+    backend.change("workIndex", (rows) => {
+      const claim = claims(rows).find((row) => row.key === `${CLAIMED}${id}`);
+      return claim?.takenBy === page ? { drop: [{ store: "workIndex", key: claim.key }] } : null;
+    }),
+  ).catch(() => undefined);
+}
 
 export type KeptEntry<T> = {
   /** The rest of its key, after the parts asked for. */

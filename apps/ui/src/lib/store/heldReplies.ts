@@ -217,6 +217,28 @@ export function removeHeldReply(host: string, threadId: ThreadId, clientMessageI
   }
 }
 
+/**
+ * Whether another window is done with a reply this one still holds: accepted, or
+ * discarded. False where storage cannot say.
+ */
+export function heldReplyIsOver(
+  host: string,
+  threadId: ThreadId,
+  clientMessageId: string,
+): boolean {
+  const store = storage();
+  if (!store) return false;
+  try {
+    const record = readKey(store, recordKey(host, threadId, clientMessageId));
+    if (record !== undefined) return record === GONE;
+    return !readList(store, threadKey(host, threadId)).some(
+      (held) => isHeldReply(held) && held.clientMessageId === clientMessageId,
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** What one thread's keys hold together. */
 type Kept = {
   host: string;

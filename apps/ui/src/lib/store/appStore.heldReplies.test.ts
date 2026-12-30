@@ -222,3 +222,75 @@ describe("the computer a waiting reply is for", () => {
     expect(page.rows()).toMatchObject([{ text: "still to send", unsent: true, uncertain: false }]);
   });
 });
+
+describe("a daemon that takes a repeat as a second message", () => {
+  beforeEach(() => {
+    fake.daemon.deduplicates = false;
+  });
+
+  it("gets a waiting reply once, though two windows brought it back", async () => {
+    keep();
+    // The answer is still on its way when the second window comes to it.
+    let answer: (value: unknown) => void = () => undefined;
+    fake.daemon.answer = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    const first = await openWindow();
+    const second = await openWindow();
+    first.connect("jrn_a");
+    second.connect("jrn_a");
+    await settled();
+    expect([...first.sent(), ...second.sent()]).toEqual(["still to send"]);
+    const other = first.sent().length > 0 ? second : first;
+    expect(other.rows()).toMatchObject([{ unsent: true, uncertain: true }]);
+    answer(accepted);
+    await settled();
+    expect([...first.sent(), ...second.sent()]).toHaveLength(1);
+  });
+
+  it("is not sent to by a window that comes after the other one's answer", async () => {
+    keep();
+    const first = await openWindow();
+    const second = await openWindow();
+    first.connect("jrn_a");
+    await vi.waitFor(() => expect(first.sent()).toHaveLength(1));
+    await settled();
+    second.connect("jrn_a");
+    await settled();
+    expect(second.sent()).toEqual([]);
+    // It arrived: nothing is left to ask about.
+    expect(second.rows()).toEqual([]);
+  });
+
+  it("gets nothing again after a crash, though the reply could not be marked as sent", async () => {
+    keep();
+    fake.daemon.answer = () => new Promise(() => undefined);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    const before = await openWindow();
+    before.connect("jrn_a");
+    await vi.waitFor(() => expect(before.sent()).toHaveLength(1));
+    // The app dies; its stored copy still says that the reply waits.
+    vi.restoreAllMocks();
+    expect(localStorage.getItem(`${HELD}host.t_1.c_1`)).toContain('"maybeSent":false');
+    const after = await openWindow();
+    after.connect("jrn_a");
+    await settled();
+    expect(after.sent()).toEqual([]);
+    expect(after.rows()).toMatchObject([{ unsent: true, uncertain: true }]);
+  });
+
+  it("gets nothing by itself where no claim can be stored, and the person's Retry is sent", async () => {
+    keep();
+    vi.stubGlobal("indexedDB", undefined);
+    const page = await openWindow();
+    page.connect("jrn_a");
+    await settled();
+    expect(page.sent()).toEqual([]);
+    expect(page.rows()).toMatchObject([{ unsent: true, uncertain: false }]);
+    page.app.retryUnsentMessage("t_1", page.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));
+  });
+});
