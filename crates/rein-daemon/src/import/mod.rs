@@ -802,6 +802,10 @@ struct ImportState {
 }
 
 impl ImportService {
+    pub(crate) fn importing(&self) -> bool {
+        self.single.try_lock().is_err() || self.state.try_lock().map_or(true, |state| state.running)
+    }
+
     /// Opens the service, resolving each harness's configured home.
     pub fn open(
         journal: Arc<dyn Journal>,

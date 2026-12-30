@@ -1252,8 +1252,8 @@ fn check_takeover(app: &AppHandle) -> TakeoverOutcome {
         }
         Takeover::ReplaceWhenIdle { busy: Some(busy) } => {
             diagnostics::info(&format!(
-                "reind {theirs} left by an earlier launch runs {} turn(s), {} install(s) and {} \
-                 terminal(s); it is replaced with this app's {version} once they end",
+                "reind {theirs} left by an earlier launch has not confirmed it is idle \
+                 ({} turn(s), {} install(s), {} terminal(s)); waiting to replace it with {version}",
                 busy.active_turns, busy.running_installs, busy.open_terminals
             ));
             TakeoverOutcome {

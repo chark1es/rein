@@ -3790,11 +3790,13 @@ async fn a_paused_once_task_cannot_run_the_same_slot_twice() {
 
     // Admit the slot, then hold its write lock so the run is still starting
     // when the pause lands: the window the bug lived in.
+    assert!(!fixture.service.starting_run());
     let (snapshot, reservation) = fixture
         .service
         .admit(&task.task_id, Trigger::Scheduled, Some(first_slot))
         .await
         .expect("admit");
+    assert!(fixture.service.starting_run());
     // The slot is consumed as part of its own identity when it is admitted,
     // before a harness is asked to start and before the pause can land.
     assert_eq!(

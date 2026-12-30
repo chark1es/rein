@@ -159,6 +159,15 @@ impl<T: Clone + Send + Sync + 'static> StartRegistry<T> {
         }
     }
 
+    /// A start can outlive its connection.
+    pub(crate) fn any_running(&self) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .any(|entry| matches!(entry, Entry::Running(rx) if rx.has_changed().is_ok()))
+    }
+
     /// Whether a start under this id is running now.
     #[cfg(test)]
     pub fn running(&self, start_id: &str) -> bool {
@@ -227,6 +236,7 @@ mod tests {
         while !registry.running("start-1") {
             tokio::task::yield_now().await;
         }
+        assert!(registry.any_running());
         let second = {
             let registry = Arc::clone(&registry);
             let runs = Arc::clone(&runs);
@@ -247,6 +257,7 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(first.await.unwrap(), Some(Ok(7)));
         assert_eq!(second.await.unwrap(), Some(Ok(7)));
+        assert!(!registry.any_running());
         assert_eq!(runs.load(Ordering::SeqCst), 1, "one start id runs once");
     }
 

@@ -1967,6 +1967,7 @@ impl Daemon {
         let computer_names =
             crate::computer_name::ComputerNames::load(&config.data_dir, Arc::clone(&hosts));
         let state = AppState {
+            active_requests: Arc::default(),
             manager: Arc::clone(&self.manager),
             subagents: Arc::clone(&self.subagents),
             worktrees: Arc::clone(&self.worktrees),

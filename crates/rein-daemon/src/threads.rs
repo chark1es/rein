@@ -15947,17 +15947,30 @@ impl ThreadManager {
     /// `reind update` reads this from `/healthz` and refuses to replace the
     /// binary while a turn would be interrupted.
     pub async fn active_turn_count(&self) -> usize {
+        self.active_turns_and_session_work().await.0
+    }
+
+    /// A turn can finish while the session still owns a background agent,
+    /// command, wake-up or cron job. Use the idle reaper's hold (ADR-228),
+    /// not every wait in the summary: a persistent PR watch survives a restart.
+    pub(crate) async fn active_turns_and_session_work(&self) -> (usize, bool) {
         let handles: Vec<ThreadHandle> = {
             let threads = self.inner.threads.lock().await;
             threads.values().cloned().collect()
         };
         let mut active = 0;
+        let mut held = false;
         for handle in handles {
-            if handle.read().await.active.is_some() {
+            let record = handle.read().await;
+            if record.active.is_some() {
                 active += 1;
             }
+            held |= record
+                .session
+                .generation()
+                .is_some_and(|generation| record.waits.holds_session(generation));
         }
-        active
+        (active, held)
     }
 
     /// Whether any agent works right now, for keep-awake (ADR-262): a turn

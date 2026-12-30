@@ -497,6 +497,10 @@ impl ScheduleService {
         self.inner.events.subscribe()
     }
 
+    pub(crate) fn starting_run(&self) -> bool {
+        !lock(&self.inner.in_flight).is_empty() || !lock(&self.inner.starting).is_empty()
+    }
+
     /// Every task, oldest first.
     pub async fn list(&self) -> Vec<ScheduleTask> {
         let tasks = self.inner.tasks.lock().await;

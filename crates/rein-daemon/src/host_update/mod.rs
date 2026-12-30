@@ -413,19 +413,22 @@ impl HostUpdateService {
         self.available.subscribe()
     }
 
+    pub(crate) fn busy(&self) -> bool {
+        matches!(
+            self.lock().flight,
+            Flight::Preparing { .. } | Flight::Committing { .. }
+        )
+    }
+
     /// What `Hello` reports. `allowed` is whether the connection holds the
     /// admin scope.
     pub fn self_update(&self, allowed: bool) -> SelfUpdate {
         let capability = self.backend.capability();
-        let busy = matches!(
-            self.lock().flight,
-            Flight::Preparing { .. } | Flight::Committing { .. }
-        );
         SelfUpdate {
             method: capability.method,
             blocked: capability.blocked,
             allowed,
-            busy,
+            busy: self.busy(),
             not_applied_version: capability.not_applied_version,
             available_version: self.backend.available_version(),
         }

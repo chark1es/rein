@@ -708,6 +708,14 @@ impl SubagentManager {
         *slot = Some(handle);
     }
 
+    pub(crate) async fn has_pending_work(&self) -> bool {
+        if self.inner.spawns.any_running() || self.inner.peer_spawns.any_running() {
+            return true;
+        }
+        let records = self.inner.records.lock().await;
+        self.inner.places.any_held() || records.pending().next().is_some()
+    }
+
     /// Stops the watcher. Active children keep their thread state and worktree;
     /// daemon shutdown is not a cancel.
     pub async fn shutdown(&self) {

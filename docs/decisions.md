@@ -19925,9 +19925,8 @@ without a word.
    connection and gets no token. The app loads when the endpoint is known.
 6. **A slow login shell is asked twice**, 5 s and then 20 s. The daemon starts meanwhile with the last
    good answer (`login-env`, 0600, the allow-list only, for the same `$SHELL`, without an agent socket
-   that is gone). A late answer with another `PATH` restarts an idle sidecar once. Idle means no turn, no
-   install and no running terminal (ADR-258), which `/healthz` counts as `open_terminals`; a daemon that
-   does not say is judged by the other two.
+   that is gone). A late answer with another `PATH` can restart an idle sidecar once. ADR-304
+   covers which changes matter and how the daemon confirms it is idle.
 7. **Downloads.** `reind update`: no answer is brief while bytes are held, else tried once more. The app
    resumes with `Range`/`If-Range`, keeps a verified file across launches until a newer one is ready, and
    leaves a bundle that arrived but could not be used alone for 24 h in the background. A broken connection does not count.
@@ -22719,6 +22718,10 @@ content, and a broken interface update may never draw at all.
   Refresh once with the longer deadline. Compare effective overrides for a ready, idle sidecar,
   ignoring fnm's per-shell PATH entries and a change of SSH agent while the old socket exists.
   Keep the fresh answer for the next start even when no restart is needed or the daemon is busy.
+  Require an explicit `restart_idle` from `/healthz` before an automatic replacement. Count
+  session holds (ADR-228), pending subagents, workflow drivers, scheduled starts, clones,
+  imports, updates and requests that may write alongside turns, installs and terminals.
+  This is an observation. It does not close admission between the probe and the stop.
 - One wall-clock watcher serves every desktop window running rein and all SSH forwards. A clock
   adjustment can cause an extra connection check. Embedded browser pages receive no wake event.
 - The phone starts in the system appearance. A page that has painted its first screen can release

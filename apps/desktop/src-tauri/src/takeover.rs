@@ -35,13 +35,17 @@ pub struct Health {
     pub running_installs: u64,
     /// Terminals whose shell still runs; 0 from a daemon that does not say.
     pub open_terminals: u64,
+    /// Only a daemon that checked background work can authorize replacement.
+    pub restart_idle: bool,
 }
 
 impl Health {
-    /// Whether a restart now would end nothing: no turn, no install and no
-    /// terminal, which only its tab's X closes (ADR-258).
+    /// A session may still be working after its turn ended (ADR-228).
     pub fn is_idle(&self) -> bool {
-        self.active_turns == 0 && self.running_installs == 0 && self.open_terminals == 0
+        self.restart_idle
+            && self.active_turns == 0
+            && self.running_installs == 0
+            && self.open_terminals == 0
     }
 }
 
@@ -133,6 +137,7 @@ pub fn parse_health(response: &str) -> Option<Health> {
     }
     let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
     Some(Health {
+        restart_idle: value.get("restart_idle").and_then(|v| v.as_bool()) == Some(true),
         version: value
             .get("version")
             .and_then(serde_json::Value::as_str)
@@ -159,6 +164,7 @@ mod tests {
     fn health(version: &str, active_turns: u64) -> Health {
         Health {
             version: Some(version.to_owned()),
+            restart_idle: active_turns == 0,
             active_turns,
             running_installs: 0,
             open_terminals: 0,
@@ -223,11 +229,10 @@ mod tests {
             );
             assert!(!may_replace(Some(&busy), true, 0));
         }
-        // A daemon from before the counts is judged by its turns.
+        // An older answer cannot rule out a session-bound job.
         let old = parse_health("HTTP/1.1 200 OK\r\n\r\n{\"version\":\"2.2.0\",\"active_turns\":0}")
             .expect("a health report");
-        assert_eq!(decide(Some(&old), 1, "2.3.0"), Takeover::Replace);
-        assert!(may_replace(Some(&old), true, 0));
+        assert!(!may_replace(Some(&old), true, 0));
     }
 
     #[test]
@@ -269,6 +274,7 @@ mod tests {
             decide(
                 Some(&Health {
                     version: None,
+                    restart_idle: false,
                     active_turns: 0,
                     running_installs: 0,
                     open_terminals: 0
@@ -297,6 +303,7 @@ mod tests {
             parse_health("HTTP/1.1 200 OK\r\n\r\n{\"status\":\"ok\"}"),
             Some(Health {
                 version: None,
+                restart_idle: false,
                 active_turns: 0,
                 running_installs: 0,
                 open_terminals: 0
@@ -312,10 +319,10 @@ mod tests {
             ))
             .expect("a health report")
         };
-        assert!(!health(",\"open_terminals\":1").is_idle());
-        assert!(health(",\"open_terminals\":0").is_idle());
-        assert!(!health(",\"running_installs\":1").is_idle());
-        // A daemon from before the field is judged by what it does say.
-        assert!(health("").is_idle());
+        assert!(!health(",\"restart_idle\":true,\"open_terminals\":1").is_idle());
+        assert!(health(",\"restart_idle\":true,\"open_terminals\":0").is_idle());
+        assert!(!health(",\"restart_idle\":true,\"running_installs\":1").is_idle());
+        assert!(!health(",\"restart_idle\":false").is_idle());
+        assert!(!health("").is_idle());
     }
 }
