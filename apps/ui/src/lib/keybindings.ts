@@ -659,7 +659,7 @@ export function physicalKey(event: KeyPress): string | null {
 /** Whether an Alt key that is no AltGr is down, by the keys pressed themselves. */
 const alt = { down: false };
 
-if (typeof window !== "undefined") {
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   const note = (event: KeyboardEvent) => {
     // AltGr names itself; where a layout has none, the right key is an Alt too.
     if (event.key === "Alt") alt.down = event.type === "keydown";
