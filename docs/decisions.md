@@ -23511,8 +23511,10 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   Where storage is blocked for good,
   nobody could review at all, so **Keep until reload** takes the comment anyway, and a browser tab asks before
   it is left. That question now covers everything of a started review that is not stored. A changed comment that
-  waits for storage is a draft of its own once another window has submitted or removed the comment it changed. A
-  comment or summary that is discarded while storage refuses goes only as it was then: words another window gave it since stay.
+  waits for storage is a draft of its own once another window has submitted or removed the comment it changed, or gave it
+  other words. A change made late undoes nothing that another window chose or wrote since the press: a discard takes only
+  the words that were on screen, a summary goes below the other window's, and a shortcut, or **Reset all**, leaves later
+  choices as they are.
 - **The latest thing opened stays in front.** An image link notes what is open at the press: the view, the
   panel, the preview, the draft, dialogs and menus. If something was opened by the time its image comes, the
   viewer stays closed. What was closed meanwhile does not count.

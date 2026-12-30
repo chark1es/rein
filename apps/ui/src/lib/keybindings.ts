@@ -816,14 +816,20 @@ function commit(change: (latest: Record<string, unknown>) => Record<string, unkn
   storedOverrides.update(change);
 }
 
-/** Gives `id` a binding of its own, or takes it back with `null`. */
+/**
+ * Gives `id` a binding of its own, or takes it back with `null`. Made late, because
+ * storage refused it, it does not undo what another window chose for `id` since.
+ */
 function commitOwn(id: CommandId, binding: string | null): void {
+  storedOverrides.sync();
+  const seen = storedOverrides.get()[id];
   // Nothing waits, so what was reset before is stored: from here on it is as any other.
   if (storedOverrides.isStored()) resetHere.clear();
   if (binding === null) resetHere.add(id);
   else resetHere.delete(id);
   dropped.delete(id);
   commit((latest) => {
+    if (latest[id] !== seen) return latest;
     const { [id]: _own, ...rest } = latest;
     return binding === null ? rest : { ...rest, [id]: binding };
   });
@@ -999,7 +1005,12 @@ export function resetBinding(id: CommandId): void {
 export function resetAllBindings(): void {
   dropped.clear();
   resetHere.clear();
-  commit(() => ({}));
+  storedOverrides.sync();
+  // Only what was there at the press: another window can choose one before this is stored.
+  const seen = storedOverrides.get();
+  commit((latest) =>
+    Object.fromEntries(Object.entries(latest).filter(([id, own]) => own !== seen[id])),
+  );
 }
 
 export function matchCommand(chord: Chord): CommandId | null {

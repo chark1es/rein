@@ -220,6 +220,66 @@ describe("a started review", () => {
     expect(result.current.review.comments).toHaveLength(1);
   });
 
+  /** Runs `late` while storage refuses it, and then stores what another window has by then. */
+  const lateBeside = (
+    pull: string,
+    theirs: (now: ReturnType<typeof stored>) => object,
+    late: () => void,
+  ) => {
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    late();
+    full.mockRestore();
+    const key = JSON.stringify(["acct_1", pull]);
+    window.localStorage.setItem(REVIEWS_KEY, JSON.stringify({ [key]: theirs(stored(pull)) }));
+    window.dispatchEvent(new Event("pagehide"));
+    act(() => reloadReviews());
+  };
+  const stored = (pull: string) =>
+    parseReviews(window.localStorage.getItem(REVIEWS_KEY))[JSON.stringify(["acct_1", pull])];
+
+  it("keeps a summary typed late below the one another window wrote since", () => {
+    const pull = prKey(github, 41);
+    const { result } = renderHook(() => useDraftReview(pull, "acct_1"));
+    act(() => result.current.setSummary("First"));
+    lateBeside(
+      pull,
+      (now) => ({ ...now, summary: "Written there" }),
+      () => {
+        for (const text of ["F", "", "T", "Ty", "Typed here"]) {
+          act(() => result.current.setSummary(text));
+        }
+      },
+    );
+    expect(result.current.review.summary).toBe("Written there\n\nTyped here");
+    // Submitted as it is, nothing of it is left.
+    act(() => result.current.submitted(result.current.review));
+    expect(result.current.review.summary).toBe("");
+  });
+
+  it("undoes no words another window gave a comment by a late edit, or its discard", () => {
+    const pull = prKey(github, 42);
+    const { result } = renderHook(() => useDraftReview(pull, "acct_1"));
+    act(() => void result.current.add({ ...comment, body: "Before" }));
+    const id = result.current.review.comments[0]?.id ?? "";
+    const theirs = (body: string) => (now: ReturnType<typeof stored>) => ({
+      ...now,
+      comments: now?.comments.map((item) => ({ ...item, body })),
+    });
+    const bodies = () => result.current.review.comments.map(({ body }) => body);
+    lateBeside(pull, theirs("Written there"), () => {
+      act(() => void result.current.edit(id, "Edited", true));
+      act(() => result.current.remove(id));
+    });
+    expect(bodies()).toEqual(["Written there"]);
+    lateBeside(pull, theirs("Written there again"), () => {
+      act(() => void result.current.edit(id, "Edited", true));
+      act(() => void result.current.edit(id, "Edited twice", true));
+    });
+    expect(bodies()).toEqual(["Written there again", "Edited twice"]);
+  });
+
   it("of an account that left goes also when storage answers only at the second look", () => {
     const { result } = renderHook(() => useDraftReview(prKey(github, 22), "acct_1"));
     act(() => result.current.setSummary("Private words"));
