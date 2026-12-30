@@ -1,6 +1,7 @@
 //! Bounded work admitted after the handshake, scope and host checks.
 use super::*;
 mod shared;
+pub(super) use shared::group as path_group;
 
 // A timed-out syscall may still be in the kernel. Bound those workers
 // across connections and keep them out of Tokio's shutdown path.
@@ -8,6 +9,20 @@ static FILES: shared::Pool<rein_protocol::FsFileContent> = shared::Pool::new(8);
 static FOLDERS: shared::Pool<rein_protocol::DirectoryListing> = shared::Pool::new(4);
 static ROOTS: shared::Pool<Root> = shared::Pool::new(8);
 pub(super) const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+pub(super) const REPOSITORY_LOOKUPS: usize = 4;
+
+pub(super) async fn repository(path: String) -> Result<Option<String>, ProtoError> {
+    static NAMES: shared::Pool<Option<String>> = shared::Pool::new(REPOSITORY_LOOKUPS);
+    // These reads depend only on the absolute checkout path.
+    NAMES
+        .read(shared::Key::folder(0, Root::from(&path)), move || {
+            crate::projects::repo::read_key(std::path::Path::new(&path))
+                .map_err(|error| ProtoError::plain(ProtoErrorCode::Internal, error.to_string()))
+        })
+        .await
+        .map(Arc::unwrap_or_clone)
+}
 
 pub(super) fn read_timeout() -> ProtoError {
     ProtoError::new(

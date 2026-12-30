@@ -67,8 +67,10 @@ The project key identifies the main checkout by its canonical path.
 Linked worktrees and subdirectories share that key. Two clones of the same
 GitHub repository appear separately, even when both display the same
 `owner/name`. Folders outside Git appear under "Other folders". A folder
-and a symbolic link to it count as one project. The scan warns when it
-cannot resolve a folder.
+and a symbolic link to it count as one project. Outside Git, visits to
+subfolders keep the conversation in its original folder unless it enters a
+separate checkout. If the initial folder has disappeared, the picker looks
+for the first usable folder later in the transcript and warns about the gap.
 
 Conversations under `~/Downloads` are excluded, including when that folder
 is a symlink or the path has a Windows extended-length prefix. Both project
