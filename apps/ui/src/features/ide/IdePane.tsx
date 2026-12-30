@@ -39,7 +39,7 @@ import { useIsPhone } from "@/hooks/use-media-query";
 import { useRootFlag } from "@/hooks/use-root-flag";
 import { glyphForAgentState, glyphForThread } from "@/lib/agent";
 import { errorWords, toProtoError } from "@/lib/client/errors";
-import { readThreadDraft, writeThreadDraft } from "@/lib/drafts";
+import { drafts, readThreadDraft, writeThreadDraft } from "@/lib/drafts";
 import { machineSeed } from "@/lib/entities";
 import { monogram } from "@/lib/grouping";
 import { formatNumber, i18n } from "@/lib/i18n";
@@ -56,6 +56,7 @@ import {
   toggleTerminal,
   useApp,
 } from "@/lib/store/appStore";
+import { useWorkOwner } from "@/lib/store/cache/keptWork";
 import type { MachineKey } from "@/lib/store/machines";
 import { latestRealTurn } from "@/lib/store/projection";
 import { activeThread } from "@/lib/thread-selection";
@@ -64,7 +65,12 @@ import { CodeEditor, type CursorPosition, type EditorSnapshots } from "./CodeEdi
 import { DiffView } from "./DiffView";
 import { computeDiff } from "./diff";
 import { languageLabel } from "./language";
-import { deleteReviewComment, type ReviewComment, sendCommentsToDraft } from "./reviewComments";
+import {
+  deleteReviewComment,
+  type ReviewComment,
+  sendCommentsToDraft,
+  useKeptReviewComments,
+} from "./reviewComments";
 import { SearchPanel } from "./SearchPanel";
 import {
   baseOptions,
@@ -168,6 +174,7 @@ export function IdePane() {
     () => workspaceFor(thread, latestTurn, computer),
     [thread, latestTurn, computer],
   );
+  useKeptReviewComments(useWorkOwner(computer), threadId);
 
   const [panel, setPanel] = useState<"search" | "diff" | null>(null);
   const session = useIdeSession(workspace, panel === "diff");
@@ -406,6 +413,8 @@ export function IdePane() {
         comments,
         read: readThreadDraft,
         write: writeThreadDraft,
+        stored: (host, target, revision) =>
+          drafts.slots.kept({ scope: "thread", host, target }, revision),
         remove: deleteReviewComment,
       });
       pushToast({
