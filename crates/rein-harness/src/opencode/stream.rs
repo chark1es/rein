@@ -160,7 +160,6 @@ impl EventStream {
         let mut failures = 0u32;
         let mut reported = false;
         let mut delay = timing.retry;
-        let mut reconnect = false;
         loop {
             if self.stopped() {
                 return;
@@ -175,14 +174,13 @@ impl EventStream {
                     // (after `SUBSCRIBE_WAIT`), and a turn sent meanwhile can
                     // have started and ended unseen. With no open turn and no
                     // approvals the reconcile is a couple of cheap reads.
-                    match self.follow(response, reconnect).await {
+                    match self.follow(response).await {
                         Followed::Ended(reason) => {
                             tracing::info!(
                                 target: "rein_harness::opencode",
                                 reason,
                                 "opencode event stream ended; resubscribing"
                             );
-                            reconnect = true;
                             false
                         }
                         Followed::Stop => return,
@@ -292,18 +290,15 @@ impl EventStream {
         true
     }
 
-    async fn follow(&mut self, response: reqwest::Response, reconnect: bool) -> Followed {
+    async fn follow(&mut self, response: reqwest::Response) -> Followed {
         let silence = self.ctx.timing.silence;
         let mut stream = response.bytes_stream();
         let mut lines = SseLines::default();
         // A reconnect can find the execution still active. Its live end
         // then wins the race with reconciliation, even if tool results or
         // whole text blocks were lost during the gap.
-        let gap = if reconnect {
-            lock(&self.ctx.parser).reconnected()
-        } else {
-            None
-        };
+        // Even the first subscription may attach after a prompt was sent.
+        let gap = lock(&self.ctx.parser).reconnected();
         let mut finished = false;
         let mut deadline = tokio::time::Instant::now() + silence;
         // Subscribed first, then read: anything newer than the reads arrives
@@ -1928,6 +1923,39 @@ mod tests {
                 .as_slice(),
             [HarnessEvent::TurnCompleted { .. }]
         ));
+    }
+
+    #[test]
+    fn a_block_that_started_during_a_gap_recovers_its_beginning() {
+        for started in [false, true] {
+            let mut parser = OpenCodeParser::new();
+            parser.adopt_session(OWN);
+            parser.begin_send(100);
+            let probe = parser.reconnected().unwrap();
+            if started {
+                parser.push_value(&own("session.text.started"));
+            }
+            let events = parser.push_value(&json!({
+                "type":"session.text.delta","data":{"assistantMessageID":"a","delta":"end"}
+            }));
+            assert_eq!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, HarnessEvent::TextDelta { .. })),
+                started
+            );
+            let events = parser.settle_from_history(&probe, &saved_blocks("a", &["start and end"]));
+            if started {
+                assert!(matches!(
+                    events.as_slice(),
+                    [HarnessEvent::TurnCompleted { .. }]
+                ));
+            } else {
+                assert!(
+                    matches!(events.as_slice(), [HarnessEvent::TextDelta { text }, HarnessEvent::TurnCompleted { .. }] if text == "start and end")
+                );
+            }
+        }
     }
 
     #[test]

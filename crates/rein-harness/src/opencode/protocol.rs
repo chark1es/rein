@@ -129,6 +129,7 @@ pub struct OpenCodeParser {
     tool_calls: HashMap<String, ToolMeta>,
     finished_tools: HashSet<String>,
     reply: Vec<TextBlock>,
+    may_have_missed_start: bool,
     touched: Vec<String>,
     last_turn: Option<TurnReport>,
     turn_usage: Usage,
@@ -222,6 +223,7 @@ impl OpenCodeParser {
             tool_calls: HashMap::new(),
             finished_tools: HashSet::new(),
             reply: Vec::new(),
+            may_have_missed_start: false,
             touched: Vec::new(),
             last_turn: None,
             turn_usage: Usage::default(),
@@ -433,6 +435,8 @@ impl OpenCodeParser {
     /// A block in progress may have lost more than its end.
     pub(super) fn reconnected(&mut self) -> Option<TurnProbe> {
         let probe = self.turn_probe()?;
+        // The gap may also have covered the start of a new block.
+        self.may_have_missed_start = true;
         if let Some(last) = self.reply.last_mut().filter(|block| !block.ended) {
             last.resumed.get_or_insert_with(String::new);
         }
@@ -778,6 +782,7 @@ impl OpenCodeParser {
             "session.step.ended" => self.on_step_ended(data, created),
             "session.step.failed" => self.on_step_failed(data, created),
             "session.text.started" => {
+                self.may_have_missed_start = false;
                 self.state = AgentState::Thinking;
                 Vec::new()
             }
@@ -943,6 +948,7 @@ impl OpenCodeParser {
         if text.is_empty() || self.turn_done {
             return Vec::new();
         }
+        let after_gap = std::mem::take(&mut self.may_have_missed_start);
         let message = data["assistantMessageID"].as_str().unwrap_or_default();
         let ordinal = data["ordinal"].as_u64().unwrap_or_default();
         let mut events = Vec::new();
@@ -976,6 +982,7 @@ impl OpenCodeParser {
             self.reply.push(TextBlock {
                 message: message.to_owned(),
                 ordinal,
+                resumed: (after_gap && !ended).then(String::new),
                 ..TextBlock::default()
             });
         }
@@ -1538,6 +1545,7 @@ impl OpenCodeParser {
         self.turn_done = false;
         self.turn_error = None;
         self.pending_limit = None;
+        self.may_have_missed_start = false;
         self.reply.clear();
         self.tool_calls.clear();
         self.finished_tools.clear();
@@ -1578,6 +1586,7 @@ impl OpenCodeParser {
     fn finish_turn(&mut self, status: TurnStatus, created: Option<f64>) -> Usage {
         self.turn_error = None;
         self.turn_open = false;
+        self.may_have_missed_start = false;
         self.reply.clear();
         self.finished_tools.clear();
         self.execution_seen = false;
