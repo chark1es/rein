@@ -44,6 +44,7 @@ import {
 import type { HostSummary, ThreadSection, ThreadSummary } from "@/gen";
 import type { RowMachine } from "@/hooks/use-inbox-input";
 import { useClockText } from "@/hooks/use-now";
+import { usePress } from "@/hooks/use-press";
 import { useRowLink } from "@/hooks/use-row-link";
 import { harnessLabel, machineSeed } from "@/lib/entities";
 import { moveRowFocus } from "@/lib/focusAreas";
@@ -83,7 +84,7 @@ export type RowDragActions = {
   ) => void;
   /** Starts a range action from a row's Settle, Un-settle or Wake button. */
   onSweepPointerDown?: (
-    event: ReactPointerEvent<HTMLButtonElement>,
+    event: ReactPointerEvent<HTMLElement>,
     thread: ThreadSummary,
     section: ThreadSection,
     action: "settle" | "unsettle" | "wake",
@@ -284,6 +285,7 @@ function ThreadRowView({
   const open = onOpen ?? (() => openThread(threadId));
   const prefetch = onIntent ?? (() => prefetchThread(threadId));
   const intent = useOpenIntent(prefetch);
+  const press = usePress();
   // The row's own computer decides what it offers (ADR-115): another
   // computer's daemon may be older or newer than the one in front.
   const lifecycle = useApp((state) => threadLifecycleFor(thread.thread_id, state));
@@ -570,11 +572,14 @@ function ThreadRowView({
                 className="q-ibtn hit-area"
                 aria-label={rowAction.title}
                 tabIndex={tabStop ? 0 : -1}
-                onClick={rowAction.run}
-                onPointerDown={(event) => {
-                  if (offered && drag)
-                    drag.actions.onSweepPointerDown?.(event, thread, drag.section, offered);
-                }}
+                // The next row moves up under the pointer: a double click is for this one.
+                {...press.button(JSON.stringify([thread.thread_id, offered]), {
+                  onClick: rowAction.run,
+                  onPointerDown: (event) => {
+                    if (offered && drag)
+                      drag.actions.onSweepPointerDown?.(event, thread, drag.section, offered);
+                  },
+                })}
               >
                 <RowActionIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
               </button>

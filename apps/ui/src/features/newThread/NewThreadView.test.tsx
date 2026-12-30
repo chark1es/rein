@@ -4731,6 +4731,24 @@ describe("NewThreadView drafts", () => {
       expect(checked()).toBe("Where the agent works: New worktree");
     });
 
+    it("does not start in another checkout than the one chosen as Start was pressed", async () => {
+      mock.createThread.mockResolvedValue(true);
+      mock.projects = [{ host: "host_a", path: DEFAULT_NEW_THREAD_WORKSPACE, git: true }];
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "build it" } });
+      const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
+      fireEvent.pointerDown(start);
+      act(() => void requestComposerPicker("workspaceMode"));
+      expect(workspaceTrigger()?.getAttribute("aria-label")).toBe(
+        "Where the agent works: New worktree",
+      );
+      mock.pushToast.mockClear();
+      fireEvent.click(start, { detail: 1 });
+      // Said at once, and no start is on its way.
+      expect(mock.pushToast).toHaveBeenCalledTimes(1);
+      expect(start.disabled).toBe(false);
+    });
+
     it("leaves the workspace and branch chords alone while a start runs", async () => {
       let answer: (ok: boolean) => void = () => undefined;
       mock.createThread.mockImplementation(

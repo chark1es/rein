@@ -305,6 +305,49 @@ describe("settle then next", () => {
   });
 });
 
+describe("a new-thread draft over the open thread", () => {
+  const openDraft = () => {
+    const state = getState();
+    store.setState({
+      ...state,
+      ui: {
+        ...state.ui,
+        newThreadOpen: true,
+        newThreadPreset: { host: "host_a", workspace: "/work/api" },
+      },
+    });
+  };
+
+  it.each([
+    ["one thread is settled", () => settleAndAdvance("a1")],
+    ["several are", () => settleManyAndAdvance(["a1", "a2"])],
+  ])("stays on screen when %s under it", async (_what, act) => {
+    seed([], "a1");
+    openDraft();
+    await act();
+    expect(actions.settle).toHaveBeenCalledWith("a1");
+    expect(getState().ui.newThreadOpen).toBe(true);
+    expect(routeId()).toBe("a1");
+  });
+
+  it("stays when it was opened while the settle was on its way", async () => {
+    seed([], "a1");
+    let answer: (ok: boolean) => void = () => undefined;
+    actions.settle.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const done = settleAndAdvance("a1");
+    openDraft();
+    answer(true);
+    expect(await done).toBe(true);
+    expect(getState().ui.newThreadOpen).toBe(true);
+    expect(routeId()).toBe("a1");
+  });
+});
+
 describe("the Settle shortcut on a thread that is put away", () => {
   const settled = { settled_override: "settled", section: "settled" } as const;
 

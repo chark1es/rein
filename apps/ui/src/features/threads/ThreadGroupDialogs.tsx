@@ -24,7 +24,12 @@ import {
   type MergedGroup,
   unarchivedMembers,
 } from "@/lib/threadGroups";
-import { closeGroupDialog, useGroupDialog } from "./groupDialogs";
+import {
+  closeGroupDialog,
+  closeSavedDialog,
+  type GroupDialog,
+  useGroupDialog,
+} from "./groupDialogs";
 import {
   groupOfRow,
   makeGroup,
@@ -40,12 +45,19 @@ export function ThreadGroupDialogs() {
   const groups = useThreadGroups();
   if (!dialog) return null;
   if (dialog.kind === "assign") {
-    return <AssignForm key={dialog.ids.join("\u0000")} ids={dialog.ids} groups={groups} />;
+    return (
+      <AssignForm
+        key={dialog.ids.join("\u0000")}
+        dialog={dialog}
+        ids={dialog.ids}
+        groups={groups}
+      />
+    );
   }
   const group = groups.get(dialog.groupId);
   if (!group) return null;
   if (dialog.kind === "unpin") return <UnpinGroupConfirm key={group.id} group={group} />;
-  return <RenameForm key={group.id} group={group} />;
+  return <RenameForm key={group.id} dialog={dialog} group={group} />;
 }
 
 /**
@@ -76,7 +88,15 @@ function UnpinGroupConfirm({ group }: { group: MergedGroup }) {
  * a name and create one. A group whose threads are all settled is not
  * listed, so typing its name makes a separate group.
  */
-function AssignForm({ ids, groups }: { ids: string[]; groups: Map<string, MergedGroup> }) {
+function AssignForm({
+  dialog,
+  ids,
+  groups,
+}: {
+  dialog: GroupDialog;
+  ids: string[];
+  groups: Map<string, MergedGroup>;
+}) {
   const { t } = useTranslation(["sidebar", "dialogs", "common"]);
   const own = useApp((state) => ids.map((id) => groupOfRow(id, state)).join("\u0000"));
   const current = new Set(own.split("\u0000").filter(Boolean));
@@ -99,7 +119,7 @@ function AssignForm({ ids, groups }: { ids: string[]; groups: Map<string, Merged
     setBusy(true);
     const ok = await setThreadsGroup(ids, target);
     setBusy(false);
-    if (ok) closeGroupDialog();
+    if (ok) closeSavedDialog(dialog);
   };
 
   return (
@@ -198,7 +218,7 @@ function AssignForm({ ids, groups }: { ids: string[]; groups: Map<string, Merged
 }
 
 /** **Rename group…**: the new name reaches every computer with a member. */
-function RenameForm({ group }: { group: MergedGroup }) {
+function RenameForm({ dialog, group }: { dialog: GroupDialog; group: MergedGroup }) {
   const { t } = useTranslation(["sidebar", "dialogs", "common"]);
   const [value, setValue] = useState(group.name);
   const [busy, setBusy] = useState(false);
@@ -213,7 +233,7 @@ function RenameForm({ group }: { group: MergedGroup }) {
     setBusy(true);
     const ok = await renameThreadGroup(group, name);
     setBusy(false);
-    if (ok) closeGroupDialog();
+    if (ok) closeSavedDialog(dialog);
   };
 
   return (

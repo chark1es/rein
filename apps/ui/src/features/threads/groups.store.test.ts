@@ -1187,6 +1187,49 @@ describe("thread group writes across computers (ADR-145)", () => {
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
+  it("closes its own dialog when a save comes through, and none opened since", async () => {
+    const { ensureNamespaces } = await import("@/lib/i18n");
+    await ensureNamespaces(["dialogs"]);
+    const dialogs = await import("./groupDialogs");
+    const { ThreadGroupDialogs } = await import("./ThreadGroupDialogs");
+    let answers: Array<() => void> = [];
+    fake.overrides.local = (body) =>
+      body.type === "rename_thread_group"
+        ? new Promise((resolve) => {
+            answers.push(() => resolve({ type: "thread_group_changed", threads: 1 }));
+          })
+        : undefined;
+    const answer = () =>
+      act(async () => {
+        // The laptop is asked first; the desktop's turn comes after its answer.
+        await settle();
+        for (const each of answers) each();
+        answers = [];
+        await settle();
+        await settle();
+      });
+    render(createElement(ThreadGroupDialogs));
+    const rename = async (name: string) => {
+      act(() => dialogs.openGroupRename("g1"));
+      fireEvent.change(await screen.findByLabelText("Name"), { target: { value: name } });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+      });
+    };
+    await rename("Launch");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    act(() => dialogs.openGroupAssign(["t_desk"]));
+    const field = await screen.findByLabelText<HTMLInputElement>("Group name");
+    fireEvent.change(field, { target: { value: "Half a na" } });
+    await answer();
+    expect(screen.getByLabelText<HTMLInputElement>("Group name").value).toBe("Half a na");
+    act(() => dialogs.closeGroupDialog());
+    // Left open, the same save closes it.
+    await rename("Landing");
+    await answer();
+    expect(screen.queryByLabelText("Name")).toBeNull();
+  });
+
   it("turns Thread groups on for the computer in front only, sending nothing else", async () => {
     // Each computer has its own rules; the desktop's were read first.
     fake.overrides.local = (body) =>
