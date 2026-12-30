@@ -717,6 +717,7 @@ mod native_tails;
 mod nudge;
 mod recall;
 mod record_lock;
+mod recovery;
 mod resolved_approvals;
 mod setup_gate;
 mod upkeep;
@@ -1266,6 +1267,8 @@ struct Inner {
     local_host: HostId,
     options: ThreadManagerOptions,
     events: broadcast::Sender<WireEvent>,
+    shared_events: broadcast::Sender<Arc<WireEvent>>,
+    turn_ends: broadcast::Sender<ThreadId>,
     /// Held shut while one long job keeps the journal's writer (ADR-263).
     write_gate: Arc<record_lock::WriteGate>,
     emit_lock: record_lock::AppendLane,
@@ -1279,7 +1282,7 @@ struct Inner {
     ///
     /// A thread or agent session that would start inside one waits until the
     /// rewind has committed, so nothing can change the tree mid-restore.
-    restore_reservations: std::sync::Mutex<Vec<std::path::PathBuf>>,
+    restore_reservations: std::sync::Mutex<Vec<RestoreHold>>,
     /// The machine-wide Labs switch for "Rewind files with Edit from here".
     ///
     /// Off by default. The conversation rewind never consults it; only the
@@ -1290,6 +1293,7 @@ struct Inner {
     /// event (the Labs switch above), so the tick re-checks quiet threads at
     /// once instead of on its slow lane (ADR-124).
     quiet_epoch: AtomicU64,
+    tick_set: std::sync::Mutex<TickSet>,
     /// Ticks since the manager opened; every [`QUIET_RECHECK_TICKS`]th one
     /// re-checks quiet threads too.
     ticks: AtomicU64,
@@ -1329,6 +1333,10 @@ struct Inner {
     /// the thread it already made. An entry whose thread was deleted is left;
     /// the lookup then reports the thread as gone.
     start_index: std::sync::Mutex<HashMap<String, ThreadId>>,
+    /// No live handle, but these identities are still taken (ADR-302).
+    unknown_runs: std::sync::OnceLock<Vec<(ThreadId, Option<ThreadId>)>>,
+    quarantined: std::sync::OnceLock<HashMap<ThreadId, crate::journal::QuarantinedThread>>,
+    recovered: std::sync::RwLock<HashMap<ThreadId, ThreadHandle>>,
     ticker: std::sync::Mutex<Option<JoinHandle<()>>>,
     closed: AtomicBool,
     /// Pre-turn file snapshots for "diff vs agent changes" (IDE mode).
@@ -1935,6 +1943,15 @@ enum ThreadSettingsChange {
 }
 
 type ThreadHandle = Arc<record_lock::ThreadCell>;
+
+/// Only a tick holding the record lock may put a thread to sleep. An append
+/// puts it back before releasing that same lock. A full pass repairs missed
+/// changes, including changes made outside the journal.
+#[derive(Default)]
+struct TickSet {
+    epoch: Option<u64>,
+    active: std::collections::BTreeSet<ThreadId>,
+}
 
 /// A thread's record lock, held by [`ThreadManager::hold_thread_record`].
 pub struct ThreadRecordHold {
@@ -4463,6 +4480,13 @@ fn descendants_of(root: &ThreadId, facts: &[ThreadFact]) -> HashSet<ThreadId> {
     descendants
 }
 
+/// A startup journal's hold ends when that exact file is recovered or
+/// set aside for a replacement worktree. A live rewind has its own guard.
+struct RestoreHold {
+    workspace: std::path::PathBuf,
+    journal: Option<std::path::PathBuf>,
+}
+
 /// Holds a restore's workspace reservation until the cut commits or aborts.
 struct RestoreReservation {
     inner: Arc<Inner>,
@@ -4812,8 +4836,30 @@ impl Inner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
+            .map(|held| &held.workspace)
             .find(|reserved| crate::rewind::paths_overlap(reserved, workspace))
             .cloned()
+    }
+
+    fn hold_unresolved_restore(&self, workspace: &Path) {
+        self.hold_restore(workspace, None);
+    }
+
+    fn hold_restore(&self, workspace: &Path, journal: Option<&Path>) {
+        self.restore_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(RestoreHold {
+                workspace: workspace.to_path_buf(),
+                journal: journal.map(Path::to_path_buf),
+            });
+    }
+
+    fn release_journal(&self, journal: &Path) {
+        self.restore_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|held| held.journal.as_deref() != Some(journal));
     }
 
     /// Reserves `workspace` until the returned guard drops.
@@ -4821,10 +4867,7 @@ impl Inner {
     /// A restore holds it from before the first file write through the journal
     /// commit, so no thread or agent session can start inside the tree.
     fn reserve_restore(self: &Arc<Self>, workspace: &Path) -> RestoreReservation {
-        self.restore_reservations
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(workspace.to_path_buf());
+        self.hold_restore(workspace, None);
         RestoreReservation {
             inner: Arc::clone(self),
             workspace: workspace.to_path_buf(),
@@ -4838,7 +4881,7 @@ impl Inner {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(index) = reservations
             .iter()
-            .position(|reserved| reserved == workspace)
+            .position(|held| held.journal.is_none() && held.workspace == workspace)
         {
             reservations.remove(index);
         }
@@ -8051,6 +8094,25 @@ impl ThreadManager {
         options: ThreadManagerOptions,
         attachments: Option<Arc<dyn AttachmentResolver>>,
     ) -> Result<Self, ManagerError> {
+        Self::open_checked(
+            &mut Default::default(),
+            journal,
+            harnesses,
+            local_host,
+            options,
+            attachments,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_checked(
+        startup: &mut crate::fs::startup::StartupPaths,
+        journal: Arc<dyn Journal>,
+        harnesses: Arc<dyn crate::harnesses::HarnessCatalog>,
+        local_host: HostId,
+        options: ThreadManagerOptions,
+        attachments: Option<Arc<dyn AttachmentResolver>>,
+    ) -> Result<Self, ManagerError> {
         let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
         let clock = options
             .clock
@@ -8067,10 +8129,13 @@ impl ThreadManager {
             local_host,
             options,
             events,
+            shared_events: broadcast::channel(BROADCAST_CAPACITY).0,
+            turn_ends: broadcast::channel(BROADCAST_CAPACITY).0,
             rewind_lock: Arc::new(Mutex::new(())),
             restore_reservations: std::sync::Mutex::new(Vec::new()),
             file_rewind: Arc::new(AtomicBool::new(false)),
             quiet_epoch: AtomicU64::new(0),
+            tick_set: Default::default(),
             ticks: AtomicU64::new(0),
             closing: tokio::sync::watch::channel(false).0,
             gathering: Arc::default(),
@@ -8088,6 +8153,9 @@ impl ThreadManager {
             opened_at: std::time::SystemTime::now(),
             native_tails: native_tails::NativeTails::default(),
             start_index: std::sync::Mutex::new(HashMap::new()),
+            unknown_runs: Default::default(),
+            quarantined: Default::default(),
+            recovered: Default::default(),
             ticker: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
             snapshots: std::sync::OnceLock::new(),
@@ -8228,13 +8296,22 @@ impl ThreadManager {
         let _ = inner.self_weak.set(Arc::downgrade(&inner));
         let manager = Self { inner };
 
-        manager.inner.restore().await?;
+        manager.inner.restore(startup).await?;
         Ok(manager)
     }
 
     /// Subscribes to the live projected event stream.
     pub fn subscribe(&self) -> broadcast::Receiver<WireEvent> {
         self.inner.events.subscribe()
+    }
+
+    /// Consumers that filter by thread or event type borrow the same body.
+    pub(crate) fn subscribe_shared(&self) -> broadcast::Receiver<Arc<WireEvent>> {
+        self.inner.shared_events.subscribe()
+    }
+
+    pub(crate) fn subscribe_turn_ends(&self) -> broadcast::Receiver<ThreadId> {
+        self.inner.turn_ends.subscribe()
     }
 
     /// This daemon's host id.
@@ -9541,6 +9618,242 @@ impl ThreadManager {
         })
     }
 
+    pub(crate) fn quarantined(&self, id: &ThreadId) -> bool {
+        // Services that retire state on absence must also distinguish a
+        // supervisor hold from deletion, even with a readable child row.
+        self.inner.supervisor_held(id)
+            || self
+                .inner
+                .quarantined
+                .get()
+                .is_some_and(|ids| ids.contains_key(id))
+    }
+
+    /// For callers that would act on absence, including retention and
+    /// idempotent starts. A damaged thread must keep everything it owns.
+    pub(crate) async fn lookup_thread(
+        &self,
+        id: &ThreadId,
+    ) -> Result<Option<ThreadSummary>, ManagerError> {
+        match self.inner.handle(id).await {
+            Ok(handle) => Ok(Some(
+                handle
+                    .read()
+                    .await
+                    .summary(&self.inner.options.settings, self.now()),
+            )),
+            Err(ManagerError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn hold_recovered_run(&self, child: &ThreadId, run: crate::journal::HeldRun) {
+        if let Some(row) = self
+            .inner
+            .quarantined
+            .get()
+            .and_then(|held| held.get(child))
+        {
+            tracing::warn!(%child, parent = %run.parent, stop_owed = run.stop_owed, wake_owed = run.wake_owed,
+                "keeping the subagent record until the child can be read");
+            let _ = row.run.set(run);
+        }
+    }
+
+    // The supervisor stores these identities independently of the run JSON.
+    // A normal workflow releasing its pause cannot release a repair hold.
+    pub(crate) fn hold_unknown_runs(&self, runs: Vec<(ThreadId, Option<ThreadId>)>) {
+        let _ = self.inner.unknown_runs.set(runs);
+    }
+
+    pub(crate) fn held_child_count(&self, parent: &ThreadId) -> usize {
+        self.inner.unknown_children(parent)
+            + self.inner.quarantined.get().map_or(0, |held| {
+                held.values()
+                    .filter(|row| {
+                        row.run.get().map_or_else(
+                            || {
+                                row.delegated
+                                    && row
+                                        .parent
+                                        .as_ref()
+                                        .map_or(true, |id| id.as_ref() == Some(parent))
+                            },
+                            |run| (run.active || run.stop_owed) && &run.parent == parent,
+                        )
+                    })
+                    .count()
+            })
+    }
+
+    /// A move carries finished descendants too, including those beyond
+    /// the preview limit. Walk upward from every unreadable row.
+    pub(crate) fn owns_damaged_descendant(&self, root: &ThreadId) -> bool {
+        let held = self.inner.quarantined.get();
+        let unknown = self.inner.unknown_runs.get();
+        if held.is_none_or(|h| h.is_empty()) && unknown.is_none_or(|h| h.is_empty()) {
+            return false;
+        }
+        let parents = self
+            .inner
+            .family_parents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let belongs = |id: &ThreadId| {
+            let mut current = id;
+            let mut seen = HashSet::new();
+            while seen.insert(current) {
+                if current == root {
+                    return true;
+                }
+                let Some(next) = parents.get(current) else {
+                    break;
+                };
+                current = next;
+            }
+            false
+        };
+        unknown.is_some_and(|runs| runs.iter().any(|(parent, _)| belongs(parent)))
+            || held.is_some_and(|rows| {
+                rows.values().any(|row| {
+                    let Ok(parent) = &row.parent else { return true };
+                    parent
+                        .iter()
+                        .chain(row.run.get().map(|run| &run.parent))
+                        .any(belongs)
+                })
+            })
+    }
+
+    pub(crate) fn blocked_by_child(&self, parent: &ThreadId) -> bool {
+        self.inner.blocked_by_child(parent)
+    }
+
+    /// Keep damaged paths out of workspace_paths, which authorises access.
+    pub(crate) fn recovery_paths(&self) -> Option<Vec<String>> {
+        let mut paths = Vec::new();
+        for row in self.inner.quarantined.get()?.values() {
+            paths.push(row.workspace.clone()?);
+            paths.extend(self.folder_checkouts(&row.id));
+            paths.extend(row.project.as_ref().ok()?.iter().cloned());
+        }
+        paths
+            .iter()
+            .all(|path| Path::new(path).is_absolute())
+            .then_some(paths)
+    }
+
+    pub(crate) fn protected_snapshot_ids(&self) -> Vec<ThreadId> {
+        self.inner
+            .quarantined
+            .get()
+            .into_iter()
+            .flat_map(|held| held.keys().cloned())
+            .chain(
+                self.inner
+                    .unknown_runs
+                    .get()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(_, child)| child.clone()),
+            )
+            .collect()
+    }
+
+    async fn check_restore_overlap(&self, workspace: &Path) -> Result<(), ManagerError> {
+        // A file rewind affects checkouts. A missing sidebar project on
+        // a damaged row does not make its known checkout ambiguous.
+        let paths = self.inner.quarantined.get().and_then(|held| {
+            let mut paths = Vec::new();
+            for row in held.values() {
+                paths.push(row.workspace.clone()?);
+                paths.extend(self.folder_checkouts(&row.id));
+            }
+            paths
+                .iter()
+                .all(|path| Path::new(path).is_absolute())
+                .then_some(paths)
+        });
+        if paths.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(());
+        }
+        let workspace = workspace.to_owned();
+        if tokio::task::spawn_blocking(move || {
+            paths.is_none_or(|paths| {
+                paths
+                    .iter()
+                    .any(|path| crate::rewind::paths_overlap(&workspace, Path::new(path)))
+            })
+        })
+        .await
+        .unwrap_or(true)
+        {
+            return Err(ManagerError::Refused {
+                message: "Restoring files could erase work owned by an unreadable thread.".into(),
+                hint: Some("Recover the damaged thread before restoring this checkout.".into()),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn protected_workspaces(&self) -> Option<Vec<String>> {
+        let mut paths = self.recovery_paths()?;
+        paths.extend(self.workspace_paths().await);
+        Some(paths)
+    }
+
+    /// Check every workspace, including additional project checkouts. A
+    /// missing path or failed comparison cannot release a folder.
+    pub(crate) async fn recovery_holds_folder(&self, folder: &Path) -> bool {
+        if self.inner.restore_conflict(folder).is_some() {
+            return true;
+        }
+        let Some(paths) = self.recovery_paths() else {
+            return true;
+        };
+        if paths.is_empty() {
+            return false;
+        }
+        let folder = folder.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let targets = crate::worktrees::workspace_forms(&folder);
+            paths.iter().any(|path| {
+                crate::worktrees::workspace_forms(Path::new(path))
+                    .iter()
+                    .any(|workspace| targets.iter().any(|target| workspace.starts_with(target)))
+            })
+        })
+        .await
+        .unwrap_or(true)
+    }
+
+    fn check_recovery_ids(
+        &self,
+        thread: Option<&ThreadId>,
+        start: Option<&str>,
+    ) -> Result<(), ManagerError> {
+        if thread.is_some_and(|id| self.quarantined(id))
+            || start
+                .and_then(|id| self.thread_for_start(id))
+                .is_some_and(|id| self.quarantined(&id))
+        {
+            return Err(ManagerError::Conflict(
+                "thread unavailable after journal recovery".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check the handle and wait out a pending creation, as get_thread does,
+    /// before reading one turn from the journal.
+    pub(crate) async fn turn_journal(&self, id: &ThreadId) -> Result<&dyn Journal, ManagerError> {
+        let handle = self.inner.handle(id).await?;
+        if handle.read().await.closed {
+            return Err(ManagerError::NotFound(format!("thread {id} is closed")));
+        }
+        Ok(self.inner.journal.as_ref())
+    }
+
     /// The thread a client start id created, when one did.
     ///
     /// Covers every thread created with a start id since the journal began,
@@ -9664,6 +9977,9 @@ impl ThreadManager {
     /// hand. And a message left in the queue once the turn ended waits for
     /// the person: what starts by itself starts in the turn's own settlement.
     pub(crate) async fn owes_turn(&self, thread_id: &ThreadId) -> bool {
+        if self.quarantined(thread_id) || self.blocked_by_child(thread_id) {
+            return true;
+        }
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return false;
         };
@@ -9717,6 +10033,9 @@ impl ThreadManager {
     /// work), and then the processes themselves, for harnesses that report
     /// nothing. When those cannot be read, something may be running.
     pub(crate) async fn folder_in_use(&self, dir: &Path) -> bool {
+        if self.recovery_holds_folder(dir).await {
+            return true;
+        }
         let real = std::fs::canonicalize(dir).ok();
         let handles: Vec<ThreadHandle> = {
             let threads = self.inner.threads.lock().await;
@@ -10354,6 +10673,7 @@ impl ThreadManager {
         grant: Option<WorkGrant>,
         pull: Option<crate::worktrees::create::PullRequestBase>,
     ) -> Result<CreatedThread, ManagerError> {
+        self.check_recovery_ids(request.thread_id.as_ref(), request.start_id.as_deref())?;
         request.workspace_path = expand_home(&request.workspace_path);
         request.model = request.model.trim().to_owned();
         // A thread runs exactly the model the person chose (the picker starts
@@ -10951,6 +11271,7 @@ impl ThreadManager {
         request: NewImportedThread,
         start_id: Option<String>,
     ) -> Result<bool, ManagerError> {
+        self.check_recovery_ids(None, start_id.as_deref())?;
         if self.inner.harnesses.get(request.harness).is_none() {
             return Err(harness_unavailable(
                 self.inner.harnesses.as_ref(),
@@ -12256,7 +12577,11 @@ impl ThreadManager {
             // A known trade-off: a turn on an overlapping checkout that starts
             // in the short window before the scan is refused even when the
             // scan then refuses this rewind too.
+            if self.inner.restore_conflict(&workspace).is_some() {
+                return Err(ManagerError::Conflict("An interrupted restore still holds this checkout. Check the restore journal before retrying.".into()));
+            }
             reservation = Some(self.inner.reserve_restore(&workspace));
+            self.check_restore_overlap(&workspace).await?;
             let pause = self
                 .inner
                 .rewind_scan_pause
@@ -12289,12 +12614,12 @@ impl ThreadManager {
                     ),
                 });
             }
-            let workspace = workspace.clone();
+            let prepare_workspace = workspace.clone();
             let thread = thread_id.clone();
             let turns = removed.clone();
             let prepare_store = Arc::clone(&store);
             let prepared_restore = match tokio::task::spawn_blocking(move || {
-                crate::rewind::prepare_restore(&prepare_store, &workspace, &thread, &turns)
+                crate::rewind::prepare_restore(&prepare_store, &prepare_workspace, &thread, &turns)
             })
             .await
             {
@@ -12309,6 +12634,7 @@ impl ThreadManager {
                     });
                 }
                 Err(error) => {
+                    self.inner.hold_unresolved_restore(&workspace);
                     return Err(ManagerError::Internal(format!(
                         "the file restore did not finish: {error}"
                     )));
@@ -12338,6 +12664,7 @@ impl ThreadManager {
             {
                 Ok(result) => result,
                 Err(error) => {
+                    self.inner.hold_unresolved_restore(&workspace);
                     return Err(ManagerError::Internal(format!(
                         "the file restore did not finish: {error}"
                     )));
@@ -12346,11 +12673,13 @@ impl ThreadManager {
             let outcome = match applied {
                 Ok(outcome) => outcome,
                 Err(message) => {
+                    if prepared_restore.unresolved() {
+                        self.inner.hold_unresolved_restore(&workspace);
+                    }
                     return Err(ManagerError::Refused {
                         message,
                         hint: Some(
-                            "Check that the worktree is writable and try again; nothing was changed"
-                                .into(),
+                            "Check the restore journal and worktree before retrying.".into(),
                         ),
                     });
                 }
@@ -12444,6 +12773,9 @@ impl ThreadManager {
             if let Some(prepared) = &prepared
                 && let Err(rollback) = crate::rewind::abort_restore(prepared)
             {
+                if let Some(held) = &reservation {
+                    self.inner.hold_unresolved_restore(&held.workspace);
+                }
                 tracing::error!(
                     %rollback,
                     "an abandoned rewind could not put its files back; the restore journal is kept for the next startup"
@@ -17625,6 +17957,9 @@ impl ThreadManager {
         for handle in handles {
             let (thread_id, turn_id) = {
                 let record = handle.lock().await;
+                if self.inner.supervisor_held(&record.meta.thread_id) {
+                    continue;
+                }
                 let Some(mark) = record.meta.restart.interrupted.as_ref() else {
                     continue;
                 };
@@ -18608,7 +18943,7 @@ impl ThreadManager {
         thread_id: &ThreadId,
         since_seq: u64,
     ) -> Result<ThreadSnapshot, ManagerError> {
-        let handle = self.inner.handle(thread_id).await?;
+        let handle = self.read_handle(thread_id).await?;
         let summary = {
             let record = handle.read().await;
             record.summary(&self.inner.options.settings, self.now())
@@ -18661,7 +18996,7 @@ impl ThreadManager {
         max_bytes: usize,
         skip_summaries: bool,
     ) -> Result<ThreadSnapshot, ManagerError> {
-        let handle = self.inner.handle(thread_id).await?;
+        let handle = self.read_handle(thread_id).await?;
         let summary = {
             let record = handle.read().await;
             record.summary(&self.inner.options.settings, self.now())
@@ -18710,7 +19045,7 @@ impl ThreadManager {
         limits: Option<(usize, usize)>,
         skip_summaries: bool,
     ) -> Result<ThreadSnapshot, ManagerError> {
-        let handle = self.inner.handle(thread_id).await?;
+        let handle = self.read_handle(thread_id).await?;
         let (summary, approvals, secrets, guests) = {
             let record = handle.read().await;
             // An answer on its way holds its card outside the map; it is
@@ -18850,6 +19185,21 @@ impl ThreadManager {
                         %error,
                         "a restore journal cannot be read; leaving its files and journal alone"
                     );
+                    if let Some(id) = journal.thread_id() {
+                        let workspace = match self.inner.handle(id).await {
+                            Ok(handle) => Some(handle.read().await.meta.workspace_path.clone()),
+                            Err(_) => self
+                                .inner
+                                .quarantined
+                                .get()
+                                .and_then(|rows| rows.get(id))
+                                .and_then(|row| row.workspace.clone()),
+                        };
+                        if let Some(path) = workspace {
+                            self.inner
+                                .hold_restore(Path::new(&path), Some(journal.path()));
+                        }
+                    }
                     self.notice_restore_left_alone(
                         journal.thread_id().cloned(),
                         format!(
@@ -18860,6 +19210,12 @@ impl ThreadManager {
                     continue;
                 }
             };
+            // Keep the reservation on every failure, including an owner
+            // whose saved thread itself needs repair. Only a proven commit
+            // or a complete rollback releases this checkout. A fresh checkout
+            // at the same path sets this exact journal aside first.
+            self.inner
+                .hold_restore(pending.workspace(), Some(journal.path()));
             let thread_id = pending.thread_id().clone();
             // The journal's folder must still be the checkout the thread was
             // created in: the same git dir and common dir. A moved worktree
@@ -18946,10 +19302,11 @@ impl ThreadManager {
                 );
                 self.notice_restore_left_alone(
                     Some(thread_id.clone()),
-                    "an interrupted file restore was left alone and will be retried at the next start"
-                        .into(),
+                    format!("An interrupted file restore still holds this checkout. {error}"),
                 )
                 .await;
+            } else {
+                self.inner.release_journal(journal.path());
             }
         }
         Ok(())
@@ -18992,7 +19349,14 @@ impl ThreadManager {
             let threads = self.inner.threads.lock().await;
             threads.values().cloned().collect()
         };
-        let mut paths = Vec::new();
+        let mut paths: Vec<_> = self
+            .inner
+            .restore_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|held| held.workspace.display().to_string())
+            .collect();
         for handle in handles {
             let record = handle.read().await;
             if record.active.is_some() && except != Some(&record.meta.thread_id) {
@@ -19012,6 +19376,7 @@ impl ThreadManager {
             threads.values().cloned().collect()
         };
         let mut paths = Vec::new();
+        let mut seen = HashSet::new();
         for handle in handles {
             let record = handle.read().await;
             let workspace = record.meta.workspace_path.clone();
@@ -19019,12 +19384,50 @@ impl ThreadManager {
             // too: nothing may sweep them as an unfinished create (ADR-278).
             let checkouts = self.folder_checkouts(&record.meta.thread_id);
             for path in std::iter::once(workspace).chain(checkouts) {
-                if !path.is_empty() && !paths.contains(&path) {
+                if !path.is_empty() && seen.insert(path.clone()) {
                     paths.push(path);
                 }
             }
         }
         paths
+    }
+
+    /// Fill only the missing startup hints. A checkout restored or changed
+    /// while the probe was running keeps its own newer branch information.
+    pub(crate) async fn publish_workspace_facts(
+        &self,
+        facts: &HashMap<String, (Option<String>, bool)>,
+    ) {
+        if facts.is_empty() {
+            return;
+        }
+        let handles: Vec<_> = self.inner.threads.lock().await.values().cloned().collect();
+        for handle in handles {
+            if !facts.contains_key(&handle.read().await.meta.workspace_path) {
+                continue;
+            }
+            let mut record = handle.lock().await;
+            let Some((branch, linked)) = facts.get(&record.meta.workspace_path) else {
+                continue;
+            };
+            if record.closed
+                || self.is_closing()
+                || self.quarantined(&record.meta.thread_id)
+                || record.linked_worktree
+            {
+                continue;
+            }
+            if !*linked && (record.branch.is_some() || branch.is_none()) {
+                continue;
+            }
+            if record.branch.is_none() {
+                record.branch = branch.clone();
+            }
+            record.linked_worktree = *linked;
+            if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
+                tracing::warn!(%error,"could not publish delayed workspace details");
+            }
+        }
     }
 
     /// Searches message text and linked pull requests of the top-level
@@ -19035,18 +19438,36 @@ impl ThreadManager {
         before_seq: Option<u64>,
         limit: Option<u32>,
     ) -> Result<crate::thread_search::SearchPage, crate::journal::JournalError> {
-        let visible: std::collections::HashSet<ThreadId> = self
-            .list_threads(&ThreadFilter {
-                include_snoozed: true,
-                ..ThreadFilter::default()
-            })
-            .await
-            .into_iter()
-            .map(|summary| summary.thread_id)
-            .collect();
-        crate::thread_search::search(
+        self.search_threads_in(query, before_seq, limit, None).await
+    }
+
+    pub(crate) async fn search_threads_in(
+        &self,
+        query: &str,
+        before_seq: Option<u64>,
+        limit: Option<u32>,
+        scope: Option<(&HashSet<ThreadId>, &HostId, &ThreadId)>,
+    ) -> Result<crate::thread_search::SearchPage, crate::journal::JournalError> {
+        crate::thread_search::search_matching(
             self.inner.journal.as_ref(),
-            &visible,
+            scope.map(|(ids, _, _)| ids),
+            |id| async move {
+                if let Some((_, host, caller)) = scope
+                    && &id != caller
+                {
+                    return self.permits_agent_control(&id, host, None).await;
+                }
+                let Ok(handle) = self.inner.handle(&id).await else {
+                    return false;
+                };
+                if handle.membership.owner.is_some() {
+                    return false;
+                }
+                let record = handle.read().await;
+                !record.closed
+                    && record.meta.parent_thread_id.is_none()
+                    && record.meta.side_chat_of.is_none()
+            },
             query,
             before_seq,
             limit,
@@ -19056,6 +19477,14 @@ impl ThreadManager {
 
     /// Lists thread projections with the protocol filter applied.
     pub async fn list_threads(&self, filter: &ThreadFilter) -> Vec<ThreadSummary> {
+        self.list_threads_in(filter, None).await
+    }
+
+    pub(crate) async fn list_threads_in(
+        &self,
+        filter: &ThreadFilter,
+        project: Option<&str>,
+    ) -> Vec<ThreadSummary> {
         #[cfg(test)]
         if let Some(signal) = self
             .inner
@@ -19068,54 +19497,70 @@ impl ThreadManager {
         }
         let handles: Vec<ThreadHandle> = {
             let threads = self.inner.threads.lock().await;
-            threads.values().cloned().collect()
+            let recovered = self.recovered();
+            threads
+                .values()
+                .chain(recovered.values())
+                .filter(|handle| {
+                    filter.include_children
+                        || filter.include_side_chats
+                        || handle.membership.owner.is_none()
+                })
+                .filter(|handle| project.is_none_or(|folder| handle.membership.in_project(folder)))
+                .cloned()
+                .collect()
         };
-
+        let needle = filter.search.as_ref().map(|search| search.to_lowercase());
         let mut summaries = Vec::with_capacity(handles.len());
         for handle in handles {
             let record = handle.read().await;
-            let summary = record.summary(&self.inner.options.settings, self.now());
-            let snoozed = is_snoozed(&record.state, self.now());
-            drop(record);
-
-            if snoozed && !filter.include_snoozed {
-                continue;
-            }
-            if !filter.include_children
-                && (summary.parent_thread_id.is_some()
-                    || (summary.side_chat_of.is_some() && !filter.include_side_chats))
+            let meta = &record.meta;
+            let now = self.now();
+            if (!filter.include_snoozed && is_snoozed(&record.state, now))
+                || (!filter.include_children
+                    && (meta.parent_thread_id.is_some()
+                        || (meta.side_chat_of.is_some() && !filter.include_side_chats)))
+                || filter.host.as_ref().is_some_and(|host| &meta.host != host)
+                || filter
+                    .harness
+                    .is_some_and(|harness| meta.harness != harness)
+                || needle.as_ref().is_some_and(|needle| {
+                    !needle.is_empty() && !meta.title.to_lowercase().contains(needle)
+                })
+                || project.is_some_and(|folder| {
+                    !groups::in_project(
+                        folder,
+                        &meta.workspace_path,
+                        meta.project_path_ref(),
+                        meta.worktree_identity
+                            .as_ref()
+                            .map(|id| id.common_dir.as_str()),
+                    )
+                })
             {
                 continue;
             }
-            if !filter.tabs.is_empty() && !filter.tabs.contains(&summary.tab) {
-                continue;
+            let summary = record.summary(&self.inner.options.settings, now);
+            if filter.tabs.is_empty() || filter.tabs.contains(&summary.tab) {
+                summaries.push(summary);
             }
-            if let Some(host) = &filter.host
-                && &summary.host != host
-            {
-                continue;
-            }
-            if let Some(harness) = filter.harness
-                && summary.harness != harness
-            {
-                continue;
-            }
-            if let Some(search) = &filter.search {
-                let needle = search.to_lowercase();
-                if !needle.is_empty() && !summary.title.to_lowercase().contains(&needle) {
-                    continue;
-                }
-            }
-            summaries.push(summary);
         }
 
         // A thread whose first append failed while this list waited on it
         // was taken out of the map again: it never existed (ADR-204 §2).
         {
             let threads = self.inner.threads.lock().await;
-            summaries.retain(|summary| threads.contains_key(summary.thread_id.as_str()));
+            let recovered = self.recovered();
+            summaries.retain(|summary| {
+                threads.contains_key(summary.thread_id.as_str())
+                    || recovered.contains_key(&summary.thread_id)
+            });
         }
-        summaries.sort_by_key(|left| std::cmp::Reverse(left.last_activity));
+        summaries.sort_by(|a, b| {
+            b.last_activity
+                .cmp(&a.last_activity)
+                .then_with(|| a.thread_id.as_str().cmp(b.thread_id.as_str()))
+        });
         summaries
     }
 
@@ -20045,7 +20490,7 @@ impl Inner {
         let Some(meter) = self.meter.get().cloned() else {
             return;
         };
-        let schedules = match meter.schedules().await {
+        let schedules = match meter.live_schedules().await {
             Ok(schedules) => schedules,
             Err(error) => {
                 tracing::warn!(%error, "could not re-read auto-resume schedules");
@@ -20125,6 +20570,11 @@ impl Inner {
         let mut recheck_failed = false;
         for handle in handles {
             let mut record = handle.lock().await;
+            if self.supervisor_held(&record.meta.thread_id) {
+                // Even an absent ledger row cannot release a parked prompt
+                // when the supervisor could not establish its owner.
+                continue;
+            }
             let key = record.meta.thread_id.as_str().to_owned();
             let before = record.signature(&self.options.settings, self.now());
             let restored_parked = std::mem::take(&mut record.restored_parked);
@@ -20637,7 +21087,80 @@ impl Inner {
         root
     }
 
+    fn supervisor_held(&self, child: &ThreadId) -> bool {
+        self.unknown_runs
+            .get()
+            .is_some_and(|runs| runs.iter().any(|(_, id)| id.as_ref() == Some(child)))
+    }
+
+    fn unknown_children(&self, parent: &ThreadId) -> usize {
+        self.unknown_runs
+            .get()
+            .into_iter()
+            .flatten()
+            .filter(|(id, child)| {
+                id == parent
+                    && !child.as_ref().is_some_and(|child| {
+                        self.quarantined
+                            .get()
+                            .is_some_and(|held| held.contains_key(child))
+                    })
+            })
+            .count()
+    }
+
+    fn blocked_by_child(&self, parent: &ThreadId) -> bool {
+        self.held_children_of(parent).next().is_some() || self.unknown_children(parent) > 0
+    }
+
+    fn held_children_of<'a>(
+        &'a self,
+        parent: &'a ThreadId,
+    ) -> impl Iterator<Item = &'a crate::journal::QuarantinedThread> {
+        self.quarantined
+            .get()
+            .into_iter()
+            .flat_map(|held| held.values())
+            .filter(|row| row.owes_parent())
+            .filter(move |row| {
+                row.run.get().is_some_and(|run| &run.parent == parent)
+                    || row
+                        .parent
+                        .as_ref()
+                        .map_or(true, |id| id.as_ref() == Some(parent))
+            })
+    }
+
     async fn handle(&self, thread_id: &ThreadId) -> Result<ThreadHandle, ManagerError> {
+        if self.supervisor_held(thread_id) {
+            return Err(ManagerError::Conflict(
+                "This child’s saved supervisor record needs repair.".into(),
+            ));
+        }
+        if self
+            .quarantined
+            .get()
+            .is_some_and(|rows| rows.contains_key(thread_id))
+        {
+            if self
+                .recovered
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(thread_id)
+            {
+                return Err(ManagerError::Refused {
+                    message: "This recovered conversation is open for reading.".into(),
+                    hint: Some("Restart rein to use this thread again.".into()),
+                });
+            }
+            return Err(ManagerError::Refused {
+                message: format!("Thread {thread_id} exists but its saved data could not be read."),
+                hint: Some(
+                    "Keep a copy of the journal. Have the saved data repaired before retrying."
+                        .into(),
+                ),
+            });
+        }
         self.threads
             .lock()
             .await
@@ -21831,6 +22354,7 @@ impl Inner {
     }
 
     fn broadcast(&self, thread_id: &ThreadId, wire: &[Event], seqs: &[u64]) {
+        self.tick_set().active.insert(thread_id.clone());
         // Clients drop any row at or below the last one they saw, so a row
         // published after a later one is lost to them: every publish holds
         // `emit_lock` from its append to here.
@@ -21843,11 +22367,20 @@ impl Inner {
             );
         }
         for (event, seq) in wire.iter().zip(seqs.iter()) {
-            let _ = self.events.send(WireEvent {
+            if let Event::TurnCompleted { thread_id, .. } = event {
+                let _ = self.turn_ends.send(thread_id.clone());
+            }
+            let body = || WireEvent {
                 seq: *seq,
                 thread_id: thread_id.clone(),
                 event: event.clone(),
-            });
+            };
+            if self.shared_events.receiver_count() > 0 {
+                let _ = self.shared_events.send(Arc::new(body()));
+            }
+            if self.events.receiver_count() > 0 {
+                let _ = self.events.send(body());
+            }
         }
     }
 
@@ -21888,6 +22421,7 @@ impl Inner {
             .into_iter()
             .find(|turn| &turn.turn_id == turn_id)
             .ok_or_else(|| ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()))?;
+        let pending: HashSet<_> = pending.into_iter().collect();
         for item in turn.items {
             if let crate::journal::JournaledItem::Item {
                 item:
@@ -21938,7 +22472,17 @@ impl Inner {
     ) -> Result<Vec<HistoryMessage>, ManagerError> {
         let events = self
             .journal
-            .read_wire_since(thread_id, 0)
+            .read_wire_of_types(
+                thread_id,
+                &[
+                    // Exactly the inputs to history_turn and TurnCuts::apply.
+                    "turn_started",
+                    "message_delta",
+                    "item_completed",
+                    "tool_call",
+                    "thread_rewound",
+                ],
+            )
             .await
             .map_err(|error| {
                 ManagerError::Internal(format!(
@@ -21959,6 +22503,15 @@ impl Inner {
             })?
             .into_iter()
             .collect();
+        Ok(self.fold_history(events, &pending, self.now()))
+    }
+
+    fn fold_history(
+        &self,
+        events: Vec<WireEvent>,
+        pending: &HashSet<String>,
+        fallback: DateTime<Utc>,
+    ) -> Vec<HistoryMessage> {
         // The turns a rewind removed, found before any row is kept: a late
         // delta, completion or tool row of one must not put back text the
         // person edited away (search and run history leave them out too).
@@ -21971,7 +22524,6 @@ impl Inner {
             cuts.apply(&wire.event);
         }
         let removed = cuts.into_removed();
-        let fallback = self.now();
         // A message is grouped by the turn that delivered it, and turns are
         // ordered by when they were first seen. A message queued while another
         // turn runs is journaled under its own turn id before the running
@@ -22074,7 +22626,7 @@ impl Inner {
         // A stable sort keeps arrival order inside one turn, so a queued
         // prompt never jumps ahead of the reply it queued behind.
         entries.sort_by_key(|(rank, _)| *rank);
-        Ok(entries.into_iter().map(|(_, message)| message).collect())
+        entries.into_iter().map(|(_, message)| message).collect()
     }
 
     /// The suggestion gate a session of this thread starts with (ADR-143),
@@ -22227,10 +22779,14 @@ impl Inner {
         self.learned_context_window(record.meta.harness, &run?.model)
     }
 
-    async fn restore(self: &Arc<Self>) -> Result<(), ManagerError> {
+    async fn restore(
+        self: &Arc<Self>,
+        startup: &mut crate::fs::startup::StartupPaths,
+    ) -> Result<(), ManagerError> {
+        let mut damaged = Vec::new();
         let metas = self
             .journal
-            .list_threads()
+            .restore_threads(&mut damaged)
             .await
             .map_err(|error| ManagerError::Internal(error.to_string()))?;
         // Every family link is known before any restored thread emits, so a
@@ -22260,11 +22816,34 @@ impl Inner {
         } else {
             None
         };
-        let mut migration_failed = false;
+        let mut migrated = match (migration_anchor, self.journal.sql_pool()) {
+            (Some(anchor), Some(pool)) => crate::journal::upkeep::migrated_threads(pool, anchor)
+                .await
+                .map_err(|error| ManagerError::Internal(error.to_string()))?,
+            _ => HashSet::new(),
+        };
+        let previous_count = migrated.len();
+        let mut migration_failed = !damaged.is_empty();
+        let mut quarantined = HashMap::new();
+        for held in damaged {
+            if let Some(start_id) = held.start_id.clone() {
+                self.start_index
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(start_id, held.id.clone());
+            }
+            quarantined.insert(held.id.clone(), held);
+        }
         // Every thread's branch and checkout kind, read once per workspace
         // and off the async workers (ADR-125).
-        let workspace_facts =
-            probe_workspaces(metas.iter().map(|meta| meta.workspace_path.clone())).await;
+        if let Some(folders) = &startup.folders {
+            for meta in &metas {
+                startup.roots.extend(folders.checkouts(&meta.thread_id));
+            }
+        }
+        let workspace_facts = startup
+            .probe(metas.iter().map(|meta| meta.workspace_path.clone()))
+            .await;
         // Every harness compaction the old daemon left running, found for
         // all threads in one indexed read (ADR-245): a record is open only
         // in the daemon that saw it start, so each one is closed below,
@@ -22283,6 +22862,25 @@ impl Inner {
                 .is_none_or(|threads| threads.contains(thread_id))
         };
 
+        let mut states = HashMap::new();
+        let mut native = None;
+        if let Some(reader) = self.journal.recovery_reader() {
+            if !migrate || !migrated.is_empty() {
+                states = crate::journal::upkeep::restore_states(
+                    reader,
+                    &metas,
+                    migrate.then_some(&migrated),
+                )
+                .await
+                .map_err(|error| ManagerError::Internal(error.to_string()))?;
+            }
+            native = Some(
+                crate::journal::upkeep::native_threads(reader)
+                    .await
+                    .map_err(|error| ManagerError::Internal(error.to_string()))?,
+            );
+        }
+
         for mut meta in metas {
             if let Some(reading) = &meta.context
                 && let Some(window) = reading.window
@@ -22295,6 +22893,62 @@ impl Inner {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(start_id, meta.thread_id.clone());
             }
+            let state = if let Some(anchor) =
+                migration_anchor.filter(|_| !migrated.contains(&meta.thread_id))
+            {
+                let mut domain = match self.journal.read_domain(&meta.thread_id).await {
+                    Ok(domain) => domain,
+                    Err(error) if error.is_damaged_row() => {
+                        tracing::error!(thread_id = %meta.thread_id, "thread quarantined during lifecycle migration (ADR-302)");
+                        migration_failed = true;
+                        quarantined.insert(meta.thread_id.clone(), (&meta).into());
+                        continue;
+                    }
+                    Err(error) => return Err(ManagerError::Internal(error.to_string())),
+                };
+                let events = crate::thread_lifecycle::lifecycle_v2_events(
+                    &meta,
+                    &domain,
+                    anchor,
+                    self.now(),
+                );
+                if !events.is_empty() {
+                    match self.journal.append(&meta, &events, &[]).await {
+                        Ok(_) => {
+                            domain.extend(events);
+                            migrated.insert(meta.thread_id.clone());
+                        }
+                        Err(error) => {
+                            // The thread keeps its replayed state and the
+                            // migration runs again at the next start.
+                            migration_failed = true;
+                            tracing::error!(%error, thread = %meta.thread_id, "could not migrate a thread's lifecycle");
+                        }
+                    }
+                } else {
+                    migrated.insert(meta.thread_id.clone());
+                }
+                apply_all(ThreadState::new(meta.created_at), &domain)
+            } else if let Some(state) = states.remove(&meta.thread_id) {
+                state
+            } else {
+                // From the state the last pass stored and the events after it
+                // when that fits the log, from the whole log otherwise
+                // (ADR-263).
+                match self
+                    .journal
+                    .read_lifecycle(&meta.thread_id, meta.created_at)
+                    .await
+                {
+                    Ok(state) => state,
+                    Err(error) if error.is_damaged_row() => {
+                        tracing::error!(thread_id = %meta.thread_id, "thread quarantined during lifecycle replay (ADR-302)");
+                        quarantined.insert(meta.thread_id.clone(), (&meta).into());
+                        continue;
+                    }
+                    Err(error) => return Err(ManagerError::Internal(error.to_string())),
+                }
+            };
             // A row written before imports learned to carry their history has
             // no flag. A conversation that was imported with no native resume
             // to spend owes the same handoff, so the upgrade adds it here; an
@@ -22312,127 +22966,11 @@ impl Inner {
                     tracing::warn!(%error, "could not backfill an imported thread's handoff flag");
                 }
             }
-            let state = if let Some(anchor) = migration_anchor {
-                let mut domain = self
-                    .journal
-                    .read_domain(&meta.thread_id)
-                    .await
-                    .map_err(|error| ManagerError::Internal(error.to_string()))?;
-                let events = crate::thread_lifecycle::lifecycle_v2_events(
-                    &meta,
-                    &domain,
-                    anchor,
-                    self.now(),
-                );
-                if !events.is_empty() {
-                    match self.journal.append(&meta, &events, &[]).await {
-                        Ok(_) => domain.extend(events),
-                        Err(error) => {
-                            // The thread keeps its replayed state and the
-                            // migration runs again at the next start.
-                            migration_failed = true;
-                            tracing::error!(%error, thread = %meta.thread_id, "could not migrate a thread's lifecycle");
-                        }
-                    }
-                }
-                apply_all(ThreadState::new(meta.created_at), &domain)
-            } else {
-                // From the state the last pass stored and the events after it
-                // when that fits the log, from the whole log otherwise
-                // (ADR-263).
-                self.journal
-                    .read_lifecycle(&meta.thread_id, meta.created_at)
-                    .await
-                    .map_err(|error| ManagerError::Internal(error.to_string()))?
-            };
             let (branch, linked_worktree) = workspace_facts
                 .get(&meta.workspace_path)
                 .cloned()
                 .unwrap_or_default();
-            let mut record = ThreadRecord {
-                file_rewind: Arc::clone(&self.file_rewind),
-                linked_worktree,
-                meta,
-                state,
-                active: None,
-                last_turn_id: None,
-                next_receipt: None,
-                session: SessionSlot::None,
-                session_gen: 0,
-                session_idle: None,
-                retiring: None,
-                force_stopping: None,
-                memory_epoch: 0,
-                compaction: crate::compaction::ThreadCompaction::default(),
-                nudge: nudge::NudgeState::default(),
-                instruction_channel: None,
-                instruction_notice_fp: None,
-                started_generation: None,
-                resumed_with: None,
-                handoff_satisfied_by: None,
-                history_rejected: None,
-                pump: None,
-                pending_approvals: BTreeMap::new(),
-                native_subagent_turns: HashMap::new(),
-                native_live: HashMap::new(),
-                native_scrubs: Default::default(),
-                native_orphans: Vec::new(),
-                ended_crons: None,
-                stopped_since_turn: false,
-                retrying_stop: false,
-                dropped_approvals: Vec::new(),
-                withdrawn_answers: VecDeque::new(),
-                closed_tools: HashSet::new(),
-                peer_bound: None,
-                pending_secrets: BTreeMap::new(),
-                last_signature: None,
-                last_published: None,
-                last_steer_ready: false,
-                awaiting_steers: Vec::new(),
-                shown_steers: Vec::new(),
-                restart_steer: None,
-                quiet_since_epoch: None,
-                transport_error_reported: None,
-                queue_revision: 0,
-                held_promotions: Vec::new(),
-                workless_failures: 0,
-                transport_report: None,
-                dying_sessions: BTreeMap::new(),
-                #[cfg(test)]
-                dying_notify: Arc::new(tokio::sync::Notify::new()),
-                scheduled_limit: None,
-                resume_at: None,
-                limit: None,
-                advertised_efforts: None,
-                controls_version: 0,
-                controls_refresh_queued: Arc::new(AtomicBool::new(false)),
-                model_change_pending: false,
-                level_reconcile: None,
-                agent_facts: None,
-                efforts_source: Arc::clone(&self.reported_efforts),
-                mcp_token_revoked: false,
-                session_settings: None,
-                session_model: None,
-                settings_lock: Arc::new(Mutex::new(())),
-                switch_lock: Arc::new(Mutex::new(())),
-                ttft_ms: None,
-                context_window: None,
-                branch,
-                restored_parked: false,
-                closed: false,
-                waits: crate::thread_waits::ThreadWaits::default(),
-                title_generating: false,
-                suggested_prompt: None,
-                goal_skip_turn: None,
-                goal_held: false,
-                goal_released_at: None,
-                goal_resuming: false,
-                goal_restart_check: false,
-                attachment_prompt: None,
-                queue_waiting: Arc::new(AtomicBool::new(false)),
-                rename_epoch: 0,
-                pull_request: None,
-            };
+            let mut record = self.restored_record(meta, state, branch, linked_worktree);
 
             // A claim written before a steer outlived the daemon. One the
             // adapter never demonstrably took goes back to the queue; a
@@ -22486,17 +23024,22 @@ impl Inner {
             // task outlives the turn that started it, and its last record must
             // not say it is still working. Their stopped records go out with
             // the next append below, or on their own.
-            match self
-                .journal
-                .read_native_subagent_updates(&record.meta.thread_id)
-                .await
+            if native
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&record.meta.thread_id))
             {
-                Ok(events) => {
-                    record.native_live = live_native_subagents(&events);
-                    record.orphan_native_subagents(self.now());
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "could not find subagents a restart stopped");
+                match self
+                    .journal
+                    .read_native_subagent_updates(&record.meta.thread_id)
+                    .await
+                {
+                    Ok(events) => {
+                        record.native_live = live_native_subagents(&events);
+                        record.orphan_native_subagents(self.now());
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not find subagents a restart stopped");
+                    }
                 }
             }
             if !record.native_orphans.is_empty()
@@ -22752,6 +23295,19 @@ impl Inner {
                 record.meta.thread_id.as_str().to_owned(),
                 record_lock::ThreadCell::handle(record, &self.write_gate),
             );
+        }
+        for row in quarantined.values() {
+            tracing::warn!(thread_id = %row.id, queued = ?row.queued, claimed = ?row.claimed,
+                "saved thread unreadable, holding its work and folders until repair");
+        }
+        let _ = self.quarantined.set(quarantined);
+        if migration_failed
+            && migrated.len() > previous_count
+            && let (Some(anchor), Some(pool)) = (migration_anchor, self.journal.sql_pool())
+            && let Err(error) =
+                crate::journal::upkeep::save_migrated_threads(pool, anchor, &migrated).await
+        {
+            tracing::warn!(%error,"could not save lifecycle migration progress");
         }
         if migrate && !migration_failed {
             self.journal
@@ -29841,7 +30397,10 @@ impl Inner {
         let _switch = switch_lock.lock().await;
         let (needs_session, stale) = {
             let mut record = handle.lock().await;
-            if record.closed || record.active.is_none() {
+            if self.supervisor_held(&record.meta.thread_id)
+                || record.closed
+                || record.active.is_none()
+            {
                 return;
             }
             if record
@@ -29900,13 +30459,9 @@ impl Inner {
     }
 
     /// Emits at most one `UsageTick` per second for each running turn.
-    async fn emit_usage_ticks(&self) {
+    async fn emit_usage_ticks(&self, handles: &[ThreadHandle]) {
         let Some(meter) = self.meter.get().cloned() else {
             return;
-        };
-        let handles: Vec<ThreadHandle> = {
-            let threads = self.threads.lock().await;
-            threads.values().cloned().collect()
         };
         let now = self.now();
         let prices = meter.prices();
@@ -29983,6 +30538,15 @@ impl Inner {
         let Some(meter) = self.meter.get().cloned() else {
             return Err("metering is not enabled".into());
         };
+        // Unlike a deleted thread, one awaiting repair still owns its pause.
+        if self.supervisor_held(&schedule.thread_id)
+            || self
+                .quarantined
+                .get()
+                .is_some_and(|ids| ids.contains_key(&schedule.thread_id))
+        {
+            return Ok(None);
+        }
         let handle = match self.handle(&schedule.thread_id).await {
             Ok(handle) => handle,
             Err(error) => {
@@ -30699,6 +31263,12 @@ impl Inner {
             .get(thread_id.as_str())
             .copied()
             .unwrap_or(0)
+            .saturating_add(
+                u32::try_from(
+                    self.held_children_of(thread_id).count() + self.unknown_children(thread_id),
+                )
+                .unwrap_or(u32::MAX),
+            )
     }
 
     /// Ends the live harness sessions that sat idle past the timeout
@@ -30910,6 +31480,40 @@ impl Inner {
         }
     }
 
+    fn tick_set(&self) -> std::sync::MutexGuard<'_, TickSet> {
+        self.tick_set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Include every ancestor, even a settled one. A working grandchild
+    /// can keep a parent working through an otherwise quiet child.
+    async fn tick_handles(&self, full: bool, epoch: u64) -> Vec<ThreadHandle> {
+        let threads = self.threads.lock().await;
+        let mut set = self.tick_set();
+        if full || set.epoch != Some(epoch) {
+            set.active = threads.keys().cloned().map(ThreadId::new).collect();
+            set.epoch = Some(epoch);
+            return threads.values().cloned().collect();
+        }
+        let mut ids = set.active.clone();
+        for id in &set.active {
+            let mut child = id;
+            while let Some(parent) = threads
+                .get(child.as_str())
+                .and_then(|cell| cell.membership.owner.as_ref())
+            {
+                if !ids.insert(parent.clone()) {
+                    break;
+                }
+                child = parent;
+            }
+        }
+        ids.iter()
+            .filter_map(|id| threads.get(id.as_str()).cloned())
+            .collect()
+    }
+
     /// Runs the auto-settle sweep every [`SETTLEMENT_SWEEP_INTERVAL`] of the
     /// manager's clock, or at once when something asked for it.
     async fn sweep_settlement_if_due(self: &Arc<Self>) {
@@ -30953,23 +31557,19 @@ impl Inner {
     /// sweep.
     async fn sweep_settlement(self: &Arc<Self>) {
         let mut refresh: Vec<(ThreadId, bool)> = Vec::new();
-        let handles: Vec<(String, ThreadHandle)> = {
-            let threads = self.threads.lock().await;
-            threads
-                .iter()
-                .map(|(id, handle)| (id.clone(), handle.clone()))
-                .collect()
-        };
+        let handles = self
+            .tick_handles(false, self.quiet_epoch.load(Ordering::SeqCst))
+            .await;
         // One record lock at a time: first learn which threads are settled
         // and who their parents are, so a child is judged without holding its
         // parent's lock, and after its parent in the same sweep.
         let mut settled_ids: HashSet<String> = HashSet::new();
         let mut ordered: Vec<(ThreadId, Option<ThreadId>, ThreadHandle)> =
             Vec::with_capacity(handles.len());
-        for (id, handle) in &handles {
-            let record = handle.lock().await;
+        for handle in &handles {
+            let record = handle.read().await;
             if record.state.is_settled() {
-                settled_ids.insert(id.clone());
+                settled_ids.insert(record.meta.thread_id.as_str().to_owned());
             }
             ordered.push((
                 record.meta.thread_id.clone(),
@@ -31002,17 +31602,26 @@ impl Inner {
             depth
         };
         ordered.sort_by_cached_key(|(id, _, _)| depth(id.as_str()));
-        let known: HashSet<&str> = handles.iter().map(|(id, _)| id.as_str()).collect();
+        let known: HashSet<&str> = ordered.iter().map(|(id, _, _)| id.as_str()).collect();
         for (thread_id, parent, handle) in &ordered {
             if self.closed.load(Ordering::Relaxed) {
                 return;
             }
             let thread_id = thread_id.clone();
+            if self.blocked_by_child(&thread_id) {
+                continue;
+            }
             let child_of_settled = match parent {
                 // A child settles with its parent (or once its parent is
                 // gone), never on its own clock.
                 Some(parent) => {
-                    if !settled_ids.contains(parent.as_str()) && known.contains(parent.as_str()) {
+                    if self
+                        .quarantined
+                        .get()
+                        .is_some_and(|ids| ids.contains_key(parent))
+                        || (!settled_ids.contains(parent.as_str())
+                            && known.contains(parent.as_str()))
+                    {
                         continue;
                     }
                     true
@@ -31284,13 +31893,7 @@ impl Inner {
             .map(|wakeups| wakeups.wakeups_for(&thread_id))
             .unwrap_or_default();
         let mut waits = record.waits.own_waits(now, live, &pull_requests, &wakeups);
-        let children = self
-            .working_children
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(thread_id.as_str())
-            .copied()
-            .unwrap_or(0);
+        let children = self.working_children_of(&thread_id);
         if children > 0 {
             waits.push(rein_protocol::ThreadWait::Subagents { count: children });
         }
@@ -31334,7 +31937,7 @@ impl Inner {
                 let own = record.waits.own_waits(now, live, &pull_requests, &wakeups);
                 let watched =
                     source.is_some_and(|source| source.is_watched(&record.meta.thread_id));
-                if watched || !own.is_empty() {
+                if watched || !own.is_empty() || self.blocked_by_child(&record.meta.thread_id) {
                     held.insert(id.clone());
                 }
             }
@@ -31426,6 +32029,23 @@ impl Inner {
     /// then the streamed text of settled replies (ADR-229), then the rows
     /// finished tool calls replaced (ADR-263).
     async fn compact_journal(&self) {
+        // Keep each damaged thread and the records it points at. Global
+        // cursors still advance past skipped rows so other threads make progress.
+        let mut protected = HashSet::new();
+        for row in self
+            .quarantined
+            .get()
+            .into_iter()
+            .flat_map(|held| held.values())
+        {
+            protected.insert(row.id.clone());
+            protected.extend(row.parent.iter().flatten().cloned());
+            protected.extend(row.references.iter().cloned());
+            if let Some(run) = row.run.get() {
+                protected.insert(run.parent.clone());
+            }
+        }
+        self.journal.set_compaction_holds(protected);
         let head = match self.journal.head().await {
             Ok(head) => head,
             Err(error) => {
@@ -31503,10 +32123,6 @@ impl Inner {
             // rewrite every thread's summary on every tick.
             self.resync_meter_state().await;
         }
-        let handles: Vec<ThreadHandle> = {
-            let threads = self.threads.lock().await;
-            threads.values().cloned().collect()
-        };
         let mut settled: Vec<ThreadId> = Vec::new();
         // Settling fires the settle hooks where the `settled` event is
         // written. The first tick after a start also tells them about every
@@ -31515,12 +32131,20 @@ impl Inner {
         let after_restart = self
             .settle_hooks_after_restart
             .swap(false, Ordering::Relaxed);
-        self.count_working_children(&handles).await;
-        self.reap_idle_sessions(&handles).await;
-        // Quiet threads are re-checked on every QUIET_RECHECK_TICKS-th tick
-        // only; the first tick checks everything.
         let slow_lane = self.ticks.fetch_add(1, Ordering::Relaxed) % QUIET_RECHECK_TICKS == 0;
         let epoch = self.quiet_epoch.load(Ordering::SeqCst);
+        let handles = self.tick_handles(after_restart || slow_lane, epoch).await;
+        #[cfg(test)]
+        self.quiet_skips.fetch_add(
+            self.threads
+                .lock()
+                .await
+                .len()
+                .saturating_sub(handles.len()),
+            Ordering::Relaxed,
+        );
+        self.count_working_children(&handles).await;
+        self.reap_idle_sessions(&handles).await;
         // Held goals whose threads stopped waiting with nothing running
         // (ADR-144): each gets its next turn once this pass is done.
         let mut goals_due: Vec<ThreadId> = Vec::new();
@@ -31528,7 +32152,7 @@ impl Inner {
         // (ADR-201), ended once the pass releases every record.
         let mut stalled: Vec<(ThreadId, TurnId)> = Vec::new();
 
-        for handle in handles {
+        for handle in &handles {
             if self.closed.load(Ordering::Relaxed) {
                 self.spawn_held_goal_resumes(goals_due);
                 return;
@@ -31576,6 +32200,13 @@ impl Inner {
                 // that sees it end publishes it.
                 let snooze_pending = record.state.snoozed_until.is_some_and(|until| until > now);
                 record.quiet_since_epoch = (!snooze_pending).then_some(epoch);
+                if record.is_quiet(now, epoch)
+                    && matches!(record.session, SessionSlot::None)
+                    && !record.goal_held
+                    && record.dropped_approvals.is_empty()
+                {
+                    self.tick_set().active.remove(&record.meta.thread_id);
+                }
                 continue;
             }
             record.quiet_since_epoch = None;
@@ -31610,7 +32241,7 @@ impl Inner {
 
         self.sweep_settlement_if_due().await;
         self.compact_journal_if_due().await;
-        self.emit_usage_ticks().await;
+        self.emit_usage_ticks(&handles).await;
         self.fire_due_schedules().await;
     }
 }
@@ -32409,37 +33040,8 @@ pub(crate) fn expand_home(path: &str) -> String {
     }
 }
 
-/// How many workspaces startup probes at once.
-const RESTORE_PROBES: usize = 8;
-
-/// Each distinct workspace's branch and whether it is a linked worktree, for
-/// restoring threads: one probe per workspace however many threads share it,
-/// on blocking threads, [`RESTORE_PROBES`] at a time. The git files answer
-/// most; git (bounded by its deadline) answers the rest.
-async fn probe_workspaces(
-    workspaces: impl Iterator<Item = String>,
-) -> HashMap<String, (Option<String>, bool)> {
-    use futures::StreamExt as _;
-    let unique: std::collections::BTreeSet<String> = workspaces.collect();
-    futures::stream::iter(unique)
-        .map(|workspace| async move {
-            let probed = workspace.clone();
-            let facts = tokio::task::spawn_blocking(move || {
-                crate::fs::git::branch_and_linked(std::path::Path::new(&probed))
-            })
-            .await
-            .unwrap_or_default();
-            (workspace, facts)
-        })
-        .buffer_unordered(RESTORE_PROBES)
-        .collect()
-        .await
-}
-
 #[cfg(test)]
 mod restore_probe_tests {
-    use super::probe_workspaces;
-
     fn git(dir: &std::path::Path, args: &[&str]) {
         let status = std::process::Command::new("git")
             .arg("-C")
@@ -32485,7 +33087,9 @@ mod restore_probe_tests {
             .map(|n| checkouts[n % 5].to_string_lossy().into_owned())
             .collect();
         let before = crate::worktrees::git::spawns_under(root.path());
-        let facts = probe_workspaces(workspaces.into_iter()).await;
+        let facts = crate::fs::startup::StartupPaths::default()
+            .probe(workspaces.into_iter())
+            .await;
         let spawned = crate::worktrees::git::spawns_under(root.path()) - before;
         assert_eq!(facts.len(), 5);
         assert_eq!(
@@ -32969,6 +33573,512 @@ mod tests {
                     } if id == item_id
                 )
             })
+    }
+
+    #[tokio::test]
+    async fn ordinary_ticks_and_sweeps_pass_a_locked_settled_thread() {
+        let host = HostId::new("host_test");
+        let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        let id = ThreadId::new("quiet");
+        let now = Utc::now();
+        let meta = ThreadMeta::for_tests(id.clone(), host.clone(), HarnessKind::ClaudeCode, now);
+        journal
+            .append(
+                &meta,
+                &[ThreadEvent::Settled {
+                    settled_at: now,
+                    auto: false,
+                    migrated: false,
+                    at: now,
+                }],
+                &[],
+            )
+            .await
+            .unwrap();
+        let manager = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+        manager.inner.tick().await;
+        let handle = manager.inner.handle(&id).await.unwrap();
+        let held = handle.read().await;
+        manager.inner.request_settlement_sweep();
+        tokio::time::timeout(Duration::from_secs(2), manager.inner.tick())
+            .await
+            .expect("ordinary tick skipped the record");
+        drop(held);
+        manager.unsettle_thread(&id, false, None).await.unwrap();
+        assert!(manager.inner.tick_set().active.contains(&id));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn filtered_subscribers_share_the_body_and_workflows_only_hear_turn_ends() {
+        let manager = open_test_manager(FakeHarness::new(), HostId::new("host")).await;
+        let id = ThreadId::new("stream");
+        let mut left = manager.subscribe_shared();
+        let mut right = manager.subscribe_shared();
+        let mut ends = manager.subscribe_turn_ends();
+        let turn = TurnId::new("turn");
+        manager.inner.broadcast(
+            &id,
+            &[Event::MessageDelta {
+                thread_id: id.clone(),
+                turn_id: turn.clone(),
+                item_id: "output".into(),
+                text: "x".repeat(65536),
+            }],
+            &[1],
+        );
+        assert!(Arc::ptr_eq(
+            &left.try_recv().unwrap(),
+            &right.try_recv().unwrap()
+        ));
+        assert!(matches!(
+            ends.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        manager.inner.broadcast(
+            &id,
+            &[Event::TurnCompleted {
+                thread_id: id.clone(),
+                turn_id: turn,
+                usage: Usage::default(),
+                status: TurnStatus::Completed,
+                changes: None,
+                goal_continues: false,
+            }],
+            &[2],
+        );
+        assert_eq!(ends.try_recv().unwrap(), id);
+        assert_eq!(left.try_recv().unwrap().seq, 2);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn restart_reads_only_pending_user_items_of_the_interrupted_turn_in_sequence() {
+        let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        let id = ThreadId::new("pending");
+        let host = HostId::new("host");
+        let meta = ThreadMeta::for_tests(
+            id.clone(),
+            host.clone(),
+            HarnessKind::ClaudeCode,
+            Utc::now(),
+        );
+        journal.upsert_thread(&meta).await.unwrap();
+        let manager =
+            open_test_manager_with_journal(FakeHarness::new(), host, journal.clone()).await;
+        let message = |turn: &str, item: &str| Event::ItemCompleted {
+            thread_id: id.clone(),
+            turn_id: TurnId::new(turn),
+            item: Item::Message {
+                item_id: item.into(),
+                role: MessageRole::User,
+                text: item.into(),
+                attachments: Vec::new(),
+            },
+            at: None,
+        };
+        journal
+            .append_wire(
+                &id,
+                &[
+                    message("mine", "z"),
+                    message("other", "b"),
+                    message("mine", "a"),
+                ],
+            )
+            .await
+            .unwrap();
+        for item in ["a", "b", "z"] {
+            sqlx::query("INSERT INTO daemon_pending_items (thread_id, item_id) VALUES (?, ?)")
+                .bind(id.as_str())
+                .bind(item)
+                .execute(journal.sql_pool().unwrap())
+                .await
+                .unwrap();
+        }
+        let before = journal.whole_thread_reads();
+        let (text, _) = manager
+            .inner
+            .undelivered_prompt(&id, &TurnId::new("mine"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(text.ends_with("z\n\na"));
+        assert_eq!(before, journal.whole_thread_reads());
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_damaged_side_chat_keeps_its_owner_without_taking_a_subagent_place() {
+        let host = HostId::new("host_test");
+        let parent = ThreadId::new("parent");
+        let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        let mut meta = ThreadMeta::for_tests(
+            ThreadId::new("side"),
+            host.clone(),
+            HarnessKind::Codex,
+            Utc::now(),
+        );
+        meta.side_chat_of = Some(parent.clone());
+        journal.upsert_thread(&meta).await.unwrap();
+        sqlx::query("UPDATE daemon_threads SET moves_json='{'")
+            .execute(journal.sql_pool().unwrap())
+            .await
+            .unwrap();
+        journal
+            .upsert_thread(&ThreadMeta::for_tests(
+                parent.clone(),
+                host.clone(),
+                HarnessKind::Codex,
+                Utc::now(),
+            ))
+            .await
+            .unwrap();
+        let manager = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+        assert!(manager.owns_damaged_descendant(&parent));
+        assert_eq!(manager.held_child_count(&parent), 0);
+        manager.hold_recovered_run(
+            &meta.thread_id,
+            crate::journal::HeldRun {
+                parent: parent.clone(),
+                active: false,
+                stop_owed: false,
+                wake_owed: false,
+            },
+        );
+        assert!(!manager.blocked_by_child(&parent));
+        let target = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            manager
+                .move_thread_to_project(&parent, target.path().to_str().unwrap())
+                .await,
+            Err(ManagerError::Conflict(_))
+        ));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn inspect_export_and_retry_never_run_the_saved_conversation() {
+        let host = HostId::new("host_test");
+        let id = ThreadId::new("damaged");
+        let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        let pool = journal.sql_pool().unwrap();
+        let mut meta =
+            ThreadMeta::for_tests(id.clone(), host.clone(), HarnessKind::Codex, Utc::now());
+        let boundary = crate::journal::ProviderTurnRecord {
+            turn_id: Some("provider_turn".into()),
+            ..Default::default()
+        };
+        meta.provider_turns =
+            crate::journal::ProviderTurns::Accepted(TurnId::new("turn"), boundary.clone());
+        let delta = |text: &str| Event::MessageDelta {
+            thread_id: id.clone(),
+            turn_id: TurnId::new("turn"),
+            item_id: "item".into(),
+            text: text.into(),
+        };
+        journal
+            .append(
+                &meta,
+                &[],
+                &[delta("first"), delta("middle"), delta("last")],
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE daemon_threads SET queued_json='{'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let (harness, sends) = FakeHarness::new().with_send_count();
+        let manager = open_test_manager_with_journal(harness, host, journal.clone()).await;
+        assert_eq!(manager.damaged_count(), 1);
+        let list = manager
+            .recovery_list(Some(HashMap::from([(id.clone(), 2)])))
+            .await
+            .unwrap();
+        assert_eq!(list[0].reason, "queue");
+        assert_eq!(list[0].queued, None);
+        assert_eq!(list[0].schedules, Some(2));
+        assert!(manager.retry_damaged_thread(&id).await.is_err());
+        // Keep valid JSON in the expression indexes but make one event unreadable.
+        sqlx::query("UPDATE daemon_wire_events SET event_json='{}' WHERE seq=2")
+            .execute(pool)
+            .await
+            .unwrap();
+        let head = journal.head().await.unwrap();
+        let rein_protocol::ResponseBody::DamagedThreadExport {
+            events, note, more, ..
+        } = manager.export_damaged_thread(&id, 0).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert!(note.contains("[2]"));
+        assert!(!more);
+        sqlx::query("UPDATE daemon_threads SET queued_json='[]'")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(manager.retry_damaged_thread(&id).await.is_err());
+        sqlx::query("UPDATE daemon_wire_events SET event_json=? WHERE seq=2")
+            .bind(serde_json::to_string(&delta("middle")).unwrap())
+            .execute(pool)
+            .await
+            .unwrap();
+        manager.retry_damaged_thread(&id).await.unwrap();
+        assert!(manager.is_recovered_history(&id));
+        assert!(manager.thread_meta(&id).await.is_none());
+        assert_eq!(
+            journal
+                .provider_turn(&id, &TurnId::new("turn"))
+                .await
+                .unwrap(),
+            Some(boundary)
+        );
+        assert_eq!(manager.damaged_count(), 0);
+        assert_eq!(manager.get_thread(&id, 0).await.unwrap().events.len(), 3);
+        assert_eq!(
+            manager.list_threads(&ThreadFilter::default()).await.len(),
+            1
+        );
+        assert!(manager.inner.handle(&id).await.is_err());
+        manager.inner.tick().await;
+        assert_eq!(journal.head().await.unwrap(), head);
+        assert_eq!(sends.get(), 0);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_delayed_workspace_check_republishes_the_branch_and_checkout_kind() {
+        let host = HostId::new("host_test");
+        let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        let id = ThreadId::new("late");
+        let mut meta = ThreadMeta::for_tests(
+            id.clone(),
+            host.clone(),
+            HarnessKind::ClaudeCode,
+            Utc::now(),
+        );
+        meta.workspace_path = "/missing/mount".to_owned();
+        journal.upsert_thread(&meta).await.unwrap();
+        let manager = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+        let mut events = manager.subscribe();
+        manager
+            .publish_workspace_facts(&HashMap::from([(
+                meta.workspace_path,
+                (Some("back".into()), true),
+            )]))
+            .await;
+        assert!(
+            matches!(events.try_recv().unwrap().event,Event::ThreadUpserted(summary) if summary.branch.as_deref()==Some("back"))
+        );
+        assert!(
+            manager
+                .inner
+                .handle(&id)
+                .await
+                .unwrap()
+                .read()
+                .await
+                .linked_worktree
+        );
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn damaged_recovery_rows_keep_their_ids_and_bytes_until_repaired() {
+        let host = HostId::new("host_test");
+        let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        let pool = journal.sql_pool().unwrap();
+        let held_folder = tempfile::tempdir().unwrap();
+        let fields = [
+            "moves_json",
+            "queued_json",
+            "claimed_json",
+            "parked_json",
+            "restart_json",
+            "goal_controls_json",
+            "runtime_mode",
+            "event_json",
+            "healthy",
+        ];
+        for field in fields {
+            let mut meta = ThreadMeta::for_tests(
+                ThreadId::new(field),
+                host.clone(),
+                HarnessKind::ClaudeCode,
+                Utc::now(),
+            );
+            meta.start_id = Some(field.to_owned());
+            meta.workspace_path = held_folder.path().to_string_lossy().into_owned();
+            if field != "healthy" {
+                meta.parent_thread_id = Some(ThreadId::new("healthy"));
+            }
+            journal
+                .append(&meta, &[ThreadEvent::TurnQueued { at: Utc::now() }], &[])
+                .await
+                .unwrap();
+            if field != "healthy" {
+                let table = if field == "event_json" {
+                    "thread_events"
+                } else {
+                    "daemon_threads"
+                };
+                sqlx::query(&format!(
+                    "UPDATE {table} SET {field} = '{{' WHERE thread_id = ?"
+                ))
+                .bind(field)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+        }
+        let harness = FakeHarness::new();
+        let (harness, sends) = harness.with_send_count();
+        let manager = open_test_manager_with_journal(harness, host.clone(), journal.clone()).await;
+        assert!(
+            manager
+                .thread_summary(&ThreadId::new("healthy"))
+                .await
+                .is_some()
+        );
+        let anchor = journal
+            .migration_started(crate::thread_lifecycle::LIFECYCLE_V2, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::journal::upkeep::migrated_threads(pool, anchor)
+                .await
+                .unwrap(),
+            HashSet::from([ThreadId::new("healthy")])
+        );
+        assert!(
+            !journal
+                .migration_applied(crate::thread_lifecycle::LIFECYCLE_V2)
+                .await
+                .unwrap()
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        manager
+            .inner
+            .family_parents
+            .lock()
+            .unwrap()
+            .insert(ThreadId::new("healthy"), ThreadId::new("grandparent"));
+        assert!(manager.owns_damaged_descendant(&ThreadId::new("grandparent")));
+        assert!(!manager.owns_damaged_descendant(&ThreadId::new("unrelated")));
+        assert!(manager.recovery_holds_folder(held_folder.path()).await);
+        assert!(manager.folder_in_use(held_folder.path()).await);
+        manager
+            .check_restore_overlap(workspace.path())
+            .await
+            .expect("a separate worktree is safe");
+        for path in [
+            held_folder.path().join("nested"),
+            held_folder.path().parent().unwrap().to_owned(),
+        ] {
+            assert!(matches!(
+                manager.check_restore_overlap(&path).await,
+                Err(ManagerError::Refused { .. })
+            ));
+        }
+        assert!(
+            manager.protected_workspaces().await.is_none(),
+            "a damaged project must defer rollbacks"
+        );
+        for field in &fields[..fields.len() - 1] {
+            let id = ThreadId::new(*field);
+            assert!(manager.thread_summary(&id).await.is_none());
+            assert!(!crate::memory::MemoryService::may_retire_notes(&manager, &id).await);
+            assert!(
+                crate::memory::MemoryService::may_retire_notes(&manager, &ThreadId::new("deleted"))
+                    .await
+            );
+            let error = manager.lookup_thread(&id).await.unwrap_err().into_proto();
+            assert_eq!(error.code, ProtoErrorCode::Conflict);
+            assert!(error.message.contains("exists"));
+            assert!(
+                manager
+                    .lookup_thread(&ThreadId::new("deleted"))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(matches!(
+                manager.inner.handle(&id).await,
+                Err(ManagerError::Refused { .. })
+            ));
+            assert!(manager.blocked_by_child(&ThreadId::new("healthy")));
+            assert!(!manager.blocked_by_child(&ThreadId::new("unrelated")));
+            assert!(manager.owes_turn(&ThreadId::new("healthy")).await);
+            let owner = ThreadId::new(format!("parent_{field}"));
+            manager.hold_recovered_run(
+                &id,
+                crate::journal::HeldRun {
+                    parent: owner.clone(),
+                    active: true,
+                    stop_owed: false,
+                    wake_owed: true,
+                },
+            );
+            assert_eq!(manager.held_child_count(&owner), 1);
+            assert!(manager.blocked_by_child(&owner));
+            assert_eq!(manager.inner.working_children_of(&owner), 1);
+            assert!(matches!(
+                manager
+                    .move_thread_to_project(&ThreadId::new("healthy"), "/other")
+                    .await,
+                Err(ManagerError::Conflict(_))
+            ));
+            assert_eq!(manager.thread_for_start(field), Some(id.clone()));
+            let mut request = new_thread(host.clone(), workspace.path(), "do not send");
+            request.thread_id = Some(id);
+            assert!(matches!(
+                manager.create_thread(request).await,
+                Err(ManagerError::Conflict(_))
+            ));
+            let mut retry = new_thread(host.clone(), workspace.path(), "do not retry");
+            retry.start_id = Some((*field).to_owned());
+            assert!(matches!(
+                manager.create_thread(retry).await,
+                Err(ManagerError::Conflict(_))
+            ));
+            let table = if *field == "event_json" {
+                "thread_events"
+            } else {
+                "daemon_threads"
+            };
+            let bytes: String =
+                sqlx::query_scalar(&format!("SELECT {field} FROM {table} WHERE thread_id = ?"))
+                    .bind(*field)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(bytes, "{");
+        }
+        manager.shutdown().await;
+        assert_eq!(sends.get(), 0);
+        sqlx::query("UPDATE daemon_threads SET queued_json = '[]', claimed_json = '[]', moves_json = NULL, parked_json = NULL, restart_json = NULL, goal_controls_json = NULL, runtime_mode = 'approval_required'")
+            .execute(pool).await.unwrap();
+        sqlx::query("DELETE FROM thread_events WHERE thread_id = 'event_json'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let manager =
+            open_test_manager_with_journal(FakeHarness::new(), host, journal.clone()).await;
+        assert!(!manager.recovery_holds_folder(held_folder.path()).await);
+        for field in fields {
+            assert!(
+                manager
+                    .thread_summary(&ThreadId::new(field))
+                    .await
+                    .is_some()
+            );
+        }
+        manager.shutdown().await;
     }
 
     async fn open_test_manager(harness: FakeHarness, host: HostId) -> ThreadManager {
@@ -37801,6 +38911,24 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
+        // An old save could put the waiting prompt back and undo a rename,
+        // even if the next turn later repaired the row. Catch that write.
+        manager
+            .rename_thread(&thread_id, "new title")
+            .await
+            .unwrap();
+        let pool = manager.inner.journal.sql_pool().unwrap();
+        sqlx::query("CREATE TABLE stale_saves (title TEXT)")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER detect_stale AFTER UPDATE ON daemon_threads
+            WHEN NEW.title <> 'new title' BEGIN INSERT INTO stale_saves VALUES (NEW.title); END",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
         pause.resume.notify_one();
         tokio::time::timeout(Duration::from_secs(10), stop)
             .await
@@ -37812,6 +38940,13 @@ mod tests {
                 .await
                 .expect("B runs and ends");
         assert_eq!(b, TurnStatus::Completed, "B ran instead of being stopped");
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM stale_saves")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            0
+        );
         assert_eq!(interrupts.get(), 0, "no Stop reached any turn");
         assert_eq!(sessions.get(), 2, "B ran on a fresh session");
         let b_sends = prompts
@@ -38688,6 +39823,9 @@ mod tests {
             assert!(new.next().is_none(), "one new thread in the map");
             (ThreadId::new(id.clone()), Arc::clone(handle))
         };
+        // A new import only joins ordinary ticks once its claim commits.
+        // Force the reconciliation pass, which can see an uncommitted handle.
+        manager.inner.ticks.store(0, Ordering::Relaxed);
         let held = Arc::strong_count(&handle);
         let ticking = tokio::spawn({
             let manager = manager.clone();
@@ -62172,6 +63310,14 @@ mod tests {
             // The kept turn still finishes the reply it was streaming.
             delta(&a, "reply_a", "to A"),
             message(&a, "reply_a", MessageRole::Assistant, "reply to A"),
+            Event::TurnCompleted {
+                thread_id: thread_id.clone(),
+                turn_id: a.clone(),
+                status: TurnStatus::Completed,
+                usage: Usage::default(),
+                changes: None,
+                goal_continues: false,
+            },
             started(&c),
             message(&c, "item_c", MessageRole::User, "B, edited"),
         ];
@@ -62186,6 +63332,28 @@ mod tests {
             .journaled_history(&thread_id)
             .await
             .expect("read the history");
+        let all = manager
+            .inner
+            .journal
+            .read_wire_since(&thread_id, 0)
+            .await
+            .unwrap();
+        let full = manager
+            .inner
+            .fold_history(all, &HashSet::new(), manager.now());
+        let entries = |rows: &[HistoryMessage]| {
+            rows.iter()
+                .map(|entry| {
+                    (
+                        entry.turn_id.clone(),
+                        entry.item_id.clone(),
+                        entry.message.role,
+                        entry.message.text.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(entries(&history), entries(&full));
         let texts: Vec<&str> = history
             .iter()
             .map(|entry| entry.message.text.as_str())
@@ -68714,6 +69882,10 @@ mod tests {
             .recover_pending_restores()
             .await
             .expect("recovery does not abort the daemon");
+        assert!(manager.inner.restore_conflict(workspace.path()).is_some());
+        assert!(manager.inner.restore_conflict(data.path()).is_none());
+        assert!(manager.recovery_holds_folder(workspace.path()).await);
+        assert!(!manager.recovery_holds_folder(data.path()).await);
         assert_eq!(
             crate::rewind::pending_restore_ids(&store),
             vec!["restore_broken".to_owned()],

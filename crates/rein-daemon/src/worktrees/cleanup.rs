@@ -436,6 +436,9 @@ impl Inner {
         days: u16,
         now: DateTime<Utc>,
     ) -> Result<Vec<ThreadSummary>, Keep> {
+        if self.threads.recovery_holds_folder(&folder.real).await {
+            return Err(Keep::refused("a thread using this folder needs repair"));
+        }
         let threads = self.threads.list_threads(&thread_filter()).await;
         let mut inventory = self
             .inventory(services, std::slice::from_ref(folder), threads)

@@ -61,7 +61,7 @@ impl AgentToolsProvider {
         let caller = Self::calling_thread(scope)?;
         // Subscribed before the turn is read, so one that ends meanwhile is
         // not missed.
-        let mut events = self.manager.subscribe();
+        let mut events = self.manager.subscribe_shared();
         let (Some(turn), None) = self.manager.tool_admission(&caller).await else {
             return Err(ToolError::tool(
                 "Only a turn the person started can ask for this",

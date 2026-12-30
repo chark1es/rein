@@ -31,6 +31,7 @@ pub mod line_count;
 pub mod paths;
 pub mod search;
 pub mod snapshots;
+pub(crate) mod startup;
 pub mod text;
 pub mod trash;
 pub mod watcher;
@@ -166,8 +167,13 @@ impl FsService {
     /// [`FsService::workspace`], which canonicalises their input and compares it
     /// against this list.
     pub fn allow_root(&self, path: impl AsRef<Path>) -> Result<PathBuf, FsError> {
+        let canonical = Self::check_root(path.as_ref())?;
+        self.register_root(canonical.clone());
+        Ok(canonical)
+    }
+
+    fn check_root(path: &Path) -> Result<PathBuf, FsError> {
         let canonical = path
-            .as_ref()
             .canonicalize()
             .map_err(|error| FsError::NotFound(format!("workspace root: {error}")))?;
         if !canonical.is_dir() {
@@ -176,16 +182,17 @@ impl FsService {
                 canonical.display()
             )));
         }
+        Ok(canonical)
+    }
+
+    fn register_root(&self, canonical: PathBuf) {
         let mut roots = self
             .roots
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !roots.iter().any(|root| root.canonical == canonical) {
-            roots.push(Root {
-                canonical: canonical.clone(),
-            });
+            roots.push(Root { canonical });
         }
-        Ok(canonical)
     }
 
     /// Authorises every root named in `REIN_WORKSPACE_ROOTS` (`:`-separated).

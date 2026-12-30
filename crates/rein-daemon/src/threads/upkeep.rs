@@ -196,6 +196,13 @@ impl Inner {
             if self.closed.load(Ordering::Relaxed) {
                 return;
             }
+            if self
+                .quarantined
+                .get()
+                .is_some_and(|held| held.contains_key(&thread_id))
+            {
+                continue;
+            }
             if let Err(error) = self.journal.store_lifecycle_state(&thread_id).await {
                 tracing::warn!(%error, %thread_id, "could not store a thread's state");
             }

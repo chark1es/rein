@@ -1747,9 +1747,17 @@ impl WorktreeCreator {
     /// committed while shutdown was draining owns it. The admission drain has
     /// already run, so no new thread can appear here.
     pub async fn shutdown(&self, in_use: &[String]) {
+        self.shutdown_guarded(Some(in_use)).await;
+    }
+
+    pub(crate) async fn shutdown_guarded(&self, in_use: Option<&[String]>) {
         for handle in self.pending.take_rollbacks() {
             let _ = handle.await;
         }
+        // With uncertain ownership leave the pending records for the next startup.
+        let Some(in_use) = in_use else {
+            return;
+        };
         let in_use: Vec<PathBuf> = in_use
             .iter()
             .map(|path| git::norm(Path::new(path)))

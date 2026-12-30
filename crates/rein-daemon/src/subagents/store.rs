@@ -86,7 +86,22 @@ pub struct StoredRecord {
     pub answered: bool,
 }
 
+pub(super) struct ReservedRun {
+    pub id: String,
+    pub parent: ThreadId,
+    pub child: Option<ThreadId>,
+    // None means an older or unreadable identity. Some(None) is a run
+    // known to have no local idempotency key.
+    pub request: Option<Option<String>>,
+}
+
 impl StoredRecord {
+    pub(super) fn pending_stop(&self) -> bool {
+        // A peer stop can be owed even on a terminal card. A local cancel
+        // flag alone is historical once the run has finished.
+        self.stop_owed || (self.cancel_requested && !self.view.is_terminal())
+    }
+
     /// Timestamp used for `updated_at`.
     pub fn updated_at(&self) -> DateTime<Utc> {
         Utc::now()
@@ -97,6 +112,18 @@ impl StoredRecord {
 #[derive(Clone, Debug)]
 pub struct SubagentStore {
     pool: SqlitePool,
+}
+
+fn request_json(record: &StoredRecord) -> String {
+    serde_json::to_string(
+        &record
+            .view
+            .launch
+            .request_id
+            .as_deref()
+            .filter(|_| record.origin.is_none()),
+    )
+    .expect("optional string")
 }
 
 impl SubagentStore {
@@ -145,6 +172,16 @@ impl SubagentStore {
         )
         .execute(&pool)
         .await?;
+        let has_key: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pragma_table_info('daemon_subagents') WHERE name='request_json'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        if has_key == 0 {
+            sqlx::query("ALTER TABLE daemon_subagents ADD COLUMN request_json TEXT")
+                .execute(&pool)
+                .await?;
+        }
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS daemon_subagents_parent_idx
              ON daemon_subagents (parent_thread_id, created_at)",
@@ -156,19 +193,34 @@ impl SubagentStore {
 
     /// Inserts or replaces one record.
     pub async fn upsert(&self, record: &StoredRecord) -> Result<(), sqlx::Error> {
+        Self::write(&self.pool, record).await
+    }
+
+    pub(super) async fn upsert_batch(&self, records: &[StoredRecord]) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        for record in records {
+            Self::write(&mut *tx, record).await?;
+        }
+        tx.commit().await
+    }
+
+    async fn write<'a>(
+        executor: impl sqlx::Executor<'a, Database = sqlx::Sqlite>,
+        record: &StoredRecord,
+    ) -> Result<(), sqlx::Error> {
         let json =
             serde_json::to_string(record).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
         sqlx::query(
             "INSERT INTO daemon_subagents
                 (subagent_id, parent_thread_id, child_thread_id, state, created_at, updated_at,
-                 record_json)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
+                 record_json,request_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(subagent_id) DO UPDATE SET
                 parent_thread_id = excluded.parent_thread_id,
                 child_thread_id = excluded.child_thread_id,
                 state = excluded.state,
                 updated_at = excluded.updated_at,
-                record_json = excluded.record_json",
+                record_json = excluded.record_json, request_json=excluded.request_json",
         )
         .bind(record.view.subagent_id.as_str())
         .bind(record.view.parent_thread_id.as_str())
@@ -177,24 +229,56 @@ impl SubagentStore {
         .bind(record.view.created_at.to_rfc3339())
         .bind(record.updated_at().to_rfc3339())
         .bind(json)
-        .execute(&self.pool)
+        .bind(request_json(record))
+        .execute(executor)
         .await?;
         Ok(())
     }
 
     /// Loads every record, newest first.
+    #[cfg(test)]
     pub async fn load(&self) -> Result<Vec<StoredRecord>, sqlx::Error> {
-        let rows = sqlx::query("SELECT record_json FROM daemon_subagents ORDER BY created_at DESC")
-            .fetch_all(&self.pool)
-            .await?;
+        self.restore(&mut Vec::new()).await
+    }
+
+    pub(super) async fn restore(
+        &self,
+        reserved: &mut Vec<ReservedRun>,
+    ) -> Result<Vec<StoredRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT subagent_id, parent_thread_id, child_thread_id, request_json, record_json FROM daemon_subagents ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         let mut records = Vec::with_capacity(rows.len());
         for row in rows {
-            let json: String = row.try_get("record_json")?;
-            match serde_json::from_str::<StoredRecord>(&json) {
-                Ok(record) => records.push(record),
-                // A row written by an older build with an incompatible shape
-                // is skipped rather than failing daemon boot.
-                Err(error) => tracing::warn!(%error, "skipping an unreadable subagent record"),
+            let id: String = row.try_get("subagent_id")?;
+            match row
+                .try_get::<&str, _>("record_json")
+                .ok()
+                .and_then(|json| serde_json::from_str::<StoredRecord>(json).ok())
+            {
+                Some(record) if record.view.subagent_id.as_str() == id => {
+                    if matches!(row.try_get::<Option<&str>, _>("request_json"), Ok(None)) {
+                        sqlx::query("UPDATE daemon_subagents SET request_json=? WHERE subagent_id=? AND request_json IS NULL AND record_json=?")
+                            .bind(request_json(&record)).bind(&id).bind(row.try_get::<&str,_>("record_json")?).execute(&self.pool).await?;
+                    }
+                    records.push(record);
+                }
+                _ => {
+                    tracing::warn!(%id, "reserving an unreadable subagent record");
+                    reserved.push(ReservedRun {
+                        request: row
+                            .try_get::<&str, _>("request_json")
+                            .ok()
+                            .and_then(|encoded| serde_json::from_str(encoded).ok()),
+                        id,
+                        parent: ThreadId::new(row.try_get::<String, _>("parent_thread_id")?),
+                        child: row
+                            .try_get::<Option<String>, _>("child_thread_id")?
+                            .map(ThreadId::new),
+                    });
+                }
             }
         }
         Ok(records)
@@ -259,7 +343,10 @@ mod tests {
             result: None,
             remote: None,
             nested: None,
-            launch: Default::default(),
+            launch: rein_protocol::SubagentLaunch {
+                request_id: Some("repeat".into()),
+                ..Default::default()
+            },
         };
         store
             .upsert(&StoredRecord {
@@ -312,5 +399,31 @@ mod tests {
         assert!(!legacy.grant_recorded);
         assert!(!legacy.waiting);
         assert!(!legacy.answered);
+        sqlx::query("UPDATE daemon_subagents SET record_json='{'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let mut held = Vec::new();
+        assert!(store.restore(&mut held).await.unwrap().is_empty());
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].id, view.subagent_id.as_str());
+        assert_eq!(held[0].parent, view.parent_thread_id);
+        assert_eq!(held[0].child, view.child_thread_id);
+        assert_eq!(held[0].request, Some(Some("repeat".into())));
+        sqlx::query("UPDATE daemon_subagents SET request_json=NULL")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        held.clear();
+        assert!(store.restore(&mut held).await.unwrap().is_empty());
+        assert!(held[0].request.is_none());
+        let mut cancelled = loaded[0].clone();
+        cancelled.cancel_requested = true;
+        cancelled.stop_owed = false;
+        assert!(cancelled.pending_stop());
+        cancelled.view.state = rein_protocol::SubagentState::Cancelled;
+        assert!(!cancelled.pending_stop());
+        cancelled.stop_owed = true;
+        assert!(cancelled.pending_stop());
     }
 }

@@ -188,6 +188,9 @@ impl SubagentManager {
         computer: HostId,
         project_id: String,
     ) -> Result<ThreadSummary, ManagerError> {
+        if self.inner.threads.owns_damaged_descendant(&id) {
+            return Err(ManagerError::Conflict("A child thread could not be read. Repair its saved data before moving this thread.".into()));
+        }
         let peer = self
             .inner
             .followers
@@ -260,6 +263,9 @@ impl Inner {
         id: &ThreadId,
         attempt: &ComputerMove,
     ) -> Result<usize, Failure> {
+        if self.threads.owns_damaged_descendant(id) {
+            return Err(Failure::Busy);
+        }
         if !self.threads.thread_moves_enabled().await {
             return Err(Failure::SourceDisabled);
         }
@@ -645,10 +651,18 @@ impl Inner {
             .filter(|upload| upload.expires > Instant::now())
             .map(|upload| upload.bytes);
         let receipt = || async {
-            self.threads
+            let id = self
+                .threads
                 .move_receipt(&key)
                 .await
-                .map_err(|_| SubagentError::Internal("cannot read move receipt".into()))
+                .map_err(|_| SubagentError::Internal("cannot read move receipt".into()))?;
+            // Keep both sides fenced until the destination can be restored.
+            if id.as_ref().is_some_and(|id| self.threads.quarantined(id)) {
+                return Err(SubagentError::Internal(
+                    "move destination unavailable".into(),
+                ));
+            }
+            Ok::<_, SubagentError>(id)
         };
         if let Some(id) = receipt().await? {
             return Ok(Answer::Published(id));

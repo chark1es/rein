@@ -171,6 +171,8 @@ pub(crate) struct LivePrompt {
 /// later prompt C is still live and can be edited.
 pub(crate) fn live_prompts(events: &[WireEvent]) -> Vec<LivePrompt> {
     let mut prompts: Vec<LivePrompt> = Vec::new();
+    let mut cues = HashSet::new();
+    let mut positions = HashMap::new();
     for wire in events {
         match &wire.event {
             Event::ItemCompleted {
@@ -185,9 +187,8 @@ pub(crate) fn live_prompts(events: &[WireEvent]) -> Vec<LivePrompt> {
                 at,
                 ..
             } => {
-                let cue = !prompts
-                    .iter()
-                    .any(|prompt| prompt.turn_id == turn_id.clone());
+                let cue = cues.insert(turn_id.clone());
+                positions.entry(item_id.clone()).or_insert(prompts.len());
                 prompts.push(LivePrompt {
                     item_id: item_id.clone(),
                     turn_id: turn_id.clone(),
@@ -198,11 +199,18 @@ pub(crate) fn live_prompts(events: &[WireEvent]) -> Vec<LivePrompt> {
                 });
             }
             Event::ThreadRewound { before_item_id, .. } => {
-                if let Some(index) = prompts
-                    .iter()
-                    .position(|prompt| &prompt.item_id == before_item_id)
-                {
-                    prompts.truncate(index);
+                if let Some(&index) = positions.get(before_item_id) {
+                    for prompt in prompts.drain(index..) {
+                        if prompt.cue {
+                            cues.remove(&prompt.turn_id);
+                        }
+                        if positions
+                            .get(&prompt.item_id)
+                            .is_some_and(|&at| at >= index)
+                        {
+                            positions.remove(&prompt.item_id);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -218,11 +226,12 @@ pub(crate) fn live_prompts(events: &[WireEvent]) -> Vec<LivePrompt> {
 /// to name a removed turn as removed instead of pretending the thread never had
 /// it.
 pub(crate) fn removed_turn_ids(events: &[WireEvent]) -> Vec<TurnId> {
-    let live: Vec<TurnId> = live_prompts(events)
+    let live: HashSet<TurnId> = live_prompts(events)
         .into_iter()
         .map(|prompt| prompt.turn_id)
         .collect();
     let mut removed: Vec<TurnId> = Vec::new();
+    let mut seen = HashSet::new();
     for wire in events {
         if let Event::ItemCompleted {
             item:
@@ -234,7 +243,7 @@ pub(crate) fn removed_turn_ids(events: &[WireEvent]) -> Vec<TurnId> {
             ..
         } = &wire.event
             && !live.contains(turn_id)
-            && !removed.contains(turn_id)
+            && seen.insert(turn_id)
         {
             removed.push(turn_id.clone());
         }
@@ -249,8 +258,9 @@ pub(crate) fn removed_turn_ids(events: &[WireEvent]) -> Vec<TurnId> {
 /// an older journal with one turn for several queued messages consistent.
 pub(crate) fn removed_turns(prompts: &[LivePrompt], index: usize) -> Vec<TurnId> {
     let mut turns: Vec<TurnId> = Vec::new();
+    let mut seen = HashSet::new();
     for prompt in prompts.iter().skip(index) {
-        if !turns.contains(&prompt.turn_id) {
+        if seen.insert(&prompt.turn_id) {
             turns.push(prompt.turn_id.clone());
         }
     }
@@ -271,6 +281,7 @@ pub(crate) fn removed_turns(prompts: &[LivePrompt], index: usize) -> Vec<TurnId>
 pub(crate) struct TurnCuts {
     /// The turns still part of the thread, oldest first.
     turns: Vec<TurnId>,
+    positions: HashMap<TurnId, usize>,
     /// The turn of each of the person's messages, by item id.
     prompts: HashMap<String, TurnId>,
     removed: HashSet<TurnId>,
@@ -299,8 +310,8 @@ impl TurnCuts {
 
     /// A row names `turn_id`. A late row never brings a removed turn back.
     pub(crate) fn turn(&mut self, turn_id: &TurnId) {
-        // Newest first: a row nearly always belongs to the last turn.
-        if !self.removed.contains(turn_id) && !self.turns.iter().rev().any(|turn| turn == turn_id) {
+        if !self.removed.contains(turn_id) && !self.positions.contains_key(turn_id) {
+            self.positions.insert(turn_id.clone(), self.turns.len());
             self.turns.push(turn_id.clone());
         }
     }
@@ -315,9 +326,12 @@ impl TurnCuts {
         let cut = self
             .prompts
             .get(before_item_id)
-            .and_then(|edited| self.turns.iter().position(|turn| turn == edited));
+            .and_then(|edited| self.positions.get(edited).copied());
         if let Some(cut) = cut {
-            self.removed.extend(self.turns.drain(cut..));
+            for turn in self.turns.drain(cut..) {
+                self.positions.remove(&turn);
+                self.removed.insert(turn);
+            }
         }
     }
 
@@ -383,6 +397,7 @@ pub(crate) struct PreparedRestore {
     restore_id: String,
     ops: Vec<RestoreOp>,
     backups: Vec<(PathBuf, Backup)>,
+    entries: Vec<RestoreRecordEntry>,
     record_path: PathBuf,
     left_alone: Vec<String>,
     /// The canonical root every backed-up path sits under, so a rollback can
@@ -399,6 +414,10 @@ pub(crate) struct PendingJournal {
 }
 
 impl PendingJournal {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The durable id the journal's restore commits with.
     pub(crate) fn restore_id(&self) -> &str {
         &self.restore_id
@@ -461,6 +480,10 @@ impl RestoreRecord {
 struct RestoreRecordEntry {
     path: String,
     backup: BackupRecord,
+    /// A legacy journal proves only the original state. Never overwrite
+    /// something else on the assumption that this restore wrote it.
+    #[serde(default)]
+    applied: Option<BackupRecord>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -482,6 +505,10 @@ enum BackupRecord {
 }
 
 impl PreparedRestore {
+    pub(crate) fn unresolved(&self) -> bool {
+        self.record_path.try_exists().unwrap_or(true)
+    }
+
     /// The durable id this restore commits with.
     pub(crate) fn restore_id(&self) -> &str {
         &self.restore_id
@@ -665,8 +692,9 @@ pub(crate) fn prepare_restore(
     let record_path = store
         .restore_journal_path(thread_id, &restore_id)
         .map_err(|error| format!("could not name the restore journal: {error}"))?;
-    write_record(store, &record_path, thread_id, &root, &repo, &ops, &backups)?;
+    let entries = write_record(store, &record_path, thread_id, &root, &repo, &ops, &backups)?;
     Ok(PreparedRestore {
+        entries,
         restore_id,
         ops,
         backups,
@@ -689,7 +717,7 @@ pub(crate) fn apply_restore(prepared: &PreparedRestore) -> Result<FileRestore, S
             continue;
         }
         if let Err(error) = apply_op(op) {
-            let rollback_error = rollback(&prepared.backups[..=index], &prepared.root).err();
+            let rollback_error = rollback(prepared, index + 1).err();
             return match rollback_error {
                 // The record is this restore's only way back; keep it until
                 // the rollback itself is on disk, so the next startup can
@@ -819,7 +847,7 @@ pub(crate) fn finish_restore(prepared: &PreparedRestore) {
 /// The journal is kept when a file cannot be put back, so the next startup
 /// tries the rollback again instead of accepting a half-restored worktree.
 pub(crate) fn abort_restore(prepared: &PreparedRestore) -> Result<(), String> {
-    rollback(&prepared.backups, &prepared.root)?;
+    rollback(prepared, prepared.backups.len())?;
     remove_record(&prepared.record_path);
     Ok(())
 }
@@ -966,7 +994,7 @@ fn write_record(
     root: &Path,
     ops: &[RestoreOp],
     backups: &[(PathBuf, Backup)],
-) -> Result<(), String> {
+) -> Result<Vec<RestoreRecordEntry>, String> {
     let mut entries = Vec::with_capacity(backups.len());
     for (index, (_, backup)) in backups.iter().enumerate() {
         let backup = match backup {
@@ -987,8 +1015,33 @@ fn write_record(
                 })?,
             },
         };
+        let applied = match &ops[index].change {
+            RestoreChange::Remove => BackupRecord::Absent,
+            RestoreChange::Symlink { target } => BackupRecord::Symlink {
+                target: target
+                    .to_str()
+                    .ok_or_else(|| format!("cannot record the link at {}", ops[index].path))?
+                    .to_owned(),
+            },
+            RestoreChange::File {
+                bytes,
+                executable,
+                mode,
+            } => {
+                let existing = match &backup {
+                    BackupRecord::File { mode, .. } => *mode,
+                    _ => *mode,
+                };
+                BackupRecord::File {
+                    blob: crate::fs::text::etag(bytes),
+                    mode: Some(restored_mode(existing, *executable)),
+                    executable: *executable,
+                }
+            }
+        };
         entries.push(RestoreRecordEntry {
             path: ops[index].path.clone(),
+            applied: Some(applied),
             backup,
         });
     }
@@ -1012,19 +1065,80 @@ fn write_record(
     let temporary = path.with_extension("json.tmp");
     write_durable(&temporary, &json)?;
     fs::rename(&temporary, path).map_err(|error| error.to_string())?;
-    sync_dir(parent)
+    sync_dir(parent)?;
+    Ok(record.entries)
 }
 
-/// Puts the recorded bytes back for one journal.
+/// An interrupted write can leave a mixture of original and applied files.
+/// Only these two states are safe to see again on a later startup.
+fn rollback_target(base: &Path, entry: &RestoreRecordEntry) -> Result<Option<PathBuf>, String> {
+    let relative = normalize_relative(&entry.path)
+        .map_err(|error| format!("{} cannot be put back: {error}", entry.path))?;
+    rollback_path(base, base.join(relative), entry)
+}
+
+// Prepared paths are already absolute and checked against the workspace,
+// which can be a subdirectory of the repo that journal paths are relative to.
+fn rollback_path(
+    base: &Path,
+    absolute: PathBuf,
+    entry: &RestoreRecordEntry,
+) -> Result<Option<PathBuf>, String> {
+    preflight_recorded_target(base, &absolute, &entry.path)?;
+    let meta = absolute.symlink_metadata();
+    let matches = |saved: &BackupRecord| match (saved, &meta) {
+        (BackupRecord::Absent, Err(e)) => e.kind() == std::io::ErrorKind::NotFound,
+        (
+            BackupRecord::File {
+                blob,
+                mode,
+                executable,
+            },
+            Ok(meta),
+        ) if meta.is_file() => {
+            mode.map_or_else(
+                || is_executable(meta) == *executable,
+                |expected| mode_of(meta) == expected,
+            ) && fs::read(&absolute).is_ok_and(|bytes| crate::fs::text::etag(&bytes) == *blob)
+        }
+        (BackupRecord::Symlink { target }, Ok(meta)) if meta.file_type().is_symlink() => {
+            fs::read_link(&absolute).is_ok_and(|current| current == Path::new(target))
+        }
+        _ => false,
+    };
+    if matches(&entry.backup) {
+        return Ok(None);
+    }
+    if entry.applied.as_ref().is_some_and(matches) {
+        return Ok(Some(absolute));
+    }
+    Err(format!(
+        "{} changed since the restore or its contents could not be verified. It was left alone",
+        entry.path
+    ))
+}
+
+/// Check the entire set before changing any file, then check each path again
+/// beside its write. Already rolled back paths need no further work.
 fn rollback_record(store: &SnapshotStore, record: &RestoreRecord) -> Result<(), String> {
     let base = record.base();
     for entry in &record.entries {
-        let relative = normalize_relative(&entry.path)
-            .map_err(|error| format!("{} cannot be put back: {error}", entry.path))?;
-        let absolute = base.join(relative);
-        // The folder the journal recorded may be a symlink by now: recovery
-        // must not write or remove through it.
-        preflight_recorded_target(base, &absolute, &entry.path)?;
+        if rollback_target(base, entry)?.is_some()
+            && let BackupRecord::File { blob, .. } = &entry.backup
+            && !store
+                .read_blob(blob)
+                .is_some_and(|bytes| crate::fs::text::etag(&bytes) == *blob)
+        {
+            return Err(format!(
+                "the bytes kept to put {} back are missing or damaged",
+                entry.path
+            ));
+        }
+    }
+    for entry in &record.entries {
+        let Some(absolute) = rollback_target(base, entry)? else {
+            continue;
+        };
         match &entry.backup {
             BackupRecord::Absent => match absolute.symlink_metadata() {
                 Ok(_) => remove_file_durable(&absolute)
@@ -1039,12 +1153,15 @@ fn rollback_record(store: &SnapshotStore, record: &RestoreRecord) -> Result<(), 
                 mode,
                 executable,
             } => {
-                let bytes = store.read_blob(blob).ok_or_else(|| {
-                    format!(
-                        "the bytes kept to put {} back are missing from the restore journal",
-                        entry.path
-                    )
-                })?;
+                let bytes = store
+                    .read_blob(blob)
+                    .filter(|bytes| crate::fs::text::etag(bytes) == *blob)
+                    .ok_or_else(|| {
+                        format!(
+                            "the bytes kept to put {} back are missing from the restore journal",
+                            entry.path
+                        )
+                    })?;
                 // Put back the exact bits the file had, not a default mode,
                 // and never write through a link that now sits at the path.
                 let mode = mode.unwrap_or(if *executable { 0o755 } else { 0o644 });
@@ -1229,15 +1346,24 @@ fn is_executable(_meta: &fs::Metadata) -> bool {
 /// the conventional 0644 or 0755.
 #[cfg(unix)]
 fn set_restored_mode(path: &Path, existing: Option<u32>, executable: bool) -> Result<(), String> {
-    let mode = match existing {
+    set_mode(path, restored_mode(existing, executable))
+}
+
+#[cfg(unix)]
+fn restored_mode(existing: Option<u32>, executable: bool) -> u32 {
+    match existing {
         // Set exec bit where the file is readable, so a 0600 file that is
         // executable becomes 0700, never 0711.
         Some(mode) if executable => mode | ((mode & 0o444) >> 2),
         Some(mode) => mode & !0o111,
         None if executable => 0o755,
         None => 0o644,
-    };
-    set_mode(path, mode)
+    }
+}
+
+#[cfg(not(unix))]
+fn restored_mode(_: Option<u32>, _: bool) -> u32 {
+    0
 }
 
 /// A platform without Unix permission bits keeps them as the filesystem gave
@@ -1429,16 +1555,15 @@ fn remove_record(path: &Path) {
 ///
 /// Every path is attempted, and the first failure is returned: the caller keeps
 /// the journal until the whole rollback is on disk.
-fn rollback(backups: &[(PathBuf, Backup)], root: &Path) -> Result<(), String> {
+fn rollback(prepared: &PreparedRestore, count: usize) -> Result<(), String> {
     let mut first_error = None;
-    for (path, backup) in backups {
-        let label = path.display().to_string();
-        // A folder on the way may have become a symlink since the journal was
-        // written. Nothing is put back through one: the bytes would land
-        // outside the worktree.
-        let restored = match preflight_recorded_target(root, path, &label) {
+    for ((path, backup), entry) in prepared.backups.iter().zip(&prepared.entries).take(count) {
+        // A later failed write or commit gives us no authority to overwrite
+        // an edit made after applying this path. Restore the other safe paths.
+        let restored = match rollback_path(&prepared.root, path.clone(), entry) {
             Err(error) => Err(error),
-            Ok(()) => match backup {
+            Ok(None) => continue,
+            Ok(Some(_)) => match backup {
                 Backup::File { bytes, mode } => write_replacing(path, bytes, *mode),
                 Backup::Absent => match path.symlink_metadata() {
                     Ok(_) => remove_file_durable(path),
@@ -1662,6 +1787,26 @@ mod tests {
                 at: chrono::Utc::now(),
             },
         )
+    }
+
+    #[test]
+    fn overlapping_rewinds_ignore_late_completions_and_reuse_drained_slots() {
+        let mut cuts = TurnCuts::default();
+        for wire in [
+            user(1, "a", "one", "first"),
+            user(2, "b", "two", "second"),
+            rewound(3, "b"),
+            user(4, "late", "two", "late"),
+            user(5, "c", "three", "third"),
+            rewound(6, "late"),
+        ] {
+            cuts.apply(&wire.event);
+        }
+        assert_eq!(cuts.positions.len(), 2);
+        assert_eq!(cuts.positions[&TurnId::new("three")], 1);
+        cuts.rewound("a");
+        assert!(cuts.positions.is_empty());
+        assert_eq!(cuts.into_removed().len(), 3);
     }
 
     #[test]
@@ -2300,6 +2445,41 @@ mod tests {
 
         let error = read_pending_restore(&fixture.store, "restore_broken").unwrap_err();
         assert!(error.contains("not readable"), "{error}");
+    }
+
+    #[test]
+    fn a_live_abort_preserves_edits_after_application() {
+        let fixture = Fixture::new(&[("a.txt", "before a"), ("b.txt", "before b")]);
+        fixture.checkpoint("turn_1");
+        write(&fixture.repo, "a.txt", "after a");
+        write(&fixture.repo, "b.txt", "after b");
+        let prepared = fixture.prepare(&["turn_1"]).unwrap();
+        apply_restore(&prepared).unwrap();
+        write(&fixture.repo, "a.txt", "new work");
+        assert!(abort_restore(&prepared).unwrap_err().contains("a.txt"));
+        assert_eq!(read(&fixture.repo, "a.txt"), "new work");
+        assert_eq!(read(&fixture.repo, "b.txt"), "after b");
+        assert!(prepared.unresolved());
+    }
+
+    #[test]
+    fn recovery_never_rolls_another_edit_back() {
+        let fixture = Fixture::new(&[("a.txt", "before a"), ("b.txt", "before b")]);
+        fixture.checkpoint("turn_1");
+        write(&fixture.repo, "a.txt", "after a");
+        write(&fixture.repo, "b.txt", "after b");
+        let prepared = fixture.prepare(&["turn_1"]).unwrap();
+        apply_restore(&prepared).unwrap();
+        write(&fixture.repo, "b.txt", "new work");
+        let pending = read_pending_restore(&fixture.store, prepared.restore_id()).unwrap();
+        assert!(
+            recover_restore(&fixture.store, &pending, false)
+                .unwrap_err()
+                .contains("b.txt")
+        );
+        assert_eq!(read(&fixture.repo, "a.txt"), "before a");
+        assert_eq!(read(&fixture.repo, "b.txt"), "new work");
+        assert!(prepared.record_path.exists());
     }
 
     #[test]

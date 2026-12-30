@@ -831,12 +831,7 @@ impl WorkflowService {
         let limit = limit
             .unwrap_or(50)
             .clamp(1, rein_protocol::WORKFLOW_RUNS_PAGE_MAX);
-        let rows = self.inner.store.find_runs(filter, limit).await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            out.push(self.summary(row).await?);
-        }
-        Ok(out)
+        Ok(self.inner.store.find_runs(filter, limit).await?)
     }
 
     async fn known_run(&self, run_id: &WorkflowRunId) -> Result<RunRow> {
@@ -887,19 +882,7 @@ impl WorkflowService {
 
     /// Every open question, oldest first.
     pub async fn asks(&self) -> Result<Vec<WorkflowAsk>> {
-        let mut asks = Vec::new();
-        for run in self.inner.store.active_runs().await? {
-            if run.status != WorkflowRunStatus::Waiting {
-                continue;
-            }
-            if let Some(step) = self.inner.store.step(&run.run_id, run.step_index).await?
-                && let Some(ask) = Self::ask_of(&run, &step)
-            {
-                asks.push(ask);
-            }
-        }
-        asks.sort_by_key(|ask| ask.asked_at);
-        Ok(asks)
+        Ok(self.inner.store.asks().await?)
     }
 
     // ------------------------------------------------------------------
@@ -1384,6 +1367,7 @@ impl WorkflowService {
         if let Some(step) = step
             && step.kind == Some(WorkflowStepKind::Agent)
             && let Some(work) = AgentWork::of(&step)
+            && self.inner.agents.exists(&work).await == Ok(true)
             && let Err(error) = self.inner.agents.stop(&work).await
         {
             tracing::warn!(%error, run = %run.run_id, "could not stop a held workflow run's agent turn");
@@ -1533,7 +1517,7 @@ impl WorkflowService {
             let work = AgentWork::read(&stop.thread_id, stop.work.as_deref());
             // Another computer continues nothing of ours, and must not hold
             // up the start of this one.
-            if work.computer.is_some() || !self.inner.agents.exists(&work).await {
+            if work.computer.is_some() || self.inner.agents.exists(&work).await != Ok(true) {
                 continue;
             }
             if let Err(error) = self.inner.agents.forget_restart(&work).await {
@@ -1576,17 +1560,22 @@ impl WorkflowService {
             let stop = stop.clone();
             tokio::spawn(async move {
                 let agents = &service.inner.agents;
-                let settled = if agents.exists(&work).await {
-                    // Forgotten before the stop is cleared, so the daemon's
-                    // continuation never finds the mark once the slot is free.
-                    if let Err(error) = agents.forget_restart(&work).await {
-                        tracing::warn!(%error, run = %stop.run_id, "a cancelled workflow turn may be continued after the restart");
+                let settled = match agents.exists(&work).await {
+                    Ok(true) => {
+                        // Forgotten before the stop is cleared, so the daemon's
+                        // continuation never finds the mark once the slot is free.
+                        if let Err(error) = agents.forget_restart(&work).await {
+                            tracing::warn!(%error, run = %stop.run_id, "a cancelled workflow turn may be continued after the restart");
+                        }
+                        service
+                            .halt_agent(&stop.run_id, &stop.workflow, &work, &cancel_rx, None)
+                            .await
                     }
-                    service
-                        .halt_agent(&stop.run_id, &stop.workflow, &work, &cancel_rx, None)
-                        .await
-                } else {
-                    true
+                    Ok(false) => true,
+                    Err(error) => {
+                        tracing::warn!(%error, run = %stop.run_id, "keeping a workflow stop until the thread can be read");
+                        false
+                    }
                 };
                 // Forgotten while the slot is still held, so a second read
                 // of the pending stops cannot arm it again. A daemon that is

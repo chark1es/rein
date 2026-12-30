@@ -1,6 +1,6 @@
 //! `threads_list` and `threads_search`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rein_mcp::provider::ToolError;
@@ -52,6 +52,14 @@ struct ListArgs {
     include_archived: Option<bool>,
     limit: Option<usize>,
     offset: Option<usize>,
+    after: Option<ListCursor>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListCursor {
+    last_activity: chrono::DateTime<chrono::Utc>,
+    thread_id: ThreadId,
 }
 
 #[derive(Deserialize)]
@@ -83,11 +91,6 @@ fn checked_limit(limit: Option<usize>, max: usize) -> Result<usize, ToolError> {
 
 fn trimmed(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
-}
-
-/// Whether `path` is `folder` or inside it, by whole path components.
-fn inside(path: &str, folder: &str) -> bool {
-    !folder.is_empty() && Path::new(path).starts_with(folder)
 }
 
 /// A pull request as thread search reads one: `owner/repo#12` for a URL, and
@@ -137,12 +140,15 @@ fn whole_words(snippet: &str) -> String {
 
 impl AgentToolsProvider {
     /// The person's top-level threads, most recently active first.
-    async fn top_level_threads(&self) -> Vec<ThreadSummary> {
+    async fn top_level_threads(&self, project: Option<&Project>) -> Vec<ThreadSummary> {
         self.manager
-            .list_threads(&ThreadFilter {
-                include_snoozed: true,
-                ..ThreadFilter::default()
-            })
+            .list_threads_in(
+                &ThreadFilter {
+                    include_snoozed: true,
+                    ..ThreadFilter::default()
+                },
+                project.map(|project| project.path.as_str()),
+            )
             .await
     }
 
@@ -193,33 +199,6 @@ impl AgentToolsProvider {
         }
     }
 
-    /// Whether a thread works in `folder`: in it, in a checkout the sidebar
-    /// groups with it, or in a worktree made from it.
-    async fn works_in(&self, summary: &ThreadSummary, folder: &str) -> bool {
-        if inside(&summary.workspace_path, folder)
-            || summary
-                .project_path
-                .as_deref()
-                .is_some_and(|path| inside(path, folder))
-        {
-            return true;
-        }
-        let identity = self
-            .manager
-            .thread_meta(&summary.thread_id)
-            .await
-            .and_then(|meta| meta.worktree_identity);
-        identity.is_some_and(|identity| {
-            let common = Path::new(&identity.common_dir);
-            let checkout = if common.file_name().is_some_and(|name| name == ".git") {
-                common.parent()
-            } else {
-                Some(common)
-            };
-            checkout.is_some_and(|checkout| checkout.starts_with(folder))
-        })
-    }
-
     pub(super) async fn threads_list(
         &self,
         scope: &McpScope,
@@ -232,7 +211,13 @@ impl AgentToolsProvider {
         let args: ListArgs = parse_args(args)?;
         self.check_machine(args.machine.as_deref())?;
         let limit = checked_limit(args.limit, MAX_LIMIT)?;
+        // Older calls used an offset. New local pages resume strictly
+        // after the last row shown, even if it has since left the list.
         let offset = args.offset.unwrap_or(0);
+        if args.after.is_some() && offset != 0 {
+            return Err(ToolError::invalid("pass either after or offset"));
+        }
+        let mut last = Value::Null;
         let project = match trimmed(args.project.as_deref()) {
             Some(wanted) => Some(self.project_named(wanted).await?),
             None => None,
@@ -241,7 +226,14 @@ impl AgentToolsProvider {
         let mut lines = Vec::new();
         let mut passed = 0usize;
         let mut more = false;
-        for summary in self.top_level_threads().await {
+        for summary in self.top_level_threads(project.as_ref()).await {
+            if args.after.as_ref().is_some_and(|key| {
+                summary.last_activity > key.last_activity
+                    || (summary.last_activity == key.last_activity
+                        && summary.thread_id.as_str() <= key.thread_id.as_str())
+            }) {
+                continue;
+            }
             // An archived thread's section reads Settled, but it answers to
             // its own switch.
             let left_out = if summary.lifecycle.archived_at.is_some() {
@@ -251,11 +243,6 @@ impl AgentToolsProvider {
                     && summary.lifecycle.section == Some(rein_protocol::ThreadSection::Settled)
             };
             if left_out || args.status.is_some_and(|status| !status.holds(&summary)) {
-                continue;
-            }
-            if let Some(project) = &project
-                && !self.works_in(&summary, &project.path).await
-            {
                 continue;
             }
             let current = &summary.thread_id == caller;
@@ -275,6 +262,7 @@ impl AgentToolsProvider {
                 more = true;
                 break;
             }
+            last = json!({"last_activity": summary.last_activity,"thread_id": summary.thread_id});
             let mut row = self.brief(&summary);
             if current {
                 row["current"] = json!(true);
@@ -321,9 +309,8 @@ impl AgentToolsProvider {
         );
         let mut answer = json!({"threads": rows, "projects": projects, "machines": machines});
         if more {
-            let next = offset + limit;
-            answer["next"] = json!({"offset": next});
-            lines.push(format!("More threads: pass offset {next}."));
+            answer["next"] = json!({"after": last});
+            lines.push(format!("For more threads pass after {last}."));
         }
         if lines.is_empty() {
             lines.push("No threads match.".to_owned());
@@ -367,15 +354,10 @@ impl AgentToolsProvider {
             Some(wanted) => Some(self.project_named(wanted).await?),
             None => None,
         };
-        let linked = match &pull_request {
-            Some(term) => Some(self.linked_threads(term).await?),
-            None => None,
-        };
-
         // The threads the filters leave, most recently active first.
         let mut order = Vec::new();
         let mut candidates: HashMap<ThreadId, ThreadSummary> = HashMap::new();
-        for summary in self.top_level_threads().await {
+        for summary in self.top_level_threads(project.as_ref()).await {
             if branch.as_ref().is_some_and(|branch| {
                 !summary
                     .branch
@@ -384,14 +366,6 @@ impl AgentToolsProvider {
             }) || title
                 .as_ref()
                 .is_some_and(|title| !title.matches(&summary.title))
-                || linked
-                    .as_ref()
-                    .is_some_and(|linked| !linked.contains_key(&summary.thread_id))
-            {
-                continue;
-            }
-            if let Some(project) = &project
-                && !self.works_in(&summary, &project.path).await
             {
                 continue;
             }
@@ -406,6 +380,17 @@ impl AgentToolsProvider {
             order.push(summary.thread_id.clone());
             candidates.insert(summary.thread_id.clone(), summary);
         }
+
+        let mut allowed: HashSet<_> = order.iter().cloned().collect();
+        let linked = match &pull_request {
+            Some(term) => {
+                let links = self.linked_threads(term, &allowed, caller).await?;
+                order.retain(|id| links.contains_key(id));
+                allowed.retain(|id| links.contains_key(id));
+                Some(links)
+            }
+            None => None,
+        };
 
         let mut found: Vec<Found> = Vec::new();
         // A continued search repeats nothing the first answer already gave.
@@ -447,10 +432,11 @@ impl AgentToolsProvider {
             for _ in 0..MAX_SEARCH_PAGES {
                 let page = self
                     .manager
-                    .search_threads(
+                    .search_threads_in(
                         query,
                         before,
                         Some(u32::try_from(limit).unwrap_or(MAX_HITS)),
+                        Some((&allowed, &self.host, caller)),
                     )
                     .await
                     .map_err(|_| ToolError::tool("Could not search messages"))?;
@@ -522,10 +508,20 @@ impl AgentToolsProvider {
     }
 
     /// The threads linked to a pull request, with the link as written.
-    async fn linked_threads(&self, term: &str) -> Result<HashMap<ThreadId, String>, ToolError> {
+    async fn linked_threads(
+        &self,
+        term: &str,
+        allowed: &HashSet<ThreadId>,
+        caller: &ThreadId,
+    ) -> Result<HashMap<ThreadId, String>, ToolError> {
         let page = self
             .manager
-            .search_threads(term, None, Some(MAX_HITS))
+            .search_threads_in(
+                term,
+                None,
+                Some(MAX_HITS),
+                Some((allowed, &self.host, caller)),
+            )
             .await
             .map_err(|_| ToolError::tool("Could not search pull requests"))?;
         Ok(page
@@ -568,14 +564,6 @@ mod tests {
         assert_eq!(whole_words("…cret123 the plan ghp_ab…"), "…the plan…");
         assert_eq!(whole_words("…oneword…"), "……");
         assert_eq!(whole_words("…tail only"), "…only");
-    }
-
-    #[test]
-    fn a_folder_holds_only_whole_path_components() {
-        assert!(inside("/code/api", "/code/api"));
-        assert!(inside("/code/api/crates", "/code/api"));
-        assert!(!inside("/code/api-v2", "/code/api"));
-        assert!(!inside("/code/api", ""));
     }
 
     #[test]

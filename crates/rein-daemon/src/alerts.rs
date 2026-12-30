@@ -462,6 +462,10 @@ impl HeldAlert {
 pub trait ThreadLookup: Send + Sync {
     /// The thread's summary, or `None` when it no longer exists.
     async fn thread_summary(&self, thread_id: &ThreadId) -> Option<ThreadSummary>;
+    /// A held thread keeps its outstanding phone update through repair.
+    fn quarantined(&self, _thread_id: &ThreadId) -> bool {
+        false
+    }
     /// The thread event stream the watcher follows.
     fn subscribe(&self) -> broadcast::Receiver<WireEvent>;
     /// Whether the person ended the thread's wait with Stop since this was
@@ -483,6 +487,9 @@ pub trait ThreadLookup: Send + Sync {
 
 #[async_trait::async_trait]
 impl ThreadLookup for ThreadManager {
+    fn quarantined(&self, id: &ThreadId) -> bool {
+        ThreadManager::quarantined(self, id)
+    }
     async fn thread_summary(&self, thread_id: &ThreadId) -> Option<ThreadSummary> {
         ThreadManager::thread_summary(self, thread_id).await
     }
@@ -737,6 +744,9 @@ impl AgentAlertService {
         };
         let mut done = true;
         for (thread_id, finish_owed) in self.shown.all(Some(&session)) {
+            if manager.quarantined(&thread_id) {
+                continue;
+            }
             let Some(summary) = manager.thread_summary(&thread_id).await else {
                 self.shown.forget(&thread_id);
                 continue;
@@ -2504,6 +2514,7 @@ mod tests {
     /// The one thread of these tests, snoozed when a test says so.
     #[derive(Default)]
     struct Snoozable {
+        damaged: std::sync::atomic::AtomicBool,
         snoozed: std::sync::atomic::AtomicBool,
         /// The daemon, not the person, interrupts turns.
         restarting: std::sync::atomic::AtomicBool,
@@ -2524,6 +2535,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ThreadLookup for Snoozable {
+        fn quarantined(&self, _: &ThreadId) -> bool {
+            self.damaged.load(std::sync::atomic::Ordering::SeqCst)
+        }
         async fn thread_summary(&self, _thread_id: &ThreadId) -> Option<ThreadSummary> {
             Some(if self.waiting.load(std::sync::atomic::Ordering::SeqCst) {
                 waiting_summary()
@@ -2633,6 +2647,14 @@ mod tests {
         let (thread, relay) = shown_working(dir.path()).await;
         let service = started_on(dir.path(), &thread, &relay);
         *thread.continues.lock().unwrap() = Some(true);
+        thread
+            .damaged
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(service.end_what_a_restart_cut(true).await);
+        assert_eq!(relay.states().await, [AgentAlertState::Working]);
+        thread
+            .damaged
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(
             !service.end_what_a_restart_cut(false).await,
             "about to go on"

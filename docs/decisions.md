@@ -22575,6 +22575,72 @@ afterwards, because a press can already be on its way; and holding every
 action on an incomplete review read, which would take away closing and
 reviewing for a verdict neither needs.
 
+## ADR-302: Isolate unreadable thread recovery records
+
+**Status:** accepted. Extends ADR-263.
+
+### Context
+
+A move can leave one computer waiting for the other to confirm delivery. A queue claim can
+also outlive delivery. Assuming either field was empty after a decoding error could send work
+twice or overwrite the only copy of a prompt. Failing the whole start leaves every thread offline.
+
+### Decision
+
+Keep unreadable recovery rows in place. Reserve their thread and start IDs but create no live
+handle. A move receipt for such a destination leaves the sender waiting for confirmation.
+A damaged lifecycle snapshot still falls back to replay. A log that cannot be replayed isolates
+its thread before recovery writes anything. A failed database query still fails startup.
+
+### Consequences
+
+The daemon logs the affected ID and retries recovery on the next start. Repairing the stored
+data needs no separate change to a quarantine list. An unfinished lifecycle upgrade runs again
+under the original time anchor. It records the IDs that finished so healthy logs can use
+their snapshots even while one thread needs repair.
+
+Read supervisor ownership before releasing parked prompts, restoring PR watches or taking
+the snapshot protection list. Store the request ID separately from each supervisor record.
+An unreadable older record with no independent key blocks keyed retries by its parent.
+PR watch replacement preserves unreadable rows. A failed initial read cannot authorize
+a replacement of existing watches.
+
+Before deleting an old summary, decode the newest one for its owner. Only known terminal
+workflow states qualify for pruning. A missing mount cannot retire checkout tracking.
+Record a worktree as kept before starting recursive deletion so interruption leaves the
+surviving files alone. Live restore rollback uses the same content, mode and link checks
+as recovery after restart.
+
+Absence from the live list cannot prove deletion. The recovery registry keeps the IDs,
+workspace, project, parent and readable counts of pending messages and claims. The supervisor
+adds ownership and outstanding work from its own records. These facts can block cleanup,
+settlement or a move. They grant no filesystem access. Unknown ownership blocks the affected
+operation. Compaction skips only those threads and their known references. Cursors pass
+over kept rows, so earlier deltas and tool calls can remain after repair. Snapshot cleanup
+keeps the held manifests, their blobs and checkpoint refs. A move checks every descendant,
+while a finished child with no outstanding delivery or stop releases its parent.
+
+Only a local app or a fully authorised client can see the recovery count, inspect a saved
+thread, read its export or retry it. Retry decodes the saved row, provider turns, lifecycle log
+and transcript again. On success a separate read-only handle serves lists and history.
+The next normal startup restores the live handle and its workers together. This prevents
+a retry from waking a scheduled run or sending a queued message.
+
+An unreadable supervisor record still names its parent and child in separate columns.
+The child cannot resume, and a peer asking about the run learns that its status is unknown.
+An unreadable broadcast backlog delays only that child's replay. Each child has its own
+cursor and retry interval.
+
+An unresolved file restore holds its checkout across startup. Rollback requires evidence
+that each file is still as the restore left it or already back to its original state.
+Older journals can prove only the original state. An incomplete snapshot inventory
+defers shared blob and orphan reference deletion.
+
+Workflow steps keep their checkpoints and pending stops while their targets cannot be read.
+Pull request watches stay dormant and an explicit removal also removes a dormant watch.
+A move with an outgoing attempt must record whether publication may have started. Only a
+departing attempt can be awaiting confirmation.
+
 ## ADR-303: Share reconnect work without carrying access across sessions
 
 **Status:** accepted. Extends ADR-097 and ADR-290.

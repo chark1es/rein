@@ -24,8 +24,8 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use rein_protocol::{
-    WorkflowRunId, WorkflowRunStatus, WorkflowSignalField, WorkflowStepKind, WorkflowStepStatus,
-    WorkflowTrigger,
+    WorkflowAsk, WorkflowRunId, WorkflowRunParent, WorkflowRunStatus, WorkflowRunSummary,
+    WorkflowSignalField, WorkflowSignalWait, WorkflowStepKind, WorkflowStepStatus, WorkflowTrigger,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
@@ -461,6 +461,94 @@ fn run_from(row: &SqliteRow) -> Result<RunRow> {
     })
 }
 
+/// Only the columns shared by an open question and a run list. Both
+/// queries join on the exact current step, even when an older ask remains.
+const ASK_COLUMNS: &str = "r.run_id, r.workflow, r.title, r.updated_at,
+    s.step_id, s.ask_title, s.ask_body, s.ask_choices, s.started_at, s.wake_at";
+
+fn ask_from(row: &SqliteRow) -> Result<WorkflowAsk> {
+    Ok(WorkflowAsk {
+        run_id: WorkflowRunId(row.try_get("run_id")?),
+        workflow: row.try_get("workflow")?,
+        workflow_title: row.try_get("title")?,
+        step_id: row.try_get("step_id")?,
+        title: row
+            .try_get::<Option<String>, _>("ask_title")?
+            .unwrap_or_default(),
+        body: row.try_get("ask_body")?,
+        choices: row
+            .try_get::<Option<String>, _>("ask_choices")?
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default(),
+        asked_at: parse_time(row.try_get("started_at")?)
+            .or(parse_time(row.try_get("updated_at")?))
+            .unwrap_or_default(),
+        expires_at: parse_time(row.try_get("wake_at")?),
+    })
+}
+
+fn summary_from(row: &SqliteRow) -> Result<WorkflowRunSummary> {
+    let status: String = row.try_get("status")?;
+    let trigger: String = row.try_get("trigger")?;
+    let updated_at = parse_time(row.try_get("updated_at")?).unwrap_or_default();
+    let wake_at = parse_time(row.try_get("wake_at")?);
+    let current_step: Option<String> = row.try_get("step_id")?;
+    let waiting = row.try_get::<Option<&str>, _>("step_status")? == Some("waiting");
+    let ask = if waiting && row.try_get::<Option<&str>, _>("kind")? == Some("ask") {
+        Some(ask_from(row)?)
+    } else {
+        None
+    };
+    let signal = row
+        .try_get::<Option<&str>, _>("signal")?
+        .filter(|_| waiting)
+        .and_then(|json| serde_json::from_str::<SignalSpec>(json).ok());
+    let started = parse_time(row.try_get("started_at")?);
+    let parent = match (
+        row.try_get::<Option<String>, _>("parent_run_id")?,
+        row.try_get::<Option<String>, _>("parent_step_id")?,
+        row.try_get::<Option<i64>, _>("parent_step_index")?,
+    ) {
+        (Some(run_id), Some(step_id), Some(_)) => Some(WorkflowRunParent {
+            run_id: WorkflowRunId(run_id),
+            step_id,
+        }),
+        _ => None,
+    };
+    Ok(WorkflowRunSummary {
+        run_id: WorkflowRunId(row.try_get("run_id")?),
+        workflow: row.try_get("workflow")?,
+        title: row.try_get("title")?,
+        version: u32::try_from(row.try_get::<i64, _>("version")?).unwrap_or(0),
+        trigger: WorkflowTrigger::parse(&trigger).unwrap_or(WorkflowTrigger::Manual),
+        status: WorkflowRunStatus::parse(&status)
+            .ok_or_else(|| StoreError(format!("unknown run status `{status}`")))?,
+        detail: row.try_get("detail")?,
+        created_at: parse_time(row.try_get("created_at")?).unwrap_or_default(),
+        updated_at,
+        finished_at: parse_time(row.try_get("finished_at")?),
+        subject: row.try_get("subject")?,
+        tags: row
+            .try_get::<Option<&str>, _>("tags")?
+            .and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or_default(),
+        parent,
+        ask,
+        wake_at,
+        signal: current_step
+            .as_ref()
+            .zip(signal)
+            .map(|(step_id, signal)| WorkflowSignalWait {
+                step_id: step_id.clone(),
+                name: signal.name,
+                fields: signal.fields,
+                waiting_since: started.unwrap_or(updated_at),
+                expires_at: wake_at,
+            }),
+        current_step,
+    })
+}
+
 fn step_from(row: &SqliteRow) -> Result<StepRow> {
     let index: i64 = row.try_get("step_index")?;
     let kind: String = row.try_get("kind")?;
@@ -818,7 +906,11 @@ impl Store {
 
     /// [`Self::find_runs`] by workflow alone.
     #[cfg(test)]
-    pub async fn runs(&self, workflow: Option<&str>, limit: u32) -> Result<Vec<RunRow>> {
+    pub async fn runs(
+        &self,
+        workflow: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRunSummary>> {
         let filter = RunFilter {
             workflow: workflow.map(str::to_owned),
             ..RunFilter::default()
@@ -831,7 +923,11 @@ impl Store {
     ///
     /// One statement, so a run that finishes while the list is read appears
     /// once, on whichever side SQLite's snapshot puts it.
-    pub async fn find_runs(&self, wanted: &RunFilter, limit: u32) -> Result<Vec<RunRow>> {
+    pub async fn find_runs(
+        &self,
+        wanted: &RunFilter,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRunSummary>> {
         let mut filter = String::new();
         if wanted.workflow.is_some() {
             filter.push_str(" AND workflow = ?");
@@ -845,13 +941,23 @@ impl Store {
             );
         }
         let sql = format!(
-            "SELECT {RUN_COLUMNS} FROM workflow_runs
-             WHERE (status IN {ACTIVE} {filter})
-                OR run_id IN (
-                    SELECT run_id FROM workflow_runs
-                    WHERE status NOT IN {ACTIVE} {filter}
-                    ORDER BY created_at DESC, run_id DESC LIMIT ?)
-             ORDER BY created_at DESC, run_id DESC"
+            "WITH selected AS (
+                SELECT run_id, workflow, version, title, trigger, status, step_index, detail,
+                       created_at, updated_at, finished_at, subject, tags, parent_run_id,
+                       parent_step_id, parent_step_index FROM workflow_runs
+                 WHERE (status IN {ACTIVE} {filter})
+                    OR run_id IN (
+                        SELECT run_id FROM workflow_runs
+                        WHERE status NOT IN {ACTIVE} {filter}
+                        ORDER BY created_at DESC, run_id DESC LIMIT ?)
+             )
+             SELECT {ASK_COLUMNS}, r.version, r.trigger, r.status, r.detail, r.created_at,
+                    r.finished_at, r.subject, r.tags, r.parent_run_id, r.parent_step_id,
+                    r.parent_step_index, s.kind, s.status AS step_status, s.signal
+               FROM selected AS r LEFT JOIN workflow_steps AS s
+                 ON r.status NOT IN ('succeeded', 'queued')
+                AND s.run_id = r.run_id AND s.step_index = r.step_index
+              ORDER BY r.created_at DESC, r.run_id DESC"
         );
         let mut query = sqlx::query(&sql);
         // The filter stands in the statement twice.
@@ -862,7 +968,22 @@ impl Store {
             }
         }
         let rows = query.bind(i64::from(limit)).fetch_all(&self.pool).await?;
-        rows.iter().map(run_from).collect()
+        rows.iter().map(summary_from).collect()
+    }
+
+    /// Ask times are compared after decoding, as for older timestamp formats.
+    pub async fn asks(&self) -> Result<Vec<WorkflowAsk>> {
+        let rows = sqlx::query(&format!(
+            "SELECT {ASK_COLUMNS} FROM workflow_steps AS s JOIN workflow_runs AS r
+                ON s.run_id = r.run_id AND s.step_index = r.step_index
+              WHERE r.status = 'waiting' AND s.status = 'waiting' AND s.kind = 'ask'
+              ORDER BY r.created_at, r.run_id"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut asks = rows.iter().map(ask_from).collect::<Result<Vec<_>>>()?;
+        asks.sort_by_key(|ask| ask.asked_at);
+        Ok(asks)
     }
 
     /// Active (running or waiting) and queued counts for one workflow.
@@ -887,7 +1008,8 @@ impl Store {
     /// The ids of a workflow's running and waiting runs.
     pub async fn active_ids(&self, workflow: &str) -> Result<Vec<WorkflowRunId>> {
         let rows = sqlx::query(
-            "SELECT run_id FROM workflow_runs WHERE workflow = ? AND status IN ('running', 'waiting')",
+            "SELECT run_id FROM workflow_runs WHERE workflow = ?1 AND status IN ('running', 'waiting')
+             UNION SELECT run_id FROM workflow_stops WHERE workflow = ?1",
         )
         .bind(workflow)
         .fetch_all(&self.pool)
@@ -1609,12 +1731,13 @@ impl Store {
     /// stays while its parent is active, which may still have to read its
     /// result.
     pub async fn prune(&self, workflow: &str, keep: u32) -> Result<()> {
+        const FINISHED: &str = "('succeeded','stopped','failed','cancelled')";
         sqlx::query(&format!(
             "DELETE FROM workflow_runs WHERE run_id IN (
-                SELECT run_id FROM workflow_runs WHERE workflow = ? AND status NOT IN {ACTIVE}
+                SELECT run_id FROM workflow_runs WHERE workflow = ? AND status IN {FINISHED}
                 ORDER BY created_at DESC, run_id DESC LIMIT -1 OFFSET ?)
              AND (parent_run_id IS NULL OR parent_run_id NOT IN (
-                SELECT run_id FROM workflow_runs WHERE status IN {ACTIVE}))"
+                SELECT run_id FROM workflow_runs WHERE status NOT IN {FINISHED}))"
         ))
         .bind(workflow)
         .bind(i64::from(keep))
@@ -1991,6 +2114,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_list_and_open_questions_only_read_the_current_step() {
+        let store = Store::in_memory().await.unwrap();
+        let now = Utc::now();
+        let row = run("ask", WorkflowRunStatus::Running, 1);
+        store.insert_run(&row).await.unwrap();
+        let ask = StepRow {
+            step_id: "approve".into(),
+            kind: Some(WorkflowStepKind::Ask),
+            status: Some(WorkflowStepStatus::Waiting),
+            ask_title: Some("Ready?".into()),
+            ask_choices: vec!["yes".into(), "no".into()],
+            ..StepRow::default()
+        };
+        assert!(store.step_started(&row.run_id, &ask, now).await.unwrap());
+        // The definition, payload and step output are deliberately unreadable
+        // as strings. A list must still read the question without them.
+        sqlx::query("UPDATE workflow_runs SET definition = x'ff', payload = x'ff'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE workflow_steps SET work = x'ff', output = x'ff'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let runs = store.runs(None, 1).await.unwrap();
+        let asks = store.asks().await.unwrap();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(runs[0].ask.as_ref(), Some(&asks[0]));
+        assert_eq!(asks[0].title, "Ready?");
+        sqlx::query("UPDATE workflow_runs SET step_index = 1")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(store.asks().await.unwrap().is_empty());
+        assert!(store.runs(None, 1).await.unwrap()[0].current_step.is_none());
+    }
+
+    #[tokio::test]
+    async fn retention_keeps_a_status_this_version_cannot_read() {
+        let store = Store::in_memory().await.unwrap();
+        store
+            .insert_run(&run("future", WorkflowRunStatus::Succeeded, 1))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE workflow_runs SET status='future'")
+            .execute(&store.writer)
+            .await
+            .unwrap();
+        store.prune("w", 0).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM workflow_runs")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn runs_list_every_active_run_and_the_newest_finished_ones() {
         let store = Store::in_memory().await.unwrap();
         store
@@ -2308,7 +2490,11 @@ INSERT INTO workflow_steps (run_id, step_index, step_id, kind, status, ask_title
             tags: vec!["app".into()],
             ..RunFilter::default()
         };
-        assert_eq!(store.find_runs(&filter, 10).await.unwrap(), vec![tagged]);
+        let found = store.find_runs(&filter, 10).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].run_id, tagged.run_id);
+        assert_eq!(found[0].tags, tagged.tags);
+        assert_eq!(store.run(&tagged.run_id).await.unwrap(), Some(tagged));
         store.close().await;
     }
 

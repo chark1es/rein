@@ -330,6 +330,49 @@ pub struct DirectDevice {
     pub connected: bool,
 }
 
+/// A thread that could not be restored.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+pub struct DamagedThread {
+    /// Reserved thread id.
+    pub thread_id: ThreadId,
+    /// Saved conversation title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub title: Option<String>,
+    /// Project folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_path: Option<String>,
+    /// Working folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace_path: Option<String>,
+    /// Last recorded activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_activity: Option<DateTime<Utc>>,
+    /// Stable reason code.
+    pub reason: String,
+    /// What could not be read.
+    pub message: String,
+    /// Held queued and claimed messages, when readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub queued: Option<u32>,
+    /// Held wake-ups and schedules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub schedules: Option<u32>,
+    /// Held pull request watches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub watches: Option<u32>,
+    /// Child threads still attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub children: Option<u32>,
+}
+
 /// One durable event with its daemon-global sequence number.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 pub struct SeqEvent {
@@ -517,6 +560,15 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         thread_search: bool,
+        /// This client may inspect and retry damaged threads.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        thread_recovery: Option<bool>,
+        /// Threads awaiting recovery on this computer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        damaged_thread_count: Option<u32>,
+
         /// Whether this machine is usually on (ADR-115): `true` when the
         /// daemon ran 22 hours a day on two of the last three days, `false`
         /// when it missed that on two of them (a laptop that sleeps), and
@@ -788,6 +840,27 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(type = "number", optional)]
         head_seq: Option<u64>,
+        /// Threads awaiting recovery on this computer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        damaged_thread_count: Option<u32>,
+    },
+    /// Saved threads that could not be opened.
+    DamagedThreads {
+        /// Threads awaiting recovery.
+        threads: Vec<DamagedThread>,
+    },
+    /// One page of readable events.
+    DamagedThreadExport {
+        /// Readable events in transcript order.
+        events: Vec<SeqEvent>,
+        /// Resume after this sequence.
+        #[ts(type = "number")]
+        next_seq: u64,
+        /// Another page follows.
+        more: bool,
+        /// What could not be included.
+        note: String,
     },
     /// Answer to `SearchThreads`: matching threads, pull requests first, then
     /// newest messages first.

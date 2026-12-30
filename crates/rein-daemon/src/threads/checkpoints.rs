@@ -200,6 +200,15 @@ fn records_seen(events: &[WireEvent], inherited: Option<Inherited<'_>>) -> Vec<C
         .collect()
 }
 
+// A local debt has no inherited boundary. Only compaction records and
+// updates, rewind markers and the prompts they name can change visibility.
+const LOCAL_CUT_EVENTS: &[&str] = &[
+    "compaction_recorded",
+    "compaction_updated",
+    "item_completed",
+    "thread_rewound",
+];
+
 /// The last event of `bound` in `events`: where a fork's copy of them ends.
 fn bound_seq(events: &[WireEvent], bound: &TurnId) -> u64 {
     events
@@ -945,7 +954,11 @@ impl Inner {
                 _ => return,
             }
         };
-        let latest = match self.journal.read_wire_since(&thread_id, 0).await {
+        let latest = match self
+            .journal
+            .read_wire_of_types(&thread_id, LOCAL_CUT_EVENTS)
+            .await
+        {
             Ok(events) => latest_cut(visible_records(&events)),
             Err(error) => {
                 // Kept on the row for the next message to try again.
@@ -1278,6 +1291,30 @@ mod tests {
                 at: None,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn local_cut_query_matches_full_replay_after_a_late_update() {
+        use crate::journal::{Journal, SqliteJournal};
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let id = ThreadId::new("th");
+        let events = [
+            started(1, "turn_1").event,
+            recorded(&record("kept", None)),
+            user(3, "edit").event,
+            recorded(&record("cut", None)),
+            rewound(5, "edit").event,
+            updated(&record("cut", None)),
+        ];
+        journal.append_wire(&id, &events).await.unwrap();
+        let all = journal.read_wire_since(&id, 0).await.unwrap();
+        let cuts = journal
+            .read_wire_of_types(&id, LOCAL_CUT_EVENTS)
+            .await
+            .unwrap();
+        assert!(cuts.len() < all.len());
+        assert_eq!(visible_records(&cuts), visible_records(&all));
+        assert_eq!(latest_cut(visible_records(&cuts)).unwrap().id, "kept");
     }
 
     #[test]

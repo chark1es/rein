@@ -329,8 +329,8 @@ pub use secrets::{
     SecretRequest, SecretRequestField, SecretRequestStatus, SecretValues, SecretsStatus,
 };
 pub use server::{
-    DirectDevice, Event, ProtoError, ProtoErrorCode, ResponseBody, SeqEvent, ServerFrame,
-    THREAD_LIFECYCLE,
+    DamagedThread, DirectDevice, Event, ProtoError, ProtoErrorCode, ResponseBody, SeqEvent,
+    ServerFrame, THREAD_LIFECYCLE,
 };
 pub use server_browser::{
     SERVER_BROWSER_NAME_MAX, SERVER_BROWSER_PROFILES_MAX, SERVER_BROWSER_TABS_MAX,

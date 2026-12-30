@@ -84,10 +84,24 @@ impl WorkflowService {
                 work
             }
         };
-        if Self::cancelled(cancel, shell_cancel) {
+        // A checkpoint may already have launched, even when the journal
+        // cannot answer. Hold its slot and stop until the next recovery.
+        let cancelled = Self::cancelled(cancel, shell_cancel);
+        let exists = if (!fresh || work.continues) && (cancelled || work.computer.is_none()) {
+            match agents.exists(&work).await {
+                Ok(exists) => exists,
+                Err(error) => {
+                    tracing::warn!(%error, run = %run_id, "holding workflow step until the thread can be read");
+                    return Some(DriveEnd::Held);
+                }
+            }
+        } else {
+            false
+        };
+        if cancelled {
             // A resumed step's thread may already be working.
             if !fresh
-                && agents.exists(&work).await
+                && exists
                 && !self
                     .halt_agent(run_id, &run.workflow, &work, cancel, None)
                     .await
@@ -100,7 +114,7 @@ impl WorkflowService {
         // launch to find out, never assumed.
         let started = match &work.computer {
             Some(_) => work.confirmed(),
-            None => !fresh && agents.exists(&work).await,
+            None => !fresh && exists,
         };
         // How the step ended while its start was still unanswered.
         let mut cut_short = None;

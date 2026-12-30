@@ -73,6 +73,8 @@ export const REPEATABLE_REQUESTS = [
   "list_schedule_runs",
   "list_schedules",
   "list_threads",
+  "list_damaged_threads",
+  "export_damaged_thread",
   "rewind_plan",
   "search_threads",
 

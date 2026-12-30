@@ -233,10 +233,30 @@ pub async fn search(
     before_seq: Option<u64>,
     limit: Option<u32>,
 ) -> Result<SearchPage, JournalError> {
+    search_matching(
+        journal,
+        Some(visible),
+        |id| std::future::ready(visible.contains(&id)),
+        raw_query,
+        before_seq,
+        limit,
+    )
+    .await
+}
+
+/// Filter the journal page by scope, then recheck access on each hit.
+pub(crate) async fn search_matching<F: Future<Output = bool>>(
+    journal: &dyn Journal,
+    scope: Option<&HashSet<ThreadId>>,
+    visible: impl Fn(ThreadId) -> F,
+    raw_query: &str,
+    before_seq: Option<u64>,
+    limit: Option<u32>,
+) -> Result<SearchPage, JournalError> {
     let query = SearchQuery::parse(raw_query);
     let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
     let mut page = SearchPage::default();
-    if query.is_empty() {
+    if query.is_empty() || scope.is_some_and(HashSet::is_empty) {
         return Ok(page);
     }
     let mut seen: HashSet<ThreadId> = HashSet::new();
@@ -244,13 +264,17 @@ pub async fn search(
     if before_seq.is_none() {
         let mut by_thread: HashMap<ThreadId, PrLinkRecord> = HashMap::new();
         for link in journal.all_pr_links().await? {
-            if visible.contains(&link.thread_id) && pr_matches(&link, &query) {
+            if scope.is_none_or(|ids| ids.contains(&link.thread_id))
+                && pr_matches(&link, &query)
+                && !by_thread.contains_key(&link.thread_id)
+                && visible(link.thread_id.clone()).await
+            {
                 by_thread.entry(link.thread_id.clone()).or_insert(link);
             }
         }
         let mut links: Vec<PrLinkRecord> = by_thread.into_values().collect();
         links.sort_by_key(|link| std::cmp::Reverse(link.linked_at));
-        for link in links.into_iter().take(limit) {
+        for link in links {
             seen.insert(link.thread_id.clone());
             page.hits.push(ThreadSearchHit {
                 thread_id: link.thread_id.clone(),
@@ -276,7 +300,7 @@ pub async fn search(
             page.next_before_seq = cursor;
             break;
         }
-        let batch: Vec<JournaledMessage> = journal.messages_before(cursor, PAGE).await?;
+        let batch: Vec<JournaledMessage> = journal.messages_before(cursor, PAGE, scope).await?;
         let Some(oldest) = batch.last().map(|message| message.seq) else {
             break;
         };
@@ -285,9 +309,9 @@ pub async fn search(
         for message in batch {
             cursor = Some(message.seq);
             if message.role == MessageRole::System
-                || !visible.contains(&message.thread_id)
                 || seen.contains(&message.thread_id)
                 || !query.matches(&message.text)
+                || !visible(message.thread_id.clone()).await
             {
                 continue;
             }
@@ -749,6 +773,19 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_hidden_hit_cannot_exhaust_a_page_or_supply_its_cursor() {
+            let journal = SqliteJournal::in_memory().await.unwrap();
+            for id in ["hidden", "visible"] {
+                append(&journal, id, vec![message(id, MessageRole::User, "needle")]).await;
+            }
+            let page = search(&journal, &visible(&["visible"]), "needle", None, Some(1))
+                .await
+                .unwrap();
+            assert_eq!(page.hits.len(), 1);
+            assert_eq!(page.next_before_seq, None);
+        }
+
+        #[tokio::test]
         async fn pages_older_matches_with_a_cursor() {
             let journal = SqliteJournal::in_memory().await.unwrap();
             for thread in ["th_1", "th_2", "th_3"] {
@@ -800,6 +837,36 @@ mod tests {
                 .unwrap();
             assert_eq!(next.hits.len(), 1);
             assert_eq!(next.hits[0].thread_id, ThreadId::new("th_old"));
+        }
+
+        #[tokio::test]
+        async fn linked_threads_past_the_message_limit_are_still_visible() {
+            let journal = SqliteJournal::in_memory().await.unwrap();
+            let mut ids = HashSet::new();
+            for n in 0..51 {
+                let id = ThreadId::new(format!("th_pr_{n}"));
+                ids.insert(id.clone());
+                journal
+                    .upsert_pr_link(&PrLinkRecord {
+                        thread_id: id,
+                        account_id: "acct".into(),
+                        repo: ForgeRepoRef {
+                            forge: ForgeKind::GitHub,
+                            base_url: "https://github.com".into(),
+                            owner: "acme".into(),
+                            repo: "widgets".into(),
+                        },
+                        number: 412,
+                        linked_at: Utc::now(),
+                        outcome: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            let page = search(&journal, &ids, "#412", None, Some(50))
+                .await
+                .unwrap();
+            assert_eq!(page.hits.len(), 51);
         }
 
         #[tokio::test]

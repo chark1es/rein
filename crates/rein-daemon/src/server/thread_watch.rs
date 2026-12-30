@@ -68,9 +68,15 @@ impl ThreadWatch {
     /// The frame the journal forwarder sends for one event: the event itself,
     /// or a watermark in its place, which the forwarder rate-limits when it
     /// queues it ([`WATERMARK_EVERY`]).
-    pub(super) fn frame(&self, seq: u64, event: Event) -> ForwardFrame {
-        if self.follows(&event) {
-            ForwardFrame::durable(ServerFrame::Event { seq, event }, seq)
+    pub(super) fn frame(&self, seq: u64, event: impl std::borrow::Borrow<Event>) -> ForwardFrame {
+        if self.follows(event.borrow()) {
+            ForwardFrame::durable(
+                ServerFrame::Event {
+                    seq,
+                    event: event.borrow().clone(),
+                },
+                seq,
+            )
         } else {
             ForwardFrame::watermark(seq)
         }

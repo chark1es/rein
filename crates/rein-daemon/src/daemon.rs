@@ -536,8 +536,24 @@ impl DaemonBuilder {
         crate::blobs::spawn_gc(&blobs, self.config.blob_gc_interval());
         let resolver: Arc<dyn AttachmentResolver> =
             Arc::clone(&blobs) as Arc<dyn AttachmentResolver>;
+        let fs = Arc::new(
+            FsService::new(&self.config.data_dir)
+                .map_err(|error| anyhow::anyhow!("open filesystem service: {error}"))?,
+        );
+        let project_folders = Arc::new(crate::project_folders::ProjectFolderService::open(
+            &self.config.data_dir,
+        ));
+        let projects = Arc::new(
+            crate::projects::ProjectService::open(&self.config.data_dir, hosts.local_id())
+                .map_err(|error| anyhow::anyhow!("open the project list: {error}"))?
+                .with_startup_fs(Arc::clone(&fs)),
+        );
+        let mut startup =
+            crate::fs::startup::StartupPaths::with_projects(&projects, project_folders.clone())
+                .await;
         let manager = Arc::new(
-            ThreadManager::open(
+            ThreadManager::open_checked(
+                &mut startup,
                 Arc::clone(&journal),
                 Arc::clone(&catalog),
                 hosts.local_id(),
@@ -599,9 +615,6 @@ impl DaemonBuilder {
         );
         manager.set_worktree_creator(Arc::clone(&worktree_creator));
         // Before anything asks which checkouts threads use (ADR-278).
-        let project_folders = Arc::new(crate::project_folders::ProjectFolderService::open(
-            &self.config.data_dir,
-        ));
         manager.set_project_folders(Arc::clone(&project_folders));
         // What an older version left to tell whose a worktree is by. Interrupted
         // rewinds, watches, scheduled tasks and queued messages all ask.
@@ -746,6 +759,9 @@ impl DaemonBuilder {
                 })?,
         );
         manager.set_meter(Arc::clone(&meter));
+        let supervisor_recovery = SubagentManager::read_recovery(&manager, &self.config.data_dir)
+            .await
+            .map_err(|error| anyhow::anyhow!("read the subagent supervisor: {error}"))?;
         manager.resync_meter_state().await;
         // A price saved just before the daemon stopped may not have reached
         // every thread's cost yet; finish that before clients read them.
@@ -755,31 +771,17 @@ impl DaemonBuilder {
         // before claiming it, and a record that has not learned its ledger
         // schedule would leave that attempt consumed without a delivery.
 
-        let fs = Arc::new(
-            FsService::new(&self.config.data_dir)
-                .map_err(|error| anyhow::anyhow!("open filesystem service: {error}"))?,
-        );
-        fs.allow_configured_roots();
-        for workspace in manager.workspace_paths().await {
-            if let Err(error) = fs.allow_root(&workspace) {
-                tracing::warn!(workspace, %error, "skipping unauthorised thread workspace");
-            }
-        }
+        startup.finish(&manager, &projects, &fs).await;
         manager.set_snapshot_store(fs.snapshots());
         // Turn snapshots past the retention are removed a few minutes after
         // start and once a day (ADR-123).
-        crate::fs::snapshots::spawn_pruner(fs.snapshots());
+        crate::fs::snapshots::spawn_pruner(fs.snapshots(), manager.protected_snapshot_ids());
         // An interrupted restore is finished or rolled back here. A journal
         // that cannot be read is reported on its thread and kept on disk; it
         // never stops the daemon from starting.
         if let Err(error) = manager.recover_pending_restores().await {
             tracing::error!(%error, "could not finish the interrupted file restores");
         }
-        let projects = Arc::new(
-            crate::projects::ProjectService::open(&self.config.data_dir, hosts.local_id())
-                .map_err(|error| anyhow::anyhow!("open the project list: {error}"))?
-                .with_fs(Arc::clone(&fs)),
-        );
         project_folders.attach_projects(Arc::clone(&projects));
         // New chats go in `<managed root>/chats`, so they follow the "Cloned
         // repositories" setting; the root is read at each chat's start.
@@ -1272,11 +1274,12 @@ impl DaemonBuilder {
         // Delegation rides the same hub and namespace as the diagnostic tools;
         // each session's bearer token scopes a call to its own thread.
         let subagents = Arc::new(
-            SubagentManager::open(
+            SubagentManager::open_prepared(
                 Arc::clone(&manager),
                 Arc::clone(&catalog),
                 self.config.data_dir.clone(),
                 self.subagent_options,
+                supervisor_recovery,
             )
             .await
             .map_err(|error| anyhow::anyhow!("open the subagent supervisor: {error}"))?,
@@ -2435,8 +2438,8 @@ impl BoundDaemon {
         // Every create whose thread never started rolls back here; the wait
         // keeps a shutdown from losing that cleanup with the process. A thread
         // that committed while admission drained keeps its checkout.
-        let in_use = manager.workspace_paths().await;
-        worktree_creator.shutdown(&in_use).await;
+        let in_use = manager.protected_workspaces().await;
+        worktree_creator.shutdown_guarded(in_use.as_deref()).await;
         terminals.shutdown().await;
         let _ = clones_stopped.await;
         let _ = refresh_settled.await;

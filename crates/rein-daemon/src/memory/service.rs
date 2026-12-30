@@ -560,7 +560,7 @@ impl MemoryService {
     /// Starts retention, the turn reader, and warms every known workspace.
     pub fn start(self: &Arc<Self>) {
         let reader = tokio::spawn(
-            Arc::clone(&self.reader).run(self.manager.subscribe(), self.store.clone()),
+            Arc::clone(&self.reader).run(self.manager.subscribe_shared(), self.store.clone()),
         );
         *self
             .reader_task
@@ -619,6 +619,15 @@ impl MemoryService {
         self.store.close().await;
     }
 
+    pub(crate) async fn may_retire_notes(manager: &ThreadManager, thread: &ThreadId) -> bool {
+        match manager.lookup_thread(thread).await {
+            Err(_) => false,
+            Ok(Some(summary)) => summary.lifecycle.section == Some(ThreadSection::Settled),
+            // A deleted thread keeps no working memory.
+            Ok(None) => true,
+        }
+    }
+
     /// Removes expired working memory, past-due memories and (when the policy
     /// is on) unused agent memories. Returns how many were touched.
     ///
@@ -632,16 +641,15 @@ impl MemoryService {
         let mut removed = Vec::new();
         let mut archived = Vec::new();
         let actor = Actor::System("retention");
+        let held = |memory: &Memory| {
+            memory.scope.kind == MemoryScopeKind::Thread
+                && self.manager.quarantined(&ThreadId::new(&memory.scope.id))
+        };
         let cutoff = now - chrono::TimeDelta::days(i64::from(settings.working_retention_days));
         match self.store.working_memories_before(cutoff).await {
             Ok(rows) => {
                 for (id, thread) in rows {
-                    let settled = match self.manager.thread_summary(&ThreadId::new(&thread)).await {
-                        Some(summary) => summary.lifecycle.section == Some(ThreadSection::Settled),
-                        // A thread that no longer exists keeps no working memory.
-                        None => true,
-                    };
-                    if !settled {
+                    if !Self::may_retire_notes(&self.manager, &ThreadId::new(&thread)).await {
                         continue;
                     }
                     let still = |memory: &Memory| {
@@ -659,7 +667,9 @@ impl MemoryService {
         match self.store.expired(now).await {
             Ok(ids) => {
                 for id in ids {
-                    let still = |memory: &Memory| Ok(memory.expires_at.is_some_and(|at| at <= now));
+                    let still = |memory: &Memory| {
+                        Ok(memory.expires_at.is_some_and(|at| at <= now) && !held(memory))
+                    };
                     if let Ok(Some(_)) = self.store.delete_checked(&id, &actor, still).await {
                         removed.push(id);
                     }
@@ -676,7 +686,8 @@ impl MemoryService {
                             let last = memory
                                 .last_used_at
                                 .map_or(memory.updated_at, |used| used.max(memory.updated_at));
-                            let unused = memory.status == MemoryStatus::Active
+                            let unused = !held(memory)
+                                && memory.status == MemoryStatus::Active
                                 && !memory.pinned
                                 && !memory.accepted
                                 && !memory.origin.is_from_person()

@@ -28,6 +28,7 @@ mod listing;
 mod machine_load;
 mod moves;
 pub mod provider;
+mod records;
 mod serve;
 mod store;
 pub mod wire;
@@ -252,6 +253,15 @@ enum SpawnPurpose {
     Council,
 }
 
+struct Gap {
+    id: String,
+    run_from: Option<u64>,
+    cursor: u64,
+    through: u64,
+    next: Instant,
+    wait: Duration,
+}
+
 struct Inner {
     moves: moves::IncomingMoves,
     threads: Arc<ThreadManager>,
@@ -259,7 +269,7 @@ struct Inner {
     data_dir: PathBuf,
     store: SubagentStore,
     options: SubagentOptions,
-    records: Mutex<HashMap<String, Record>>,
+    records: records::Book,
     /// Places held by starts whose record does not count yet (ADR-273).
     places: limit::Places,
     /// Serialises record writes. Without it a progress update that read the
@@ -268,6 +278,8 @@ struct Inner {
     persist_lock: Mutex<()>,
     events: broadcast::Sender<SubagentEvent>,
     watcher: std::sync::Mutex<Option<JoinHandle<()>>>,
+    /// The cursor and receiver are captured under the same append hold.
+    feed: std::sync::Mutex<Option<(u64, broadcast::Receiver<Arc<WireEvent>>)>>,
     closed: AtomicBool,
     /// Registered projects, for picking a peer's child's folder (ADR-157).
     projects: std::sync::OnceLock<Arc<crate::projects::ProjectService>>,
@@ -456,6 +468,12 @@ impl Record {
     }
 }
 
+pub(crate) struct SupervisorRecovery {
+    store: SubagentStore,
+    reserved: Vec<store::ReservedRun>,
+    stored: Vec<StoredRecord>,
+}
+
 impl SubagentManager {
     /// Opens the supervisor and restores records from `subagents.db`.
     ///
@@ -468,13 +486,51 @@ impl SubagentManager {
         data_dir: PathBuf,
         options: SubagentOptions,
     ) -> Result<Self, SubagentError> {
+        let recovery = Self::read_recovery(&threads, &data_dir).await?;
+        Self::open_prepared(threads, catalog, data_dir, options, recovery).await
+    }
+
+    /// Install safety holds before the ledger may release parked work or
+    /// retention and PR watches take their startup snapshots. Resolve live
+    /// cards later, once the ledger has restored healthy pauses.
+    pub(crate) async fn read_recovery(
+        threads: &ThreadManager,
+        data_dir: &Path,
+    ) -> Result<SupervisorRecovery, SubagentError> {
         let store = SubagentStore::connect(data_dir.join("subagents.db"))
             .await
             .map_err(|error| {
                 SubagentError::Internal(format!("could not open the subagent store: {error}"))
             })?;
-        let manager = Self::with_store(threads, catalog, data_dir, store, options);
-        manager.inner.restore().await;
+        let mut reserved = Vec::new();
+        let stored = store.restore(&mut reserved).await.map_err(|e| {
+            SubagentError::Internal(format!("could not read the subagent store: {e}"))
+        })?;
+        threads.hold_unknown_runs(
+            reserved
+                .iter()
+                .map(|run| (run.parent.clone(), run.child.clone()))
+                .collect(),
+        );
+        Ok(SupervisorRecovery {
+            store,
+            reserved,
+            stored,
+        })
+    }
+
+    pub(crate) async fn open_prepared(
+        threads: Arc<ThreadManager>,
+        catalog: Arc<dyn HarnessCatalog>,
+        data_dir: PathBuf,
+        options: SubagentOptions,
+        recovery: SupervisorRecovery,
+    ) -> Result<Self, SubagentError> {
+        let manager = Self::with_store(threads, catalog, data_dir, recovery.store, options).await?;
+        manager
+            .inner
+            .restore(recovery.stored, recovery.reserved)
+            .await;
         Ok(manager)
     }
 
@@ -488,16 +544,24 @@ impl SubagentManager {
         let store = SubagentStore::in_memory().await.map_err(|error| {
             SubagentError::Internal(format!("could not open the subagent store: {error}"))
         })?;
-        Ok(Self::with_store(threads, catalog, data_dir, store, options))
+        Self::with_store(threads, catalog, data_dir, store, options).await
     }
 
-    fn with_store(
+    async fn with_store(
         threads: Arc<ThreadManager>,
         catalog: Arc<dyn HarnessCatalog>,
         data_dir: PathBuf,
         store: SubagentStore,
         options: SubagentOptions,
-    ) -> Self {
+    ) -> Result<Self, SubagentError> {
+        let feed = {
+            let _hold = threads.lock_append().await;
+            let cursor = threads
+                .journal_head()
+                .await
+                .map_err(|e| SubagentError::Internal(e.to_string()))?;
+            (cursor, threads.subscribe_shared())
+        };
         let (events, _) = broadcast::channel(256);
         let (holders, holders_rx) = tokio::sync::mpsc::unbounded_channel();
         let manager = Self {
@@ -508,11 +572,12 @@ impl SubagentManager {
                 store,
                 options,
                 moves: Default::default(),
-                records: Mutex::new(HashMap::new()),
+                records: Default::default(),
                 places: Default::default(),
                 persist_lock: Mutex::new(()),
                 events,
                 watcher: std::sync::Mutex::new(None),
+                feed: std::sync::Mutex::new(Some(feed)),
                 closed: AtomicBool::new(false),
                 projects: std::sync::OnceLock::new(),
                 listing: std::sync::OnceLock::new(),
@@ -536,7 +601,7 @@ impl SubagentManager {
             .inner
             .threads
             .set_peer_confirmer(Arc::new(serve::GrantConfirm::new(&manager.inner)));
-        manager
+        Ok(manager)
     }
 
     /// Lets the supervisor read the harnesses' model lists: a spawn's model,
@@ -585,7 +650,13 @@ impl SubagentManager {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
-            let mut events = inner.threads.subscribe();
+            let Some((mut cursor, mut events)) =
+                inner.feed.lock().unwrap_or_else(|e| e.into_inner()).take()
+            else {
+                return;
+            };
+            let mut lagged = false;
+            let mut gaps = HashMap::<ThreadId, Gap>::new();
             let mut ticker = tokio::time::interval(tick_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
@@ -593,11 +664,34 @@ impl SubagentManager {
                 if inner.closed.load(Ordering::Relaxed) {
                     return;
                 }
+                let retry = gaps.values().map(|gap| gap.next).min();
                 tokio::select! {
+                    _ = async {
+                        match retry {
+                            Some(at)=>tokio::time::sleep(at.saturating_duration_since(Instant::now())).await,
+                            None=>std::future::pending().await,
+                        }
+                    } => inner.retry_gaps(&mut gaps).await,
                     item = events.recv() => match item {
-                        Ok(event) => inner.handle_wire(event).await,
+                        Ok(event) => {
+                            if lagged {
+                                inner.recover_gap(&mut gaps,cursor, event.seq).await;
+                                lagged = false;
+                            }
+                            // The journal is the buffer for just this child. Other
+                            // runs still receive live rows and their usual ticks.
+                            if let Some(gap)=gaps.get_mut(&event.thread_id)
+                                && inner.same_run(&event.thread_id,gap).await {
+                                gap.through=event.seq;
+                            } else {
+                                gaps.remove(&event.thread_id);
+                                inner.handle_wire(&event).await;
+                            }
+                            cursor = event.seq;
+                        }
                         Err(broadcast::error::RecvError::Lagged(missed)) => {
-                            tracing::debug!(missed, "subagent watcher skipped thread events");
+                            lagged = true;
+                            tracing::debug!(missed, "subagent watcher recovering skipped thread events");
                         }
                         Err(broadcast::error::RecvError::Closed) => return,
                     },
@@ -769,6 +863,9 @@ impl SubagentManager {
     pub async fn cancel(&self, subagent_id: &SubagentId) -> Result<SubagentView, SubagentError> {
         let remote = {
             let records = self.inner.records.lock().await;
+            if records.quarantined.contains_key(subagent_id.as_str()) {
+                return Err(SubagentError::Conflict("The child thread cannot be read. Repair its saved data before retrying the stop.".into()));
+            }
             records
                 .get(subagent_id.as_str())
                 .is_some_and(|record| record.view.remote.is_some())
@@ -949,8 +1046,7 @@ impl Inner {
         let mut subagents: Vec<SubagentView> = {
             let records = self.records.lock().await;
             records
-                .values()
-                .filter(|record| &record.view.parent_thread_id == child)
+                .children(child)
                 .map(|record| {
                     let mut view = record.view.clone();
                     view.progress.elapsed_ms = record.elapsed(now).as_millis() as u64;
@@ -983,11 +1079,8 @@ impl Inner {
         let holder = {
             let records = self.records.lock().await;
             records
-                .values()
-                .find(|record| {
-                    record.view.remote.is_none()
-                        && record.view.child_thread_id.as_ref() == Some(thread)
-                })
+                .holders(thread)
+                .find(|record| record.view.remote.is_none())
                 .map(|record| {
                     let mut view = record.view.clone();
                     view.progress.elapsed_ms = record.elapsed(Instant::now()).as_millis() as u64;
@@ -1002,38 +1095,61 @@ impl Inner {
         }
     }
 
-    /// Writes one record through to SQLite, logging rather than failing the
-    /// live update: a transient write error must not strand a running child.
-    async fn persist(&self, record: &Record) {
-        if let Err(error) = self.store.upsert(&record.stored()).await {
-            tracing::warn!(%error, subagent = %record.view.subagent_id, "could not persist a subagent record");
-        }
-    }
-
-    /// Writes every live record through to the store, in map order.
+    /// Persist only records touched since their last successful write.
+    /// Re-read under the write lane. A concurrent edit stays dirty, including
+    /// when the writer is cancelled before acknowledging a committed batch.
     async fn flush(&self) {
-        let ids: Vec<String> = {
-            let records = self.records.lock().await;
-            records.keys().cloned().collect()
-        };
-        for id in ids {
-            self.persist_id(&id).await;
+        let _writing = self.persist_lock.lock().await;
+        let mut failed = std::collections::HashSet::new();
+        loop {
+            let batch: Vec<_> = {
+                let records = self.records.lock().await;
+                records
+                    .dirty
+                    .iter()
+                    .filter(|(id, version)| !failed.contains(&((*id).clone(), **version)))
+                    .take(64)
+                    .map(|(id, generation)| ((id.clone(), *generation), records[id].stored()))
+                    .collect()
+            };
+            if batch.is_empty() {
+                return;
+            }
+            let (versions, rows): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+            if let Err(error) = self.store.upsert_batch(&rows).await {
+                tracing::warn!(%error, "could not flush subagent batch, retrying individually");
+                for ((id, version), row) in versions.into_iter().zip(rows) {
+                    match self.store.upsert(&row).await {
+                        Ok(()) => self.records.lock().await.committed(&id, version),
+                        Err(error) => {
+                            tracing::warn!(%error, subagent = id, "could not persist a subagent record");
+                            failed.insert((id, version));
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut records = self.records.lock().await;
+            for (id, version) in versions {
+                records.committed(&id, version);
+            }
         }
     }
 
-    /// Persists one record by id, if it still exists.
-    ///
-    /// Writes are serialised and each one re-reads the live record, so the last
-    /// write always carries the newest state: a snapshot taken before a
-    /// terminal transition can never overwrite it.
     async fn persist_id(&self, id: &str) {
         let _writing = self.persist_lock.lock().await;
-        let record = {
+        let (version, row) = {
             let records = self.records.lock().await;
-            records.get(id).cloned()
+            let Some(&generation) = records.dirty.get(id) else {
+                return;
+            };
+            (generation, records[id].stored())
         };
-        if let Some(record) = record {
-            self.persist(&record).await;
+        match self.store.upsert(&row).await {
+            Ok(()) => self.records.lock().await.committed(id, version),
+            Err(error) => {
+                tracing::warn!(%error, subagent = id, "could not persist a subagent record")
+            }
         }
     }
 
@@ -1043,18 +1159,55 @@ impl Inner {
     /// was still running cannot be running any more: a daemon restart drops
     /// harness sessions, so it is folded into `Failed` with an explicit reason
     /// instead of leaving a phantom `Running` card.
-    async fn restore(&self) {
-        let stored = match self.store.load().await {
-            Ok(stored) => stored,
-            Err(error) => {
-                tracing::warn!(%error, "could not restore subagent records");
-                return;
-            }
-        };
+    async fn restore(&self, stored: Vec<StoredRecord>, reserved: Vec<store::ReservedRun>) {
         let now = Instant::now();
         let now_ms = Utc::now().timestamp_millis();
+        {
+            let mut records = self.records.lock().await;
+            for run in reserved {
+                records.quarantined.insert(run.id, None);
+                match run.request {
+                    Some(Some(request)) => {
+                        records.reserved_requests.insert((run.parent, request));
+                    }
+                    Some(None) => {}
+                    None => {
+                        records.unknown_requests.insert(run.parent);
+                    }
+                }
+            }
+        }
         let mut restored = Vec::with_capacity(stored.len());
         for stored in stored {
+            if stored.view.remote.is_none()
+                && let Some(child) = &stored.view.child_thread_id
+                && self.threads.quarantined(child)
+            {
+                // A missing summary is not evidence that this run ended.
+                // Keep its record unchanged and refuse peer retries of the id.
+                self.threads.hold_recovered_run(
+                    child,
+                    crate::journal::HeldRun {
+                        parent: stored.view.parent_thread_id.clone(),
+                        active: stored.origin.is_none() && !stored.view.is_terminal(),
+                        stop_owed: stored.pending_stop(),
+                        wake_owed: stored.wake_owed,
+                    },
+                );
+                let mut records = self.records.lock().await;
+                records.quarantined.insert(
+                    stored.view.subagent_id.as_str().to_owned(),
+                    stored.origin.as_ref().map(|origin| origin.machine.clone()),
+                );
+                if stored.origin.is_none()
+                    && let Some(request) = stored.view.launch.request_id
+                {
+                    records
+                        .reserved_requests
+                        .insert((stored.view.parent_thread_id, request));
+                }
+                continue;
+            }
             // A follow-up started a new run, and its clock, after creation.
             let since = stored
                 .run_since_ms
@@ -1102,6 +1255,11 @@ impl Inner {
                 grant_recorded: stored.grant_recorded,
                 request_hash: stored.request_hash,
             };
+            let changed = record
+                .view
+                .remote
+                .as_ref()
+                .map_or_else(|| !record.view.is_terminal(), |remote| remote.reachable);
             if let Some(remote) = record.view.remote.as_mut() {
                 // A child on another computer kept running there while this
                 // daemon was down: it is followed again once the link is up,
@@ -1167,6 +1325,15 @@ impl Inner {
                     // harness ran died with the session, but a subagent or a
                     // scheduled wake-up may still wake it, so the first tick
                     // decides whether the run goes on (ADR-250).
+                    if record
+                        .view
+                        .child_thread_id
+                        .as_ref()
+                        .is_some_and(|id| self.threads.blocked_by_child(id))
+                    {
+                        record.view.progress.current =
+                            Some("Waiting for a child thread whose saved data needs repair".into());
+                    }
                     record.continuing_until = Some(now);
                 } else {
                     // Not continued: nothing may continue it later behind
@@ -1204,16 +1371,18 @@ impl Inner {
                     record.wake_owed = record.origin.is_none();
                 }
             }
-            restored.push(record);
+            restored.push((record, changed));
         }
         let mut records = self.records.lock().await;
-        for record in &restored {
-            records.insert(record.view.subagent_id.as_str().to_owned(), record.clone());
+        for (record, changed) in restored {
+            let id = record.view.subagent_id.as_str().to_owned();
+            records.insert(id.clone(), record);
+            if !changed {
+                records.dirty.remove(&id);
+            }
         }
         drop(records);
-        for record in &restored {
-            self.persist(record).await;
-        }
+        self.flush().await;
     }
 
     /// Drops a peer child's usage pause without running anything it held.
@@ -1227,9 +1396,9 @@ impl Inner {
     async fn subagent_for_child(&self, child: &ThreadId) -> Option<String> {
         let records = self.records.lock().await;
         records
-            .iter()
-            .find(|(_, record)| record.view.child_thread_id.as_ref() == Some(child))
-            .map(|(id, _)| id.clone())
+            .holders(child)
+            .next()
+            .map(|record| record.view.subagent_id.as_str().to_owned())
     }
 
     async fn spawn(
@@ -1714,10 +1883,7 @@ impl Inner {
         // another computer and no parent link leads there (ADR-157).
         {
             let records = self.records.lock().await;
-            if let Some(record) = records
-                .values()
-                .find(|record| record.view.child_thread_id.as_ref() == Some(thread))
-            {
+            if let Some(record) = records.holders(thread).next() {
                 return record.view.depth;
             }
         }
@@ -1737,8 +1903,113 @@ impl Inner {
         depth
     }
 
-    async fn handle_wire(&self, event: WireEvent) {
-        match event.event {
+    /// Only events strictly between the two received rows were lost.
+    /// Re-read those in order, bounded by each unfinished local run's
+    /// start. A later follow-up must never inherit its predecessor's end.
+    async fn recover_gap(&self, gaps: &mut HashMap<ThreadId, Gap>, after: u64, before: u64) {
+        let runs: Vec<_> = self
+            .records
+            .lock()
+            .await
+            .pending()
+            .filter_map(|(id, record)| {
+                if record.view.is_terminal() || record.finalizing || record.view.remote.is_some() {
+                    return None;
+                }
+                Some((
+                    id.clone(),
+                    record.view.child_thread_id.clone()?,
+                    record.run_from,
+                ))
+            })
+            .collect();
+        let through = before.saturating_sub(1);
+        for (id, child, run_from) in runs {
+            if let Some(gap) = gaps.get_mut(&child)
+                && gap.id == id
+                && gap.run_from == run_from
+            {
+                gap.through = through;
+                continue;
+            }
+            let cursor = after.max(run_from.unwrap_or_default());
+            if cursor < through {
+                gaps.insert(
+                    child,
+                    Gap {
+                        id,
+                        run_from,
+                        cursor,
+                        through,
+                        next: Instant::now(),
+                        wait: Duration::from_millis(500),
+                    },
+                );
+            }
+        }
+        self.retry_gaps(gaps).await;
+    }
+
+    async fn same_run(&self, child: &ThreadId, gap: &Gap) -> bool {
+        self.records
+            .lock()
+            .await
+            .get(&gap.id)
+            .is_some_and(|record| {
+                !record.view.is_terminal()
+                    && !record.finalizing
+                    && record.run_from == gap.run_from
+                    && record.view.child_thread_id.as_ref() == Some(child)
+            })
+    }
+
+    // One bounded page per ready child, then yield to the live feed and
+    // timers. A permanent read error cannot keep the watcher in this loop.
+    async fn retry_gaps(&self, gaps: &mut HashMap<ThreadId, Gap>) {
+        let now = Instant::now();
+        for (child, gap) in gaps.iter_mut() {
+            if gap.next > now {
+                continue;
+            }
+            if !self.same_run(child, gap).await {
+                gap.cursor = gap.through;
+                continue;
+            }
+            let page = match self.threads.turn_journal(child).await {
+                Ok(journal) => journal
+                    .read_wire_page(child, gap.cursor, 128, 1024 * 1024)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let page = match page {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(%child,%error,cursor=gap.cursor,"retrying skipped child events");
+                    gap.next = Instant::now() + gap.wait;
+                    gap.wait = (gap.wait * 2).min(Duration::from_secs(30));
+                    continue;
+                }
+            };
+            gap.wait = Duration::from_millis(500);
+            let empty = page.events.is_empty();
+            for event in page.events {
+                if event.seq > gap.through || !self.same_run(child, gap).await {
+                    gap.cursor = gap.through;
+                    break;
+                }
+                gap.cursor = event.seq;
+                self.handle_wire(&event).await;
+            }
+            if empty || !page.more {
+                gap.cursor = gap.through;
+            }
+        }
+        gaps.retain(|_, gap| gap.cursor < gap.through);
+    }
+
+    async fn handle_wire(&self, event: &WireEvent) {
+        match &event.event {
             Event::NativeSubagentUpdated {
                 thread_id,
                 subagent,
@@ -1746,30 +2017,29 @@ impl Inner {
             } => {
                 let local = {
                     let records = self.records.lock().await;
-                    records.values().any(|record| {
-                        record.view.remote.is_none()
-                            && record.view.child_thread_id.as_ref() == Some(&thread_id)
-                    })
+                    records
+                        .holders(thread_id)
+                        .any(|record| record.view.remote.is_none())
                 };
                 if !local {
                     return;
                 }
                 {
                     let mut natives = self.natives.lock().await;
-                    if let Some(list) = natives.get_mut(&thread_id) {
+                    if let Some(list) = natives.get_mut(thread_id) {
                         match list
                             .iter_mut()
                             .find(|known| known.task_id == subagent.task_id)
                         {
-                            Some(known) => *known = subagent,
-                            None => list.push(subagent),
+                            Some(known) => *known = subagent.clone(),
+                            None => list.push(subagent.clone()),
                         }
                     }
                 }
-                self.resend_holder(&thread_id).await;
+                self.resend_holder(thread_id).await;
             }
             Event::TurnStarted { thread_id, .. } => {
-                let Some(id) = self.subagent_for_child(&thread_id).await else {
+                let Some(id) = self.subagent_for_child(thread_id).await else {
                     return;
                 };
                 let (view, exceeded) = {
@@ -1777,7 +2047,9 @@ impl Inner {
                     let Some(record) = records.get_mut(&id) else {
                         return;
                     };
-                    if record.view.is_terminal() {
+                    if record.view.is_terminal()
+                        || record.run_from.is_some_and(|after| event.seq <= after)
+                    {
                         return;
                     }
                     // A restart's continuation is the cut-short turn going
@@ -1849,7 +2121,7 @@ impl Inner {
                 }
             }
             Event::ApprovalRequested { thread_id, .. } => {
-                let Some(id) = self.subagent_for_child(&thread_id).await else {
+                let Some(id) = self.subagent_for_child(thread_id).await else {
                     return;
                 };
                 self.update_state(
@@ -1860,7 +2132,7 @@ impl Inner {
                 .await;
             }
             Event::ApprovalResolved { thread_id, .. } => {
-                let Some(id) = self.subagent_for_child(&thread_id).await else {
+                let Some(id) = self.subagent_for_child(thread_id).await else {
                     return;
                 };
                 self.update_state(&id, SubagentState::Running, AgentState::Thinking)
@@ -1871,7 +2143,7 @@ impl Inner {
                 tool_call,
                 ..
             } => {
-                let Some(id) = self.subagent_for_child(&thread_id).await else {
+                let Some(id) = self.subagent_for_child(thread_id).await else {
                     return;
                 };
                 let mut records = self.records.lock().await;
@@ -1900,15 +2172,15 @@ impl Inner {
             } => {
                 // A turn waiting for its CLI's update is not failing
                 // (ADR-227).
-                if crate::harness_versions::is_update_wait_notice(&message) {
+                if crate::harness_versions::is_update_wait_notice(message) {
                     return;
                 }
-                let Some(id) = self.subagent_for_child(&thread_id).await else {
+                let Some(id) = self.subagent_for_child(thread_id).await else {
                     return;
                 };
                 let mut records = self.records.lock().await;
                 if let Some(record) = records.get_mut(&id) {
-                    record.last_error = Some(message);
+                    record.last_error = Some(message.clone());
                 }
                 drop(records);
                 self.persist_id(&id).await;
@@ -1916,16 +2188,22 @@ impl Inner {
             Event::TurnCompleted {
                 thread_id, status, ..
             } => {
-                let Some(id) = self.subagent_for_child(&thread_id).await else {
+                let Some(id) = self.subagent_for_child(thread_id).await else {
                     return;
                 };
                 let vouched = {
                     let mut records = self.records.lock().await;
                     match records.get_mut(&id) {
+                        Some(record)
+                            if record.view.is_terminal()
+                                || record.run_from.is_some_and(|after| event.seq <= after) =>
+                        {
+                            return;
+                        }
                         Some(record) => {
                             record.turns_completed = record.turns_completed.saturating_add(1);
                             record.view.progress.turns_completed = record.turns_completed;
-                            record.answered |= status == TurnStatus::Completed;
+                            record.answered |= *status == TurnStatus::Completed;
                             record.run_grant.take()
                         }
                         None => None,
@@ -1948,7 +2226,7 @@ impl Inner {
                         .is_some_and(|record| record.view.state == SubagentState::Scheduled)
                 } || self
                     .threads
-                    .thread_summary(&thread_id)
+                    .thread_summary(thread_id)
                     .await
                     .is_some_and(|summary| summary.agent_state == AgentState::Scheduled);
                 if scheduled && vouched {
@@ -1972,15 +2250,15 @@ impl Inner {
                 // A completed turn is not the end while work the child started
                 // will wake it again (ADR-250). A run another computer
                 // vouched for ends with its turn: its grant closed above.
-                if status == TurnStatus::Completed
+                if *status == TurnStatus::Completed
                     && !vouched
-                    && self.holds_open(&id, &thread_id).await
+                    && self.holds_open(&id, thread_id).await
                 {
                     self.begin_wait(&id).await;
                     return;
                 }
                 self.persist_id(&id).await;
-                self.finalize(&id, status).await;
+                self.finalize(&id, *status).await;
             }
             _ => {}
         }
@@ -2012,10 +2290,9 @@ impl Inner {
     async fn work_owed(&self, child: &ThreadId) -> bool {
         let subagents = {
             let records = self.records.lock().await;
-            records.values().any(|record| {
-                &record.view.parent_thread_id == child
-                    && (!record.view.is_terminal() || record.wake_owed)
-            })
+            records
+                .pending()
+                .any(|(_, record)| &record.view.parent_thread_id == child)
         };
         subagents || self.threads.owes_turn(child).await
     }
@@ -2047,7 +2324,7 @@ impl Inner {
         let waiting: Vec<(String, ThreadId)> = {
             let records = self.records.lock().await;
             records
-                .iter()
+                .pending()
                 .filter(|(_, record)| record.waiting && !record.view.is_terminal())
                 .filter_map(|(id, record)| {
                     record
@@ -2222,9 +2499,10 @@ impl Inner {
     async fn tick(&self) {
         let now = Instant::now();
         let snapshot: Vec<(String, Option<ThreadId>)> = {
-            let records = self.records.lock().await;
+            let mut records = self.records.lock().await;
+            records.reconcile_if_due();
             records
-                .iter()
+                .pending()
                 // A child on another computer is metered and held to its
                 // budget there (ADR-157).
                 .filter(|(_, record)| !record.view.is_terminal() && record.view.remote.is_none())
@@ -2327,7 +2605,7 @@ impl Inner {
         let due: Vec<(String, Option<ThreadId>)> = {
             let records = self.records.lock().await;
             records
-                .iter()
+                .pending()
                 .filter(|(_, record)| {
                     !record.view.is_terminal()
                         && !record.waiting
@@ -2396,7 +2674,8 @@ impl Inner {
         let parents: std::collections::BTreeSet<ThreadId> = {
             let records = self.records.lock().await;
             records
-                .values()
+                .pending()
+                .map(|(_, record)| record)
                 .filter(|record| {
                     record.wake_owed && record.view.finished_at.is_none_or(|at| at <= due)
                 })
@@ -2418,6 +2697,9 @@ impl Inner {
     /// dropped once that grant is revoked: a child is never a way out from
     /// under a supervised grant (ADR-225).
     async fn wake_parent(&self, parent: &ThreadId) {
+        if self.threads.quarantined(parent) {
+            return;
+        }
         let summary = self.threads.thread_summary(parent).await;
         let over = match &summary {
             None => true,
@@ -2433,10 +2715,15 @@ impl Inner {
         type Owed = (SubagentView, Option<rein_protocol::WorkGrant>, bool);
         let owed: Vec<Owed> = {
             let mut records = self.records.lock().await;
-            let mut owed: Vec<Owed> = records
-                .values_mut()
-                .filter(|record| record.wake_owed && &record.view.parent_thread_id == parent)
-                .map(|record| {
+            let ids: Vec<_> = records
+                .pending()
+                .filter(|(_, record)| record.wake_owed && &record.view.parent_thread_id == parent)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut owed: Vec<Owed> = ids
+                .iter()
+                .map(|id| {
+                    let record = records.get_mut(id).expect("selected under this lock");
                     record.wake_owed = false;
                     (
                         record.view.clone(),
@@ -2509,11 +2796,9 @@ impl Inner {
     /// answer nobody.
     async fn run_is_over(&self, thread: &ThreadId) -> bool {
         let records = self.records.lock().await;
-        records.values().any(|record| {
-            record.view.child_thread_id.as_ref() == Some(thread)
-                && record.view.remote.is_none()
-                && record.view.is_terminal()
-        })
+        records
+            .holders(thread)
+            .any(|record| record.view.remote.is_none() && record.view.is_terminal())
     }
 
     /// Folds a terminal turn into a result and cleans up the workspace.
@@ -3903,6 +4188,55 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn finished_records_stay_clean_and_a_late_write_cannot_clean_a_newer_change() {
+        let data = tempfile::tempdir().unwrap();
+        let manager = supervisor(data.path()).await;
+        let record = test_record(finished("sa_1", SubagentState::Completed, "answer", None));
+        manager.inner.store.upsert(&record.stored()).await.unwrap();
+        manager
+            .inner
+            .restore(manager.inner.store.load().await.unwrap(), Vec::new())
+            .await;
+        {
+            let mut records = manager.inner.records.lock().await;
+            assert!(records.dirty.is_empty());
+            records.get_mut("sa_1").unwrap().wake_owed = true;
+            let writing = records.dirty["sa_1"];
+            records.get_mut("sa_1").unwrap().last_error = Some("later".into());
+            records.committed("sa_1", writing);
+            assert!(records.dirty.contains_key("sa_1"));
+        }
+        manager.shutdown().await;
+        let saved = manager.inner.store.load().await.unwrap();
+        assert_eq!(saved[0].last_error.as_deref(), Some("later"));
+        assert!(saved[0].wake_owed);
+    }
+
+    #[tokio::test]
+    async fn only_unfinished_or_owed_children_stay_on_the_tick() {
+        let book = records::Book::default();
+        {
+            let mut records = book.lock().await;
+            for n in 0..100 {
+                let id = format!("sa_{n}");
+                records.insert(
+                    id.clone(),
+                    test_record(finished(&id, SubagentState::Completed, "", None)),
+                );
+            }
+            records.get_mut("sa_5").unwrap().wake_owed = true;
+            records.get_mut("sa_6").unwrap().view.state = SubagentState::Running;
+        }
+        {
+            let mut records = book.lock().await;
+            assert_eq!(records.pending().count(), 2);
+            records.get_mut("sa_5").unwrap().wake_owed = false;
+            records.remove("sa_6");
+        }
+        assert_eq!(book.lock().await.pending().count(), 0);
+    }
+
     pub(super) fn test_record(view: SubagentView) -> Record {
         Record {
             view,
@@ -4054,6 +4388,74 @@ mod tests {
 
     /// t3code #34958/#36411: a child that ended its turn while its own
     /// subagent works is not finished; it is once nothing is owed any more.
+    #[tokio::test]
+    async fn a_dropped_child_completion_is_replayed_only_in_the_gap() {
+        let data = tempfile::tempdir().unwrap();
+        let (supervisor, child) = supervisor_with_parent(data.path(), data.path()).await;
+        let inner = &supervisor.inner;
+        let end = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = inner.threads.get_thread(&child, 0).await.unwrap();
+                if let Some(end) = snapshot
+                    .events
+                    .iter()
+                    .find(|row| matches!(row.event, Event::TurnCompleted { .. }))
+                {
+                    break end.seq;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut view = finished("sa_1", SubagentState::Running, "", None);
+        view.child_thread_id = Some(child.clone());
+        view.result = None;
+        view.finished_at = None;
+        inner
+            .records
+            .lock()
+            .await
+            .insert("sa_1".into(), test_record(view));
+        let mut gaps = HashMap::new();
+        inner.recover_gap(&mut gaps, end - 1, end).await;
+        assert_eq!(state_of(&supervisor, "sa_1").await, SubagentState::Running);
+        let pool = inner
+            .threads
+            .turn_journal(&child)
+            .await
+            .unwrap()
+            .sql_pool()
+            .unwrap();
+        sqlx::query("ALTER TABLE daemon_wire_events RENAME TO unavailable")
+            .execute(pool)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            inner.recover_gap(&mut gaps, end - 1, end + 1),
+        )
+        .await
+        .expect("the watcher must return to its other children");
+        assert_eq!(gaps[&child].cursor, end - 1);
+        assert_eq!(gaps[&child].wait, Duration::from_secs(1));
+        gaps.get_mut(&child).unwrap().next = Instant::now();
+        inner.retry_gaps(&mut gaps).await;
+        assert_eq!(gaps[&child].wait, Duration::from_secs(2));
+        sqlx::query("ALTER TABLE unavailable RENAME TO daemon_wire_events")
+            .execute(pool)
+            .await
+            .unwrap();
+        gaps.get_mut(&child).unwrap().next = Instant::now();
+        inner.retry_gaps(&mut gaps).await;
+        assert!(gaps.is_empty());
+        assert_eq!(
+            state_of(&supervisor, "sa_1").await,
+            SubagentState::Completed
+        );
+        supervisor.shutdown().await;
+    }
+
     #[tokio::test]
     async fn a_waiting_run_ends_only_once_nothing_is_owed() {
         let data = tempfile::tempdir().expect("data");

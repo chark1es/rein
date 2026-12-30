@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures::{StreamExt, stream::FuturesUnordered};
 use rein_forge::{ForgeError, PrWatchSignals, quote_for_agent};
 use rein_protocol::{
     Event, ForgeAccount, ForgeCheck, ForgeCheckStatus, ForgeChecks, ForgeChecksState,
@@ -480,9 +481,19 @@ pub trait PrWakeSink: Send + Sync {
         false
     }
 
+    /// An unavailable thread whose durable watches must survive recovery.
+    fn quarantined(&self, _id: &ThreadId) -> bool {
+        false
+    }
+
     /// The threads' live events, or `None` for a sink without any (a test
     /// double).
     fn events(&self) -> Option<broadcast::Receiver<WireEvent>> {
+        None
+    }
+
+    /// The same feed shared with other observers, when the sink provides it.
+    fn shared_events(&self) -> Option<broadcast::Receiver<Arc<WireEvent>>> {
         None
     }
 
@@ -582,6 +593,14 @@ impl PrWakeSink for ThreadWakeSink {
 
     fn events(&self) -> Option<broadcast::Receiver<WireEvent>> {
         Some(self.manager.subscribe())
+    }
+
+    fn shared_events(&self) -> Option<broadcast::Receiver<Arc<WireEvent>>> {
+        Some(self.manager.subscribe_shared())
+    }
+
+    fn quarantined(&self, id: &ThreadId) -> bool {
+        self.manager.quarantined(id)
     }
 
     async fn pull_request_state(
@@ -855,7 +874,9 @@ impl PrLinkService {
             }
         });
         let mut tasks = vec![poller];
-        if let Some(events) = self.sink.events() {
+        if let Some(events) = self.sink.shared_events() {
+            tasks.push(tokio::spawn(Arc::clone(self).follow(events)));
+        } else if let Some(events) = self.sink.events() {
             tasks.push(tokio::spawn(Arc::clone(self).follow(events)));
         }
         self.tasks
@@ -878,23 +899,27 @@ impl PrLinkService {
 
     /// Acts on the threads' events. Each answer reads the forge, so it runs
     /// in a task of its own and the events never wait for it.
-    async fn follow(self: Arc<Self>, mut events: broadcast::Receiver<WireEvent>) {
+    async fn follow(
+        self: Arc<Self>,
+        mut events: broadcast::Receiver<impl Clone + std::borrow::Borrow<WireEvent>>,
+    ) {
         loop {
             let event = match events.recv().await {
-                Ok(wire) => wire.event,
+                Ok(wire) => wire,
                 // A missed turn end waits for the next poll; a missed shell
                 // call leaves the PR to be linked by hand.
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => return,
             };
-            match event {
+            match &event.borrow().event {
                 // An interrupted or failed turn is not followed by another
                 // one at once; its news waits for the next poll.
                 Event::TurnCompleted {
                     thread_id,
                     status: TurnStatus::Completed,
                     ..
-                } if self.holds_news(&thread_id) => {
+                } if self.holds_news(thread_id) => {
+                    let thread_id = thread_id.clone();
                     let service = Arc::clone(&self);
                     tokio::spawn(async move { service.poll_held(&thread_id).await });
                 }
@@ -903,8 +928,9 @@ impl PrLinkService {
                     tool_call,
                     ..
                 } => {
-                    let opened = self.opened_from_shell(&thread_id, &tool_call);
+                    let opened = self.opened_from_shell(thread_id, tool_call);
                     if !opened.is_empty() {
+                        let thread_id = thread_id.clone();
                         let service = Arc::clone(&self);
                         tokio::spawn(
                             async move { service.link_opened_pulls(&thread_id, opened).await },
@@ -1012,13 +1038,18 @@ impl PrLinkService {
             }
         };
         let mut active = Vec::new();
+        let mut quarantined = Vec::new();
         for row in rows {
-            if self.sink.is_active(&row.thread_id).await {
+            if self.sink.quarantined(&row.thread_id) {
+                quarantined.push(row);
+            } else if self.sink.is_active(&row.thread_id).await {
                 active.push(row);
             }
         }
         {
             let mut watches = self.lock_watches();
+            watches.loaded = true;
+            watches.quarantined = quarantined;
             for row in active {
                 let key = PrKey {
                     account_id: row.account_id,
@@ -1077,10 +1108,32 @@ impl PrLinkService {
     /// path (unwatch, terminal PR, revoked grant, repeated failures) cannot be
     /// left behind for a restart to resurrect.
     async fn persist_watches(&self) {
+        if let Err(error) = self.save_watches().await {
+            tracing::warn!(%error, "could not save the PR watches");
+        }
+    }
+
+    async fn save_watches(&self) -> Result<(), PrLinkError> {
         // The whole snapshot-and-write is one ordered step. Without this, a
         // persist that snapshotted before an unwatch could write after the
         // unwatch's own persist and bring the removed watch back on restart.
         let _order = self.persist.lock().await;
+        if !self.lock_watches().loaded {
+            // A new, empty store needs no restore. A failed load of an
+            // existing one never authorizes replacing it from memory.
+            if !self
+                .journal
+                .pr_watches()
+                .await
+                .map_err(|e| PrLinkError::Journal(e.to_string()))?
+                .is_empty()
+            {
+                return Err(PrLinkError::Journal(
+                    "The previous PR watches could not be restored.".into(),
+                ));
+            }
+            self.lock_watches().loaded = true;
+        }
         let now = Utc::now();
         let rows: Vec<StoredPrWatch> = {
             let watches = self.lock_watches();
@@ -1103,6 +1156,7 @@ impl PrLinkService {
                                 .and_then(|seen| serde_json::to_string(seen).ok()),
                         })
                 })
+                .chain(watches.quarantined.iter().cloned())
                 .collect()
         };
         #[cfg(test)]
@@ -1116,9 +1170,7 @@ impl PrLinkService {
                 pause.hold().await;
             }
         }
-        if let Err(error) = self.journal.replace_pr_watches(&rows).await {
-            tracing::warn!(%error, "could not save the PR watches");
-        }
+        Ok(self.journal.replace_pr_watches(&rows).await?)
     }
 
     /// Links a PR after reading it once, so the caller gets its current state.
@@ -1218,9 +1270,10 @@ impl PrLinkService {
         repo: &ForgeRepoRef,
         number: u32,
     ) -> Result<(), PrLinkError> {
+        // A crash between these writes may leave a link, never a watch
+        // with no link through which to stop it.
+        self.unwatch(thread_id, repo, number).await?;
         self.journal.remove_pr_link(thread_id, repo, number).await?;
-        self.unwatch_unpersisted(thread_id, repo, number);
-        self.persist_watches().await;
         self.forget_state_checks(repo, number).await;
         self.publish_thread(thread_id, None, None).await;
         Ok(())
@@ -1772,6 +1825,7 @@ impl PrLinkService {
                 let WatchRegistry {
                     prs,
                     next_generation,
+                    ..
                 } = &mut *watches;
                 if let Some(watched) = prs.get_mut(&key)
                     && let Some(watch) = watched.watchers.get_mut(thread_id.as_str())
@@ -1829,7 +1883,11 @@ impl PrLinkService {
     /// was there. The caller persists.
     fn drop_thread_watches(&self, thread_id: &ThreadId) -> bool {
         let mut watches = self.lock_watches();
-        let mut removed = false;
+        let previous = watches.quarantined.len();
+        watches
+            .quarantined
+            .retain(|row| &row.thread_id != thread_id);
+        let mut removed = watches.quarantined.len() != previous;
         watches.prs.retain(|_, watched| {
             removed |= watched.watchers.remove(thread_id.as_str()).is_some();
             !watched.watchers.is_empty()
@@ -1861,13 +1919,21 @@ impl PrLinkService {
     }
 
     /// Stops watching one PR.
-    pub async fn unwatch(&self, thread_id: &ThreadId, repo: &ForgeRepoRef, number: u32) {
+    pub async fn unwatch(
+        &self,
+        thread_id: &ThreadId,
+        repo: &ForgeRepoRef,
+        number: u32,
+    ) -> Result<(), PrLinkError> {
         self.unwatch_unpersisted(thread_id, repo, number);
-        self.persist_watches().await;
+        self.save_watches().await
     }
 
     fn unwatch_unpersisted(&self, thread_id: &ThreadId, repo: &ForgeRepoRef, number: u32) {
         let mut watches = self.lock_watches();
+        watches
+            .quarantined
+            .retain(|row| &row.thread_id != thread_id || &row.repo != repo || row.number != number);
         for key in matching_keys(&watches, repo, number) {
             if let Some(watched) = watches.prs.get_mut(&key) {
                 watched.watchers.remove(thread_id.as_str());
@@ -2055,7 +2121,9 @@ impl PrLinkService {
     }
 
     async fn poll(&self, now: DateTime<Utc>, wanted: impl Fn(&WatchedPr) -> bool) {
-        let keys: Vec<PrKey> = {
+        // Freeze membership before splitting the work. A new or replaced
+        // watcher has its own baseline and cannot join an in-flight poll.
+        let jobs: Vec<_> = {
             let watches = self.lock_watches();
             watches
                 .prs
@@ -2063,12 +2131,61 @@ impl PrLinkService {
                 .filter(|(_, watched)| {
                     !watched.watchers.is_empty() && !watched.waiting() && wanted(watched)
                 })
-                .map(|(key, _)| key.clone())
+                .map(|(key, watched)| {
+                    let generations: HashMap<_, _> = watched
+                        .watchers
+                        .iter()
+                        .map(|(thread, watch)| (thread.clone(), watch.generation))
+                        .collect();
+                    (key.clone(), generations)
+                })
                 .collect()
         };
 
-        for key in keys {
-            self.poll_pr(&key, now).await;
+        // Preserve the old order wherever two reads share an account or
+        // could wake the same thread. Each job waits only for the previous
+        // job on each of those queues, including its delivery and retries.
+        let mut accounts = HashMap::new();
+        let mut threads = HashMap::new();
+        let mut next = vec![Vec::<usize>::new(); jobs.len()];
+        let mut waiting = vec![0usize; jobs.len()];
+        let hosts: Vec<_> = jobs.iter().map(|(key, _)| poll_host(&key.repo)).collect();
+        let mut ready = PollQueue::default();
+        for (index, (key, generations)) in jobs.iter().enumerate() {
+            for previous in accounts.insert(&key.account_id, index).into_iter().chain(
+                generations
+                    .keys()
+                    .filter_map(|thread| threads.insert(thread, index)),
+            ) {
+                next[previous].push(index);
+                waiting[index] += 1;
+            }
+            if waiting[index] == 0 {
+                ready.push(&hosts[index], index);
+            }
+        }
+        const PARALLEL_POLLS: usize = 4;
+        let mut running = FuturesUnordered::new();
+        loop {
+            while running.len() < PARALLEL_POLLS {
+                let Some(index) = ready.pop() else {
+                    break;
+                };
+                let (key, generations) = &jobs[index];
+                running.push(async move {
+                    self.poll_pr(key, generations, now).await;
+                    index
+                });
+            }
+            let Some(done) = running.next().await else {
+                break;
+            };
+            for &index in &next[done] {
+                waiting[index] -= 1;
+                if waiting[index] == 0 {
+                    ready.push(&hosts[index], index);
+                }
+            }
         }
 
         // Forget PRs whose last watcher went away.
@@ -2084,32 +2201,34 @@ impl PrLinkService {
     }
 
     /// Reads one watched PR and wakes the threads it has news for.
-    async fn poll_pr(&self, key: &PrKey, now: DateTime<Utc>) {
+    async fn poll_pr(&self, key: &PrKey, generations: &HashMap<String, u64>, now: DateTime<Utc>) {
+        // A held-news poll and the scheduled one can meet. The first
+        // owns the key through delivery, even if the watch is replaced.
+        struct Poll<'a>(&'a PrLinkService, &'a PrKey);
+        impl Drop for Poll<'_> {
+            fn drop(&mut self) {
+                self.0.lock_watches().polling.remove(self.1);
+            }
+        }
+        if !self.lock_watches().polling.insert(key.clone()) {
+            return;
+        }
+        let _poll = Poll(self, key);
         let viewer = self.source.account_login(&key.account_id);
-
-        // Each watcher's generation at the moment this read starts. A
-        // re-watch or a failed-wake retry that completes while the read
-        // is in flight bumps it, and this snapshot must not be applied
-        // over that newer state in either direction.
-        let generations: HashMap<String, u64> = {
-            let watches = self.lock_watches();
-            watches
-                .prs
-                .get(key)
-                .map(|watched| {
-                    watched
-                        .watchers
-                        .iter()
-                        .map(|(thread, watch)| (thread.clone(), watch.generation))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
 
         // The scheduled poll is a background read; a link, a list and a
         // watch's first read are not, and stay interactive.
-        let read = rein_forge::background(self.read_full(&key.account_id, &key.repo, key.number));
-        let snapshot = match read.await {
+        let account = self
+            .lock_watches()
+            .account_reads
+            .entry(key.account_id.clone())
+            .or_default()
+            .clone();
+        let read = {
+            let _turn = account.lock().await;
+            rein_forge::background(self.read_full(&key.account_id, &key.repo, key.number)).await
+        };
+        let snapshot = match read {
             Ok(snapshot) => snapshot,
             Err(PrSourceError::RateLimited { retry_after }) => {
                 let pause = retry_after
@@ -2126,8 +2245,8 @@ impl PrLinkService {
                 return;
             }
             Err(PrSourceError::Permanent(message)) => {
-                self.drop_inactive(key).await;
-                let wakes = self.record_failed_read(key, &message);
+                self.drop_inactive(key, generations).await;
+                let wakes = self.record_failed_read(key, generations, &message);
                 self.deliver(key, wakes).await;
                 return;
             }
@@ -2135,7 +2254,7 @@ impl PrLinkService {
         self.publish_read(&snapshot.summary, Some(snapshot.checks.state))
             .await;
 
-        let threads = self.drop_inactive(key).await;
+        let threads = self.drop_inactive(key, generations).await;
         let mut busy = HashSet::new();
         for thread_id in &threads {
             if self.sink.is_busy(thread_id).await {
@@ -2148,6 +2267,7 @@ impl PrLinkService {
             let WatchRegistry {
                 prs,
                 next_generation,
+                ..
             } = &mut *watches;
             let Some(watched) = prs.get_mut(key) else {
                 return;
@@ -2157,7 +2277,7 @@ impl PrLinkService {
             watched.observe(
                 snapshot,
                 viewer.as_deref(),
-                &generations,
+                generations,
                 &busy,
                 next_generation,
                 now,
@@ -2168,27 +2288,18 @@ impl PrLinkService {
 
     /// Ends the watches of settled or deleted threads on one PR, and returns
     /// the threads that still watch it.
-    async fn drop_inactive(&self, key: &PrKey) -> Vec<ThreadId> {
-        let threads: Vec<ThreadId> = {
-            let watches = self.lock_watches();
-            watches
-                .prs
-                .get(key)
-                .map(|watched| {
-                    watched
-                        .watchers
-                        .keys()
-                        .map(|thread| ThreadId::new(thread.clone()))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let mut active = Vec::with_capacity(threads.len());
-        for thread_id in threads {
+    async fn drop_inactive(
+        &self,
+        key: &PrKey,
+        generations: &HashMap<String, u64>,
+    ) -> Vec<ThreadId> {
+        let mut active = Vec::with_capacity(generations.len());
+        for (thread, generation) in generations {
+            let thread_id = ThreadId::new(thread.clone());
             if self.sink.is_active(&thread_id).await {
                 active.push(thread_id);
             } else {
-                self.remove_watch(key, &thread_id);
+                self.remove_watch_if(key, &thread_id, *generation);
             }
         }
         active
@@ -2204,6 +2315,18 @@ impl PrLinkService {
                 generation,
                 grant,
             } = wake;
+            // Earlier deliveries can await a whole send. A replacement
+            // in that window must never receive news under the old grant.
+            let current = self
+                .lock_watches()
+                .prs
+                .get(key)
+                .and_then(|pr| pr.watchers.get(thread_id.as_str()))
+                .is_some_and(|watch| watch.generation == generation);
+            if !current {
+                self.restore_failed_wake(key, &thread_id, generation);
+                continue;
+            }
             match self.sink.wake(&thread_id, message, grant).await {
                 Ok(()) => {
                     self.note_wake_delivered(key, &thread_id, generation);
@@ -2241,17 +2364,6 @@ impl PrLinkService {
                     self.restore_failed_wake(key, &thread_id, generation);
                 }
             }
-        }
-    }
-
-    fn remove_watch(&self, key: &PrKey, thread_id: &ThreadId) {
-        let mut watches = self.lock_watches();
-        let Some(watched) = watches.prs.get_mut(key) else {
-            return;
-        };
-        watched.watchers.remove(thread_id.as_str());
-        if watched.watchers.is_empty() {
-            watches.prs.remove(key);
         }
     }
 
@@ -2331,6 +2443,7 @@ impl PrLinkService {
         let WatchRegistry {
             prs,
             next_generation,
+            ..
         } = &mut *watches;
         let Some(watched) = prs.get_mut(key) else {
             return;
@@ -2389,17 +2502,33 @@ impl PrLinkService {
     /// Counts a read the forge refused, and returns the last word for each
     /// watcher that has seen [`MAX_FAILED_READS`] in a row. Its watch ends
     /// once that is delivered.
-    fn record_failed_read(&self, key: &PrKey, message: &str) -> Vec<Wake> {
+    fn record_failed_read(
+        &self,
+        key: &PrKey,
+        generations: &HashMap<String, u64>,
+        message: &str,
+    ) -> Vec<Wake> {
         let mut watches = self.lock_watches();
-        let Some(watched) = watches.prs.get_mut(key) else {
+        let WatchRegistry {
+            prs,
+            next_generation,
+            ..
+        } = &mut *watches;
+        let Some(watched) = prs.get_mut(key) else {
             return Vec::new();
         };
         watched
             .watchers
             .iter_mut()
             .filter_map(|(thread, watch)| {
+                if watch.delivering.is_some() || generations.get(thread) != Some(&watch.generation) {
+                    return None;
+                }
                 watch.failed_reads = watch.failed_reads.saturating_add(1);
-                (watch.failed_reads >= MAX_FAILED_READS).then(|| Wake {
+                if watch.failed_reads < MAX_FAILED_READS { return None; }
+                watch.generation = next_generation.fetch_add(1, Ordering::Relaxed);
+                watch.delivering = Some((watch.generation, watch.seen.clone()));
+                Some(Wake {
                     thread_id: ThreadId::new(thread.clone()),
                     message: format!(
                         "Stopped watching PR #{} in {}: {message}. {} To watch it again, call watch_pull_request once it can be read.",
@@ -2452,6 +2581,41 @@ struct PrStateCheck {
     open: bool,
 }
 
+/// Self-hosted forges can have several accounts or base paths on one host.
+fn poll_host(repo: &ForgeRepoRef) -> String {
+    url::Url::parse(&repo.base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_lowercase))
+        .unwrap_or_else(|| repo.base_url.to_lowercase())
+}
+
+/// Give each ready host a turn before spending a second slot on it.
+#[derive(Default)]
+struct PollQueue<'a> {
+    hosts: VecDeque<&'a str>,
+    jobs: HashMap<&'a str, VecDeque<usize>>,
+}
+
+impl<'a> PollQueue<'a> {
+    fn push(&mut self, host: &'a str, index: usize) {
+        let jobs = self.jobs.entry(host).or_default();
+        if jobs.is_empty() {
+            self.hosts.push_back(host);
+        }
+        jobs.push_back(index);
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        let host = self.hosts.pop_front()?;
+        let jobs = self.jobs.get_mut(host)?;
+        let next = jobs.pop_front();
+        if !jobs.is_empty() {
+            self.hosts.push_back(host);
+        }
+        next
+    }
+}
+
 /// Identity of one watched PR.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PrKey {
@@ -2472,7 +2636,11 @@ impl PrKey {
 
 #[derive(Default)]
 struct WatchRegistry {
+    loaded: bool,
     prs: HashMap<PrKey, WatchedPr>,
+    quarantined: Vec<StoredPrWatch>,
+    polling: HashSet<PrKey>,
+    account_reads: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Every watcher generation, and every bump to one, is drawn from this one
     /// service-wide counter. A generation therefore identifies one watcher's
     /// state at one moment and is never handed to another watcher: an
@@ -3862,6 +4030,7 @@ pub(crate) mod tests {
 
     #[derive(Default)]
     struct MockSink {
+        damaged: Mutex<HashSet<ThreadId>>,
         active: Mutex<HashSet<String>>,
         titles: Mutex<HashMap<String, String>>,
         wakes: Mutex<Vec<(String, String)>>,
@@ -3980,6 +4149,10 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl PrWakeSink for MockSink {
+        fn quarantined(&self, id: &ThreadId) -> bool {
+            self.damaged.lock().unwrap().contains(id)
+        }
+
         async fn pull_request_state(
             &self,
             thread_id: &ThreadId,
@@ -4256,6 +4429,76 @@ pub(crate) mod tests {
         assert_eq!(pulls[0].number, 7);
         assert!(pulls[0].summary.is_some());
         assert!(!pulls[0].watching);
+    }
+
+    #[tokio::test]
+    async fn a_failed_watch_load_and_a_damaged_grant_never_clear_the_other_rows() {
+        let (first, _, sink) = service().await;
+        let good = thread("good");
+        let bad = thread("bad");
+        watched(&first, &sink, &good).await;
+        watched(&first, &sink, &bad).await;
+        let pool = first.journal.sql_pool().unwrap();
+        let (later, _, sink) = service_with_journal(first.journal.clone());
+        sink.add(&good);
+        sqlx::query("ALTER TABLE daemon_pr_watches RENAME TO unavailable")
+            .execute(pool)
+            .await
+            .unwrap();
+        later.restore_watches().await;
+        sqlx::query("ALTER TABLE unavailable RENAME TO daemon_pr_watches")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(later.save_watches().await.is_err());
+        sqlx::query("UPDATE daemon_pr_watches SET watched_at='invalid' WHERE thread_id=?")
+            .bind(bad.as_str())
+            .execute(pool)
+            .await
+            .unwrap();
+        later.restore_watches().await;
+        assert!(later.is_watched(&good));
+        assert!(!later.is_watched(&bad));
+        later.save_watches().await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM daemon_pr_watches WHERE watched_at='invalid'"
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn unwatch_and_unlink_survive_repair() {
+        let (first, _, sink) = service().await;
+        let ids = [
+            thread("unwatch"),
+            thread("unlink"),
+            thread("all"),
+            thread("keep"),
+        ];
+        for id in &ids {
+            watched(&first, &sink, id).await;
+        }
+        let (held, _, sink) = service_with_journal(first.journal.clone());
+        sink.damaged.lock().unwrap().extend(ids.clone());
+        held.restore_watches().await;
+        assert_eq!(held.lock_watches().quarantined.len(), 4);
+        held.unwatch(&ids[0], &repo(), 7).await.unwrap();
+        held.unlink(&ids[1], &repo(), 7).await.unwrap();
+        held.unwatch_thread(&ids[2]).await;
+        let (repaired, _, sink) = service_with_journal(first.journal.clone());
+        for id in &ids {
+            sink.add(id);
+        }
+        repaired.restore_watches().await;
+        for id in &ids[..3] {
+            assert!(!repaired.is_watched(id));
+        }
+        assert!(repaired.is_watched(&ids[3]));
     }
 
     /// A watch and its grant survive a restart.
@@ -5334,7 +5577,42 @@ pub(crate) mod tests {
         assert!(service.watching_threads(&repo(), 7).is_empty());
     }
 
+    #[tokio::test]
+    async fn competing_polls_share_an_account_read_limit() {
+        let (service, source, sink) = service().await;
+        watched(&service, &sink, &thread("held")).await;
+        let (started, release) = source.gate_next_checks();
+        let other = service.clone();
+        let first = tokio::spawn(async move { other.poll_once().await });
+        started.await.unwrap();
+        let account = service.lock_watches().account_reads["acct_1"].clone();
+        assert!(account.try_lock().is_err());
+        release.send(()).unwrap();
+        first.await.unwrap();
+        assert!(account.try_lock().is_ok());
+    }
+
     /// A refused read stays refused, so the watch ends, and says why.
+    #[tokio::test]
+    async fn overlapping_polls_deliver_one_final_refusal() {
+        let (service, source, sink) = service().await;
+        watched(&service, &sink, &thread("refused")).await;
+        source.set(|state| state.error = Some(PrSourceError::Permanent("denied".into())));
+        for _ in 1..MAX_FAILED_READS {
+            service.poll_once().await;
+        }
+        let (started, release) = sink.gate_next_wake();
+        let other = service.clone();
+        let poll = tokio::spawn(async move { other.poll_once().await });
+        started.await.unwrap();
+        source.reset_calls();
+        service.poll_once().await;
+        assert_eq!(source.get_pr_calls(), 0);
+        release.send(()).unwrap();
+        poll.await.unwrap();
+        assert_eq!(sink.wakes().len(), 1);
+    }
+
     #[tokio::test]
     async fn eight_refused_reads_end_the_watch_with_a_word() {
         let (service, source, sink) = service().await;
@@ -5452,6 +5730,110 @@ pub(crate) mod tests {
         }
         assert_eq!(service.watching_threads(&repo(), 7).len(), 1);
         assert!(sink.wakes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_shared_thread_or_account_waits_for_the_earlier_delivery() {
+        for (second, account) in [("same", "acct_2"), ("other", "acct_1")] {
+            let (service, source, sink) = service().await;
+            watched(&service, &sink, &thread("same")).await;
+            let other = thread(second);
+            sink.add(&other);
+            service
+                .link_known(&other, account, &repo(), 8)
+                .await
+                .unwrap();
+            service.watch(&other, &repo(), 8).await.unwrap();
+            source.reset_calls();
+            source.set(|state| {
+                state.checks = checks(
+                    "sha-1",
+                    vec![check(
+                        "build",
+                        ForgeCheckStatus::Failure,
+                        Some(true),
+                        Some(3),
+                    )],
+                );
+            });
+            let (started, release) = sink.gate_next_wake();
+            let poll = tokio::spawn(async move { service.poll_once().await });
+            tokio::time::timeout(Duration::from_secs(5), started)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                source.get_pr_calls(),
+                1,
+                "still delivering the preceding key"
+            );
+            release.send(()).unwrap();
+            poll.await.unwrap();
+            assert_eq!(source.get_pr_calls(), 2);
+            assert_eq!(sink.wakes().len(), 2);
+        }
+    }
+
+    #[test]
+    fn four_accounts_on_one_host_leave_room_for_the_next_host() {
+        let mut queues = PollQueue::default();
+        let hosts: Vec<_> = (0..5)
+            .map(|index| {
+                let mut repo = repo();
+                repo.base_url = if index == 4 {
+                    "https://second.test".into()
+                } else {
+                    format!("https://FIRST.test/forge/{index}")
+                };
+                poll_host(&repo)
+            })
+            .collect();
+        for (i, host) in hosts.iter().enumerate() {
+            queues.push(host, i);
+        }
+        assert_eq!(
+            std::iter::from_fn(|| queues.pop()).collect::<Vec<_>>(),
+            [0, 4, 1, 2, 3]
+        );
+    }
+
+    #[tokio::test]
+    async fn one_stalled_account_does_not_delay_an_independent_wake() {
+        let (service, source, sink) = service().await;
+        watched(&service, &sink, &thread("first")).await;
+        let other = thread("other");
+        sink.add(&other);
+        service
+            .link_known(&other, "acct_2", &repo(), 8)
+            .await
+            .unwrap();
+        service.watch(&other, &repo(), 8).await.unwrap();
+        source.set(|state| {
+            state.checks = checks(
+                "sha-1",
+                vec![check(
+                    "build",
+                    ForgeCheckStatus::Failure,
+                    Some(true),
+                    Some(3),
+                )],
+            );
+        });
+        // Either key may be first in the registry.
+        let (started, release) = source.gate_next_checks();
+        let poll = tokio::spawn(async move { service.poll_once().await });
+        started.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sink.wakes().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the other account wakes while the first waits");
+        assert_eq!(sink.wakes().len(), 1);
+        release.send(()).unwrap();
+        poll.await.unwrap();
+        assert_eq!(sink.wakes().len(), 2);
     }
 
     #[tokio::test]
@@ -6985,7 +7367,7 @@ pub(crate) mod tests {
         service.poll_once().await;
         assert_eq!(sink.wakes().len(), 1);
 
-        service.unwatch(&thread_id, &repo(), 7).await;
+        service.unwatch(&thread_id, &repo(), 7).await.unwrap();
         service
             .unlink(&thread_id, &repo(), 7)
             .await
@@ -7546,7 +7928,7 @@ pub(crate) mod tests {
         // The thread unwatches and watches again while that poll is in flight.
         // The replacement's read is held too, so it is still at its fresh
         // generation when the older poll is released.
-        service.unwatch(&thread_id, &repo(), 7).await;
+        service.unwatch(&thread_id, &repo(), 7).await.unwrap();
         source.set(|state| {
             state.checks = checks(
                 "sha-1",
@@ -7629,7 +8011,7 @@ pub(crate) mod tests {
         source.set(|state| {
             state.error = Some(PrSourceError::Transient("network down".into()));
         });
-        service.unwatch(&thread_id, &repo(), 7).await;
+        service.unwatch(&thread_id, &repo(), 7).await.unwrap();
         service
             .watch(&thread_id, &repo(), 7)
             .await
@@ -7684,7 +8066,7 @@ pub(crate) mod tests {
         // The thread unwatches and watches again while that wake is in
         // flight. The re-watch reads a body that already contains the
         // failure, so the failure is not news for the replacement.
-        service.unwatch(&thread_id, &repo(), 7).await;
+        service.unwatch(&thread_id, &repo(), 7).await.unwrap();
         service
             .watch(&thread_id, &repo(), 7)
             .await
@@ -7877,7 +8259,7 @@ pub(crate) mod tests {
             forge.watched_prs()
         );
 
-        service.unwatch(&thread_id, &repo_ref, 7).await;
+        service.unwatch(&thread_id, &repo_ref, 7).await.unwrap();
         service
             .unlink(&thread_id, &repo_ref, 7)
             .await

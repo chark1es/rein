@@ -271,10 +271,19 @@ impl SnapshotStore {
     /// blobs are considered; attachments share the `blobs` folder under a
     /// different file name and are never touched.
     pub fn prune(&self, now: SystemTime, retention: Retention) -> PruneReport {
+        self.prune_except(now, retention, &HashSet::new())
+    }
+
+    fn prune_except(
+        &self,
+        now: SystemTime,
+        retention: Retention,
+        protected: &HashSet<String>,
+    ) -> PruneReport {
         let mut report = PruneReport::default();
         let journals = fs::read_dir(self.restores_dir())
-            .map(|entries| entries.flatten().next().is_some())
-            .unwrap_or(false);
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or_else(|error| error.kind() != std::io::ErrorKind::NotFound);
         if journals {
             return report;
         }
@@ -289,30 +298,39 @@ impl SnapshotStore {
         // Per repository, the (ref, tree) each removed turn's manifest
         // recorded, whatever install folder the ref sits in.
         let mut released: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
-        for thread in threads.flatten() {
-            let thread_dir = thread.path();
-            let Ok(turns) = fs::read_dir(&thread_dir) else {
+        let mut complete = true;
+        for thread in threads {
+            let Ok(thread) = thread else {
+                complete = false;
                 continue;
             };
-            let mut kept: Vec<(DateTime<Utc>, String, PathBuf, Option<Manifest>)> = turns
-                .flatten()
-                .filter(|turn| turn.file_type().is_ok_and(|kind| kind.is_dir()))
-                .map(|turn| {
-                    let manifest = self.load_manifest(&turn.path().join("manifest.json"));
-                    let captured = manifest
-                        .as_ref()
-                        .map(|manifest| manifest.captured_at)
-                        .or_else(|| {
-                            turn.metadata()
-                                .and_then(|meta| meta.modified())
-                                .ok()
-                                .map(DateTime::<Utc>::from)
-                        })
-                        .unwrap_or(DateTime::<Utc>::MIN_UTC);
-                    let name = turn.file_name().to_string_lossy().into_owned();
-                    (captured, name, turn.path(), manifest)
-                })
-                .collect();
+            let thread_dir = thread.path();
+            let held = protected.contains(thread.file_name().to_string_lossy().as_ref());
+            if !thread.file_type().is_ok_and(|kind| kind.is_dir()) {
+                complete = false;
+                continue;
+            }
+            let Ok(turns) = fs::read_dir(&thread_dir) else {
+                complete = false;
+                continue;
+            };
+            let mut kept = Vec::new();
+            for turn in turns {
+                let Ok(turn) = turn else {
+                    complete = false;
+                    continue;
+                };
+                if !turn.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    complete = false;
+                    continue;
+                }
+                let Some(manifest) = self.load_manifest(&turn.path().join("manifest.json")) else {
+                    complete = false;
+                    continue;
+                };
+                let name = turn.file_name().to_string_lossy().into_owned();
+                kept.push((manifest.captured_at, name, turn.path(), Some(manifest)));
+            }
             // Newest first; turn ids are time-ordered, so they break a tie.
             kept.sort_by(|left, right| right.0.cmp(&left.0).then(right.1.cmp(&left.1)));
             // A turn's marker with nothing captured yet (every turn opens one
@@ -333,7 +351,7 @@ impl SnapshotStore {
                 if !empty {
                     slots += 1;
                 }
-                if index < retention.turns_per_thread && captured >= cutoff {
+                if held || (index < retention.turns_per_thread && captured >= cutoff) {
                     if let Some(manifest) = manifest {
                         referenced
                             .extend(manifest.files.into_values().filter_map(|entry| entry.blob));
@@ -377,12 +395,18 @@ impl SnapshotStore {
             // An empty thread folder is gone too (fails harmlessly otherwise).
             let _ = fs::remove_dir(&thread_dir);
         }
-        report.blobs = self.prune_blobs(&referenced, now, retention.blob_grace);
+        // A missing manifest could still name any blob or checkpoint ref.
+        // Only remove precisely identified expired turns on a partial scan.
+        if complete {
+            report.blobs = self.prune_blobs(&referenced, now, retention.blob_grace);
+        }
         for git_dir in git_dirs {
             if let Some(refs) = released.get(&git_dir) {
                 report.refs += self.release_refs(&git_dir, refs);
             }
-            report.refs += self.prune_refs(&git_dir);
+            if complete {
+                report.refs += self.prune_refs(&git_dir, protected);
+            }
         }
         report
     }
@@ -433,7 +457,7 @@ impl SnapshotStore {
     ///
     /// A manifest is written before its ref, so a capture in progress is never
     /// mistaken for a stray one.
-    fn prune_refs(&self, git_dir: &Path) -> usize {
+    fn prune_refs(&self, git_dir: &Path, protected: &HashSet<String>) -> usize {
         if !git_dir.is_dir() {
             return 0;
         }
@@ -446,6 +470,12 @@ impl SnapshotStore {
         };
         let stray: Vec<(String, String)> = refs
             .into_iter()
+            .filter(|(name, _)| {
+                !name
+                    .strip_prefix(&self.refs_prefix())
+                    .and_then(|rest| rest.split_once('/'))
+                    .is_some_and(|(thread, _)| protected.contains(thread))
+            })
             .filter(|(name, object)| !self.stands_behind(name, object))
             .collect();
         if stray.is_empty() {
@@ -1580,7 +1610,14 @@ const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 
 
 /// Prunes the store a few minutes after start and once a day after that, off
 /// the async workers.
-pub fn spawn_pruner(store: Arc<SnapshotStore>) -> tokio::task::JoinHandle<()> {
+pub fn spawn_pruner(
+    store: Arc<SnapshotStore>,
+    protected: Vec<ThreadId>,
+) -> tokio::task::JoinHandle<()> {
+    let protected: HashSet<_> = protected
+        .into_iter()
+        .filter_map(|id| safe_component(id.as_str()).ok())
+        .collect();
     tokio::spawn(async move {
         let mut ticker =
             tokio::time::interval_at(tokio::time::Instant::now() + PRUNE_DELAY, PRUNE_INTERVAL);
@@ -1588,8 +1625,9 @@ pub fn spawn_pruner(store: Arc<SnapshotStore>) -> tokio::task::JoinHandle<()> {
         loop {
             ticker.tick().await;
             let store = Arc::clone(&store);
+            let protected = protected.clone();
             match tokio::task::spawn_blocking(move || {
-                store.prune(SystemTime::now(), Retention::default())
+                store.prune_except(SystemTime::now(), Retention::default(), &protected)
             })
             .await
             {
@@ -1695,6 +1733,33 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_manifest_defers_the_blob_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::new(dir.path()).unwrap();
+        let bytes = store.store_blob(b"held").unwrap();
+        let turn = store.root.join("held").join("turn");
+        fs::create_dir_all(&turn).unwrap();
+        fs::write(turn.join("manifest.json"), "{").unwrap();
+        let retention = Retention {
+            blob_grace: std::time::Duration::ZERO,
+            ..Default::default()
+        };
+        assert_eq!(
+            store
+                .prune_except(
+                    SystemTime::now(),
+                    retention,
+                    &HashSet::from(["held".to_owned()])
+                )
+                .blobs,
+            0
+        );
+        assert!(store.read_blob(&bytes).is_some());
+        fs::remove_dir_all(turn).unwrap();
+        assert_eq!(store.prune(SystemTime::now(), retention).blobs, 1);
+    }
+
+    #[test]
     fn prune_keeps_each_threads_newest_turns_and_the_blobs_they_name() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("ws");
@@ -1736,6 +1801,15 @@ mod tests {
             max_age: MAX_SNAPSHOT_AGE,
             blob_grace: std::time::Duration::ZERO,
         };
+        assert_eq!(
+            store.prune_except(
+                SystemTime::now(),
+                retention,
+                &HashSet::from(["th_1".to_owned()])
+            ),
+            PruneReport::default()
+        );
+        assert_eq!(blob_files(), 7);
         let report = store.prune(SystemTime::now(), retention);
         assert_eq!(
             report,

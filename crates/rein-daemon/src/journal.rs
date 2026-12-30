@@ -32,7 +32,7 @@ use crate::issue_links::IssueLinkRecord;
 use crate::pr_links::{PrLinkEnd, PrLinkOutcome, PrLinkRecord, StoredPrWatch};
 
 mod headers;
-mod upkeep;
+pub(crate) mod upkeep;
 
 /// The answer a send under a client message id got, kept with the append
 /// that accepted it (ADR-093).
@@ -217,7 +217,7 @@ pub struct ContextReading {
 
 /// The fence and receipt metadata live in the same transaction as their thread.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(try_from = "StoredMoves")]
 pub struct ThreadMoves {
     /// Public source state. Never reset a fence on a decoding error.
     pub outgoing: Option<rein_protocol::ComputerMove>,
@@ -225,6 +225,217 @@ pub struct ThreadMoves {
     pub confirming: bool,
     /// Destination project, independent of later moves of this thread.
     pub project: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct StoredMoves {
+    outgoing: Option<rein_protocol::ComputerMove>,
+    confirming: Option<bool>,
+    project: Option<String>,
+}
+
+impl TryFrom<StoredMoves> for ThreadMoves {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredMoves) -> Result<Self, Self::Error> {
+        if stored.outgoing.is_some() && stored.confirming.is_none() {
+            return Err("missing move confirmation fence");
+        }
+        let confirming = stored.confirming.unwrap_or(false);
+        if confirming
+            && !stored
+                .outgoing
+                .as_ref()
+                .is_some_and(|attempt| attempt.phase == rein_protocol::MovePhase::Departing)
+        {
+            return Err("only a departing move can await confirmation");
+        }
+        Ok(Self {
+            outgoing: stored.outgoing,
+            confirming,
+            project: stored.project,
+        })
+    }
+}
+
+#[test]
+fn a_move_fence_cannot_be_inferred_from_partial_data() {
+    let mut row = serde_json::json!({"outgoing": {
+        "id":"attempt","computer":"host_a","name":"A","project_id":"p","phase":{"state":"departing"}
+    }});
+    let decode = |row: &serde_json::Value| serde_json::from_value::<ThreadMoves>(row.clone());
+    assert!(decode(&row).is_err());
+    for confirming in [false, true] {
+        row["confirming"] = confirming.into();
+        assert_eq!(decode(&row).unwrap().confirming, confirming);
+    }
+    row["outgoing"]["phase"]["state"] = "pending".into();
+    assert!(decode(&row).is_err());
+    row["outgoing"] = serde_json::Value::Null;
+    assert!(decode(&row).is_err());
+    assert_eq!(
+        decode(&serde_json::json!({})).unwrap(),
+        ThreadMoves::default()
+    );
+}
+
+/// Ownership retained when the thread cannot be restored (ADR-302).
+/// These facts can veto an operation. They never authorise one.
+#[derive(Debug)]
+pub struct QuarantinedThread {
+    pub(crate) id: ThreadId,
+    pub(crate) start_id: Option<String>,
+    pub(crate) workspace: Option<String>,
+    pub(crate) project: Result<Option<String>, ()>,
+    pub(crate) parent: Result<Option<ThreadId>, ()>,
+    pub(crate) references: Vec<ThreadId>,
+    pub(crate) delegated: bool,
+    pub(crate) lifecycle_error: bool,
+    pub(crate) title: Option<String>,
+    /// Known messages alone. Even an empty queue cannot prove that no
+    /// replies, restart continuations or other work remain due.
+    pub(crate) queued: Option<usize>,
+    pub(crate) claimed: Option<usize>,
+    /// Independent evidence from the subagent database, attached once
+    /// while the supervisor restores its records.
+    pub(crate) run: std::sync::OnceLock<HeldRun>,
+}
+
+#[derive(Debug)]
+pub(crate) struct HeldRun {
+    pub parent: ThreadId,
+    pub active: bool,
+    pub stop_owed: bool,
+    pub wake_owed: bool,
+}
+
+impl From<&ThreadMeta> for QuarantinedThread {
+    fn from(meta: &ThreadMeta) -> Self {
+        Self {
+            id: meta.thread_id.clone(),
+            start_id: meta.start_id.clone(),
+            workspace: Some(meta.workspace_path.clone()),
+            project: Ok(meta.project_path()),
+            parent: Ok(meta
+                .parent_thread_id
+                .clone()
+                .or_else(|| meta.side_chat_of.clone())),
+            lifecycle_error: true,
+            title: Some(meta.title.clone()),
+            delegated: meta.parent_thread_id.is_some(),
+            references: meta
+                .forked_from
+                .iter()
+                .map(|fork| fork.thread_id.clone())
+                .chain(meta.side_chat_of.iter().cloned())
+                .chain(meta.moves.outgoing.iter().filter_map(|m| match &m.phase {
+                    rein_protocol::MovePhase::Departed { thread_id } => Some(thread_id.clone()),
+                    _ => None,
+                }))
+                .collect(),
+            queued: Some(meta.queued.len()),
+            claimed: Some(meta.claimed.len()),
+            run: Default::default(),
+        }
+    }
+}
+
+impl QuarantinedThread {
+    pub(crate) fn owes_parent(&self) -> bool {
+        self.run
+            .get()
+            .is_none_or(|run| run.active || run.stop_owed || run.wake_owed)
+            || self.queued != Some(0)
+            || self.claimed != Some(0)
+    }
+
+    fn read(id: ThreadId, row: &sqlx::sqlite::SqliteRow) -> Self {
+        fn read<T: serde::de::DeserializeOwned>(
+            row: &sqlx::sqlite::SqliteRow,
+            name: &str,
+        ) -> Result<Option<T>, ()> {
+            row.try_get::<Option<&str>, _>(name)
+                .map_err(|_| ())?
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|_| ())
+        }
+        let project = || -> Result<_, ()> {
+            Ok(read::<ImportedOrigin>(row, "imported_json")?
+                .and_then(|v| v.project_path)
+                .or(read::<ThreadMoves>(row, "moves_json")?.and_then(|v| v.project))
+                .or(read::<ForkOrigin>(row, "forked_json")?.and_then(|v| v.project_path)))
+        };
+        Self {
+            id,
+            start_id: row.try_get::<Option<String>, _>("start_id").ok().flatten(),
+            workspace: row.try_get("workspace_path").ok(),
+            project: project(),
+            parent: row
+                .try_get::<Option<String>, _>("parent_thread_id")
+                .and_then(|parent| {
+                    row.try_get::<Option<String>, _>("side_chat_of")
+                        .map(|side| parent.or(side))
+                })
+                .map(|id| id.map(ThreadId::new))
+                .map_err(|_| ()),
+            lifecycle_error: false,
+            title: row.try_get("title").ok(),
+            delegated: !matches!(
+                row.try_get::<Option<String>, _>("parent_thread_id"),
+                Ok(None)
+            ),
+            references: [
+                ("forked_json", "/thread_id"),
+                ("moves_json", "/outgoing/phase/thread_id"),
+            ]
+            .into_iter()
+            .filter_map(|(field, path)| {
+                let value = read::<serde_json::Value>(row, field).ok()??;
+                Some(ThreadId::new(value.pointer(path)?.as_str()?))
+            })
+            .chain(
+                row.try_get::<Option<String>, _>("side_chat_of")
+                    .ok()
+                    .flatten()
+                    .map(ThreadId::new),
+            )
+            .collect(),
+            queued: read::<Vec<StoredQueuedMessage>>(row, "queued_json")
+                .ok()
+                .flatten()
+                .map(|v| v.len()),
+            run: Default::default(),
+            claimed: read::<Vec<QueuedClaim>>(row, "claimed_json")
+                .ok()
+                .flatten()
+                .map(|v| v.len()),
+        }
+    }
+}
+
+#[test]
+fn a_finished_child_only_holds_work_that_it_still_owes() {
+    let mut row = QuarantinedThread::from(&ThreadMeta::for_tests(
+        ThreadId::new("kid"),
+        HostId::new("local"),
+        HarnessKind::Codex,
+        Utc::now(),
+    ));
+    row.run
+        .set(HeldRun {
+            parent: ThreadId::new("parent"),
+            active: false,
+            stop_owed: false,
+            wake_owed: false,
+        })
+        .unwrap();
+    assert!(!row.owes_parent());
+    row.run.get_mut().unwrap().stop_owed = true;
+    assert!(row.owes_parent());
+    row.run.get_mut().unwrap().stop_owed = false;
+    row.queued = None;
+    assert!(row.owes_parent());
 }
 
 /// Everything the daemon needs to rebuild a thread row without replaying it.
@@ -515,14 +726,18 @@ impl ThreadMeta {
 
     /// The original project when this conversation runs in a separate checkout.
     pub(crate) fn project_path(&self) -> Option<String> {
+        self.project_path_ref().map(str::to_owned)
+    }
+
+    pub(crate) fn project_path_ref(&self) -> Option<&str> {
         self.imported
             .as_ref()
-            .and_then(|imported| imported.project_path.clone())
-            .or_else(|| self.moves.project.clone())
+            .and_then(|imported| imported.project_path.as_deref())
+            .or(self.moves.project.as_deref())
             .or_else(|| {
                 self.forked_from
                     .as_ref()
-                    .and_then(|forked| forked.project_path.clone())
+                    .and_then(|forked| forked.project_path.as_deref())
             })
     }
 
@@ -1564,6 +1779,14 @@ pub trait Journal: Send + Sync {
     /// All thread metadata, oldest first.
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError>;
 
+    /// As for list_threads, retaining the identities of unreadable rows (ADR-302).
+    async fn restore_threads(
+        &self,
+        _damaged: &mut Vec<QuarantinedThread>,
+    ) -> Result<Vec<ThreadMeta>, JournalError> {
+        self.list_threads().await
+    }
+
     /// The boundary for exactly this turn. Never borrow a later turn's id.
     async fn provider_turn(
         &self,
@@ -2257,12 +2480,14 @@ pub trait Journal: Send + Sync {
         &self,
         before: Option<u64>,
         limit: u32,
+        scope: Option<&HashSet<ThreadId>>,
     ) -> Result<Vec<JournaledMessage>, JournalError> {
         let mut messages: Vec<JournaledMessage> = self
             .read_wire_since_global(0)
             .await?
             .into_iter()
             .filter(|entry| before.is_none_or(|before| entry.seq < before))
+            .filter(|entry| scope.is_none_or(|ids| ids.contains(&entry.thread_id)))
             .filter_map(|entry| match entry.event {
                 Event::ItemCompleted {
                     turn_id,
@@ -2297,6 +2522,9 @@ pub trait Journal: Send + Sync {
     async fn pr_watches(&self) -> Result<Vec<StoredPrWatch>, JournalError> {
         Ok(Vec::new())
     }
+
+    /// Skip these threads during journal compaction (ADR-302).
+    fn set_compaction_holds(&self, _ids: HashSet<ThreadId>) {}
 
     /// Removes thread summaries a later summary of the same thread replaced,
     /// among the events at or below `through` (ADR-124). At most `limit` are
@@ -2462,6 +2690,11 @@ pub trait Journal: Send + Sync {
         _secrets: &[String],
     ) -> Result<Option<u64>, JournalError> {
         Ok(None)
+    }
+
+    /// Read-only SQLite access for indexed recovery queries, when available.
+    fn recovery_reader(&self) -> Option<&SqlitePool> {
+        None
     }
 
     /// The SQLite pool backing this journal, when it has one.
@@ -2659,6 +2892,7 @@ pub struct SqliteJournal {
     written: std::sync::Arc<tokio::sync::Mutex<WrittenRows>>,
     /// How much this journal wrote, for the write-path budget (ADR-124).
     counts: std::sync::Arc<WriteCounts>,
+    compaction_holds: std::sync::Arc<std::sync::RwLock<std::sync::Arc<HashSet<ThreadId>>>>,
     /// Whether this journal has made sure the summary index exists.
     summary_index: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Whether this journal has made sure the streamed-delta index exists.
@@ -2748,6 +2982,7 @@ impl SqliteJournal {
             reader,
             written: Default::default(),
             counts: Default::default(),
+            compaction_holds: Default::default(),
             summary_index: Default::default(),
             delta_index: Default::default(),
             tool_call_index: Default::default(),
@@ -4161,6 +4396,12 @@ async fn delta_cursor(conn: &mut sqlx::SqliteConnection) -> Result<i64, JournalE
     Ok(after)
 }
 
+struct Completion {
+    seq: i64,
+    // Keep the cursor even for a damaged event, never a deletion key.
+    reply: Option<(ThreadId, TurnId, String)>,
+}
+
 /// A completed message never changes. Only another compactor moving the
 /// cursor can invalidate this discovery before the write.
 async fn completed_messages(
@@ -4168,15 +4409,12 @@ async fn completed_messages(
     after: i64,
     through: i64,
     limit: usize,
-) -> Result<Vec<sqlx::sqlite::SqliteRow>, JournalError> {
+) -> Result<Vec<Completion>, JournalError> {
     // The completed messages walk their own partial index (ADR-110) in
     // sequence order, so a pass reads only finished messages, never the
     // deltas between them.
-    let completed = sqlx::query(
-        "SELECT seq, thread_id,
-                json_extract(event_json, '$.turn_id') AS turn_id,
-                json_extract(event_json, '$.item.item_id') AS item_id,
-                json_extract(event_json, '$.item.text') <> '' AS has_text
+    let mut rows = sqlx::query(
+        "SELECT seq, thread_id, event_json
            FROM daemon_wire_events INDEXED BY idx_daemon_wire_events_messages
           WHERE json_extract(event_json, '$.type') = 'item_completed'
             AND json_extract(event_json, '$.item.kind') = 'message'
@@ -4187,34 +4425,53 @@ async fn completed_messages(
     .bind(after)
     .bind(through)
     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-    .fetch_all(&mut *conn)
-    .await?;
+    .fetch(&mut *conn);
+    use futures::TryStreamExt as _;
+    let mut completed = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        let reply = match row
+            .try_get::<&str, _>("event_json")
+            .ok()
+            .and_then(|value| serde_json::from_str::<Event>(value).ok())
+        {
+            Some(Event::ItemCompleted {
+                thread_id,
+                turn_id,
+                item: Item::Message { item_id, text, .. },
+                ..
+            }) if !text.is_empty()
+                && row.try_get::<&str, _>("thread_id")? == thread_id.as_str() =>
+            {
+                Some((thread_id, turn_id, item_id))
+            }
+            _ => None,
+        };
+        completed.push(Completion {
+            seq: row.try_get("seq")?,
+            reply,
+        });
+    }
     Ok(completed)
 }
 
 async fn compact_deltas_on(
+    held: &HashSet<ThreadId>,
     conn: &mut sqlx::SqliteConnection,
     after: i64,
-    completed: Vec<sqlx::sqlite::SqliteRow>,
+    completed: Vec<Completion>,
     limit: usize,
 ) -> Result<DeltaCompaction, JournalError> {
     let mut done = DeltaCompaction::default();
     let mut last = after;
-    for row in completed {
-        let seq: i64 = row.try_get("seq")?;
+    for Completion { seq, reply } in completed {
         last = seq;
         done.walked += 1;
-        let has_text: Option<i64> = row.try_get("has_text")?;
-        let (Some(turn_id), Some(item_id)) = (
-            row.try_get::<Option<String>, _>("turn_id")?,
-            row.try_get::<Option<String>, _>("item_id")?,
-        ) else {
+        let Some((thread_id, turn_id, item_id)) = reply else {
             continue;
         };
-        if has_text != Some(1) {
+        if held.contains(&thread_id) {
             continue;
         }
-        let thread_id: String = row.try_get("thread_id")?;
         // Every delta of this reply in this turn before its completion, but
         // the first. Matching the turn too keeps a provider that reuses item
         // ids across turns from losing another reply's first delta.
@@ -4229,10 +4486,10 @@ async fn compact_deltas_on(
                   ORDER BY seq
                   LIMIT -1 OFFSET 1)",
         )
-        .bind(&thread_id)
+        .bind(thread_id.as_str())
         .bind(&item_id)
         .bind(seq)
-        .bind(&turn_id)
+        .bind(turn_id.as_str())
         .execute(&mut *conn)
         .await?
         .rows_affected();
@@ -4265,10 +4522,11 @@ async fn compact_deltas_on(
 /// names it, so SQLite reads only summaries: left to itself it would walk
 /// every event below the horizon by key and parse each one. The newer-one
 /// probe is one index seek per summary.
-const REPLACED_SUMMARIES: &str = "SELECT old.seq FROM daemon_wire_events AS old
+const REPLACED_SUMMARIES: &str = "SELECT old.seq, old.thread_id FROM daemon_wire_events AS old
            INDEXED BY idx_daemon_wire_events_summaries
      WHERE json_extract(old.event_json, '$.type') = 'thread_upserted'
        AND old.seq <= ?1
+       AND old.thread_id NOT IN (SELECT value FROM json_each(?3))
        AND EXISTS (
          SELECT 1 FROM daemon_wire_events AS newer
           WHERE newer.thread_id = old.thread_id
@@ -4276,8 +4534,171 @@ const REPLACED_SUMMARIES: &str = "SELECT old.seq FROM daemon_wire_events AS old
             AND json_extract(newer.event_json, '$.type') = 'thread_upserted')
      LIMIT ?2";
 
+impl SqliteJournal {
+    fn compaction_holds(&self) -> std::sync::Arc<HashSet<ThreadId>> {
+        self.compaction_holds
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+fn decode_thread(
+    row: &sqlx::sqlite::SqliteRow,
+    thread_id: &str,
+) -> Result<ThreadMeta, JournalError> {
+    let recovery = upkeep::Recovery::decode(row)?;
+    let host: String = row.try_get("host")?;
+    let harness: String = row.try_get("harness")?;
+    let usage_json: String = row.try_get("usage_json")?;
+    let created_at: String = row.try_get("created_at")?;
+    let runtime_mode: String = row.try_get("runtime_mode")?;
+    let worktree_json: Option<String> = row.try_get("worktree_json")?;
+    let workspace_path: String = row.try_get("workspace_path")?;
+    let recorded = row
+        .try_get::<Option<String>, _>("checkout_json")?
+        .and_then(|json| serde_json::from_str::<ThreadCheckout>(&json).ok());
+    // An older daemon moved the thread out of the folder: a pull
+    // request's code stayed there too (ADR-266).
+    let left = recorded
+        .as_ref()
+        .is_some_and(|checkout| !checkout.path.is_empty() && checkout.path != workspace_path);
+    let checkout = recorded.filter(|checkout| checkout.path == workspace_path);
+    let created_at = DateTime::parse_from_rfc3339(&created_at)
+        .map(|value| value.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    Ok(ThreadMeta {
+        thread_id: ThreadId::new(thread_id),
+        parent_thread_id: row
+            .try_get::<Option<String>, _>("parent_thread_id")?
+            .map(ThreadId::new),
+        subagent_id: row
+            .try_get::<Option<String>, _>("subagent_id")?
+            .map(SubagentId::new),
+        host: HostId::new(host),
+        harness: serde_json::from_str(&format!("\"{harness}\""))?,
+        agent_id: row.try_get("agent_id")?,
+        title: row.try_get("title")?,
+        title_source: TitleSource::parse(
+            &row.try_get::<String, _>("title_source")
+                .unwrap_or_else(|_| "prompt".to_owned()),
+        ),
+        workspace_path,
+        model: row.try_get("model")?,
+        reported_model: row
+            .try_get::<Option<String>, _>("reported_model")
+            .unwrap_or(None),
+        effort_named: row
+            .try_get::<Option<i64>, _>("effort_named")
+            .unwrap_or(None)
+            .map(|named| named != 0),
+        runtime_mode: serde_json::from_str(&format!("\"{runtime_mode}\""))?,
+        reasoning_effort: row.try_get("reasoning_effort")?,
+        fast: row.try_get::<i64, _>("fast")? != 0,
+        model_fast: row
+            .try_get::<Option<String>, _>("model_fast_json")?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
+        advertised_models: row
+            .try_get::<Option<String>, _>("advertised_models_json")?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
+        worktree: worktree_json
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .flatten(),
+        created_at,
+        usage: serde_json::from_str(&usage_json).unwrap_or_default(),
+        context: row
+            .try_get::<Option<String>, _>("context_json")
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok()),
+        resume_id: row.try_get("resume_id")?,
+        agent_fingerprint: row.try_get("agent_fingerprint")?,
+        parked: recovery.parked,
+        queued: recovery.queued,
+        claimed: recovery.claimed,
+        imported: row
+            .try_get::<Option<String>, _>("imported_json")?
+            .and_then(|json| serde_json::from_str(&json).ok()),
+        pending_rewind: recovery.pending_rewind,
+        worktree_identity: row
+            .try_get::<Option<String>, _>("worktree_identity_json")?
+            .and_then(|json| serde_json::from_str(&json).ok()),
+        provider_turns: ProviderTurns::Unchanged,
+        forked_from: row
+            .try_get::<Option<String>, _>("forked_json")?
+            .and_then(|json| serde_json::from_str(&json).ok()),
+        handoff_pending: row.try_get::<i64, _>("handoff_pending")? != 0,
+        switch_generation: row.try_get::<i64, _>("switch_generation").unwrap_or(0) as u64,
+        chat: row.try_get::<i64, _>("chat").unwrap_or(0) != 0,
+        start_id: row.try_get::<Option<String>, _>("start_id").unwrap_or(None),
+        previous_harnesses: row
+            .try_get::<Option<String>, _>("previous_harnesses_json")
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
+        side_chat_of: row
+            .try_get::<Option<String>, _>("side_chat_of")
+            .unwrap_or(None)
+            .map(ThreadId::new),
+        restart: recovery.restart,
+        moves: recovery.moves,
+        // An older daemon's row has no column, so no group (ADR-145).
+        group: row
+            .try_get::<Option<String>, _>("group_json")
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok()),
+        goal: recovery.goal,
+        goal_controls: recovery.goal_controls,
+        // An older daemon's row has no column: nothing known.
+        instructions: row
+            .try_get::<Option<String>, _>("instructions_json")
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
+        checkout,
+        on_pull_request: row.try_get::<i64, _>("on_pull_request")? != 0 && !left,
+    })
+}
+
+pub(crate) async fn retry_meta(
+    pool: &SqlitePool,
+    id: &ThreadId,
+) -> Result<ThreadMeta, JournalError> {
+    let row = sqlx::query("SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json, on_pull_request, provider_turns_json FROM daemon_threads WHERE thread_id=?")
+        .bind(id.as_str())
+        .fetch_one(pool)
+        .await?;
+    let meta = decode_thread(&row, id.as_str())?;
+    // Retry is read-only. Verify any saved boundaries without staging
+    // provider writes on the restored record (ADR-300).
+    if let Some(json) = row.try_get::<Option<&str>, _>("provider_turns_json")? {
+        serde_json::from_str::<HashMap<String, ProviderTurnRecord>>(json)?;
+    }
+    use futures::TryStreamExt as _;
+    let mut turns =
+        sqlx::query("SELECT record_json FROM daemon_provider_turns WHERE thread_id = ?")
+            .bind(id.as_str())
+            .fetch(pool);
+    while let Some(turn) = turns.try_next().await? {
+        serde_json::from_str::<ProviderTurnRecord>(turn.try_get("record_json")?)?;
+    }
+    Ok(meta)
+}
+
 #[async_trait]
 impl Journal for SqliteJournal {
+    fn set_compaction_holds(&self, ids: HashSet<ThreadId>) {
+        *self
+            .compaction_holds
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = std::sync::Arc::new(ids);
+    }
+
     async fn backfill_event_headers(&self) -> Result<bool, JournalError> {
         self.backfill_headers().await
     }
@@ -4290,14 +4711,57 @@ impl Journal for SqliteJournal {
 
     async fn compact_summaries(&self, through: u64, limit: usize) -> Result<u64, JournalError> {
         self.ensure_summary_index().await?;
-        let removed = sqlx::query(&format!(
-            "DELETE FROM daemon_wire_events WHERE seq IN ({REPLACED_SUMMARIES})"
-        ))
-        .bind(i64::try_from(through).unwrap_or(i64::MAX))
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
+        // One indexed lookup and decode per owner, even if that thread
+        // accounts for the entire batch. Keep the check and the deletion
+        // together. A damaged replacement must not fill every future batch.
+        let mut held = self.compaction_holds().as_ref().clone();
+        let mut removed = 0;
+        let mut remaining = limit;
+        while remaining > 0 {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let rows = sqlx::query(&format!(
+                "SELECT batch.thread_id, json_group_array(batch.seq) AS older,
+                    (SELECT event_json FROM daemon_wire_events AS latest
+                     WHERE latest.thread_id=batch.thread_id
+                       AND json_extract(latest.event_json, '$.type')='thread_upserted'
+                     ORDER BY latest.seq DESC LIMIT 1) AS replacement
+                 FROM ({REPLACED_SUMMARIES}) AS batch GROUP BY batch.thread_id"
+            ))
+            .bind(i64::try_from(through).unwrap_or(i64::MAX))
+            .bind(i64::try_from(remaining).unwrap_or(i64::MAX))
+            .bind(serde_json::to_string(&held)?)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut candidates = 0;
+            let mut deletions = Vec::new();
+            for row in rows {
+                let owner = ThreadId::new(row.try_get::<String, _>("thread_id")?);
+                let older: Vec<i64> = serde_json::from_str(row.try_get("older")?)?;
+                candidates += older.len();
+                if matches!(row.try_get::<&str,_>("replacement").ok()
+                    .and_then(|json|serde_json::from_str::<Event>(json).ok()),
+                    Some(Event::ThreadUpserted(summary)) if summary.thread_id==owner)
+                {
+                    deletions.extend(older);
+                } else {
+                    held.insert(owner);
+                }
+            }
+            if !deletions.is_empty() {
+                removed += sqlx::query(
+                    "DELETE FROM daemon_wire_events WHERE seq IN (SELECT value FROM json_each(?))",
+                )
+                .bind(serde_json::to_string(&deletions)?)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            }
+            tx.commit().await?;
+            if candidates < remaining {
+                break;
+            }
+            remaining -= deletions.len();
+        }
         WriteCounts::add(&self.counts.pruned_wire_events, removed);
         Ok(removed)
     }
@@ -4468,11 +4932,17 @@ impl Journal for SqliteJournal {
                 tx.rollback().await?;
                 continue;
             }
-            let done = compact_deltas_on(&mut tx, after, completed, limit).await?;
+            let done =
+                compact_deltas_on(&self.compaction_holds(), &mut tx, after, completed, limit)
+                    .await?;
             tx.commit().await?;
             WriteCounts::add(&self.counts.pruned_wire_events, done.removed);
             return Ok(done);
         }
+    }
+
+    fn recovery_reader(&self) -> Option<&SqlitePool> {
+        Some(&self.reader)
     }
 
     async fn prepare_delta_compaction(&self) -> Result<(), JournalError> {
@@ -4586,6 +5056,13 @@ impl Journal for SqliteJournal {
     }
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
+        self.restore_threads(&mut Vec::new()).await
+    }
+
+    async fn restore_threads(
+        &self,
+        damaged: &mut Vec<QuarantinedThread>,
+    ) -> Result<Vec<ThreadMeta>, JournalError> {
         let rows = sqlx::query(
             "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json, on_pull_request
              FROM daemon_threads ORDER BY created_at ASC",
@@ -4596,160 +5073,14 @@ impl Journal for SqliteJournal {
         let mut metas = Vec::with_capacity(rows.len());
         for row in rows {
             let thread_id: String = row.try_get("thread_id")?;
-            let host: String = row.try_get("host")?;
-            let harness: String = row.try_get("harness")?;
-            let usage_json: String = row.try_get("usage_json")?;
-            let created_at: String = row.try_get("created_at")?;
-            let runtime_mode: String = row.try_get("runtime_mode")?;
-            let worktree_json: Option<String> = row.try_get("worktree_json")?;
-            let workspace_path: String = row.try_get("workspace_path")?;
-            let recorded = row
-                .try_get::<Option<String>, _>("checkout_json")?
-                .and_then(|json| serde_json::from_str::<ThreadCheckout>(&json).ok());
-            // An older daemon moved the thread out of the folder: a pull
-            // request's code stayed there too (ADR-266).
-            let left = recorded.as_ref().is_some_and(|checkout| {
-                !checkout.path.is_empty() && checkout.path != workspace_path
-            });
-            let checkout = recorded.filter(|checkout| checkout.path == workspace_path);
-            let created_at = DateTime::parse_from_rfc3339(&created_at)
-                .map(|value| value.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-            metas.push(ThreadMeta {
-                thread_id: ThreadId::new(thread_id),
-                parent_thread_id: row
-                    .try_get::<Option<String>, _>("parent_thread_id")?
-                    .map(ThreadId::new),
-                subagent_id: row
-                    .try_get::<Option<String>, _>("subagent_id")?
-                    .map(SubagentId::new),
-                host: HostId::new(host),
-                harness: serde_json::from_str(&format!("\"{harness}\""))
-                    .unwrap_or(HarnessKind::ClaudeCode),
-                agent_id: row.try_get("agent_id")?,
-                title: row.try_get("title")?,
-                title_source: TitleSource::parse(
-                    &row.try_get::<String, _>("title_source")
-                        .unwrap_or_else(|_| "prompt".to_owned()),
-                ),
-                workspace_path,
-                model: row.try_get("model")?,
-                reported_model: row
-                    .try_get::<Option<String>, _>("reported_model")
-                    .unwrap_or(None),
-                effort_named: row
-                    .try_get::<Option<i64>, _>("effort_named")
-                    .unwrap_or(None)
-                    .map(|named| named != 0),
-                runtime_mode: serde_json::from_str(&format!("\"{runtime_mode}\""))
-                    .unwrap_or_default(),
-                reasoning_effort: row.try_get("reasoning_effort")?,
-                fast: row.try_get::<i64, _>("fast")? != 0,
-                model_fast: row
-                    .try_get::<Option<String>, _>("model_fast_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default(),
-                advertised_models: row
-                    .try_get::<Option<String>, _>("advertised_models_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default(),
-                worktree: worktree_json
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .flatten(),
-                created_at,
-                usage: serde_json::from_str(&usage_json).unwrap_or_default(),
-                context: row
-                    .try_get::<Option<String>, _>("context_json")
-                    .ok()
-                    .flatten()
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-                resume_id: row.try_get("resume_id")?,
-                agent_fingerprint: row.try_get("agent_fingerprint")?,
-                parked: row
-                    .try_get::<Option<String>, _>("parked_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-                queued: row
-                    .try_get::<Option<String>, _>("queued_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default(),
-                claimed: row
-                    .try_get::<Option<String>, _>("claimed_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default(),
-                imported: row
-                    .try_get::<Option<String>, _>("imported_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-                pending_rewind: row
-                    .try_get::<Option<String>, _>("rewind_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-                worktree_identity: row
-                    .try_get::<Option<String>, _>("worktree_identity_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-                provider_turns: Default::default(),
-                forked_from: row
-                    .try_get::<Option<String>, _>("forked_json")?
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-                handoff_pending: row.try_get::<i64, _>("handoff_pending")? != 0,
-                switch_generation: row.try_get::<i64, _>("switch_generation").unwrap_or(0) as u64,
-                chat: row.try_get::<i64, _>("chat").unwrap_or(0) != 0,
-                start_id: row.try_get::<Option<String>, _>("start_id").unwrap_or(None),
-                previous_harnesses: row
-                    .try_get::<Option<String>, _>("previous_harnesses_json")
-                    .ok()
-                    .flatten()
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default(),
-                side_chat_of: row
-                    .try_get::<Option<String>, _>("side_chat_of")
-                    .unwrap_or(None)
-                    .map(ThreadId::new),
-                restart: row
-                    .try_get::<Option<String>, _>("restart_json")
-                    .ok()
-                    .flatten()
-                    .and_then(|json| match serde_json::from_str(&json) {
-                        Ok(restart) => Some(restart),
-                        // The thread still loads; only its Continue offer is
-                        // lost, so say so instead of dropping it silently.
-                        Err(error) => {
-                            tracing::warn!(
-                                %error,
-                                "a thread's restart record could not be read; its Continue offer is dropped"
-                            );
-                            None
-                        }
-                    })
-                    .unwrap_or_default(),
-                moves: row.try_get::<Option<String>, _>("moves_json")?.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default(),
-                // An older daemon's row has no column, so no group (ADR-145).
-                group: row
-                    .try_get::<Option<String>, _>("group_json")
-                    .ok()
-                    .flatten()
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-                // An older daemon's row has no column, so no goal (ADR-144).
-                goal: row
-                    .try_get::<Option<String>, _>("goal_json")
-                    .ok()
-                    .flatten()
-                    .and_then(|json| serde_json::from_str(&json).ok()),
-                // An older daemon's row has no column, so none waiting.
-                goal_controls: row
-                    .try_get::<Option<String>, _>("goal_controls_json")
-                    .ok()
-                    .flatten()
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default(),
-                // An older daemon's row has no column: nothing known.
-                instructions: row
-                    .try_get::<Option<String>, _>("instructions_json")
-                    .ok()
-                    .flatten()
-                    .and_then(|json| serde_json::from_str(&json).ok())
-                    .unwrap_or_default(),
-                checkout,
-                on_pull_request: row.try_get::<i64, _>("on_pull_request")? != 0 && !left,
-            });
+            match decode_thread(&row, &thread_id) {
+                Ok(meta) => metas.push(meta),
+                Err(error) if error.is_damaged_row() => {
+                    tracing::error!(%thread_id, "thread quarantined during recovery (ADR-302)");
+                    damaged.push(QuarantinedThread::read(ThreadId::new(thread_id), &row));
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(metas)
     }
@@ -6094,9 +6425,13 @@ impl Journal for SqliteJournal {
         &self,
         before: Option<u64>,
         limit: u32,
+        scope: Option<&HashSet<ThreadId>>,
     ) -> Result<Vec<JournaledMessage>, JournalError> {
         // The two `json_extract` terms repeat the partial index's condition,
         // which is what lets SQLite walk `idx_daemon_wire_events_messages`.
+        // Apply the caller's scope before LIMIT so a hidden thread can
+        // neither fill a page nor supply the continuation cursor.
+        let scope = scope.map(serde_json::to_string).transpose()?;
         let rows = sqlx::query(
             "SELECT seq, thread_id,
                     json_extract(event_json, '$.turn_id') AS turn_id,
@@ -6106,10 +6441,13 @@ impl Journal for SqliteJournal {
              WHERE json_extract(event_json, '$.type') = 'item_completed'
                AND json_extract(event_json, '$.item.kind') = 'message'
                AND seq < ?
+               AND (? IS NULL OR thread_id IN (SELECT value FROM json_each(?)))
              ORDER BY seq DESC
              LIMIT ?",
         )
         .bind(before.map_or(i64::MAX, |before| before.min(i64::MAX as u64) as i64))
+        .bind(&scope)
+        .bind(&scope)
         .bind(i64::from(limit))
         .fetch_all(&self.reader)
         .await?;
@@ -6138,10 +6476,29 @@ impl Journal for SqliteJournal {
     }
 
     async fn replace_pr_watches(&self, watches: &[StoredPrWatch]) -> Result<(), JournalError> {
-        let mut transaction = self.pool.begin().await?;
-        sqlx::query("DELETE FROM daemon_pr_watches")
-            .execute(&mut *transaction)
-            .await?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Unreadable rows are not represented in a snapshot. Leave them
+        // byte-for-byte intact, including the grant, on every replacement.
+        let mut keep = Vec::new();
+        for row in sqlx::query(
+            "SELECT rowid, thread_id, account_id, forge, base_url, owner, repo, number,
+                    client_id, family, ceiling, watched_at, told
+             FROM daemon_pr_watches",
+        )
+        .fetch_all(&mut *transaction)
+        .await?
+        {
+            let id: i64 = row.try_get("rowid")?;
+            if pr_watch_from_row(row).is_err() {
+                keep.push(id);
+            }
+        }
+        sqlx::query(
+            "DELETE FROM daemon_pr_watches WHERE rowid NOT IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(&keep)?)
+        .execute(&mut *transaction)
+        .await?;
         for watch in watches {
             let ceiling = match watch.grant.as_ref().and_then(|grant| grant.ceiling) {
                 Some(ceiling) => Some(serde_json::to_string(&ceiling).map_err(|error| {
@@ -6182,7 +6539,16 @@ impl Journal for SqliteJournal {
         )
         .fetch_all(&self.reader)
         .await?;
-        rows.into_iter().map(pr_watch_from_row).collect()
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| match pr_watch_from_row(row) {
+                Ok(watch) => Some(watch),
+                Err(error) => {
+                    tracing::warn!(%error,"keeping an unreadable PR watch offline");
+                    None
+                }
+            })
+            .collect())
     }
 
     async fn upsert_issue_link(&self, link: &IssueLinkRecord) -> Result<(), JournalError> {
@@ -7380,7 +7746,8 @@ fn pr_watch_from_row(row: sqlx::sqlite::SqliteRow) -> Result<StoredPrWatch, Jour
                 })
                 .transpose()?,
         }),
-        _ => None,
+        (None, None) if ceiling.is_none() => None,
+        _ => return Err(JournalError::Migration("incomplete PR watch grant".into())),
     };
     let watched_at: String = row.try_get("watched_at")?;
     Ok(StoredPrWatch {
@@ -8016,6 +8383,57 @@ mod tests {
         Event::ThreadUpserted(summary)
     }
 
+    #[tokio::test]
+    async fn a_bad_replacement_keeps_its_older_summary_without_blocking_other_owners() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        for id in ["bad", "good"] {
+            journal
+                .append(
+                    &meta(id),
+                    &[],
+                    &[summary_for(id, "first"), summary_for(id, "second")],
+                )
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE daemon_wire_events SET event_json=? WHERE seq=(SELECT max(seq) FROM daemon_wire_events WHERE thread_id='bad')")
+            .bind(r#"{"type":"thread_upserted"}"#).execute(&journal.pool).await.unwrap();
+        assert_eq!(journal.compact_summaries(100, 1).await.unwrap(), 1);
+        let counts:Vec<(String,i64)>=sqlx::query_as("SELECT thread_id,count(*) FROM daemon_wire_events GROUP BY thread_id ORDER BY thread_id").fetch_all(&journal.pool).await.unwrap();
+        assert_eq!(counts, vec![("bad".to_owned(), 2), ("good".to_owned(), 1)]);
+    }
+
+    #[tokio::test]
+    async fn held_summaries_never_fill_a_compaction_batch() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        for id in ["damaged", "parent", "healthy"] {
+            journal
+                .append(
+                    &meta(id),
+                    &[],
+                    &[summary_for(id, "first"), summary_for(id, "second")],
+                )
+                .await
+                .unwrap();
+        }
+        journal.set_compaction_holds(HashSet::from([
+            ThreadId::new("damaged"),
+            ThreadId::new("parent"),
+        ]));
+        assert_eq!(journal.compact_summaries(100, 1).await.unwrap(), 1);
+        assert_eq!(journal.compact_summaries(100, 1).await.unwrap(), 0);
+        for (id, count) in [("damaged", 2), ("parent", 2), ("healthy", 1)] {
+            assert_eq!(
+                journal
+                    .read_wire_since(&ThreadId::new(id), 0)
+                    .await
+                    .unwrap()
+                    .len(),
+                count
+            );
+        }
+    }
+
     /// Replaced summaries go; the newest summary of every thread, every other
     /// event and everything above the horizon stay (ADR-124).
     #[tokio::test]
@@ -8107,6 +8525,7 @@ mod tests {
         let rows = sqlx::query(&format!("EXPLAIN QUERY PLAN {REPLACED_SUMMARIES}"))
             .bind(10_i64)
             .bind(5_i64)
+            .bind("[]")
             .fetch_all(&journal.pool)
             .await
             .unwrap();
@@ -8118,8 +8537,9 @@ mod tests {
             details
                 .iter()
                 .filter(|detail| detail.starts_with("SCAN") || detail.starts_with("SEARCH"))
-                .all(|detail| detail.contains("idx_daemon_wire_events_summaries")),
-            "only the summary index is walked: {details:?}"
+                .all(|detail| detail.contains("idx_daemon_wire_events_summaries")
+                    || detail.contains("json_each")),
+            "only the summary index and the protected id list are walked: {details:?}"
         );
         assert!(
             details
@@ -8352,6 +8772,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreadable_completion_never_replaces_the_streamed_text() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let id = ThreadId::new("damaged");
+        journal
+            .append(&meta("damaged"), &[], &long_turn(&id, 1, 4, "reply"))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE daemon_wire_events SET event_json=json_set(event_json,'$.item.role','invalid') WHERE json_extract(event_json,'$.item.item_id')='reply'").execute(&journal.pool).await.unwrap();
+        assert!(journal.read_wire_since(&id, 0).await.is_err());
+        assert_eq!(
+            compact_all_deltas(&journal, journal.head().await.unwrap(), 1).await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn protected_deltas_survive_while_the_cursor_advances() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        for name in ["held", "working"] {
+            let thread = ThreadId::new(name);
+            journal
+                .append(&meta(name), &[], &long_turn(&thread, 1, 4, "reply"))
+                .await
+                .unwrap();
+        }
+        journal.set_compaction_holds(HashSet::from([ThreadId::new("held")]));
+        let head = journal.head().await.unwrap();
+        assert_eq!(compact_all_deltas(&journal, head, 1).await, 3);
+        assert_eq!(
+            deltas_left(&journal, &ThreadId::new("held"), "turn_1", "reply").await,
+            4
+        );
+        assert_eq!(
+            deltas_left(&journal, &ThreadId::new("working"), "turn_1", "reply").await,
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn discovery_recall_and_links_can_read_while_the_writer_is_held() {
         use crate::thread_recall::{Query, ThreadRecall};
 
@@ -8407,7 +8866,7 @@ mod tests {
             let mut tx = journal.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
             let rows = completed_messages(&mut tx, 0, i64::MAX, 10).await.unwrap();
             assert_eq!(
-                compact_deltas_on(&mut tx, 0, rows, 10)
+                compact_deltas_on(&HashSet::new(), &mut tx, 0, rows, 10)
                     .await
                     .unwrap()
                     .removed,

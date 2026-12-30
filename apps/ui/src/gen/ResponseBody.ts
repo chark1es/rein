@@ -14,6 +14,7 @@ import type { BrowserAgentSettings } from "./BrowserAgentSettings";
 import type { CompactionOwner } from "./CompactionOwner";
 import type { CompactionSettings } from "./CompactionSettings";
 import type { ConnectSignInOutcome } from "./ConnectSignInOutcome";
+import type { DamagedThread } from "./DamagedThread";
 import type { DeviceId } from "./DeviceId";
 import type { DevicesSettingsView } from "./DevicesSettingsView";
 import type { DevicesView } from "./DevicesView";
@@ -401,6 +402,14 @@ continue_after_restart?: boolean,
  */
 thread_search?: boolean, 
 /**
+ * This client may inspect and retry damaged threads.
+ */
+thread_recovery?: boolean, 
+/**
+ * Threads awaiting recovery on this computer.
+ */
+damaged_thread_count?: number, 
+/**
  * Whether this machine is usually on (ADR-115): `true` when the
  * daemon ran 22 hours a day on two of the last three days, `false`
  * when it missed that on two of them (a laptop that sleeps), and
@@ -666,7 +675,31 @@ threads: Array<ThreadSummary>,
  * it holds from a later event instead of the list's copy. An older
  * daemon omits it, and a client then takes the list as it is.
  */
-head_seq?: number, } | { "type": "thread_search", 
+head_seq?: number, 
+/**
+ * Threads awaiting recovery on this computer.
+ */
+damaged_thread_count?: number, } | { "type": "damaged_threads", 
+/**
+ * Threads awaiting recovery.
+ */
+threads: Array<DamagedThread>, } | { "type": "damaged_thread_export", 
+/**
+ * Readable events in transcript order.
+ */
+events: Array<SeqEvent>, 
+/**
+ * Resume after this sequence.
+ */
+next_seq: number, 
+/**
+ * Another page follows.
+ */
+more: boolean, 
+/**
+ * What could not be included.
+ */
+note: string, } | { "type": "thread_search", 
 /**
  * One entry per thread: its pull request, or else its newest matching
  * message.

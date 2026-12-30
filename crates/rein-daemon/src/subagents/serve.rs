@@ -90,7 +90,7 @@ impl PeerSubagents {
         let manager = self.manager.clone();
         let watched: Arc<Mutex<Watched>> = Arc::default();
         let mut views = manager.subscribe();
-        let mut threads = manager.inner.threads.subscribe();
+        let mut threads = manager.inner.threads.subscribe_shared();
         let permits = Arc::new(tokio::sync::Semaphore::new(SESSION_CONCURRENCY));
         // The line this computer asks the parent's over, for as long as this
         // session lasts and has a path (ADR-157).
@@ -850,6 +850,22 @@ impl Inner {
         if self.owned_by(id, origin).await {
             return Ok(());
         }
+        if self
+            .records
+            .lock()
+            .await
+            .quarantined
+            .get(id.as_str())
+            .is_some_and(|owner| {
+                owner
+                    .as_ref()
+                    .is_none_or(|machine| machine == &origin.machine)
+            })
+        {
+            return Err(SubagentError::Conflict(format!(
+                "subagent {id} needs journal repair on this computer"
+            )));
+        }
         // A rolled-back start is still Gone for retry purposes. Only the
         // computer that requested it can see the underlying failure.
         if let Some(start) = start
@@ -1026,6 +1042,17 @@ impl Inner {
         // one is taken from another computer.
         worktree::canonical_id(spawn.subagent_id.as_str()).map_err(SubagentError::Invalid)?;
         let id = spawn.subagent_id.clone();
+        if self
+            .records
+            .lock()
+            .await
+            .quarantined
+            .contains_key(id.as_str())
+        {
+            return Err(SubagentError::Conflict(format!(
+                "subagent {id} already exists here"
+            )));
+        }
         // The record decides, inside the run below, where no other start of
         // this id can be under way; a kept outcome could be stale.
         self.peer_spawns.forget_finished(id.as_str());
@@ -1837,6 +1864,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_peer_must_not_replace_an_unreadable_run() {
+        let data = tempfile::tempdir().unwrap();
+        let (manager, _) = manager_with_projects(data.path(), data.path()).await;
+        let owner = laptop();
+        let id = SubagentId::new("sa_1");
+        manager
+            .inner
+            .records
+            .lock()
+            .await
+            .quarantined
+            .insert(id.as_str().to_owned(), Some(owner.machine.clone()));
+        assert!(matches!(
+            manager.inner.ensure_owned(&owner, &id).await,
+            Err(SubagentError::Conflict(_))
+        ));
+        let other = RemoteOrigin {
+            machine: rein_protocol::HostId::new("host_other"),
+            machine_name: "Other".into(),
+        };
+        assert!(matches!(
+            manager.inner.ensure_owned(&other, &id).await,
+            Err(SubagentError::NotFound(_))
+        ));
+        manager
+            .inner
+            .records
+            .lock()
+            .await
+            .quarantined
+            .insert(id.as_str().to_owned(), None);
+        assert!(matches!(
+            manager.inner.ensure_owned(&owner, &id).await,
+            Err(SubagentError::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn a_peer_only_reaches_the_children_it_started() {
         let data = tempfile::tempdir().expect("data");
         let (manager, _projects) = manager_with_projects(data.path(), data.path()).await;
@@ -2279,14 +2344,17 @@ mod tests {
             jitter_ms: 0,
             ..rein_protocol::AutoResumePolicy::default()
         });
-        // As the daemon starts: the ledger is read before the supervisor
-        // restores its records, and the ticker runs after.
+        // Holds precede ledger resync, cards follow it.
+        let recovery = SubagentManager::read_recovery(&threads, data)
+            .await
+            .unwrap();
         threads.resync_meter_state().await;
-        let manager = SubagentManager::open(
+        let manager = SubagentManager::open_prepared(
             Arc::clone(&threads),
             catalog,
             data.to_path_buf(),
             super::super::SubagentOptions::default(),
+            recovery,
         )
         .await
         .expect("subagents");
@@ -2429,6 +2497,55 @@ mod tests {
         manager.inner.threads.shutdown().await;
         drop(manager);
         nothing_runs_after_a_restart(data.path(), home.path(), &id, &child, reset_at).await;
+    }
+
+    #[tokio::test]
+    async fn a_damaged_supervisor_keeps_its_parked_peer_child_on_hold() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let reset_at = chrono::Utc::now() + chrono::Duration::seconds(3);
+        let (manager, id, child) = parked_peer_child(data.path(), home.path(), reset_at).await;
+        let ledger = sqlx::SqlitePool::connect(data.path().join("meter.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+        let removed = sqlx::query("DELETE FROM meter_schedules WHERE thread_id=?")
+            .bind(child.as_str())
+            .execute(&ledger)
+            .await
+            .unwrap();
+        assert_eq!(removed.rows_affected(), 1);
+        ledger.close().await;
+        manager.inner.threads.shutdown().await;
+        drop(manager);
+        let pool = sqlx::SqlitePool::connect(data.path().join("subagents.db").to_str().unwrap())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE daemon_subagents SET record_json='{' WHERE subagent_id=?")
+            .bind(id.as_str())
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let (claude, sends) = rein_harness::FakeHarness::new().with_send_count();
+        let manager = lasting_host(data.path(), home.path(), claude).await;
+        assert!(matches!(
+            manager.inner.ensure_owned(&laptop(), &id).await,
+            Err(SubagentError::Conflict(_))
+        ));
+        assert!(manager.inner.threads.quarantined(&child));
+        let wait = (reset_at - chrono::Utc::now()).to_std().unwrap_or_default()
+            + Duration::from_millis(800);
+        tokio::time::sleep(wait).await;
+        assert!(
+            manager
+                .inner
+                .threads
+                .protected_snapshot_ids()
+                .contains(&child)
+        );
+        assert!(manager.inner.threads.resume_now(&child).await.is_err());
+        assert_eq!(sends.get(), 0);
+        manager.inner.threads.shutdown().await;
     }
 
     /// GPT P0 r4: the laptop stops its child while a usage limit has it

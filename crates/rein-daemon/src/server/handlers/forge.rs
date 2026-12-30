@@ -843,7 +843,11 @@ pub(super) async fn handle(
             repo,
             number,
         } => {
-            conn.state.pr_links.unwatch(&thread_id, &repo, number).await;
+            conn.state
+                .pr_links
+                .unwatch(&thread_id, &repo, number)
+                .await
+                .map_err(crate::pr_links::PrLinkError::into_proto)?;
             Ok(ResponseBody::Ack)
         }
         ClientRequest::ForgeUpdateIssue {

@@ -78,8 +78,9 @@ pub trait AgentHost: Send + Sync {
         Ok(AgentWork::new(continues, step.mode, step.follow))
     }
     /// Whether the work was started: its thread exists, or its message
-    /// reached the thread it continues.
-    async fn exists(&self, work: &AgentWork) -> bool;
+    /// reached the thread it continues. An error leaves the checkpoint and
+    /// any pending stop in place until the work can be read again.
+    async fn exists(&self, work: &AgentWork) -> Result<bool, String>;
     /// Starts the work with the step's prompt: creates the thread, or sends
     /// the prompt to the one it continues.
     async fn start(&self, work: &AgentWork, step: &AgentStep, prompt: String)
@@ -226,14 +227,14 @@ struct Seen {
 /// With `follow`, a turn that a watched pull request or finished background
 /// work started later is the step's too, whatever ran in between.
 fn lineage(events: &[Event], opener: Option<&str>, follow: Option<Follow>) -> Option<Lineage> {
-    let mut started: Vec<&TurnId> = Vec::new();
+    let mut started: Vec<TurnId> = Vec::new();
     let mut seen: HashSet<&TurnId> = HashSet::new();
-    let mut openers: HashMap<&TurnId, &str> = HashMap::new();
+    let mut openers: HashMap<TurnId, &str> = HashMap::new();
     for event in events {
         match event {
             Event::TurnStarted { turn_id, .. } => {
                 if seen.insert(turn_id) {
-                    started.push(turn_id);
+                    started.push(turn_id.clone());
                 }
             }
             Event::ItemCompleted {
@@ -246,12 +247,12 @@ fn lineage(events: &[Event], opener: Option<&str>, follow: Option<Follow>) -> Op
                     },
                 ..
             } => {
-                openers.entry(turn_id).or_insert(item_id.as_str());
+                openers.entry(turn_id.clone()).or_insert(item_id.as_str());
             }
             _ => {}
         }
     }
-    let mut tail = match opener {
+    let tail = match opener {
         None => 0,
         // Usually the message that opened its turn. One the person sent into
         // a running turn instead is answered by that turn.
@@ -264,9 +265,37 @@ fn lineage(events: &[Event], opener: Option<&str>, follow: Option<Follow>) -> Op
                 } if item_id == opener => Some(turn_id),
                 _ => None,
             })?;
-            started.iter().position(|started| *started == turn)?
+            started.iter().position(|started| started == turn)?
         }
     };
+    let (tail, wakes) = continuations(&started, &openers, tail, follow);
+    let turn = (*started.get(tail)?).clone();
+    let ended = events.iter().find_map(|event| match event {
+        Event::TurnCompleted {
+            turn_id, status, ..
+        } if *turn_id == turn => Some((
+            *status,
+            match status {
+                TurnStatus::Failed => error_of(events, &turn),
+                _ => reply_of(events, &turn),
+            },
+        )),
+        _ => None,
+    });
+    Some(Lineage {
+        latest: tail + 1 == started.len(),
+        tail: turn,
+        ended,
+        wakes,
+    })
+}
+
+fn continuations(
+    started: &[TurnId],
+    openers: &HashMap<TurnId, &str>,
+    mut tail: usize,
+    follow: Option<Follow>,
+) -> (usize, usize) {
     let mut wakes = 0;
     for (index, turn) in started.iter().enumerate().skip(tail + 1) {
         let kind = match openers.get(turn) {
@@ -288,31 +317,122 @@ fn lineage(events: &[Event], opener: Option<&str>, follow: Option<Follow>) -> Op
         let Some(opener) = openers.get(turn) else {
             continue;
         };
-        let restarted = *opener == restart_continue_item_id(started[tail]);
+        let restarted = *opener == restart_continue_item_id(&started[tail]);
         let resumed = index == tail + 1 && *opener == resume_item_id(turn);
         if restarted || resumed {
             tail = index;
         }
     }
-    let turn = (*started.get(tail)?).clone();
-    let ended = events.iter().find_map(|event| match event {
-        Event::TurnCompleted {
-            turn_id, status, ..
-        } if *turn_id == turn => Some((
-            *status,
-            match status {
-                TurnStatus::Failed => error_of(events, &turn),
-                _ => reply_of(events, &turn),
-            },
-        )),
-        _ => None,
-    });
-    Some(Lineage {
+    (tail, wakes)
+}
+
+/// The item index answers a queued miss without reading the thread. On a
+/// hit, keep only turn order, the first user item and event locations. Read
+/// the chosen turn's answer from the same SQLite snapshot as those markers.
+async fn stored_lineage(
+    reader: &sqlx::SqlitePool,
+    id: &ThreadId,
+    opener: Option<&str>,
+    follow: Option<Follow>,
+) -> Result<Option<Lineage>, crate::journal::JournalError> {
+    let mut tx = reader.begin().await?;
+    let first = if let Some(opener) = opener {
+        let turn: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(event_json, '$.turn_id')
+               FROM daemon_wire_events INDEXED BY idx_daemon_wire_events_item
+              WHERE json_extract(event_json, '$.type') = 'item_completed'
+                AND json_extract(event_json, '$.item.item_id') = ?
+                AND thread_id = ? AND json_extract(event_json, '$.item.kind') = 'message'
+              ORDER BY seq LIMIT 1",
+        )
+        .bind(opener)
+        .bind(id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(turn) = turn else { return Ok(None) };
+        Some(TurnId::new(turn))
+    } else {
+        None
+    };
+    type Marker = (i64, String, Option<String>, Option<String>, Option<String>);
+    let markers: Vec<Marker> = sqlx::query_as(
+        "SELECT seq, json_extract(event_json, '$.type'), json_extract(event_json, '$.turn_id'),
+                json_extract(event_json, '$.item.role'), json_extract(event_json, '$.item.item_id')
+           FROM daemon_wire_events INDEXED BY idx_daemon_wire_events_thread_seq
+          WHERE thread_id = ?
+            AND (json_extract(event_json, '$.type') IN ('turn_started','turn_completed','error')
+              OR (json_extract(event_json, '$.type') = 'item_completed'
+                  AND json_extract(event_json, '$.item.kind') = 'message'))
+          ORDER BY seq",
+    )
+    .bind(id.as_str())
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut started = Vec::new();
+    let mut seen = HashSet::new();
+    let mut openers = HashMap::new();
+    for (_, kind, turn, role, item) in &markers {
+        let Some(turn) = turn else { continue };
+        if kind == "turn_started" && seen.insert(turn) {
+            started.push(TurnId::new(turn.clone()));
+        } else if role.as_deref() == Some("user")
+            && let Some(item) = item
+        {
+            openers
+                .entry(TurnId::new(turn.clone()))
+                .or_insert(item.as_str());
+        }
+    }
+    let Some(index) = started
+        .iter()
+        .position(|turn| first.as_ref().is_none_or(|first| first == turn))
+    else {
+        return Ok(None);
+    };
+    let (tail, wakes) = continuations(&started, &openers, index, follow);
+    let turn = &started[tail];
+    let mut locations = Vec::new();
+    let mut running = false;
+    let mut ended = false;
+    for (seq, kind, of, role, _) in &markers {
+        if of.as_deref() == Some(turn.as_str()) {
+            if kind == "turn_started" {
+                running = true;
+            }
+            if kind == "turn_completed" {
+                ended = true;
+            }
+            if kind != "item_completed" || role.as_deref() == Some("assistant") {
+                locations.push(*seq);
+            }
+        } else if kind == "error" && running && !ended {
+            locations.push(*seq);
+        }
+    }
+    let mut result = Lineage {
+        tail: turn.clone(),
         latest: tail + 1 == started.len(),
-        tail: turn,
-        ended,
         wakes,
-    })
+        ended: None,
+    };
+    if !ended {
+        return Ok(Some(result));
+    }
+    let bodies: Vec<String> = sqlx::query_scalar(
+        "SELECT event_json FROM daemon_wire_events
+          WHERE thread_id = ? AND seq IN (SELECT value FROM json_each(?)) ORDER BY seq",
+    )
+    .bind(id.as_str())
+    .bind(serde_json::to_string(&locations)?)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let events = bodies
+        .iter()
+        .map(|json| serde_json::from_str(json))
+        .collect::<Result<Vec<Event>, _>>()?;
+    result.ended = lineage(&events, None, None).and_then(|result| result.ended);
+    Ok(Some(result))
 }
 
 impl ManagerAgentHost {
@@ -390,17 +510,26 @@ impl ManagerAgentHost {
 
     async fn lineage(&self, work: &AgentWork) -> Result<Option<Lineage>, String> {
         let thread_id = &work.thread_id;
-        let snapshot = self
+        let journal = self
             .manager
-            .get_thread(thread_id, 0)
+            .turn_journal(thread_id)
             .await
             .map_err(|error| format!("The agent's thread could not be read: {error}"))?;
-        let events: Vec<Event> = snapshot
-            .events
+        let opener = work.message_id().map(|id| client_item_id(&id));
+        if let Some(reader) = journal.recovery_reader() {
+            match stored_lineage(reader, thread_id, opener.as_deref(), work.following()).await {
+                Ok(result) => return Ok(result),
+                Err(error) if error.is_damaged_row() => {}
+                Err(error) => return Err(format!("The agent's thread could not be read: {error}")),
+            }
+        }
+        let events: Vec<Event> = journal
+            .read_wire_since(thread_id, 0)
+            .await
+            .map_err(|error| format!("The agent's thread could not be read: {error}"))?
             .into_iter()
             .map(|event| event.event)
             .collect();
-        let opener = work.message_id().map(|id| client_item_id(&id));
         Ok(lineage(&events, opener.as_deref(), work.following()))
     }
 
@@ -586,17 +715,24 @@ impl AgentHost for ManagerAgentHost {
         Ok(work)
     }
 
-    async fn exists(&self, work: &AgentWork) -> bool {
+    async fn exists(&self, work: &AgentWork) -> Result<bool, String> {
         if work.computer.is_some() {
-            return self.remote.exists(work).await;
+            return Ok(self.remote.exists(work).await);
+        }
+        if self.manager.quarantined(&work.thread_id) {
+            return Err(format!("Thread {} needs repair", work.thread_id));
         }
         match work.first_message_id() {
             Some(message_id) if work.continues => self
                 .manager
                 .workflow_message(&work.thread_id, &message_id)
                 .await
-                .is_ok_and(|at| at != WorkflowMessage::Unsent),
-            _ => self.manager.thread_meta(&work.thread_id).await.is_some(),
+                .map(|at| at != WorkflowMessage::Unsent)
+                .or_else(|error| match error {
+                    crate::threads::ManagerError::NotFound(_) => Ok(false),
+                    _ => Err(error.to_string()),
+                }),
+            _ => Ok(self.manager.thread_meta(&work.thread_id).await.is_some()),
         }
     }
 
@@ -816,7 +952,7 @@ impl ManagerAgentHost {
         patience: Duration,
     ) -> Option<bool> {
         let thread_id = &work.thread_id;
-        let mut events = self.manager.subscribe();
+        let mut events = self.manager.subscribe_turn_ends();
         let deadline = tokio::time::Instant::now() + patience;
         let mut seen = Seen::default();
         loop {
@@ -860,15 +996,11 @@ impl ManagerAgentHost {
             loop {
                 tokio::select! {
                     event = events.recv() => match event {
-                        Ok(wire) => {
-                            if matches!(
-                                &wire.event,
-                                Event::TurnCompleted { thread_id: ended, .. } if ended == thread_id
-                            ) {
-                                seen.stale = true;
-                                break;
-                            }
+                        Ok(ended) if &ended == thread_id => {
+                            seen.stale = true;
+                            break;
                         }
+                        Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             seen.stale = true;
                             break;
@@ -895,7 +1027,7 @@ impl ManagerAgentHost {
         timeout: Duration,
     ) -> AgentEnd {
         let thread_id = &work.thread_id;
-        let mut events = self.manager.subscribe();
+        let mut events = self.manager.subscribe_turn_ends();
         let deadline = tokio::time::Instant::now() + timeout;
         let mut interrupted_since: Option<Instant> = None;
         // The turn after which the thread has been idle, and since when.
@@ -968,15 +1100,11 @@ impl ManagerAgentHost {
             loop {
                 tokio::select! {
                     event = events.recv() => match event {
-                        Ok(wire) => {
-                            if matches!(
-                                &wire.event,
-                                Event::TurnCompleted { thread_id: ended, .. } if ended == thread_id
-                            ) {
-                                seen.stale = true;
-                                break;
-                            }
+                        Ok(ended) if &ended == thread_id => {
+                            seen.stale = true;
+                            break;
                         }
+                        Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             seen.stale = true;
                             break;
@@ -1070,6 +1198,38 @@ mod tests {
 
     fn log(parts: Vec<Vec<Event>>) -> Vec<Event> {
         parts.into_iter().flatten().collect()
+    }
+
+    #[tokio::test]
+    async fn stored_lineage_agrees_with_full_replay_after_a_resume_and_a_later_turn() {
+        use crate::journal::{Journal, SqliteJournal};
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let id = ThreadId::new("th_step");
+        let events = log(vec![
+            typed("earlier").to_vec(),
+            vec![
+                said("earlier", "old"),
+                ended("earlier", TurnStatus::Completed),
+            ],
+            opened("mine", "step".into()).to_vec(),
+            vec![ended("mine", TurnStatus::Interrupted)],
+            opened("resume", resume_item_id(&turn("resume"))).to_vec(),
+            vec![
+                said("resume", "done"),
+                ended("resume", TurnStatus::Completed),
+            ],
+            typed("other").to_vec(),
+            vec![error("failed"), ended("other", TurnStatus::Failed)],
+        ]);
+        journal.append_wire(&id, &events).await.unwrap();
+        for opener in [None, Some("step"), Some("missing"), Some("item_user_other")] {
+            assert_eq!(
+                stored_lineage(journal.recovery_reader().unwrap(), &id, opener, None)
+                    .await
+                    .unwrap(),
+                super::lineage(&events, opener, None)
+            );
+        }
     }
 
     #[test]

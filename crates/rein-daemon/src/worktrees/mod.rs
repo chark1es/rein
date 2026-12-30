@@ -429,7 +429,9 @@ pub(crate) async fn tell_older_threads(threads: &ThreadManager, data_dir: &Path)
 /// to be, is then the workspace of a thread that is known here. That thread keeps
 /// it: the sweep drops the record without touching the worktree.
 pub(crate) async fn sweep_unfinished_creates(threads: &ThreadManager, data_dir: &Path) {
-    let in_use = threads.workspace_paths().await;
+    let Some(in_use) = threads.protected_workspaces().await else {
+        return;
+    };
     let data_dir = data_dir.to_path_buf();
     let swept = tokio::task::spawn_blocking(move || {
         crate::worktrees::create::sweep_pending(&data_dir, &in_use)
@@ -1331,6 +1333,13 @@ impl Inner {
         }
         // Any thread working in the entry, listed or not, compared exactly as
         // the selection compares (the listed path; its normalised form too).
+        if self
+            .threads
+            .recovery_holds_folder(Path::new(&entry.path))
+            .await
+        {
+            return Some(LiveUse::ThreadWorkspace);
+        }
         let mut workspace_thread = false;
         let threads = self.threads.list_threads(&thread_filter()).await;
         let listed = PathBuf::from(&entry.path);
@@ -1683,6 +1692,33 @@ fn is_real_dir(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
 }
 
+/// A missing ancestor, an empty mount point or a failed directory read
+/// cannot tell us that someone deleted a repository. Forget only the
+/// tracking row when its parent still lists other entries but no such name.
+fn repository_removed(repo: &Path) -> bool {
+    if !repo
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+    let (Some(parent), Some(name)) = (repo.parent(), repo.file_name()) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    let mut populated = false;
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        if entry.file_name() == name {
+            return false;
+        }
+        populated = true;
+    }
+    populated
+}
+
 /// [`compute_listing`] without the thread workspaces.
 #[cfg(test)]
 pub(crate) fn compute(input: &ListInput, with_dirty: bool) -> (Vec<TrackedWorktree>, Vec<String>) {
@@ -1904,12 +1940,11 @@ pub(crate) fn compute_listing(
         // replaced the checkout, say) into some other path.
         let path = PathBuf::from(&stored.path);
         // A row of a subagent's worktree is derived live, unless the subagent
-        // never started, and a row whose repository itself is gone can never be
-        // cleared through git: forget both (the store only; nothing on disk is
-        // touched).
+        // never started. An inaccessible repository may be an unmounted
+        // volume. A missing name in a readable parent is stronger evidence.
         let derived = path.starts_with(&input.subagents_root)
             && (stored.origin != WorktreeOrigin::Subagent || index.contains_key(&path));
-        if derived || !Path::new(&stored.repo).is_dir() {
+        if derived || repository_removed(Path::new(&stored.repo)) {
             gone.push(stored.path.clone());
             continue;
         }

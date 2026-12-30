@@ -97,3 +97,24 @@ arrives, as a message at the end of the conversation.
   includes subagents that a subagent started.
 - Up to 64 subagents of each kind travel, newest first, in at most 256 KiB. Long
   reports are shortened, and the oldest records are left out if they still don’t fit.
+
+## If rein cannot recover a thread
+
+If the daemon cannot read a thread’s move, pending messages or lifecycle log on startup,
+it leaves that thread offline and records its ID in the daemon log. Other threads can open.
+A move waiting for confirmation stays pending. Keep the journal on both computers for
+recovery. After repair, restart rein to try reading the thread again.
+
+An offline thread is absent from the thread list. Retrying its original start reports that
+the saved thread exists and needs repair. Workflows keep the step and any pending stop.
+A parent waits while a child owes work. Moving a conversation requires every descendant
+to be readable. Cleanup keeps the offline thread’s folders and file checkpoints.
+
+An app with full access can list affected conversations and export readable transcript
+events. The export explains what was left out. Trying again after repair makes a validated
+conversation readable without sending anything. Restart rein to resume normal use.
+
+Before attempting recovery,
+stop rein and keep a copy of the entire data directory on each computer involved. A backup
+from before the move can lack the record that prevents both computers from sending. Keep
+the originals until the destination receipt and the source move record have been checked.

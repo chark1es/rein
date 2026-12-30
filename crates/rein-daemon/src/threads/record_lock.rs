@@ -127,6 +127,7 @@ impl Drop for GateClosed {
 
 /// One thread's record behind its lock.
 pub(super) struct ThreadCell {
+    pub(super) membership: super::groups::Membership,
     record: Arc<Mutex<ThreadRecord>>,
     /// Those who want to write, in the order they came. It is held while
     /// waiting at the gate, so a thread's writes stay in order across it.
@@ -136,6 +137,7 @@ pub(super) struct ThreadCell {
 
 /// The record, held by someone who may change it.
 pub(super) struct RecordGuard<'a> {
+    pub(super) membership: &'a super::groups::Membership,
     // Dropped in this order: the lock goes before the pass through the gate.
     record: MutexGuard<'a, ThreadRecord>,
     _permit: WritePermit,
@@ -153,6 +155,7 @@ pub(super) struct RecordRead<'a>(MutexGuard<'a, ThreadRecord>);
 impl ThreadCell {
     pub(super) fn handle(record: ThreadRecord, gate: &Arc<WriteGate>) -> ThreadHandle {
         Arc::new(Self {
+            membership: super::groups::Membership::new(&record.meta),
             record: Arc::new(Mutex::new(record)),
             line: Mutex::new(()),
             gate: Arc::clone(gate),
@@ -165,6 +168,7 @@ impl ThreadCell {
         let _line = self.line.lock().await;
         let permit = self.gate.enter().await;
         RecordGuard {
+            membership: &self.membership,
             record: self.record.lock().await,
             _permit: permit,
         }

@@ -236,6 +236,45 @@ fn ids(answer: &Value, key: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn a_filtered_match_supplies_no_search_cursor() {
+    let setup = Setup::idle().await;
+    let newer = setup
+        .provider
+        .manager
+        .create_thread(new_thread(&setup.host, &setup.folder, "hiddenneedle"))
+        .await
+        .unwrap();
+    setup.settle(&newer.thread_id).await;
+    let result = setup
+        .ok(
+            "threads_search",
+            json!({"title":"login","query":"hiddenneedle","limit":1}),
+        )
+        .await;
+    assert!(ids(&result, "threads").is_empty());
+    assert!(result.get("next").is_none(), "{result}");
+    setup.stop().await;
+}
+
+#[tokio::test]
+async fn a_list_continues_after_a_row_that_left_the_list() {
+    let setup = Setup::idle().await;
+    let first = setup.ok("threads_list", json!({"limit":1})).await;
+    let removed = ThreadId::new(first["threads"][0]["thread_id"].as_str().unwrap());
+    setup
+        .provider
+        .manager
+        .archive_thread(&removed)
+        .await
+        .unwrap();
+    let next = setup.ok("threads_list", first["next"].clone()).await;
+    let rest = ids(&next, "threads");
+    assert_eq!(rest.len(), 1);
+    assert_ne!(rest[0], removed.as_str());
+    setup.stop().await;
+}
+
+#[tokio::test]
 async fn threads_are_listed_searched_and_read_across_the_projects() {
     let setup = Setup::idle().await;
     let target = setup.target.as_str().to_owned();
@@ -268,7 +307,10 @@ async fn threads_are_listed_searched_and_read_across_the_projects() {
 
     let page = setup.ok("threads_list", json!({"limit": 1})).await;
     assert_eq!(ids(&page, "threads").len(), 1);
-    assert_eq!(page["next"]["offset"], 1);
+    assert_eq!(
+        page["next"]["after"]["thread_id"],
+        page["threads"][0]["thread_id"]
+    );
 
     for args in [
         json!({"query": "login form"}),
