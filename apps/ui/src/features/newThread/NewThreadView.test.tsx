@@ -4457,7 +4457,9 @@ describe("NewThreadView drafts", () => {
       fireEvent.keyDown(textarea(), { key: "Enter" });
       await waitFor(() => expect(prepareSubmit).toHaveBeenCalledTimes(1));
 
-      fireEvent.change(textarea(), { target: { value: "second task" } });
+      // Not even the same words, typed again, are the start on its way.
+      fireEvent.change(textarea(), { target: { value: "first task, and" } });
+      fireEvent.change(textarea(), { target: { value: "first task" } });
       act(() =>
         writeReferences(key, [...readReferences(key), chip("thr_second", "Of the second")]),
       );

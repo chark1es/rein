@@ -3990,7 +3990,9 @@ describe("Composer harness commands, references and stash (ADR-119)", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() => expect(mock.prepare.calls).toHaveLength(1));
 
-    typeInto(input, "Second question");
+    // Not even the same words, typed again, are the message on its way.
+    typeInto(input, "First question, and");
+    typeInto(input, "First question");
     const next = chip("thr_second", "Of the second");
     act(() => writeReferences(key, [...readReferences(key), next]));
     await act(async () => release());
@@ -4001,7 +4003,7 @@ describe("Composer harness commands, references and stash (ADR-119)", () => {
     expect(sent).toContain("Of the first");
     expect(sent).not.toContain("Of the second");
     await waitFor(() => expect(readReferences(key)).toEqual([next]));
-    expect(input.value).toBe("Second question");
+    expect(input.value).toBe("First question");
   });
 
   it("leaves the start-in-background chord alone in a thread", async () => {

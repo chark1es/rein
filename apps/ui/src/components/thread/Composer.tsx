@@ -102,6 +102,7 @@ import {
   flushDrafts,
   readThreadDraft,
   readThreadDraftEntry,
+  sameRevision,
   subscribeDraftChanges,
   writeThreadDraft,
 } from "@/lib/drafts";
@@ -1152,7 +1153,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // text, read again once the file check is done (below).
     const refsKey = referencesKey("thread", submittedHost, submittedThread);
     const pressedReferences = readReferences(refsKey);
-    const pressedDraft = readThreadDraft(submittedHost, submittedThread);
+    const pressedRevision = readThreadDraftEntry(submittedHost, submittedThread).revision;
     // This thread's tray: `prepareSubmit` and `discard` are bound to it, so
     // the files sent are the ones captured here, and they leave this tray even
     // if the pane shows another thread by the time the daemon answers.
@@ -1204,7 +1205,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const sentReferences = chipsToSend(
       pressedReferences,
       readReferences(refsKey),
-      readThreadDraft(submittedHost, submittedThread) !== pressedDraft,
+      !sameRevision(
+        readThreadDraftEntry(submittedHost, submittedThread).revision,
+        pressedRevision,
+      ),
     );
     const value = composerMessage(typed, sentReferences);
     if (!value.trim() && submission.attachments.length === 0) return;
