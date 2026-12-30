@@ -23733,8 +23733,10 @@ while a message waits behind the person's work.
 
 ### Decision
 
-Use GitHub's checked test merge when its parents match the PR and it has a
-rollup. Keep the head as the PR identity. Resolve the target again after
+Use GitHub's test merge when it has a rollup, its ID matches the PR's
+merge commit and the PR head is a parent. The other parent can differ
+from the recorded base. Otherwise use the head, which remains the PR
+identity. Resolve the target again after
 paging checks, since the first rollup can appear without a push. Recheck
 the pairing before each suite request. A watch also uses its existing
 Actions read to count unfinished runs without jobs. Drop those temporary
@@ -23771,7 +23773,7 @@ and unwatch release it sooner. ADR-262's one-minute grace still applies.
 ### Consequences
 
 A token without Actions access can miss an advisory pass. An unread test
-merge prevents a confident check result. A laptop may run longer on battery
+merge leaves only head checks available. A laptop may run longer on battery
 during CI. No client protocol changes are required. Older queue rows lack
 watch identity and retain their previous delivery behaviour.
 

@@ -617,7 +617,7 @@ async fn test_merge_server(rollup: Value, conclusion: &str, moves: bool) -> Mock
     Mock::given(method("POST")).and(path("/api/graphql")).respond_with(
         ResponseTemplate::new(200).set_body_json(json!({"data":{"repository":{"pullRequest":{
             "headRefOid":HEAD, "baseRefOid":base,
-            "potentialMergeCommit":{"oid":TEST_MERGE,"parents":{"nodes":[{"oid":base},{"oid":HEAD}]},"statusCheckRollup":rollup}
+            "potentialMergeCommit":{"oid":TEST_MERGE,"parents":{"nodes":[{"oid":PUSHED},{"oid":HEAD}]},"statusCheckRollup":rollup}
         }}}}))).mount(&server).await;
     for (endpoint, body) in [
         (
@@ -660,6 +660,36 @@ async fn github_uses_only_the_checked_test_merge_but_keeps_the_pr_head() {
             .unwrap();
         assert_eq!(checks.head_sha, HEAD);
         assert_eq!((checks.total, checks.failed), (count, failed));
+    }
+}
+
+#[tokio::test]
+async fn an_unusable_test_merge_keeps_the_heads_checks() {
+    for commit in [
+        json!({"oid":TEST_MERGE,"statusCheckRollup":{"state":"SUCCESS"},
+               "parents":{"nodes":[{"oid":PUSHED}]}}),
+        json!({"oid":PUSHED,"statusCheckRollup":{"state":"SUCCESS"},
+               "parents":{"nodes":[{"oid":HEAD}]}}),
+        json!({"oid":TEST_MERGE,"statusCheckRollup":null}),
+    ] {
+        let server = test_merge_server(Value::Null, "success", false).await;
+        Mock::given(method("POST"))
+            .and(path("/api/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"data":{"repository":{"pullRequest":{
+                    "headRefOid":HEAD, "potentialMergeCommit":commit
+                }}}}),
+            ))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let client = GitHubClient::new(&server.uri(), "token", 120).unwrap();
+        let (checks, target) = client
+            .checked_commit(&repo(ForgeKind::GitHub, &server.uri()), 42)
+            .await
+            .unwrap();
+        assert_eq!(target, HEAD);
+        assert_eq!(checks.failed, 2);
     }
 }
 
@@ -723,7 +753,7 @@ async fn a_merge_rollup_appearing_while_paging_invalidates_the_head_result() {
     Mock::given(method("POST")).and(path("/api/graphql")).respond_with(
         ResponseTemplate::new(200).set_body_json(json!({"data":{"repository":{"pullRequest":{
             "headRefOid":HEAD, "baseRefOid":base,
-            "potentialMergeCommit":{"oid":TEST_MERGE,"parents":{"nodes":[{"oid":base},{"oid":HEAD}]},"statusCheckRollup":null}
+            "potentialMergeCommit":{"oid":TEST_MERGE,"parents":{"nodes":[{"oid":PUSHED},{"oid":HEAD}]},"statusCheckRollup":null}
         }}}}))).with_priority(1).up_to_n_times(1).mount(&server).await;
     let client = GitHubClient::new(&server.uri(), "token", 120).unwrap();
     let read = client

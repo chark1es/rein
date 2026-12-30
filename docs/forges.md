@@ -728,10 +728,11 @@ requests with open and unlink, and names each issue by its scope
 ## Checks, logs, re-run and commits
 
 On open GitHub PRs, rein checks whether GitHub has a status rollup on
-the proposed merge. It compares the merge's parents with the base and head
-first. When there is a rollup, both check runs and commit statuses come from
-that merge. Without one they come from the head. Closed PRs use the head.
-A partial answer or a changed pairing interrupts the read. The app still
+the proposed merge. When the merge ID matches the PR and one parent is
+its head, rein reads both check runs and commit statuses from that merge.
+The other parent can be a newer base tip or the proposed merge of a PR
+lower in the stack. Without a usable rollup, or on a closed PR, rein reads
+the head. A partial list of checks interrupts the read. The app still
 identifies the PR by its actual head. Before each re-run rein verifies that the
 head, base and commit running CI still match the ones used to find the suite.
 

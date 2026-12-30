@@ -1086,36 +1086,37 @@ query($owner: String!, $repo: String!, $number: Int!) {
         let body = json!({"query": query, "variables": {
             "owner": repo.owner, "repo": repo.repo, "number": number
         }});
-        let result = self.http.post_json(&self.graphql, &body).await?;
+        let result = match self.http.post_json(&self.graphql, &body).await {
+            Ok(value) => value,
+            Err(error @ ForgeError::RateLimited { .. }) => return Err(error),
+            Err(_) => return Ok(head.to_owned()),
+        };
         if let Some(error) = graphql_rate_limit(&result) {
             return Err(error);
         }
-        let incomplete = || ForgeError::Parse("incomplete GitHub test merge checks".into());
-        if result["errors"].as_array().is_some_and(|e| !e.is_empty()) {
-            return Err(incomplete());
-        }
         let pull = &result["data"]["repository"]["pullRequest"];
-        let base = pr["base"]["sha"].as_str().ok_or_else(incomplete)?;
-        if pull["headRefOid"] != head || pull["baseRefOid"] != base {
+        if pull["headRefOid"].as_str().is_some_and(|oid| oid != head) {
             return Err(ForgeError::Conflict(
-                "the PR moved while resolving its test merge".into(),
+                "the PR head moved while resolving its test merge".into(),
             ));
         }
-        let commit = pull.get("potentialMergeCommit").ok_or_else(incomplete)?;
-        if commit.is_null() {
+        let commit = &pull["potentialMergeCommit"];
+        if !commit["statusCheckRollup"]["state"].is_string()
+            || result["errors"].as_array().is_some_and(|e| !e.is_empty())
+        {
             return Ok(head.to_owned());
         }
-        let parents = &commit["parents"]["nodes"];
-        if commit["oid"] != merge || parents[0]["oid"] != base || parents[1]["oid"] != head {
-            return Err(ForgeError::Conflict(
-                "the test merge is for another head or base".into(),
-            ));
+        // The other parent can be a newer base tip or the test merge
+        // below this PR in a stack. Only the PR head has to be a parent.
+        if commit["oid"] == merge
+            && commit["parents"]["nodes"]
+                .as_array()
+                .is_some_and(|parents| parents.iter().any(|parent| parent["oid"] == head))
+            && let Ok(sha) = full_sha(merge)
+        {
+            return Ok(sha);
         }
-        match commit.get("statusCheckRollup") {
-            Some(Value::Null) => Ok(head.to_owned()),
-            Some(rollup) if rollup["state"].is_string() => full_sha(merge),
-            _ => Err(incomplete()),
-        }
+        Ok(head.to_owned())
     }
 
     async fn verify_check_target(
