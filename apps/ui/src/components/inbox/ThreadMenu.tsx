@@ -58,7 +58,7 @@ import { openGroupAssign } from "@/features/threads/groupDialogs";
 import { setThreadsGroup, useGroupsFor } from "@/features/threads/groups";
 import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import { useThreadSettings } from "@/features/threads/settings";
-import { RunSetupItem } from "@/features/worktrees/RunSetup";
+import { RunSetupItem } from "@/features/worktrees/RunSetupItem";
 import type { ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";

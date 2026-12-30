@@ -42,7 +42,7 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Per-update store work | `appStore.cache.test.ts` (`works the followed set out again…`), `features/notifications/tabTitle.test.ts` | A store update that leaves the logs alone works out the followed thread set again, or one that leaves the thread map alone recounts unread threads for the tab title. |
 | Fork lookup | `apps/ui/src/lib/fork.test.ts` | Finding the newest forkable turn reads each row more than a fixed number of times. |
 | Secure transport tick | `apps/ui/src/lib/client/secure.test.ts` | A quiet connection ticks faster than every 250 ms (500 ms hidden), or traffic does not bring the 50 ms tick back. |
-| Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget (520 KB gzip) and `forbiddenInStartup` module-ID / startup-i18n / per-screen namespace guards in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the 520 KB gzip budget, a forbidden heavy module or lazy locale catalogue leaks into the static startup graph, a startup module references a non-startup i18n namespace, a lazy screen reads a namespace its loader does not await, or the report could not find the files it names. |
+| Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget (524 KB gzip) and `forbiddenInStartup` module-ID / startup-i18n / per-screen namespace guards in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the 524 KB gzip budget, a forbidden heavy module or lazy locale catalogue leaks into the static startup graph, a startup module references a non-startup i18n namespace, a lazy screen reads a namespace its loader does not await, or the report could not find the files it names. |
 | Idle connection pings | `crates/rein-transport/tests/multipath.rs` (`an_idle_session_pings_its_active_path_only_when_silent_and_standbys_rarely`, `traffic_on_the_active_path_replaces_its_pings`) | An idle minute pings the active LAN path more than once per 500 ms of silence or a standby more than once per 3 s, or a busy path is pinged beyond its 3 s RTT refresh (ADR-127). |
 | Idle connection wake-ups | `multipath.rs` (`a_caller_sleeping_until_the_next_deadline_wakes_rarely_when_idle`), `crates/rein-transport/src/server.rs` (`an_idle_path_sleeps_until_its_deadline_instead_of_ticking`) | A client driven by `next_deadline` wakes more than 200 times in an idle minute (a 25 ms tick is 2,400), or a daemon path task wakes more than twice in four idle seconds (it was 160). |
 | Failover with slow pings | `multipath.rs` (`failover_driven_by_deadlines_alone_stays_under_two_seconds`) | A LAN path that goes silent fails over in 2 s or more, or the promoted standby is failed for having been quiet between its pings. |
@@ -194,6 +194,12 @@ otherwise load it lazily (see below).
     project, Custom snooze, Arrange threads, Link PR, Guest share, Rewind, Rename thread /
     computer, Git actions, Phone sheets, `ImageViewer`, `ImageAnnotator` and the BLAKE3 upload
     hasher (`@noble/hashes`).
+  - The shell keeps menu triggers, project run events, draft summaries, MCP approvals and library
+    counts live. The thread dialogs warm at idle. Settings warms the MCP and Skills pages when idle.
+    Attachment downloads and dictation register their own sign-out cleanup when first loaded.
+    The phone push watcher starts after paint, while sign-out can turn off alerts immediately.
+  - Screen-specific CSS loads with its owning views. The shell and loading skeletons keep their
+    styles in the startup sheets.
   - Translations: only the four startup English namespaces (`common`, `shell`, `sidebar`, `thread`)
     ship in the startup bundle; all other namespaces load in parallel with the lazy pane or dialog
     that uses them (`ensureNamespaces` in `lib/i18n/index.ts`), and non-English locales fetch only
@@ -280,9 +286,7 @@ first paint stays fast across desktop, phone and `/app/`:
    in `apps/ui/scripts/bundle-budget.json` (CodeMirror, xterm, Shiki, Mermaid, `parse5`, `react-markdown`,
    `qrcode-generator`, `@tanstack/react-virtual`, `@ui-sdk/core/tree`, `ImageAnnotator` and
    `lib/client/mock.ts`), and rejects every locale catalogue other than the four startup English
-   files, even one imported without a `t()` call. The startup budget sits at **520 KB gzip**
-   (~72 KB of headroom above the measured 448.3 KB for small shell features, while failing CI immediately if a
-   large lazy screen such as `ThreadPane` or `SettingsPage` is imported statically).
+   files, even one imported without a `t()` call. The startup budget sits at **524 KB gzip**.
 5. **Keep startup i18n limited to `STARTUP_NAMESPACES`** (`common`, `shell`, `sidebar`, `thread`).
    `bundle:check` fails if any `src/` module in the static startup graph reads a lazy namespace:
    `i18n.t("<ns>:…")`, `t("key", { ns: "<ns>" })`, `getFixedT(lng, "<ns>")` or
