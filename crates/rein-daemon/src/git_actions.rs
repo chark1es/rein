@@ -3658,6 +3658,7 @@ fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), Git
     let remote = push_remote(workspace, &branch)?;
     validate_remote(&remote)?;
     let destination = RemotePin::read(workspace, &remote)?;
+    destination.confirm(expect)?;
     let unchanged = || {
         if revert_in_progress(workspace) {
             return Err(GitActionError::Conflict(
@@ -3673,6 +3674,7 @@ fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), Git
         destination.verify(workspace, &remote)?;
         ensure_commit_target(workspace, &target, &budget, "pull")
     };
+    unchanged()?;
     fetch_branches(workspace, &remote, &[&branch]).map_err(|error| {
         let error = rein_forge::redact(&redact_url_credentials(&error));
         let detail = tail(&error);
