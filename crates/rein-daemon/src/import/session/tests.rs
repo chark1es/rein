@@ -815,6 +815,51 @@ fn a_file_name_carries_the_whole_session_id() {
 }
 
 #[tokio::test]
+async fn an_equal_time_rewind_wins_in_the_picker_and_both_import_paths() {
+    for batch in [false, true] {
+        let fixture = Fixture::new().await;
+        let original = fixture.codex(Some("T"), "Discarded", 10);
+        let rewind = original.with_file_name("rollout-2026-11-20T10-00-00-T_R.jsonl");
+        let body = std::fs::read_to_string(&original).unwrap();
+        let prefix = body.find('\n').unwrap() + 1;
+        write(
+            &rewind,
+            &[
+                serde_json::json!({"type":"session_meta","payload":{
+                    "id":"T","cwd":fixture.workspace,
+                    "history_base":{"thread_id":"T","end_byte_offset":prefix}
+                }}),
+                serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Rewound"}}),
+            ],
+            10,
+        );
+        let time = std::fs::metadata(&original).unwrap().modified().unwrap();
+        File::options()
+            .write(true)
+            .open(&rewind)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        let page = fixture.page(0, 10).await;
+        assert_eq!(ids(&page), ["T"]);
+        assert_eq!(page.sessions[0].title.as_deref(), Some("Rewound"));
+        if batch {
+            fixture.import_project().await;
+        }
+        let imported = fixture.import(Some("T")).await;
+        assert_eq!(imported.created, !batch);
+        let meta = fixture
+            .manager
+            .thread_meta(&imported.thread_id)
+            .await
+            .unwrap();
+        assert_eq!(meta.title, "Rewound");
+        assert_eq!(fixture.threads().await, 1);
+        fixture.manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn importing_by_id_uses_the_rewind_shown_in_the_picker() {
     for compressed in [false, true] {
         let fixture = Fixture::new().await;

@@ -71,6 +71,20 @@ struct Candidate {
     mtime: DateTime<Utc>,
 }
 
+impl Candidate {
+    /// Codex appends a rollout id to a rewind. Coarse filesystem times
+    /// can put it in the same tick as its original. Within that tick prefer
+    /// rewinds, then the latest timestamp and rollout id in their names.
+    fn rewind_name(&self) -> Option<&str> {
+        if self.source != ImportSource::Codex {
+            return None;
+        }
+        let name = codex::rollout_stem(self.path.file_name()?.to_str()?)?;
+        let (base, rollout) = name.rsplit_once('_')?;
+        (!base.is_empty() && !rollout.is_empty()).then_some(name)
+    }
+}
+
 /// Oldest attempt first. An unchanged failure moves to the back on
 /// every retry. Revisions absent from this list take priority.
 #[derive(Clone, Default)]
@@ -1613,6 +1627,7 @@ fn discover_all(
         right
             .mtime
             .cmp(&left.mtime)
+            .then_with(|| right.rewind_name().cmp(&left.rewind_name()))
             .then_with(|| left.path.cmp(&right.path))
     });
     candidates
