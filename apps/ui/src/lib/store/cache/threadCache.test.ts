@@ -861,6 +861,16 @@ describe("ThreadCache", () => {
     expect((await cache.loadTarget("paired:key_a"))?.hostKey).toBe("journal:jrn_p");
   });
 
+  it("keeps an older daemon reached by address whose host is named like a machine", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    // It names no journal, only the machine of an account that is not this one.
+    const pass = cache.reach(null, "machine:m_elsewhere");
+    await cache.saveHost(null, snapshot("machine:m_elsewhere"), pass);
+    await cache.keepMachines(new Set(["m_mine"]));
+    expect(await cache.loadHost("machine:m_elsewhere")).not.toBeNull();
+    expect(await cache.saveHost(null, snapshot("machine:m_elsewhere"), pass)).toBe(true);
+  });
+
   it("keeps a host another target still points at when its machine leaves", async () => {
     const cache = new ThreadCache(memoryBackend());
     await cache.saveHost("machine:m_1", snapshot("journal:jrn_a", { machineId: "m_1" }));

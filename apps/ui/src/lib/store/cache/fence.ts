@@ -113,11 +113,6 @@ export class Fence {
     return [...new Set([name, ...(this.together.get(name) ?? [])])];
   }
 
-  /** The names this tab reached computers by. */
-  known(): string[] {
-    return [...this.scopes.keys()];
-  }
-
   /** Writes all of `rows` or none; false when what they are for was forgotten since. */
   write(rows: readonly StoredRow[], generations: Generations): Promise<boolean> {
     return this.backend.change(this.store, (all) =>

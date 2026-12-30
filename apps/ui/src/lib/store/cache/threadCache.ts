@@ -450,6 +450,8 @@ export class ThreadCache {
   onForgotten: ((names: readonly string[]) => Promise<void>) | null = null;
   /** Everything that is saved goes through it, so no tab writes over a forget. */
   private readonly fence: Fence;
+  /** The targets this tab reached. Not the hosts: an older daemon's is named like a machine. */
+  private readonly targetsReached = new Set<string>();
 
   constructor(
     private readonly backend: CacheBackend,
@@ -480,6 +482,7 @@ export class ThreadCache {
       this.serial(async () => {
         const generations = await this.fence.take(names);
         if (target === null) return generations;
+        this.targetsReached.add(target);
         const pointer = await this.backend.get<TargetRow>("targets", target);
         if (pointer?.hostKey !== hostKey) {
           const row: TargetRow = { key: target, hostKey };
@@ -753,6 +756,7 @@ export class ThreadCache {
       return { names, drop: going.map(({ key }) => ({ store: "targets", key })) };
     });
     if (names.length === 0) return [];
+    for (const name of names) this.targetsReached.delete(name);
     await this.onForgotten?.(names);
     for (const name of names) {
       const row = await this.backend.get<HostRow>("hosts", name);
@@ -778,7 +782,7 @@ export class ThreadCache {
         const leaving = [
           ...pointers.map(({ key }) => key),
           // Reached by this tab and forgotten by another one already.
-          ...this.fence.known(),
+          ...this.targetsReached,
         ].filter(leaves);
         const staying = new Set(
           pointers.filter(({ key }) => !leaves(key)).map(({ hostKey }) => hostKey),
