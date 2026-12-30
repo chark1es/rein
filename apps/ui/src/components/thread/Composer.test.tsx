@@ -4092,6 +4092,23 @@ describe("follow-up behaviour and queued messages", () => {
     expect(stashed()).toEqual(["changed second"]);
   });
 
+  it("opens an edit again that an older build kept for the thread", () => {
+    const text = "changed before the update";
+    queuedEdits.write([HOST, THREAD], { messageId: "qm_two", originalText: "second queued", text });
+    render(showQueued({}, two()));
+    expect(textarea().value).toBe(text);
+    edit("qm_one", "first queued");
+    expect(stashed()).toEqual([text]);
+  });
+
+  it("brings back that edit also when Edit is pressed on its message", () => {
+    const text = "changed before the update";
+    render(showQueued({}, two()));
+    queuedEdits.write([HOST, THREAD], { messageId: "qm_two", originalText: "second queued", text });
+    edit("qm_two", "second queued");
+    expect(textarea().value).toBe(text);
+  });
+
   it("keeps the changed text when Edit is pressed again on the same message", () => {
     render(showQueued({}, two()));
     const input = editNewest("changed second");

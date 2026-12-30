@@ -222,6 +222,8 @@ describe("unsaved edits of queued messages", () => {
   it("are found where an older build kept the one of a thread", () => {
     queuedEdits.write(["h", "old"], edit("one", "kept before"));
     expect(queuedEdits.read(["h", "old", "two"])).toBeNull();
+    expect(queuedEdits.readNow(["h", "old", "two"])).toBeNull();
+    expect(queuedEdits.readNow(["h", "old", "one"])?.text).toBe("kept before");
     expect(queuedEdits.list(["h", "old"])).toEqual([
       { rest: ["one"], value: edit("one", "kept before") },
     ]);

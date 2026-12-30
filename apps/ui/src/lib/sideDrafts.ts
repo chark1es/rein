@@ -428,6 +428,13 @@ function oldPlace([host = "", thread = "", messageId]: readonly string[]): strin
 export const queuedEdits: SideDrafts<QueuedEdit> = {
   ...editStore,
   read: (parts) => editStore.read(parts) ?? editStore.read(oldPlace(parts) ?? parts),
+  readNow(parts) {
+    const own = editStore.readNow(parts);
+    const old = own ? null : oldPlace(parts);
+    const there = old && editStore.readNow(old);
+    // An older window may have opened another message there since.
+    return own ?? (there?.messageId === parts[2] ? there : null);
+  },
   write(parts, value, isSameWords) {
     const old = oldPlace(parts);
     editStore.write(parts, value, isSameWords);
