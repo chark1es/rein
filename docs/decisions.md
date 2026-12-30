@@ -22231,8 +22231,8 @@ early, through one overlay for the whole list.
   fails, what is kept for the retry has the thread and its time too. A daemon that does not read `thread_ids`
   (no `hello.ungroup_members`) is not asked: the thread stays in the group, in sight. An ungroup names the group,
   so a thread that another device moved to another group meanwhile stays there. Taking one thread out goes the
-  same way: it names the group on screen at the press. An older daemon, which has no such request, is first asked
-  which group the thread is in; its row here may be late. A thread that left its group and came back goes by the
+  same way: it names the group on screen at the press. An older daemon can confirm the thread already left.
+  Otherwise the app asks for an update before removing it. A thread that left its group and came back goes by the
   later join.
 
 ### Consequences

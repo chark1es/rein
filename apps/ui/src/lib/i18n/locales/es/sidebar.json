@@ -245,6 +245,7 @@
     "toasts": {
       "joinFailed": "No se pudo añadir el hilo al grupo",
       "leaveFailed": "No se pudo quitar el hilo de su grupo",
+      "leaveUpdate": "Actualiza rein en {{computer}} para quitar un solo hilo de un grupo.",
       "renameFailed": "No se pudo cambiar el nombre del grupo",
       "ungroupFailed": "No se pudieron desagrupar los hilos",
       "noComputer": "No hay ninguna computadora de este grupo en línea para empezar un hilo.",
