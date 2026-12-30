@@ -4835,6 +4835,13 @@ impl Inner {
             .cloned()
     }
 
+    fn hold_unresolved_restore(&self, workspace: &Path) {
+        self.restore_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(workspace.to_path_buf());
+    }
+
     /// Reserves `workspace` until the returned guard drops.
     ///
     /// A restore holds it from before the first file write through the journal
@@ -12493,6 +12500,9 @@ impl ThreadManager {
             // A known trade-off: a turn on an overlapping checkout that starts
             // in the short window before the scan is refused even when the
             // scan then refuses this rewind too.
+            if self.inner.restore_conflict(&workspace).is_some() {
+                return Err(ManagerError::Conflict("An interrupted restore still holds this checkout. Check the restore journal before retrying.".into()));
+            }
             reservation = Some(self.inner.reserve_restore(&workspace));
             self.check_restore_overlap(&workspace).await?;
             let pause = self
@@ -12527,12 +12537,12 @@ impl ThreadManager {
                     ),
                 });
             }
-            let workspace = workspace.clone();
+            let prepare_workspace = workspace.clone();
             let thread = thread_id.clone();
             let turns = removed.clone();
             let prepare_store = Arc::clone(&store);
             let prepared_restore = match tokio::task::spawn_blocking(move || {
-                crate::rewind::prepare_restore(&prepare_store, &workspace, &thread, &turns)
+                crate::rewind::prepare_restore(&prepare_store, &prepare_workspace, &thread, &turns)
             })
             .await
             {
@@ -12547,6 +12557,7 @@ impl ThreadManager {
                     });
                 }
                 Err(error) => {
+                    self.inner.hold_unresolved_restore(&workspace);
                     return Err(ManagerError::Internal(format!(
                         "the file restore did not finish: {error}"
                     )));
@@ -12576,6 +12587,7 @@ impl ThreadManager {
             {
                 Ok(result) => result,
                 Err(error) => {
+                    self.inner.hold_unresolved_restore(&workspace);
                     return Err(ManagerError::Internal(format!(
                         "the file restore did not finish: {error}"
                     )));
@@ -12584,11 +12596,13 @@ impl ThreadManager {
             let outcome = match applied {
                 Ok(outcome) => outcome,
                 Err(message) => {
+                    if prepared_restore.unresolved() {
+                        self.inner.hold_unresolved_restore(&workspace);
+                    }
                     return Err(ManagerError::Refused {
                         message,
                         hint: Some(
-                            "Check that the worktree is writable and try again; nothing was changed"
-                                .into(),
+                            "Check the restore journal and worktree before retrying.".into(),
                         ),
                     });
                 }
@@ -12682,6 +12696,9 @@ impl ThreadManager {
             if let Some(prepared) = &prepared
                 && let Err(rollback) = crate::rewind::abort_restore(prepared)
             {
+                if let Some(held) = &reservation {
+                    self.inner.hold_unresolved_restore(&held.workspace);
+                }
                 tracing::error!(
                     %rollback,
                     "an abandoned rewind could not put its files back; the restore journal is kept for the next startup"
@@ -19078,6 +19095,20 @@ impl ThreadManager {
                         %error,
                         "a restore journal cannot be read; leaving its files and journal alone"
                     );
+                    if let Some(id) = journal.thread_id() {
+                        let workspace = match self.inner.handle(id).await {
+                            Ok(handle) => Some(handle.read().await.meta.workspace_path.clone()),
+                            Err(_) => self
+                                .inner
+                                .quarantined
+                                .get()
+                                .and_then(|rows| rows.get(id))
+                                .and_then(|row| row.workspace.clone()),
+                        };
+                        if let Some(path) = workspace {
+                            self.inner.hold_unresolved_restore(Path::new(&path));
+                        }
+                    }
                     self.notice_restore_left_alone(
                         journal.thread_id().cloned(),
                         format!(
@@ -19088,6 +19119,10 @@ impl ThreadManager {
                     continue;
                 }
             };
+            // Keep the reservation on every failure, including an owner
+            // whose saved thread itself needs repair. Only a proven commit
+            // or a complete rollback releases this checkout.
+            self.inner.hold_unresolved_restore(pending.workspace());
             let thread_id = pending.thread_id().clone();
             // The journal's folder must still be the checkout the thread was
             // created in: the same git dir and common dir. A moved worktree
@@ -19174,10 +19209,11 @@ impl ThreadManager {
                 );
                 self.notice_restore_left_alone(
                     Some(thread_id.clone()),
-                    "an interrupted file restore was left alone and will be retried at the next start"
-                        .into(),
+                    format!("An interrupted file restore still holds this checkout. {error}"),
                 )
                 .await;
+            } else {
+                self.inner.release_restore(pending.workspace());
             }
         }
         Ok(())
@@ -19220,7 +19256,14 @@ impl ThreadManager {
             let threads = self.inner.threads.lock().await;
             threads.values().cloned().collect()
         };
-        let mut paths = Vec::new();
+        let mut paths: Vec<_> = self
+            .inner
+            .restore_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
         for handle in handles {
             let record = handle.read().await;
             if record.active.is_some() && except != Some(&record.meta.thread_id) {
@@ -69243,6 +69286,8 @@ mod tests {
             .recover_pending_restores()
             .await
             .expect("recovery does not abort the daemon");
+        assert!(manager.inner.restore_conflict(workspace.path()).is_some());
+        assert!(manager.inner.restore_conflict(data.path()).is_none());
         assert_eq!(
             crate::rewind::pending_restore_ids(&store),
             vec!["restore_broken".to_owned()],

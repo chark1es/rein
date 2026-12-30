@@ -475,6 +475,10 @@ impl RestoreRecord {
 struct RestoreRecordEntry {
     path: String,
     backup: BackupRecord,
+    /// A legacy journal proves only the original state. Never overwrite
+    /// something else on the assumption that this restore wrote it.
+    #[serde(default)]
+    applied: Option<BackupRecord>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -496,6 +500,10 @@ enum BackupRecord {
 }
 
 impl PreparedRestore {
+    pub(crate) fn unresolved(&self) -> bool {
+        self.record_path.try_exists().unwrap_or(true)
+    }
+
     /// The durable id this restore commits with.
     pub(crate) fn restore_id(&self) -> &str {
         &self.restore_id
@@ -1001,8 +1009,33 @@ fn write_record(
                 })?,
             },
         };
+        let applied = match &ops[index].change {
+            RestoreChange::Remove => BackupRecord::Absent,
+            RestoreChange::Symlink { target } => BackupRecord::Symlink {
+                target: target
+                    .to_str()
+                    .ok_or_else(|| format!("cannot record the link at {}", ops[index].path))?
+                    .to_owned(),
+            },
+            RestoreChange::File {
+                bytes,
+                executable,
+                mode,
+            } => {
+                let existing = match &backup {
+                    BackupRecord::File { mode, .. } => *mode,
+                    _ => *mode,
+                };
+                BackupRecord::File {
+                    blob: crate::fs::text::etag(bytes),
+                    mode: Some(restored_mode(existing, *executable)),
+                    executable: *executable,
+                }
+            }
+        };
         entries.push(RestoreRecordEntry {
             path: ops[index].path.clone(),
+            applied: Some(applied),
             backup,
         });
     }
@@ -1029,16 +1062,67 @@ fn write_record(
     sync_dir(parent)
 }
 
-/// Puts the recorded bytes back for one journal.
+/// An interrupted write can leave a mixture of original and applied files.
+/// Only these two states are safe to see again on a later startup.
+fn rollback_target(base: &Path, entry: &RestoreRecordEntry) -> Result<Option<PathBuf>, String> {
+    let relative = normalize_relative(&entry.path)
+        .map_err(|error| format!("{} cannot be put back: {error}", entry.path))?;
+    let absolute = base.join(relative);
+    preflight_recorded_target(base, &absolute, &entry.path)?;
+    let meta = absolute.symlink_metadata();
+    let matches = |saved: &BackupRecord| match (saved, &meta) {
+        (BackupRecord::Absent, Err(e)) => e.kind() == std::io::ErrorKind::NotFound,
+        (
+            BackupRecord::File {
+                blob,
+                mode,
+                executable,
+            },
+            Ok(meta),
+        ) if meta.is_file() => {
+            mode.map_or_else(
+                || is_executable(meta) == *executable,
+                |expected| mode_of(meta) == expected,
+            ) && fs::read(&absolute).is_ok_and(|bytes| crate::fs::text::etag(&bytes) == *blob)
+        }
+        (BackupRecord::Symlink { target }, Ok(meta)) if meta.file_type().is_symlink() => {
+            fs::read_link(&absolute).is_ok_and(|current| current == Path::new(target))
+        }
+        _ => false,
+    };
+    if matches(&entry.backup) {
+        return Ok(None);
+    }
+    if entry.applied.as_ref().is_some_and(matches) {
+        return Ok(Some(absolute));
+    }
+    Err(format!(
+        "{} changed since the restore or its contents could not be verified. It was left alone",
+        entry.path
+    ))
+}
+
+/// Check the entire set before changing any file, then check each path again
+/// beside its write. Already rolled back paths need no further work.
 fn rollback_record(store: &SnapshotStore, record: &RestoreRecord) -> Result<(), String> {
     let base = record.base();
     for entry in &record.entries {
-        let relative = normalize_relative(&entry.path)
-            .map_err(|error| format!("{} cannot be put back: {error}", entry.path))?;
-        let absolute = base.join(relative);
-        // The folder the journal recorded may be a symlink by now: recovery
-        // must not write or remove through it.
-        preflight_recorded_target(base, &absolute, &entry.path)?;
+        if rollback_target(base, entry)?.is_some()
+            && let BackupRecord::File { blob, .. } = &entry.backup
+            && !store
+                .read_blob(blob)
+                .is_some_and(|bytes| crate::fs::text::etag(&bytes) == *blob)
+        {
+            return Err(format!(
+                "the bytes kept to put {} back are missing or damaged",
+                entry.path
+            ));
+        }
+    }
+    for entry in &record.entries {
+        let Some(absolute) = rollback_target(base, entry)? else {
+            continue;
+        };
         match &entry.backup {
             BackupRecord::Absent => match absolute.symlink_metadata() {
                 Ok(_) => remove_file_durable(&absolute)
@@ -1053,12 +1137,15 @@ fn rollback_record(store: &SnapshotStore, record: &RestoreRecord) -> Result<(), 
                 mode,
                 executable,
             } => {
-                let bytes = store.read_blob(blob).ok_or_else(|| {
-                    format!(
-                        "the bytes kept to put {} back are missing from the restore journal",
-                        entry.path
-                    )
-                })?;
+                let bytes = store
+                    .read_blob(blob)
+                    .filter(|bytes| crate::fs::text::etag(bytes) == *blob)
+                    .ok_or_else(|| {
+                        format!(
+                            "the bytes kept to put {} back are missing from the restore journal",
+                            entry.path
+                        )
+                    })?;
                 // Put back the exact bits the file had, not a default mode,
                 // and never write through a link that now sits at the path.
                 let mode = mode.unwrap_or(if *executable { 0o755 } else { 0o644 });
@@ -1243,15 +1330,24 @@ fn is_executable(_meta: &fs::Metadata) -> bool {
 /// the conventional 0644 or 0755.
 #[cfg(unix)]
 fn set_restored_mode(path: &Path, existing: Option<u32>, executable: bool) -> Result<(), String> {
-    let mode = match existing {
+    set_mode(path, restored_mode(existing, executable))
+}
+
+#[cfg(unix)]
+fn restored_mode(existing: Option<u32>, executable: bool) -> u32 {
+    match existing {
         // Set exec bit where the file is readable, so a 0600 file that is
         // executable becomes 0700, never 0711.
         Some(mode) if executable => mode | ((mode & 0o444) >> 2),
         Some(mode) => mode & !0o111,
         None if executable => 0o755,
         None => 0o644,
-    };
-    set_mode(path, mode)
+    }
+}
+
+#[cfg(not(unix))]
+fn restored_mode(_: Option<u32>, _: bool) -> u32 {
+    0
 }
 
 /// A platform without Unix permission bits keeps them as the filesystem gave
@@ -2334,6 +2430,26 @@ mod tests {
 
         let error = read_pending_restore(&fixture.store, "restore_broken").unwrap_err();
         assert!(error.contains("not readable"), "{error}");
+    }
+
+    #[test]
+    fn recovery_never_rolls_another_edit_back() {
+        let fixture = Fixture::new(&[("a.txt", "before a"), ("b.txt", "before b")]);
+        fixture.checkpoint("turn_1");
+        write(&fixture.repo, "a.txt", "after a");
+        write(&fixture.repo, "b.txt", "after b");
+        let prepared = fixture.prepare(&["turn_1"]).unwrap();
+        apply_restore(&prepared).unwrap();
+        write(&fixture.repo, "b.txt", "new work");
+        let pending = read_pending_restore(&fixture.store, prepared.restore_id()).unwrap();
+        assert!(
+            recover_restore(&fixture.store, &pending, false)
+                .unwrap_err()
+                .contains("b.txt")
+        );
+        assert_eq!(read(&fixture.repo, "a.txt"), "before a");
+        assert_eq!(read(&fixture.repo, "b.txt"), "new work");
+        assert!(prepared.record_path.exists());
     }
 
     #[test]
