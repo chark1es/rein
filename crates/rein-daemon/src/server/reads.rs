@@ -422,6 +422,41 @@ impl Gate {
         })
     }
 
+    // A viewer can live for hours. Keep only the registry and the session
+    // token here: retaining AppState would keep the viewer itself alive.
+    pub(super) fn stream_permission(&self) -> Option<Permission> {
+        if !self.origin.is_remote() && self.tx.paired.is_none() {
+            return None;
+        }
+        let devices = self.state.devices.clone();
+        let changes = devices.grant_changes();
+        let version = changes.clone();
+        let seen = AtomicU64::new(u64::MAX);
+        let generation = self.generation.clone();
+        let paired = self.tx.paired.clone();
+        let origin = self.origin.clone();
+        let scope = self.scope;
+        let permission = Permission::stream(changes, move || {
+            if !matches!(generation.has_changed(), Ok(false))
+                || paired.as_ref().is_some_and(|s| s.check_engine().is_err())
+            {
+                return Err(ProtoError::plain(
+                    ProtoErrorCode::Forbidden,
+                    "this session has ended",
+                ));
+            }
+            // Drop the watch read lock before looking up scopes. The registry
+            // bumps the version while holding its entries write lock.
+            let current = *version.borrow();
+            if seen.load(Ordering::Acquire) != current {
+                crate::remote::authorize_scope(&devices, &origin, scope)?;
+                seen.store(current, Ordering::Release);
+            }
+            Ok(())
+        });
+        Some(permission)
+    }
+
     // Local requests without an account have no revocable credentials.
     pub(super) fn permission(&self) -> Option<Permission> {
         self.permission_for(false)

@@ -1513,7 +1513,12 @@ impl Sink<Message> for SecureSocket {
 /// A request's authority, rechecked after waits. Never capture the writer's
 /// sender here: an item in its own queue would keep the socket alive.
 #[derive(Clone)]
-pub struct Permission(Arc<dyn Fn() -> Result<(), ProtoError> + Send + Sync>);
+pub struct Permission(Arc<GrantCheck>);
+
+struct GrantCheck {
+    check: Box<dyn Fn() -> Result<(), ProtoError> + Send + Sync>,
+    changes: Option<watch::Receiver<u64>>,
+}
 
 tokio::task_local! {
     static REQUEST_PERMISSION: Option<Permission>;
@@ -1559,11 +1564,50 @@ pub(crate) async fn checked_task<T>(
 
 impl Permission {
     pub(crate) fn new(check: impl Fn() -> Result<(), ProtoError> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(check))
+        Self(Arc::new(GrantCheck {
+            check: Box::new(check),
+            changes: None,
+        }))
+    }
+
+    fn stream(
+        changes: watch::Receiver<u64>,
+        check: impl Fn() -> Result<(), ProtoError> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(GrantCheck {
+            check: Box::new(check),
+            changes: Some(changes),
+        }))
     }
 
     pub(crate) fn check(&self) -> Result<(), ProtoError> {
-        (self.0)()
+        (self.0.check)()
+    }
+}
+
+/// Release even an idle or credit-starved watch as soon as it loses its scope.
+pub(crate) async fn while_authorized(
+    permission: Option<Permission>,
+    work: impl Future<Output = ()>,
+) {
+    let Some(grant) = permission else {
+        return work.await;
+    };
+    let revoked = async {
+        let mut updates = grant.0.changes.clone();
+        while grant.check().is_ok() {
+            let Some(changes) = &mut updates else {
+                return std::future::pending::<()>().await;
+            };
+            if changes.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = revoked => {},
+        _ = checked_task(Some(grant.clone()),work) => {},
     }
 }
 
@@ -1583,6 +1627,8 @@ pub enum Outbound {
     Text(String),
     /// A framed binary message (PTY output, snapshot, blob chunk or ack).
     Binary(Vec<u8>),
+    /// A screen frame that can lose permission in the writer queue.
+    Screen(Vec<u8>, Permission),
     /// A preview tunnel's ack, built when the writer sends it (ADR-205).
     TunnelAck(Arc<TunnelAck>),
     /// A JSON frame the daemon composed in bulk: a thread page, the thread
@@ -1607,7 +1653,17 @@ pub enum Outbound {
 }
 
 impl Outbound {
+    pub(crate) fn for_watch(self) -> Self {
+        self.guarded(current_permission())
+    }
+
     fn guarded(self, permission: Option<Permission>) -> Self {
+        if let Self::Binary(bytes) = self {
+            return match permission {
+                Some(grant) => Self::Screen(bytes, grant),
+                None => Self::Binary(bytes),
+            };
+        }
         if permission.is_none() {
             return self;
         }
@@ -2797,7 +2853,16 @@ impl Connection {
                 Ok(gate) => gate,
                 Err(error) => return Some(refused(timer, id, error)),
             };
-            REQUEST_PERMISSION.sync_scope(gate.permission(), || {
+            let permission = match &body {
+                ClientRequest::Devices {
+                    request: rein_protocol::DevicesRequest::Watch { .. },
+                }
+                | ClientRequest::ServerBrowser {
+                    request: rein_protocol::ServerBrowserRequest::Watch { .. },
+                } => gate.stream_permission(),
+                _ => gate.permission(),
+            };
+            REQUEST_PERMISSION.sync_scope(permission, || {
                 // A dev-server watch waits for a scan, and a tunnel for a dial
                 // (ADR-158); answer them from their own task.
                 if handlers::local_servers::defers_reply(&body) {
@@ -4616,7 +4681,8 @@ where
             }
             Ok(())
         }
-        Outbound::Binary(bytes) => {
+        Outbound::Screen(_, grant) if grant.check().is_err() => Ok(()),
+        Outbound::Screen(bytes, _) | Outbound::Binary(bytes) => {
             tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Binary(bytes.into())))
                 .await
                 .map_err(|_| ())?
@@ -8425,6 +8491,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn losing_control_stops_idle_screen_watches_and_discards_queued_stills() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let key = [74; 32];
+        conn.origin = SessionOrigin::secure(key);
+        for body in [
+            ClientRequest::Devices {
+                request: rein_protocol::DevicesRequest::Watch {
+                    device_id: "phone".into(),
+                },
+            },
+            ClientRequest::ServerBrowser {
+                request: rein_protocol::ServerBrowserRequest::Watch { tab: "page".into() },
+            },
+        ] {
+            let grant = |scope| {
+                state
+                    .devices
+                    .insert_scoped("viewer", key, vec![scope])
+                    .unwrap()
+            };
+            grant(body.required_scope());
+            let permission = reads::Gate::new(&conn, &body).unwrap().stream_permission();
+            let (ready, started) = oneshot::channel();
+            let watch = tokio::spawn(while_authorized(permission, async move {
+                let _ = ready.send(Outbound::Binary(vec![1]).for_watch());
+                std::future::pending::<()>().await;
+            }));
+            let queued = started.await.unwrap();
+            grant(rein_protocol::PairScope::View);
+            tokio::time::timeout(Duration::from_secs(2), watch)
+                .await
+                .unwrap()
+                .unwrap();
+            let recording = RecordingSink::default();
+            let (mut sink, _stream) = futures::StreamExt::split(recording.clone());
+            write_outbound(&mut sink, queued, true, None).await.unwrap();
+            assert!(recording.sent.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn a_guarded_broadcast_still_chunks_and_checks_each_fragment() {
         let recording = RecordingSink::default();
         let (mut sink, _stream) = futures::StreamExt::split(recording.clone());
@@ -9754,7 +9862,10 @@ mod tests {
                         seqs.push(seq);
                     }
                 }
-                Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Reply { .. } => {}
+                Outbound::Binary(_)
+                | Outbound::Screen(..)
+                | Outbound::TunnelAck(_)
+                | Outbound::Reply { .. } => {}
             }
         }
         assert_eq!(seqs, ((base + 1)..=base + 30).collect::<Vec<_>>());

@@ -3063,6 +3063,7 @@ fn spawn_detached(program: &Path, args: &[String]) -> Result<(), String> {
 /// One watch's forwarder, the credit its client returns, and the newest
 /// seq sent, which bounds that credit.
 struct Watching {
+    permission: Option<crate::server::Permission>,
     task: JoinHandle<()>,
     acks: watch::Sender<u64>,
     sent: Arc<AtomicU64>,
@@ -3123,16 +3124,28 @@ impl ConnectionDevices {
         let (acks, acked) = watch::channel(0);
         let (gate, opened) = oneshot::channel();
         let sent = Arc::new(AtomicU64::new(0));
-        let task = tokio::spawn(forward(Forward {
+        let permission = crate::server::current_permission();
+        let task = tokio::spawn(crate::server::while_authorized(
+            permission.clone(),
+            forward(Forward {
+                stream_id,
+                subscription,
+                acked,
+                sent: Arc::clone(&sent),
+                opened,
+                tx: self.tx.clone(),
+                unclaimed_after: self.unclaimed_after,
+            }),
+        ));
+        watches.insert(
             stream_id,
-            subscription,
-            acked,
-            sent: Arc::clone(&sent),
-            opened,
-            tx: self.tx.clone(),
-            unclaimed_after: self.unclaimed_after,
-        }));
-        watches.insert(stream_id, Watching { task, acks, sent });
+            Watching {
+                permission,
+                task,
+                acks,
+                sent,
+            },
+        );
         Ok((stream_id, WatchGate(gate)))
     }
 
@@ -3164,6 +3177,14 @@ impl ConnectionDevices {
             .unwrap_or_else(|p| p.into_inner())
             .get(&stream_id)
         {
+            if watching
+                .permission
+                .as_ref()
+                .is_some_and(|grant| grant.check().is_err())
+            {
+                watching.task.abort();
+                return;
+            }
             if seq > watching.sent.load(Ordering::SeqCst) {
                 return;
             }
@@ -3270,7 +3291,7 @@ async fn forward(forward: Forward) {
                 if *acked.borrow() == 0 {
                     let _ = tx.send(Outbound::Text(end(DeviceStreamEnd::Failed {
                         message: "the screen was never shown".into(),
-                    }))).await;
+                    })).for_watch()).await;
                     return;
                 }
                 continue;
@@ -3297,7 +3318,7 @@ async fn forward(forward: Forward) {
                     if *acked.borrow() == 0 {
                         let _ = tx.send(Outbound::Text(end(DeviceStreamEnd::Failed {
                             message: "the screen was never shown".into(),
-                        }))).await;
+                        })).for_watch()).await;
                         return;
                     }
                 }
@@ -3321,7 +3342,11 @@ async fn forward(forward: Forward) {
                     seq: sent,
                     payload: still.jpeg.clone(),
                 };
-                if tx.send(Outbound::Binary(frame.encode())).await.is_err() {
+                if tx
+                    .send(Outbound::Binary(frame.encode()).for_watch())
+                    .await
+                    .is_err()
+                {
                     return;
                 }
                 if sent == 1 {
@@ -3329,7 +3354,7 @@ async fn forward(forward: Forward) {
                 }
             }
             StreamEvent::Ended(reason) => {
-                let _ = tx.send(Outbound::Text(end(reason))).await;
+                let _ = tx.send(Outbound::Text(end(reason)).for_watch()).await;
                 return;
             }
         }
