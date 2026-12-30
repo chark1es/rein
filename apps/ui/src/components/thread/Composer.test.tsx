@@ -5742,6 +5742,114 @@ describe("the approve and deny shortcuts from the composer", () => {
     return reached;
   }
 
+  // The rule (ADR-310), and each half of it below: from the message box they
+  // work only if nothing has been in it since its thread was opened, and
+  // nobody was in it at that moment.
+
+  /** The composer on `thread`, drawn again with whatever changed around it. */
+  const on = (thread = THREAD, overrides: Partial<ThreadSummary> = {}) => (
+    <WorkspaceFilesContext.Provider value={fileLister}>
+      <Composer
+        summary={{ ...summary, agent_state: "awaiting_approval", ...overrides, thread_id: thread }}
+      />
+    </WorkspaceFilesContext.Provider>
+  );
+  const file = { id: "f", name: "f.png", mime: "image/png", size: 1, local_path: "" };
+  const chips = referencesKey("thread", HOST, THREAD);
+
+  it.each<[string, (view: ReturnType<typeof render>) => void | Promise<void>]>([
+    [
+      "words",
+      () => {
+        typeInto(textarea(), "words");
+        typeInto(textarea(), "");
+      },
+    ],
+    [
+      "a recalled prompt",
+      (view) => {
+        mock.state.logs = { [THREAD]: log(["earlier"]) };
+        view.rerender(on());
+        fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+        expect(textarea().value).toBe("earlier");
+        fireEvent.keyDown(textarea(), { key: "ArrowDown" });
+      },
+    ],
+    [
+      "words another window wrote and took back",
+      () => {
+        act(() => {
+          for (const newValue of [
+            JSON.stringify({ text: "theirs", updatedAt: Date.now() }),
+            null,
+          ]) {
+            window.dispatchEvent(
+              new StorageEvent("storage", {
+                key: draftStorageKey("thread", HOST, THREAD),
+                newValue,
+              }),
+            );
+          }
+        });
+      },
+    ],
+    [
+      "a file",
+      (view) => {
+        mock.restoredAttachments.push(file);
+        view.rerender(on());
+        mock.restoredAttachments.length = 0;
+        view.rerender(on());
+      },
+    ],
+    [
+      "a chip",
+      () => {
+        act(() =>
+          writeReferences(chips, [{ kind: "thread", threadId: "t", host: HOST, title: "T" }]),
+        );
+        act(() => writeReferences(chips, []));
+      },
+    ],
+    [
+      "a message that was sent",
+      async () => {
+        mock.sendMessage.mockResolvedValue("sent");
+        typeInto(textarea(), "go");
+        fireEvent.keyDown(textarea(), { key: "Enter" });
+        await waitFor(() => expect(textarea().value).toBe(""));
+        await settleSends();
+      },
+    ],
+  ])("never work once %s had been in the box, empty as it is again", async (_, had) => {
+    const view = render(on());
+    expect(reachesPage(textarea(), approve)).toBe(true);
+    await had(view);
+    expect(textarea().value).toBe("");
+    expect(reachesPage(textarea(), approve)).toBe(false);
+    expect(reachesPage(textarea(), deny)).toBe(false);
+    // Another thread's box is another box.
+    view.rerender(on("thread_other"));
+    expect(reachesPage(textarea(), approve)).toBe(true);
+  });
+
+  it("never work after undo emptied a box that opened on the last one's words", async () => {
+    const view = render(on("thread_other"));
+    typeInto(textarea(), "the same words");
+    writeThreadDraft(HOST, THREAD, "the same words");
+    view.rerender(on());
+    view.rerender(on("thread_other"));
+    const input = textarea();
+    input.focus();
+    expect(input.value).toBe("the same words");
+    fireEvent.keyDown(input, { key: "z", code: "KeyZ", ctrlKey: true });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(input.value).toBe("");
+    expect(reachesPage(input, approve)).toBe(false);
+  });
+
   it("work from a box nothing was written in, since focus may be there unasked", () => {
     renderComposer({ agent_state: "awaiting_approval" });
     expect(reachesPage(textarea(), approve)).toBe(true);
