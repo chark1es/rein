@@ -18,6 +18,18 @@ export const pasteCancelled = () => ({
   description: i18n.t("thread:terminal.pasteCancelledHint"),
 });
 
+/** Runs `then` for the pointer and menu gestures that can begin a paste of their own. */
+function onGesture(then: () => void): () => void {
+  window.addEventListener("pointerdown", then, true);
+  window.addEventListener("contextmenu", then, true);
+  document.addEventListener("pointerleave", then);
+  return () => {
+    window.removeEventListener("pointerdown", then, true);
+    window.removeEventListener("contextmenu", then, true);
+    document.removeEventListener("pointerleave", then);
+  };
+}
+
 /** A clipboard read belongs to one gesture in one terminal, including its phone key row. */
 export class TerminalClipboard {
   private finish: ((cancelled: boolean, text?: string) => void) | null = null;
@@ -125,9 +137,7 @@ export class TerminalClipboard {
       if (this.late !== end) return;
       this.late = null;
       clearTimeout(timer);
-      window.removeEventListener("pointerdown", end, true);
-      window.removeEventListener("contextmenu", end, true);
-      document.removeEventListener("pointerleave", end);
+      stop();
       area.removeEventListener("beforeinput", command, true);
     };
     const command = (event: InputEvent) => {
@@ -136,9 +146,7 @@ export class TerminalClipboard {
     const timer = setTimeout(end, LATE_PASTE_MS);
     this.late = end;
     this.lateCancelled = wasCancelled;
-    window.addEventListener("pointerdown", end, true);
-    window.addEventListener("contextmenu", end, true);
-    document.addEventListener("pointerleave", end);
+    const stop = onGesture(end);
     area.addEventListener("beforeinput", command, true);
   }
 
@@ -148,11 +156,13 @@ export class TerminalClipboard {
     this.late?.();
     if (document.hidden) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let stop: (() => void) | undefined;
     const resolve = this.reserve?.() ?? ((text: string | null) => text && this.paste(text));
     const finish = (cancelled = false, text?: string) => {
       if (this.finish !== finish) return;
       this.finish = null;
       clearTimeout(timer);
+      stop?.();
       window.removeEventListener("blur", cancel);
       document.removeEventListener("visibilitychange", visibility);
       document.removeEventListener("focusin", focus, true);
@@ -183,6 +193,11 @@ export class TerminalClipboard {
           // and it can be late. The gesture, with the keys behind it, waits for it.
           clearTimeout(timer);
           timer = setTimeout(cancel, LATE_PASTE_MS);
+          // What is pasted after a gesture is another paste: the keys are not for that one.
+          stop = onGesture(() => {
+            cancel();
+            this.late?.();
+          });
           return;
         }
         finish();

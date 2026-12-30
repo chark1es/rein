@@ -752,6 +752,38 @@ describe("terminal controller query replies", () => {
     }
   });
 
+  it.each(["pointerdown", "contextmenu"])(
+    "gives a paste from a menu no Enter of a refused one (%s)",
+    async (gesture) => {
+      vi.useFakeTimers();
+      toasts.pushed.length = 0;
+      const readText = async () => Promise.reject(new Error("denied"));
+      vi.stubGlobal("navigator", { platform: "Win32", clipboard: { readText } });
+      try {
+        const sent: BinaryFrame[] = [];
+        const input = surface();
+        const { controller, term } = await startController(sent, 0, { view: { element: input } });
+        Object.assign(term, { textarea: input });
+        term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
+        term.input("\r");
+        await vi.advanceTimersByTimeAsync(500);
+        window.dispatchEvent(new Event(gesture));
+        input.dispatchEvent(
+          Object.assign(new Event("paste", { cancelable: true }), {
+            clipboardData: { getData: () => "rm -r build" },
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(sent.map(payload)).toEqual(["rm -r build"]);
+        expect(toasts.pushed.map(({ title }) => title)).toEqual(["Paste cancelled"]);
+        controller.dispose();
+      } finally {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("offers a paste that came right after a cancelled one, and pastes it when asked", async () => {
     vi.useFakeTimers();
     toasts.pushed.length = 0;
