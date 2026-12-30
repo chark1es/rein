@@ -299,7 +299,7 @@ impl PeerDirectory {
                 let (removed, persisted) = devices.remove_key(&key);
                 if removed {
                     if let Some(service) = &service {
-                        service.revoke(key);
+                        service.unpair(key);
                     }
                     tracing::info!(
                         key = %hex::encode(key),
@@ -400,7 +400,7 @@ impl PeerDirectory {
                 }
             }
             if let Some(service) = &service {
-                service.revoke(old.noise_public);
+                service.unpair(old.noise_public);
             }
             retries.remove(&old.noise_public);
         }

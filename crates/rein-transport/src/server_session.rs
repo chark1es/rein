@@ -420,16 +420,19 @@ impl Retransmit {
 #[derive(Clone, Debug, Default)]
 pub struct PairingPolicy {
     allowed: BTreeSet<[u8; KEY_LEN]>,
-    revoked: BTreeSet<[u8; KEY_LEN]>,
+    revoked: VecDeque<[u8; KEY_LEN]>,
     allow_psk_pairing: bool,
 }
 
 impl PairingPolicy {
+    /// Older removals fall back to NotPaired. Neither refusal grants access.
+    pub const RECENT_REVOCATIONS: usize = 128;
+
     /// Builds a policy from the persisted allowlist.
     pub fn new(allowed: impl IntoIterator<Item = [u8; KEY_LEN]>) -> Self {
         Self {
             allowed: allowed.into_iter().collect(),
-            revoked: BTreeSet::new(),
+            revoked: VecDeque::new(),
             allow_psk_pairing: false,
         }
     }
@@ -452,27 +455,38 @@ impl PairingPolicy {
 
     /// Rejects a device key until it pairs again with a new one-time secret.
     pub fn revoke(&mut self, key: [u8; KEY_LEN]) {
-        self.revoked.insert(key);
+        self.unpair(key);
+        if self.revoked.len() == Self::RECENT_REVOCATIONS {
+            self.revoked.pop_front();
+        }
+        self.revoked.push_back(key);
+    }
+
+    /// Ends a grant without implying somebody explicitly removed the device.
+    pub fn unpair(&mut self, key: [u8; KEY_LEN]) {
         self.allowed.remove(&key);
+        self.revoked.retain(|old| old != &key);
+    }
+
+    /// Whether this key was explicitly removed and has not paired again.
+    pub fn is_revoked(&self, key: &[u8; KEY_LEN]) -> bool {
+        self.revoked.contains(key)
     }
 
     /// Adds a device key to the allowlist.
     pub fn allow(&mut self, key: [u8; KEY_LEN]) {
-        self.revoked.remove(&key);
+        self.revoked.retain(|old| old != &key);
         self.allowed.insert(key);
     }
 
     /// Whether the key is currently allowed.
     pub fn is_allowed(&self, key: &[u8; KEY_LEN]) -> bool {
-        !self.revoked.contains(key) && self.allowed.contains(key)
+        self.allowed.contains(key)
     }
 
     /// Every device key currently allowed, in stable order.
     pub fn allowed_keys(&self) -> impl Iterator<Item = [u8; KEY_LEN]> + '_ {
-        self.allowed
-            .iter()
-            .copied()
-            .filter(|key| !self.revoked.contains(key))
+        self.allowed.iter().copied()
     }
 
     /// Decides whether a completed handshake may attach.
@@ -486,7 +500,10 @@ impl PairingPolicy {
     /// first transport record decrypt before it consumes the secret or allows
     /// the device.
     pub fn authorize(&self, key: &[u8; KEY_LEN], used_psk: bool) -> Result<bool, RejectReason> {
-        if self.revoked.contains(key) {
+        if self.allowed.contains(key) {
+            return Ok(false);
+        }
+        if self.is_revoked(key) {
             // While a one-time secret is armed, a removed device may pair
             // again like a new one: it is asked for the secret, which it only
             // has when somebody here showed it a new code.
@@ -495,9 +512,6 @@ impl PairingPolicy {
                 (true, false) => Err(RejectReason::NotPaired),
                 (false, _) => Err(RejectReason::Revoked),
             };
-        }
-        if self.allowed.contains(key) {
-            return Ok(false);
         }
         if used_psk && self.allow_psk_pairing {
             return Ok(true);
@@ -1243,8 +1257,19 @@ mod tests {
         revoked.set_psk_pairing(false);
         assert_eq!(revoked.authorize(&known, true), Err(RejectReason::Revoked));
         assert_eq!(revoked.authorize(&known, false), Err(RejectReason::Revoked));
+        revoked.unpair(known);
+        assert_eq!(
+            revoked.authorize(&known, false),
+            Err(RejectReason::NotPaired)
+        );
+        revoked.revoke(known);
         revoked.allow(known);
         assert_eq!(revoked.authorize(&known, false), Ok(false));
+        revoked.unpair(known);
+        assert_eq!(
+            revoked.authorize(&known, false),
+            Err(RejectReason::NotPaired)
+        );
     }
 
     #[test]

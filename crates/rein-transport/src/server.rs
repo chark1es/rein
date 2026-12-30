@@ -736,6 +736,29 @@ impl SecureService {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .revoke(key);
+        self.close_device_sessions(key);
+    }
+
+    /// Ends a grant and its sessions without reporting an explicit removal.
+    pub fn unpair(&self, key: [u8; KEY_LEN]) {
+        let mut policy = self.policy.write().unwrap_or_else(|e| e.into_inner());
+        if !policy.is_allowed(&key) && !policy.is_revoked(&key) {
+            return;
+        }
+        policy.unpair(key);
+        drop(policy);
+        self.close_device_sessions(key);
+    }
+
+    /// Whether a person removed this device since its last pairing.
+    pub fn is_revoked(&self, key: &[u8; KEY_LEN]) -> bool {
+        self.policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_revoked(key)
+    }
+
+    fn close_device_sessions(&self, key: [u8; KEY_LEN]) {
         self.persist_allowlist();
         let mut sessions = self
             .sessions

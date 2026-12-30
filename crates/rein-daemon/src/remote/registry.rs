@@ -30,6 +30,7 @@ use std::sync::{Mutex, RwLock};
 
 use rein_protocol::{HostId, PairScope, PairingConfirmation};
 use rein_transport::keys::{KEY_LEN, read_secret_file, write_secret_file};
+use rein_transport::server_session::PairingPolicy;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -332,10 +333,29 @@ struct StoredEntry<T> {
     entry: T,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     applied_revocations: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removed_keys: Vec<[u8; KEY_LEN]>,
+}
+
+// Keep every live grant readable by older daemons. Only a registry with no
+// grants needs a separate shape to hold the last device's removal.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyRegistry {
+    removed_keys: Vec<[u8; KEY_LEN]>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredRegistry {
+    Entries(Vec<StoredEntry<Entry>>),
+    Empty(EmptyRegistry),
 }
 
 #[derive(Debug, Default)]
 struct Revocations {
+    /// Explicit removals only. A refusal hint, never a source of grants.
+    removed_keys: Vec<[u8; KEY_LEN]>,
     revision: Option<Uuid>,
     keys: BTreeSet<String>,
     legacy: bool,
@@ -458,9 +478,14 @@ impl DeviceRegistry {
         let mut entries = HashMap::new();
         let mut unread = false;
         let mut applied = None;
-        match crate::atomic_file::read_secret_json::<Vec<StoredEntry<Entry>>>(&path) {
-            Ok(list) => {
-                let list = list.unwrap_or_default();
+        let mut removed_keys = Vec::new();
+        match crate::atomic_file::read_secret_json::<StoredRegistry>(&path) {
+            Ok(None) => {}
+            Ok(Some(StoredRegistry::Empty(empty))) => removed_keys = empty.removed_keys,
+            Ok(Some(StoredRegistry::Entries(mut list))) => {
+                if let Some(first) = list.first_mut() {
+                    removed_keys = std::mem::take(&mut first.removed_keys);
+                }
                 applied = list
                     .first()
                     .and_then(|first| first.applied_revocations)
@@ -495,6 +520,10 @@ impl DeviceRegistry {
                 }
             }
         };
+        if !notes.unreadable && removed_keys.len() <= PairingPolicy::RECENT_REVOCATIONS {
+            removed_keys.retain(|key| !entries.contains_key(key));
+            notes.removed_keys = removed_keys;
+        }
         if applied.is_some() && applied == notes.revision {
             notes.keys.clear();
         }
@@ -568,7 +597,13 @@ impl DeviceRegistry {
         {
             return Err(PersistError::new("injected persist failure"));
         }
+        let mut notes = self.revocations.lock().unwrap_or_else(|p| p.into_inner());
+        // Even a pending new pairing supersedes the old removal. A failed
+        // admission must leave the old refusal in place along with its grant state.
+        let mut removed_keys = notes.removed_keys.clone();
+        removed_keys.retain(|key| !entries.contains_key(key));
         let Some(path) = &self.path else {
+            notes.removed_keys = removed_keys;
             return Ok(());
         };
         if self.unread.load(Ordering::Relaxed) {
@@ -584,7 +619,6 @@ impl DeviceRegistry {
                 path.display()
             )));
         }
-        let mut notes = self.revocations.lock().unwrap_or_else(|p| p.into_inner());
         if notes.unreadable {
             return Err(PersistError::new(
                 "pending revocations could not be read at startup",
@@ -599,15 +633,25 @@ impl DeviceRegistry {
             .map(|entry| StoredEntry {
                 entry,
                 applied_revocations: notes.revision,
+                removed_keys: Vec::new(),
             })
             .collect();
         list.sort_by(|a, b| a.entry.key.cmp(&b.entry.key));
-        let body = serde_json::to_vec(&list).map_err(|error| {
-            PersistError::new(format!("serialise the device registry: {error}"))
-        })?;
+        let body = if list.is_empty() && !removed_keys.is_empty() {
+            serde_json::to_vec(&EmptyRegistry {
+                removed_keys: removed_keys.clone(),
+            })
+        } else {
+            if let Some(first) = list.first_mut() {
+                first.removed_keys.clone_from(&removed_keys);
+            }
+            serde_json::to_vec(&list)
+        }
+        .map_err(|error| PersistError::new(format!("serialise the device registry: {error}")))?;
         write_secret_file(path, &body)
             .map_err(|error| PersistError::new(format!("write the device registry: {error}")))?;
         self.dirty.store(false, Ordering::Relaxed);
+        notes.removed_keys = removed_keys;
         notes.keys.clear();
         notes.unsaved = false;
         // The replacement itself acknowledges the removals. If cleanup
@@ -622,6 +666,40 @@ impl DeviceRegistry {
             }
         }
         Ok(())
+    }
+
+    /// Called under the entries write lock when the last grant was removed
+    /// by a person. Snapshot omissions, expiries and sign-outs never call it.
+    fn note_explicit_removal(&self, key: [u8; KEY_LEN]) {
+        let mut notes = self.revocations.lock().unwrap_or_else(|p| p.into_inner());
+        notes.removed_keys.retain(|old| *old != key);
+        if notes.removed_keys.len() == PairingPolicy::RECENT_REVOCATIONS {
+            notes.removed_keys.remove(0);
+        }
+        notes.removed_keys.push(key);
+    }
+
+    pub(super) fn restore_removals(&self, service: &rein_transport::server::SecureService) {
+        let keys = self
+            .revocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .removed_keys
+            .clone();
+        for key in keys {
+            service.revoke(key);
+        }
+    }
+
+    pub(super) fn explicitly_removed(&self, key: &[u8; KEY_LEN]) -> bool {
+        let entries = self.read();
+        !entries.contains_key(key)
+            && self
+                .revocations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .removed_keys
+                .contains(key)
     }
 
     fn record_removals(
@@ -1321,9 +1399,13 @@ impl DeviceRegistry {
                 .iter()
                 .find(|(_, entry)| entry.device_id.as_deref() == Some(device_id))
                 .map(|(key, _)| *key)?;
-            let kept = entries.get_mut(&key)?.drop_connect_grant();
-            if !kept {
+            let entry = entries.get_mut(&key)?;
+            let confirmed = entry.role == Role::Client && !entry.pending;
+            if !entry.drop_connect_grant() {
                 entries.remove(&key);
+                if confirmed {
+                    self.note_explicit_removal(key);
+                }
             }
             Some(key)
         });
@@ -1335,7 +1417,7 @@ impl DeviceRegistry {
         (removed, persisted)
     }
 
-    /// Removes one key, whatever its provenance (an explicit revoke).
+    /// Drops a registration, for example when a peer daemon leaves the account.
     pub fn remove_key(&self, key: &[u8; KEY_LEN]) -> (bool, Result<(), PersistError>) {
         let (removed, persisted) = self.mutate(false, |entries| entries.remove(key).is_some());
         if let Err(error) = &persisted
@@ -1474,6 +1556,7 @@ impl DeviceRegistry {
     pub fn remove_direct(&self, key: &[u8; KEY_LEN]) -> (bool, Result<(), PersistError>) {
         let (removed, persisted) = self.mutate(false, |entries| match entries.get_mut(key) {
             Some(entry) if entry.provenance == Provenance::Direct && entry.role == Role::Client => {
+                self.note_explicit_removal(*key);
                 entries.remove(key);
                 true
             }
@@ -1564,6 +1647,78 @@ mod tests {
 
     fn open_registry(path: &Path) -> DeviceRegistry {
         DeviceRegistry::open(path)
+    }
+
+    #[test]
+    fn explicit_removals_survive_restart_even_after_the_last_pairing_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let phone = [1; KEY_LEN];
+        let laptop = [2; KEY_LEN];
+        let devices = open_registry(&path);
+        devices.insert("phone", phone).unwrap();
+        devices
+            .insert_direct(laptop, vec![PairScope::View])
+            .unwrap();
+        devices.remove("phone").1.unwrap();
+
+        // An older daemon still reads the surviving grant as a plain list.
+        let bytes = read_secret_file(&path).unwrap().unwrap();
+        let legacy: Vec<Entry> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].key_bytes(), Some(laptop));
+
+        let devices = open_registry(&path);
+        assert!(devices.explicitly_removed(&phone));
+        assert!(devices.is_admitted(&laptop));
+        devices.remove_direct(&laptop).1.unwrap();
+        let devices = open_registry(&path);
+        assert!(devices.is_empty());
+        let service =
+            rein_transport::server::SecureService::new(rein_transport::server::SecureOptions::new(
+                rein_transport::keys::DeviceIdentity::generate().unwrap(),
+            ));
+        devices.restore_removals(&service);
+        for key in [phone, laptop] {
+            assert!(service.is_revoked(&key));
+            assert!(!service.is_allowed(&key));
+        }
+
+        // An unsuccessful admission leaves the saved removal intact. Even a
+        // pending new pairing clears it once saved, without admitting the key.
+        devices.fail_persist_once();
+        devices.insert("phone", phone).unwrap_err();
+        assert!(devices.explicitly_removed(&phone));
+        let before = devices.grants_before([phone]);
+        devices
+            .provision_scoped("phone", phone, vec![PairScope::View])
+            .unwrap();
+        super::super::settle_grants(&service, &devices, before);
+        assert!(!service.is_revoked(&phone));
+        assert!(!service.is_allowed(&phone));
+        devices.remove("phone").1.unwrap();
+        let devices = open_registry(&path);
+        assert!(!devices.explicitly_removed(&phone));
+        assert!(devices.explicitly_removed(&laptop));
+        devices
+            .insert_direct(laptop, vec![PairScope::View])
+            .unwrap();
+        let devices = open_registry(&path);
+        assert!(devices.is_admitted(&laptop));
+        assert!(!devices.explicitly_removed(&laptop));
+    }
+
+    #[test]
+    fn older_removals_fall_back_to_unpaired_without_restoring_access() {
+        let devices = DeviceRegistry::in_memory();
+        for id in 0..=PairingPolicy::RECENT_REVOCATIONS {
+            let key = [id as u8; KEY_LEN];
+            devices.insert_direct(key, vec![PairScope::View]).unwrap();
+            devices.remove_direct(&key).1.unwrap();
+        }
+        assert!(!devices.explicitly_removed(&[0; KEY_LEN]));
+        assert!(devices.explicitly_removed(&[1; KEY_LEN]));
+        assert!(devices.is_empty());
     }
 
     /// The devices pair again, but what is left of the old list is kept and
@@ -1715,8 +1870,20 @@ mod tests {
             .insert_direct([3u8; KEY_LEN], vec![PairScope::View])
             .expect("persist");
         assert!(devices.authorization(&[2u8; KEY_LEN]).is_some());
+        let phone = [4; KEY_LEN];
+        devices
+            .insert_account("phone", phone, vec![PairScope::View], None)
+            .unwrap();
+        let service =
+            rein_transport::server::SecureService::new(rein_transport::server::SecureOptions::new(
+                rein_transport::keys::DeviceIdentity::generate().unwrap(),
+            ));
+        service.allow(phone);
         let before = devices.set_connect_owner(None);
-        assert_eq!(before.len(), 1);
+        assert_eq!(before.len(), 2);
+        super::super::settle_grants(&service, &devices, before);
+        assert!(!service.is_allowed(&phone));
+        assert!(!service.is_revoked(&phone));
         assert!(devices.authorization(&[2u8; KEY_LEN]).is_none());
         assert!(devices.authorization(&[3u8; KEY_LEN]).is_some());
     }

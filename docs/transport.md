@@ -59,7 +59,9 @@ offset  size  field
 
 `Reject` carries one byte from `RejectReason` (`not paired`, `revoked`,
 `bad handshake`, `unsupported version`, `session expired`, `resume positions
-incompatible`, `busy`) and is sent in the clear. It never contains peer-controlled text. `session expired` (byte 5) is
+incompatible`, `busy`) and is sent in the clear. It never contains peer-controlled
+text. A rejection is unauthenticated, so it cannot by itself prove a removal
+or justify irreversible deletion of local data. `session expired` (byte 5) is
 the answer to a resume ticket the daemon no longer honours; it is sent only
 after the handshake authenticated an allowed device, and an older client reads
 it as a generic rejection. Byte 6 signals a position mismatch and is sent
@@ -297,10 +299,18 @@ instead of granting access.
 ### Allowlist and revocation
 
 `PairingPolicy` holds allowed device X25519 keys, an optional PSK, and an
-explicit revocation list. Revocation is an allowlist removal plus a `revoked`
-marker, so a revoked device gets the specific `revoked` reject reason even if
-the PSK is still configured. Revocation is a device-level event; the daemon's
-own key does not rotate (ADR-010).
+explicit revocation list. The daemon answers `revoked` (byte 2) when a
+person removed the device and no other grant remains. It remembers the last
+128 such keys in the encrypted registry across restarts. A new registration,
+even a pending one, clears the marker. While a one-time secret is armed,
+`not paired` (byte 1) lets a removed device try a new pairing with that secret.
+The daemon's own key does not rotate (ADR-010).
+
+An expired link, sign-out, missing snapshot entry or unconfirmed pairing
+also gets `not paired`. This is the fallback whenever the reason is uncertain,
+including older removals or recovery from a sidecar that records only denied
+keys. Neither refusal grants access. Older daemons could send `revoked` for
+temporary loss of access too.
 
 ### Rekey and replay
 

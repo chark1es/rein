@@ -3381,6 +3381,7 @@ mod tests {
             },
         );
         assert!(!service.is_allowed(&[4; KEY_LEN]));
+        assert!(service.is_revoked(&[4; KEY_LEN]));
     }
 
     #[test]
@@ -3448,12 +3449,23 @@ mod tests {
         apply_snapshot(&service, &registry, &[trusted("phone", 7)]);
         for key in [8u8, 9, 10, 11] {
             assert!(!service.is_allowed(&[key; KEY_LEN]), "key {key}");
+            assert!(!service.is_revoked(&[key; KEY_LEN]), "key {key}");
             assert!(
                 registry.authorization(&[key; KEY_LEN]).is_none(),
                 "key {key}"
             );
         }
         assert!(service.is_allowed(&[7u8; KEY_LEN]));
+        apply_device_event(
+            &service,
+            &registry,
+            RelayServerEvent::DeviceRevoked {
+                machine_id: "machine".into(),
+                device_id: "phone".into(),
+            },
+        );
+        assert!(!service.is_allowed(&[7; KEY_LEN]));
+        assert!(service.is_revoked(&[7; KEY_LEN]));
     }
 
     #[test]
@@ -3621,7 +3633,7 @@ mod tests {
     }
 
     #[test]
-    fn rejecting_a_pending_device_removes_and_revokes_it() {
+    fn rejecting_a_pending_device_leaves_it_unpaired() {
         let service = SecureService::new(rein_transport::server::SecureOptions::new(
             rein_transport::keys::DeviceIdentity::generate().unwrap(),
         ));
@@ -3632,7 +3644,8 @@ mod tests {
             .0
             .expect("the pending pairing");
         assert!(!confirm);
-        service.revoke(key);
+        super::super::settle_grants(&service, &registry, vec![(key, None)]);
+        assert!(!service.is_revoked(&key));
         assert!(registry.authorization(&[3u8; KEY_LEN]).is_none());
         assert!(!service.is_allowed(&[3u8; KEY_LEN]));
         assert!(registry.pending_confirmations().is_empty());
