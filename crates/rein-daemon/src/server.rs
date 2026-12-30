@@ -8988,7 +8988,8 @@ mod tests {
         let tx = connection.replies();
         connection
             .git_view
-            .arrive(Some(path.clone()), &request, &tx);
+            .arrive(&state.fs, Some(path.clone()), &request, &tx)
+            .await;
         let other = connection.viewer_id + 1;
         state
             .fs

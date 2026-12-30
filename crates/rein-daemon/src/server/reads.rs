@@ -698,7 +698,7 @@ impl Connection {
                         handlers::worktrees::handle_deferred(&state, deferred).await
                     }
                     Task::Request(body) if handlers::git_actions::defers_reply(&body) => {
-                        let change = view.arrive(workspace, &body, &gate.tx);
+                        let change = view.arrive(&state.fs, workspace, &body, &gate.tx).await;
                         let push = matches!(body, ClientRequest::GitPush { .. });
                         let started = std::time::Instant::now();
                         let result =

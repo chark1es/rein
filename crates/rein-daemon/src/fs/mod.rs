@@ -26,6 +26,7 @@ mod find;
 pub mod git;
 pub mod git_diff;
 mod guard;
+pub(crate) mod heads;
 pub mod line_count;
 pub mod paths;
 pub mod search;
@@ -90,6 +91,7 @@ pub struct FsService {
     trash: trash::TrashStore,
     audit_lock: Mutex<()>,
     search_seq: AtomicU64,
+    heads: heads::Heads,
     pub(crate) git_changes: tokio::sync::broadcast::Sender<(u64, String)>,
     /// One `git status` per repository at a time for folder listings, shared
     /// by every listing it covers (ADR-125). Exact: a listing never gets
@@ -149,6 +151,7 @@ impl FsService {
             trash,
             audit_lock: Mutex::new(()),
             search_seq: AtomicU64::new(0),
+            heads: Default::default(),
             git_changes: tokio::sync::broadcast::channel(64).0,
             statuses: Arc::new(Coalescer::new(Duration::ZERO, 64)),
             files: Arc::default(),
