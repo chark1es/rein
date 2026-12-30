@@ -80,13 +80,14 @@ export async function loadThreadRuns(host: string, threadId: string): Promise<vo
  * Runs `action` from the file `view` shows, in a new terminal in the thread's
  * workspace, and shows that terminal. An unapproved file opens the review
  * first and runs the action once it is approved. All of it is on the computer that
- * `client` leads to, whichever is in front by then.
+ * `client` leads to, whichever is in front by then, and on no other that answers there.
  */
 export async function runProjectAction(
   threadId: string,
   view: ProjectConfigView,
   action: ProjectAction,
   client: ReinClient = getClient(),
+  computer = client.computer,
 ): Promise<void> {
   const file = { host: view.host, path: view.path, client };
   if (view.trust !== "trusted" || !view.hash) {
@@ -94,16 +95,19 @@ export async function runProjectAction(
     return;
   }
   try {
-    const reply = await client.request({
-      type: "run_project_action",
-      host: view.host,
-      path: view.path,
-      thread_id: threadId,
-      action: action.name,
-      hash: view.hash,
-      cols: 100,
-      rows: 30,
-    });
+    const reply = await client.request(
+      {
+        type: "run_project_action",
+        host: view.host,
+        path: view.path,
+        thread_id: threadId,
+        action: action.name,
+        hash: view.hash,
+        cols: 100,
+        rows: 30,
+      },
+      { computer },
+    );
     putRun(reply.run, client);
     // Nobody is taken back to a computer they left meanwhile.
     if (client === getClient()) showRunOutput(reply.run);

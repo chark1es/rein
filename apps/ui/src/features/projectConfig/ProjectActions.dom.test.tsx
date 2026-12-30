@@ -615,12 +615,22 @@ describe("project actions", () => {
     /** Its answers are its own: nothing of them goes to the client in front. */
     function nova(trust: "trusted" | "untrusted") {
       const sent: Array<{ type: string } & Record<string, unknown>> = [];
+      /** For which computer each request was made. */
+      const madeFor: unknown[] = [];
+      /** Holds the answers to approving and withdrawing, when set. */
+      const held: { answer: Promise<void> | null } = { answer: null };
       let theirs: ProjectConfigView = { ...file(), trust };
       const other = {
         projectConfig: true,
-        request: async (body: { type: string } & Record<string, unknown>) => {
+        computer: 1,
+        request: async (
+          body: { type: string } & Record<string, unknown>,
+          options?: { computer?: number },
+        ) => {
           sent.push(body);
+          madeFor.push(options?.computer);
           if (body.type === "set_project_config_trust") {
+            await held.answer;
             theirs = { ...theirs, trust: body.hash === null ? "untrusted" : "trusted" };
           }
           if (body.type === "run_project_action") {
@@ -630,26 +640,68 @@ describe("project actions", () => {
           return { type: "project_config", view: theirs };
         },
       } as unknown as ReinClient;
-      return { other, sent, types: () => sent.map(({ type }) => type) };
+      return { other, sent, madeFor, held, types: () => sent.map(({ type }) => type) };
     }
 
     it("withdraws the approval there", async () => {
-      const { other, sent, types } = nova("trusted");
+      const { other, sent, madeFor, types } = nova("trusted");
       render(<ProjectConfigReviewDialog />);
       act(() => openReview({ host: "host_1", path: "/work", client: other, computer: "nova" }));
       fireEvent.click(await screen.findByRole("button", { name: "Withdraw approval" }));
       await waitFor(() => expect(types()).toContain("set_project_config_trust"));
       expect(sent.at(-1)).toMatchObject({ path: "/work", hash: null });
+      expect(madeFor.at(-1)).toBe(1);
       expect(requests).toEqual([]);
     });
 
+    it("asks nothing of a computer that took its address, and closes", async () => {
+      const { other, sent, madeFor, types } = nova("untrusted");
+      render(<ProjectConfigReviewDialog />);
+      const file = { host: "host_1", path: "/work", client: other, computer: "nova" };
+      act(() => openReview({ ...file, runAfter: "Test" }, "thread_1"));
+      const yes = await screen.findByRole("button", { name: "Approve and run Test" });
+      // Nothing has drawn the review again yet: the press is still for the first one.
+      Object.assign(other, { computer: 2 });
+      fireEvent.click(yes);
+      await waitFor(() => expect(types()).toContain("set_project_config_trust"));
+      expect(madeFor[types().indexOf("set_project_config_trust")]).toBe(1);
+      const read = sent.length;
+      await waitFor(() => expect(getProjectConfigState().reviewing).toBeNull());
+      await waitFor(() =>
+        expect(toasts.map(({ title }) => title)).toContain(
+          "The computer or host it was for changed or went offline.",
+        ),
+      );
+      expect(types().slice(read)).not.toContain("run_project_action");
+    });
+
+    it("runs nothing once it was cancelled, and leaves the next review open", async () => {
+      const { other, held, types } = nova("untrusted");
+      let answer: () => void = () => undefined;
+      held.answer = new Promise((resolve) => {
+        answer = resolve;
+      });
+      render(<ProjectConfigReviewDialog />);
+      const file = { host: "host_1", client: other, computer: "nova" };
+      act(() => openReview({ ...file, path: "/work", runAfter: "Test" }, "thread_1"));
+      fireEvent.click(await screen.findByRole("button", { name: "Approve and run Test" }));
+      await waitFor(() => expect(types()).toContain("set_project_config_trust"));
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      act(() => openReview({ ...file, path: "/other" }));
+      await act(async () => answer());
+      await act(() => new Promise<void>((resolve) => setTimeout(resolve, 20)));
+      expect(types()).not.toContain("run_project_action");
+      expect(getProjectConfigState().reviewing?.path).toBe("/other");
+    });
+
     it("runs there what was approved there", async () => {
-      const { other, types } = nova("untrusted");
+      const { other, madeFor, types } = nova("untrusted");
       render(<ProjectConfigReviewDialog />);
       const file = { host: "host_1", path: "/work", client: other, computer: "nova" };
       act(() => openReview({ ...file, runAfter: "Test" }, "thread_1"));
       fireEvent.click(await screen.findByRole("button", { name: "Approve and run Test" }));
       await waitFor(() => expect(types()).toContain("run_project_action"));
+      expect(madeFor[types().indexOf("run_project_action")]).toBe(1);
       expect(requests).toEqual([]);
       // Its thread is not the one on screen here.
       expect(hasQueuedTerminal("thread_1")).toBe(false);

@@ -29,7 +29,9 @@ import type { ProjectActionIcon, ProjectConfigView, ProjectConfigWarning } from 
 import { usePress } from "@/hooks/use-press";
 import type { ReinClient } from "@/lib/client/client";
 import { tildePath } from "@/lib/format";
+import { i18n } from "@/lib/i18n";
 import { getClient, useApp } from "@/lib/store/appStore";
+import { pushToast } from "@/lib/toast";
 import { runProjectAction } from "./ProjectActionsItems";
 import {
   closeReview,
@@ -46,24 +48,29 @@ import {
 
 /**
  * Approves exactly the content `view` shows. A file that changed since is
- * refused by the daemon, and the review shows the new content instead.
+ * refused by the daemon, and the review shows the new content instead. `computer` is
+ * the one that showed it: another can answer at the same address by now.
  */
 export async function approveProjectConfig(
   view: ProjectConfigView,
   client: ReinClient = getClient(),
+  computer = client.computer,
 ): Promise<boolean> {
   if (!view.hash) return false;
   try {
-    const reply = await client.request({
-      type: "set_project_config_trust",
-      host: view.host,
-      path: view.path,
-      hash: view.hash,
-      // The review listed them, so the approval covers them (ADR-280).
-      ...(view.config?.worktree_create || view.config?.worktree_remove
-        ? { worktree_commands: true }
-        : {}),
-    });
+    const reply = await client.request(
+      {
+        type: "set_project_config_trust",
+        host: view.host,
+        path: view.path,
+        hash: view.hash,
+        // The review listed them, so the approval covers them (ADR-280).
+        ...(view.config?.worktree_create || view.config?.worktree_remove
+          ? { worktree_commands: true }
+          : {}),
+      },
+      { computer },
+    );
     putView(reply.view, client);
     return true;
   } catch (error) {
@@ -220,6 +227,14 @@ export function ProjectConfigReviewDialog() {
     if (reviewing) void loadProjectConfig(reviewing.host, reviewing.path, reviewing.client);
   }, [reviewing]);
 
+  // Another computer answers there now: what was read is not about that one.
+  const isElsewhere = reviewing !== null && reviewing.client.computer !== reviewing.reached;
+  useEffect(() => {
+    if (!isElsewhere) return;
+    closeReview();
+    pushToast({ variant: "error", title: i18n.t("shell:capture.computerChanged") });
+  }, [isElsewhere]);
+
   const view = entry?.view ?? null;
   const loading = !view && (entry?.loading ?? true);
   const runAfter = reviewing?.runAfter
@@ -241,17 +256,25 @@ export function ProjectConfigReviewDialog() {
       [reviewing?.threadId, runAfter?.name, runAfter?.command],
     ]);
 
+  /** Closes this review once its answer is here. False when Cancel did, or it is another by now. */
+  const closeThis = () => {
+    const isOpen = getProjectConfigState().reviewing === reviewing;
+    if (isOpen) closeReview();
+    return isOpen;
+  };
+
   const approve = async () => {
     if (!view || !reviewing) return;
     setBusy(true);
-    const approved = await approveProjectConfig(view, reviewing.client);
+    const approved = await approveProjectConfig(view, reviewing.client, reviewing.reached);
     setBusy(false);
-    if (!approved) return;
-    closeReview();
+    // Cancelled meanwhile, the approval stands and nothing is run.
+    if (!approved || !closeThis()) return;
     const fresh =
       getProjectConfigState().entries[configKey(view.host, view.path, reviewing.client)]?.view;
     if (runAfter && reviewing.threadId && fresh) {
-      void runProjectAction(reviewing.threadId, fresh, runAfter, reviewing.client);
+      const { threadId, client, reached } = reviewing;
+      void runProjectAction(threadId, fresh, runAfter, client, reached);
     }
   };
 
@@ -328,7 +351,10 @@ export function ProjectConfigReviewDialog() {
               variant="secondary"
               disabled={busy}
               {...press.button(about("revoke"), {
-                onClick: () => void revokeProjectConfig(view, reviewing?.client).then(closeReview),
+                onClick: () =>
+                  void revokeProjectConfig(view, reviewing?.client, reviewing?.reached).then(
+                    closeThis,
+                  ),
               })}
             >
               {t("projectActions.reviewDialog.revoke")}

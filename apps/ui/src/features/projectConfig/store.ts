@@ -200,14 +200,13 @@ export function failure(error: unknown): void {
 export async function revokeProjectConfig(
   view: ProjectConfigView,
   client: ReinClient = getClient(),
+  computer = client.computer,
 ): Promise<void> {
   try {
-    const reply = await client.request({
-      type: "set_project_config_trust",
-      host: view.host,
-      path: view.path,
-      hash: null,
-    });
+    const reply = await client.request(
+      { type: "set_project_config_trust", host: view.host, path: view.path, hash: null },
+      { computer },
+    );
     putView(reply.view, client);
   } catch (error) {
     failure(error);
