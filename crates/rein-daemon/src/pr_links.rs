@@ -1820,12 +1820,15 @@ impl PrLinkService {
     }
 
     /// Used by Keep Awake. A watch with nothing running never holds the machine.
-    pub(crate) fn running_ci(&self) -> bool {
+    pub(crate) fn running_ci(&self, on_battery: bool) -> bool {
         let now = Instant::now();
         self.lock_watches().prs.values().any(|pr| {
-            pr.watchers
-                .values()
-                .any(|watch| watch.ci_until.is_some_and(|until| until > now))
+            pr.watchers.values().any(|watch| {
+                watch
+                    .build
+                    .as_ref()
+                    .is_some_and(|build| build.active(now, on_battery))
+            })
         })
     }
 
@@ -3145,7 +3148,7 @@ struct ThreadWatch {
     latest_ci: Option<CiRevision>,
     ticket: Option<(String, bool)>,
     /// Fresh evidence only. Never restored or inferred from what the agent was told.
-    ci_until: Option<Instant>,
+    build: Option<Build>,
     /// What this watcher knows, and so what is not news to it.
     seen: Seen,
     /// The wake on its way to the thread, by its generation, and what the
@@ -3163,6 +3166,22 @@ struct ThreadWatch {
     generation: u64,
     /// The outside grant the watch was created under, when one was.
     grant: Option<WatchGrant>,
+}
+
+/// A fresh response with identical jobs is no evidence of progress.
+/// Even a changing build gets a bounded extension of idle time.
+struct Build {
+    first: Instant,
+    progress: Instant,
+    jobs: Vec<String>,
+}
+
+impl Build {
+    fn active(&self, now: Instant, on_battery: bool) -> bool {
+        let limit = if on_battery { 300 } else { 1800 };
+        now.saturating_duration_since(self.progress) < Duration::from_secs(2 * WATCH_POLL_SECS)
+            && now.saturating_duration_since(self.first) < Duration::from_secs(limit)
+    }
 }
 
 impl ThreadWatch {
@@ -3185,13 +3204,36 @@ impl ThreadWatch {
     fn note_ci(&mut self, snapshot: &PrSnapshot) {
         self.latest_head.clone_from(&snapshot.summary.head_sha);
         self.latest_ci.clone_from(&snapshot.ci);
-        let running = !is_over(snapshot)
-            && snapshot
-                .checks
-                .checks
-                .iter()
-                .any(|job| is_running(job) && job.expected != Some(true));
-        self.ci_until = running.then(|| Instant::now() + Duration::from_secs(2 * WATCH_POLL_SECS));
+        let mut jobs: Vec<_> = snapshot
+            .checks
+            .checks
+            .iter()
+            .filter(|job| is_running(job) && job.expected != Some(true))
+            .map(|job| {
+                serde_json::to_string(&(&job.name, job.status, job.started_at))
+                    .expect("job fields serialize")
+            })
+            .collect();
+        if is_over(snapshot) || jobs.is_empty() {
+            self.build = None;
+            return;
+        }
+        jobs.sort_unstable();
+        let now = Instant::now();
+        match &mut self.build {
+            Some(build) if build.jobs != jobs => {
+                build.progress = now;
+                build.jobs = jobs;
+            }
+            Some(_) => {}
+            None => {
+                self.build = Some(Build {
+                    first: now,
+                    progress: now,
+                    jobs,
+                })
+            }
+        }
     }
 
     /// Seed only what a pending read proved. All other fields on the first
@@ -5847,8 +5889,6 @@ pub(crate) mod tests {
         assert!(message.ends_with(QUOTES_NOTICE), "{message}");
     }
 
-    /// News from a long turn arrives as one message about what is true when
-    /// the turn ends.
     #[tokio::test]
     async fn only_fresh_ci_on_a_current_watch_keeps_the_computer_awake() {
         let (service, source, sink) = service().await;
@@ -5858,7 +5898,7 @@ pub(crate) mod tests {
         expected.expected = Some(true);
         set_checks(&source, "sha-1", vec![running.clone()]);
         watched(&service, &sink, &id).await;
-        assert!(service.running_ci());
+        assert!(service.running_ci(false));
         sink.set_busy(&id, true);
         set_checks(
             &source,
@@ -5869,20 +5909,49 @@ pub(crate) mod tests {
             ],
         );
         service.poll_once().await;
-        assert!(!service.running_ci());
+        assert!(!service.running_ci(false));
         set_checks(&source, "sha-1", vec![running]);
         service.poll_once().await;
-        assert!(service.running_ci());
+        assert!(service.running_ci(false));
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(241)).await;
-        assert!(!service.running_ci());
+        assert!(!service.running_ci(false));
         tokio::time::resume();
         service.poll_once().await;
-        assert!(service.running_ci());
+        assert!(
+            !service.running_ci(false),
+            "unchanged jobs cannot renew the hold"
+        );
+        set_checks(
+            &source,
+            "sha-1",
+            vec![check("test", ForgeCheckStatus::InProgress, None, None)],
+        );
+        service.poll_once().await;
+        assert!(service.running_ci(false));
         service.unwatch(&id, &repo(), 7).await.unwrap();
-        assert!(!service.running_ci());
+        assert!(!service.running_ci(false));
     }
 
+    #[test]
+    fn even_continuous_progress_has_a_shorter_battery_budget() {
+        let first = Instant::now();
+        let after = |minutes| first + Duration::from_secs(minutes * 60);
+        let mut build = Build {
+            first,
+            progress: after(4u64),
+            jobs: Vec::new(),
+        };
+        assert!(build.active(after(4), true));
+        assert!(!build.active(after(5), true));
+        assert!(build.active(after(5), false));
+        build.progress = after(29);
+        assert!(build.active(after(29), false));
+        assert!(!build.active(after(30), false));
+    }
+
+    /// News from a long turn arrives as one message about what is true when
+    /// the turn ends.
     #[tokio::test]
     async fn a_busy_thread_gets_the_net_change_once() {
         use ForgeCheckStatus::{Failure, Success};

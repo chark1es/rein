@@ -2151,10 +2151,11 @@ impl Daemon {
         // Aborting the task at shutdown releases it.
         if let Some(inhibitor) = crate::keep_awake::system_inhibitor().filter(|_| !cfg!(test)) {
             remote_tasks.push(tokio::spawn(crate::keep_awake::run(
-                Arc::new(AgentWork(
-                    Arc::clone(&self.manager),
-                    Arc::clone(&self.pr_links),
-                )),
+                Arc::new(AgentWork {
+                    manager: Arc::clone(&self.manager),
+                    watches: Arc::clone(&self.pr_links),
+                    power: Default::default(),
+                }),
                 inhibitor,
             )));
         }
@@ -3238,16 +3239,22 @@ impl crate::host_load::AgentSource for ManagerAgents {
 }
 
 /// Work that needs this computer to stay awake (ADR-262, ADR-312).
-struct AgentWork(Arc<ThreadManager>, Arc<crate::pr_links::PrLinkService>);
+struct AgentWork {
+    manager: Arc<ThreadManager>,
+    watches: Arc<crate::pr_links::PrLinkService>,
+    power: crate::keep_awake::Power,
+}
 
 #[async_trait::async_trait]
 impl crate::keep_awake::Work for AgentWork {
     async fn enabled(&self) -> bool {
-        self.0.thread_lifecycle_settings().await.keeps_awake()
+        self.manager.thread_lifecycle_settings().await.keeps_awake()
     }
 
     async fn working(&self) -> bool {
-        self.1.running_ci() || self.0.agents_working().await
+        self.manager.agents_working().await
+            || self.watches.running_ci(true)
+            || (self.watches.running_ci(false) && self.power.plugged_in().await)
     }
 }
 
