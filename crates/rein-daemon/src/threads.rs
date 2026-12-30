@@ -1529,6 +1529,7 @@ struct Inner {
     peer_grants: std::sync::Mutex<HashSet<String>>,
     /// Removes credentials from a title before the 80-character cut.
     redactor: std::sync::OnceLock<Arc<crate::mcp_server::Redactor>>,
+    private_cards: std::sync::OnceLock<std::sync::Weak<crate::mcp_server::AgentToolsProvider>>,
     /// The Labs switch for compaction checkpoints (ADR-245). Unset: off.
     compaction_settings: std::sync::OnceLock<Arc<crate::compaction::CompactionSettingsStore>>,
     /// How long a native `/compact` after a context refusal may take before
@@ -8449,6 +8450,7 @@ impl ThreadManager {
             grant_authority: std::sync::OnceLock::new(),
             peer_grants: std::sync::Mutex::new(HashSet::new()),
             redactor: std::sync::OnceLock::new(),
+            private_cards: std::sync::OnceLock::new(),
             compaction_settings: std::sync::OnceLock::new(),
             overflow_compact_deadline_ms: AtomicU64::new(
                 u64::try_from(crate::compaction::OVERFLOW_COMPACT_DEADLINE.as_millis())
@@ -9407,6 +9409,13 @@ impl ThreadManager {
     #[cfg(all(test, unix))]
     pub(crate) fn set_one_password(&self, reader: Arc<rein_mcp::references::OnePassword>) {
         let _ = self.inner.one_password.set(reader);
+    }
+
+    pub(crate) fn set_private_cards(
+        &self,
+        provider: std::sync::Weak<crate::mcp_server::AgentToolsProvider>,
+    ) {
+        let _ = self.inner.private_cards.set(provider);
     }
 
     /// Names the redactor a new thread's title is cleaned with.
@@ -27373,6 +27382,15 @@ impl Inner {
         // back and is tried again.
         let sending_saved = {
             let mut record = handle.lock().await;
+            if record.meta.harness == HarnessKind::Codex
+                && let Some(provider) = self.private_cards.get()
+            {
+                guard.private_questions(Arc::new(crate::mcp_server::agent_tools::NativeCard {
+                    provider: provider.clone(),
+                    thread: record.meta.thread_id.clone(),
+                    turn: turn_id.clone(),
+                }));
+            }
             if record.mark_promoted_claim(&turn_id, QueuedClaimState::Sending) {
                 self.save_claim_change(&mut record, "a promoted prompt about to be written")
                     .await
