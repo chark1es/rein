@@ -52,6 +52,16 @@
       "reason": "File tree belongs in the lazy RightPanel / WorkspaceFiles chunk"
     },
     {
+      "id": "composer-actions",
+      "modules": [
+        "src/lib/promptStash.ts",
+        "src/lib/fork.ts",
+        "src/features/sideChats/sideChats.ts",
+        "src/features/sideChats/navigation.ts"
+      ],
+      "reason": "The list only needs draft keys, contents and the side question target. Stashes and fork selection load with their consumers"
+    },
+    {
       "id": "lazy-styles",
       "modules": [
         "src/styles/draftAttachments.css",

@@ -11,8 +11,8 @@ import {
   peekReferences,
   referencesKey,
 } from "@/lib/composerReferences";
+import { isOccupied } from "@/lib/draftContents";
 import { drafts, subscribeDraftChanges } from "@/lib/drafts";
-import { isOccupied } from "@/lib/promptStash";
 import { draftTitle, newThreadSlot, slotStashKey, subscribeSlots } from "./changes";
 
 /** A new-thread draft kept on this device, for a list that leads back to it. */

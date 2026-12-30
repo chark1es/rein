@@ -44,15 +44,9 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 
 import { ThreadExtrasDialogs } from "@/features/threads/ThreadExtrasDialogs";
 import { sendAsSideChat } from "./composerSideChat";
+import { openThreadOrSideChat, visibleSideChat } from "./navigation";
 import { SideChatPanel } from "./SideChatPanel";
-import {
-  openSideChatAsk,
-  openThreadOrSideChat,
-  selectedSideChat,
-  selectSideChat,
-  useSideChatAsk,
-  visibleSideChat,
-} from "./sideChatStore";
+import { openSideChatAsk, selectedSideChat, selectSideChat, useSideChatAsk } from "./sideChatStore";
 
 await ensureNamespaces(["composer", "ide"]);
 
