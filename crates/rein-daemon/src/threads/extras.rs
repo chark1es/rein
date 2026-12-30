@@ -381,12 +381,28 @@ impl ThreadManager {
             .await
     }
 
+    /// Compare the journaled request even for a caller who joined a
+    /// start in flight. Never acknowledge another question as delivered.
+    pub(crate) async fn side_start_matches(
+        &self,
+        thread: &ThreadId,
+        id: &str,
+        print: [u8; 32],
+    ) -> bool {
+        let Ok(handle) = self.read_handle(thread).await else {
+            return false;
+        };
+        let record = handle.read().await;
+        record.meta.start_id.as_deref() == Some(id)
+            && record.meta.restart.side_question == Some(print)
+    }
+
     pub(crate) async fn start_side_chat_once(
         &self,
         thread_id: &ThreadId,
         turn_id: Option<&TurnId>,
         question: &str,
-        side_start_id: Option<String>,
+        side_start: Option<(String, [u8; 32])>,
     ) -> Result<ForkedThread, ManagerError> {
         let question = rein_protocol::trim_message(question);
         if question.is_empty() {
@@ -475,7 +491,7 @@ impl ThreadManager {
                 Vec::new(),
                 SendWork {
                     mode: SendMode::Queue,
-                    side_start_id,
+                    side_start,
                     ..SendWork::default()
                 },
             )

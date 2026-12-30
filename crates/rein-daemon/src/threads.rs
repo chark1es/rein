@@ -907,7 +907,7 @@ pub enum SendMode {
 #[derive(Clone, Debug, Default)]
 struct SendWork {
     /// The idempotency key of a side chat's first question.
-    side_start_id: Option<String>,
+    side_start: Option<(String, [u8; 32])>,
     /// Wait behind the running turn, or steer into it.
     mode: SendMode,
     /// The turn the client observed, for a steer.
@@ -13530,7 +13530,7 @@ impl ThreadManager {
         files_in_use: &mut bool,
     ) -> Result<AcceptedMessage, ManagerError> {
         let SendWork {
-            side_start_id,
+            side_start,
             mode,
             turn_id,
             ceiling,
@@ -14147,7 +14147,7 @@ impl ThreadManager {
                 "the turn is no longer accepting a steer".into(),
             ));
         }
-        if side_start_id.is_some() && record.active.is_some() {
+        if side_start.is_some() && record.active.is_some() {
             return Err(ManagerError::Conflict(
                 "This side chat is already in use.".into(),
             ));
@@ -14294,7 +14294,7 @@ impl ThreadManager {
                 "thread {thread_id} is closed"
             )));
         }
-        if side_start_id.is_some()
+        if side_start.is_some()
             && (record.active.is_some()
                 || !record.meta.queued.is_empty()
                 || record.meta.start_id.is_some())
@@ -14747,8 +14747,9 @@ impl ThreadManager {
         // everything it staged back, so no phantom active turn outlives it.
         // A fork alone is not a successful side chat. Store its start id
         // with the question, so a failed send leaves a reusable empty copy.
-        if side_start_id.is_some() {
-            record.meta.start_id.clone_from(&side_start_id);
+        if let Some((id, print)) = &side_start {
+            record.meta.start_id = Some(id.clone());
+            record.meta.restart.side_question = Some(*print);
         }
         record.next_receipt = receipt(&turn_id, None);
         let (_, seq) = match self
@@ -14758,7 +14759,7 @@ impl ThreadManager {
         {
             Ok(emitted) => emitted,
             Err(error) => {
-                if side_start_id.is_some() {
+                if side_start.is_some() {
                     record.meta.start_id = None;
                 }
                 record.restore_start(snapshot);
@@ -14767,7 +14768,7 @@ impl ThreadManager {
             }
         };
 
-        if let Some(id) = side_start_id {
+        if let Some((id, _)) = side_start {
             self.inner
                 .start_index
                 .lock()

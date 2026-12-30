@@ -2154,6 +2154,13 @@ async fn create_thread_for_client(
             (turn_id, summary)
         }
     };
+    if summary.side_chat_of.is_some() {
+        return Err(ProtoError::new(
+            ProtoErrorCode::Conflict,
+            "This start id belongs to a side question",
+            "Choose a new start id",
+        ));
+    }
     Ok(ResponseBody::ThreadCreated {
         thread_id,
         turn_id,

@@ -654,6 +654,9 @@ pub struct RestartRecord {
     /// The person opted this thread out of continuing on its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub opt_out: bool,
+    /// The side question, source and optional turn behind this start id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_question: Option<[u8; 32]>,
 }
 
 /// A turn a restart cut short (ADR-117).

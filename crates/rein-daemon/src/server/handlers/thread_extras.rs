@@ -53,6 +53,10 @@ async fn side_chat(
     }
     let manager = state.manager.clone();
     let source = parent.clone();
+    // Hash the request as submitted. An omitted turn always refers to
+    // the original choice, even if the parent has since moved on.
+    let bytes = serde_json::to_vec(&(parent, &turn, &question)).expect("strings serialize");
+    let print = *blake3::hash(&bytes).as_bytes();
     let key = id.clone();
     let permission = crate::server::current_permission();
     let result = state
@@ -71,7 +75,12 @@ async fn side_chat(
             move || async move {
                 crate::server::checked_task(
                     permission,
-                    manager.start_side_chat_once(&source, turn.as_ref(), &question, Some(key)),
+                    manager.start_side_chat_once(
+                        &source,
+                        turn.as_ref(),
+                        &question,
+                        Some((key, print)),
+                    ),
                 )
                 .await
                 .map(|side| StartedThread {
@@ -110,10 +119,15 @@ async fn side_chat(
                 )
             })?,
     };
-    if summary.side_chat_of.as_ref() != Some(parent) {
+    if summary.side_chat_of.as_ref() != Some(parent)
+        || !state
+            .manager
+            .side_start_matches(&thread_id, &id, print)
+            .await
+    {
         return Err(ProtoError::new(
             ProtoErrorCode::Conflict,
-            "This start id belongs to another thread",
+            "This start id belongs to another question or source turn",
             "Choose a new start id",
         ));
     }
@@ -618,12 +632,32 @@ mod tests {
                 Some("question-1".into()),
             )
         };
-        let (first, racing) = tokio::join!(ask(), ask());
+        let changed = || {
+            side_chat(
+                state,
+                &parent,
+                None,
+                "different question".into(),
+                Some("question-1".into()),
+            )
+        };
+        let (first, racing, other) = tokio::join!(biased; ask(), ask(), changed());
+        assert_eq!(other.unwrap_err().code, ProtoErrorCode::Conflict);
         let first = first.unwrap();
         assert_eq!(first.thread_id, racing.unwrap().thread_id);
         assert_eq!(first.summary.start_id.as_deref(), Some("question-1"));
         state.thread_starts.forget_finished("question-1");
         assert_eq!(first.thread_id, ask().await.unwrap().thread_id);
+        assert_eq!(changed().await.unwrap_err().code, ProtoErrorCode::Conflict);
+        let other_turn = side_chat(
+            state,
+            &parent,
+            Some(rein_protocol::TurnId::new("other")),
+            "why?".into(),
+            Some("question-1".into()),
+        )
+        .await;
+        assert_eq!(other_turn.unwrap_err().code, ProtoErrorCode::Conflict);
         state.manager.shutdown().await;
     }
 
