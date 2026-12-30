@@ -9226,7 +9226,8 @@ async function answerOrArrival(
 /**
  * Keeps a message as a row with its text: Not sent, or May have been
  * delivered when it may already be in the thread. `why` is said with a row the
- * computer refused.
+ * computer refused. Where another computer answers there by now, that is said instead,
+ * as that is where the next press sends it.
  */
 function keepUnsent(entry: OutboxEntry, reason: UnsentReason, why?: string): void {
   if (delivered(entry)) {
@@ -9241,14 +9242,15 @@ function keepUnsent(entry: OutboxEntry, reason: UnsentReason, why?: string): voi
   entry.held = true;
   const isNoted = persistHeld(entry, reason);
   if (!isNoted && entry.known) void stopReply(entry.clientMessageId);
+  const said = isOfAnother(entry) ? otherComputer() : why;
   const { report: _waiting, inBox: _box, ...kept } = entry;
-  unsent.set(entry.localId, { ...kept, reason, why });
+  unsent.set(entry.localId, { ...kept, reason, why: said });
   patchPending(entry.machine, entry.threadId, entry.localId, {
     sending: false,
     waiting: false,
     unsent: true,
     uncertain: reason === "uncertain",
-    why,
+    why: said,
   });
   if (!entry.stored) return;
   // Another window may have discarded it just as it was stored here.
@@ -9434,8 +9436,7 @@ async function pumpOutbox(
       if (!reachesItsComputer(entry)) {
         // That way in now reaches another daemon, which has no such thread.
         report(entry, "queued");
-        const why = isOfAnother(entry) ? otherComputer() : undefined;
-        keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp", why);
+        keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp");
         continue;
       }
       // Another window is done with it, which a storage that answers again can say now.

@@ -238,6 +238,19 @@ describe("the computer a waiting reply is for", () => {
     await vi.waitFor(() => expect(other.sent()).toEqual(["still to send"]));
   });
 
+  it("is named on its row also where the answer was lost before the other one came", async () => {
+    fake.pinned.current = null;
+    const identity = { target: null, hostKey: "journal:jrn_a" };
+    keep({ identity, maybeSent: true, maybeSentUnkeyed: true });
+    const other = await openWindow();
+    other.connect("jrn_b");
+    await settled();
+    expect(other.sent()).toEqual([]);
+    expect(other.rows()).toMatchObject([
+      { unsent: true, uncertain: true, why: expect.stringContaining("another computer") },
+    ]);
+  });
+
   it("is not taken for the same one where the daemon is too old to say which it is", async () => {
     fake.pinned.current = null;
     keep({ identity: { target: null, hostKey: null } });

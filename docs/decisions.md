@@ -23798,7 +23798,8 @@ deletes reads it again and decides.
 - **A waiting reply carries the pinned key and the journal it was written for.** Anywhere else it stays as Not
   sent. On a pinned pairing, not knowing counts as a no, so a reply an older build kept without either is offered
   too, unless the daemon's own id matches. Retry is for the computer the person looks at. Where another journal took
-  the place of the one it was written for, at a plain address, its row says that, and where a Retry would go. A daemon
+  the place of the one it was written for, at a plain address, its row says that, and where a
+  Retry or Send again would go, whatever stopped it. A daemon
   too old to name its journal cannot be told from another one of the same host name there: a reply that waited
   does not go by itself then, and says that rein has to be updated on it. What the person sends again goes at that press.
 - **A waiting reply asks one database for each attempt to send it.** A discard, or an answer, is written there too,
