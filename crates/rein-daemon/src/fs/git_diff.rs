@@ -1332,19 +1332,19 @@ pub(super) fn branch_list(
 ) -> Result<rein_protocol::FsBranchList, FsError> {
     let repo = repository_root(workspace)
         .ok_or_else(|| FsError::NotFound("This workspace is not a git repository.".into()))?;
-    let mut args = vec!["for-each-ref", "--format=%(refname)"];
-    if paged {
-        args.push("--count=100001");
-    }
-    args.extend(["refs/heads", "refs/remotes"]);
-    let out = run_git(&repo, &args)?;
-    if paged
-        && (out.len() > 8 * 1024 * 1024 || out.iter().filter(|b| **b == b'\n').count() > 100_000)
-    {
-        return Err(FsError::TooLarge(
-            "This repository has too many branches to index.".into(),
-        ));
-    }
+    let out = if paged {
+        indexed_refs(&repo, 8 * 1024 * 1024)?
+    } else {
+        run_git(
+            &repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+        )?
+    };
     let current = if paged {
         run_git_ok(&repo, &["symbolic-ref", "--quiet", "HEAD"])
             .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -1359,6 +1359,37 @@ pub(super) fn branch_list(
         current,
         next_cursor: None,
     })
+}
+
+fn indexed_refs(repo: &Path, bytes: u64) -> Result<Vec<u8>, FsError> {
+    let output = crate::process_tree::limited_output(
+        git_in(repo).args([
+            "for-each-ref",
+            "--format=%(refname)",
+            "--count=100001",
+            "refs/heads",
+            "refs/remotes",
+        ]),
+        review_timeout(),
+        bytes,
+        git::spawn,
+    )
+    .map_err(|error| {
+        FsError::Io(format!(
+            "Could not list branches within the time and output limits: {error:?}"
+        ))
+    })?;
+    if !output.status.success() {
+        return Err(FsError::Invalid(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    if output.stdout.iter().filter(|b| **b == b'\n').count() > 100_000 {
+        return Err(FsError::TooLarge(
+            "This repository has too many branches to index.".into(),
+        ));
+    }
+    Ok(output.stdout)
 }
 
 fn branch_names(out: &[u8]) -> Vec<String> {
@@ -1692,6 +1723,15 @@ mod tests {
             run(&["update-ref", &format!("refs/remotes/{remote}/main"), "HEAD"]);
         }
         dir
+    }
+
+    #[test]
+    fn a_branch_index_never_parses_an_over_budget_prefix() {
+        let dir = repo_with_remotes(&["origin"]);
+        let refs = indexed_refs(dir.path(), 1024).unwrap();
+        assert!(refs.len() > 10);
+        assert!(indexed_refs(dir.path(), refs.len() as u64 - 1).is_err());
+        assert_eq!(indexed_refs(dir.path(), refs.len() as u64).unwrap(), refs);
     }
 
     /// `git remote` lists by name, so `fork` comes before `origin`; a branch
