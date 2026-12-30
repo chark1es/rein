@@ -257,6 +257,7 @@
     "filterLabel": "Filtrar archivos",
     "clearFilter": "Borrar filtro",
     "loading": "Cargando archivos",
+    "folderFailed": "No se cargó la carpeta {{path}}",
     "failed": "No se cargaron los archivos.",
     "noMatch": "Ningún archivo coincide con «{{query}}».",
     "firstMatches_one": "Se muestra la primera coincidencia. Sigue escribiendo para acotar la lista.",

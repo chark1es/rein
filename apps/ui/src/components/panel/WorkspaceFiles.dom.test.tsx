@@ -23,6 +23,7 @@ const daemon = vi.hoisted(() => ({
   /** What a folder holds, by its path; `null` once it is gone. */
   folders: {} as Record<string, string[] | null>,
   listed: [] as string[],
+  toasts: [] as Array<{ title: string }>,
   /** Holds the answer to the next listing until it is called. */
   hold: null as Promise<void> | null,
   ready: new Set<() => void>(),
@@ -45,6 +46,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
     return () => daemon.events.delete(listener);
   },
   getClient: () => client,
+  pushToast: (toast: { title: string }) => daemon.toasts.push(toast),
 }));
 
 /** One client, as the app keeps. */
@@ -128,6 +130,7 @@ beforeEach(() => {
   daemon.queries.length = 0;
   daemon.folders = {};
   daemon.listed.length = 0;
+  daemon.toasts.length = 0;
   daemon.hold = null;
   daemon.late = false;
   daemon.ids.length = 0;
@@ -310,6 +313,19 @@ describe("the Files tree beside a working agent (ADR-294)", () => {
     await screen.findByTitle("services/old.ts");
     daemon.listed.length = 0;
   };
+
+  it("keeps the tree when a folder cannot be opened, says so, and asks again", async () => {
+    daemon.folders = { services: null };
+    await show();
+    fireEvent.click(screen.getByText("services"));
+    await waitFor(() =>
+      expect(daemon.toasts.map(({ title }) => title)).toEqual(["The folder services did not load"]),
+    );
+    expect(screen.getByTitle("main.ts")).toBeTruthy();
+    expect(screen.queryByText("The files did not load.")).toBeNull();
+    daemon.folders = { services: ["old.ts"] };
+    await open();
+  });
 
   it("shows a file made in an open folder, reading that folder only, once", async () => {
     daemon.folders = { services: ["old.ts"] };
