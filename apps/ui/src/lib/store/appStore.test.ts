@@ -34,6 +34,7 @@ const fake = vi.hoisted(() => {
     // Which run of its daemon answers, and the runs it goes on from (ADR-321).
     history: "run_1",
     goesOn: [] as string[],
+    tellsRuns: true,
     goesOnFrom(run?: string): boolean {
       return run === this.history || this.goesOn.includes(run ?? "");
     },
@@ -3394,6 +3395,20 @@ describe("the send outbox (ADR-093)", () => {
       setConnection("online");
       await settle();
     };
+
+    it.each([
+      [true, undefined],
+      [false, expect.stringContaining("too old to say whether this arrived")],
+    ])("says so where the daemon could not tell (it can: %s)", async (tellsRuns, why) => {
+      fake.client.tellsRuns = tellsRuns;
+      try {
+        await loseAnswer("who has it", "run_2");
+        expect(sends()).toHaveLength(1);
+        expect(pending()).toMatchObject([{ unsent: true, uncertain: true, why }]);
+      } finally {
+        fake.client.tellsRuns = true;
+      }
+    });
 
     it("sends it no message that may have arrived, until the person asks", async () => {
       await loseAnswer("for the run before", "run_2");

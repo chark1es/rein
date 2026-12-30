@@ -8861,6 +8861,16 @@ function isOfAnother({ machine, identity }: OutboxEntry): boolean {
 
 const otherComputer = (): string => i18n.t("shell:composerToasts.otherComputer");
 
+/**
+ * Whether the daemon there said nothing that tells it from another one of the same host
+ * name: too old to name its journal, and at a plain address.
+ */
+function isUnnamed(machine: MachineKey | null): boolean {
+  const app = outboxClient(machine);
+  const reached = app ? reachedBy.get(app) : undefined;
+  return reached !== undefined && reached.target === null && reached.hostKey === null;
+}
+
 /** `app` said which computer it is: each row that was written for another one says so. */
 function sayWhoseRepliesAre(app: ReinClient): void {
   for (const entry of unsent.values()) {
@@ -9396,7 +9406,19 @@ async function pumpOutbox(
         flushEvents();
         if (!outbox.includes(entry)) continue;
         report(entry, "queued");
-        keepUnsent(entry, "uncertain");
+        // It would have gone again to a daemon that can say what it still has.
+        const isTooOld =
+          deduplicates && !entry.maybeSentUnkeyed && !outboxClient(machine)?.tellsRuns;
+        const host = hostLabel(machine, threadId) || entry.host;
+        const why = isTooOld ? i18n.t("shell:composerToasts.tooOldForRepeat", { host }) : undefined;
+        keepUnsent(entry, "uncertain", why);
+        continue;
+      }
+      if (entry.waited && !entry.byHand && isUnnamed(machine)) {
+        // The connection was away meanwhile, and nobody can say that it is the same one.
+        const host = hostLabel(machine, threadId) || entry.host;
+        report(entry, "queued");
+        keepUnsent(entry, "gaveUp", i18n.t("shell:composerToasts.tooOldToName", { host }));
         continue;
       }
       if (!reachesItsComputer(entry)) {
