@@ -755,7 +755,7 @@ impl SqliteJournal {
                 events.push(WireEvent {
                     seq,
                     thread_id: thread_id.clone(),
-                    event: serde_json::from_str(&row.try_get::<String, _>("event_json")?)?,
+                    event: super::owned_event(row.try_get("event_json")?, thread_id)?,
                 });
             }
         }
@@ -786,7 +786,7 @@ impl SqliteJournal {
             events.push(WireEvent {
                 seq: u64::try_from(seq).unwrap_or(0),
                 thread_id: thread_id.clone(),
-                event: serde_json::from_str(&json)?,
+                event: super::owned_event(&json, thread_id)?,
             });
         }
         Ok(events)
@@ -802,6 +802,7 @@ impl SqliteJournal {
                FROM daemon_wire_events INDEXED BY idx_daemon_wire_events_thread_seq
               WHERE thread_id = ?
                 AND json_extract(event_json, '$.type') = 'turn_started'
+                AND json_extract(event_json, '$.thread_id') = thread_id
               ORDER BY seq DESC
               LIMIT 1",
         )

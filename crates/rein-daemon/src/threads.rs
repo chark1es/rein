@@ -720,6 +720,7 @@ mod extras;
 mod folders;
 mod goals;
 mod groups;
+pub(crate) use groups::MAX_GROUP_THREADS;
 mod guarded;
 pub(crate) mod moves;
 mod native_scrub;
@@ -4922,7 +4923,32 @@ impl Inner {
         facts
     }
 
-    fn restore_conflict(&self, workspace: &Path) -> Option<String> {
+    async fn restore_conflict(&self, workspace: &Path) -> Option<String> {
+        // Usually there are no holds. Never resolve the held path here:
+        // the journal already recorded it and its drive may be stalled.
+        if let Some(conflict) = self.restore_conflict_at(workspace, workspace) {
+            return Some(conflict);
+        }
+        if self
+            .restore_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return None;
+        }
+        let requested = workspace.to_owned();
+        match tokio::task::spawn_blocking(move || crate::rewind::canonical_or_lexical(&requested))
+            .await
+        {
+            Ok(resolved) => self.restore_conflict_at(workspace, &resolved),
+            Err(error) => Some(format!(
+                "Could not check the folder for an interrupted restore: {error}"
+            )),
+        }
+    }
+
+    fn restore_conflict_at(&self, workspace: &Path, resolved: &Path) -> Option<String> {
         if let Some(reason) = self
             .restore_scan_error
             .lock()
@@ -4936,16 +4962,23 @@ impl Inner {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let held = reservations.iter().find(|held| {
-            held.workspace == workspace || crate::rewind::paths_overlap(&held.workspace, workspace)
+            [workspace, resolved]
+                .iter()
+                .any(|path| path.starts_with(&held.workspace) || held.workspace.starts_with(path))
         })?;
         let folder = held.workspace.display();
+        let journal = held
+            .journal
+            .as_ref()
+            .map(|path| format!(" Restore journal: {}.", path.display()))
+            .unwrap_or_default();
         if held.recovering.strong_count() > 0 {
             Some(format!(
-                "Rein is checking an interrupted file restore in {folder} in the background. Check that the drive is connected and try again."
+                "Rein is checking an interrupted file restore in {folder} in the background. Check that the drive is connected and try again.{journal}"
             ))
         } else if held.interrupted {
             Some(format!(
-                "An interrupted file restore could not finish in {folder}. Back up your edits, check the restore error in the thread or daemon log, then restart rein after fixing it."
+                "An interrupted file restore could not finish in {folder}. Back up your edits, check the restore error in the thread or daemon log, then restart rein after fixing it.{journal}"
             ))
         } else {
             Some(format!(
@@ -10014,7 +10047,7 @@ impl ThreadManager {
     /// Check every workspace, including additional project checkouts. A
     /// missing path or failed comparison cannot release a folder.
     pub(crate) async fn recovery_holds_folder(&self, folder: &Path) -> bool {
-        if self.inner.restore_conflict(folder).is_some() {
+        if self.inner.restore_conflict(folder).await.is_some() {
             return true;
         }
         let Some(paths) = self.recovery_paths() else {
@@ -10911,6 +10944,7 @@ impl ThreadManager {
         if let Some(conflict) = self
             .inner
             .restore_conflict(Path::new(&request.workspace_path))
+            .await
         {
             return Err(ManagerError::Conflict(conflict));
         }
@@ -12813,9 +12847,17 @@ impl ThreadManager {
             // A known trade-off: a turn on an overlapping checkout that starts
             // in the short window before the scan is refused even when the
             // scan then refuses this rewind too.
-            if let Some(conflict) = self.inner.restore_conflict(&workspace) {
+            let requested = workspace.clone();
+            let resolved = tokio::task::spawn_blocking(move || requested.canonicalize())
+                .await
+                .map_err(|error| ManagerError::Internal(error.to_string()))?
+                .map_err(|error| {
+                    ManagerError::Conflict(format!("Could not verify the checkout: {error}"))
+                })?;
+            if let Some(conflict) = self.inner.restore_conflict_at(&workspace, &resolved) {
                 return Err(ManagerError::Conflict(conflict));
             }
+            let workspace = resolved;
             reservation = Some(self.inner.reserve_restore(&workspace));
             self.check_restore_overlap(&workspace).await?;
             let pause = self
@@ -12830,16 +12872,17 @@ impl ThreadManager {
             }
             let facts = self.inner.thread_facts(thread_id).await;
             let descendants = descendants_of(thread_id, &facts);
-            for fact in &facts {
-                if &fact.thread_id == thread_id || !fact.workspace.is_dir() {
-                    continue;
-                }
-                if !crate::rewind::paths_overlap(&workspace, &fact.workspace) {
-                    continue;
-                }
-                if descendants.contains(&fact.thread_id) && fact.idle() {
-                    continue;
-                }
+            let scan = workspace.clone();
+            let conflict = tokio::task::spawn_blocking(move || {
+                facts.into_iter().find(|fact| {
+                    !(descendants.contains(&fact.thread_id) && fact.idle())
+                        && fact.workspace.is_dir()
+                        && crate::rewind::paths_overlap(&scan, &fact.workspace)
+                })
+            })
+            .await
+            .map_err(|error| ManagerError::Internal(error.to_string()))?;
+            if let Some(fact) = conflict {
                 return Err(ManagerError::Refused {
                     message: format!(
                         "another thread or agent session uses {}; restoring would erase its work",
@@ -13291,6 +13334,40 @@ impl ThreadManager {
             },
         )
         .await
+    }
+
+    // Check the destination under the lock that accepts a queue row
+    // or starts the turn. The switch gate can change it while we wait.
+    fn check_scheduled_send(
+        &self,
+        meta: &ThreadMeta,
+        scheduled: Option<&ScheduledRun>,
+    ) -> Result<(), ManagerError> {
+        if let Some(run) = scheduled {
+            if run
+                .provider
+                .as_ref()
+                .is_none_or(|(harness, agent)| meta.harness != *harness || &meta.agent_id != agent)
+            {
+                return Err(ManagerError::Conflict(
+                    "The thread's harness or agent changed. Update the task before sending its prompt.".into(),
+                ));
+            }
+            check_thread_controls(
+                meta.harness,
+                meta.runtime_mode,
+                run.reasoning_effort.as_deref(),
+                run.fast.unwrap_or(false),
+                &self.reported_efforts(meta.harness, &run.model),
+            )?;
+            if run.fast == Some(true) && meta.model_fast.get(&run.model) == Some(&false) {
+                return Err(ManagerError::Unsupported(format!(
+                    "model `{}` has no fast tier",
+                    run.model
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Sends one run of a scheduled task into the thread it continues
@@ -14352,21 +14429,8 @@ impl ThreadManager {
                 "thread {thread_id} is still working"
             )));
         }
-        if let Some(run) = &scheduled {
-            let meta = &record.meta;
-            check_thread_controls(
-                meta.harness,
-                meta.runtime_mode,
-                run.reasoning_effort.as_deref(),
-                run.fast.unwrap_or(false),
-                &self.reported_efforts(meta.harness, &run.model),
-            )?;
-            if run.fast == Some(true) && meta.model_fast.get(&run.model) == Some(&false) {
-                return Err(ManagerError::Unsupported(format!(
-                    "model `{}` has no fast tier",
-                    run.model
-                )));
-            }
+        if record.active.is_some() {
+            self.check_scheduled_send(&record.meta, scheduled.as_ref())?;
         }
         if side_start.is_some() && record.active.is_some() {
             return Err(ManagerError::Conflict(
@@ -14517,6 +14581,7 @@ impl ThreadManager {
                 "thread {thread_id} is closed"
             )));
         }
+        self.check_scheduled_send(&record.meta, scheduled.as_ref())?;
         // Recheck under the same gate as the accepting append. A fresh
         // send cannot join a queue or replace a session doing other work.
         if fresh_session {
@@ -14922,8 +14987,11 @@ impl ThreadManager {
         if replaces_binding {
             record.replace_peer_binding(grant.as_ref());
         }
+        let previous_handoff = record.meta.handoff_pending;
         let previous_conversation = fresh_session.then(|| {
+            record.meta.handoff_pending = false;
             let previous = (
+                record.meta.pending_rewind.take(),
                 record.meta.resume_id.take(),
                 record.meta.agent_fingerprint.take(),
                 record.meta.instructions.clone(),
@@ -14948,7 +15016,6 @@ impl ThreadManager {
             active.schedule = scheduled.as_ref().map(|run| run.task_id.clone());
         }
         let turn_id = dispatch.turn_id.clone();
-        let previous_handoff = record.meta.handoff_pending;
         if let Some((chain, native)) = continuation {
             // Recorded with the turn, so a restart that cuts this one short
             // too counts it as the same work (ADR-117).
@@ -15048,7 +15115,9 @@ impl ThreadManager {
                 if side_start.is_some() {
                     record.meta.start_id = None;
                 }
-                if let Some((resume_id, fingerprint, instructions)) = previous_conversation {
+                if let Some((pending, resume_id, fingerprint, instructions)) = previous_conversation
+                {
+                    record.meta.pending_rewind = pending;
                     record.meta.resume_id = resume_id;
                     record.meta.agent_fingerprint = fingerprint;
                     record.meta.instructions = instructions;
@@ -19815,7 +19884,8 @@ impl ThreadManager {
     }
 
     pub(crate) fn restore_problem(&self, workspace: &Path) -> Option<String> {
-        self.inner.restore_conflict(workspace)
+        self.inner
+            .restore_conflict_at(workspace, &crate::rewind::canonical_or_lexical(workspace))
     }
 
     /// Shows a durable error row on a thread whose interrupted restore was not
@@ -19991,6 +20061,14 @@ impl ThreadManager {
         filter: &ThreadFilter,
         project: Option<&str>,
     ) -> Vec<ThreadSummary> {
+        self.list_threads_snapshot(filter, project).await.0
+    }
+
+    pub(crate) async fn list_threads_snapshot(
+        &self,
+        filter: &ThreadFilter,
+        project: Option<&str>,
+    ) -> (Vec<ThreadSummary>, u32) {
         #[cfg(test)]
         if let Some(signal) = self
             .inner
@@ -20001,9 +20079,13 @@ impl ThreadManager {
         {
             signal.notify_one();
         }
+        let damaged;
         let handles: Vec<ThreadHandle> = {
             let threads = self.inner.threads.lock().await;
             let recovered = self.recovered();
+            // A repair publishes the new count under the write side of
+            // this lock. Do not acknowledge it without taking its handle.
+            damaged = self.damaged_count();
             threads
                 .values()
                 .chain(recovered.values())
@@ -20075,7 +20157,7 @@ impl ThreadManager {
                 .cmp(&a.last_activity)
                 .then_with(|| a.thread_id.as_str().cmp(b.thread_id.as_str()))
         });
-        summaries
+        (summaries, damaged)
     }
 
     /// Aggregated usage from the local ledger.
@@ -25087,7 +25169,10 @@ impl Inner {
             // The checkout is being restored by another thread's rewind. No
             // agent may start inside it until that cut commits, or its files
             // would change under the restore.
-            if let Some(conflict) = self.restore_conflict(Path::new(&record.meta.workspace_path)) {
+            if let Some(conflict) = self
+                .restore_conflict(Path::new(&record.meta.workspace_path))
+                .await
+            {
                 let end = TurnEnd::failed(conflict, None, true);
                 // This startup is over: a slot left "starting" would hold every
                 // later message back until rein restarts.
@@ -27679,7 +27764,10 @@ impl Inner {
         // scan reads: a turn that began before that scan makes the rewind
         // refuse, and one that began after it is refused here, before its
         // prompt can change files under the restore.
-        if let Some(conflict) = self.restore_conflict(Path::new(&record.meta.workspace_path)) {
+        if let Some(conflict) = self
+            .restore_conflict(Path::new(&record.meta.workspace_path))
+            .await
+        {
             if record.mark_promoted_claim(&dispatch.turn_id, QueuedClaimState::Refused) {
                 self.save_claim_change(&mut record, "a prompt held back by a rewind")
                     .await;
@@ -32764,19 +32852,11 @@ impl Inner {
         });
     }
 
-    /// One compaction pass below the horizon, in batches: replaced summaries,
-    /// then the streamed text of settled replies (ADR-229), then the rows
-    /// finished tool calls replaced (ADR-263).
-    async fn compact_journal(&self) {
+    fn compaction_holds(&self) -> HashSet<ThreadId> {
         // Keep each damaged thread and the records it points at. Global
         // cursors still advance past skipped rows so other threads make progress.
         let mut protected = HashSet::new();
-        for row in self
-            .quarantined
-            .get()
-            .into_iter()
-            .flat_map(|held| held.values())
-        {
+        for row in self.damaged_rows() {
             protected.insert(row.id.clone());
             protected.extend(row.parent.iter().flatten().cloned());
             protected.extend(row.references.iter().cloned());
@@ -32784,7 +32864,18 @@ impl Inner {
                 protected.insert(run.parent.clone());
             }
         }
-        self.journal.set_compaction_holds(protected);
+        for (parent, child) in self.unknown_runs.get().into_iter().flatten() {
+            protected.insert(parent.clone());
+            protected.extend(child.iter().cloned());
+        }
+        protected
+    }
+
+    /// One compaction pass below the horizon, in batches: replaced summaries,
+    /// then the streamed text of settled replies (ADR-229), then the rows
+    /// finished tool calls replaced (ADR-263).
+    async fn compact_journal(&self) {
+        self.journal.set_compaction_holds(self.compaction_holds());
         let head = match self.journal.head().await {
             Ok(head) => head,
             Err(error) => {
@@ -34526,11 +34617,23 @@ mod tests {
             ThreadMeta::for_tests(id.clone(), host.clone(), HarnessKind::Codex, Utc::now());
         let parent = ThreadId::new("parent");
         meta.parent_thread_id = Some(parent.clone());
+        let source = ThreadId::new("fork-source");
+        meta.forked_from = Some(crate::journal::ForkOrigin {
+            thread_id: source.clone(),
+            turn_id: TurnId::new("turn"),
+            project_path: None,
+            native_fork: false,
+            provider_turn_id: None,
+        });
         journal.upsert_thread(&meta).await.unwrap();
         let manager = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
         manager
             .hold_unknown_runs(vec![(parent.clone(), Some(id.clone()))])
             .await;
+        let protected = manager.inner.compaction_holds();
+        assert!(protected.contains(&id));
+        assert!(protected.contains(&parent));
+        assert!(protected.contains(&source));
         let all = ThreadFilter {
             include_children: true,
             ..Default::default()
@@ -34541,7 +34644,18 @@ mod tests {
             manager.recovery_list(None).await.unwrap()[0].reason,
             "supervisor"
         );
+        // Hold a record so the list waits after it has taken its
+        // handles. The repair must still cause a later list refresh.
+        let handle = manager.inner.threads.lock().await[id.as_str()].clone();
+        let busy = handle.lock().await;
+        let listing = manager.list_threads_snapshot(&all, None);
+        tokio::pin!(listing);
+        assert!(futures::poll!(&mut listing).is_pending());
         manager.retry_damaged_thread(&id).await.unwrap();
+        drop(busy);
+        let (rows, count) = listing.await;
+        assert!(rows.is_empty());
+        assert_eq!(count, 1);
         assert_eq!(manager.damaged_count(), 0);
         assert!(manager.get_thread(&id, 0).await.is_ok());
         assert_eq!(manager.list_threads(&all).await.len(), 1);
@@ -40785,10 +40899,15 @@ mod tests {
     async fn a_failed_fresh_run_cannot_give_back_a_conversation_an_edit_removed() {
         let workspace = tempfile::tempdir().unwrap();
         let host = HostId::new("host_test");
-        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let (fake, prompts) = FakeHarness::new().with_sent_prompts();
+        let manager = open_test_manager(fake, host.clone()).await;
         let mut events = manager.subscribe();
         let created = manager
-            .create_thread(new_thread(host, workspace.path(), "keep"))
+            .create_thread(new_thread(
+                host,
+                workspace.path(),
+                "earlier private context",
+            ))
             .await
             .unwrap();
         let thread = &created.thread_id;
@@ -40830,6 +40949,20 @@ mod tests {
                 .resume_id
                 .is_none()
         );
+        let fresh = manager
+            .send_message_fresh(thread, "plain run".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            settled_turn(&mut events, &fresh.turn_id).await,
+            TurnStatus::Completed
+        );
+        let sent = prompts.get();
+        let last = sent.last().unwrap();
+        assert!(last.contains("plain run"));
+        assert!(!last.contains("earlier private context"), "{last}");
+        let saved = thread_row(&manager, thread).await;
+        assert!(saved.pending_rewind.is_none() && !saved.handoff_pending);
         manager.shutdown().await;
     }
 
@@ -71234,6 +71367,26 @@ mod tests {
         manager.shutdown().await;
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recorded_restore_path_is_never_resolved_through_a_replacement_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = dir.path().canonicalize().unwrap().join("held");
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let manager = open_test_manager_with_journal(
+            FakeHarness::new(),
+            HostId::new("host_test"),
+            Arc::new(SqliteJournal::in_memory().await.unwrap()),
+        )
+        .await;
+        manager.inner.hold_unresolved_restore(&held);
+        std::os::unix::fs::symlink(&other, &held).unwrap();
+        assert!(manager.inner.restore_conflict(&other).await.is_none());
+        assert!(manager.inner.restore_conflict(&held).await.is_some());
+        manager.shutdown().await;
+    }
+
     #[tokio::test]
     async fn an_unreadable_restore_directory_holds_work_until_a_complete_scan() {
         let data = tempfile::tempdir().unwrap();
@@ -71301,9 +71454,14 @@ mod tests {
             .recover_pending_restores()
             .await
             .expect("recovery does not abort the daemon");
-        let message = manager.inner.restore_conflict(workspace.path()).unwrap();
+        let message = manager
+            .inner
+            .restore_conflict(workspace.path())
+            .await
+            .unwrap();
         assert!(message.contains("interrupted") && message.contains("restart rein"));
-        assert!(manager.inner.restore_conflict(data.path()).is_none());
+        assert!(message.contains(&path.display().to_string()));
+        assert!(manager.inner.restore_conflict(data.path()).await.is_none());
         assert!(manager.recovery_holds_folder(workspace.path()).await);
         assert!(!manager.recovery_holds_folder(data.path()).await);
         assert_eq!(

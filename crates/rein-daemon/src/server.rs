@@ -3297,6 +3297,7 @@ impl Connection {
                                 self.state.host_load.current(),
                             )),
                             thread_groups: Some(self.state.manager.thread_groups_enabled().await),
+                            ungroup_members: Some(true),
                             thread_moves: if crate::remote::account_or_admin(
                                 &self.state.devices,
                                 &self.origin,
@@ -3420,13 +3421,18 @@ impl Connection {
                     // summaries read after, so a client can keep the rows it
                     // holds from a later event (ADR-204).
                     let head_seq = self.state.manager.journal_head().await.ok();
+                    let (threads, damaged) = self
+                        .state
+                        .manager
+                        .list_threads_snapshot(&filter, None)
+                        .await;
                     Ok(ResponseBody::Threads {
-                        threads: self.state.manager.list_threads(&filter).await,
+                        threads,
                         damaged_thread_count: crate::remote::may_recover_threads(
                             &self.state.devices,
                             &self.origin,
                         )
-                        .then(|| self.state.manager.damaged_count()),
+                        .then_some(damaged),
                         head_seq,
                     })
                 }

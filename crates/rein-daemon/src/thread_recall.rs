@@ -1078,15 +1078,31 @@ impl ThreadRecall {
     /// The indexed entry journal row `seq` holds, read back and redacted
     /// with the redactor as it is now: a hit's snippet comes from here.
     pub async fn entry_at(&self, seq: u64) -> Result<Option<IndexEntry>, sqlx::Error> {
-        let json: Option<String> =
-            sqlx::query_scalar("SELECT event_json FROM daemon_wire_events WHERE seq = ?")
+        self.entry_for(seq, None).await
+    }
+
+    /// A hit may predate a repair or have been indexed by an older daemon.
+    /// Verify its source as well as the payload before returning the text.
+    pub(crate) async fn entry_for(
+        &self,
+        seq: u64,
+        expected: Option<&ThreadId>,
+    ) -> Result<Option<IndexEntry>, sqlx::Error> {
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT thread_id, event_json FROM daemon_wire_events WHERE seq = ?")
                 .bind(i64::try_from(seq).unwrap_or(i64::MAX))
                 .fetch_optional(&self.reader)
                 .await?;
-        let redactor = self.redactor();
-        Ok(json
-            .and_then(|json| serde_json::from_str::<Event>(&json).ok())
-            .and_then(|event| entry_of(&event, redactor.as_deref())))
+        let Some((owner, json)) = row else {
+            return Ok(None);
+        };
+        let owner = ThreadId::new(owner);
+        if expected.is_some_and(|id| id != &owner) {
+            return Ok(None);
+        }
+        Ok(crate::journal::owned_event(&json, &owner)
+            .ok()
+            .and_then(|event| entry_of(&event, self.redactor().as_deref())))
     }
 }
 
@@ -1146,7 +1162,7 @@ async fn read_batch(
         let seq: i64 = row.try_get("seq")?;
         let json: String = row.try_get("event_json")?;
         to_seq = seq;
-        let Ok(event) = serde_json::from_str::<Event>(&json) else {
+        let Ok(event) = crate::journal::owned_event(&json, thread_id) else {
             continue;
         };
         if let Some(entry) = entry_of(&event, redactor) {
@@ -1339,6 +1355,41 @@ mod tests {
             .search(&threads, &query, None, 20)
             .await
             .expect("search")
+    }
+
+    #[tokio::test]
+    async fn a_foreign_message_cannot_be_indexed_or_read_back_from_an_old_hit() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let owner = ThreadId::new("owner");
+        let other = ThreadId::new("other");
+        let seqs = journal
+            .append_wire(
+                &owner,
+                &[
+                    message("other", "t1", "m1", MessageRole::User, "foreign text"),
+                    message("owner", "t2", "m2", MessageRole::User, "ordinary text"),
+                ],
+            )
+            .await
+            .unwrap();
+        let recall = recall_over(&journal).await;
+        recall.catch_up(&owner, usize::MAX).await.unwrap();
+        assert_eq!(recall.indexed_entries(&owner).await.unwrap(), 1);
+        assert!(recall.entry_at(seqs[0]).await.unwrap().is_none());
+        assert!(
+            recall
+                .entry_for(seqs[1], Some(&other))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            recall
+                .entry_for(seqs[1], Some(&owner))
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

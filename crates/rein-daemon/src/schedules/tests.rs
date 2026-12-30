@@ -3954,6 +3954,13 @@ async fn a_refused_prompt_append_returns_the_first_due_time_even_for_run_now() {
         let runs = f.service.runs(&task.task_id).await.unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].outcome, ScheduleRunOutcome::Failed);
+        if !manual {
+            let mut edit = saved.draft();
+            edit.model = "fixed-model".into();
+            let updated = f.service.update(&task.task_id, edit).await.unwrap();
+            assert_eq!(updated.next_run_at, task.next_run_at);
+            assert_eq!(f.service.next_due().await, task.next_run_at);
+        }
         f.clock.advance(chrono::Duration::minutes(11));
         f.service.run_due_settled().await;
         let runs = f.service.runs(&task.task_id).await.unwrap();
@@ -3961,6 +3968,24 @@ async fn a_refused_prompt_append_returns_the_first_due_time_even_for_run_now() {
         assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
         assert_eq!(runs[0].scheduled_for, task.next_run_at);
     }
+}
+
+#[tokio::test]
+async fn a_paused_wakeup_recovers_its_slot_when_the_failure_is_saved() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let id = a_finished_thread(&f).await;
+    let task = wakeup_for(&f, &id, 10).await;
+    f.manager.fail_next_append("prompt refused");
+    f.service.fail_next_commit();
+    assert!(f.service.run_now(&task.task_id).await.is_err());
+    f.service.set_enabled(&task.task_id, false).await.unwrap();
+    f.clock.advance(backoff_for(1));
+    f.service.run_due_settled().await;
+    let paused = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
+    assert!(!paused.once_consumed);
+    assert!(paused.next_run_at.is_none());
+    let resumed = f.service.set_enabled(&task.task_id, true).await.unwrap();
+    assert_eq!(resumed.next_run_at, task.next_run_at);
 }
 
 #[tokio::test]
@@ -5200,6 +5225,25 @@ async fn an_unaccepted_manual_request_survives_without_spending_the_clock_slot()
         restarted.task(&task.task_id).await.unwrap().next_run_at,
         task.next_run_at
     );
+}
+
+#[tokio::test]
+async fn an_existing_thread_cannot_take_a_task_for_another_provider() {
+    for destination in [
+        ScheduleDestination::ContinueThread,
+        ScheduleDestination::FreshSession,
+    ] {
+        let (harness, prompts) = FakeHarness::new().with_sent_prompts();
+        let f = fixture(harness, Arc::new(ManualClock::at(Utc::now()))).await;
+        let id = a_finished_thread(&f).await;
+        let mut task = draft(&f.workspace_path, every_minute(), destination);
+        task.harness = HarnessKind::Codex;
+        let task = f.service.create_for_thread(task, id.clone()).await.unwrap();
+        let error = f.service.run_now(&task.task_id).await.unwrap_err();
+        assert!(error.to_string().contains("harness or agent"), "{error}");
+        assert_eq!(prompts.get().len(), 1);
+        assert_eq!(f.manager.thread_queue_len(&id).await, Some(0));
+    }
 }
 
 #[tokio::test]

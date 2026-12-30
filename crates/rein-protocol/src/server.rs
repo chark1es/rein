@@ -712,6 +712,11 @@ pub enum ResponseBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         thread_groups: Option<bool>,
+        /// Whether `UngroupThreads` reads `thread_ids`. An older daemon omits it
+        /// and would take out the whole group up to the cutoff.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        ungroup_members: Option<bool>,
         /// This computer's Labs switch. Absent on older daemons.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]

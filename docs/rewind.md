@@ -334,8 +334,11 @@ deletion.
 For both restore and rollback, rein writes the replacement beside the original and
 renames it into place after flushing the file with its permissions. It also stages
 replacement symlinks and compares their targets exactly, including a final slash.
-A short write leaves the previous file intact. After a crash, rein skips files it
-already put back and refuses to overwrite an edit it cannot account for.
+A short write leaves the previous file intact. If you edit a file before rein
+can replace it, rein leaves your edit alone and rolls back the earlier changes.
+After a crash, rein checks the temporary files named in the journal before
+removing them. It skips files it already put back and refuses to overwrite an
+edit it cannot account for.
 
 The answer reports what the restore really did: it says files were restored only
 when it wrote or removed at least one path. A path that already holds the

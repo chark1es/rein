@@ -229,3 +229,22 @@ fn moving_a_thread_uses_a_registered_project_and_an_explicit_computer() {
     let parsed: ClientRequest = serde_json::from_value(request.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), request);
 }
+
+#[test]
+fn an_ungroup_distinguishes_an_absent_list_from_no_members() {
+    for ids in [
+        None,
+        Some(vec![]),
+        Some(vec![rein_protocol::ThreadId::new("th_1")]),
+    ] {
+        let mut wire = serde_json::json!({"type":"ungroup_threads","group_id":"group"});
+        if let Some(ids) = &ids {
+            wire["thread_ids"] = serde_json::json!(ids);
+        }
+        let request: ClientRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        assert!(
+            matches!(request,ClientRequest::UngroupThreads{thread_ids,joined_before:None,..} if thread_ids == ids)
+        );
+    }
+}
