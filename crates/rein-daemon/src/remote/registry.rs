@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
-use rein_protocol::{HostId, PairScope, PairingConfirmation};
+use rein_protocol::{HostId, PairScope, PairingConfirmation, ProtoError, ProtoErrorCode};
 use rein_transport::keys::{KEY_LEN, read_secret_file, write_secret_file};
 use rein_transport::server_session::PairingPolicy;
 use serde::{Deserialize, Serialize};
@@ -273,6 +273,13 @@ impl std::fmt::Display for PersistError {
 }
 
 impl std::error::Error for PersistError {}
+
+fn confirmation_id(device_id: &str, key: &[u8; KEY_LEN]) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(device_id.as_bytes());
+    hash.update(key);
+    hash.finalize().to_hex().to_string()
+}
 
 /// The key a pairing decision applied to and whether it was a confirmation.
 /// `None` means there was no pending device to decide.
@@ -679,18 +686,27 @@ impl DeviceRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let before = guard.clone();
         let result = change(&mut guard);
-        let mut persisted = self.persist(&guard);
+        (result, self.persist_change(&mut guard, before, rollback))
+    }
+
+    fn persist_change(
+        &self,
+        guard: &mut HashMap<[u8; KEY_LEN], Entry>,
+        before: HashMap<[u8; KEY_LEN], Entry>,
+        rollback: bool,
+    ) -> Result<(), PersistError> {
+        let mut persisted = self.persist(guard);
         if let Err(error) = &persisted {
             if rollback {
                 *guard = before;
-            } else if let Err(sidecar) = self.record_removals(&before, &guard) {
+            } else if let Err(sidecar) = self.record_removals(&before, guard) {
                 persisted = Err(PersistError::new(format!(
                     "The removal holds only until rein restarts. Rein will retry saving it within a minute. Registry error: {error}. Revocation file error: {sidecar}"
                 )));
             }
         }
         self.invalidate_grants();
-        (result, persisted)
+        persisted
     }
 
     /// The path and repair instructions belong only on this computer.
@@ -1222,6 +1238,14 @@ impl DeviceRegistry {
         device_key: &[u8; KEY_LEN],
         daemon_key: &[u8; KEY_LEN],
     ) {
+        // A late relay notification must not replace a newer card.
+        let entries = self.read();
+        if !entries
+            .get(device_key)
+            .is_some_and(|entry| entry.pending && entry.device_id.as_deref() == Some(device_id))
+        {
+            return;
+        }
         let sas = rein_transport::pairing::short_auth_string(device_key, daemon_key);
         let mut list = self
             .confirmations
@@ -1233,6 +1257,7 @@ impl DeviceRegistry {
             device_name: device_name.to_owned(),
             sas,
             paired_at: chrono::Utc::now(),
+            confirmation_id: Some(confirmation_id(device_id, device_key)),
         });
     }
 
@@ -1242,23 +1267,29 @@ impl DeviceRegistry {
     /// A pending device does not expire: until the host decides, it stays
     /// blocked and listed rather than silently becoming an orphan.
     pub fn pending_confirmations(&self) -> Vec<PairingConfirmation> {
-        let live: std::collections::HashSet<String> = self
-            .read()
-            .values()
-            .filter(|entry| entry.pending)
-            .filter_map(|entry| entry.device_id.clone())
+        let entries = self.read();
+        let live: HashMap<_, _> = entries
+            .iter()
+            .filter(|(_, entry)| entry.pending)
+            .filter_map(|(key, entry)| Some((entry.device_id.as_deref()?, key)))
             .collect();
         let mut list = self
             .confirmations
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        list.retain(|entry| live.contains(&entry.device_id));
+        list.retain(|card| {
+            live.get(card.device_id.as_str()).is_some_and(|key| {
+                card.confirmation_id.as_deref()
+                    == Some(confirmation_id(&card.device_id, key).as_str())
+            })
+        });
         let mut out = list.clone();
         out.sort_by_key(|entry| std::cmp::Reverse(entry.paired_at));
         out
     }
 
-    /// Records the host's decision on a pending relay pairing.
+    /// Records the host's decision on a pending relay pairing. A missing
+    /// approval ID or a stale ID for either decision returns a conflict.
     ///
     /// Returns the key and the decision so the caller can admit or revoke it
     /// on the transport. `None` means the device is no longer pending, which
@@ -1273,43 +1304,65 @@ impl DeviceRegistry {
         &self,
         device_id: &str,
         confirm: bool,
-    ) -> (PairingDecision, Result<(), PersistError>) {
-        let (decided, persisted) = self.mutate(confirm, |entries| {
-            let key = entries
-                .iter()
-                .find(|(_, entry)| {
-                    entry.pending
-                        && entry.role == Role::Client
-                        && entry.device_id.as_deref() == Some(device_id)
-                })
-                .map(|(key, _)| *key)?;
-            if confirm {
-                let entry = entries.get_mut(&key)?;
-                entry.pending = false;
-                entry.verified = true;
-            } else if !entries.get_mut(&key)?.drop_connect_grant() {
-                entries.remove(&key);
-            }
-            Some(key)
-        });
-        self.confirmations
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|entry| entry.device_id != device_id || (confirm && persisted.is_err()));
-        let decided = decided.map(|key| (key, confirm));
+        expected: Option<&str>,
+    ) -> Result<(PairingDecision, Result<(), PersistError>), ProtoError> {
+        let mut entries = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        let Some(key) = entries.iter().find_map(|(key, entry)| {
+            (entry.pending
+                && entry.role == Role::Client
+                && entry.device_id.as_deref() == Some(device_id))
+            .then_some(*key)
+        }) else {
+            return Ok((None, Ok(())));
+        };
+        // An older app may reject without having read the pending list.
+        let current = confirmation_id(device_id, &key);
+        if (confirm || expected.is_some()) && expected != Some(current.as_str()) {
+            return Err(ProtoError::new(
+                ProtoErrorCode::Conflict,
+                "The pairing confirmation is missing or has changed",
+                "Refresh Settings → Devices and compare the digits again",
+            ));
+        }
+        let before = entries.clone();
+        let entry = entries.get_mut(&key).expect("pending under the same lock");
+        if confirm {
+            entry.pending = false;
+            entry.verified = true;
+        } else if !entry.drop_connect_grant() {
+            entries.remove(&key);
+        }
+        let persisted = self.persist_change(&mut entries, before, confirm);
         // A confirmation whose write failed was rolled back: the device is
         // still pending, so the caller must not admit it.
         let decided = if confirm && persisted.is_err() {
             None
         } else {
-            decided
+            self.confirmations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|card| card.device_id != device_id);
+            Some((key, confirm))
         };
         if let Err(error) = &persisted
             && let Some((_, false)) = decided
         {
             tracing::warn!(device = %device_id, %error, "a pairing rejection could not be saved");
         }
-        (decided, persisted)
+        Ok((decided, persisted))
+    }
+
+    #[cfg(test)]
+    pub(super) fn decide_current(
+        &self,
+        device_id: &str,
+        confirm: bool,
+    ) -> (PairingDecision, Result<(), PersistError>) {
+        let id = self
+            .key_for_device(device_id)
+            .map(|key| confirmation_id(device_id, &key));
+        self.decide_pending(device_id, confirm, id.as_deref())
+            .unwrap()
     }
 
     /// What `key` is authorised as, or `None` when it has no entry, is still
@@ -1988,7 +2041,7 @@ mod tests {
         assert!(devices.is_pending(&[7u8; KEY_LEN]));
         assert!(devices.authorization(&[7u8; KEY_LEN]).is_none());
         assert!(!devices.admitted_keys().contains(&[7u8; KEY_LEN]));
-        let (key, persisted) = devices.decide_pending("d1", true);
+        let (key, persisted) = devices.decide_current("d1", true);
         persisted.expect("persist");
         let (key, confirm) = key.expect("pending");
         assert_eq!(key, [7u8; KEY_LEN]);
@@ -2727,7 +2780,7 @@ mod tests {
         assert_eq!(devices.pending_confirmations().len(), 0);
 
         // Rejecting the relay pairing keeps the direct one.
-        let (decided, persisted) = devices.decide_pending("phone", false);
+        let (decided, persisted) = devices.decide_current("phone", false);
         persisted.expect("persist");
         assert_eq!(decided, Some((key, false)));
         assert!(devices.is_admitted(&key));
@@ -2774,7 +2827,7 @@ mod tests {
             .provision_scoped("d1", [7u8; KEY_LEN], vec![PairScope::View])
             .expect("persist");
         devices.fail_persist_once();
-        let (decided, persisted) = devices.decide_pending("d1", true);
+        let (decided, persisted) = devices.decide_current("d1", true);
         assert!(
             decided.is_none(),
             "a rolled-back confirmation admits nothing"
@@ -2784,7 +2837,7 @@ mod tests {
         assert!(devices.authorization(&[7u8; KEY_LEN]).is_none());
         // The in-memory card is still there for a retry, which persists.
         assert_eq!(devices.pending_confirmations().len(), 0);
-        let (decided, persisted) = devices.decide_pending("d1", true);
+        let (decided, persisted) = devices.decide_current("d1", true);
         persisted.expect("persist");
         assert!(decided.is_some());
         assert!(devices.is_admitted(&[7u8; KEY_LEN]));
@@ -2829,7 +2882,7 @@ mod tests {
             .provision_scoped("d1", [7u8; KEY_LEN], vec![PairScope::View])
             .expect("persist");
         devices.fail_persist_once();
-        let (decided, persisted) = devices.decide_pending("d1", false);
+        let (decided, persisted) = devices.decide_current("d1", false);
         assert_eq!(decided, Some(([7u8; KEY_LEN], false)));
         assert!(persisted.is_err());
         assert!(!devices.is_pending(&[7u8; KEY_LEN]));

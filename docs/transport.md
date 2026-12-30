@@ -1058,8 +1058,11 @@ daemon computes it from the key connect gave it and its own, and serves it via
 
 The host-side confirmation is an admission gate, not just advice: a relay-
 provisioned key is pending until the host sends `ConfirmPairing { device_id,
-confirm }` (`admin`). Confirming adds the key to the allowlist; rejecting removes
-and revokes it. The relay therefore cannot swap in a device key and use the
+confirm, confirmation_id }` (`admin`). The opaque ID names the device and the key
+behind the displayed digits. A changed key returns `conflict` and requires a
+fresh comparison. Older apps can approve only the key last listed on that
+connection and can reject without listing. Confirming adds the key to the
+allowlist. Rejecting removes and revokes it. The relay therefore cannot swap in a device key and use the
 granted scopes before a person compares the codes. This applies to QR pairings
 too: the QR pins the daemon key for the phone, but the host still learns the
 device key from the relay. Pending entries do not expire while undecided.

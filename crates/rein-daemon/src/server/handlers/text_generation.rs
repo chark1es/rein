@@ -295,6 +295,20 @@ async fn transcribe(
         None => (None, None),
     };
 
+    // The same choice check also runs just before handing audio to the
+    // generator. An older app cannot satisfy it by retrying the upload.
+    let generator_error = |error: DictationError| {
+        if speech_epoch.is_none() && matches!(error, DictationError::ChoiceChanged) {
+            ProtoError::new(
+                rein_protocol::ProtoErrorCode::Conflict,
+                error.to_string(),
+                "Update the app you recorded with, then record again.",
+            )
+        } else {
+            error.into_proto()
+        }
+    };
+
     // The recorded size is checked first: an oversized blob is never read
     // into memory.
     let (size, result) = match state
@@ -316,14 +330,19 @@ async fn transcribe(
                     LocalSpeechError::InvalidAudio(_) if !local_only => {
                         DictationError::ChoiceChanged.into()
                     }
-                    LocalSpeechError::NotReady => DictationError::ChoiceChanged.into(),
+                    LocalSpeechError::NotReady | LocalSpeechError::UnknownModel => {
+                        DictationError::ChoiceChanged.into()
+                    }
                     other => ProtoError::from(other),
                 }),
         ),
         Ok((info, _))
             if local_only || !state.local_speech.permits_generator(local_epoch.as_deref()) =>
         {
-            (info.size, Err(DictationError::ChoiceChanged.into()))
+            (
+                info.size,
+                Err(generator_error(DictationError::ChoiceChanged)),
+            )
         }
         Ok((info, bytes)) => (
             info.size,
@@ -334,7 +353,7 @@ async fn transcribe(
                     move || speech.permits_generator(local_epoch.as_deref())
                 })
                 .await
-                .map_err(ProtoError::from),
+                .map_err(generator_error),
         ),
         Err(BlobError::TooLarge { size, max }) => (
             size,

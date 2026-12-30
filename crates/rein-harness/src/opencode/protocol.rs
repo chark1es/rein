@@ -122,6 +122,20 @@ impl HistoryEnd {
     }
 }
 
+/// A newest-first page, split at idle messages. Each slice starts with
+/// its own end. Visit the executions oldest first to replay them in order.
+fn saved_executions(messages: &[Value]) -> Vec<&[Value]> {
+    let mut end = messages.len();
+    let mut executions = Vec::new();
+    for (index, message) in messages.iter().enumerate().rev() {
+        if message["type"] == "idle" {
+            executions.push(&messages[index..end]);
+            end = index;
+        }
+    }
+    executions
+}
+
 const STATUS_ATTEMPTS: u8 = 3;
 
 /// The normaliser for one OpenCode server event stream.
@@ -489,33 +503,58 @@ impl OpenCodeParser {
                     || created_ms(value).is_some_and(|time| time <= self.turn_since_ms as f64)))
     }
 
-    /// Compare the newest history segment with the live execution. A known
-    /// message outweighs the wall clock, including after a backwards jump.
-    pub(super) fn history_matches(&self, idle: &Value, messages: &[Value]) -> Option<bool> {
-        if idle["id"]
+    fn pending_user(&self, message: &Value) -> bool {
+        message["type"] == "user"
+            && message["id"]
+                .as_str()
+                .is_some_and(|id| self.admission.is_pending(id))
+    }
+
+    fn seen_execution(&self, segment: &[Value]) -> bool {
+        segment[0]["executionID"]
             .as_str()
-            .is_some_and(|id| self.retired.contains(id))
-        {
-            return Some(false);
-        }
-        if let (Some(id), Some(own)) = (idle["executionID"].as_str(), &self.execution) {
-            return Some(id == own);
-        }
-        let mut known = false;
-        for id in messages.iter().filter_map(|message| message["id"].as_str()) {
-            if self.messages.contains(id) || self.admission.is_pending(id) {
-                return Some(true);
+            .into_iter()
+            .chain(segment.iter().filter_map(|m| m["id"].as_str()))
+            .any(|id| self.retired.contains(id))
+    }
+
+    /// A steer can have run after the open execution while both ends were
+    /// lost. Look past just those steers for the execution we actually saw.
+    /// A known message outweighs the clock, including after a backwards jump.
+    pub(super) fn open_history_end(&self, messages: &[Value], since: i64) -> Option<HistoryEnd> {
+        let mut fallback = None;
+        for (index, segment) in saved_executions(messages).into_iter().rev().enumerate() {
+            let idle = &segment[0];
+            let body = &segment[1..];
+            if self.seen_execution(segment) {
+                break;
             }
-            if self.retired.contains(id) {
-                return Some(false);
+            let execution = idle["executionID"].as_str().zip(self.execution.as_deref());
+            let mut ids = body.iter().filter_map(|m| m["id"].as_str());
+            if execution.map_or_else(
+                || ids.any(|id| self.messages.contains(id)),
+                |(id, own)| id == own,
+            ) {
+                return super::stream::history_end(segment, None);
             }
-            known = true;
+            if body.iter().any(|m| self.pending_user(m)) {
+                // Without an execution id the steer may have joined the
+                // open run itself. Prefer its oldest possible delivery.
+                if execution.is_none() {
+                    fallback = Some(segment);
+                }
+                continue;
+            }
+            if index == 0
+                && execution.is_none()
+                && (self.messages.is_empty() || !body.iter().any(|m| m["id"].is_string()))
+                && idle["time"]["created"].as_f64() != Some(since as f64)
+            {
+                return super::stream::history_end(segment, Some(since));
+            }
+            break;
         }
-        if known && !self.messages.is_empty() {
-            Some(false)
-        } else {
-            None
-        }
+        super::stream::history_end(fallback?, None)
     }
 
     pub(super) fn awaiting_post(&mut self) -> bool {
@@ -737,50 +776,58 @@ impl OpenCodeParser {
     /// A missing receipt can belong to the held execution itself, or to a
     /// whole later execution whose delivery, reply and end we all missed.
     pub(super) fn settle_inbox_history(&mut self, messages: &[Value]) -> Vec<HarnessEvent> {
-        let idle = &messages[0];
-        let segment = messages[1..].iter().take_while(|m| m["type"] != "idle");
-        let delivered: HashSet<_> = segment
-            .clone()
-            .filter(|m| m["type"] == "user")
-            .filter_map(|m| m["id"].as_str())
-            .filter(|id| self.admission.is_pending(id))
-            .map(str::to_owned)
-            .collect();
-        let already_seen = idle["executionID"]
-            .as_str()
-            .into_iter()
-            .chain(idle["id"].as_str())
-            .chain(segment.filter_map(|m| m["id"].as_str()))
-            .any(|id| self.retired.contains(id));
-        if delivered.is_empty() || already_seen {
-            return if idle["outcome"] == "succeeded" {
-                self.admission.settle_idle(&delivered)
-            } else {
-                Vec::new()
-            };
-        }
-
-        // Like a live delivery, carry the held usage into the new result.
-        // Only the matching writes get receipts. The others remain uncertain.
-        let Some(end) = super::stream::history_end(messages, None) else {
-            return Vec::new();
-        };
-        let receipts = self
-            .admission
-            .pending_ids()
-            .filter(|id| delivered.contains(*id))
-            .map(|id| (id.to_owned(), true))
-            .collect();
         let mut events = Vec::new();
-        self.admission.observe(receipts, &mut events);
-        self.reset_turn();
-        self.open_turn(event_ms(Some(end.created_ms)));
-        self.messages.extend(delivered);
-        self.execution = idle["executionID"].as_str().map(str::to_owned);
-        let probe = self.turn_probe().expect("just opened");
-        events.extend(self.settle_from_history(&probe, &end));
+        for segment in saved_executions(messages) {
+            if !self.admission.holds() {
+                break;
+            }
+            let delivered: HashSet<_> = segment[1..]
+                .iter()
+                .filter(|m| self.pending_user(m))
+                .filter_map(|m| m["id"].as_str().map(str::to_owned))
+                .collect();
+            if delivered.is_empty() {
+                continue;
+            }
+            if self.seen_execution(segment) {
+                events.extend(self.admission.confirm_delivered(&delivered));
+                continue;
+            }
+
+            // Like a live delivery, carry held usage into the next result.
+            // Keep its receipts ahead of that reply, after all earlier replies.
+            let receipts = self
+                .admission
+                .pending_ids()
+                .filter(|id| delivered.contains(*id))
+                .map(|id| (id.to_owned(), true))
+                .collect();
+            let mut accepted = Vec::new();
+            self.admission.observe(receipts, &mut accepted);
+            events.extend(accepted);
+            let end = super::stream::history_end(segment, None).expect("starts with idle");
+            self.reset_turn();
+            self.open_turn(event_ms(Some(end.created_ms)));
+            self.messages.extend(delivered);
+            self.execution = segment[0]["executionID"].as_str().map(str::to_owned);
+            let probe = self.turn_probe().expect("just opened");
+            events.extend(self.settle_from_history(&probe, &end));
+        }
         if self.admission.holds() {
-            events.extend(self.admission.settle_idle(&HashSet::new()));
+            // A failed execution may fill the page without identifying the
+            // steer. Give history time to catch up, then release only the
+            // verified completion and leave unproven deliveries uncertain.
+            if events.is_empty() && messages[0]["outcome"] != "succeeded" {
+                self.status_errors += 1;
+                if self.status_errors < STATUS_ATTEMPTS {
+                    return events;
+                }
+                self.status_errors = 0;
+                events.push(HarnessEvent::Notice {
+                    message: "OpenCode stopped, but its history did not confirm the pending steer. Check the session before sending it again.".into(),
+                });
+            }
+            events.extend(self.admission.close());
         }
         events
     }

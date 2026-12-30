@@ -168,6 +168,7 @@ mod tests {
         let connection = Connection {
             state: state.clone(),
             hello_done: true,
+            pairing_cards: Default::default(),
             topics: Arc::new(RwLock::new(vec![Topic::All])),
             ready: Arc::new(AtomicBool::new(true)),
             last_seq: Arc::new(AtomicU64::new(0)),

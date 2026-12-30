@@ -1070,6 +1070,10 @@ pub struct PairingConfirmation {
     pub sas: String,
     /// When the daemon first saw the device.
     pub paired_at: DateTime<Utc>,
+    /// Names this device with the key its digits were made from. Opaque.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub confirmation_id: Option<String>,
 }
 
 /// Alphabet of the pairing short code: Crockford base32 (no I, L, O, U).
