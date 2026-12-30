@@ -22,6 +22,40 @@ pub(super) const HELD_CODE_HINT: &str = "Pick another agent for this thread, or,
 #[derive(Debug)]
 pub(super) struct FolderBusy;
 
+/// A timed-out inspection can still hold this lock on a stalled mount.
+/// Bound the wait to enter, without cancelling checkout hooks once inside.
+async fn hold_for_start(creator: &WorktreeCreator, path: &Path) -> Result<FolderHold, String> {
+    tokio::time::timeout(Duration::from_secs(15), creator.hold_folder(path))
+        .await
+        .map_err(|_| {
+            format!(
+                "An earlier checkout, setup or folder check is still using {}.",
+                path.display()
+            )
+        })
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn a_retry_stops_waiting_for_a_stalled_folder_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let creator = WorktreeCreator::new(
+        dir.path().to_owned(),
+        Arc::new(crate::worktrees::settings::WorktreeSettingsStore::in_memory()),
+    );
+    let held = creator.hold_folder(dir.path()).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(16),
+        hold_for_start(&creator, dir.path()),
+    )
+    .await
+    .expect("the start wait is bounded");
+    assert!(result.unwrap_err().contains("folder check"));
+    assert!(creator.try_hold_folder(dir.path()).is_none());
+    drop(held);
+    assert!(hold_for_start(&creator, dir.path()).await.is_ok());
+}
+
 /// Told that a thread's worktree is being checked out at its path again, and that
 /// it is back, so what forgot the folder (the IDE roots, Settings → Worktrees)
 /// learns it again. Must not wait.
@@ -181,8 +215,18 @@ impl ThreadManager {
                 "rein made no worktree for this thread".into(),
             ));
         };
+        let folder = hold_for_start(creator, &target.path)
+            .await
+            .map_err(ManagerError::Conflict)?;
         self.inner
-            .bring_worktree_back(creator, &handle, &target.path, choice, person_started)
+            .bring_worktree_back(
+                creator,
+                folder,
+                &handle,
+                &target.path,
+                choice,
+                person_started,
+            )
             .await
             .map_err(|error| {
                 let (message, hint) = error.explain();
@@ -540,9 +584,24 @@ impl Inner {
                 record.meta.parent_thread_id.is_none() && turn.grant().is_none(),
             )
         };
+        let folder = match hold_for_start(creator, &path).await {
+            Ok(folder) => folder,
+            Err(message) => {
+                self.fail_session(
+                    handle.clone(),
+                    Some(generation),
+                    turn,
+                    message,
+                    Some(
+                        "Check that the folder is connected and retry when setup finishes.".into(),
+                    ),
+                )
+                .await;
+                return false;
+            }
+        };
         if target.is_none() {
-            // Another thread may be bringing this folder back.
-            drop(creator.hold_folder(&path).await);
+            drop(folder);
             let (thread_id, forked) = {
                 let record = handle.lock().await;
                 let meta = &record.meta;
@@ -585,6 +644,7 @@ impl Inner {
         let Err(error) = self
             .bring_worktree_back(
                 creator,
+                folder,
                 handle,
                 &path,
                 RestoreChoice::default(),
@@ -644,14 +704,6 @@ impl Inner {
             .map_err(|error| format!("could not read this checkout's git config: {error}")))
     }
 
-    /// Waits until nobody holds the thread's folder.
-    pub(super) async fn folder_is_free(&self, handle: &ThreadHandle) {
-        if let Some(creator) = self.worktrees.get() {
-            let folder = std::path::PathBuf::from(&handle.read().await.meta.workspace_path);
-            drop(creator.hold_folder(&folder).await);
-        }
-    }
-
     /// Tells the person, once for each change, which of their own git settings
     /// a fork's checkout goes without.
     pub(super) async fn tell_left_out(&self, record: &mut ThreadRecord, left_out: &[String]) {
@@ -694,12 +746,12 @@ impl Inner {
     async fn bring_worktree_back(
         self: &Arc<Self>,
         creator: &WorktreeCreator,
+        folder: FolderHold,
         handle: &ThreadHandle,
         path: &Path,
         choice: RestoreChoice,
         person_started: bool,
     ) -> Result<(), RestoreError> {
-        let folder = creator.hold_folder(path).await;
         // Read under the hold: a thread that shares the folder may just have
         // brought it back, and recorded that for this one.
         let (thread_id, target) = {
@@ -827,12 +879,17 @@ impl Inner {
         let person_started = handle.read().await.meta.parent_thread_id.is_none();
         // A folder that is gone comes back first, still without its setup.
         let choice = RestoreChoice::default();
-        self.bring_worktree_back(creator, handle, path, choice, person_started)
+        let folder = hold_for_start(creator, path)
+            .await
+            .map_err(ManagerError::Conflict)?;
+        self.bring_worktree_back(creator, folder, handle, path, choice, person_started)
             .await
             .map_err(|error| refused(error.explain()))?;
         // From the look at the record to the change of it: whoever comes next
         // finds the setup done and recorded, or not done.
-        let folder = creator.hold_folder(path).await;
+        let folder = hold_for_start(creator, path)
+            .await
+            .map_err(ManagerError::Conflict)?;
         let (thread_id, target) = {
             let record = handle.read().await;
             (record.meta.thread_id.clone(), Target::of(&record.meta))

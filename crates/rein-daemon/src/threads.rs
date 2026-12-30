@@ -23689,14 +23689,18 @@ impl Inner {
                 Err(error) => break Err(error),
                 Ok(None) => {}
             }
-            // The permit is already released before waiting for setup.
-            self.folder_is_free(&handle).await;
+            // The permit is already released before the bounded folder wait.
             if !self.worktree_ready(&handle, generation).await {
                 return;
             }
             // For a turn that is over nothing is checked out: that is handled
             // where the session is built, below.
-            left_missing = !self.worktree_is_there(&handle).await;
+            left_missing = match tokio::time::timeout(
+                Duration::from_secs(15), self.worktree_is_there(&handle),
+            ).await {
+                Ok(present) => !present,
+                Err(_) => break Err("Checking the agent's working folder timed out. Check that the folder is connected.".into()),
+            };
         };
         let (launch, held) = match checked {
             Ok(ready) => ready,
