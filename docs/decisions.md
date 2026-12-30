@@ -3191,8 +3191,9 @@ and drops the last speed during it); nothing for 5 minutes stops it.
 **Cancel.** Git runs in its own process group (on Windows, `taskkill /T`), so
 `cancel_project_clone` also stops the transport helper and index-pack.
 The daemon removes only its own marked Git metadata when it is the sole
-entry and still has the initial unborn layout (ADR-314), and an empty
-directory it created. Files already checked out may
+entry and still matches the initial Git files (ADR-314), and an empty
+directory it created. Verification has one second. If it runs out of time,
+keep the folder and its record for a retry. Files already checked out may
 include someone’s work. If they remain, the cancelled snapshot carries an
 error and the app shows the folder and suggests cloning elsewhere. The
 request answers within about three seconds. A still-running reply is
@@ -24377,9 +24378,10 @@ the clone can clear only the recorded owner's marker, even after a restart.
 Check the directory identity before and after clearing the marker
 and again at registration. Keep the checkout even if registration fails. A failed
 job can remove its marked Git metadata only in the initial unborn layout with no
-refs, logs or index, and an empty folder it created. On retry, check the complete
-template and configuration under the destination lock, including after moving
-the metadata aside. Leave unmarked older partial
+refs, logs or index, and an empty folder it created. Both the original job
+and a retry check the complete template and configuration, including after
+moving the metadata aside. The job still owns the reservation during cleanup.
+A retry holds the destination lock for the checks and removal. Leave unmarked older partial
 clones and any folder with other entries for manual inspection. Compare remotes
 as the project list does (including non-default ports and case-sensitive paths).
 For local file URLs accept an optional `.git` suffix unless the two paths

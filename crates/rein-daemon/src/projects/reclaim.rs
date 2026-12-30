@@ -6,9 +6,46 @@ use crate::worktrees::git;
 use rein_protocol::CloneState;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 impl ProjectService {
+    /// The job still owns the destination until this returns. Spend only
+    /// half the shutdown wait on verification and leave the record on doubt.
+    pub(super) async fn clean_failed_clone(
+        &self,
+        record: &Unfinished,
+        url: &str,
+        opened: &same_file::Handle,
+    ) -> bool {
+        let path = &record.path;
+        if super::is_empty_dir(path) {
+            if record.fresh {
+                let _ = std::fs::remove_dir(path);
+            }
+        } else {
+            if !holds_only_git(path) {
+                return false;
+            }
+            let budget = super::SHUTDOWN_CLONE_WAIT / 2;
+            let deadline = Instant::now() + budget;
+            let Ok(Some(expected)) = tokio::time::timeout(budget, pristine(record, url)).await
+            else {
+                return false;
+            };
+            if super::check_destination(path, opened).is_err()
+                || self.unfinished_at(path).as_ref() != Some(record)
+                || self.refuse_chats_root(path).is_err()
+                || !super::discard_if(record, Some(deadline), |git| {
+                    matches_template(git, &expected)
+                })
+            {
+                return false;
+            }
+        }
+        self.forget_unfinished(path, &record.owner);
+        true
+    }
+
     pub(super) async fn reclaim_leftover(&self, record: &Unfinished, url: &str) -> bool {
         let path = &record.path;
         if record.checked_out
@@ -35,7 +72,7 @@ impl ProjectService {
         {
             return false;
         }
-        super::discard_if(record, |git| matches_template(git, &expected))
+        super::discard_if(record, None, |git| matches_template(git, &expected))
     }
 }
 

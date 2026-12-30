@@ -424,7 +424,7 @@ impl ProjectService {
                 check_effect()?;
                 if let Err(failure) = result {
                     let mut error = failure.into_error();
-                    if !self.clean_failed_clone(&record) {
+                    if !self.clean_failed_clone(&record, &url, &opened).await {
                         error.hint = Some(incomplete_checkout(&path).message);
                     }
                     return Err(error);
@@ -904,19 +904,6 @@ impl ProjectService {
         Ok(())
     }
 
-    /// Called only after the child exited and the destination was checked.
-    fn clean_failed_clone(&self, record: &Unfinished) -> bool {
-        if is_empty_dir(&record.path) {
-            if record.fresh {
-                let _ = std::fs::remove_dir(&record.path);
-            }
-        } else if !discard_partial(record) {
-            return false;
-        }
-        self.forget_unfinished(&record.path, &record.owner);
-        true
-    }
-
     /// Records a clone as started; it stays recorded until its folder is a
     /// repository or is gone again.
     fn note_unfinished(&self, clone: Unfinished) {
@@ -1055,7 +1042,7 @@ impl ProjectService {
             }
             check_effect().map_err(Some)?;
             if let Err(failure) = result {
-                kept = !self.clean_failed_clone(&record);
+                kept = !self.clean_failed_clone(&record, &url, &opened).await;
                 return Err(match failure {
                     clone::CloneFailure::Cancelled => None,
                     failure => Some(failure.into_error()),
@@ -1449,11 +1436,11 @@ fn unborn_clone(git: &Path) -> bool {
 
 /// Only remove Git metadata carrying this clone's marker, never the
 /// checkout recursively. A concurrent chat or a person's files survive.
-fn discard_partial(record: &Unfinished) -> bool {
-    discard_if(record, |_| true)
-}
-
-fn discard_if(record: &Unfinished, verified: impl Fn(&Path) -> bool) -> bool {
+fn discard_if(
+    record: &Unfinished,
+    deadline: Option<Instant>,
+    verified: impl Fn(&Path) -> bool,
+) -> bool {
     let path = &record.path;
     let git = path.join(".git");
     if check_effect().is_err()
@@ -1488,7 +1475,13 @@ fn discard_if(record: &Unfinished, verified: impl Fn(&Path) -> bool) -> bool {
     };
     let quarantine = temp.keep();
     let moved = quarantine.join("partial");
-    if check_effect().is_err() || !verified(&git) || std::fs::rename(&git, &moved).is_err() {
+    // Once moved, finish the identity and contents checks. A timeout must
+    // leave an unverified clone at its original path for the next retry.
+    if check_effect().is_err()
+        || !verified(&git)
+        || deadline.is_some_and(|end| Instant::now() >= end)
+        || std::fs::rename(&git, &moved).is_err()
+    {
         let _ = std::fs::remove_dir(&quarantine);
         return false;
     }
@@ -2066,12 +2059,13 @@ mod tests {
         assert_eq!(service.known_repository(&project.id), project.repo);
         std::fs::write(&config, "[rein]\n incomplete = mine\n").unwrap();
         assert_eq!(open().await.unwrap_err().code, ProtoErrorCode::Conflict);
-        assert!(!discard_partial(&Unfinished {
+        let record = Unfinished {
             checked_out: false,
             path: path.clone(),
             owner: "mine".into(),
-            fresh: true
-        }));
+            fresh: true,
+        };
+        assert!(!discard_if(&record, None, |_| true));
         std::fs::write(&config, vec![b' '; 1024 * 1024 + 1]).unwrap();
         assert!(open().await.is_err());
         assert!(config.is_file());
@@ -2393,13 +2387,16 @@ mod tests {
         (format!("http://127.0.0.1:{port}/acme/huge.git"), task)
     }
 
-    async fn wait_for_dir(path: &Path) {
+    // Stop only once Git has written the origin. Before that the repository
+    // cannot be identified and cleanup must leave it in place.
+    async fn wait_for_origin(path: &Path, url: &str) {
         for _ in 0..100 {
-            if path.exists() {
+            if std::fs::read_to_string(path.join(".git/config")).is_ok_and(|s| s.contains(url)) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        panic!("the clone never wrote its origin");
     }
 
     #[tokio::test]
@@ -2859,7 +2856,8 @@ mod tests {
             fresh: true,
         };
         projects.note_unfinished(record.clone());
-        assert!(!projects.clean_failed_clone(&record));
+        let opened = same_file::Handle::from_path(&path).unwrap();
+        assert!(!projects.clean_failed_clone(&record, url, &opened).await);
         let retry = projects
             .start_clone(url, None, Some("api"), None, None)
             .await;
@@ -3271,7 +3269,7 @@ mod tests {
             .await
             .unwrap();
         let target = PathBuf::from(&started.path);
-        wait_for_dir(&target).await;
+        wait_for_origin(&target, &url).await;
 
         projects.shutdown().await;
         assert!(!target.exists(), "the partial folder is removed");
@@ -3327,11 +3325,11 @@ mod tests {
         };
         let config = path.join(".git/config");
         std::fs::write(&config, "[rein]\n incomplete = cln_b\n").unwrap();
-        assert!(!discard_partial(&record));
+        assert!(!discard_if(&record, None, |_| true));
         assert!(config.exists());
         std::fs::write(&config, "[rein]\n incomplete = cln_a\n").unwrap();
         std::fs::create_dir(path.join("first-chat")).unwrap();
-        assert!(!discard_partial(&record));
+        assert!(!discard_if(&record, None, |_| true));
         assert!(path.join("first-chat").is_dir());
     }
 
@@ -3463,7 +3461,7 @@ mod tests {
             .await
             .unwrap();
         let target = PathBuf::from(&started.path);
-        wait_for_dir(&target).await;
+        wait_for_origin(&target, &url).await;
 
         // A second clone into the same folder is refused while one runs.
         let busy = projects
@@ -3477,6 +3475,35 @@ mod tests {
         assert!(cancelled.error.is_none());
         assert!(!target.exists(), "the partial folder is removed");
         assert!(projects.list().await.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_keeps_a_persons_file_inside_git_and_the_unfinished_record() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        if !origin_repo(&home.path().join("probe")) {
+            return;
+        }
+        let (url, server) = silent_server().await;
+        let projects = Arc::new(service(data.path(), home.path()));
+        let started = projects
+            .start_clone(&url, None, None, None, None)
+            .await
+            .unwrap();
+        let target = Path::new(&started.path);
+        wait_for_origin(target, &url).await;
+        let notes = target.join(".git/description");
+        std::fs::write(&notes, "mine").unwrap();
+        let cancelled = projects.cancel_clone(&started.clone_id).await.unwrap();
+        assert_eq!(cancelled.state, CloneState::Cancelled);
+        assert!(cancelled.error.is_some());
+        assert_eq!(std::fs::read_to_string(notes).unwrap(), "mine");
+        let reopened = service(data.path(), home.path());
+        assert_eq!(
+            reopened.unfinished_at(target).unwrap().owner,
+            started.clone_id
+        );
         server.abort();
     }
 
@@ -3572,6 +3599,9 @@ mod tests {
         // Git is waiting for an HTTP reply. Advance the stall timer only
         // after the real connection exists, without a wall-clock race.
         tokio::time::pause();
+        tokio::time::advance(STALL_TIMEOUT + Duration::from_secs(1)).await;
+        // Cleanup runs real Git commands under its own short deadline.
+        tokio::time::resume();
         let error = add.await.unwrap_err();
         assert!(error.message.contains("no progress"), "{error:?}");
         drop(socket);
