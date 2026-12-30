@@ -585,7 +585,16 @@ pub(crate) fn is_own_lock(locked: &Path) -> bool {
 /// Deletes a recorded entry whose registration is gone, unless something
 /// wrote to it after its last check or a program still has it open; then
 /// the record says so and the entry is kept.
-fn delete_entry(moved: &Path, record_path: &Path, mut record: Record) {
+fn delete_entry(moved: &Path, record_path: &Path, record: Record) {
+    delete_with(moved, record_path, record, remove_tree)
+}
+
+fn delete_with(
+    moved: &Path,
+    record_path: &Path,
+    mut record: Record,
+    remove: impl FnOnce(&Path) -> io::Result<()>,
+) {
     let changed = record
         .checked_at()
         .is_some_and(|at| changed_since(moved, at, record.listing.as_deref()));
@@ -598,19 +607,19 @@ fn delete_entry(moved: &Path, record_path: &Path, mut record: Record) {
         );
         return;
     }
-    match remove_tree(moved) {
+    // Once the first unlink happens the old listing is no longer proof
+    // that a retry is safe. A crash during removal must leave a kept entry.
+    record.phase = Phase::Kept;
+    if let Err(error) = save_record(record_path, &record) {
+        tracing::warn!(%error,path=%moved.display(),"could not protect an interrupted trash removal");
+        return;
+    }
+    match remove(moved) {
         Ok(()) => {
             let _ = std::fs::remove_file(record_path);
         }
         Err(error) => {
-            tracing::warn!(
-                %error,
-                path = %moved.display(),
-                "could not delete a removed worktree; the next start tries again"
-            );
-            // What is left of it passed the check, and does not look like it.
-            record.checked_at = None;
-            let _ = save_record(record_path, &record);
+            tracing::warn!(%error,path=%moved.display(),"kept a partially removed worktree for inspection")
         }
     }
 }
@@ -1397,6 +1406,29 @@ mod tests {
         let _ = sweep(std::slice::from_ref(&l.root)).map(|sweep| sweep.join());
         assert!(moved.is_dir() && record.is_file(), "kept");
         assert!(!l.wt.exists() && !other.exists());
+    }
+
+    #[test]
+    fn a_partial_deletion_stays_kept_across_a_restart() {
+        let l = linked("partial");
+        let identity = prove(&l.wt, &l.admin).unwrap();
+        let mut aside = Aside::begin(&l.wt, &l.trash(), &identity).unwrap();
+        assert!(matches!(aside.move_from(&l.wt), MoveAside::Moved));
+        aside.mark_dropped(SystemTime::now()).unwrap();
+        let moved = aside.moved();
+        let path = aside.record_path();
+        delete_with(&moved, &path, aside.record, |folder| {
+            std::fs::remove_file(folder.join("README.md"))?;
+            Err(io::Error::other("interrupted"))
+        });
+        assert!(!moved.join("README.md").exists());
+        assert_eq!(load_record(&path).unwrap().phase, Phase::Kept);
+        std::fs::write(moved.join("new"), "new work").unwrap();
+        let _ = sweep(std::slice::from_ref(&l.root)).map(|task| task.join());
+        assert_eq!(
+            std::fs::read_to_string(moved.join("new")).unwrap(),
+            "new work"
+        );
     }
 
     /// A dropped entry is deleted; one written to after its last check is
