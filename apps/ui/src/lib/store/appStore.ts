@@ -3994,8 +3994,9 @@ function cacheTargetFor(key: MachineKey): string | null {
   const machine = machineIdOf(key);
   if (machine) return `machine:${machine}`;
   // A computer added over SSH is never this device's own pairing; its
-  // threads are not saved here (ADR-142).
-  if (sshIdOf(key) !== null) return null;
+  // threads are not saved here (ADR-142). Nor is a WSL distribution, whose key
+  // names it already.
+  if (sshIdOf(key) !== null || wslDistroOf(key) !== null) return null;
   if (config.pairing) return null;
   if (config.localSecure) {
     const pin = pinnedDaemonKey();

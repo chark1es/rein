@@ -411,6 +411,19 @@ describe("thread group writes across computers (ADR-145)", () => {
     ]);
   });
 
+  it("takes back a pin that waits for a directly paired computer", async () => {
+    const { setKeptDataTarget } = await import("@/lib/store/refusals");
+    setKeptDataTarget((machine) => (machine === "local" ? "paired:a" : machine));
+    setStatus("local", "reconnecting");
+    const desk = group().members.filter((row) => row.title === "t_desk");
+    await groups.pinThreadGroup(group(), desk, true);
+    expect(groups.pendingGroupWrites()).toEqual([expect.objectContaining({ pin: true })]);
+    // Its row is not pinned yet; that it will be is what counts.
+    expect(groups.pinnedMembers(group()).map((row) => row.title)).toEqual(["t_desk"]);
+    await groups.unpinThreadGroup(group());
+    expect(groups.pendingGroupWrites()).toEqual([]);
+  });
+
   it("holds back a change an older build left without saying whose it is", async () => {
     const left = (machine: string) => ({
       kind: "ungroup",
@@ -420,15 +433,20 @@ describe("thread group writes across computers (ADR-145)", () => {
       id: `old.${machine}`,
       at: Date.now(),
     });
-    for (const machine of ["local", LAPTOP]) {
+    for (const machine of ["local", "wsl:Ubuntu", LAPTOP]) {
       window.localStorage.setItem(
         `rein.threadGroups.pending:ungroup:${machine}:g_old`,
         JSON.stringify(left(machine)),
       );
     }
     await boot();
-    // The laptop's key is its own; any pairing can be `local`.
-    expect(groups.pendingGroupWrites()).toEqual([expect.objectContaining({ machine: LAPTOP })]);
+    const waiting = () => groups.pendingGroupWrites().map((write) => write.machine);
+    // Every key names its computer, and `local` is this device's own daemon.
+    expect(waiting().sort()).toEqual(["local", LAPTOP, "wsl:Ubuntu"]);
+    // But any pairing can be `local`.
+    const { setKeptDataTarget } = await import("@/lib/store/refusals");
+    setKeptDataTarget((machine) => (machine === "local" ? "paired:b" : machine));
+    expect(waiting().sort()).toEqual([LAPTOP, "wsl:Ubuntu"]);
     expect(
       window.localStorage.getItem("rein.threadGroups.pending:ungroup:local:g_old"),
     ).not.toBeNull();
