@@ -528,6 +528,7 @@
     "continuing": "Continuing…"
   },
   "repaired": "You can read this conversation. It takes messages again after the next start of rein on {{host}}.",
+  "repairedOnHold": "You can read this conversation. Its work stays on hold on {{host}}, so it takes no messages.",
   "missingWorktree": {
     "title": "This thread’s worktree was removed.",
     "ready": "Your next message checks {{branch}} out again in the same folder.",

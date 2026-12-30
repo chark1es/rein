@@ -7,13 +7,14 @@
 import { useSyncExternalStore } from "react";
 import type { ThreadId } from "@/gen";
 
-const repaired = new Set<string>();
+/** Each with whether its work stays on hold: the next start changes nothing about that. */
+const repaired = new Map<string, { isOnHold: boolean }>();
 const listeners = new Set<() => void>();
 const keyOf = (boot: string, id: ThreadId) => `${boot} ${id}`;
 
-export function noteRepaired(boot: string | null, id: ThreadId): void {
+export function noteRepaired(boot: string | null, id: ThreadId, isOnHold = false): void {
   if (boot === null) return;
-  repaired.add(keyOf(boot, id));
+  repaired.set(keyOf(boot, id), { isOnHold });
   for (const listener of listeners) listener();
 }
 
@@ -22,8 +23,11 @@ function subscribe(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
-/** Whether the run `boot` of the daemon has this conversation for reading only. */
-export function useIsRepaired(boot: string | null | undefined, id: ThreadId): boolean {
-  const read = () => !!boot && repaired.has(keyOf(boot, id));
+/** The conversation, if the run `boot` of the daemon has it for reading only; else null. */
+export function useRepaired(
+  boot: string | null | undefined,
+  id: ThreadId,
+): { isOnHold: boolean } | null {
+  const read = () => (boot ? (repaired.get(keyOf(boot, id)) ?? null) : null);
   return useSyncExternalStore(subscribe, read, read);
 }

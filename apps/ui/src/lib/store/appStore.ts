@@ -3281,12 +3281,9 @@ async function askThreadList(
 }
 
 /** The count in a list answer, or `held` where the computer said a newer one since. */
-function damagedIn(
-  app: ReinClient | null,
-  { response, heard }: ListAnswer,
-  held: number | null,
-): number | null {
-  if (app && (damagedHeard.get(app) ?? 0) !== heard) return held;
+function damagedIn(app: ReinClient | null, answer: ListAnswer, held: number | null): number | null {
+  if (!isLatest(app, answer)) return held;
+  const { response } = answer;
   return response.type === "threads" ? (response.damaged_thread_count ?? null) : held;
 }
 
@@ -3304,8 +3301,20 @@ function noteDamagedCount(app: ReinClient, count: number): void {
   if (held === count) return;
   if (app === client) setState({ ...getState(), damagedThreads: count });
   else patchBackground(app, () => ({ damagedThreads: count }));
-  if (held !== null && count < held) void retryThreadList(key);
+  if (held === null || count >= held) return;
+  // Should the read not end, the next hello says the same number: the list on screen is
+  // no longer one to keep (`keepList`), until one that was asked for from now on is in.
+  if (app === client) listedBootId = null;
+  else {
+    const entry = background.get(key ?? LOCAL_MACHINE);
+    if (entry?.client === app) entry.listedBoot = null;
+  }
+  void retryThreadList(key);
 }
+
+/** Whether a list was asked for after the last count its computer said by itself. */
+const isLatest = (app: ReinClient | null, { heard }: ListAnswer): boolean =>
+  app === null || (damagedHeard.get(app) ?? 0) === heard;
 
 /**
  * What a list leaves out by what was asked, and is no less there: starts still in
@@ -3954,7 +3963,8 @@ function applyBackgroundList(app: ReinClient, answer: ListAnswer, forBoot: strin
   // Marked before the rows land: what waits for the list hears of it by them.
   entry.listed = true;
   // Read from the daemon run now live; otherwise the next resume reads it again.
-  entry.listedBoot = forBoot !== null && forBoot === entry.ready?.daemonBootId ? forBoot : null;
+  const isFresh = forBoot === entry.ready?.daemonBootId && isLatest(app, answer);
+  entry.listedBoot = isFresh ? forBoot : null;
   patchBackground(app, (slice) => ({
     threads: mergeThreadList(
       slice.threads,
@@ -5809,7 +5819,7 @@ function applyFrontList(answer: ListAnswer, forHost: string | null, forBoot: str
     listedHostKey = forHost;
     // Read from the daemon run now live; otherwise the next resume reads
     // the list again.
-    listedBootId = forBoot === liveBootId ? forBoot : null;
+    listedBootId = forBoot === liveBootId && isLatest(client, answer) ? forBoot : null;
     viewHostKey = forHost;
   }
   // Every thread that still has queued messages reads them now: waiting for

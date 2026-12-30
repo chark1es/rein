@@ -549,6 +549,7 @@
     "continuing": "Continuando…"
   },
   "repaired": "Puedes leer esta conversación. Volverá a aceptar mensajes tras el próximo inicio de rein en {{host}}.",
+  "repairedOnHold": "Puedes leer esta conversación. Su trabajo sigue en espera en {{host}}, así que no acepta mensajes.",
   "missingWorktree": {
     "title": "El worktree de este hilo se quitó.",
     "ready": "Tu próximo mensaje vuelve a extraer {{branch}} en la misma carpeta.",

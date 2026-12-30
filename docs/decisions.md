@@ -24232,7 +24232,7 @@ holds back that copy, not the first. A test makes every new optional field choos
 - **The count of unreadable conversations is watched by a second subscribe,** after the handshake and from this client's
   own cursor. From the live edge, the daemon would skip an event that it had not forwarded yet. When the
   number falls, the thread list is read, since no event brings a repaired conversation. A list asked for
-  before a count does not undo it.
+  before a count does not undo it, and until a later one is in, a reconnect reads the list again.
 - **An answer to a question from before a restart notes what it carries before it goes.** The thread can say that the
   question is over ahead of the reply, and the words must not come back to the composer then. A try that is refused
   leaves the note of the one before it. Once taken, the card cannot be pressed again.

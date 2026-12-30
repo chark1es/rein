@@ -353,9 +353,13 @@ function Conversation({
     return () => exporting.current?.abort("closed" satisfies Stopped);
   }, [open]);
 
-  const readable = isNamed
-    ? t("unreadable.readableOn", { name: computer })
-    : t("unreadable.readable");
+  // The record of its work is what is damaged, and the next start holds that again.
+  const isOnHold = thread.reason === "supervisor";
+  const readable = isOnHold
+    ? t("unreadable.readableOnHold")
+    : isNamed
+      ? t("unreadable.readableOn", { name: computer })
+      : t("unreadable.readable");
 
   const exportFile = async () => {
     const app = clientFor(machine);
@@ -407,7 +411,7 @@ function Conversation({
     setExported(null);
     setAnswer(null);
     onTry(true);
-    const result = await tryAgain(machine, thread.thread_id);
+    const result = await tryAgain(machine, thread.thread_id, isOnHold);
     if (result.to !== "readable") onTry(false);
     // For the run it was asked of: after a restart meanwhile, the list is right.
     setAnswer({ boot, tried: result });
