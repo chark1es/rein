@@ -2522,7 +2522,10 @@ mod tests {
         let wait = (reset_at - chrono::Utc::now()).to_std().unwrap_or_default()
             + Duration::from_millis(800);
         tokio::time::sleep(wait).await;
-        assert!(manager.inner.threads.resume_now(&child).await.is_err());
+        assert!(matches!(
+            manager.inner.threads.resume_now(&child).await,
+            Ok(None)
+        ));
         assert_eq!(sends.get(), 0);
         manager.inner.threads.shutdown().await;
     }

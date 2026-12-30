@@ -525,21 +525,42 @@ impl SqliteJournal {
             }
             let upto = through.min(after.saturating_add(TOOL_CALL_SPAN));
             // `NOT INDEXED` still walks the sequence, which is the row's key.
-            let finished = sqlx::query(&format!(
-                "SELECT seq, thread_id,
-                        json_extract(event_json, '$.turn_id') AS turn_id,
-                        json_extract(event_json, '$.tool_call.tool_call_id') AS call_id,
-                        {TOOL_CALL_HOLDS} AS holds
+            let select = format!(
+                "SELECT seq, thread_id, event_json, {TOOL_CALL_HOLDS} AS holds
                    FROM daemon_wire_events NOT INDEXED
                   WHERE seq > ?1 AND seq <= ?2
                     AND json_extract(event_json, '$.type') = 'tool_call'
                     AND json_extract(event_json, '$.tool_call.status') <> 'running'
                   ORDER BY seq"
-            ))
-            .bind(after)
-            .bind(upto)
-            .fetch_all(&mut *conn)
-            .await?;
+            );
+            let mut rows = sqlx::query(&select)
+                .bind(after)
+                .bind(upto)
+                .fetch(&mut *conn);
+            let mut finished = Vec::new();
+            while let Some(row) = rows.try_next().await? {
+                // A malformed final card cannot replace readable progress.
+                // Drop the payload before taking the writer.
+                if let Some(Event::ToolCall {
+                    thread_id,
+                    turn_id,
+                    tool_call,
+                }) = row
+                    .try_get::<&str, _>("event_json")
+                    .ok()
+                    .and_then(|json| serde_json::from_str::<Event>(json).ok())
+                    && thread_id.as_str() == row.try_get::<&str, _>("thread_id")?
+                    && tool_call.status != rein_protocol::ToolCallStatus::Running
+                {
+                    finished.push((
+                        thread_id,
+                        turn_id,
+                        tool_call.tool_call_id,
+                        row.try_get::<i64, _>("seq")?,
+                        row.try_get::<i64, _>("holds")?,
+                    ));
+                }
+            }
             (after, upto, finished)
         };
 
@@ -568,24 +589,16 @@ impl SqliteJournal {
         );
         let mut removed = 0;
         let held = self.compaction_holds();
-        for row in finished {
-            if !held.is_empty()
-                && held.contains(&ThreadId::new(row.try_get::<&str, _>("thread_id")?))
-            {
+        for (thread_id, turn_id, call_id, seq, holds) in finished {
+            if held.contains(&thread_id) {
                 continue;
             }
-            let (Some(turn_id), Some(call_id)) = (
-                row.try_get::<Option<String>, _>("turn_id")?,
-                row.try_get::<Option<String>, _>("call_id")?,
-            ) else {
-                continue;
-            };
             removed += sqlx::query(&delete)
-                .bind(row.try_get::<String, _>("thread_id")?)
+                .bind(thread_id.as_str())
                 .bind(call_id)
-                .bind(row.try_get::<i64, _>("seq")?)
-                .bind(turn_id)
-                .bind(row.try_get::<i64, _>("holds")?)
+                .bind(seq)
+                .bind(turn_id.as_str())
+                .bind(holds)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
@@ -1232,6 +1245,21 @@ mod tests {
             .await
             .unwrap()
             .len()
+    }
+
+    #[tokio::test]
+    async fn a_damaged_final_card_preserves_earlier_tool_input() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        journal
+            .append(
+                &meta("working"),
+                &[],
+                &written_call("working", "turn", "call"),
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE daemon_wire_events SET event_json=json_remove(event_json,'$.tool_call.name') WHERE seq=3").execute(&journal.pool).await.unwrap();
+        assert_eq!(journal.compact_tool_calls(3).await.unwrap().removed, 0);
     }
 
     #[tokio::test]
