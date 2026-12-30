@@ -702,7 +702,9 @@ describe("terminal controller query replies", () => {
       if (!["native", "menu", "command", "unmarked"].includes(first)) {
         native(first === "changed" ? "another command" : text);
       }
-      expect(sent.map(payload)).toEqual([bracketed]);
+      // Said to be cancelled, so the browser's own late event brings it no more.
+      const before = first === "denied" ? [] : [bracketed];
+      expect(sent.map(payload)).toEqual(before);
       if (first === "command") {
         input.dispatchEvent(
           Object.assign(new Event("beforeinput"), { inputType: "insertFromPaste" }),
@@ -710,7 +712,7 @@ describe("terminal controller query replies", () => {
       } else if (first === "unmarked") await vi.advanceTimersByTimeAsync(1600);
       else window.dispatchEvent(new Event("contextmenu"));
       native();
-      expect(sent.map(payload)).toEqual([bracketed, bracketed]);
+      expect(sent.map(payload)).toEqual([...before, bracketed]);
       controller.dispose();
     } finally {
       vi.unstubAllGlobals();
@@ -790,7 +792,10 @@ describe("terminal controller query replies", () => {
         read.resolve("stale\n");
         await vi.advanceTimersByTimeAsync(0);
         expect(sent.map(payload)).toEqual(reason === "interrupt" ? ["\x03"] : []);
-        expect(toasts.pushed.at(-1)?.title).toBe("Paste cancelled");
+        expect(toasts.pushed.at(-1)).toEqual({
+          title: "Paste cancelled",
+          description: "Anything typed after it was discarded.",
+        });
         controller.dispose();
       } finally {
         vi.unstubAllGlobals();

@@ -488,6 +488,7 @@
     "pasteUnconfirmed": "Paste unconfirmed. Input typed after it was discarded.",
     "pasteCleaned": "Removed control characters from the paste",
     "pasteCancelled": "Paste cancelled",
+    "pasteCancelledHint": "Anything typed after it was discarded.",
     "pasteFailed": "Can’t read the clipboard",
     "pasteFailedHint": "Allow rein to use it, or paste from your keyboard’s own clipboard."
   },
