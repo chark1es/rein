@@ -531,3 +531,51 @@ fn a_file_name_carries_the_whole_session_id() {
     assert!(!named("/p/xabc.jsonl", "abc"));
     assert!(!named("/p/abc-2.jsonl", "abc"));
 }
+
+#[tokio::test]
+async fn a_cut_is_journaled_but_never_part_of_handoff_history() {
+    let fixture = Fixture::new().await;
+    let path = fixture.claude("long", Some("long"), "Write the parser", 300);
+    let pair = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, pair.repeat(101)).unwrap();
+    written(&path, 300);
+    let done = fixture.import(Some("long")).await;
+    let meta = fixture.manager.thread_meta(&done.thread_id).await.unwrap();
+    assert_eq!(meta.title, "Write the parser");
+    let wire = fixture
+        .import
+        .journal
+        .read_wire_since(&done.thread_id, 0)
+        .await
+        .unwrap();
+    let messages: Vec<_> = wire
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            Event::ItemCompleted {
+                item: Item::Message { role, text, .. },
+                ..
+            } => Some((*role, text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages.len(), 201);
+    assert_eq!(
+        messages[1],
+        (
+            rein_protocol::MessageRole::System,
+            "Import skipped messages 2–3 of 202."
+        )
+    );
+    let handoff = fixture
+        .manager
+        .readable_history(&done.thread_id)
+        .await
+        .unwrap();
+    assert_eq!(handoff.len(), 200);
+    assert!(
+        handoff
+            .iter()
+            .all(|message| !message.text.contains("Import skipped"))
+    );
+    fixture.manager.shutdown().await;
+}

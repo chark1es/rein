@@ -204,6 +204,27 @@ fn ipv6_forbidden_server() -> std::net::SocketAddr {
 }
 
 #[test]
+fn branch_preflight_never_walks_files_and_empty_remotes_skip_push_config() {
+    let repo = Repo::new();
+    repo.write("untracked", "x");
+    let start = git::spawns_under(repo.path());
+    network_guard(repo.path(), "pushing").unwrap();
+    let commands = git::invocations(repo.path());
+    assert_eq!(commands.len() - start, 1);
+    assert!(commands.last().unwrap().contains("REVERT_HEAD"));
+    let status = status_blocking(repo.path()).unwrap();
+    assert!(status.push_target.is_none());
+    assert_eq!(status.untracked.count, 1);
+    assert!(
+        !git::invocations(repo.path())[start..]
+            .iter()
+            .any(|line| line.contains("pushdefault"))
+    );
+    std::fs::write(repo.path().join(".git/MERGE_HEAD"), repo.head()).unwrap();
+    assert!(network_guard(repo.path(), "pushing").is_err());
+}
+
+#[test]
 fn status_counts_staged_unstaged_and_untracked_paths() {
     let repo = Repo::new();
     repo.write("a.txt", "staged\n");
@@ -1104,6 +1125,18 @@ async fn a_fork_layout_pushes_to_origin_not_the_upstream_remote() {
     assert_eq!(push_remote(repo.path(), "main").expect("remote"), "origin");
 }
 
+#[test]
+fn a_configured_address_instead_of_a_remote_is_never_echoed() {
+    for key in ["branch.main.pushRemote", "remote.pushDefault"] {
+        let (repo, _bare) = repo_with_remote();
+        repo.git(&["config", key, "https://sensitive:private@host/repo"]);
+        let error = push_blocking(repo.path(), true).unwrap_err().to_string();
+        assert!(error.contains(key));
+        assert!(!error.contains("sensitive"));
+        assert!(!error.contains("private"));
+    }
+}
+
 /// An explicit `pushRemote = .` (git's "this repository") is refused rather
 /// than read as unset and pushed to `origin`.
 #[tokio::test]
@@ -1114,7 +1147,9 @@ async fn an_explicit_push_remote_that_is_not_a_remote_is_refused() {
     repo.git(&["config", "branch.main.pushRemote", "."]);
     let error = push_remote(repo.path(), "main").expect_err("refused");
     assert!(
-        error.to_string().contains("branch.main.pushRemote is ."),
+        error
+            .to_string()
+            .contains("branch.main.pushRemote must name"),
         "{error}"
     );
     assert!(push_blocking(repo.path(), true).is_err());
@@ -1829,6 +1864,94 @@ fn the_open_pull_request_budget_fits_inside_the_client_wait() {
     assert_eq!(pr_push_budget(&expired), Duration::ZERO);
 }
 
+#[test]
+fn only_ssh_logins_are_part_of_the_public_destination() {
+    for (address, shown) in [
+        ("ssh://alice@host/~/repo", "ssh://alice@host/~/repo"),
+        (
+            "ssh://alice:hidden@host:2200/~/repo",
+            "ssh://alice@host:2200/~/repo",
+        ),
+        ("alice@host:~/repo", "alice@host:~/repo"),
+        ("http://hidden@host/a/b", "http://[redacted]@host/a/b"),
+        (
+            "https://hidden:secret@host/a/b",
+            "https://[redacted]@host/a/b",
+        ),
+    ] {
+        assert_eq!(display_remote(address), shown);
+        assert_eq!(
+            redact_url_credentials(&format!("fatal: '{address}'")),
+            format!("fatal: '{shown}'")
+        );
+    }
+}
+
+#[test]
+fn changing_only_the_ssh_login_refuses_publication() {
+    let (repo, _bare) = repo_with_remote();
+    repo.git(&["remote", "set-url", "origin", "ssh://alice@host/~/repo"]);
+    let target = push_target_blocking(repo.path(), "main").unwrap();
+    let mut pin = GitTarget {
+        head_commit: Some(repo.head()),
+        branch: "main".into(),
+        push_remote: Some(target.remote),
+        push_url: Some(target.url),
+        base_repo: None,
+    };
+    check_target(repo.path(), &pin, "pushed").unwrap();
+    repo.git(&["remote", "set-url", "origin", "ssh://bob@host/~/repo"]);
+    let error = push_pinned(repo.path(), true, Some(&pin)).unwrap_err();
+    assert!(matches!(error, GitActionError::Conflict(_)), "{error}");
+    assert!(error.to_string().contains("bob@host"));
+    pin.push_url = Some("https://untrusted-token@host/~/repo".into());
+    assert!(
+        !check_target(repo.path(), &pin, "pushed")
+            .unwrap_err()
+            .to_string()
+            .contains("untrusted-token")
+    );
+}
+
+#[test]
+fn a_private_destination_change_while_the_forge_answers_stops_the_push() {
+    let (repo, _bare) = repo_with_remote();
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://first@host/owner/repo",
+    ]);
+    let destination = RemotePin::read(repo.path(), "origin").unwrap();
+    let target = GitTarget {
+        head_commit: Some(repo.head()),
+        branch: "main".into(),
+        push_remote: Some("origin".into()),
+        push_url: Some(display_remote(&destination.push)),
+        base_repo: None,
+    };
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://second@host/owner/repo",
+    ]);
+    check_target(repo.path(), &target, "opened").unwrap();
+    let Err(error) = push_pr_checked(
+        repo.path(),
+        "origin",
+        "main",
+        Deadline::after(OPEN_PR_BUDGET),
+        Some(&target),
+        Some(destination),
+    ) else {
+        panic!("the full address changed")
+    };
+    assert!(matches!(error, GitActionError::Conflict(_)), "{error}");
+    assert!(!error.to_string().contains("first"));
+    assert!(!error.to_string().contains("second"));
+}
+
 /// A credential with no recognisable token shape is still removed from an
 /// echoed URL: both the userinfo and the query can carry one.
 #[test]
@@ -2140,10 +2263,10 @@ async fn a_slow_pre_push_hook_cannot_delay_an_up_to_date_pull_request() {
 /// The pre-PR probe runs no submodule's pre-push hook. With
 /// `push.recurseSubmodules=on-demand` a dry run would otherwise push
 /// unpublished submodule commits for real and run the nested hook, even
-/// though the outer push asked `--no-verify`. The real push keeps whatever
-/// recursion the repository configured.
+/// though the outer push asked to skip verification. The real push must
+/// leave unpublished commits to a separate decision too.
 #[tokio::test]
-async fn the_probe_runs_no_submodule_hook_but_the_push_still_recurses() {
+async fn neither_the_probe_nor_a_pr_push_publishes_submodules() {
     let repo = Repo::new();
     let super_remote = Bare::new();
     let sub_remote = Bare::new();
@@ -2181,7 +2304,6 @@ async fn the_probe_runs_no_submodule_hook_but_the_push_still_recurses() {
     // records, so `on-demand` has something to push recursively.
     std::fs::write(sub_path.join("a.txt"), "second\n").expect("write");
     repo.git(&["-C", sub, "commit", "-am", "Submodule change"]);
-    let sub_commit = repo.git(&["-C", sub, "rev-parse", "HEAD"]);
     repo.git(&["add", "sub"]);
     repo.git(&["commit", "-m", "Bump the submodule"]);
 
@@ -2194,29 +2316,113 @@ async fn the_probe_runs_no_submodule_hook_but_the_push_still_recurses() {
         &format!("#!/bin/sh\necho ran >> \"{}\"\nexit 0\n", marker.display()),
     );
     repo.git(&["config", "push.recurseSubmodules", "on-demand"]);
+    let pin = RemotePin::read(repo.path(), "origin").unwrap();
+    let head = repo.head();
+    let before = bare_head(super_remote.path(), "main");
+    let error = Publish::prepare(repo.path(), "origin", &pin, "main", &head)
+        .unwrap()
+        .run(PUSH_TIMEOUT)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("push covers only the parent"),
+        "{error}"
+    );
+    assert!(!marker.exists());
+    assert_eq!(bare_head(super_remote.path(), "main"), before);
 
-    let pushed = push_for_pull_request(repo.path(), "origin", "main")
-        .await
-        .expect("push");
-    assert!(pushed, "the branch is ahead of the remote");
+    write_hook(repo.path(), "pre-push", "#!/bin/sh\nexit 1\n");
+    assert!(
+        push_for_pull_request(repo.path(), "origin", "main")
+            .await
+            .is_err()
+    );
+    assert!(!marker.exists());
+    assert!(!ref_exists(sub_remote.path(), "refs/heads/main"));
+    assert_eq!(bare_head(super_remote.path(), "main"), before);
+}
 
-    let runs = std::fs::read_to_string(&marker).unwrap_or_default();
-    assert_eq!(
-        runs.lines().count(),
-        1,
-        "only the real push runs the submodule hook: {runs:?}"
+#[test]
+fn a_single_branch_push_never_follows_tags_or_mirrors_other_refs() {
+    let (repo, bare) = repo_with_remote();
+    repo.git(&["config", "push.followTags", "true"]);
+    repo.git(&["tag", "-a", "private", "-m", "local only"]);
+    repo.git(&["branch", "unrelated"]);
+    repo.git(&["config", "remote.origin.mirror", "true"]);
+    let error = push_blocking(repo.path(), true).unwrap_err();
+    assert!(error.to_string().contains("mirror"), "{error}");
+    assert!(!ref_exists(bare.path(), "refs/heads/main"));
+    repo.git(&["config", "remote.origin.mirror", "false"]);
+    repo.git(&["config", "remote.origin.push", "+refs/heads/*:refs/heads/*"]);
+    push_blocking(repo.path(), true).unwrap();
+    assert_eq!(bare_head(bare.path(), "main"), repo.head());
+    assert!(!ref_exists(bare.path(), "refs/heads/unrelated"));
+    assert!(!ref_exists(bare.path(), "refs/tags/private"));
+}
+
+#[test]
+fn a_prepared_push_rechecks_the_address_and_sends_the_confirmed_oid_to_git_and_the_hook() {
+    let (repo, bare) = repo_with_remote();
+    let other = Bare::new();
+    let url = bare.path().to_str().unwrap();
+    repo.git(&["remote", "set-url", "origin", "alias:"]);
+    repo.git(&["config", &format!("url.{url}.pushInsteadOf"), "alias:"]);
+    repo.git(&["config", "core.hooksPath", ".custom"]);
+    write_hook_in(
+        &repo.path().join(".custom"),
+        "pre-push",
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" \"$2\" >hook.txt\ncat >>hook.txt\n",
+    );
+    let head = repo.head();
+    let pin = RemotePin::read(repo.path(), "origin").unwrap();
+    let publish = Publish::prepare(repo.path(), "origin", &pin, "main", &head).unwrap();
+    // The command has been prepared. Both names change before spawn.
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        other.path().to_str().unwrap(),
+    ]);
+    repo.git(&["commit", "--allow-empty", "-m", "not confirmed"]);
+    assert!(matches!(
+        publish.run(PUSH_TIMEOUT),
+        Err(GitActionError::Conflict(_))
+    ));
+    repo.git(&["remote", "set-url", "origin", "alias:"]);
+    Publish::prepare(repo.path(), "origin", &pin, "main", &head)
+        .unwrap()
+        .run(PUSH_TIMEOUT)
+        .unwrap();
+    assert_eq!(bare_head(bare.path(), "main"), head);
+    assert_eq!(repo.git(&["rev-parse", "refs/remotes/origin/main"]), head);
+    assert!(
+        repo.git(&["ls-remote", other.path().to_str().unwrap()])
+            .is_empty()
     );
     assert_eq!(
-        bare_head(sub_remote.path(), "main"),
-        sub_commit,
-        "the real push still recurses per config"
+        repo.read("hook.txt"),
+        format!(
+            "origin\n{url}\n{head} {head} refs/heads/main {}\n",
+            "0".repeat(head.len())
+        )
     );
 }
 
-/// A push writes every configured `pushurl`. One destination missing the
-/// branch means the push must run, even when another already has it.
+#[test]
+fn a_remote_changed_during_push_warns_that_the_push_may_have_landed() {
+    let (repo, bare) = repo_with_remote();
+    write_hook_in(
+        &repo.path().join(".git/hooks"),
+        "pre-push",
+        "#!/bin/sh\ngit remote set-url origin elsewhere\n",
+    );
+    let error = push_blocking(repo.path(), true).unwrap_err();
+    assert!(error.to_string().contains("may have landed"), "{error}");
+    assert_eq!(bare_head(bare.path(), "main"), repo.head());
+}
+
+/// No confirmation can show a second destination.
 #[tokio::test]
-async fn a_branch_missing_at_any_push_destination_is_pushed() {
+async fn a_second_push_address_stops_the_push_before_either_destination_changes() {
     let repo = Repo::new();
     let first = Bare::new();
     let second = Bare::new();
@@ -2232,17 +2438,44 @@ async fn a_branch_missing_at_any_push_destination_is_pushed() {
 
     // A second destination appears after the branch was published to the first.
     repo.git(&["config", "--add", "remote.origin.pushurl", second_path]);
-    let pushed = push_for_pull_request(repo.path(), "origin", "main")
-        .await
-        .expect("push to the new destination");
-    assert!(pushed, "one destination lacks the branch, so the push runs");
-    assert_eq!(bare_head(second.path(), "main"), repo.head());
-    assert_eq!(bare_head(first.path(), "main"), repo.head());
+    let before = repo.head();
+    repo.git(&["commit", "--allow-empty", "-m", "unpublished"]);
+    assert!(matches!(
+        push_for_pull_request(repo.path(), "origin", "main").await,
+        Err(GitActionError::Conflict(_))
+    ));
+    assert!(matches!(
+        push_pinned(repo.path(), true, None),
+        Err(GitActionError::Conflict(_))
+    ));
+    assert_eq!(bare_head(first.path(), "main"), before);
+    assert!(!ref_exists(second.path(), "refs/heads/main"));
+}
 
-    let pushed = push_for_pull_request(repo.path(), "origin", "main")
-        .await
-        .expect("no-op");
-    assert!(!pushed, "every destination is up to date");
+#[test]
+fn a_fetch_redirect_or_a_second_writer_invalidates_an_open_pr() {
+    let (repo, _remote) = repo_with_remote();
+    let pin = RemotePin::read(repo.path(), "origin").unwrap();
+    let (_, _, writer) = push_pr_checked(
+        repo.path(),
+        "origin",
+        "main",
+        Deadline::after(OPEN_PR_BUDGET),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(Writer::claim(repo.path()).is_err());
+    drop(writer);
+    assert!(Writer::claim(repo.path()).is_ok());
+    repo.git(&["remote", "set-url", "--push", "origin", &pin.push]);
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://example.invalid/redirect",
+    ]);
+    assert!(pin.verify(repo.path(), "origin").is_err());
 }
 
 /// A porcelain record classifies a rejection even when stderr says only
@@ -2408,6 +2641,7 @@ fn a_pinned_target_matches_until_the_branch_or_push_remote_moves() {
     let (repo, _bare) = repo_with_remote();
     repo.git(&["switch", "-c", "feature"]);
     let pinned = GitTarget {
+        head_commit: None,
         branch: "feature".into(),
         push_remote: Some("origin".into()),
         push_url: None,
@@ -2422,6 +2656,7 @@ fn a_pinned_target_matches_until_the_branch_or_push_remote_moves() {
     repo.git(&["remote", "add", "mirror", other.path().to_str().unwrap()]);
     repo.git(&["config", "branch.feature.remote", "work"]);
     let work = GitTarget {
+        head_commit: None,
         branch: "feature".into(),
         push_remote: Some("work".into()),
         push_url: None,
@@ -2553,6 +2788,7 @@ fn a_remote_that_fetches_the_parent_and_pushes_to_a_fork_names_the_fork() {
 
     // A pinned chain refuses once the same remote name pushes elsewhere.
     let pinned = GitTarget {
+        head_commit: None,
         branch: "feature".into(),
         push_remote: Some("origin".into()),
         push_url: Some(target.url),
@@ -2744,6 +2980,7 @@ fn a_commit_only_pin_ignores_the_remote() {
     let (repo, _bare) = repo_with_remote();
     repo.git(&["switch", "-c", "feature"]);
     let pinned = GitTarget {
+        head_commit: None,
         branch: "feature".into(),
         push_remote: None,
         push_url: None,
@@ -3041,6 +3278,98 @@ mod lock_retry_unix {
         assert_eq!(repo.head(), before, "nothing was committed");
     }
 
+    #[test]
+    fn an_unreadable_default_does_not_fall_back_to_a_different_branch() {
+        let repo = Repo::new();
+        repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        repo.git(&["update-ref", "refs/remotes/origin/release", "HEAD"]);
+        repo.git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/release",
+        ]);
+        assert_eq!(default_branch(repo.path()).as_deref(), Some("release"));
+        let temp = tempfile::tempdir().unwrap();
+        let fake = temp.path().join("git");
+        executable(
+            &fake,
+            "#!/bin/sh\ncase \" $* \" in *' for-each-ref '*|*' symbolic-ref '*) exit 128;; esac\nexec git \"$@\"\n",
+        );
+        with_git(fake, || {
+            assert_eq!(default_branch(repo.path()), None);
+            assert_eq!(remote_default_branch(repo.path(), "origin"), None);
+        });
+    }
+
+    #[test]
+    fn a_failed_config_or_ref_read_cannot_redirect_a_push_to_origin() {
+        let (repo, _bare) = repo_with_remote();
+        let scratch = tempfile::tempdir().unwrap();
+        let fake = scratch.path().join("git");
+        for exit in ["exit 128", "echo broken >&2; exit 1"] {
+            executable(
+                &fake,
+                &format!(
+                    "#!/bin/sh\ncase \" $* \" in *' config --get '*|*' --verify --quiet '*) {exit};; esac\nexec git \"$@\"\n"
+                ),
+            );
+            with_git(fake.clone(), || {
+                assert!(push_blocking(repo.path(), true).is_err());
+                assert!(checked_ref(repo.path(), "refs/heads/main").is_err());
+                assert!(base_reference(repo.path(), "main", Some("fork")).is_none());
+            });
+            assert!(repo.git(&["ls-remote", "origin"]).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_switch_after_staging_stops_the_initial_commit_without_a_lock_retry() {
+        let repo = Repo::new();
+        repo.git(&["branch", "other"]);
+        let tip = repo.head();
+        repo.write("a.txt", "change");
+        let scratch = tempfile::tempdir().unwrap();
+        let fake = scratch.path().join("git");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\ngit \"$@\" || exit $?\ncase \" $* \" in *' add '*) git -C '{}' symbolic-ref HEAD refs/heads/other;; esac\n",
+                repo.path().display()
+            ),
+        );
+        let error = with_git(fake, || {
+            commit_blocking(repo.path(), "must not land", true, None)
+        })
+        .unwrap_err();
+        assert!(matches!(error, GitActionError::Conflict(_)), "{error:?}");
+        assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/other");
+        assert_eq!(repo.head(), tip);
+        assert_eq!(repo.git(&["show", ":a.txt"]), "change");
+    }
+
+    #[test]
+    fn the_commit_id_returned_to_a_chain_excludes_a_post_commit_hooks_own_commit() {
+        let (repo, _) = repo_with_remote();
+        executable(
+            &repo.path().join(".git/hooks/post-commit"),
+            "#!/bin/sh\ngit -c core.hooksPath=/dev/null commit -q --allow-empty -m extra\n",
+        );
+        repo.write("a.txt", "change");
+        let landed = commit_blocking(repo.path(), "requested", true, None).unwrap();
+        assert_eq!(landed.commit, repo.git(&["rev-parse", "HEAD^"]));
+        let pin = GitTarget {
+            branch: "main".into(),
+            head_commit: Some(landed.commit),
+            push_remote: None,
+            push_url: None,
+            base_repo: None,
+        };
+        assert!(matches!(
+            push_pinned(repo.path(), true, Some(&pin)),
+            Err(GitActionError::Conflict(_))
+        ));
+    }
+
     /// A checkout to another branch while `git add` waits: the rerun stops
     /// instead of committing onto that branch.
     #[test]
@@ -3121,11 +3450,9 @@ mod lock_retry_unix {
     }
 
     fn push(dir: &Path) -> Result<(), GitActionError> {
-        run_push_with(
-            dir,
-            &push_args("main", "origin", false),
-            Duration::from_secs(20),
-        )
+        let args = push_args("main", "origin", &"a".repeat(40));
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        push_result(git::run_network_once(dir, &args, Duration::from_secs(20)))
     }
 
     /// A push whose transfer broke off is not repeated (a rerun would push
@@ -3620,6 +3947,12 @@ fn a_stopped_revert_is_refused_and_a_prepared_one_commits() {
     repo.git(&["commit", "-am", "Third"]);
 
     assert!(!repo.try_git(&["revert", "HEAD~1"]).status.success());
+    assert!(
+        network_guard(repo.path(), "pushing")
+            .unwrap_err()
+            .to_string()
+            .contains("a revert is in progress")
+    );
     let error = commit_blocking(repo.path(), "Revert", true, None).expect_err("reverting");
     assert!(
         error.to_string().contains("a revert is in progress"),
@@ -3628,6 +3961,7 @@ fn a_stopped_revert_is_refused_and_a_prepared_one_commits() {
     repo.git(&["revert", "--abort"]);
 
     repo.git(&["revert", "--no-commit", "HEAD"]);
+    network_guard(repo.path(), "pushing").expect("prepared revert");
     commit_blocking(repo.path(), "Take it back", true, None).expect("commit");
     assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "second");
 }
@@ -4265,6 +4599,7 @@ async fn a_branch_that_shares_its_name_with_a_tag_is_pushed() {
     check_target(
         repo.path(),
         &GitTarget {
+            head_commit: None,
             branch: "rel".into(),
             push_remote: Some("origin".into()),
             push_url: None,
@@ -4367,6 +4702,7 @@ fn a_status_that_fails_after_the_write_does_not_fail_the_write() {
     let result = with_git(fake, || push_blocking(repo.path(), true)).expect("the push landed");
     assert_eq!(result.remote_branch, "origin/main");
     assert_eq!(bare_head(bare.path(), "refs/heads/main"), repo.head());
+    assert!(result.status_unavailable);
     let target = result.status.push_target.expect("target");
     assert!(target.remote_branch_exists);
     assert_eq!(target.ahead, 0);
@@ -4698,4 +5034,47 @@ fn a_branch_is_suggested_only_on_the_default_branch() {
     assert_eq!(suggest().as_deref(), Some("rein/add-a-widget-3"));
     repo.git(&["switch", "-c", "feature"]);
     assert_eq!(suggest(), None);
+}
+
+#[test]
+fn a_pin_refuses_a_moved_tip_or_branch_before_a_commit_push_or_pr() {
+    let (repo, _remote) = repo_with_remote();
+    let mut pin = GitTarget {
+        branch: "main".into(),
+        head_commit: Some(String::new()),
+        push_remote: Some("origin".into()),
+        push_url: None,
+        base_repo: None,
+    };
+    assert!(matches!(
+        check_target(repo.path(), &pin, "pushed"),
+        Err(GitActionError::Conflict(_))
+    ));
+    pin.head_commit = status_blocking(repo.path()).unwrap().head_commit;
+    assert_eq!(pin.head_commit.as_deref(), Some(repo.head().as_str()));
+    repo.git(&["switch", "-c", "same-tip"]);
+    assert!(matches!(
+        push_pr_checked(
+            repo.path(),
+            "origin",
+            "main",
+            Deadline::after(OPEN_PR_BUDGET),
+            Some(&pin),
+            Some(RemotePin::read(repo.path(), "origin").unwrap()),
+        ),
+        Err(GitActionError::Conflict(_))
+    ));
+    repo.git(&["switch", "main"]);
+    repo.git(&["commit", "--allow-empty", "-m", "other"]);
+    repo.write("a.txt", "change");
+    assert!(matches!(
+        commit_pinned(repo.path(), "wrong", true, None, Some(&pin)),
+        Err(GitActionError::Conflict(_))
+    ));
+    assert!(repo.git(&["diff", "--cached", "--name-only"]).is_empty());
+    assert!(matches!(
+        push_pinned(repo.path(), true, Some(&pin)),
+        Err(GitActionError::Conflict(_))
+    ));
+    assert!(repo.git(&["ls-remote", "origin"]).is_empty());
 }

@@ -1967,6 +1967,16 @@ printf '[\n {"name": "%s", "status": "installed", "path": "%s"}\n]\n' "$name" "$
         let home = home().await;
         let bin = tempfile::tempdir().unwrap();
         home.service.set_npx(Some(fake_npx(bin.path())));
+        let refused = home
+            .service
+            .add_package_checked("vercel-labs/agent-skills", &[], || {
+                Err(crate::SkillError::InvalidSource("revoked".into()))
+            })
+            .await;
+        assert!(
+            matches!(refused, Err(crate::SkillError::InvalidSource(message)) if message == "revoked")
+        );
+        assert!(!home.path("npx-args").exists());
         let (skills, tool) = home
             .service
             .add_package(

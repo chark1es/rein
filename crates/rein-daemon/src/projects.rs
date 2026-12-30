@@ -836,6 +836,9 @@ impl ProjectService {
             )
         })?;
         for entry in reader.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') {
                 continue;
@@ -851,7 +854,7 @@ impl ProjectService {
                 name,
             });
         }
-        entries.sort_by_key(|entry| entry.name.to_lowercase());
+        entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
         entries.truncate(MAX_ENTRIES);
         Ok(DirectoryListing {
             git: path.join(".git").exists(),
@@ -2389,6 +2392,14 @@ mod tests {
             .collect();
         assert_eq!(names, ["code", "repo"]);
         assert!(listing.entries[1].git);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(home.path().join("code"), home.path().join("Link")).unwrap();
+            for i in 0..1000 {
+                std::fs::write(home.path().join(format!("f{i}")), []).unwrap();
+            }
+            assert_eq!(projects.browse(None).unwrap().entries[1].name, "Link");
+        }
         assert!(projects.browse(Some("relative/path")).is_err());
     }
 }

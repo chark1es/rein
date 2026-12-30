@@ -58,6 +58,7 @@ use crate::threads::ThreadManager;
 mod cli_appearance;
 mod forward;
 mod handlers;
+mod reads;
 mod thread_watch;
 
 /// Capacity of one connection's outbound queue.
@@ -1509,6 +1510,113 @@ impl Sink<Message> for SecureSocket {
     }
 }
 
+/// A request's authority, rechecked after waits. Never capture the writer's
+/// sender here: an item in its own queue would keep the socket alive.
+#[derive(Clone)]
+pub struct Permission(Arc<GrantCheck>);
+
+struct GrantCheck {
+    check: Box<dyn Fn() -> Result<(), ProtoError> + Send + Sync>,
+    changes: Option<watch::Receiver<u64>>,
+}
+
+tokio::task_local! {
+    static REQUEST_PERMISSION: Option<Permission>;
+}
+
+/// Recheck the initiating request at the point of mutation. Services also run
+/// outside client requests, for example during scheduled workspace cleanup.
+pub(crate) fn check_effect() -> Result<(), ProtoError> {
+    REQUEST_PERMISSION
+        .try_with(|p| p.as_ref().map_or(Ok(()), Permission::check))
+        .unwrap_or(Ok(()))
+}
+
+/// Preserve the caller of each item in an ordered input queue.
+pub(crate) fn current_permission() -> Option<Permission> {
+    REQUEST_PERMISSION.try_with(Clone::clone).ok().flatten()
+}
+
+fn spawn_checked(work: impl Future<Output = ()> + Send + 'static) {
+    tokio::spawn(checked_task(current_permission(), async move {
+        if check_effect().is_ok() {
+            work.await;
+        }
+    }));
+}
+
+/// Carry the initiating request across a blocking-pool handoff.
+pub(crate) fn checked_worker<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let permission = current_permission();
+    move || REQUEST_PERMISSION.sync_scope(permission, work)
+}
+
+pub(crate) async fn checked_task<T>(
+    permission: Option<Permission>,
+    work: impl Future<Output = T>,
+) -> T {
+    let checked = rein_forge::with_request_check(
+        || check_effect().map_err(|e| rein_forge::ForgeError::Conflict(e.message)),
+        work,
+    );
+    REQUEST_PERMISSION.scope(permission, checked).await
+}
+
+impl Permission {
+    pub(crate) fn new(check: impl Fn() -> Result<(), ProtoError> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(GrantCheck {
+            check: Box::new(check),
+            changes: None,
+        }))
+    }
+
+    fn stream(
+        changes: watch::Receiver<u64>,
+        check: impl Fn() -> Result<(), ProtoError> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(GrantCheck {
+            check: Box::new(check),
+            changes: Some(changes),
+        }))
+    }
+
+    pub(crate) fn check(&self) -> Result<(), ProtoError> {
+        (self.0.check)()
+    }
+}
+
+/// Release even an idle or credit-starved watch as soon as it loses its scope.
+pub(crate) async fn while_authorized(
+    permission: Option<Permission>,
+    work: impl Future<Output = ()>,
+) {
+    let Some(grant) = permission else {
+        return work.await;
+    };
+    let revoked = async {
+        let mut updates = grant.0.changes.clone();
+        while grant.check().is_ok() {
+            let Some(changes) = &mut updates else {
+                return std::future::pending::<()>().await;
+            };
+            if changes.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = revoked => {},
+        _ = checked_task(Some(grant.clone()),work) => {},
+    }
+}
+
+impl std::fmt::Debug for Permission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Permission")
+    }
+}
+
 /// One WebSocket message queued for a connection.
 ///
 /// The writer task owns the socket and turns these into text or binary
@@ -1519,6 +1627,8 @@ pub enum Outbound {
     Text(String),
     /// A framed binary message (PTY output, snapshot, blob chunk or ack).
     Binary(Vec<u8>),
+    /// A screen frame that can lose permission in the writer queue.
+    Screen(Vec<u8>, Permission),
     /// A preview tunnel's ack, built when the writer sends it (ADR-205).
     TunnelAck(Arc<TunnelAck>),
     /// A JSON frame the daemon composed in bulk: a thread page, the thread
@@ -1529,6 +1639,8 @@ pub enum Outbound {
     Bulk(String),
     /// A reply bound to the requesting engine, or a download announcement.
     Reply {
+        /// Recheck after waiting in the writer queue.
+        permission: Option<Permission>,
         /// The serialized response.
         text: String,
         /// The original engine, absent for a plain WebSocket.
@@ -1541,22 +1653,61 @@ pub enum Outbound {
 }
 
 impl Outbound {
-    /// A paired reply can be discarded after it enters the writer queue if
-    /// its client was replaced. Start streaming only once the writer accepted
+    pub(crate) fn for_watch(self) -> Self {
+        self.guarded(current_permission())
+    }
+
+    fn guarded(self, permission: Option<Permission>) -> Self {
+        if let Self::Binary(bytes) = self {
+            return match permission {
+                Some(grant) => Self::Screen(bytes, grant),
+                None => Self::Binary(bytes),
+            };
+        }
+        if permission.is_none() {
+            return self;
+        }
+        match self {
+            Self::Text(text) => Self::Reply {
+                text,
+                permission,
+                bulk: false,
+                written: None,
+                paired: None,
+            },
+            Self::Reply {
+                text,
+                paired,
+                bulk,
+                written,
+                ..
+            } => Self::Reply {
+                text,
+                paired,
+                bulk,
+                written,
+                permission,
+            },
+            other => other,
+        }
+    }
+
+    /// A guarded reply can be discarded in the writer queue if its client
+    /// was replaced or permission was revoked. Start streaming only once the writer accepted
     /// the reply. Plain sockets keep their existing FIFO ordering.
     pub(crate) async fn announce_stream(mut self, tx: &mpsc::Sender<Self>) -> bool {
         let Self::Reply {
-            paired: Some(sender),
-            written,
-            ..
+            paired, written, ..
         } = &mut self
         else {
             return tx.send(self).await.is_ok();
         };
-        let owner = sender.as_ref().clone();
+        let owner = paired.as_deref().cloned();
         let (sent, accepted) = oneshot::channel();
         *written = Some(sent);
-        tx.send(self).await.is_ok() && accepted.await.is_ok() && owner.check_engine().is_ok()
+        tx.send(self).await.is_ok()
+            && accepted.await.is_ok()
+            && owner.is_none_or(|s| s.check_engine().is_ok())
     }
 }
 
@@ -1611,7 +1762,9 @@ struct Connection {
     /// Who opened this session, for the remote audit trail.
     origin: SessionOrigin,
     /// One filesystem watcher subscription per requested workspace.
-    watches: HashMap<String, JoinHandle<()>>,
+    watches: HashMap<String, oneshot::Sender<()>>,
+    reads: reads::Work,
+    git_view: handlers::git_actions::View,
     /// Workspace searches still forwarding results, by search id. Ending a
     /// task drops its receiver, which stops the search's walk (ADR-209).
     searches: HashMap<String, JoinHandle<()>>,
@@ -1728,58 +1881,6 @@ impl Connection {
             target_id,
             metadata,
         );
-    }
-
-    /// Runs one text generation request off the read loop.
-    ///
-    /// The provider may take its whole timeout to answer, and the connection
-    /// must keep answering other requests meanwhile. The reply is framed here
-    /// and sent when the work finishes; nothing about it depends on the loop.
-    fn spawn_text_generation(&self, id: u64, request: ClientRequest) {
-        let state = self.state.clone();
-        let origin = self.origin.clone();
-        let tx = self.replies();
-        let frame_limit = self.frame_limit();
-        tokio::spawn(async move {
-            let result = handlers::text_generation::off_loop(&state, &origin, request).await;
-            let frame = match result {
-                Ok(body) => response_frame(id, body, frame_limit),
-                Err(error) => error_frame(id, error),
-            };
-            let _ = tx.send(frame).await;
-        });
-    }
-
-    /// Runs title generation and peer moves off the read loop (ADR-112, ADR-176).
-    fn spawn_thread_request(&self, id: u64, request: ClientRequest) {
-        let state = self.state.clone();
-        let origin = self.origin.clone();
-        let tx = self.replies();
-        let frame_limit = self.frame_limit();
-        tokio::spawn(async move {
-            let result = handlers::thread_extras::thread_off_loop(&state, &origin, request).await;
-            let frame = match result {
-                Ok(body) => response_frame(id, body, frame_limit),
-                Err(error) => error_frame(id, error),
-            };
-            let _ = tx.send(frame).await;
-        });
-    }
-
-    /// Answers `TerminalShells` from its own task (see `handle_frame`).
-    fn spawn_terminal_shells(&self, id: u64, host: rein_protocol::HostId) {
-        let terminals = Arc::clone(&self.state.terminals);
-        let tx = self.replies();
-        let frame_limit = self.frame_limit();
-        tokio::spawn(async move {
-            let frame = match terminals.shells(&host).await {
-                Ok(shells) => {
-                    response_frame(id, ResponseBody::TerminalShells { shells }, frame_limit)
-                }
-                Err(error) => error_frame(id, error.into_proto()),
-            };
-            let _ = tx.send(frame).await;
-        });
     }
 }
 
@@ -1980,6 +2081,7 @@ async fn create_thread_for_client(
     let manager = Arc::clone(&state.manager);
     let task_state = state.clone();
     let task_origin = origin.clone();
+    let permission = current_permission();
     let outcome = state
         .thread_starts
         .run(
@@ -1994,13 +2096,16 @@ async fn create_thread_for_client(
                 })
             },
             move || async move {
-                create_thread_recorded(&task_state, &task_origin, request, group, on)
-                    .await
-                    .map(|created| crate::thread_starts::StartedThread {
-                        thread_id: created.thread_id,
-                        turn_id: Some(created.turn_id),
-                        summary: Some(created.summary),
-                    })
+                checked_task(
+                    permission,
+                    create_thread_recorded(&task_state, &task_origin, request, group, on),
+                )
+                .await
+                .map(|created| crate::thread_starts::StartedThread {
+                    thread_id: created.thread_id,
+                    turn_id: Some(created.turn_id),
+                    summary: Some(created.summary),
+                })
             },
         )
         .await
@@ -2066,6 +2171,7 @@ async fn create_thread_recorded(
             .worktree
             .as_ref()
             .is_some_and(rein_protocol::WorktreeRequest::is_requested);
+    check_effect()?;
     let mut created = match &on {
         Some(on) => create_thread_on_pull_request(state, request, on).await?,
         None => state
@@ -2157,6 +2263,7 @@ async fn create_thread_on_pull_request(
     } else {
         format!("{}\n\n{}", request.prompt.trim_end(), start.context)
     };
+    check_effect()?;
     let created = state
         .manager
         .create_thread_on_pull_request(request, start.base)
@@ -2247,6 +2354,8 @@ async fn handle_socket<S, E>(
         tx: tx.clone(),
         origin,
         watches: HashMap::new(),
+        reads: reads::Work::default(),
+        git_view: Default::default(),
         searches: HashMap::new(),
         downloads: tokio::task::JoinSet::new(),
         blob_sends: tokio::task::JoinSet::new(),
@@ -2359,6 +2468,7 @@ async fn handle_socket<S, E>(
     for handle in service_forwards {
         handle.abort();
     }
+    connection.reads.cancel();
     // Before the writer is awaited: a tunnel open still checking or dialling
     // holds a sender of the writer's queue, so only this stops it (ADR-158).
     connection.local_servers.close();
@@ -2427,6 +2537,9 @@ async fn ordered_lane(
             // The new client watches its workspaces again once it is ready,
             // and cannot cancel a search whose id it never heard.
             connection.stop_watches();
+            connection.reads.cancel();
+            connection.git_view.clear();
+            connection.state.forge.forget_reads(connection.viewer_id);
             connection.downloads = tokio::task::JoinSet::new();
             connection.blob_sends = tokio::task::JoinSet::new();
             connection.chunks.clear();
@@ -2519,7 +2632,8 @@ impl Connection {
     /// socket and keep pushing into a queue nobody reads; a search would walk
     /// the rest of its workspace for nobody.
     fn stop_watches(&mut self) {
-        for (_, handle) in self.watches.drain().chain(self.searches.drain()) {
+        self.watches.clear();
+        for (_, handle) in self.searches.drain() {
             handle.abort();
         }
         self.downloads.abort_all();
@@ -2643,6 +2757,156 @@ impl Connection {
         Ok(assembled)
     }
 
+    // Install the cancellation handle on the ordered lane before starting
+    // recursive setup. Neither late success nor failure can replace a newer watch.
+    fn start_watch(&mut self, id: u64, size: usize, body: ClientRequest) -> Option<String> {
+        let gate = match reads::Gate::new(self, &body) {
+            Ok(gate) => gate,
+            Err(error) => return Some(error_frame(id, error)),
+        };
+        let saved = match self.reads.after_saves(id, size, &body, &gate) {
+            Ok(saved) => saved,
+            Err(frame) => return Some(frame),
+        };
+        let ClientRequest::FsWatch {
+            host,
+            workspace,
+            paths,
+            batch,
+        } = body
+        else {
+            unreachable!()
+        };
+        if let Some(error) = self.local_host_error(&host) {
+            return Some(error_frame(id, error));
+        }
+        self.watches.retain(|_, watch| !watch.is_closed());
+        if self.watches.len() >= 32 && !self.watches.contains_key(&workspace) {
+            return Some(reads::busy(id));
+        }
+        let (keep, mut cancelled) = oneshot::channel();
+        self.watches.insert(workspace.clone(), keep);
+        let fs = self.state.fs.clone();
+        let tx = self.tx.clone();
+        let seq = self.last_seq.load(Ordering::Relaxed);
+        let limit = self.frame_limit();
+        tokio::spawn(async move {
+            let permits = saved.await;
+            let setup = async {
+                gate.ready().await?;
+                fs_block(fs.clone(), move |fs| {
+                    // A cancelled spawn_blocking keeps its permit until it exits.
+                    let _permits = permits;
+                    fs.watch(&workspace)
+                })
+                .await
+            };
+            let watched = tokio::select! {
+                biased;
+                _=&mut cancelled => Err(ProtoError::plain(ProtoErrorCode::Conflict,"the watch was cancelled during setup")),
+                result=setup=>result,
+            };
+            let (root, lease) = match watched {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = gate.answer(id, error_frame(id, error)).await;
+                    return;
+                }
+            };
+            let event_workspace = root.display().to_string();
+            let mut rx = fs.subscribe();
+            let reply = response_frame(
+                id,
+                ResponseBody::FsWatching {
+                    workspace: event_workspace.clone(),
+                    paths: paths.clone(),
+                },
+                limit,
+            );
+            if gate.answer(id, reply).await.is_err() {
+                return;
+            }
+            let permission = gate.stream_permission();
+            drop(gate);
+            let filter = paths;
+            let _lease = lease;
+            let forward = while_authorized(permission, async move {
+                let accept = |change: &crate::fs::FsChange| {
+                    change.workspace == root
+                        && (filter.is_empty()
+                            || filter.iter().any(|path| {
+                                change.path == *path || change.path.starts_with(&format!("{path}/"))
+                            }))
+                };
+                if batch {
+                    // One event per ~100 ms, each path once, and a
+                    // rescan when changes were lost (ADR-209).
+                    while let Some(changes) = crate::fs::watcher::next_batch(
+                        &mut rx,
+                        accept,
+                        crate::fs::watcher::BATCH_WINDOW,
+                    )
+                    .await
+                    {
+                        let frame = ServerFrame::Event {
+                            seq,
+                            event: Event::FsChangedBatch {
+                                workspace: event_workspace.clone(),
+                                changes: changes.changes,
+                                rescan: changes.rescan,
+                                at: chrono::Utc::now(),
+                            },
+                        };
+                        let Ok(text) = serde_json::to_string(&frame) else {
+                            continue;
+                        };
+                        if tx.send(Outbound::Text(text).for_watch()).await.is_err() {
+                            break;
+                        }
+                    }
+                    return;
+                }
+                loop {
+                    let change = match rx.recv().await {
+                        Ok(change) => change,
+                        // Events are hints: a burst that overran the
+                        // channel loses some, never the watch. (An
+                        // older client cannot be told; a batched
+                        // watch gets a rescan.)
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    if !accept(&change) {
+                        continue;
+                    }
+                    let frame = ServerFrame::Event {
+                        seq,
+                        event: Event::FsChanged {
+                            workspace: event_workspace.clone(),
+                            path: change.path,
+                            change: change.change,
+                            at: chrono::Utc::now(),
+                        },
+                    };
+                    let Ok(text) = serde_json::to_string(&frame) else {
+                        continue;
+                    };
+                    if tx.send(Outbound::Text(text).for_watch()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::select! {
+                biased;
+                _=cancelled=>{},
+                _=forward=>{},
+            }
+        });
+        None
+    }
+
     async fn handle_frame(&mut self, text: &str) -> Option<String> {
         let mut timer = crate::telemetry::RequestTimer::start();
         // Keep the full request dispatcher out of every caller's future,
@@ -2721,175 +2985,114 @@ impl Connection {
             return Some(self.handle_once(id, action_id, *request, timer).await);
         }
 
-        // Text generation can take tens of seconds. Run it in its own task so
-        // this connection keeps answering everything else, and send the framed
-        // reply when it finishes.
-        if handlers::text_generation::runs_off_loop(&body) {
-            self.spawn_text_generation(id, body);
-            return None;
-        }
-
-        // Regenerating a title waits for the title model the same way.
-        if matches!(
-            &body,
-            ClientRequest::RegenerateThreadTitle { .. }
-                | ClientRequest::ThreadMoveOptions { .. }
-                | ClientRequest::MoveThreadToComputer { .. }
-                | ClientRequest::CancelThreadMove { .. }
-        ) {
-            self.spawn_thread_request(id, body);
-            return None;
-        }
-
-        // Shell detection can wait seconds on `wsl.exe` (Windows). Answer it
-        // from its own task so keystrokes and attaches on this socket do not
-        // queue behind it.
-        if let ClientRequest::TerminalShells { host } = body {
-            self.spawn_terminal_shells(id, host);
-            return None;
-        }
-
-        // A commit hook, a remote or a model can take a while. Answer git
-        // actions from their own task so this socket keeps serving frames.
-        if handlers::Service::of(&body) == Some(handlers::Service::GitActions)
-            && handlers::git_actions::defers_reply(&body)
+        if let Some(error) =
+            handlers::skills::defers_reply(&body).and_then(|host| self.local_host_error(host))
         {
-            let state = self.state.clone();
-            let origin = self.origin.clone();
-            let tx = self.replies();
-            let frame_limit = self.frame_limit();
-            tokio::spawn(async move {
-                let frame =
-                    match handlers::git_actions::handle_deferred(&state, &origin, body).await {
-                        Ok(body) => response_frame(id, body, frame_limit),
-                        Err(error) => error_frame(id, error),
-                    };
-                let _ = tx.send(frame).await;
+            return Some(refused(timer, id, error));
+        }
+        if matches!(body, ClientRequest::FsWatch { .. }) {
+            return self.start_watch(id, text.len(), body);
+        }
+        if reads::deferred(&body) {
+            return self.after_saves(id, text.len(), body);
+        }
+
+        // Watch registration and input queue insertion are synchronous to
+        // preserve arrival order. Each item carries the initiating grant.
+        if handlers::local_servers::defers_reply(&body)
+            || handlers::devices::defers_reply(&body)
+            || handlers::server_browser::defers_reply(&body)
+        {
+            let gate = match reads::Gate::new(self, &body) {
+                Ok(gate) => gate,
+                Err(error) => return Some(refused(timer, id, error)),
+            };
+            let permission = match &body {
+                ClientRequest::Devices {
+                    request: rein_protocol::DevicesRequest::Watch { .. },
+                }
+                | ClientRequest::ServerBrowser {
+                    request: rein_protocol::ServerBrowserRequest::Watch { .. },
+                } => gate.stream_permission(),
+                _ => gate.permission(),
+            };
+            REQUEST_PERMISSION.sync_scope(permission, || {
+                // A dev-server watch waits for a scan, and a tunnel for a dial
+                // (ADR-158); answer them from their own task.
+                if handlers::local_servers::defers_reply(&body) {
+                    handlers::local_servers::spawn_deferred(
+                        id,
+                        body,
+                        handlers::local_servers::Deferred {
+                            service: Arc::clone(&self.state.local_servers),
+                            devices: Arc::clone(&self.state.devices),
+                            origin: self.origin.clone(),
+                            servers: Arc::clone(&self.local_servers),
+                            replies: self.replies(),
+                            frame_limit: self.frame_limit(),
+                            audit: {
+                                let state = self.state.clone();
+                                let origin = self.origin.clone();
+                                Arc::new(move |action: &str, metadata: serde_json::Value| {
+                                    record_audit(&state, &origin, action, None, None, metadata);
+                                })
+                            },
+                        },
+                    );
+                }
+                // Device tools can take seconds (ADR-153); answer from their own task.
+                else if handlers::devices::defers_reply(&body) {
+                    handlers::devices::spawn_deferred(
+                        id,
+                        body,
+                        handlers::devices::Deferred {
+                            state: self.state.clone(),
+                            origin: self.origin.clone(),
+                            watches: Arc::clone(&self.devices),
+                            replies: self.replies(),
+                            frame_limit: self.frame_limit(),
+                        },
+                    );
+                }
+                // A browser takes seconds to start and a page to answer (ADR-283).
+                // Inputs join their tab's queue here, in the order they came.
+                else {
+                    handlers::server_browser::spawn_deferred(
+                        id,
+                        body,
+                        handlers::server_browser::Deferred {
+                            state: self.state.clone(),
+                            origin: self.origin.clone(),
+                            connection: self.browser_connection,
+                            replies: self.replies(),
+                            frame_limit: self.frame_limit(),
+                        },
+                    );
+                }
             });
             return None;
         }
 
-        if handlers::forge::defers_reply(&body) {
-            let state = self.state.clone();
-            let origin = self.origin.clone();
-            let tx = self.replies();
-            let frame_limit = self.frame_limit();
-            tokio::spawn(async move {
-                let frame = match handlers::forge::handle_deferred(&state, &origin, body).await {
-                    Ok(body) => response_frame(id, body, frame_limit),
-                    Err(error) => error_frame(id, error),
-                };
-                let _ = tx.send(frame).await;
-            });
-            return None;
-        }
-
-        // A dev-server watch waits for a scan, and a tunnel for a dial
-        // (ADR-158); answer them from their own task.
-        if handlers::local_servers::defers_reply(&body) {
-            handlers::local_servers::spawn_deferred(
-                id,
-                body,
-                handlers::local_servers::Deferred {
-                    service: Arc::clone(&self.state.local_servers),
-                    devices: Arc::clone(&self.state.devices),
-                    origin: self.origin.clone(),
-                    servers: Arc::clone(&self.local_servers),
-                    replies: self.replies(),
-                    frame_limit: self.frame_limit(),
-                    audit: {
-                        let state = self.state.clone();
-                        let origin = self.origin.clone();
-                        Arc::new(move |action: &str, metadata: serde_json::Value| {
-                            record_audit(&state, &origin, action, None, None, metadata);
-                        })
-                    },
-                },
-            );
-            return None;
-        }
-
-        // Device tools can take seconds (ADR-153); answer from their own task.
-        if handlers::devices::defers_reply(&body) {
-            handlers::devices::spawn_deferred(
-                id,
-                body,
-                handlers::devices::Deferred {
-                    state: self.state.clone(),
-                    origin: self.origin.clone(),
-                    watches: Arc::clone(&self.devices),
-                    replies: self.replies(),
-                    frame_limit: self.frame_limit(),
-                },
-            );
-            return None;
-        }
-
-        // A browser takes seconds to start and a page to answer (ADR-283).
-        // Inputs join their tab's queue here, in the order they came.
-        if handlers::server_browser::defers_reply(&body) {
-            handlers::server_browser::spawn_deferred(
-                id,
-                body,
-                handlers::server_browser::Deferred {
-                    state: self.state.clone(),
-                    origin: self.origin.clone(),
-                    connection: self.browser_connection,
-                    replies: self.replies(),
-                    frame_limit: self.frame_limit(),
-                },
-            );
-            return None;
-        }
-
-        // Adding a skills.sh package runs the skills CLI, which downloads;
-        // answer it from its own task so this socket keeps serving frames.
-        if let Some(host) = handlers::skills::defers_reply(&body) {
-            if let Some(error) = self.local_host_error(host) {
+        if let Some(job) = reads::Job::of(&body) {
+            if let Some(error) = job.host().and_then(|host| self.local_host_error(host)) {
                 return Some(refused(timer, id, error));
             }
-            let skills = Arc::clone(&self.state.skills);
-            let tx = self.replies();
-            let frame_limit = self.frame_limit();
-            tokio::spawn(async move {
-                let frame = match handlers::skills::handle_deferred(skills, body).await {
-                    Ok(body) => response_frame(id, body, frame_limit),
-                    Err(error) => error_frame(id, error),
-                };
-                let _ = tx.send(frame).await;
-            });
-            return None;
-        }
-
-        // A folder listing runs `git status` for its badges, and the review
-        // reads run git over the whole branch; answer them from their own
-        // task so this socket keeps serving frames (ADR-125).
-        if let Some(host) = git_backed_fs_host(&body) {
-            if let Some(error) = self.local_host_error(host) {
-                return Some(refused(timer, id, error));
-            }
-            let fs = Arc::clone(&self.state.fs);
-            let tx = self.replies();
-            let frame_limit = self.frame_limit();
-            tokio::spawn(async move {
-                let frame = match git_backed_fs(fs, body).await {
-                    Ok(body) => response_frame(id, body, frame_limit),
-                    Err(error) => error_frame(id, error),
-                };
-                let _ = tx.send(frame).await;
-            });
-            return None;
+            return self.start_read(id, job.kind, body, text.len());
         }
 
         // A file's bytes take as long as the link needs; they go out from
         // their own task, behind everything else (ADR-256).
         if let ClientRequest::FsDownload {
-            host,
-            workspace,
-            path,
+            ref host,
+            ref workspace,
+            ref path,
         } = body
         {
-            if let Some(error) = self.local_host_error(&host) {
+            let gate = match reads::Gate::new(self, &body) {
+                Ok(gate) => gate,
+                Err(e) => return Some(error_frame(id, e)),
+            };
+            if let Some(error) = self.local_host_error(host) {
                 return Some(error_frame(id, error));
             }
             while self.downloads.try_join_next().is_some() {}
@@ -2906,169 +3109,18 @@ impl Connection {
             self.downloads.spawn(send_download(
                 id,
                 Arc::clone(&self.state.fs),
-                workspace,
-                path,
+                workspace.clone(),
+                path.clone(),
                 self.state.blobs.next_stream_id(),
                 self.tx.clone(),
                 self.page_queue.clone(),
+                self.reads.turn(false),
+                gate,
             ));
             return None;
         }
 
-        // A start with a client start id answers from its own task: it may wait
-        // minutes for a fetch, or join a start that is already running, and
-        // the connection keeps serving frames meanwhile. A start on a pull
-        // request always fetches.
-        if matches!(
-            &body,
-            ClientRequest::CreateThread {
-                start_id: Some(_),
-                ..
-            } | ClientRequest::StartOnPullRequest { .. }
-        ) {
-            let state = self.state.clone();
-            let origin = self.origin.clone();
-            let tx = self.replies();
-            let frame_limit = self.frame_limit();
-            tokio::spawn(async move {
-                let frame = match create_thread_for_client(&state, &origin, body).await {
-                    Ok(body) => response_frame(id, body, frame_limit),
-                    Err(error) => error_frame(id, error),
-                };
-                let _ = tx.send(frame).await;
-            });
-            return None;
-        }
-
         let result: Result<ResponseBody, ProtoError> = match handlers::Service::of(&body) {
-            // A probe starts a process and can take seconds. It answers from its
-            // own task, so this socket keeps serving frames meanwhile.
-            // A Limits read can wait on CLIs, proxies and connect for tens
-            // of seconds; it answers from its own task too, so a prompt or a
-            // usage read sent meanwhile on this socket is not held behind it.
-            Some(_) if handlers::account_limits::defers_reply(&body) => {
-                let state = self.state.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                tokio::spawn(async move {
-                    let frame = match handlers::account_limits::handle_deferred(&state, body).await
-                    {
-                        Ok(body) => response_frame(id, body, frame_limit),
-                        Err(error) => error_frame(id, error),
-                    };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
-            // A worktree listing, clear or settings save runs git in every
-            // tracked checkout or project; the thread list and everything
-            // else on this socket must not wait for it (ADR-099).
-            Some(_) if handlers::worktrees::defers_reply(&body) => {
-                let state = self.state.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                let deferred = handlers::worktrees::Deferred::arrive(&state, body);
-                tokio::spawn(async move {
-                    let frame = match handlers::worktrees::handle_deferred(&state, deferred).await {
-                        Ok(body) => response_frame(id, body, frame_limit),
-                        Err(error) => error_frame(id, error),
-                    };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
-            // A 1Password status probe or reference check can wait on an
-            // approval prompt; it answers from its own task (ADR-151).
-            Some(_) if handlers::secrets::defers_reply(&body) => {
-                let state = self.state.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                tokio::spawn(async move {
-                    let frame = match handlers::secrets::handle_deferred(&state, body).await {
-                        Ok(body) => response_frame(id, body, frame_limit),
-                        Err(error) => error_frame(id, error),
-                    };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
-            // A PR action is several forge calls, and a merge can wait for the
-            // forge to work out whether it is allowed.
-            Some(_) if handlers::pr_actions::defers_reply(&body) => {
-                let state = self.state.clone();
-                let origin = self.origin.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                tokio::spawn(async move {
-                    let frame =
-                        match handlers::pr_actions::handle_deferred(&state, &origin, body).await {
-                            Ok(body) => response_frame(id, body, frame_limit),
-                            Err(error) => error_frame(id, error),
-                        };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
-            // A restack fetches, rebases and pushes; a stack merge is one
-            // guarded merge after the other.
-            Some(_) if handlers::pr_stacks::defers_reply(&body) => {
-                let state = self.state.clone();
-                let origin = self.origin.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                tokio::spawn(async move {
-                    let frame =
-                        match handlers::pr_stacks::handle_deferred(&state, &origin, body).await {
-                            Ok(body) => response_frame(id, body, frame_limit),
-                            Err(error) => error_frame(id, error),
-                        };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
-            // Opening an artifact downloads it from the forge.
-            Some(_) if handlers::pr_artifacts::defers_reply(&body) => {
-                let state = self.state.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                tokio::spawn(async move {
-                    let frame = match handlers::pr_artifacts::handle_deferred(&state, body).await {
-                        Ok(body) => response_frame(id, body, frame_limit),
-                        Err(error) => error_frame(id, error),
-                    };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
-            // So is a review: every line comment can be a request of its own.
-            Some(_) if handlers::pr_review::defers_reply(&body) => {
-                let state = self.state.clone();
-                let origin = self.origin.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                tokio::spawn(async move {
-                    let frame =
-                        match handlers::pr_review::handle_deferred(&state, &origin, body).await {
-                            Ok(body) => response_frame(id, body, frame_limit),
-                            Err(error) => error_frame(id, error),
-                        };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
-            Some(_) if handlers::acp_agents::defers_reply(&body) => {
-                let state = self.state.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                tokio::spawn(async move {
-                    let frame = match handlers::acp_agents::handle_deferred(&state, body).await {
-                        Ok(body) => response_frame(id, body, frame_limit),
-                        Err(error) => error_frame(id, error),
-                    };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
             Some(service) => service.handle(self, body).await,
             None => match body {
                 ClientRequest::Hello {
@@ -3179,6 +3231,7 @@ impl Connection {
                             daemon_now: Some(chrono::Utc::now()),
                             mcp_edits: true,
                             thread_tail: true,
+                            workspace_updates: true,
                             idempotent_actions: true,
                             subagent_launch: true,
                             pr_actions: true,
@@ -3319,24 +3372,7 @@ impl Connection {
                     } else {
                         self.state.manager.get_thread(&thread_id, since_seq).await
                     };
-                    page.map(|snapshot| ResponseBody::Thread {
-                        summary: snapshot.summary,
-                        events: snapshot
-                            .events
-                            .into_iter()
-                            .map(|event| SeqEvent {
-                                seq: event.seq,
-                                event: event.event,
-                            })
-                            .collect(),
-                        next_seq: snapshot.next_seq,
-                        more: snapshot.more,
-                        earlier: snapshot.earlier,
-                    })
-                    .map_err(crate::threads::ManagerError::into_proto)
-                }
-                request @ ClientRequest::CreateThread { .. } => {
-                    create_thread_for_client(&self.state, &self.origin, request).await
+                    thread_response(page)
                 }
                 ClientRequest::ForkThread { thread_id, turn_id } => {
                     match self.state.manager.fork_thread(&thread_id, &turn_id).await {
@@ -3773,134 +3809,6 @@ impl Connection {
                 // Every path is resolved daemon-side; the client never sends an
                 // absolute target.
                 // ------------------------------------------------------------------
-                ClientRequest::FsRead {
-                    host,
-                    workspace,
-                    path,
-                    bytes_base64,
-                    max_bytes,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(refused(timer, id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    let frame_limit = self.frame_limit();
-                    fs_block(fs, move |fs| {
-                        fs.read_with(&workspace, &path, bytes_base64, max_bytes, frame_limit)
-                    })
-                    .await
-                    .map(|file| ResponseBody::FsFile { file })
-                }
-                ClientRequest::FsWrite {
-                    host,
-                    workspace,
-                    path,
-                    content,
-                    revert,
-                    base_etag,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(refused(timer, id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    let device = self.device_id().map(|id| id.as_str().to_owned());
-                    let audit_path = path.clone();
-                    let audit_workspace = workspace.clone();
-                    let written = fs_block(fs, move |fs| {
-                        fs.write_checked(
-                            &workspace,
-                            &path,
-                            &content,
-                            base_etag.as_deref(),
-                            device.as_deref(),
-                            revert.as_ref(),
-                        )
-                    })
-                    .await;
-                    if written.is_ok() {
-                        self.audit(
-                            "file.written",
-                            Some("file"),
-                            Some(&audit_path),
-                            json!({"workspace": audit_workspace}),
-                        );
-                    }
-                    written.map(|result| ResponseBody::FsWritten { result })
-                }
-                ClientRequest::FsCreate {
-                    host,
-                    workspace,
-                    path,
-                    kind,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(refused(timer, id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    let device = self.device_id().map(|id| id.as_str().to_owned());
-                    fs_block(fs, move |fs| {
-                        fs.create(&workspace, &path, kind, device.as_deref())
-                    })
-                    .await
-                    .map(|entry| ResponseBody::FsEntryCreated { entry })
-                }
-                ClientRequest::FsRename {
-                    host,
-                    workspace,
-                    from,
-                    to,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(refused(timer, id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    let device = self.device_id().map(|id| id.as_str().to_owned());
-                    fs_block(fs, move |fs| {
-                        fs.rename(&workspace, &from, &to, device.as_deref())
-                    })
-                    .await
-                    .map(|entry| ResponseBody::FsEntryCreated { entry })
-                }
-                ClientRequest::FsDelete {
-                    host,
-                    workspace,
-                    path,
-                    revert,
-                    base_etag,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(refused(timer, id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    let device = self.device_id().map(|id| id.as_str().to_owned());
-                    fs_block(fs, move |fs| {
-                        fs.delete_checked(
-                            &workspace,
-                            &path,
-                            base_etag.as_deref(),
-                            device.as_deref(),
-                            revert.as_ref(),
-                        )
-                    })
-                    .await
-                    .map(|result| ResponseBody::FsDeleted { result })
-                }
-                ClientRequest::FsRestore {
-                    host,
-                    workspace,
-                    trash_id,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(refused(timer, id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    let device = self.device_id().map(|id| id.as_str().to_owned());
-                    fs_block(fs, move |fs| {
-                        fs.restore(&workspace, &trash_id, device.as_deref())
-                    })
-                    .await
-                    .map(|path| ResponseBody::FsRestored { path })
-                }
                 ClientRequest::FsSearch {
                     host,
                     workspace,
@@ -3913,45 +3821,90 @@ impl Connection {
                     if let Some(error) = self.local_host_error(&host) {
                         return Some(refused(timer, id, error));
                     }
-                    let fs = Arc::clone(&self.state.fs);
-                    let searched = tokio::task::spawn_blocking(move || {
-                        fs.search(
-                            &workspace,
-                            &query,
-                            regex,
-                            case_sensitive,
-                            glob.as_deref(),
-                            max_results,
-                        )
-                    })
-                    .await;
-                    let (search_id, rx) = match searched {
-                        Ok(Ok(value)) => value,
-                        Ok(Err(error)) => return Some(refused(timer, id, error.into_proto())),
-                        Err(error) => {
-                            return Some(refused(
-                                timer,
-                                id,
-                                ProtoError::plain(
-                                    ProtoErrorCode::Internal,
-                                    format!("search task failed: {error}"),
-                                ),
-                            ));
-                        }
+                    let request = ClientRequest::FsSearch {
+                        host,
+                        workspace,
+                        query,
+                        regex,
+                        case_sensitive,
+                        glob,
+                        max_results,
                     };
-
+                    let gate = match reads::Gate::new(self, &request) {
+                        Ok(gate) => gate,
+                        Err(e) => return Some(error_frame(id, e)),
+                    };
+                    let saved = match self.reads.after_saves(id, text.len(), &request, &gate) {
+                        Ok(saved) => saved,
+                        Err(frame) => return Some(frame),
+                    };
+                    let fs = Arc::clone(&self.state.fs);
+                    let search_id = fs.next_search_id();
                     let response_id = search_id.clone();
+                    let tx = self.replies();
+                    let seq = self.last_seq.load(Ordering::Relaxed);
+                    let limit = self.frame_limit();
                     self.searches.retain(|_, handle| !handle.is_finished());
-                    let forwarder = tokio::spawn(forward_search(
-                        search_id.clone(),
-                        rx,
-                        self.tx.clone(),
-                        self.last_seq.load(Ordering::Relaxed),
-                    ));
+                    if self.searches.len() >= 32 {
+                        return Some(reads::busy(id));
+                    }
+                    let forwarder = tokio::spawn(async move {
+                        let _permits = saved.await;
+                        if let Err(error) = gate.ready().await {
+                            let _ = tx.send(error_frame(id, error)).await;
+                            return;
+                        }
+                        let sid = response_id.clone();
+                        let result = fs_block(fs, move |fs| {
+                            let ClientRequest::FsSearch {
+                                workspace,
+                                query,
+                                regex,
+                                case_sensitive,
+                                glob,
+                                max_results,
+                                ..
+                            } = request
+                            else {
+                                unreachable!()
+                            };
+                            fs.search_named(
+                                sid,
+                                &workspace,
+                                &query,
+                                regex,
+                                case_sensitive,
+                                glob.as_deref(),
+                                max_results,
+                            )
+                        })
+                        .await;
+                        let rx = match result {
+                            Ok((_, rx)) => rx,
+                            Err(error) => {
+                                let _ = gate.answer(id, error_frame(id, error)).await;
+                                return;
+                            }
+                        };
+                        if gate
+                            .answer(
+                                id,
+                                response_frame(
+                                    id,
+                                    ResponseBody::FsSearchStarted {
+                                        search_id: response_id.clone(),
+                                    },
+                                    limit,
+                                ),
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            forward_search(response_id, rx, tx.tx, seq, Some(gate)).await;
+                        }
+                    });
                     self.searches.insert(search_id, forwarder);
-                    Ok(ResponseBody::FsSearchStarted {
-                        search_id: response_id,
-                    })
+                    return None;
                 }
                 ClientRequest::FsSearchCancel { search_id } => {
                     if let Some(handle) = self.searches.remove(&search_id) {
@@ -3959,141 +3912,10 @@ impl Connection {
                     }
                     Ok(ResponseBody::Ack)
                 }
-                ClientRequest::FsWatch {
-                    host,
-                    workspace,
-                    paths,
-                    batch,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(refused(timer, id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    let requested = workspace.clone();
-                    let watched = tokio::task::spawn_blocking(move || fs.watch(&requested)).await;
-                    let (root, lease) = match watched {
-                        Ok(Ok(value)) => value,
-                        Ok(Err(error)) => return Some(refused(timer, id, error.into_proto())),
-                        Err(error) => {
-                            return Some(refused(
-                                timer,
-                                id,
-                                ProtoError::plain(
-                                    ProtoErrorCode::Internal,
-                                    format!("watcher task failed: {error}"),
-                                ),
-                            ));
-                        }
-                    };
-                    let canonical = root.display().to_string();
-                    let mut rx = self.state.fs.subscribe();
-                    let tx = self.tx.clone();
-                    let seq = self.last_seq.load(Ordering::Relaxed);
-                    let filter = paths.clone();
-                    let event_workspace = canonical.clone();
-                    if let Some(previous) = self.watches.remove(&workspace) {
-                        previous.abort();
-                    }
-                    let handle = tokio::spawn(async move {
-                        // The task owns the lease: FsUnwatch, a replacing
-                        // FsWatch and the connection's close abort it, and the
-                        // last lease stops the watcher (ADR-123).
-                        let _lease = lease;
-                        let accept = |change: &crate::fs::FsChange| {
-                            change.workspace == root
-                                && (filter.is_empty()
-                                    || filter.iter().any(|path| {
-                                        change.path == *path
-                                            || change.path.starts_with(&format!("{path}/"))
-                                    }))
-                        };
-                        if batch {
-                            // One event per ~100 ms, each path once, and a
-                            // rescan when changes were lost (ADR-209).
-                            while let Some(changes) = crate::fs::watcher::next_batch(
-                                &mut rx,
-                                accept,
-                                crate::fs::watcher::BATCH_WINDOW,
-                            )
-                            .await
-                            {
-                                let frame = ServerFrame::Event {
-                                    seq,
-                                    event: Event::FsChangedBatch {
-                                        workspace: event_workspace.clone(),
-                                        changes: changes.changes,
-                                        rescan: changes.rescan,
-                                        at: chrono::Utc::now(),
-                                    },
-                                };
-                                let Ok(text) = serde_json::to_string(&frame) else {
-                                    continue;
-                                };
-                                if tx.send(Outbound::Text(text)).await.is_err() {
-                                    break;
-                                }
-                            }
-                            return;
-                        }
-                        loop {
-                            let change = match rx.recv().await {
-                                Ok(change) => change,
-                                // Events are hints: a burst that overran the
-                                // channel loses some, never the watch. (An
-                                // older client cannot be told; a batched
-                                // watch gets a rescan.)
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                    continue;
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                            };
-                            if !accept(&change) {
-                                continue;
-                            }
-                            let frame = ServerFrame::Event {
-                                seq,
-                                event: Event::FsChanged {
-                                    workspace: event_workspace.clone(),
-                                    path: change.path,
-                                    change: change.change,
-                                    at: chrono::Utc::now(),
-                                },
-                            };
-                            let Ok(text) = serde_json::to_string(&frame) else {
-                                continue;
-                            };
-                            if tx.send(Outbound::Text(text)).await.is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    self.watches.insert(workspace, handle);
-                    Ok(ResponseBody::FsWatching {
-                        workspace: canonical,
-                        paths,
-                    })
-                }
+                ClientRequest::FsWatch { .. } => unreachable!("registered before dispatch"),
                 ClientRequest::FsUnwatch { workspace } => {
-                    if let Some(handle) = self.watches.remove(&workspace) {
-                        handle.abort();
-                    }
+                    self.watches.remove(&workspace);
                     Ok(ResponseBody::Ack)
-                }
-                ClientRequest::FsTurnChanges {
-                    host,
-                    workspace,
-                    thread_id,
-                    turn_id,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(refused(timer, id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    fs_block(fs, move |fs| {
-                        fs.turn_changes(&workspace, &thread_id, &turn_id)
-                    })
-                    .await
-                    .map(|changes| ResponseBody::FsTurnChanges { changes })
                 }
                 ClientRequest::BeginUpload {
                     name,
@@ -4296,6 +4118,11 @@ impl Connection {
                 }
             }
         };
+        if let Err(error) =
+            crate::remote::authorize_scopes(&self.state.devices, &self.origin, &request)
+        {
+            return refused(timer, id, error);
+        }
         let outcome = match handlers::Service::of(&request) {
             Some(service) => service.handle(self, request).await,
             None => self.thread_action(request).await,
@@ -4690,7 +4517,7 @@ const DOWNLOAD_QUEUE_CAPACITY: usize = 1;
 
 /// Bind a paired reader to the engine that asked for the download. Carry
 /// that binding through the queue, including across a takeover between reads.
-type DownloadPiece = (SessionSender, Vec<u8>);
+type DownloadPiece = (SessionSender, Vec<u8>, Option<Permission>);
 
 #[derive(Clone)]
 enum DownloadQueue {
@@ -4711,6 +4538,7 @@ impl DownloadQueue {
 
     fn announcement(&self, text: String, written: oneshot::Sender<()>) -> Outbound {
         Outbound::Reply {
+            permission: None,
             text,
             paired: self.paired().map(Box::new),
             bulk: false,
@@ -4719,19 +4547,36 @@ impl DownloadQueue {
     }
 
     async fn send(&self, bytes: Vec<u8>) -> Result<(), ()> {
+        self.send_checked(bytes, None).await
+    }
+
+    async fn send_checked(&self, bytes: Vec<u8>, gate: Option<&reads::Gate>) -> Result<(), ()> {
+        let check = || gate.map(|g| g.check()).transpose().map_err(|_| ());
         match self {
-            Self::Plain(queue) => queue.send(Outbound::Binary(bytes)).await.map_err(|_| ()),
+            Self::Plain(queue) => {
+                let room = queue.reserve().await.map_err(|_| ())?;
+                check()?;
+                room.send(Outbound::Binary(bytes));
+            }
             Self::Paired { sender, queue } => {
-                // Stop reading even if the replacement has yet to say hello.
                 sender.check_engine().map_err(|_| ())?;
-                queue.send((sender.clone(), bytes)).await.map_err(|_| ())
+                let room = queue.reserve().await.map_err(|_| ())?;
+                sender.check_engine().map_err(|_| ())?;
+                check()?;
+                room.send((
+                    sender.clone(),
+                    bytes,
+                    gate.and_then(reads::Gate::permission),
+                ));
             }
         }
+        Ok(())
     }
 }
 
 /// A deferred reply belongs to the engine that requested it, even if a
 /// replacement reuses the same request id before the work completes.
+#[derive(Clone)]
 struct ReplySender {
     tx: mpsc::Sender<Outbound>,
     paired: Option<SessionSender>,
@@ -4741,6 +4586,7 @@ impl ReplySender {
     fn message(paired: Option<SessionSender>, text: String, bulk: bool) -> Outbound {
         match paired {
             Some(sender) => Outbound::Reply {
+                permission: None,
                 text,
                 paired: Some(Box::new(sender)),
                 bulk,
@@ -4752,7 +4598,7 @@ impl ReplySender {
     }
 
     fn reply(&self, text: String) -> Outbound {
-        Self::message(self.paired.clone(), text, false)
+        Self::message(self.paired.clone(), text, false).guarded(current_permission())
     }
 
     async fn send(&self, text: String) -> Result<(), mpsc::error::SendError<Outbound>> {
@@ -4782,7 +4628,13 @@ struct DownloadTurn {
 /// waiting piece; dropped, it withdraws that piece.
 async fn next_download(mut downloads: mpsc::Receiver<DownloadPiece>) -> DownloadTurn {
     let sent = match downloads.recv().await {
-        Some((sender, bytes)) => Some(sender.send_download(AppFrame::binary(bytes)).await),
+        Some((sender, bytes, permission)) => {
+            if permission.is_some_and(|p| p.check().is_err()) {
+                Some(Err(SecureError::Replaced))
+            } else {
+                Some(sender.send_download(AppFrame::binary(bytes)).await)
+            }
+        }
         None => None,
     };
     DownloadTurn { downloads, sent }
@@ -4868,7 +4720,8 @@ where
             }
             Ok(())
         }
-        Outbound::Binary(bytes) => {
+        Outbound::Screen(_, grant) if grant.check().is_err() => Ok(()),
+        Outbound::Screen(bytes, _) | Outbound::Binary(bytes) => {
             tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Binary(bytes.into())))
                 .await
                 .map_err(|_| ())?
@@ -4886,20 +4739,28 @@ where
             paired,
             bulk,
             written,
+            permission,
         } => {
-            if let Some(sender) = paired {
-                for frame in split(text) {
+            let revoked = || permission.as_ref().is_some_and(|p| p.check().is_err());
+            if revoked() {
+                return Ok(());
+            }
+            for frame in split(text) {
+                if revoked() {
+                    return Ok(());
+                }
+                if let Some(sender) = &paired {
                     match sender.send_reply(frame, bulk) {
                         Ok(()) => {}
                         Err(SecureError::Replaced) => return Ok(()),
                         Err(_) => return Err(()),
                     }
+                } else {
+                    tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Text(frame.into())))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
                 }
-            } else {
-                tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Text(text.into())))
-                    .await
-                    .map_err(|_| ())?
-                    .map_err(|_| ())?;
             }
             if let Some(written) = written {
                 let _ = written.send(());
@@ -5094,6 +4955,7 @@ async fn forward_search(
     mut batches: mpsc::Receiver<rein_protocol::FsSearchBatch>,
     tx: mpsc::Sender<Outbound>,
     seq: u64,
+    gate: Option<reads::Gate>,
 ) {
     let mut done = false;
     while !done {
@@ -5119,9 +4981,14 @@ async fn forward_search(
         let Ok(text) = serde_json::to_string(&frame) else {
             continue;
         };
-        if tx.send(Outbound::Text(text)).await.is_err() {
+        let Ok(room) = tx.reserve().await else { return };
+        if gate.as_ref().is_some_and(|g| g.check().is_err()) {
             return;
         }
+        room.send(match &gate {
+            Some(gate) => gate.reply(text),
+            None => Outbound::Text(text),
+        });
     }
 }
 
@@ -5135,6 +5002,7 @@ const MAX_DOWNLOADS: usize = 8;
 
 /// Answers `FsDownload` on `tx`, then sends the file's bytes on `queue` once
 /// that answer is written.
+#[allow(clippy::too_many_arguments)]
 async fn send_download(
     id: u64,
     fs: Arc<FsService>,
@@ -5143,8 +5011,23 @@ async fn send_download(
     stream_id: u32,
     tx: mpsc::Sender<Outbound>,
     queue: DownloadQueue,
+    turn: reads::Turn,
+    gate: reads::Gate,
 ) {
-    let download = match fs_block(fs, move |fs| fs.open_download(&workspace, &path)).await {
+    let turn = turn.enter(workspace.clone()).await;
+    if let Err(error) = gate.ready().await {
+        let _ = tx
+            .send(ReplySender::message(
+                queue.paired(),
+                error_frame(id, error),
+                false,
+            ))
+            .await;
+        return;
+    }
+    let opened = fs_block(fs, move |fs| fs.open_download(&workspace, &path)).await;
+    drop(turn);
+    let download = match opened {
         Ok(download) => download,
         Err(error) => {
             let reply = ReplySender::message(queue.paired(), error_frame(id, error), false);
@@ -5160,7 +5043,17 @@ async fn send_download(
     // One name and two numbers: no frame limit applies.
     let text = response_frame(id, reply, None);
     let (written, announced) = oneshot::channel();
-    if tx.send(queue.announcement(text, written)).await.is_err() || announced.await.is_err() {
+    let Ok(room) = tx.reserve().await else { return };
+    if let Err(error) = gate.ready().await {
+        room.send(ReplySender::message(
+            queue.paired(),
+            error_frame(id, error),
+            false,
+        ));
+        return;
+    }
+    room.send(queue.announcement(text, written).guarded(gate.permission()));
+    if announced.await.is_err() || gate.check().is_err() {
         return;
     }
     send_chunks(
@@ -5169,6 +5062,7 @@ async fn send_download(
         download,
         |file, len| file.next_chunk(len),
         &queue,
+        Some(&gate),
     )
     .await;
 }
@@ -5208,7 +5102,15 @@ async fn send_blob(
             return;
         }
     };
-    send_chunks(stream_id, size, reader, BlobReader::next_chunk, &queue).await;
+    send_chunks(
+        stream_id,
+        size,
+        reader,
+        BlobReader::next_chunk,
+        &queue,
+        None,
+    )
+    .await;
 }
 
 /// One piece of a download; an empty one says that the rest will not come.
@@ -5230,6 +5132,7 @@ async fn send_chunks<S, E>(
     mut source: S,
     next: fn(&mut S, usize) -> Result<Vec<u8>, E>,
     queue: &DownloadQueue,
+    gate: Option<&reads::Gate>,
 ) where
     S: Send + 'static,
     E: std::fmt::Display + Send + 'static,
@@ -5256,41 +5159,43 @@ async fn send_chunks<S, E>(
             }
         };
         left = left.saturating_sub(chunk.len() as u64);
-        if queue.send(blob_chunk(stream_id, seq, chunk)).await.is_err() {
+        if queue
+            .send_checked(blob_chunk(stream_id, seq, chunk), gate)
+            .await
+            .is_err()
+        {
             return;
         }
         seq += 1;
     }
 }
 
-/// The host of a filesystem request that runs git or walks a whole workspace,
-/// which [`git_backed_fs`] answers off the connection's loop.
-fn git_backed_fs_host(body: &ClientRequest) -> Option<&rein_protocol::HostId> {
-    match body {
-        ClientRequest::FsList { host, .. }
-        | ClientRequest::FsFindFiles { host, .. }
-        | ClientRequest::FsDiff { host, .. }
-        | ClientRequest::FsDiffFiles { host, .. }
-        | ClientRequest::FsDiffCommits { host, .. }
-        | ClientRequest::FsBranches { host, .. } => Some(host),
-        _ => None,
-    }
+fn thread_response(
+    page: Result<crate::threads::ThreadSnapshot, crate::threads::ManagerError>,
+) -> Result<ResponseBody, ProtoError> {
+    page.map(|snapshot| ResponseBody::Thread {
+        summary: snapshot.summary,
+        events: snapshot
+            .events
+            .into_iter()
+            .map(|event| SeqEvent {
+                seq: event.seq,
+                event: event.event,
+            })
+            .collect(),
+        next_seq: snapshot.next_seq,
+        more: snapshot.more,
+        earlier: snapshot.earlier,
+    })
+    .map_err(crate::threads::ManagerError::into_proto)
 }
 
-/// Answers one filesystem request that runs git (see
-/// [`git_backed_fs_host`]); the host was checked by the caller.
+/// The host was checked before dispatch.
 async fn git_backed_fs(
     fs: Arc<FsService>,
     body: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match body {
-        ClientRequest::FsList {
-            workspace, path, ..
-        } => fs
-            .list_async(workspace, path, crate::fs::LIST_STATUS_WAIT)
-            .await
-            .map(|listing| ResponseBody::FsListing { listing })
-            .map_err(FsError::into_proto),
         ClientRequest::FsFindFiles {
             workspace,
             query,
@@ -5337,7 +5242,7 @@ where
     T: Send + 'static,
     F: FnOnce(&FsService) -> Result<T, FsError> + Send + 'static,
 {
-    tokio::task::spawn_blocking(move || work(&fs))
+    tokio::task::spawn_blocking(checked_worker(move || work(&fs)))
         .await
         .map_err(|error| {
             ProtoError::plain(
@@ -6160,6 +6065,7 @@ mod tests {
         }
         let (written, announced) = oneshot::channel();
         tx.send(Outbound::Reply {
+            permission: None,
             text: "reply".into(),
             paired: None,
             bulk: false,
@@ -6701,11 +6607,7 @@ mod tests {
         connection.downloads.spawn(std::future::pending());
         connection.blob_sends.spawn(std::future::pending());
         let (watching, watch_ended) = oneshot::channel::<()>();
-        let watch = tokio::spawn(async move {
-            let _watching = watching;
-            std::future::pending::<()>().await;
-        });
-        connection.watches.insert("workspace".into(), watch);
+        connection.watches.insert("workspace".into(), watching);
         let (searching, search_ended) = oneshot::channel::<()>();
         let search = tokio::spawn(async move {
             let _searching = searching;
@@ -6715,7 +6617,7 @@ mod tests {
 
         let connection = run_ping(connection, 0).await;
         assert_eq!(connection.downloads.len(), 1);
-        assert!(!connection.watches["workspace"].is_finished());
+        assert!(!connection.watches["workspace"].is_closed());
         assert!(!connection.searches["search"].is_finished());
         let old = connection.page_queue.paired().expect("a paired queue");
         assert!(matches!(old.check_engine(), Err(SecureError::Replaced)));
@@ -7743,6 +7645,8 @@ mod tests {
             tx: tx.clone(),
             origin: SessionOrigin::local(),
             watches: HashMap::new(),
+            reads: reads::Work::default(),
+            git_view: Default::default(),
             searches: HashMap::new(),
             downloads: tokio::task::JoinSet::new(),
             blob_sends: tokio::task::JoinSet::new(),
@@ -8382,6 +8286,734 @@ mod tests {
         assert!(seqs.is_empty());
     }
 
+    #[tokio::test]
+    async fn stop_passes_blocked_files_and_older_pages_but_a_read_follows_its_save() {
+        let (data, state, thread_id) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 8);
+        let workspace = state
+            .fs
+            .allow_root(data.path())
+            .unwrap()
+            .display()
+            .to_string();
+        let host = rein_protocol::HostId::new("host_replay_test");
+        let path = "saved.txt".to_owned();
+        let frame = |id, body| serde_json::to_string(&ClientFrame { id, body }).unwrap();
+        let (files, wait) = oneshot::channel();
+        connection.reads.files = Some(wait);
+        let (pages, wait) = oneshot::channel();
+        connection.reads.pages = Some(wait);
+        for request in [
+            frame(
+                1,
+                ClientRequest::FsWrite {
+                    host: host.clone(),
+                    workspace: workspace.clone(),
+                    path: path.clone(),
+                    content: "new text".into(),
+                    base_etag: None,
+                    revert: None,
+                },
+            ),
+            frame(
+                2,
+                ClientRequest::FsRead {
+                    host,
+                    workspace,
+                    path,
+                    bytes_base64: false,
+                    max_bytes: None,
+                },
+            ),
+            frame(
+                3,
+                ClientRequest::GetThread {
+                    thread_id: thread_id.clone(),
+                    since_seq: 0,
+                    skip_summaries: false,
+                    tail_turns: Some(1),
+                    before_seq: Some(10),
+                },
+            ),
+        ] {
+            assert!(connection.handle_text(&request).await.is_none());
+        }
+        let stop = frame(
+            4,
+            ClientRequest::Interrupt {
+                thread_id,
+                turn_id: None,
+            },
+        );
+        assert!(
+            within("Stop", connection.handle_text(&stop))
+                .await
+                .is_some()
+        );
+        assert!(rx.try_recv().is_err());
+        drop(files);
+        for id in [1, 2] {
+            let Some(Outbound::Reply { text, .. }) = within("file", rx.recv()).await else {
+                panic!("file reply")
+            };
+            let ServerFrame::Response {
+                id: actual,
+                result: Ok(body),
+            } = serde_json::from_str(&text).unwrap()
+            else {
+                panic!("{text}")
+            };
+            assert_eq!(id, actual);
+            if id == 2 {
+                let ResponseBody::FsFile { file } = body else {
+                    panic!("expected file")
+                };
+                assert_eq!(file.content.as_deref(), Some("new text"));
+            }
+        }
+        connection.reads.cancel();
+        drop(pages);
+        drop(connection);
+        assert!(within("cancelled page", rx.recv()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn terminal_input_and_stop_reach_dispatch_while_the_forge_is_waiting() {
+        use wiremock::{Mock, Request, ResponseTemplate, matchers::path};
+
+        let (_data, mut state, thread_id) = replay_fixture().await;
+        let (server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;
+        state.forge = forge;
+        let started = Arc::new(Notify::new());
+        let reached = started.clone();
+        Mock::given(path("/api/v3/repos/acme/widget/pulls/8"))
+            .respond_with(move |_: &Request| {
+                reached.notify_one();
+                ResponseTemplate::new(404).set_delay(Duration::from_secs(20))
+            })
+            .mount(&server)
+            .await;
+        let (connection, mut rx) = replay_connection(&state, 4);
+        let (tx, requests) = mpsc::channel(4);
+        let task = tokio::spawn(ordered_lane(connection, requests, Arc::default()));
+        let text = |id, body| {
+            Message::Text(
+                serde_json::to_string(&ClientFrame { id, body })
+                    .unwrap()
+                    .into(),
+            )
+        };
+        tx.send((
+            0,
+            text(
+                1,
+                ClientRequest::ForgeGetPr {
+                    account_id: Some("acct_pr".into()),
+                    repo,
+                    number: 8,
+                },
+            ),
+        ))
+        .await
+        .unwrap();
+        within("forge request", started.notified()).await;
+        // An unattached stream must be refused by the terminal handler.
+        // Seeing that refusal proves the input reached it.
+        let mut key = BinaryFrame::new(BinaryKind::PtyInput, 123, 0);
+        key.payload = b"x".to_vec();
+        tx.send((1, Message::Binary(key.encode().into())))
+            .await
+            .unwrap();
+        tx.send((
+            2,
+            text(
+                2,
+                ClientRequest::Interrupt {
+                    thread_id,
+                    turn_id: None,
+                },
+            ),
+        ))
+        .await
+        .unwrap();
+        drop(tx);
+        let mut connection = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("dispatch held by forge")
+            .unwrap();
+        assert!(matches!(rx.recv().await, Some(Outbound::Text(_))));
+        let Some(Outbound::Text(stop)) = rx.recv().await else {
+            panic!("no Stop reply")
+        };
+        assert!(matches!(
+            serde_json::from_str::<ServerFrame>(&stop).unwrap(),
+            ServerFrame::Response { id: 2, .. }
+        ));
+        connection.reads.cancel();
+        drop(connection);
+        assert!(within("cancelled forge read", rx.recv()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_folder_read_and_download_see_the_file_just_created() {
+        let (_data, state, _thread_id) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 4);
+        let root = tempfile::tempdir().unwrap();
+        let workspace = state
+            .fs
+            .allow_root(root.path())
+            .unwrap()
+            .display()
+            .to_string();
+        let host = rein_protocol::HostId::new("host_replay_test");
+        let (gate, wait) = oneshot::channel();
+        connection.reads.files = Some(wait);
+        let save = ClientRequest::FsWrite {
+            host: host.clone(),
+            workspace: workspace.clone(),
+            path: "added.txt".into(),
+            content: "new".into(),
+            revert: None,
+            base_etag: None,
+        };
+        let download = ClientRequest::FsDownload {
+            host: host.clone(),
+            workspace: workspace.clone(),
+            path: "added.txt".into(),
+        };
+        let list = ClientRequest::FsList {
+            host,
+            workspace,
+            path: String::new(),
+            listing_id: Some("fresh".into()),
+        };
+        for (id, body) in [(1, save), (2, list), (3, download)] {
+            let request = serde_json::to_string(&ClientFrame { id, body }).unwrap();
+            assert!(connection.handle_text(&request).await.is_none());
+        }
+        drop(gate);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let Some(Outbound::Reply { text, .. }) = within("reply", rx.recv()).await else {
+                panic!("missing reply")
+            };
+            let ServerFrame::Response {
+                id,
+                result: Ok(body),
+            } = serde_json::from_str(&text).unwrap()
+            else {
+                panic!("{text}")
+            };
+            seen.push(id);
+            if id == 3 {
+                assert!(matches!(body, ResponseBody::FsDownload { size: 3, .. }));
+            }
+            if id == 2 {
+                let ResponseBody::FsListing { listing } = body else {
+                    panic!("{text}")
+                };
+                assert!(
+                    listing
+                        .entries
+                        .iter()
+                        .any(|entry| entry.name == "added.txt")
+                );
+            }
+        }
+        assert_eq!(seen[0], 1);
+        seen.sort();
+        assert_eq!(seen, [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn losing_control_stops_idle_screen_watches_and_discards_queued_stills() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let key = [74; 32];
+        conn.origin = SessionOrigin::secure(key);
+        for body in [
+            ClientRequest::Devices {
+                request: rein_protocol::DevicesRequest::Watch {
+                    device_id: "phone".into(),
+                },
+            },
+            ClientRequest::ServerBrowser {
+                request: rein_protocol::ServerBrowserRequest::Watch { tab: "page".into() },
+            },
+        ] {
+            let grant = |scope| {
+                state
+                    .devices
+                    .insert_scoped("viewer", key, vec![scope])
+                    .unwrap()
+            };
+            grant(body.required_scope());
+            let permission = reads::Gate::new(&conn, &body).unwrap().stream_permission();
+            let (ready, started) = oneshot::channel();
+            let watch = tokio::spawn(while_authorized(permission, async move {
+                let _ = ready.send(Outbound::Binary(vec![1]).for_watch());
+                std::future::pending::<()>().await;
+            }));
+            let queued = started.await.unwrap();
+            grant(rein_protocol::PairScope::View);
+            tokio::time::timeout(Duration::from_secs(2), watch)
+                .await
+                .unwrap()
+                .unwrap();
+            let recording = RecordingSink::default();
+            let (mut sink, _stream) = futures::StreamExt::split(recording.clone());
+            write_outbound(&mut sink, queued, true, None).await.unwrap();
+            assert!(recording.sent.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guarded_broadcast_still_chunks_and_checks_each_fragment() {
+        let recording = RecordingSink::default();
+        let (mut sink, _stream) = futures::StreamExt::split(recording.clone());
+        let sent = recording.sent.clone();
+        let permission = Permission::new(move || {
+            if sent.lock().unwrap().is_empty() {
+                Ok(())
+            } else {
+                Err(ProtoError::plain(ProtoErrorCode::Forbidden, "removed"))
+            }
+        });
+        let text = "x".repeat(WIRE_CHUNK_BYTES * 2);
+        let fragments = chunked_frames(&text, WIRE_CHUNK_BYTES);
+        assert!(fragments.len() >= 2);
+        let message = Outbound::Text(text).guarded(Some(permission));
+        write_outbound(&mut sink, message, true, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            *recording.sent.lock().unwrap(),
+            vec![Message::Text(fragments[0].clone().into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revoked_device_never_gets_an_answer_or_search_batch_already_queued() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut conn, mut rx) = replay_connection(&state, 4);
+        let request = ClientRequest::FsSearch {
+            host: rein_protocol::HostId::new("host_replay_test"),
+            workspace: "/somewhere".into(),
+            query: "needle".into(),
+            regex: false,
+            case_sensitive: false,
+            glob: None,
+            max_results: None,
+        };
+        let key = [97; 32];
+        state
+            .devices
+            .insert_scoped("queued", key, vec![request.required_scope()])
+            .unwrap();
+        conn.origin = SessionOrigin::secure(key);
+        let gate = reads::Gate::new(&conn, &request).unwrap();
+        gate.answer(1, "private".into()).await.unwrap();
+        let (batches, input) = mpsc::channel(1);
+        drop(batches);
+        forward_search("private".into(), input, conn.tx.clone(), 0, Some(gate)).await;
+        assert_eq!(rx.len(), 2);
+        state.devices.remove_key(&key).1.unwrap();
+        let recording = RecordingSink::default();
+        let (mut sink, _stream) = futures::StreamExt::split(recording.clone());
+        while let Ok(item) = rx.try_recv() {
+            write_outbound(&mut sink, item, false, None).await.unwrap();
+        }
+        assert!(recording.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_recorded_start_survives_engine_replacement_but_not_grant_removal() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let body: ClientRequest = serde_json::from_value(json!({
+            "type":"create_thread","host":"host_replay_test","harness":"codex",
+            "workspace_path":"/work","prompt":"start","model":"model","attachments":[],
+            "start_id":"recorded"
+        }))
+        .unwrap();
+        let key = [61; 32];
+        state
+            .devices
+            .insert_scoped("recorded", key, vec![body.required_scope()])
+            .unwrap();
+        conn.origin = SessionOrigin::secure(key);
+        let gate = reads::Gate::new(&conn, &body).unwrap();
+        let work = gate.work_permission(&body).unwrap();
+        conn.reads.cancel();
+        assert!(gate.check().is_err());
+        assert!(gate.permission().unwrap().check().is_err());
+        work.check().unwrap();
+        state.devices.remove_key(&key).1.unwrap();
+        assert!(work.check().is_err());
+    }
+
+    #[tokio::test]
+    async fn old_thread_starts_also_wait_for_accepted_saves() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let body: ClientRequest = serde_json::from_value(json!({
+            "type":"create_thread","host":"host_replay_test","harness":"codex",
+            "workspace_path":"/work","prompt":"start","model":"model","attachments":[]
+        }))
+        .unwrap();
+        assert!(reads::deferred(&body));
+        let held = conn.reads.turn(true);
+        let gate = reads::Gate::new(&conn, &body).unwrap();
+        let wait = conn.reads.after_saves(1, 1, &body, &gate).unwrap();
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut wait)
+                .await
+                .is_err()
+        );
+        drop(held);
+        drop(wait.await);
+    }
+
+    #[tokio::test]
+    async fn deferred_actions_hold_capacity_after_the_last_save() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let request = ClientRequest::ListWorktrees;
+        let gate = reads::Gate::new(&conn, &request).unwrap();
+        let save = conn.reads.turn(true);
+        let first = conn.reads.after_saves(1, 1, &request, &gate).unwrap();
+        drop(save);
+        let mut jobs = vec![first.await];
+        for id in 2..=32 {
+            jobs.push(
+                conn.reads
+                    .after_saves(id, 1, &request, &gate)
+                    .unwrap()
+                    .await,
+            );
+        }
+        assert!(conn.reads.after_saves(33, 1, &request, &gate).is_err());
+        jobs.pop();
+        assert!(conn.reads.after_saves(34, 1, &request, &gate).is_ok());
+        drop(jobs);
+        assert!(
+            conn.reads
+                .after_saves(35, usize::MAX, &request, &gate)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_task_rechecks_the_caller_before_it_starts() {
+        let (started, waiting) = oneshot::channel();
+        let grant =
+            Permission::new(|| Err(ProtoError::plain(ProtoErrorCode::Forbidden, "revoked")));
+        checked_task(Some(grant), async {
+            spawn_checked(async move {
+                let _ = started.send(());
+            });
+        })
+        .await;
+        assert!(waiting.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_blocking_writer_loses_permission_after_it_has_been_dispatched() {
+        let (root, state, _) = replay_fixture().await;
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let key = [81; 32];
+        let mut settings = state.worktree_settings.get();
+        let before = settings.branch_prefix.clone();
+        settings.branch_prefix = "revoked/".into();
+        let body = ClientRequest::SetWorktreeSettings {
+            settings: settings.clone(),
+        };
+        state
+            .devices
+            .insert_scoped("revoked", key, vec![body.required_scope()])
+            .unwrap();
+        conn.origin = SessionOrigin::secure(key);
+        let gate = reads::Gate::new(&conn, &body).unwrap();
+        gate.ready().await.unwrap();
+        let workspace = state
+            .fs
+            .allow_root(root.path())
+            .unwrap()
+            .display()
+            .to_string();
+        let worker = checked_task(gate.permission(), async {
+            let fs = state.fs.clone();
+            checked_worker(move || {
+                fs.write_checked(&workspace, "revoked.txt", "private", None, None, None)
+            })
+        })
+        .await;
+        state.devices.remove_key(&key).1.unwrap();
+        assert!(matches!(
+            tokio::task::spawn_blocking(worker).await.unwrap(),
+            Err(FsError::Forbidden(_))
+        ));
+        assert!(!root.path().join("revoked.txt").exists());
+        let saved = checked_task(gate.permission(), async {
+            state
+                .worktree_settings
+                .set_in_order(state.worktree_settings.ticket(), settings)
+        })
+        .await;
+        assert!(saved.is_err());
+        assert_eq!(state.worktree_settings.get().branch_prefix, before);
+    }
+
+    #[tokio::test]
+    async fn a_worktree_request_waiting_on_save_loses_its_device_rights() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 4);
+        let key = [78u8; 32];
+        let mut settings = state.worktree_settings.get();
+        let before = settings.branch_prefix.clone();
+        settings.branch_prefix = "must-not-apply/".into();
+        let body = ClientRequest::SetWorktreeSettings { settings };
+        state
+            .devices
+            .insert_scoped("dev_wait", key, vec![body.required_scope()])
+            .unwrap();
+        connection.origin = SessionOrigin::secure(key);
+        let held = connection.reads.turn(true);
+        let request = serde_json::to_string(&ClientFrame { id: 1, body }).unwrap();
+        assert!(connection.handle_text(&request).await.is_none());
+        state.devices.remove_key(&key).1.unwrap();
+        drop(held);
+        let Some(Outbound::Text(text)) = rx.recv().await else {
+            panic!("missing refusal")
+        };
+        assert_eq!(state.worktree_settings.get().branch_prefix, before);
+        assert!(
+            matches!(serde_json::from_str::<ServerFrame>(&text).unwrap(),ServerFrame::Response{result:Err(error),..} if error.code==ProtoErrorCode::Forbidden),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_and_search_wait_for_an_accepted_save_without_holding_the_socket() {
+        let (root, state, thread_id) = replay_fixture().await;
+        let workspace = state
+            .fs
+            .allow_root(root.path())
+            .unwrap()
+            .display()
+            .to_string();
+        let (mut connection, mut rx) = replay_connection(&state, 8);
+        let host = rein_protocol::HostId::new("host_replay_test");
+        let (gate, wait) = oneshot::channel();
+        connection.reads.files = Some(wait);
+        let save = ClientRequest::FsWrite {
+            host: host.clone(),
+            workspace: workspace.clone(),
+            path: "a.txt".into(),
+            content: "needle".into(),
+            base_etag: None,
+            revert: None,
+        };
+        let search = ClientRequest::FsSearch {
+            host,
+            workspace,
+            query: "needle".into(),
+            case_sensitive: true,
+            regex: false,
+            glob: None,
+            max_results: None,
+        };
+        let git = ClientRequest::GitStatus {
+            thread_id,
+            updates: false,
+        };
+        for (id, body) in [(1, save), (2, search), (3, git)] {
+            let request = serde_json::to_string(&ClientFrame { id, body }).unwrap();
+            assert!(connection.handle_text(&request).await.is_none());
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+                .await
+                .is_err()
+        );
+        drop(gate);
+        let mut found = false;
+        let mut git = false;
+        while !found || !git {
+            let text = match within("save and dependent replies", rx.recv()).await {
+                Some(Outbound::Text(text) | Outbound::Reply { text, .. }) => text,
+                _ => panic!("response expected"),
+            };
+            match serde_json::from_str::<ServerFrame>(&text).unwrap() {
+                ServerFrame::Response { id: 3, .. } => git = true,
+                ServerFrame::Event {
+                    event: Event::FsSearchBatch { results, .. },
+                    ..
+                } => found |= !results.is_empty(),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn listing_mcp_tools_uses_the_bounded_read_queue_while_stop_stays_inline() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 2);
+        let tools = ClientFrame {
+            id: 1,
+            body: ClientRequest::Mcp {
+                request: rein_protocol::McpRequest::ListTools {
+                    name: "unknown".into(),
+                },
+            },
+        };
+        assert!(
+            connection
+                .handle_text(&serde_json::to_string(&tools).unwrap())
+                .await
+                .is_none()
+        );
+        let stop = ClientFrame {
+            id: 2,
+            body: ClientRequest::Interrupt {
+                thread_id,
+                turn_id: None,
+            },
+        };
+        assert!(
+            connection
+                .handle_text(&serde_json::to_string(&stop).unwrap())
+                .await
+                .is_some()
+        );
+        assert!(matches!(
+            within("tools", rx.recv()).await,
+            Some(Outbound::Reply { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_full_read_queue_refuses_more_work_without_holding_stop() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 4);
+        let (gate, wait) = oneshot::channel();
+        connection.reads.pages = Some(wait);
+        for id in 1..=33 {
+            let frame = ClientFrame {
+                id,
+                body: ClientRequest::GetThread {
+                    thread_id: thread_id.clone(),
+                    since_seq: 0,
+                    skip_summaries: false,
+                    tail_turns: Some(1),
+                    before_seq: Some(10),
+                },
+            };
+            let result = connection
+                .handle_text(&serde_json::to_string(&frame).unwrap())
+                .await;
+            if id == 33 {
+                let frame: ServerFrame = serde_json::from_str(&result.unwrap()).unwrap();
+                assert!(matches!(
+                    frame,
+                    ServerFrame::Response {
+                        id: 33,
+                        result: Err(ProtoError {
+                            code: ProtoErrorCode::RateLimited,
+                            ..
+                        })
+                    }
+                ));
+            } else {
+                assert!(result.is_none());
+            }
+        }
+        let stop = ClientFrame {
+            id: 34,
+            body: ClientRequest::Interrupt {
+                thread_id,
+                turn_id: None,
+            },
+        };
+        let text = serde_json::to_string(&stop).unwrap();
+        assert!(
+            within("Stop", connection.handle_text(&text))
+                .await
+                .is_some()
+        );
+        connection.reads.cancel();
+        drop(connection);
+        assert!(within("no obsolete answers", rx.recv()).await.is_none());
+        drop(gate);
+    }
+
+    #[tokio::test]
+    async fn only_an_opted_in_viewer_hears_about_another_viewers_git_change() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 4);
+        let path = state
+            .manager
+            .thread_meta(&thread_id)
+            .await
+            .unwrap()
+            .workspace_path;
+        let request = ClientRequest::GitStatus {
+            thread_id: thread_id.clone(),
+            updates: true,
+        };
+        let key = [79u8; 32];
+        state
+            .devices
+            .insert_scoped("git_view", key, vec![request.required_scope()])
+            .unwrap();
+        connection.origin = SessionOrigin::secure(key);
+        let task = handlers::git_actions::spawn(&connection);
+        let tx = connection.replies();
+        connection
+            .git_view
+            .arrive(Some(path.clone()), &request, &tx);
+        let other = connection.viewer_id + 1;
+        state
+            .fs
+            .git_changes
+            .send((other, "elsewhere".into()))
+            .unwrap();
+        state
+            .fs
+            .git_changes
+            .send((connection.viewer_id, path.clone()))
+            .unwrap();
+        state.fs.git_changes.send((other, path.clone())).unwrap();
+        let Some(Outbound::Reply { text, .. }) = within("git invalidation", rx.recv()).await else {
+            panic!("no hint")
+        };
+        assert_eq!(
+            serde_json::from_str::<ServerFrame>(&text).unwrap(),
+            ServerFrame::GitStatusChanged {
+                workspace: path.clone()
+            }
+        );
+
+        // Hold the lookup until the notification has been dequeued and
+        // the device loses access. A second event fences the first.
+        let held = state.manager.hold_thread_record(&thread_id).await.unwrap();
+        let changes = &state.fs.git_changes;
+        let drained = || async {
+            while !changes.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        };
+        changes.send((other, path)).unwrap();
+        within("started Git lookup", drained()).await;
+        state.devices.remove_key(&key).1.unwrap();
+        drop(held);
+        changes.send((other, "elsewhere".into())).unwrap();
+        within("finished Git lookup", drained()).await;
+        assert!(rx.try_recv().is_err());
+        task.abort();
+    }
+
     /// A workspace watcher runs only while a connection watches it: the
     /// last FsUnwatch or a closed connection stops it (ADR-123).
     #[tokio::test]
@@ -8415,21 +9047,19 @@ mod tests {
             }
         };
 
-        let (mut first, _first_rx) = replay_connection(&state, 64);
-        let (mut second, _second_rx) = replay_connection(&state, 64);
-        // The first connection watches twice; the second replaces nothing.
+        let (mut first, mut first_rx) = replay_connection(&state, 64);
+        let (mut second, mut second_rx) = replay_connection(&state, 64);
+        // Registration returns to the ordered lane before the answer.
         for id in [1, 2] {
-            let answer = first
-                .handle_frame(&frame(id, watch()))
-                .await
-                .expect("an answer");
-            assert!(answer.contains("fs_watching"), "{answer}");
+            assert!(first.handle_frame(&frame(id, watch())).await.is_none());
+            assert!(
+                matches!(within("first watch",first_rx.recv()).await,Some(Outbound::Text(text)) if text.contains("fs_watching"))
+            );
         }
-        let answer = second
-            .handle_frame(&frame(3, watch()))
-            .await
-            .expect("an answer");
-        assert!(answer.contains("fs_watching"), "{answer}");
+        assert!(second.handle_frame(&frame(3, watch())).await.is_none());
+        assert!(
+            matches!(within("second watch",second_rx.recv()).await, Some(Outbound::Text(text)) if text.contains("fs_watching"))
+        );
         assert_eq!(state.fs.watched_roots(), 1, "one watcher for the root");
 
         first
@@ -8451,6 +9081,45 @@ mod tests {
         // The socket closes without an FsUnwatch.
         second.stop_watches();
         assert!(roots_become(0).await, "the watcher outlived every watch");
+    }
+
+    #[tokio::test]
+    async fn removing_files_stops_an_idle_workspace_watch() {
+        let (data, state, _) = replay_fixture().await;
+        let workspace = state
+            .fs
+            .allow_root(data.path())
+            .unwrap()
+            .display()
+            .to_string();
+        let (mut conn, mut rx) = replay_connection(&state, 4);
+        let key = [59; 32];
+        let body = ClientRequest::FsWatch {
+            host: rein_protocol::HostId::new("host_replay_test"),
+            workspace: workspace.clone(),
+            paths: Vec::new(),
+            batch: false,
+        };
+        state
+            .devices
+            .insert_scoped("watch", key, vec![body.required_scope()])
+            .unwrap();
+        conn.origin = SessionOrigin::secure(key);
+        let frame = serde_json::to_string(&ClientFrame { id: 1, body }).unwrap();
+        assert!(conn.handle_frame(&frame).await.is_none());
+        assert!(
+            matches!(within("watch",rx.recv()).await, Some(Outbound::Reply{text,..}) if text.contains("fs_watching"))
+        );
+        state
+            .devices
+            .insert_scoped("watch", key, vec![rein_protocol::PairScope::View])
+            .unwrap();
+        within(
+            "watch shutdown",
+            conn.watches.get_mut(&workspace).unwrap().closed(),
+        )
+        .await;
+        assert_eq!(state.fs.watched_roots(), 0);
     }
 
     /// A watch that asks for batches gets `fs_changed_batch` events with each
@@ -8477,8 +9146,10 @@ mod tests {
             },
         })
         .expect("frame");
-        let answer = connection.handle_frame(&watch).await.expect("an answer");
-        assert!(answer.contains("fs_watching"), "{answer}");
+        assert!(connection.handle_frame(&watch).await.is_none());
+        assert!(
+            matches!(within("batch watch",rx.recv()).await, Some(Outbound::Text(text)) if text.contains("fs_watching"))
+        );
 
         let mut seen = std::collections::HashSet::new();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -8529,7 +9200,7 @@ mod tests {
             .display()
             .to_string();
         // A queue of one: the forwarder blocks, so the search stays live.
-        let (mut connection, _rx) = replay_connection(&state, 1);
+        let (mut connection, mut rx) = replay_connection(&state, 1);
         let frame = |id: u64, body: ClientRequest| {
             serde_json::to_string(&ClientFrame { id, body }).expect("frame")
         };
@@ -8547,7 +9218,10 @@ mod tests {
                 },
             )
         };
-        let answer = connection.handle_frame(&search(1)).await.expect("answer");
+        assert!(connection.handle_frame(&search(1)).await.is_none());
+        let Some(Outbound::Text(answer)) = within("search admitted", rx.recv()).await else {
+            panic!("no search reply")
+        };
         let ServerFrame::Response { result, .. } = serde_json::from_str(&answer).expect("frame")
         else {
             panic!("not a response: {answer}");
@@ -8579,7 +9253,7 @@ mod tests {
             .expect("answer");
         assert!(answer.contains("\"ack\""), "{answer}");
 
-        connection.handle_frame(&search(4)).await.expect("answer");
+        assert!(connection.handle_frame(&search(4)).await.is_none());
         assert_eq!(connection.searches.len(), 1);
         connection.stop_watches();
         assert!(
@@ -8604,7 +9278,7 @@ mod tests {
             .await
             .expect("a batch");
         drop(batches);
-        forward_search("search-7".into(), rx, tx, 0).await;
+        forward_search("search-7".into(), rx, tx, 0, None).await;
         let mut ends = Vec::new();
         while let Some(Outbound::Text(text)) = out.recv().await {
             let frame: ServerFrame = serde_json::from_str(&text).expect("a server frame");
@@ -9007,6 +9681,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn earlier_pages_on_loopback_continue_from_the_last_returned_event() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let mut since_seq = state.manager.journal_head().await.unwrap();
+        state
+            .manager
+            .append_wire_only(&thread_id, filler(&thread_id, 6, THREAD_PAGE_BYTES / 2))
+            .await
+            .unwrap();
+        let before = state.manager.journal_head().await.unwrap() + 1;
+        let (mut connection, mut rx) = replay_connection(&state, 8);
+        assert!(connection.frame_limit().is_none());
+        let mut pages = 0;
+        loop {
+            let body = ClientRequest::GetThread {
+                thread_id: thread_id.clone(),
+                since_seq,
+                before_seq: Some(before),
+                tail_turns: None,
+                skip_summaries: false,
+            };
+            let frame = serde_json::to_string(&ClientFrame { id: 1, body }).unwrap();
+            assert!(connection.handle_frame(&frame).await.is_none());
+            let Some(Outbound::Reply { text, .. }) = within("history page", rx.recv()).await else {
+                panic!("no page")
+            };
+            let ServerFrame::Response {
+                result:
+                    Ok(ResponseBody::Thread {
+                        events,
+                        more,
+                        next_seq,
+                        ..
+                    }),
+                ..
+            } = serde_json::from_str(&text).unwrap()
+            else {
+                panic!("bad page")
+            };
+            assert!(next_seq > since_seq);
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event.seq > since_seq && event.seq <= next_seq)
+            );
+            pages += 1;
+            since_seq = next_seq;
+            if !more {
+                break;
+            }
+        }
+        assert!(pages > 1);
+        assert_eq!(since_seq, before - 1);
+    }
+
+    #[tokio::test]
     async fn a_gap_heavier_than_the_byte_cap_asks_for_a_snapshot() {
         let (_data, state, thread_id) = replay_fixture().await;
         let size = 1024 * 1024;
@@ -9207,7 +9936,10 @@ mod tests {
                         seqs.push(seq);
                     }
                 }
-                Outbound::Binary(_) | Outbound::TunnelAck(_) | Outbound::Reply { .. } => {}
+                Outbound::Binary(_)
+                | Outbound::Screen(..)
+                | Outbound::TunnelAck(_)
+                | Outbound::Reply { .. } => {}
             }
         }
         assert_eq!(seqs, ((base + 1)..=base + 30).collect::<Vec<_>>());

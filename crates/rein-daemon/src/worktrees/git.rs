@@ -630,6 +630,18 @@ pub(crate) fn spawns_under(root: &Path) -> usize {
 }
 
 #[cfg(test)]
+pub(crate) fn invocations(root: &Path) -> Vec<String> {
+    let root = root.to_string_lossy();
+    SPAWN_LOG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|line| line.contains(root.as_ref()))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
 fn log_spawn(command: &Command) {
     let mut line = command
         .get_current_dir()
@@ -1368,7 +1380,7 @@ pub(crate) fn into_text((status, stdout, stderr): RawOutput) -> Result<String, S
 /// Only for runs whose repetition changes nothing a person relies on:
 /// `ls-remote`, a fetch into one remote-tracking ref, and the dry-run push
 /// (`--dry-run --no-verify`: no hook, nothing sent). A real push is never
-/// repeated ([`run_network_once`]).
+/// repeated.
 pub(crate) fn run_network_read(
     dir: &Path,
     args: &[&str],
@@ -1385,6 +1397,7 @@ fn run_network_read_with_ssh(
 ) -> Result<RawOutput, String> {
     let deadline = Instant::now() + limit;
     let default_ssh = choose_ssh(dir);
+    crate::server::check_effect().map_err(|e| e.message)?;
     let first = run_raw_command(network_command(dir, true, default_ssh).args(args), limit)?;
     let (status, _, stderr) = &first;
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1394,6 +1407,7 @@ fn run_network_read_with_ssh(
     {
         return Ok(first);
     }
+    crate::server::check_effect().map_err(|e| e.message)?;
     run_raw_command(
         network_command(dir, false, default_ssh).args(args),
         remaining,
@@ -1404,15 +1418,15 @@ fn run_network_read_with_ssh(
 /// dropped transfer would resolve its branch again (an agent may have moved
 /// it meanwhile), run the pre-push hook again, and could publish a commit
 /// nobody asked to push; the caller reports the uncertain outcome instead.
+#[cfg(all(test, unix))]
 pub(crate) fn run_network_once(
     dir: &Path,
     args: &[&str],
     limit: Duration,
 ) -> Result<RawOutput, String> {
-    run_raw_command(
-        network_command(dir, true, uses_default_ssh(dir)).args(args),
-        limit,
-    )
+    let mut command = network_command(dir, true, uses_default_ssh(dir));
+    crate::server::check_effect().map_err(|e| e.message)?;
+    run_raw_command(command.args(args), limit)
 }
 
 /// Whether a git command exits successfully.

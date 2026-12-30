@@ -582,6 +582,7 @@ impl RolloutParser {
             .map(derive_codex_title)
             .filter(|title| !title.trim().is_empty())
             .unwrap_or_else(|| "Imported thread".to_owned());
+        let gaps = self.history.gaps();
         let messages = self.history.finish()?;
         if messages.is_empty() {
             return Err(SkipReason::Empty);
@@ -601,6 +602,7 @@ impl RolloutParser {
             model: self.model,
             created_at,
             last_active,
+            gaps,
             messages,
         })
     }

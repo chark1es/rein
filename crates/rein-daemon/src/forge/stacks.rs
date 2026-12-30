@@ -26,7 +26,7 @@ use rein_protocol::{
 use serde_json::json;
 
 use super::{ForgeService, ForgeServiceError};
-use crate::git_actions::{Deadline, effective_push_url, same_repo};
+use crate::git_actions::{Deadline, RemotePin, same_repo};
 
 mod rebase;
 
@@ -112,11 +112,17 @@ impl ForgeService {
         let (account, read) = self.read_stack(account_id, repo, number).await?;
         let stack = read.stack;
         check_pins(&stack, base_branch, pins, true)?;
-        let (checkout, remote) = self.stack_checkout(projects, repo).await?;
+        let (checkout, remote, pin) = self.stack_checkout(projects, repo).await?;
         let plan = plan(&stack, read.merged_heads);
-        let done = tokio::task::spawn_blocking(move || {
-            rebase::restack(&checkout, &remote, &plan, Deadline::after(RESTACK_BUDGET))
-        })
+        let done = tokio::task::spawn_blocking(crate::server::checked_worker(move || {
+            rebase::restack(
+                &checkout,
+                &remote,
+                &pin,
+                &plan,
+                Deadline::after(RESTACK_BUDGET),
+            )
+        }))
         .await
         .map_err(|error| ForgeServiceError::Local(format!("the restack failed: {error}")))??;
 
@@ -342,7 +348,9 @@ impl ForgeService {
         for read in 1..=SETTLE_READS {
             let pr = self.get_pr_quiet(Some(account), repo, pin.number).await?;
             let now = &pr.summary;
-            let why = if now.state != ForgePrState::Open {
+            let why = if now.reviews_incomplete == Some(true) {
+                "has reviews that could not all be read".to_owned()
+            } else if now.state != ForgePrState::Open {
                 "is not open and ready any more".to_owned()
             } else if now.base_branch != base_branch {
                 format!("merges into {} now, not {base_branch}", now.base_branch)
@@ -433,7 +441,7 @@ impl ForgeService {
         &self,
         projects: &[Project],
         repo: &ForgeRepoRef,
-    ) -> Result<(PathBuf, String)> {
+    ) -> Result<(PathBuf, String, RemotePin)> {
         let paths: Vec<PathBuf> = projects
             .iter()
             .filter(|project| project.git)
@@ -443,8 +451,8 @@ impl ForgeService {
         let wanted = repo.clone();
         let found = tokio::task::spawn_blocking(move || {
             paths.into_iter().find_map(|path| {
-                let remote = first_remote(&path, &hosts, &wanted)?;
-                Some((path, remote))
+                let (remote, pin) = first_remote(&path, &hosts, &wanted)?;
+                Some((path, remote, pin))
             })
         })
         .await
@@ -464,17 +472,15 @@ fn first_remote(
     path: &Path,
     hosts: &rein_forge::ForgeHosts,
     wanted: &ForgeRepoRef,
-) -> Option<String> {
-    let remote = rein_forge::detect_repos(path, hosts)
-        .ok()?
-        .into_iter()
-        .next()?;
-    let pushes_to = rein_forge::detect_remote(
-        &remote.remote,
-        &effective_push_url(path, &remote.remote)?,
-        hosts,
-    )?;
-    (same_repo(&remote.repo, wanted) && same_repo(&pushes_to.repo, wanted)).then_some(remote.remote)
+) -> Option<(String, RemotePin)> {
+    let remote = super::detect_repos(path, hosts).ok()?.into_iter().next()?;
+    let pin = RemotePin::read(path, &remote.remote).ok()?;
+    let fetched = rein_forge::detect_remote(&remote.remote, &pin.fetch, hosts)?;
+    let pushes_to = rein_forge::detect_remote(&remote.remote, &pin.push, hosts)?;
+    (same_repo(&remote.repo, wanted)
+        && same_repo(&fetched.repo, wanted)
+        && same_repo(&pushes_to.repo, wanted))
+    .then_some((remote.remote, pin))
 }
 
 fn plan(stack: &ForgePrStack, merged_heads: Vec<String>) -> rebase::Plan {

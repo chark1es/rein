@@ -49,9 +49,119 @@ pub(crate) fn defers_reply(request: &ClientRequest) -> bool {
     )
 }
 
-/// No transient event stream: the forwarder finishes at once.
-pub(super) fn spawn(_conn: &Connection) -> JoinHandle<()> {
-    tokio::spawn(async {})
+/// Only recent explicit status readers hear about writes. Remember their
+/// original engine and thread so a replacement cannot inherit the interest.
+#[derive(Clone, Default)]
+pub(crate) struct View(std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Interest>>>);
+
+#[derive(Clone)]
+struct Interest {
+    workspace: String,
+    thread: rein_protocol::ThreadId,
+    paired: Option<rein_transport::server::SessionSender>,
+}
+
+impl View {
+    pub(crate) fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    pub(crate) fn arrive(
+        &self,
+        workspace: Option<String>,
+        request: &ClientRequest,
+        tx: &crate::server::ReplySender,
+    ) -> Option<String> {
+        use ClientRequest::*;
+        let workspace = workspace?;
+        let thread = match request {
+            GitStatus {
+                thread_id,
+                updates: true,
+            } => thread_id,
+            GitCommit { .. }
+            | GitPush { .. }
+            | GitFetch { .. }
+            | GitPull { .. }
+            | GitCreateBranch { .. }
+            | RestoreWorktree { .. }
+            | SetUpWorktree { .. } => return Some(workspace),
+            _ => return None,
+        };
+        let mut recent = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if tx
+            .paired
+            .as_ref()
+            .is_some_and(|p| p.check_engine().is_err())
+        {
+            return None;
+        }
+        recent.retain(|item| item.workspace != workspace);
+        recent.push_front(Interest {
+            workspace,
+            thread: thread.clone(),
+            paired: tx.paired.clone(),
+        });
+        recent.truncate(32);
+        None
+    }
+}
+
+pub(crate) fn spawn(conn: &Connection) -> JoinHandle<()> {
+    let mut changes = conn.state.fs.git_changes.subscribe();
+    let view = conn.git_view.clone();
+    let state = conn.state.clone();
+    let origin = conn.origin.clone();
+    let viewer = conn.viewer_id;
+    let tx = conn.tx.clone();
+    tokio::spawn(async move {
+        loop {
+            let (source, workspace) = match changes.recv().await {
+                Ok(change) => change,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            };
+            if source == viewer {
+                continue;
+            }
+            let seen = view
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|i| i.workspace == workspace)
+                .cloned();
+            let Some(Interest { thread, paired, .. }) = seen else {
+                continue;
+            };
+            let request = ClientRequest::GitStatus {
+                thread_id: thread.clone(),
+                updates: true,
+            };
+            if state
+                .manager
+                .thread_meta(&thread)
+                .await
+                .is_none_or(|meta| meta.workspace_path != workspace)
+                || crate::remote::authorize_scopes(&state.devices, &origin, &request).is_err()
+            {
+                continue;
+            }
+            if let Ok(text) =
+                serde_json::to_string(&rein_protocol::ServerFrame::GitStatusChanged { workspace })
+            {
+                let devices = state.devices.clone();
+                let origin = origin.clone();
+                let permission = crate::server::Permission::new(move || {
+                    crate::remote::authorize_scopes(&devices, &origin, &request)
+                });
+                let _ = tx.try_send(
+                    crate::server::ReplySender::message(paired, text, false)
+                        .guarded(Some(permission)),
+                );
+            }
+        }
+    })
 }
 
 /// How this daemon names a status's push target and the branch it suggests:
@@ -71,7 +181,7 @@ pub(super) async fn handle(
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match request {
-        ClientRequest::GitStatus { thread_id } => {
+        ClientRequest::GitStatus { thread_id, .. } => {
             let status =
                 git_actions::status_with_repo(&conn.state.manager, &thread_id, naming(&conn.state))
                     .await?;
@@ -98,7 +208,7 @@ async fn run(
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match request {
-        ClientRequest::GitStatus { thread_id } => {
+        ClientRequest::GitStatus { thread_id, .. } => {
             let status =
                 git_actions::status_with_repo(&state.manager, &thread_id, naming(state)).await?;
             Ok(ResponseBody::GitStatus { status })

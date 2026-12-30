@@ -124,6 +124,7 @@ impl Fixture {
         restack(
             &self.work,
             "origin",
+            &crate::git_actions::RemotePin::read(&self.work, "origin").unwrap(),
             plan,
             Deadline::after(Duration::from_secs(120)),
         )
@@ -246,6 +247,7 @@ fn a_push_that_lands_during_the_restack_changes_no_branch() {
     let runner = Git {
         dir: &fixture.work,
         remote: "origin",
+        pin: &crate::git_actions::RemotePin::read(&fixture.work, "origin").unwrap(),
         deadline: Deadline::after(Duration::from_secs(120)),
     };
     let base = runner.fetch(&plan).unwrap();
@@ -362,4 +364,69 @@ fn a_rewritten_commit_keeps_its_words_and_loses_its_signature() {
     let expected = b"tree 9\nparent 8\nauthor A <a@x> 1 +0000\ncommitter C <c@x> 3 +0000\n\
                 encoding ISO-8859-1\n\nSubject\n\nauthor \xe9\n";
     assert_eq!(out, expected);
+}
+
+#[test]
+fn restack_rechecks_the_destination_before_publishing_and_respects_other_writers() {
+    let fixture = Fixture::two_layers();
+    fixture.advance_main("main.txt", "new\n");
+    let plan = fixture.plan(&["a", "b"]);
+    let writer = crate::git_actions::Writer::claim(&fixture.work).unwrap();
+    assert!(fixture.restack(&plan).is_err());
+    drop(writer);
+    let runner = Git {
+        dir: &fixture.work,
+        remote: "origin",
+        pin: &crate::git_actions::RemotePin::read(&fixture.work, "origin").unwrap(),
+        deadline: Deadline::after(Duration::from_secs(120)),
+    };
+    let base = runner.fetch(&plan).unwrap();
+    let heads = runner.rebase(&plan, &base).unwrap();
+    git(
+        &fixture.work,
+        &[
+            "config",
+            "--add",
+            "remote.origin.pushurl",
+            fixture.bare.to_str().unwrap(),
+        ],
+    );
+    git(
+        &fixture.work,
+        &[
+            "config",
+            "--add",
+            "remote.origin.pushurl",
+            fixture.bare.to_str().unwrap(),
+        ],
+    );
+    let error = runner.publish(&plan, heads).unwrap_err().to_string();
+    assert!(error.contains("single push destination"), "{error}");
+}
+
+#[tokio::test]
+async fn a_revocation_after_rebase_stops_the_atomic_push() {
+    let fixture = Fixture::two_layers();
+    fixture.advance_main("main.txt", "new\n");
+    let plan = fixture.plan(&["a", "b"]);
+    let runner = Git {
+        dir: &fixture.work,
+        remote: "origin",
+        pin: &crate::git_actions::RemotePin::read(&fixture.work, "origin").unwrap(),
+        deadline: Deadline::after(Duration::from_secs(120)),
+    };
+    let base = runner.fetch(&plan).unwrap();
+    let heads = runner.rebase(&plan, &base).unwrap();
+    let revoked = crate::server::Permission::new(|| {
+        Err(rein_protocol::ProtoError::plain(
+            rein_protocol::ProtoErrorCode::Forbidden,
+            "device removed",
+        ))
+    });
+    let result =
+        crate::server::checked_task(Some(revoked), async { runner.publish(&plan, heads) }).await;
+    assert!(result.unwrap_err().to_string().contains("device removed"));
+    for branch in plan.branches {
+        assert_eq!(fixture.on_remote(&branch.name), branch.head);
+    }
 }

@@ -818,6 +818,13 @@ date, link) for the Commits tab; forges that answer newest first are reversed.
 
 ## Pull request actions
 
+When GitHub cannot return all the reviews, the title, diff and checks can
+still be read. The list row or the pull request's summary carries
+`reviews_incomplete: true`. A known request for changes can still be shown.
+The verdict stays unknown until the reviews can be read in full. A watch
+keeps its last complete read and tries again. Merging, enabling auto-merge
+and joining the merge queue require a complete review read.
+
 `ForgeGetPrLifecycle` answers what the account can do to one pull request now,
 and `ForgeApplyPrLifecycle` does it. Neither says anything about a forge in general: the
 answer depends on the account, the repository's settings and the pull request's
@@ -1056,6 +1063,11 @@ old and new commit of every layer, `pr.retargeted`, and `pr.merged` for each mer
 what [pull request actions](#pull-request-actions) need.
 
 ## Choosing the account
+
+Repository information belongs to the account that read it. Removing the
+account discards its cached repositories and checks watches. An answer still
+on the way cannot bring them back. Linear and Jira reads also check that
+the account and the project's choice still match when the answer is sent.
 
 When several accounts on one computer serve the repository, such as a personal and a work login on
 github.com, the list's header has an **Account for owner/repo** menu. As on the Issues page, the first

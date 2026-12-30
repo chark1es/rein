@@ -58,6 +58,7 @@ const RESERVED_QUEUE_CAPACITY: usize = 64;
 const FRAME_CHANNEL_CAPACITY: usize = 256;
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(120);
+const REPLAY_CEILING: Duration = Duration::from_secs(30 * 60);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// How long a prompt may wait for the agent's stdin to accept it.
 ///
@@ -417,6 +418,42 @@ struct OutgoingFrame {
     written: Option<oneshot::Sender<Result<(), String>>>,
 }
 
+/// Restore the event channel and remove pending work on cancellation too.
+struct Replay<'a> {
+    key: String,
+    shared: &'a Arc<Shared>,
+    receiver: Option<mpsc::Receiver<AcpEvent>>,
+    kept: Vec<AcpEvent>,
+    commands: Option<AcpEvent>,
+}
+
+impl Replay<'_> {
+    fn keep(&mut self, session_id: &str, event: AcpEvent) {
+        match &event {
+            AcpEvent::SessionUpdate {
+                update: AcpUpdate::AvailableCommands { .. },
+                session_id: owner,
+                ..
+            } if owner == session_id => self.commands = Some(event),
+            AcpEvent::SessionUpdate { .. } => {}
+            _ => self.kept.push(event),
+        }
+    }
+}
+
+impl Drop for Replay<'_> {
+    fn drop(&mut self) {
+        lock(&self.shared.pending).remove(&self.key);
+        lock(&self.shared.replays).remove(&self.key);
+        if let Some(receiver) = self.receiver.take() {
+            for event in self.kept.drain(..).chain(self.commands.take()) {
+                publish(self.shared, event);
+            }
+            *lock(&self.shared.events_rx) = Some(receiver);
+        }
+    }
+}
+
 struct StartedCall {
     method: String,
     key: String,
@@ -482,6 +519,7 @@ struct Shared {
     workspace: PathBuf,
     next_id: AtomicU64,
     pending: PendingMap,
+    replays: Mutex<HashMap<String, (String, Arc<tokio::sync::Notify>)>>,
     stdin_tx: Mutex<Option<mpsc::Sender<OutgoingFrame>>>,
     /// What the reader published, in the order it read it.
     ///
@@ -893,6 +931,7 @@ impl AcpClient {
             workspace,
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
+            replays: Mutex::default(),
             stdin_tx: Mutex::new(Some(stdin_tx)),
             reader_events,
             reader_control,
@@ -1141,45 +1180,51 @@ impl AcpClient {
         session_id: &str,
         params: Value,
     ) -> Result<(u64, Value), AcpError> {
-        let mut receiver = lock(&self.shared.events_rx).take();
-        let mut kept = Vec::new();
-        let mut commands = None;
-        let mut keep = |event: AcpEvent| {
-            let lists_commands = matches!(
-                &event,
-                AcpEvent::SessionUpdate {
-                    update: AcpUpdate::AvailableCommands { .. },
-                    session_id: owner,
-                    ..
-                } if owner == session_id
-            );
-            if lists_commands {
-                commands = Some(event);
-            } else if !matches!(event, AcpEvent::SessionUpdate { .. }) {
-                kept.push(event);
-            }
+        // Observe matching updates at the reader even if the bridge already
+        // owns the receiver. Neither unrelated traffic nor a backed-up queue
+        // can extend this deadline.
+        let started = self.begin_call(method, params, false).await?;
+        let progress = Arc::new(tokio::sync::Notify::new());
+        lock(&self.shared.replays).insert(
+            started.key.clone(),
+            (session_id.to_owned(), progress.clone()),
+        );
+        let mut replay = Replay {
+            key: started.key.clone(),
+            shared: &self.shared,
+            receiver: lock(&self.shared.events_rx).take(),
+            kept: Vec::new(),
+            commands: None,
         };
-        let result = match receiver.as_mut() {
-            None => {
-                self.call_sequenced(method, params, Some(SESSION_TIMEOUT))
-                    .await
-            }
-            Some(receiver) => {
-                let mut call =
-                    std::pin::pin!(self.call_sequenced(method, params, Some(SESSION_TIMEOUT)));
-                loop {
-                    tokio::select! {
-                        result = &mut call => break result,
-                        event = receiver.recv() => match event {
-                            Some(event) => keep(event),
-                            // The transport is gone; the call reports that.
-                            None => break call.await,
-                        },
+        let mut call = std::pin::pin!(started.wait(None));
+        let ceiling = tokio::time::Instant::now() + REPLAY_CEILING;
+        let mut idle = tokio::time::Instant::now() + SESSION_TIMEOUT;
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = &mut call => break result,
+                _ = tokio::time::sleep_until(ceiling.min(idle)) => {
+                    let limit = if ceiling <= idle { REPLAY_CEILING } else { SESSION_TIMEOUT };
+                    break Err(AcpError::Timeout {
+                        method: method.to_owned(),
+                        seconds: limit.as_secs(),
+                    });
+                }
+                _ = progress.notified() => {
+                    idle = tokio::time::Instant::now() + SESSION_TIMEOUT;
+                }
+                event = async {
+                    match replay.receiver.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
                     }
+                } => match event {
+                    Some(event) => replay.keep(session_id, event),
+                    None => replay.receiver = None,
                 }
             }
         };
-        if let Some(mut receiver) = receiver {
+        if replay.receiver.is_some() {
             // The reader queues the last replayed frames before it resolves
             // the reply, so some history can still sit in the channel once the
             // call settles. Drain it now, or it would surface as output of the
@@ -1190,8 +1235,13 @@ impl AcpClient {
             let deadline = tokio::time::Instant::now() + STDERR_DRAIN_GRACE;
             loop {
                 loop {
-                    match receiver.try_recv() {
-                        Ok(event) => keep(event),
+                    match replay
+                        .receiver
+                        .as_mut()
+                        .expect("draining replay")
+                        .try_recv()
+                    {
+                        Ok(event) => replay.keep(session_id, event),
                         Err(mpsc::error::TryRecvError::Empty) => break,
                         Err(mpsc::error::TryRecvError::Disconnected) => break,
                     }
@@ -1203,12 +1253,6 @@ impl AcpClient {
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            // Hand back what arrived during the load before anything newer can
-            // be read, so a permission request or an error keeps its order.
-            for event in kept.into_iter().chain(commands) {
-                publish(&self.shared, event);
-            }
-            *lock(&self.shared.events_rx) = Some(receiver);
         }
         result
     }
@@ -2414,6 +2458,11 @@ impl BadFrames {
 async fn handle_notification(shared: &Arc<Shared>, seq: u64, method: &str, params: Value) {
     if method == "session/update" {
         if let Some((session_id, update)) = parse_session_update(&params) {
+            for (owner, progress) in lock(&shared.replays).values() {
+                if *owner == session_id {
+                    progress.notify_one();
+                }
+            }
             record_announcement(shared, seq, &session_id, &update);
             // Tag the update with the prompt it follows. The reader reads the
             // generation when it reads the frame, so an update read while no
@@ -3239,6 +3288,50 @@ mod tests {
         }
 
         client.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_loading_sessions_updates_extend_a_replay() {
+        for owner in ["loading", "noise"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (client, mut agent) = fake_pair(config(dir.path()));
+            let respond = async {
+                let request = agent.next().await;
+                for _ in 0..3 {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    let update = json!({
+                        "sessionId": owner,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "progress"}
+                        }
+                    });
+                    agent.notify("session/update", update).await;
+                }
+                agent.reply(request["id"].clone(), json!({})).await;
+            };
+            let (result, ()) =
+                tokio::join!(client.load_session("loading", dir.path(), &[]), respond);
+            if owner == "loading" {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(AcpError::Timeout { .. })));
+            }
+            assert!(lock(&client.shared.pending).is_empty());
+            assert!(client.take_events().is_some());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_replay_returns_the_event_receiver() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut agent) = fake_pair(config(dir.path()));
+        tokio::select! {
+            _ = client.load_session("loading", dir.path(), &[]) => panic!("no reply"),
+            _ = agent.next() => {}
+        }
+        assert!(lock(&client.shared.pending).is_empty());
+        assert!(client.take_events().is_some());
     }
 
     #[tokio::test(start_paused = true)]

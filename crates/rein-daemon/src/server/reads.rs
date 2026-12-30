@@ -1,0 +1,1024 @@
+//! Bounded work admitted after the handshake, scope and host checks.
+use super::*;
+
+async fn file(
+    state: &AppState,
+    origin: &SessionOrigin,
+    device: Option<String>,
+    frame_limit: Option<usize>,
+    body: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    let fs = Arc::clone(&state.fs);
+    match body {
+        ClientRequest::FsRead {
+            host: _,
+            workspace,
+            path,
+            bytes_base64,
+            max_bytes,
+        } => fs_block(fs, move |fs| {
+            fs.read_with(&workspace, &path, bytes_base64, max_bytes, frame_limit)
+        })
+        .await
+        .map(|file| ResponseBody::FsFile { file }),
+        ClientRequest::FsWrite {
+            host: _,
+            workspace,
+            path,
+            content,
+            revert,
+            base_etag,
+        } => {
+            let audit_path = path.clone();
+            let audit_workspace = workspace.clone();
+            let written = fs_block(fs, move |fs| {
+                fs.write_checked(
+                    &workspace,
+                    &path,
+                    &content,
+                    base_etag.as_deref(),
+                    device.as_deref(),
+                    revert.as_ref(),
+                )
+            })
+            .await;
+            if written.is_ok() {
+                record_audit(
+                    state,
+                    origin,
+                    "file.written",
+                    Some("file"),
+                    Some(&audit_path),
+                    json!({"workspace": audit_workspace}),
+                );
+            }
+            written.map(|result| ResponseBody::FsWritten { result })
+        }
+        ClientRequest::FsCreate {
+            host: _,
+            workspace,
+            path,
+            kind,
+        } => fs_block(fs, move |fs| {
+            fs.create(&workspace, &path, kind, device.as_deref())
+        })
+        .await
+        .map(|entry| ResponseBody::FsEntryCreated { entry }),
+        ClientRequest::FsRename {
+            host: _,
+            workspace,
+            from,
+            to,
+        } => fs_block(fs, move |fs| {
+            fs.rename(&workspace, &from, &to, device.as_deref())
+        })
+        .await
+        .map(|entry| ResponseBody::FsEntryCreated { entry }),
+        ClientRequest::FsDelete {
+            host: _,
+            workspace,
+            path,
+            revert,
+            base_etag,
+        } => fs_block(fs, move |fs| {
+            fs.delete_checked(
+                &workspace,
+                &path,
+                base_etag.as_deref(),
+                device.as_deref(),
+                revert.as_ref(),
+            )
+        })
+        .await
+        .map(|result| ResponseBody::FsDeleted { result }),
+        ClientRequest::FsRestore {
+            host: _,
+            workspace,
+            trash_id,
+        } => fs_block(fs, move |fs| {
+            fs.restore(&workspace, &trash_id, device.as_deref())
+        })
+        .await
+        .map(|path| ResponseBody::FsRestored { path }),
+        ClientRequest::FsTurnChanges {
+            host: _,
+            workspace,
+            thread_id,
+            turn_id,
+        } => fs_block(fs, move |fs| {
+            fs.turn_changes(&workspace, &thread_id, &turn_id)
+        })
+        .await
+        .map(|changes| ResponseBody::FsTurnChanges { changes }),
+        other => Err(not_implemented(&other)),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Kind {
+    Read,
+    Write,
+    Review,
+    Listing,
+    Browse,
+    Forge,
+    Tools,
+    History,
+}
+
+pub(super) struct Job<'a> {
+    pub(super) kind: Kind,
+    host: Option<&'a rein_protocol::HostId>,
+}
+
+impl<'a> Job<'a> {
+    pub(super) fn host(&self) -> Option<&'a rein_protocol::HostId> {
+        self.host
+    }
+
+    pub(super) fn of(body: &'a ClientRequest) -> Option<Self> {
+        use ClientRequest::*;
+        let (kind, host) = match body {
+            FsRead { host, .. } | FsTurnChanges { host, .. } => (Kind::Read, Some(host)),
+            FsWrite { host, .. }
+            | FsCreate { host, .. }
+            | FsDelete { host, .. }
+            | FsRestore { host, .. }
+            | FsRename { host, .. } => (Kind::Write, Some(host)),
+            BrowseDirectories { host, .. } => (Kind::Browse, Some(host)),
+            FsList { host, .. } | FsFindFiles { host, .. } | FsBranches { host, .. } => {
+                (Kind::Listing, Some(host))
+            }
+            FsDiff { host, .. } | FsDiffFiles { host, .. } | FsDiffCommits { host, .. } => {
+                (Kind::Review, Some(host))
+            }
+            Mcp {
+                request: rein_protocol::McpRequest::ListTools { .. },
+            } => (Kind::Tools, None),
+            GetThread {
+                before_seq: Some(_),
+                ..
+            } => (Kind::History, None),
+            _ if handlers::forge::independent_read(body) => (Kind::Forge, None),
+            _ => return None,
+        };
+        Some(Self { kind, host })
+    }
+}
+
+// Older pages have their own arrival order.
+type Tail = Option<oneshot::Receiver<()>>;
+
+fn append(tail: &mut Tail) -> (Tail, Option<oneshot::Sender<()>>) {
+    let (done, wait) = oneshot::channel();
+    (tail.replace(wait), Some(done))
+}
+
+const BYTES: usize = 32 * 1024 * 1024;
+
+// Record every earlier conflicting operation, not just the last one. If
+// an intermediate reader is cancelled, the next write still sees its
+// predecessors. Slots and download limits bound both lists. A closed
+// channel means the operation finished. An empty path overlaps every root.
+type Root = std::path::PathBuf;
+#[derive(Clone)]
+struct Access {
+    root: watch::Receiver<Option<Arc<Root>>>,
+    write: bool,
+}
+
+pub(super) struct Turn {
+    before: Vec<Access>,
+    announce: watch::Sender<Option<Arc<Root>>>,
+    #[cfg(test)]
+    held: Tail,
+}
+
+async fn real_root(workspace: String) -> Root {
+    tokio::task::spawn_blocking(move || std::fs::canonicalize(workspace).unwrap_or_default())
+        .await
+        .unwrap_or_default()
+}
+
+async fn wait_for(before: Vec<Access>, root: &Root) {
+    for mut access in before {
+        loop {
+            if let Some(other) = access.root.borrow_and_update().as_ref()
+                && !root.starts_with(other.as_path())
+                && !other.starts_with(root)
+            {
+                break;
+            }
+            if access.root.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
+
+impl Turn {
+    pub(super) async fn enter(mut self, workspace: String) -> watch::Sender<Option<Arc<Root>>> {
+        let root = Arc::new(real_root(workspace).await);
+        self.announce.send_replace(Some(root.clone()));
+        #[cfg(test)]
+        if let Some(held) = self.held.take() {
+            let _ = held.await;
+        }
+        wait_for(std::mem::take(&mut self.before), &root).await;
+        self.announce
+    }
+}
+
+fn workspace(body: &ClientRequest) -> Option<&str> {
+    use ClientRequest::*;
+    match body {
+        FsRead { workspace, .. }
+        | FsWrite { workspace, .. }
+        | FsCreate { workspace, .. }
+        | FsRename { workspace, .. }
+        | FsDelete { workspace, .. }
+        | FsRestore { workspace, .. }
+        | FsTurnChanges { workspace, .. }
+        | FsList { workspace, .. }
+        | FsBranches { workspace, .. }
+        | FsFindFiles { workspace, .. }
+        | FsDiff { workspace, .. }
+        | FsDiffFiles { workspace, .. }
+        | FsDiffCommits { workspace, .. }
+        | FsSearch { workspace, .. } => Some(workspace),
+        CreateThread { workspace_path, .. } => Some(workspace_path),
+        StartOnPullRequest { thread, .. } => self::workspace(thread),
+        ClearWorktrees {
+            paths: Some(paths), ..
+        } if paths.len() == 1 => Some(&paths[0]),
+        _ => None,
+    }
+}
+
+pub(super) struct Work {
+    #[cfg(test)]
+    pub(super) files: Tail,
+    active: Vec<Access>,
+    pub(super) pages: Tail,
+    slots: Arc<Semaphore>,
+    requests: Arc<Semaphore>,
+    replies: Arc<Semaphore>,
+    reviews: Arc<Semaphore>,
+    pub(super) generation: watch::Sender<()>,
+}
+
+impl Default for Work {
+    fn default() -> Self {
+        Self {
+            #[cfg(test)]
+            files: None,
+            active: Vec::new(),
+            pages: None,
+            slots: Arc::new(Semaphore::new(32)),
+            requests: Arc::new(Semaphore::new(BYTES)),
+            replies: Arc::new(Semaphore::new(BYTES)),
+            reviews: Arc::new(Semaphore::new(3)),
+            generation: watch::channel(()).0,
+        }
+    }
+}
+
+type Permits = (
+    tokio::sync::OwnedSemaphorePermit,
+    tokio::sync::OwnedSemaphorePermit,
+);
+
+impl Work {
+    pub(super) fn turn(&mut self, write: bool) -> Turn {
+        self.active.retain(|item| item.root.has_changed().is_ok());
+        let before = self
+            .active
+            .iter()
+            .filter(|item| write || item.write)
+            .cloned()
+            .collect();
+        let (announce, root) = watch::channel(None);
+        self.active.push(Access { root, write });
+        Turn {
+            before,
+            announce,
+            #[cfg(test)]
+            held: self.files.take(),
+        }
+    }
+
+    // A repository action knows its folder from the thread. Multi-project
+    // operations such as bulk clear must still follow every preceding save.
+    pub(super) fn after_saves(
+        &self,
+        id: u64,
+        size: usize,
+        body: &ClientRequest,
+        gate: &Gate,
+    ) -> Result<impl Future<Output = Permits> + Send + 'static + use<>, String> {
+        let pending: Vec<_> = self
+            .active
+            .iter()
+            .filter(|_| waits_for_saves(body) || matches!(body, ClientRequest::FsSearch { .. }))
+            .filter(|a| a.write && a.root.has_changed().is_ok())
+            .cloned()
+            .collect();
+        // Admission covers both the wait and the handler, including the
+        // common case where there is no outstanding save to wait for.
+        let permits = (
+            self.slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| busy(id))?,
+            self.requests
+                .clone()
+                .try_acquire_many_owned(size.try_into().unwrap_or(u32::MAX))
+                .map_err(|_| busy(id))?,
+        );
+        let folder = workspace(body).map(str::to_owned);
+        let thread = gate.thread.clone();
+        let manager = gate.state.manager.clone();
+        Ok(async move {
+            if !pending.is_empty() {
+                let folder = match thread {
+                    Some(id) => manager.thread_meta(&id).await.map(|m| m.workspace_path),
+                    None => folder,
+                };
+                let root = match folder {
+                    Some(folder) => real_root(folder).await,
+                    None => Root::new(),
+                };
+                wait_for(pending, &root).await;
+            }
+            permits
+        })
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.generation.send_replace(());
+        self.pages = None;
+    }
+}
+
+pub(super) fn busy(id: u64) -> String {
+    error_frame(
+        id,
+        ProtoError::new(
+            ProtoErrorCode::RateLimited,
+            "too much outstanding work on this connection",
+            "Wait for earlier requests to finish and try again",
+        ),
+    )
+}
+
+// All requests which can wait on file order enter here or through Job.
+// Thread moves additionally require an account app or administrator.
+pub(super) struct Gate {
+    state: AppState,
+    origin: SessionOrigin,
+    scope: rein_protocol::PairScope,
+    account_or_admin: bool,
+    thread: Option<rein_protocol::ThreadId>,
+    generation: watch::Receiver<()>,
+    tx: ReplySender,
+    account: handlers::forge::Account,
+}
+
+impl Gate {
+    pub(super) fn new(conn: &Connection, body: &ClientRequest) -> Result<Self, ProtoError> {
+        use ClientRequest::*;
+        let thread = match body {
+            GitStatus { thread_id, .. }
+            | GitCommit { thread_id, .. }
+            | GitPush { thread_id, .. }
+            | GitFetch { thread_id }
+            | GitPull { thread_id, .. }
+            | GitCreateBranch { thread_id, .. }
+            | RestoreWorktree { thread_id, .. }
+            | SetUpWorktree { thread_id }
+            | GenerateGitCommitMessage { thread_id, .. }
+            | GeneratePullRequestText { thread_id, .. }
+            | ForgeOpenPr { thread_id, .. }
+            | GetThread { thread_id, .. }
+            | FsTurnChanges { thread_id, .. }
+            | FsDiff {
+                against: rein_protocol::DiffAgainst::AgentTurn { thread_id, .. },
+                ..
+            } => Some(thread_id.clone()),
+            _ => None,
+        };
+        Ok(Self {
+            state: conn.state.clone(),
+            origin: conn.origin.clone(),
+            scope: body.required_scope(),
+            account_or_admin: matches!(
+                body,
+                ThreadMoveOptions { .. } | MoveThreadToComputer { .. } | CancelThreadMove { .. }
+            ),
+            thread,
+            generation: conn.reads.generation.subscribe(),
+            tx: conn.replies(),
+            account: handlers::forge::account(&conn.state, body)?,
+        })
+    }
+
+    // A viewer can live for hours. Keep only the registry and the session
+    // token here: retaining AppState would keep the viewer itself alive.
+    pub(super) fn stream_permission(&self) -> Option<Permission> {
+        if !self.origin.is_remote() && self.tx.paired.is_none() {
+            return None;
+        }
+        let devices = self.state.devices.clone();
+        let changes = devices.grant_changes();
+        let version = changes.clone();
+        let seen = AtomicU64::new(u64::MAX);
+        let generation = self.generation.clone();
+        let paired = self.tx.paired.clone();
+        let origin = self.origin.clone();
+        let scope = self.scope;
+        let permission = Permission::stream(changes, move || {
+            if !matches!(generation.has_changed(), Ok(false))
+                || paired.as_ref().is_some_and(|s| s.check_engine().is_err())
+            {
+                return Err(ProtoError::plain(
+                    ProtoErrorCode::Forbidden,
+                    "this session has ended",
+                ));
+            }
+            // Drop the watch read lock before looking up scopes. The registry
+            // bumps the version while holding its entries write lock.
+            let current = *version.borrow();
+            if seen.load(Ordering::Acquire) != current {
+                crate::remote::authorize_scope(&devices, &origin, scope)?;
+                seen.store(current, Ordering::Release);
+            }
+            Ok(())
+        });
+        Some(permission)
+    }
+
+    // Local requests without an account have no revocable credentials.
+    pub(super) fn permission(&self) -> Option<Permission> {
+        self.permission_for(false)
+    }
+
+    // An idempotent start runs once for all its callers (ADR-062). A new
+    // engine can join the start, but cannot receive the old engine's reply.
+    pub(super) fn work_permission(&self, body: &ClientRequest) -> Option<Permission> {
+        let create = match body {
+            ClientRequest::StartOnPullRequest { thread, .. } => thread.as_ref(),
+            other => other,
+        };
+        self.permission_for(matches!(
+            create,
+            ClientRequest::CreateThread {
+                start_id: Some(_),
+                ..
+            }
+        ))
+    }
+
+    fn permission_for(&self, durable_start: bool) -> Option<Permission> {
+        if !self.origin.is_remote()
+            && self.tx.paired.is_none()
+            && matches!(self.account, handlers::forge::Account::None)
+        {
+            return None;
+        }
+        let state = self.state.clone();
+        let generation = self.generation.clone();
+        let origin = self.origin.clone();
+        let scope = self.scope;
+        let account_or_admin = self.account_or_admin;
+        let account = self.account.clone();
+        let paired = self.tx.paired.clone();
+        Some(Permission::new(move || {
+            if !durable_start
+                && (!matches!(generation.has_changed(), Ok(false))
+                    || paired.as_ref().is_some_and(|s| s.check_engine().is_err()))
+            {
+                return Err(ProtoError::plain(
+                    ProtoErrorCode::Forbidden,
+                    "this session has ended",
+                ));
+            }
+            crate::remote::authorize_scope(&state.devices, &origin, scope)?;
+            if account_or_admin && !crate::remote::account_or_admin(&state.devices, &origin) {
+                return Err(ProtoError::plain(
+                    ProtoErrorCode::Forbidden,
+                    "moving threads requires an account app or administrator",
+                ));
+            }
+            account.publish(&state, |result| result)
+        }))
+    }
+
+    pub(super) fn reply(&self, text: String) -> Outbound {
+        self.tx.reply(text).guarded(self.permission())
+    }
+
+    pub(super) fn check(&self) -> Result<(), ProtoError> {
+        if !matches!(self.generation.has_changed(), Ok(false))
+            || self
+                .tx
+                .paired
+                .as_ref()
+                .is_some_and(|s| s.check_engine().is_err())
+        {
+            return Err(ProtoError::plain(
+                ProtoErrorCode::Forbidden,
+                "this session has ended",
+            ));
+        }
+        if self.account_or_admin
+            && !crate::remote::account_or_admin(&self.state.devices, &self.origin)
+        {
+            return Err(ProtoError::plain(
+                ProtoErrorCode::Forbidden,
+                "moving threads requires an account app or administrator",
+            ));
+        }
+        crate::remote::authorize_scope(&self.state.devices, &self.origin, self.scope)?;
+        self.account.publish(&self.state, |result| result)
+    }
+
+    pub(super) async fn ready(&self) -> Result<(), ProtoError> {
+        self.ready_workspace().await.map(|_| ())
+    }
+
+    // Register Git interest from this same lookup, with no further wait
+    // between checking the viewer's rights and recording the workspace.
+    async fn ready_workspace(&self) -> Result<Option<String>, ProtoError> {
+        let workspace = if let Some(id) = &self.thread {
+            let meta = self.state.manager.thread_meta(id).await.ok_or_else(|| {
+                ProtoError::plain(
+                    ProtoErrorCode::NotFound,
+                    "this thread is no longer available",
+                )
+            })?;
+            Some(meta.workspace_path)
+        } else {
+            None
+        };
+        self.check()?;
+        Ok(workspace)
+    }
+
+    pub(super) async fn answer(&self, id: u64, text: String) -> Result<(), ()> {
+        let room = self.tx.tx.reserve().await.map_err(|_| ())?;
+        if let Err(e) = self.ready().await {
+            room.send(self.tx.reply(error_frame(id, e)));
+            return Err(());
+        }
+        self.account.publish(&self.state, |result| match result {
+            Ok(()) => {
+                room.send(self.reply(text));
+                Ok(())
+            }
+            Err(error) => {
+                room.send(self.tx.reply(error_frame(id, error)));
+                Err(())
+            }
+        })
+    }
+}
+
+pub(super) fn waits_for_saves(body: &ClientRequest) -> bool {
+    handlers::git_actions::defers_reply(body)
+        || handlers::worktrees::defers_reply(body)
+        || handlers::forge::defers_reply(body)
+        || handlers::pr_stacks::defers_reply(body)
+        || matches!(
+            body,
+            ClientRequest::CreateThread { .. }
+                | ClientRequest::StartOnPullRequest { .. }
+                | ClientRequest::MoveThreadToComputer { .. }
+        )
+}
+
+// All deferred jobs share admission and publication. Only checkout-dependent
+// ones wait for saves. Stream setup and ordered input stay on their own paths.
+pub(super) fn deferred(body: &ClientRequest) -> bool {
+    waits_for_saves(body)
+        || handlers::pr_actions::defers_reply(body)
+        || handlers::pr_artifacts::defers_reply(body)
+        || handlers::pr_review::defers_reply(body)
+        || handlers::account_limits::defers_reply(body)
+        || handlers::secrets::defers_reply(body)
+        || handlers::acp_agents::defers_reply(body)
+        || handlers::text_generation::runs_off_loop(body)
+        || handlers::skills::defers_reply(body).is_some()
+        || matches!(
+            body,
+            ClientRequest::TerminalShells { .. }
+                | ClientRequest::RegenerateThreadTitle { .. }
+                | ClientRequest::ThreadMoveOptions { .. }
+                | ClientRequest::CancelThreadMove { .. }
+        )
+}
+
+async fn dispatch(
+    state: &AppState,
+    origin: &SessionOrigin,
+    body: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    use handlers::*;
+    match body {
+        ClientRequest::TerminalShells { host } => state
+            .terminals
+            .shells(&host)
+            .await
+            .map(|shells| ResponseBody::TerminalShells { shells })
+            .map_err(|e| e.into_proto()),
+        ClientRequest::RegenerateThreadTitle { .. }
+        | ClientRequest::ThreadMoveOptions { .. }
+        | ClientRequest::MoveThreadToComputer { .. }
+        | ClientRequest::CancelThreadMove { .. } => {
+            thread_extras::thread_off_loop(state, origin, body).await
+        }
+        _ if text_generation::runs_off_loop(&body) => {
+            text_generation::off_loop(state, origin, body).await
+        }
+        _ if skills::defers_reply(&body).is_some() => {
+            skills::handle_deferred(state.skills.clone(), body).await
+        }
+        _ if account_limits::defers_reply(&body) => {
+            account_limits::handle_deferred(state, body).await
+        }
+        _ if secrets::defers_reply(&body) => secrets::handle_deferred(state, body).await,
+        _ if pr_actions::defers_reply(&body) => {
+            pr_actions::handle_deferred(state, origin, body).await
+        }
+        _ if pr_artifacts::defers_reply(&body) => pr_artifacts::handle_deferred(state, body).await,
+        _ if pr_review::defers_reply(&body) => {
+            pr_review::handle_deferred(state, origin, body).await
+        }
+        _ if acp_agents::defers_reply(&body) => acp_agents::handle_deferred(state, body).await,
+        _ => create_thread_for_client(state, origin, body).await,
+    }
+}
+
+impl Connection {
+    pub(super) fn after_saves(&self, id: u64, size: usize, body: ClientRequest) -> Option<String> {
+        let gate = match Gate::new(self, &body) {
+            Ok(g) => g,
+            Err(e) => return Some(error_frame(id, e)),
+        };
+        let saved = match self.reads.after_saves(id, size, &body, &gate) {
+            Ok(saved) => saved,
+            Err(frame) => return Some(frame),
+        };
+        let state = self.state.clone();
+        let origin = self.origin.clone();
+        let viewer = self.viewer_id;
+        let view = self.git_view.clone();
+        let limit = self.frame_limit();
+        let permission = gate.work_permission(&body);
+        // Reserve a settings ticket at admission, before any asynchronous work.
+        enum Task {
+            Worktree(handlers::worktrees::Deferred),
+            Request(ClientRequest),
+        }
+        let task = if handlers::worktrees::defers_reply(&body) {
+            Task::Worktree(handlers::worktrees::Deferred::arrive(&state, body))
+        } else {
+            Task::Request(body)
+        };
+        let mut cancel = gate.generation.clone();
+        tokio::spawn(async move {
+            let _permits = tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                permits = saved => permits,
+            };
+            let result = checked_task(permission, async {
+                let workspace = gate.ready_workspace().await?;
+                match task {
+                    Task::Worktree(deferred) => {
+                        handlers::worktrees::handle_deferred(&state, deferred).await
+                    }
+                    Task::Request(body) if handlers::git_actions::defers_reply(&body) => {
+                        let change = view.arrive(workspace, &body, &gate.tx);
+                        let result =
+                            handlers::git_actions::handle_deferred(&state, &origin, body).await?;
+                        if let Some(path) = change {
+                            let _ = state.fs.git_changes.send((viewer, path));
+                        }
+                        Ok(result)
+                    }
+                    Task::Request(body) if handlers::forge::defers_reply(&body) => {
+                        let work = handlers::forge::handle_deferred(&state, &origin, body);
+                        if let handlers::forge::Account::Inferred(selected) = &gate.account {
+                            crate::forge::OPEN_ACCOUNT
+                                .scope(selected.clone(), work)
+                                .await
+                        } else {
+                            work.await
+                        }
+                    }
+                    Task::Request(body) if handlers::pr_stacks::defers_reply(&body) => {
+                        handlers::pr_stacks::handle_deferred(&state, &origin, body).await
+                    }
+                    Task::Request(body) => dispatch(&state, &origin, body).await,
+                }
+            })
+            .await;
+            let _ = gate.answer(id, outcome_frame(id, result, limit)).await;
+        });
+        None
+    }
+
+    pub(super) fn start_read(
+        &mut self,
+        id: u64,
+        kind: Kind,
+        body: ClientRequest,
+        size: usize,
+    ) -> Option<String> {
+        let gate = match Gate::new(self, &body) {
+            Ok(gate) => gate,
+            Err(error) => return Some(error_frame(id, error)),
+        };
+        let work = &mut self.reads;
+        let Ok(slot) = work.slots.clone().try_acquire_owned() else {
+            return Some(busy(id));
+        };
+        let Ok(input) = work
+            .requests
+            .clone()
+            .try_acquire_many_owned(u32::try_from(size).ok().unwrap_or(u32::MAX))
+        else {
+            return Some(busy(id));
+        };
+        let (previous, done) = if matches!(kind, Kind::History) {
+            append(&mut work.pages)
+        } else {
+            (None, None)
+        };
+        let write = matches!(kind, Kind::Write);
+        let file_turn = workspace(&body).map(|path| (work.turn(write), path.to_owned()));
+        let mut cancel = work.generation.subscribe();
+        let reviews = work.reviews.clone();
+        let replies = work.replies.clone();
+        let tx = self.replies();
+        let state = self.state.clone();
+        let origin = self.origin.clone();
+        let viewer = self.viewer_id;
+        let device = self.device_id().map(|id| id.as_str().to_owned());
+        let limit = self.frame_limit();
+
+        tokio::spawn(async move {
+            let _slot = slot;
+            let access = tokio::select! {
+                biased;
+                _ = cancel.changed() => return,
+                access = async {
+                    if let Some(previous) = previous {
+                        let _ = previous.await;
+                    }
+                    match file_turn {
+                        Some((turn, path)) => Some(turn.enter(path).await),
+                        None => None,
+                    }
+                } => access,
+            };
+            let current = || gate.check().is_ok();
+            // Once writing, a save finishes and is audited even if the socket goes away.
+            let mut pending = None;
+            let execute = async {
+                gate.ready().await?;
+                match kind {
+                    Kind::Read | Kind::Write => file(&state, &origin, device, limit, body).await,
+                    Kind::Browse => {
+                        let ClientRequest::BrowseDirectories { path, .. } = body else {
+                            unreachable!()
+                        };
+                        let projects = state.projects.clone();
+                        tokio::task::spawn_blocking(move || projects.browse(path.as_deref()))
+                            .await
+                            .map_err(|error| {
+                                ProtoError::plain(ProtoErrorCode::Internal, error.to_string())
+                            })?
+                            .map(|listing| ResponseBody::Directories { listing })
+                    }
+                    Kind::Review | Kind::Listing => {
+                        if let ClientRequest::FsList {
+                            host,
+                            workspace,
+                            path,
+                            listing_id,
+                        } = body
+                        {
+                            let id = listing_id.filter(|id| !id.is_empty() && id.len() <= 128);
+                            let (listing, late) = state
+                                .fs
+                                .list_async(workspace.clone(), path.clone(), id.is_some())
+                                .await
+                                .map_err(FsError::into_proto)?;
+                            pending = late
+                                .zip(id)
+                                .map(|(late, id)| (late, host, workspace, path, id));
+                            return Ok(ResponseBody::FsListing { listing });
+                        }
+
+                        let _turn = if matches!(kind, Kind::Review) {
+                            reviews.acquire().await.ok()
+                        } else {
+                            None
+                        };
+                        gate.ready().await?;
+                        git_backed_fs(state.fs.clone(), body).await
+                    }
+                    Kind::Tools => {
+                        let ClientRequest::Mcp { request } = body else {
+                            unreachable!()
+                        };
+                        state.mcp.handle(request).await
+                    }
+                    Kind::Forge => handlers::forge::read(&state, viewer, current, body).await,
+                    Kind::History => {
+                        let ClientRequest::GetThread {
+                            ref thread_id,
+                            since_seq,
+                            before_seq,
+                            tail_turns,
+                            skip_summaries,
+                        } = body
+                        else {
+                            unreachable!()
+                        };
+                        let page = state
+                            .manager
+                            .get_thread_window(
+                                thread_id,
+                                since_seq,
+                                before_seq,
+                                tail_turns,
+                                Some((THREAD_PAGE_EVENTS, THREAD_PAGE_BYTES)),
+                                skip_summaries,
+                            )
+                            .await;
+                        gate.ready().await?;
+                        thread_response(page)
+                    }
+                }
+            };
+            let outcome = tokio::select! {
+                biased;
+                _ = cancel.changed(), if !write => return,
+                result = checked_task(gate.permission(), execute) => result,
+            };
+
+            drop(input);
+            let mut text = outcome_frame(id, outcome, limit);
+            let charge = text.len();
+            if charge > BYTES {
+                text = error_frame(
+                    id,
+                    ProtoError::plain(
+                        ProtoErrorCode::InvalidRequest,
+                        "response exceeds the connection byte budget",
+                    ),
+                );
+            }
+            // Never queue a large answer behind the byte limit. The one
+            // ordered write may wait for room so a save that landed is never
+            // reported as refused. Other readers can retry on overload.
+            let budget = match replies.try_acquire_many(text.len() as u32) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    if !write {
+                        text = busy(id);
+                    }
+                    tokio::select! {
+                        _ = cancel.changed() => return,
+                        bytes = replies.acquire_many(text.len() as u32) => bytes.expect("connection budget"),
+                    }
+                }
+            };
+            let (written, accepted) = oneshot::channel();
+            let room = tokio::select! {
+                _ = cancel.changed() => return,
+                room = tx.tx.reserve() => match room {Ok(room)=>room,Err(_)=>return},
+            };
+            {
+                if let Err(error) = gate.ready().await {
+                    room.send(tx.reply(error_frame(id, error)));
+                    return;
+                }
+                gate.account.publish(&state, |result| {
+                    if let Err(error) = result {
+                        room.send(tx.reply(error_frame(id, error)));
+                        return;
+                    }
+                    room.send(Outbound::Reply {
+                        permission: gate.permission(),
+                        text,
+                        paired: tx.paired.clone().map(Box::new),
+                        bulk: matches!(kind, Kind::History),
+                        written: Some(written),
+                    });
+                });
+            }
+            drop((access, done));
+            // Hold the charge through the actual write, including a
+            // fragmented reply. A replacement drops the old writer.
+            tokio::select! {
+                _ = cancel.changed() => return,
+                result = accepted => if result.is_err() { return; }
+            }
+            drop(budget);
+            if let Some((late, host, workspace, path, listing_id)) = pending {
+                let badges = tokio::select! {
+                    _ = cancel.changed() => return,
+                    badges = late.finish() => badges,
+                };
+                let request = ClientRequest::FsList {
+                    host,
+                    workspace: workspace.clone(),
+                    path: path.clone(),
+                    listing_id: None,
+                };
+                if badges.is_empty()
+                    || !current()
+                    || crate::remote::authorize_scopes(&state.devices, &origin, &request).is_err()
+                {
+                    return;
+                }
+                let root = workspace.clone();
+                if fs_block(state.fs, move |fs| fs.workspace(&root))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let frame = ServerFrame::FolderBadges {
+                    workspace,
+                    path,
+                    listing_id,
+                    badges,
+                };
+                if let Ok(text) = serde_json::to_string(&frame)
+                    && text.len() <= MAX_RESPONSE_BYTES
+                    && current()
+                    && let Ok(_budget) = replies.try_acquire_many(text.len() as u32)
+                {
+                    let (written, accepted) = oneshot::channel();
+                    if tx
+                        .tx
+                        .try_send(Outbound::Reply {
+                            permission: gate.permission(),
+                            text,
+                            paired: tx.paired.clone().map(Box::new),
+                            bulk: false,
+                            written: Some(written),
+                        })
+                        .is_ok()
+                    {
+                        tokio::select! {
+                            _ = cancel.changed() => {},
+                            _ = accepted => {},
+                        }
+                    }
+                }
+            }
+        });
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_open_save_orders_nested_and_aliased_folders_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("a");
+        let nested = folder.join("nested");
+        let other = temp.path().join("another");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        #[cfg(unix)]
+        let alias = temp.path().join("alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&folder, &alias).unwrap();
+        #[cfg(not(unix))]
+        let alias = folder.clone();
+        let mut work = Work::default();
+        let held = work.turn(true).enter(nested.display().to_string()).await;
+        let wait = work.turn(false).enter(alias.display().to_string());
+        tokio::pin!(wait);
+        tokio::select! {
+            _=&mut wait=>panic!("a read of the parent passed a nested save"),
+            _=work.turn(true).enter(other.display().to_string())=>{}
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut wait)
+                .await
+                .is_err()
+        );
+        drop(held);
+        drop(wait.await);
+    }
+}
