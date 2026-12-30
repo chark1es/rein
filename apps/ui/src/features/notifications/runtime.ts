@@ -165,6 +165,11 @@ function visitOf(summary: ThreadSummary): number {
   return Date.parse(summary.last_visited_at ?? "") || 0;
 }
 
+/** The last visit or activity the summary knows of, on the same clock. */
+function latestOf(summary: ThreadSummary): number {
+  return Math.max(visitOf(summary), Date.parse(summary.last_activity) || 0);
+}
+
 export class NotificationRuntime {
   private readonly deps: NotificationRuntimeDeps;
   private readonly now: () => number;
@@ -223,8 +228,11 @@ export class NotificationRuntime {
   >();
   /** Coalescing a newer request must not lose an older one. */
   private readonly approvals = new Map<ThreadId, Map<string, OutstandingApproval>>();
-  /** The thread alerts on screen, with the last thing the thread's computer had by then. */
-  private readonly onScreen = new Map<string, { threadId: ThreadId; since: number }>();
+  /**
+   * The thread alerts on screen, with the last thing the thread's computer had
+   * by then; null until a summary says it.
+   */
+  private readonly onScreen = new Map<string, { threadId: ThreadId; since: number | null }>();
   /** The thread map {@link dismissRead} last looked at. */
   private readFrom: Record<ThreadId, ThreadSummary> | null = null;
   private started = false;
@@ -441,14 +449,15 @@ export class NotificationRuntime {
     });
     if (!draft.threadId || !this.deps.channel.dismiss) return;
     const summary = this.deps.state().threads[draft.threadId];
-    const since = summary ? Math.max(visitOf(summary), Date.parse(summary.last_activity) || 0) : 0;
+    const since = summary ? latestOf(summary) : null;
     this.onScreen.set(draft.key, { threadId: draft.threadId, since });
   }
 
   /**
    * Takes away an alert whose thread was opened since, on any device. Only the
    * computer's own times are compared: a visit from before the alert, which a
-   * late summary can bring, leaves it.
+   * late summary can bring, leaves it. So does the first summary of a thread
+   * whose alert came before it: nothing says yet what that visit was before.
    */
   private dismissRead(): void {
     const threads = this.deps.state().threads;
@@ -456,7 +465,12 @@ export class NotificationRuntime {
     this.readFrom = threads;
     for (const [key, { threadId, since }] of this.onScreen) {
       const summary = threads[threadId];
-      if (!summary || visitOf(summary) <= since) continue;
+      if (!summary) continue;
+      if (since === null) {
+        this.onScreen.set(key, { threadId, since: latestOf(summary) });
+        continue;
+      }
+      if (visitOf(summary) <= since) continue;
       this.onScreen.delete(key);
       this.deps.channel.dismiss?.(key);
     }
