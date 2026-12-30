@@ -23905,7 +23905,9 @@ transaction. Restore only rows owned by the linked account.
 Before delivery check each part under the thread lock against its watch
 and account, including the account creation time for final notices. Check
 passes against the head, base, checked commit and revision of the jobs
-that decide the result. Match a failure to its attempt and each approval
+that decide the result. If the newest pass is retired before delivery,
+the next fresh passing read owes a replacement. Match a failure to its
+attempt even after a base change and each approval
 to its run and environment. Progress elsewhere leaves them queued. A push
 leaves remarks in the queue. If the registry could not load, preserve
 guarded rows until the daemon can validate them. A person's edit

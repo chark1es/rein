@@ -1145,3 +1145,44 @@ async fn a_queued_hold_and_failure_survive_progress_elsewhere_and_expire_separat
     assert!(!current("lint"));
     assert!(!current("/runs/6"));
 }
+
+#[tokio::test]
+async fn a_base_change_keeps_the_same_failure_and_replaces_only_the_unheard_pass() {
+    use crate::threads::LinkFactsSource;
+    let (service, source, sink) = watching(|_| {}).await;
+    let id = thread("th_signals");
+    let jobs = || {
+        checks(
+            "sha-1",
+            vec![
+                check("build", ForgeCheckStatus::Success, Some(true), Some(3)),
+                check("lint", ForgeCheckStatus::Failure, Some(false), Some(2)),
+            ],
+        )
+    };
+    source.set(|s| s.checks = jobs());
+    service.poll_once().await;
+    let queued = sink.last_news.lock().unwrap().clone();
+    let pass = queued.iter().find(|p| p.text.contains("passed")).unwrap();
+    let failure = queued.iter().find(|p| p.text.contains("lint")).unwrap();
+    source.set(|s| s.pr.base_sha = Some("new-base".into()));
+    service.poll_once().await;
+    assert!(service.current_news(&id, failure));
+    assert!(!service.current_news(&id, pass));
+    source.set(|s| s.checks = checks("sha-1", vec![]));
+    assert!(news(&service, &sink).await.is_empty());
+    // The compact cursor must still owe the pass after a restart.
+    let (service, source, sink) = service_with_journal(service.journal.clone());
+    sink.add(&id);
+    service.restore_watches().await;
+    source.set(|s| {
+        s.pr.base_sha = Some("new-base".into());
+        s.checks = jobs();
+    });
+    let replacement = news(&service, &sink).await;
+    assert_eq!(replacement.len(), 1);
+    assert!(replacement[0].contains("required checks passed"));
+    assert!(!replacement[0].contains("lint"));
+    assert!(!service.current_news(&id, pass));
+    assert!(news(&service, &sink).await.is_empty());
+}

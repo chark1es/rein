@@ -3202,12 +3202,18 @@ impl CiRevision {
     fn still_true(&self, current: &Self) -> bool {
         // An approval belongs to a run on this head even if GitHub
         // recalculates the proposed merge. A changed environment is new.
-        if let Some(CiFact::Approval(key)) = self.facts.first()
-            && self.facts.len() == 1
-        {
-            return current.facts.iter().any(
-                |fact| matches!(fact, CiFact::Approval(now) if watch_memory::same_hold(key, now)),
-            );
+        if self.facts.len() == 1 {
+            match self.facts.first() {
+                Some(CiFact::Approval(key)) => {
+                    return current.facts.iter().any(|fact| {
+                        matches!(fact, CiFact::Approval(now) if watch_memory::same_hold(key, now))
+                    });
+                }
+                // A fresh read still reports this very attempt. Moving
+                // the base is not another failure and will not reissue it.
+                Some(fact @ CiFact::Failure(_)) => return current.facts.contains(fact),
+                _ => {}
+            }
         }
         self.checked == current.checked
             && self.base == current.base
@@ -3368,6 +3374,7 @@ impl ThreadWatch {
             .or_else(|| self.seen.reminders.clone());
         Seen {
             review_gap: self.seen.review_gap,
+            pass_notice: self.seen.pass_notice.clone(),
             account_created: self.account_created,
             latest_head: self.latest_head.clone(),
             latest_ci: self.latest_ci.clone(),
@@ -3543,6 +3550,10 @@ struct Seen {
     baseline: Option<PrSnapshot>,
     /// This watcher was already told about the current head commit's failure.
     failure_seen: bool,
+    /// Only the newest notice can rearm a pass. An older queued one
+    /// may be pruned as its replacement is being accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pass_notice: Option<PassNotice>,
     /// The checks this watcher was told passed.
     passed: Option<PassedChecks>,
     comment_only_wakes: u32,
@@ -3554,7 +3565,21 @@ pub(crate) fn valid_watch_cursor(told: &str) -> bool {
     serde_json::from_str::<Seen>(told).is_ok()
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+enum PassNotice {
+    Sent(CiRevision),
+    Retry,
+}
+
 impl Seen {
+    fn retire_pass(&mut self, ci: &CiRevision) {
+        if matches!(&self.pass_notice, Some(PassNotice::Sent(last)) if last != ci) {
+            return;
+        }
+        self.passed = None;
+        self.pass_notice = Some(PassNotice::Retry);
+    }
+
     /// Takes a first read as known: nothing before it is news, except what
     /// waits for someone, unless the agent was `told` (see
     /// [`WatchMemory::start`]).
@@ -3575,6 +3600,7 @@ impl Seen {
             pending_head: None,
             held_activity: None,
             failure_seen: has_open_failure(&snapshot.checks),
+            pass_notice: None,
             passed: passed_checks(None, &snapshot.checks).0,
             comment_only_wakes: 0,
             baseline: Some(snapshot),
@@ -3696,6 +3722,9 @@ impl WatchedPr {
                 continue;
             }
             watch.seen.review_gap = false;
+            if watch.latest_head != snapshot.summary.head_sha {
+                watch.seen.pass_notice = None;
+            }
             watch.note_ci(&snapshot);
             watch.failed_reads = 0;
             // The last wake is still on its way. Should it fail, the next
@@ -3704,7 +3733,10 @@ impl WatchedPr {
                 continue;
             }
             watch.seed_pending(&snapshot, now);
-            watch.held = !terminal && watch.seen.baseline.is_some() && busy.contains(thread);
+            watch.held = !terminal
+                && (watch.seen.baseline.is_some()
+                    || matches!(watch.seen.pass_notice, Some(PassNotice::Retry)))
+                && busy.contains(thread);
             if watch.held {
                 if snapshot.comments.is_some() {
                     watch.seen.held_activity.clone_from(&snapshot.comments);
@@ -3712,22 +3744,35 @@ impl WatchedPr {
                 continue;
             }
             watch.generation = next_generation.fetch_add(1, Ordering::Relaxed);
-            let Some(baseline) = &watch.seen.baseline else {
+            let baseline = if let Some(baseline) = &watch.seen.baseline {
+                baseline
+            } else {
                 // This watcher started while the read was in flight. It
                 // begins here: nothing before this moment is its news.
                 // Nobody has told it what waits for an approval.
                 let reminders = watch.seen.reminders.take();
+                let pass_notice = watch.seen.pass_notice.take();
                 watch.seen = Seen::starting_at(snapshot.clone(), false, now);
+                watch.seen.pass_notice = pass_notice;
+                let Some(first) = &mut watch.seen.baseline else {
+                    continue;
+                };
                 if let Some((head, known)) = reminders
                     && head == snapshot.summary.head_sha
-                    && let Some(first) = &mut watch.seen.baseline
                 {
                     first.memory.restore_reminders(known);
                 }
                 if terminal {
                     ended.push(thread.clone());
+                    continue;
                 }
-                continue;
+                // A pass retired just after restart is still due. Compare
+                // with the new baseline so no other event is replayed.
+                if !matches!(watch.seen.pass_notice, Some(PassNotice::Retry)) {
+                    continue;
+                }
+                watch.seen.passed = None;
+                first
             };
             let new_head = baseline.summary.head_sha != snapshot.summary.head_sha;
             let prior_failure = !new_head && watch.seen.failure_seen;
@@ -3783,7 +3828,10 @@ impl WatchedPr {
             if !new_head && next.mergeable == ForgeMergeable::Unknown {
                 next.mergeable = baseline.mergeable;
             }
-            let (passed, newly_passed) = passed_checks(watch.seen.passed.as_ref(), &next.checks);
+            // An empty page may borrow the previous jobs for comparison,
+            // but only this read can redeem an undelivered pass.
+            let (passed, newly_passed) =
+                passed_checks(watch.seen.passed.as_ref(), &snapshot.checks);
             let mut events =
                 events_between(baseline, &next, prior_failure && reported, newly_passed);
             let mut memory = baseline.memory.clone();
@@ -3824,6 +3872,16 @@ impl WatchedPr {
             if !remarks.is_empty() {
                 parts.push((NewsKind::Remark, wake_message(&remarks, &next)));
             }
+            let pass_notice = parts
+                .iter()
+                .find_map(|(kind, _)| match kind {
+                    NewsKind::Ci(fact @ CiFact::Passed(_)) => watch
+                        .latest_ci
+                        .as_ref()
+                        .map(|ci| PassNotice::Sent(ci.for_notice(fact))),
+                    _ => None,
+                })
+                .or_else(|| watch.seen.pass_notice.clone());
             let previous = std::mem::replace(
                 &mut watch.seen,
                 Seen {
@@ -3833,6 +3891,7 @@ impl WatchedPr {
                     latest_ci: None,
                     latest_head: None,
                     pending_head: None,
+                    pass_notice,
                     held_activity: None,
                     baseline: Some(next),
                     failure_seen,
@@ -4621,21 +4680,40 @@ impl crate::threads::LinkFactsSource for PrLinkService {
         {
             return false;
         }
-        let watches = self.lock_watches();
+        let mut watches = self.lock_watches();
         if let Some(watch) = watches
             .prs
-            .get(&part.key)
-            .and_then(|pr| pr.watchers.get(thread.as_str()))
+            .get_mut(&part.key)
+            .and_then(|pr| pr.watchers.get_mut(thread.as_str()))
         {
-            return watch.instance == part.instance
-                && (part.remark
-                    || (watch.latest_head == part.head
-                        && part.ci.as_ref().is_none_or(|ci| {
-                            watch
-                                .latest_ci
-                                .as_ref()
-                                .is_some_and(|current| ci.still_true(current))
-                        })));
+            if watch.instance != part.instance {
+                return false;
+            }
+            if part.remark {
+                return true;
+            }
+            if watch.latest_head != part.head {
+                return false;
+            }
+            let Some(ci) = &part.ci else {
+                return true;
+            };
+            if watch
+                .latest_ci
+                .as_ref()
+                .is_some_and(|now| ci.still_true(now))
+            {
+                return true;
+            }
+            // A retired pass was queued, never heard. Both promotion and
+            // Send now come through here. Restore the debt on rollback too.
+            if ci.facts.len() == 1 && matches!(ci.facts.first(), Some(CiFact::Passed(_))) {
+                watch.seen.retire_pass(ci);
+                if let Some((_, previous)) = &mut watch.delivering {
+                    previous.retire_pass(ci);
+                }
+            }
+            return false;
         }
         part.terminal
             && watches.finished.iter().any(|row| {
@@ -8800,6 +8878,33 @@ pub(crate) mod tests {
             "the receipt stays private"
         );
         assert!(!sink.is_busy(&thread_id).await, "nothing started");
+
+        // A passing rerun invalidates the queued revision, but the agent
+        // never heard the original. Send now retires it without starting.
+        let green = |at| check("build", ForgeCheckStatus::Success, Some(true), Some(at));
+        set_checks(&source, "sha-1", vec![green(4)]);
+        service.poll_once().await;
+        let page = manager.thread_queue(&thread_id, 0).await.unwrap();
+        assert_eq!(page.queued.len(), 2);
+        assert!(page.queued[1].text.contains("required checks passed"));
+        set_checks(&source, "sha-1", vec![green(5)]);
+        service.poll_once().await;
+        manager
+            .queue_message(
+                &thread_id,
+                &page.queued[1].message_id,
+                rein_protocol::QueueAction::SendNow { turn_id: None },
+            )
+            .await
+            .unwrap();
+        let left = manager.thread_queue(&thread_id, 0).await.unwrap();
+        assert_eq!(left.queued.len(), 1);
+        assert_eq!(left.queued[0].text, "typed");
+        assert!(!sink.is_busy(&thread_id).await);
+        service.poll_once().await;
+        let page = manager.thread_queue(&thread_id, 0).await.unwrap();
+        assert_eq!(page.queued.len(), 2);
+        assert!(page.queued[1].text.contains("required checks passed"));
         let queued = &page.queued[1].message_id;
         service.unwatch(&thread_id, &repo(), 7).await.unwrap();
         manager
