@@ -219,7 +219,8 @@ async function putAwayAndAdvance(
 /**
  * Puts the open thread away and moves on: at the press when the list already
  * shows it put away (ADR-296), else once the daemon took it. A refusal comes
- * back to the thread, unless the person opened something else meanwhile.
+ * back to the thread, unless the person opened something else meanwhile, a
+ * new-thread draft included.
  */
 async function advanceWith(
   openId: string,
@@ -237,7 +238,10 @@ async function advanceWith(
     plan();
     const moved = screenMark();
     const ok = await sent;
-    if (!ok && screenMark() === moved) openThread(back);
+    // A lost answer may have settled it: it still shows as settled then, and
+    // its next summary decides. Only a refusal has put it back in the list.
+    const now = summaryOf(back);
+    if (!ok && now && !isSettled(now) && screenMark() === moved) openThread(back);
     return ok;
   }
   const ok = await sent;

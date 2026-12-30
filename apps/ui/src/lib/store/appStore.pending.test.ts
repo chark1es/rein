@@ -449,6 +449,20 @@ describe("settle and next", () => {
   const settleOf = (id: string) =>
     waiting().find(({ body }) => body.type === "settle_thread" && body.thread_id === id);
 
+  it("stays on the next thread when the answer is lost, and lets the summary decide", async () => {
+    seed(three());
+    open("a");
+    const done = settleAndAdvance("a");
+    settleOf("a")?.lose();
+    expect(await done).toBe(false);
+    expect(routeId()).toBe("b");
+    // It may have landed: the row holds until the thread's own summary comes.
+    expect(section("settled")).toEqual(["a"]);
+    summary("a", { settled_override: "settled", settled_at: "2026-01-01T12:00:00.000Z" });
+    expect(section("settled")).toEqual(["a"]);
+    expect(getState().pendingPatches.a).toBeUndefined();
+  });
+
   it("leaves the person in a draft they opened meanwhile", async () => {
     seed(three());
     open("a");
