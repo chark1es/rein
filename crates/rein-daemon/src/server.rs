@@ -1607,6 +1607,7 @@ struct Connection {
     last_seq: Arc<AtomicU64>,
     device: Option<DeviceInfo>,
     viewer_id: crate::terminal::ViewerId,
+    paste_budget: Arc<Semaphore>,
     tx: mpsc::Sender<Outbound>,
     /// Who opened this session, for the remote audit trail.
     origin: SessionOrigin,
@@ -2244,6 +2245,7 @@ async fn handle_socket<S, E>(
         last_seq,
         device: None,
         viewer_id,
+        paste_budget: Arc::new(Semaphore::new(crate::terminal::session::INPUT_QUEUE_BYTES)),
         tx: tx.clone(),
         origin,
         watches: HashMap::new(),
@@ -3692,8 +3694,10 @@ impl Connection {
                     );
                     let devices = Arc::clone(&self.state.devices);
                     let origin = self.origin.clone();
+                    viewer.paste_budget = Arc::clone(&self.paste_budget);
                     viewer.input_allowed = Box::new(move || {
-                        crate::remote::authorize_scope(&devices, &origin, PairScope::Terminal).is_ok()
+                        crate::remote::authorize_scope(&devices, &origin, PairScope::Terminal)
+                            .is_ok()
                     });
                     match tokio::task::spawn_blocking(move || {
                         terminals.attach(
@@ -7746,6 +7750,7 @@ mod tests {
             last_seq: Arc::new(AtomicU64::new(0)),
             device: None,
             viewer_id: state.terminals.next_viewer_id(),
+            paste_budget: Arc::new(Semaphore::new(crate::terminal::session::INPUT_QUEUE_BYTES)),
             tx: tx.clone(),
             origin: SessionOrigin::local(),
             watches: HashMap::new(),

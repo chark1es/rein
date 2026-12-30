@@ -21,7 +21,7 @@ use rein_protocol::{
     SNAPSHOT_PART_HEADER_LEN, TerminalExit, TerminalExitNotice, TerminalId, TerminalInfo, ThreadId,
 };
 use rein_vt::{AlacrittyVt, TerminalModel};
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 
 use crate::server::Outbound;
 
@@ -277,6 +277,7 @@ pub struct Viewer {
     /// Maximum binary payload, excluding the frame header.
     payload_limit: usize,
     snapshot_parts: bool,
+    pub(crate) paste_budget: Arc<Semaphore>,
     pub(crate) input_allowed: Box<dyn Fn() -> bool + Send + Sync>,
     /// Outstanding credit.
     pub credit: Mutex<Credit>,
@@ -310,6 +311,7 @@ impl Viewer {
             }),
             snapshot_parts,
             tx,
+            paste_budget: Arc::new(Semaphore::new(INPUT_QUEUE_BYTES)),
             input_allowed: Box::new(|| true),
             credit: Mutex::new(Credit::default()),
             notify: Notify::new(),
@@ -1994,19 +1996,31 @@ impl Session {
         if matches!(reply, QueryReply::No | QueryReply::Paste { .. }) {
             self.winding_down.store(false, Ordering::SeqCst);
         }
-        if let QueryReply::Paste { id, part } = reply {
-            return self
-                .input
-                .paste(viewer_id, Arc::downgrade(&entry.viewer), id, part, data);
-        }
-        self.input.push(InputItem {
-            source: InputSource::Viewer {
-                id: viewer_id,
-                owner: Arc::downgrade(&entry.viewer),
+        let owner = Arc::downgrade(&entry.viewer);
+        let result = if let QueryReply::Paste { id, part } = reply {
+            self.input.paste(viewer_id, owner, id, part, data)
+        } else {
+            self.input.push(InputItem {
+                source: InputSource::Viewer {
+                    id: viewer_id,
+                    owner,
+                    reply,
+                },
+                data: data.to_vec(),
+            })
+        };
+        if result.is_ok()
+            && (matches!(
                 reply,
-            },
-            data: data.to_vec(),
-        })
+                QueryReply::Paste {
+                    part: PastePart::Begin,
+                    ..
+                }
+            ) || data.starts_with(PASTE_START))
+        {
+            self.input.schedule_expiry();
+        }
+        result
     }
 
     /// Whether a viewer is attached.
@@ -2914,6 +2928,9 @@ enum QueuedInput {
 /// A paste reserves its place, but none of its bytes reach the PTY until
 /// the final frame turns the reservation into a single ordinary write.
 struct Paste {
+    // Shared by every terminal on this connection. Dropping the
+    // reservation on commit or discard releases all charged bytes.
+    held: OwnedSemaphorePermit,
     viewer: ViewerId,
     id: u64,
     data: Vec<u8>,
@@ -2923,6 +2940,7 @@ struct Paste {
 #[derive(Default)]
 struct InputState {
     items: VecDeque<QueuedInput>,
+    expiry_running: bool,
     /// Length of a possible closing marker at the end of an older
     /// viewer's last frame. Keep no clipboard text after a refusal.
     legacy: HashMap<ViewerId, usize>,
@@ -2993,7 +3011,15 @@ impl InputState {
             if data.is_empty() || self.bytes + data.len() > INPUT_QUEUE_BYTES {
                 return Err(ViewerInputError::Backpressure);
             }
+            let budget = owner.upgrade().map_or_else(
+                || Arc::new(Semaphore::new(INPUT_QUEUE_BYTES)),
+                |viewer| Arc::clone(&viewer.paste_budget),
+            );
+            let held = budget
+                .try_acquire_many_owned(data.len() as u32)
+                .map_err(|_| ViewerInputError::Backpressure)?;
             self.items.push_back(QueuedInput::Paste(Paste {
+                held,
                 viewer,
                 id,
                 data: data.to_vec(),
@@ -3022,6 +3048,12 @@ impl InputState {
             self.discard(index);
             return Err(ViewerInputError::Backpressure);
         }
+        let Ok(more) = Arc::clone(paste.held.semaphore()).try_acquire_many_owned(data.len() as u32)
+        else {
+            self.discard(index);
+            return Err(ViewerInputError::Backpressure);
+        };
+        paste.held.merge(more);
         paste.data.extend_from_slice(data);
         self.bytes += data.len();
         if part == PastePart::End {
@@ -3043,6 +3075,51 @@ impl InputState {
 }
 
 impl InputQueue {
+    // The writer may be blocked inside write_all indefinitely. Keep one
+    // sleeper per queue, independent of the writer and of later arrivals.
+    fn schedule_expiry(self: &Arc<Self>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut state = lock(&self.state);
+        if state.expiry_running {
+            return;
+        }
+        state.expiry_running = true;
+        let queue = Arc::downgrade(self);
+        handle.spawn(async move {
+            loop {
+                let deadline = {
+                    let Some(queue) = queue.upgrade() else { return };
+                    let mut state = lock(&queue.state);
+                    let now = tokio::time::Instant::now().into_std();
+                    let mut released = 0;
+                    let mut next = None;
+                    state.items.retain(|item| {
+                        if let QueuedInput::Paste(paste) = item {
+                            if paste.deadline <= now {
+                                released += paste.data.len();
+                                return false;
+                            }
+                            next.get_or_insert(paste.deadline);
+                        }
+                        true
+                    });
+                    state.bytes -= released;
+                    if released > 0 {
+                        queue.ready.notify_one();
+                    }
+                    let Some(next) = next else {
+                        state.expiry_running = false;
+                        return;
+                    };
+                    next
+                };
+                tokio::time::sleep_until(deadline.into()).await;
+            }
+        });
+    }
+
     /// Queues `item`, or refuses it when the input is closed or full.
     fn push(&self, item: InputItem) -> Result<(), ViewerInputError> {
         let mut state = lock(&self.state);
@@ -5010,6 +5087,39 @@ mod tests {
         let mut expected = expected;
         expected.extend_from_slice(b"after");
         wait_for_bytes(&written, &expected).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unfinished_pastes_share_one_connection_limit_and_expire_without_a_writer() {
+        let first = output_session();
+        let second = output_session();
+        let budget = Arc::new(Semaphore::new(INPUT_QUEUE_BYTES));
+        for session in [&first, &second] {
+            let mut owner = viewer().0;
+            Arc::get_mut(&mut owner).unwrap().paste_budget = Arc::clone(&budget);
+            session.add_viewer(1, 80, 24, true, owner);
+        }
+        first.write_viewer_input(1, b"x", QueryReply::No).unwrap();
+        first
+            .write_viewer_input(1, &vec![b'x'; INPUT_QUEUE_BYTES - 1], QueryReply::input(18))
+            .unwrap();
+        assert!(
+            second
+                .write_viewer_input(1, b"ab", QueryReply::input(18))
+                .is_err()
+        );
+        tokio::task::yield_now().await;
+        tokio::time::advance(PASTE_LIMIT + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(first.input.queued_bytes(), 1);
+        assert_eq!(budget.available_permits(), INPUT_QUEUE_BYTES);
+        second
+            .write_viewer_input(1, b"ab", QueryReply::input(34))
+            .unwrap();
+        second
+            .write_viewer_input(1, b"cd", QueryReply::input(38))
+            .unwrap();
+        assert_eq!(budget.available_permits(), INPUT_QUEUE_BYTES);
     }
 
     #[test]
