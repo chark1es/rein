@@ -328,6 +328,7 @@ export async function saveScoped<T extends object>(
         failed.push({ computer, error: notReached() });
         return;
       }
+      const pressedFor = client.computer;
       const save = async (): Promise<void> => {
         try {
           // Built on what the computer stores now, never on a copy read before
@@ -367,7 +368,8 @@ export async function saveScoped<T extends object>(
           // A link that dropped since the read would hold the write in the
           // client's handshake wait (10 s) and send it after a reconnect; the
           // computer is named not reached instead, with nothing sent.
-          if (!online(client)) throw NOT_REACHED;
+          // The same when another computer answers at its address by now.
+          if (!online(client) || client.computer !== pressedFor) throw NOT_REACHED;
           const stored = await resource.write(client, { ...base, ...patch }, patch, computer.key);
           patchOwn((latest) => ({
             base: stored,
