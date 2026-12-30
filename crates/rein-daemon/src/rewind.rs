@@ -1607,7 +1607,7 @@ pub(crate) fn paths_overlap(left: &Path, right: &Path) -> bool {
     left == right || left.starts_with(&right) || right.starts_with(&left)
 }
 
-fn canonical_or_lexical(path: &Path) -> PathBuf {
+pub(crate) fn canonical_or_lexical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| {
         let mut normalized = PathBuf::new();
         for component in path.components() {

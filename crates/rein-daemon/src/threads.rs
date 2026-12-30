@@ -4917,7 +4917,32 @@ impl Inner {
         facts
     }
 
-    fn restore_conflict(&self, workspace: &Path) -> Option<String> {
+    async fn restore_conflict(&self, workspace: &Path) -> Option<String> {
+        // Usually there are no holds. Never resolve the held path here:
+        // the journal already recorded it and its drive may be stalled.
+        if let Some(conflict) = self.restore_conflict_at(workspace, workspace) {
+            return Some(conflict);
+        }
+        if self
+            .restore_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return None;
+        }
+        let requested = workspace.to_owned();
+        match tokio::task::spawn_blocking(move || crate::rewind::canonical_or_lexical(&requested))
+            .await
+        {
+            Ok(resolved) => self.restore_conflict_at(workspace, &resolved),
+            Err(error) => Some(format!(
+                "Could not check the folder for an interrupted restore: {error}"
+            )),
+        }
+    }
+
+    fn restore_conflict_at(&self, workspace: &Path, resolved: &Path) -> Option<String> {
         if let Some(reason) = self
             .restore_scan_error
             .lock()
@@ -4931,16 +4956,23 @@ impl Inner {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let held = reservations.iter().find(|held| {
-            held.workspace == workspace || crate::rewind::paths_overlap(&held.workspace, workspace)
+            [workspace, resolved]
+                .iter()
+                .any(|path| path.starts_with(&held.workspace) || held.workspace.starts_with(path))
         })?;
         let folder = held.workspace.display();
+        let journal = held
+            .journal
+            .as_ref()
+            .map(|path| format!(" Restore journal: {}.", path.display()))
+            .unwrap_or_default();
         if held.recovering.strong_count() > 0 {
             Some(format!(
-                "Rein is checking an interrupted file restore in {folder} in the background. Check that the drive is connected and try again."
+                "Rein is checking an interrupted file restore in {folder} in the background. Check that the drive is connected and try again.{journal}"
             ))
         } else if held.interrupted {
             Some(format!(
-                "An interrupted file restore could not finish in {folder}. Back up your edits, check the restore error in the thread or daemon log, then restart rein after fixing it."
+                "An interrupted file restore could not finish in {folder}. Back up your edits, check the restore error in the thread or daemon log, then restart rein after fixing it.{journal}"
             ))
         } else {
             Some(format!(
@@ -10007,7 +10039,7 @@ impl ThreadManager {
     /// Check every workspace, including additional project checkouts. A
     /// missing path or failed comparison cannot release a folder.
     pub(crate) async fn recovery_holds_folder(&self, folder: &Path) -> bool {
-        if self.inner.restore_conflict(folder).is_some() {
+        if self.inner.restore_conflict(folder).await.is_some() {
             return true;
         }
         let Some(paths) = self.recovery_paths() else {
@@ -10904,6 +10936,7 @@ impl ThreadManager {
         if let Some(conflict) = self
             .inner
             .restore_conflict(Path::new(&request.workspace_path))
+            .await
         {
             return Err(ManagerError::Conflict(conflict));
         }
@@ -12806,9 +12839,17 @@ impl ThreadManager {
             // A known trade-off: a turn on an overlapping checkout that starts
             // in the short window before the scan is refused even when the
             // scan then refuses this rewind too.
-            if let Some(conflict) = self.inner.restore_conflict(&workspace) {
+            let requested = workspace.clone();
+            let resolved = tokio::task::spawn_blocking(move || requested.canonicalize())
+                .await
+                .map_err(|error| ManagerError::Internal(error.to_string()))?
+                .map_err(|error| {
+                    ManagerError::Conflict(format!("Could not verify the checkout: {error}"))
+                })?;
+            if let Some(conflict) = self.inner.restore_conflict_at(&workspace, &resolved) {
                 return Err(ManagerError::Conflict(conflict));
             }
+            let workspace = resolved;
             reservation = Some(self.inner.reserve_restore(&workspace));
             self.check_restore_overlap(&workspace).await?;
             let pause = self
@@ -12823,16 +12864,17 @@ impl ThreadManager {
             }
             let facts = self.inner.thread_facts(thread_id).await;
             let descendants = descendants_of(thread_id, &facts);
-            for fact in &facts {
-                if &fact.thread_id == thread_id || !fact.workspace.is_dir() {
-                    continue;
-                }
-                if !crate::rewind::paths_overlap(&workspace, &fact.workspace) {
-                    continue;
-                }
-                if descendants.contains(&fact.thread_id) && fact.idle() {
-                    continue;
-                }
+            let scan = workspace.clone();
+            let conflict = tokio::task::spawn_blocking(move || {
+                facts.into_iter().find(|fact| {
+                    !(descendants.contains(&fact.thread_id) && fact.idle())
+                        && fact.workspace.is_dir()
+                        && crate::rewind::paths_overlap(&scan, &fact.workspace)
+                })
+            })
+            .await
+            .map_err(|error| ManagerError::Internal(error.to_string()))?;
+            if let Some(fact) = conflict {
                 return Err(ManagerError::Refused {
                     message: format!(
                         "another thread or agent session uses {}; restoring would erase its work",
@@ -19811,7 +19853,8 @@ impl ThreadManager {
     }
 
     pub(crate) fn restore_problem(&self, workspace: &Path) -> Option<String> {
-        self.inner.restore_conflict(workspace)
+        self.inner
+            .restore_conflict_at(workspace, &crate::rewind::canonical_or_lexical(workspace))
     }
 
     /// Shows a durable error row on a thread whose interrupted restore was not
@@ -25076,7 +25119,10 @@ impl Inner {
             // The checkout is being restored by another thread's rewind. No
             // agent may start inside it until that cut commits, or its files
             // would change under the restore.
-            if let Some(conflict) = self.restore_conflict(Path::new(&record.meta.workspace_path)) {
+            if let Some(conflict) = self
+                .restore_conflict(Path::new(&record.meta.workspace_path))
+                .await
+            {
                 let end = TurnEnd::failed(conflict, None, true);
                 // This startup is over: a slot left "starting" would hold every
                 // later message back until rein restarts.
@@ -27668,7 +27714,10 @@ impl Inner {
         // scan reads: a turn that began before that scan makes the rewind
         // refuse, and one that began after it is refused here, before its
         // prompt can change files under the restore.
-        if let Some(conflict) = self.restore_conflict(Path::new(&record.meta.workspace_path)) {
+        if let Some(conflict) = self
+            .restore_conflict(Path::new(&record.meta.workspace_path))
+            .await
+        {
             if record.mark_promoted_claim(&dispatch.turn_id, QueuedClaimState::Refused) {
                 self.save_claim_change(&mut record, "a prompt held back by a rewind")
                     .await;
@@ -71127,6 +71176,26 @@ mod tests {
         manager.shutdown().await;
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recorded_restore_path_is_never_resolved_through_a_replacement_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = dir.path().canonicalize().unwrap().join("held");
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let manager = open_test_manager_with_journal(
+            FakeHarness::new(),
+            HostId::new("host_test"),
+            Arc::new(SqliteJournal::in_memory().await.unwrap()),
+        )
+        .await;
+        manager.inner.hold_unresolved_restore(&held);
+        std::os::unix::fs::symlink(&other, &held).unwrap();
+        assert!(manager.inner.restore_conflict(&other).await.is_none());
+        assert!(manager.inner.restore_conflict(&held).await.is_some());
+        manager.shutdown().await;
+    }
+
     #[tokio::test]
     async fn an_unreadable_restore_directory_holds_work_until_a_complete_scan() {
         let data = tempfile::tempdir().unwrap();
@@ -71194,9 +71263,14 @@ mod tests {
             .recover_pending_restores()
             .await
             .expect("recovery does not abort the daemon");
-        let message = manager.inner.restore_conflict(workspace.path()).unwrap();
+        let message = manager
+            .inner
+            .restore_conflict(workspace.path())
+            .await
+            .unwrap();
         assert!(message.contains("interrupted") && message.contains("restart rein"));
-        assert!(manager.inner.restore_conflict(data.path()).is_none());
+        assert!(message.contains(&path.display().to_string()));
+        assert!(manager.inner.restore_conflict(data.path()).await.is_none());
         assert!(manager.recovery_holds_folder(workspace.path()).await);
         assert!(!manager.recovery_holds_folder(data.path()).await);
         assert_eq!(
