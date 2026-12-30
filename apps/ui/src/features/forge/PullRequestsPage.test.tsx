@@ -1690,6 +1690,19 @@ describe("acting on a pull request", () => {
     expect(box.value).toBe("Add a test.");
   });
 
+  it("keeps the first line's indentation, which can make it code", async () => {
+    serve(allowed);
+    await openPr();
+    const box = await screen.findByLabelText("Comment on #7");
+    fireEvent.change(box, { target: { value: "\n    let a = 1;\n    a += 1;\n\nUse this.\n" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Request changes" }));
+    await waitFor(() =>
+      expect(sent()[0]).toMatchObject({
+        action: { type: "review", body: "    let a = 1;\n    a += 1;\n\nUse this." },
+      }),
+    );
+  });
+
   it("keeps words typed while a review was on its way", async () => {
     let answer: (body: ResponseBody) => void = () => undefined;
     serve(

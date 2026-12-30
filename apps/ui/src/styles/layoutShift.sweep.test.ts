@@ -364,6 +364,129 @@ sweepOrSkip("layout shifts", () => {
     await page.context().close();
   }, 60_000);
 
+  for (const locale of ["en", "es", "ja", "zh-CN"]) {
+    it(`keeps the composer's controls still while a permission mode is on its way, in ${locale}`, async () => {
+      const TRIGGER = "[data-permission-trigger]";
+      const FOOTER = ":is(.q-composer, .q-ph-pill) button";
+      for (const { width, height, labelled } of [
+        // With the mode's name, with its glyph alone, and the phone's toolbar row.
+        { width: 1280, height: 800, labelled: true },
+        { width: 1280, height: 800, labelled: false },
+        { width: 320, height: 640, labelled: true },
+      ]) {
+        const where = `${locale}, ${width} px${labelled ? "" : ", glyph alone"}`;
+        const context = await app.browser.newContext({
+          viewport: { width, height },
+          reducedMotion: "reduce",
+        });
+        await context.addInitScript((tag) => localStorage.setItem("rein.locale", tag), locale);
+        const page = await context.newPage();
+        await page.goto(`${app.base}/t/thr_w?mock=1`);
+        const boxes = (selector: string) =>
+          page.evaluate(
+            (wanted) =>
+              [...document.querySelectorAll<HTMLElement>(wanted)]
+                .filter((node) => node.checkVisibility())
+                .map((node) => {
+                  const { x, y, width, height } = node.getBoundingClientRect();
+                  return [x, y, width, height].map((edge) => Math.round(edge * 10) / 10).join(" ");
+                }),
+            selector,
+          );
+        /** The control is there, and nothing beside it is still to come. */
+        const still = async () => {
+          await page.locator(TRIGGER).waitFor({ timeout: 15_000 });
+          let last = "";
+          for (let same = 0, tries = 0; same < 6; tries++) {
+            if (tries > 80) throw new Error(`${where}: the composer never held still`);
+            await page.waitForTimeout(100);
+            const now = (await boxes(FOOTER)).join();
+            same = now === last ? same + 1 : 0;
+            last = now;
+          }
+        };
+        await still();
+        const phone = width < 640;
+        if (phone) {
+          // Text that takes two lines puts the controls in a row of their own.
+          await page.locator(".q-ph-text textarea").fill("One line\nand another");
+          await page.locator(".q-ph-pill[data-expanded]").waitFor({ timeout: 15_000 });
+        }
+        if (labelled) {
+          await inApp(
+            page,
+            `await store.setThreadRuntimeMode("thr_w", "full_access");
+            for (let tries = 0; tries < 100; tries++) {
+              if (store.getState().threads.thr_w?.runtime_mode === "full_access") return;
+              await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+            throw new Error("the thread never took the mode");`,
+          );
+        }
+        // The computer answers when the test says so.
+        await inApp(
+          page,
+          `const client = store.getClient();
+          const request = client.request.bind(client);
+          client.request = (body, ...rest) =>
+            body.type === "set_thread_runtime_mode"
+              ? new Promise((_, reject) => { window.__refuse = () => reject(new Error("no")); })
+              : request(body, ...rest);`,
+        );
+        const MODES = '[role="menuitemradio"]';
+        const openMenu = async () => {
+          await page.locator(TRIGGER).click();
+          await page.locator(MODES).nth(2).waitFor({ timeout: 5_000 });
+          await page.waitForTimeout(300);
+        };
+        const closed = async () => {
+          await page.locator(MODES).first().waitFor({ state: "detached", timeout: 5_000 });
+          await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+          await page.waitForTimeout(100);
+        };
+        await still();
+        const resting = { trigger: await boxes(TRIGGER), footer: await boxes(FOOTER) };
+        const words = await page.locator(TRIGGER).textContent();
+        // Or it compares nothing.
+        expect(resting.trigger, where).toHaveLength(1);
+        expect(resting.footer.length, where).toBeGreaterThan(2);
+        expect(words !== "", where).toBe(labelled && !phone);
+
+        await openMenu();
+        const rows = await boxes(MODES);
+        await page.locator(MODES).nth(2).click();
+        await page.locator(`${TRIGGER}[data-pending="plan"]`).waitFor({ timeout: 5_000 });
+        await closed();
+        expect(await boxes(TRIGGER), `${where}, on its way`).toEqual(resting.trigger);
+        expect(await boxes(FOOTER), `${where}, on its way`).toEqual(resting.footer);
+        // The name in force stays, and what tells it apart needs no motion.
+        expect(await page.locator(TRIGGER).textContent(), where).toBe(words);
+        const signs = await page.locator(TRIGGER).evaluate((node) => ({
+          line: getComputedStyle(node).outlineStyle,
+          busy: node.querySelector(".q-spin")?.checkVisibility() ?? false,
+        }));
+        expect(signs, where).toEqual({ line: "dashed", busy: true });
+
+        await openMenu();
+        expect(await boxes(MODES), `${where}, its menu`).toEqual(rows);
+        const asked = await page.locator("[data-asked-mode]").evaluate((node) => ({
+          text: node.textContent,
+          cut: node.scrollWidth > node.clientWidth,
+        }));
+        expect(asked.text, where).not.toBe("");
+        expect(asked.cut, `${where}, the asked mode's name`).toBe(false);
+        await page.keyboard.press("Escape");
+        await closed();
+
+        await inApp(page, "window.__refuse();");
+        await page.locator(`${TRIGGER}:not([data-pending])`).waitFor({ timeout: 5_000 });
+        expect(await boxes(TRIGGER), `${where}, refused`).toEqual(resting.trigger);
+        expect(await boxes(FOOTER), `${where}, refused`).toEqual(resting.footer);
+        await context.close();
+      }
+    }, 90_000);
+  }
+
   it("keeps a dialog's title in place while it fills in", async () => {
     const page = await open("/t/thr_a");
     await page.getByRole("button", { name: "Thread actions" }).click();

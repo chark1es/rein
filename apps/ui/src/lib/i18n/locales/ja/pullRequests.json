@@ -595,6 +595,8 @@
     "toolsFailed": "ここで変更できる内容を読み込めませんでした。",
     "draft": "下書き（未送信）",
     "addToReview": "レビューに追加",
+    "notStored": "このデバイスのストレージがいっぱいか、使えないため、コメントは追加されていません。もう一度試すか、rein を閉じるか再読み込みするまで保持できます。",
+    "keepForNow": "再読み込みまで保持",
     "commentOnLine": "{{line}} 行目にコメント",
     "review": "レビューする",
     "reviewCount_other": "コメント {{count, number}} 件でレビューする",

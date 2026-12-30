@@ -120,6 +120,9 @@ otherwise load it lazily (see below).
   time, and a resumed connection reads nothing. In a pull request's Files tab each file is memoised, parses its
   patch only while unfolded and mounts 2,000 lines at a time. The page reads threads through a selector
   (`features/forge/prThreads.ts`), so an agent working elsewhere does not redraw it.
+- **A pull request's comments, commits and files are always laid out (ADR-319).** They have no
+  `content-visibility`: nobody knows their height before they are drawn, so a jump to a file and scrolling
+  back up would pass guessed heights and move. A thread row has it because its height is known.
 - **Saving costs what changed.** The saved list is sized from each summary's remembered size, so a
   save encodes only the summaries that changed and never the whole list. A thread whose turn is
   still running is saved when the turn ends, or when the app is put away, a computer switched or the

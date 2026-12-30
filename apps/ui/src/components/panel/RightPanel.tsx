@@ -29,13 +29,12 @@ import {
   openPreview,
   type PanelTab,
   setPanelTab,
-  togglePanel,
   togglePanelMaximized,
   useApp,
 } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { ChangesSection } from "./ChangesSection";
-import { usePanelFocusReturn } from "./panelFocus";
+import { pressPanelToggle, usePanelFocusReturn } from "./panelFocus";
 import { usePanelChanges } from "./usePanelChanges";
 import { WorkspaceFiles } from "./WorkspaceFiles";
 
@@ -242,7 +241,7 @@ export function RightPanel({
               type="button"
               className="q-ibtn"
               aria-label={t("panel.close")}
-              onClick={togglePanel}
+              onClick={pressPanelToggle}
             >
               <XIcon className="q-icon" strokeWidth={1.5} aria-hidden />
             </button>

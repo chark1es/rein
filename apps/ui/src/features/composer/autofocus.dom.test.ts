@@ -2,7 +2,14 @@
 import { fireEvent } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { focusIfNowhere, focusOnOpen, giveFocusBack, PERSON_MS, typeInto } from "./autofocus";
+import {
+  focusAfterPress,
+  focusIfNowhere,
+  focusOnOpen,
+  giveFocusBack,
+  PERSON_MS,
+  typeInto,
+} from "./autofocus";
 
 let clock = 1_000_000;
 let frames: FrameRequestCallback[] = [];
@@ -45,7 +52,7 @@ beforeEach(() => {
   });
   pointer("fine");
   document.body.innerHTML = `
-    <nav><div role="option" tabindex="0" id="row"></div></nav>
+    <nav><div role="option" tabindex="0" id="row"></div><button id="side">Sort</button></nav>
     <main>
       <button id="tool"></button>
       <div class="terminal-surface"><div tabindex="0" id="shell"></div></div>
@@ -239,5 +246,122 @@ describe("an approval that arrives", () => {
     click("#row");
     open();
     expect(document.activeElement).not.toBe(box());
+  });
+});
+
+describe("the window that comes back", () => {
+  let waiting = false;
+  beforeEach(() => {
+    waiting = false;
+    undo.push(typeInto(box, () => waiting));
+  });
+
+  /** Alt+Tab away and back: the browser focuses the same element again. */
+  function away() {
+    const at = document.activeElement as HTMLElement;
+    fireEvent.keyDown(at, { key: "Alt", altKey: true });
+    fireEvent.blur(window);
+    clock += 30_000;
+    fireEvent.focus(window);
+    fireEvent.focusIn(at, { relatedTarget: null });
+  }
+
+  it("goes on in the message box from a sidebar button that was only clicked", () => {
+    click("#side");
+    away();
+    runFrames();
+    expect(document.activeElement).toBe(box());
+    expect(box().selectionStart).toBe("a draft".length);
+    // An approval that arrives gets it back, as after opening a thread.
+    giveFocusBack();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it.each(["#row", "#search", "#shell", "#allow"])("leaves %s alone", (selector) => {
+    click(selector);
+    away();
+    runFrames();
+    expect(document.activeElement).toBe(find(selector));
+  });
+
+  it("leaves a button reached with the keys", () => {
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    find("#side").focus();
+    away();
+    runFrames();
+    expect(document.activeElement).toBe(find("#side"));
+  });
+
+  it.each<[string, () => void]>([
+    ["an approval's card", () => find(".q-ask").setAttribute("data-approval-answerable", "ap")],
+    [
+      "a thread that waits",
+      () => {
+        waiting = true;
+      },
+    ],
+    [
+      "a dialog",
+      () => document.body.insertAdjacentHTML("beforeend", '<div role="dialog" data-open></div>'),
+    ],
+    [
+      "picked rows",
+      () => document.body.insertAdjacentHTML("beforeend", '<i class="q-row picked">'),
+    ],
+    ["selected text", () => window.getSelection()?.selectAllChildren(find("#side"))],
+    ["a touch device", () => pointer("coarse")],
+  ])("takes nothing over %s", (_name, arrange) => {
+    click("#side");
+    arrange();
+    away();
+    runFrames();
+    expect(document.activeElement).toBe(find("#side"));
+    window.getSelection()?.removeAllRanges();
+  });
+
+  it("lets the click that brought it back decide", () => {
+    click("#side");
+    away();
+    clock += 5;
+    click("#tool");
+    runFrames();
+    expect(document.activeElement).toBe(find("#tool"));
+  });
+});
+
+describe("a button that closed the panel", () => {
+  beforeEach(() => {
+    undo.push(typeInto(box));
+  });
+
+  it("gives the message box the focus it kept after a click, also in WebKit", () => {
+    click("#tool");
+    focusAfterPress(find("#tool"));
+    runFrames();
+    expect(document.activeElement).toBe(box());
+    // WebKit gives a clicked button no focus.
+    box().blur();
+    clock += 10;
+    fireEvent.pointerDown(find("#tool"));
+    fireEvent.click(find("#tool"));
+    focusAfterPress(find("#tool"));
+    runFrames();
+    expect(document.activeElement).toBe(box());
+  });
+
+  it("keeps it when it was pressed with the keys, or when the focus went elsewhere", () => {
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    find("#tool").focus();
+    fireEvent.keyDown(find("#tool"), { key: "Enter" });
+    fireEvent.click(find("#tool"));
+    focusAfterPress(find("#tool"));
+    runFrames();
+    expect(document.activeElement).toBe(find("#tool"));
+
+    click("#tool");
+    focusAfterPress(find("#tool"));
+    find("#shell").focus();
+    runFrames();
+    expect(document.activeElement).toBe(find("#shell"));
   });
 });

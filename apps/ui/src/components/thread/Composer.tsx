@@ -588,7 +588,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     if (waitsForAnswer.current) return;
     return focusOnOpen(() => ref.current);
   }, [summary.host, summary.thread_id]);
-  useEffect(() => typeInto(() => ref.current), []);
+  useEffect(
+    () =>
+      typeInto(
+        () => ref.current,
+        () => waitsForAnswer.current,
+      ),
+    [],
+  );
 
   // Another tab may edit this thread's draft. Adopt its text only while this
   // composer has no unsaved edit of its own: an active queue edit owns the box,

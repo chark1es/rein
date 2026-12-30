@@ -68,6 +68,8 @@ import {
   pinThread,
   renameThread,
   runBulkThreadAction,
+  sendMessage,
+  setThreadRuntimeMode,
   settleThread,
   snoozeThread,
   store,
@@ -370,6 +372,24 @@ describe("presses on one thread keep their order", () => {
       "rename_thread",
       "regenerate_thread_title",
     ]);
+  });
+
+  it("sends a permission mode ahead of the message pressed after it, and holds up neither", async () => {
+    seed([row("a", { runtime_mode: "full_access" })]);
+    const taken = setThreadRuntimeMode("a", "plan");
+    void sendMessage("a", "Go on");
+    await flush();
+    // Both are out before either is answered, in the order they were pressed.
+    expect(kinds()).toEqual(["set_thread_runtime_mode", "send_message"]);
+    expect(summaryOf("a")?.runtime_mode).toBe("full_access");
+    waiting().shift()?.refuse();
+    expect(await taken).toBe(false);
+    expect(lastToast()).toMatchObject({
+      variant: "error",
+      title: expect.stringMatching(/mode/i),
+    });
+    expect(kinds()).toEqual(["send_message"]);
+    await answerAll();
   });
 
   it("lets a Stop past, and keeps its mark when the action before it is answered", async () => {

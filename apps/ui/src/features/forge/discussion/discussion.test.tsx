@@ -31,7 +31,7 @@ vi.mock("../route/usePrRoute", async () => {
 import { forgetAccountDrafts } from "../commentDrafts";
 import { ForgeApi, parsePatch } from "../store";
 import { DiffLines } from "./DiffLines";
-import { reloadReviews, useDraftReview } from "./draftReview";
+import { REVIEWS_KEY, reloadReviews, useDraftReview } from "./draftReview";
 import {
   aboutLine,
   editDraft,
@@ -214,6 +214,19 @@ const press = async (name: string | RegExp) =>
   fireEvent.click(await screen.findByRole("button", { name }));
 const type = (name: string, value: string) =>
   fireEvent.change(screen.getByRole("textbox", { name }), { target: { value } });
+
+/** Storage that takes everything but the reviews, until it is restored. */
+const refuseReviews = () => {
+  const setItem = Storage.prototype.setItem;
+  return vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+    this: Storage,
+    key,
+    value,
+  ) {
+    if (key === REVIEWS_KEY) throw new DOMException("full", "QuotaExceededError");
+    setItem.call(this, key, value);
+  });
+};
 
 afterEach(() => {
   cleanup();
@@ -483,6 +496,60 @@ describe("the keyboard's place", () => {
     expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Title" }));
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Title" }), { key: "Escape" });
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit title" }));
+  });
+
+  it("keeps the editor open and says why when this device cannot store the comment", async () => {
+    serve();
+    render(<Page />);
+    const body = () =>
+      screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Comment on line 2" }).value;
+    const stored = () => window.localStorage.getItem(REVIEWS_KEY);
+    await press("Comment on line 2");
+    type("Comment on line 2", "Why?");
+    const refuse = refuseReviews();
+    await press("Add to review");
+    expect(screen.getByRole("alert").textContent).toMatch(/storage is full or blocked/);
+    expect(body()).toBe("Why?");
+    // It is not drawn as a comment of the review either.
+    expect(screen.queryByText("Draft, not submitted yet")).toBeNull();
+    // Kept for now is an own choice, and the browser asks before it is lost.
+    await press("Keep until reload");
+    expect(screen.queryByRole("textbox", { name: "Comment on line 2" })).toBeNull();
+    expect(screen.getAllByText("Draft, not submitted yet")).toHaveLength(1);
+    expect(stored()).toBeNull();
+    const leave = () => {
+      const event = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(leave()).toBe(true);
+    refuse.mockRestore();
+    // Asked again, it could be stored: nothing is left to ask about.
+    expect(leave()).toBe(false);
+    expect(stored()).toContain("Why?");
+  });
+
+  it("adds a refused comment once when it is tried again, and leaves a refused change out", async () => {
+    serve();
+    render(<Page />);
+    await press("Comment on line 2");
+    type("Comment on line 2", "Why?");
+    const first = refuseReviews();
+    await press("Add to review");
+    first.mockRestore();
+    await press("Add to review");
+    expect(screen.getAllByText("Draft, not submitted yet")).toHaveLength(1);
+
+    const drafted = screen.getByText("Draft, not submitted yet").parentElement as HTMLElement;
+    fireEvent.click(within(drafted).getByRole("button", { name: "Edit" }));
+    type("Comment", "Because");
+    const second = refuseReviews();
+    await press("Save");
+    expect(screen.getByRole("alert")).toBeTruthy();
+    await press("Cancel");
+    second.mockRestore();
+    expect(screen.getByText("Why?")).toBeTruthy();
+    expect(screen.queryByText("Because")).toBeNull();
   });
 
   it("goes back to the line when its comment is written", async () => {

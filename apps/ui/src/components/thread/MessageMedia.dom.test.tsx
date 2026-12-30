@@ -4,7 +4,13 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AttachmentId, BlobInfo } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
-import { closePreview, getState, navigate, takePendingIdePath } from "@/lib/store/appStore";
+import {
+  closePreview,
+  getState,
+  navigate,
+  setPanelTab,
+  takePendingIdePath,
+} from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
 
 const resolved = vi.hoisted(() => ({
@@ -198,6 +204,60 @@ describe("file references (ADR-128)", () => {
     fireEvent.click(container.querySelector(".md-file-ref") as HTMLElement);
     await screen.findByRole("heading", { name: "shot.png" });
     expect(screen.getByRole("dialog").textContent).toContain("shot.png");
+  });
+
+  describe("a slow image", () => {
+    /** The links of a message whose first image the daemon has not answered for. */
+    async function slow(rest: string) {
+      let answer = () => {};
+      resolved.answers.set(
+        "/tmp/slow.png",
+        new Promise((resolve) => {
+          answer = () => resolve({ state: "ready", blob: blob("b_slow", "slow.png") });
+        }),
+      );
+      const { container } = await show(`[slow](/tmp/slow.png) ${rest}`);
+      const [first, second] = container.querySelectorAll<HTMLElement>(".md-file-ref");
+      fireEvent.click(first as HTMLElement);
+      return {
+        second: second as HTMLElement,
+        arrive: () =>
+          act(async () => {
+            answer();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          }),
+      };
+    }
+    const viewer = (name: string) => screen.queryByRole("heading", { name });
+
+    it("still opens when nothing was opened since", async () => {
+      const { arrive } = await slow("");
+      await arrive();
+      expect(await screen.findByRole("heading", { name: "slow.png" })).toBeTruthy();
+    });
+
+    it("does not replace an image asked for later", async () => {
+      resolved.answers.set("/tmp/b.png", { state: "ready", blob: blob("b_b", "b.png") });
+      const { second, arrive } = await slow("[b](/tmp/b.png)");
+      fireEvent.click(second);
+      await screen.findByRole("heading", { name: "b.png" });
+      await arrive();
+      expect(viewer("slow.png")).toBeNull();
+      expect(viewer("b.png")).toBeTruthy();
+    });
+
+    it("does not cover a page or a panel opened later", async () => {
+      const page = await slow("[report](/work/repo/out/report.html)");
+      fireEvent.click(page.second);
+      await page.arrive();
+      expect(viewer("slow.png")).toBeNull();
+      cleanup();
+
+      const panel = await slow("");
+      act(() => setPanelTab("changes"));
+      await panel.arrive();
+      expect(viewer("slow.png")).toBeNull();
+    });
   });
 
   it("keeps web links as links", async () => {

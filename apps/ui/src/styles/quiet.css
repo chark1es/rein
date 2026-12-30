@@ -3008,6 +3008,12 @@ textarea.q-ask-q-in {
 .q-model:disabled {
   opacity: var(--disabled-opacity);
 }
+/* A mode asked for and not in force yet. It takes no room, and says so without
+   the busy mark's motion too. */
+.q-model[data-pending]:not(:focus-visible) {
+  outline: 1px dashed var(--fg-3);
+  outline-offset: -1px;
+}
 /* The composer's thread controls: one small trigger each, toolbar-tight. */
 .q-tctrls {
   display: flex;

@@ -94,6 +94,31 @@ describe("storedSetting", () => {
     setting.update((latest) => ({ ...latest, b: 2 }));
     expect(stored("test.refused")).toEqual({ a: 1, b: 2 });
   });
+
+  it("saves all or nothing: a refused change is not made", () => {
+    let refuse = false;
+    const setting = storedSetting<Record<string, number>>({
+      key: "test.saved",
+      read: () => (stored("test.saved") as Record<string, number> | null) ?? {},
+      write: (value) => {
+        if (refuse) throw new Error("quota");
+        window.localStorage.setItem("test.saved", JSON.stringify(value));
+      },
+      onChange: () => undefined,
+    });
+    expect(setting.save((latest) => ({ ...latest, a: 1 }))).toBe(true);
+    refuse = true;
+    expect(setting.save((latest) => ({ ...latest, b: 2 }))).toBe(false);
+    expect(setting.get()).toEqual({ a: 1 });
+    expect(setting.isStored()).toBe(true);
+    // What was taken for the session goes along with the next save that works.
+    setting.update((latest) => ({ ...latest, c: 3 }));
+    expect(setting.isStored()).toBe(false);
+    refuse = false;
+    expect(setting.save((latest) => ({ ...latest, b: 2 }))).toBe(true);
+    expect(stored("test.saved")).toEqual({ a: 1, b: 2, c: 3 });
+    expect(setting.isStored()).toBe(true);
+  });
 });
 
 describe("a full store", () => {
