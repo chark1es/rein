@@ -9079,6 +9079,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_forge_changes_leave_stop_free_and_recheck_accounts_before_dispatch() {
+        let (_data, mut state, thread_id) = replay_fixture().await;
+        let (server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;
+        state.forge = forge;
+        let (mut conn, mut rx) = replay_connection(&state, 8);
+        let (_, slow_link) = conn.reads.order(reads::Kind::LinkChange);
+        let (_, slow_change) = conn.reads.order(reads::Kind::ForgeChange);
+        let requests = [
+            ClientRequest::LinkPullRequest {
+                thread_id: thread_id.clone(),
+                account_id: None,
+                repo: repo.clone(),
+                number: 7,
+            },
+            ClientRequest::WatchPullRequest {
+                thread_id: thread_id.clone(),
+                repo: repo.clone(),
+                number: 7,
+            },
+            ClientRequest::LinkIssue {
+                thread_id: thread_id.clone(),
+                account_id: None,
+                scope: rein_protocol::IssueScope::Forge { repo: repo.clone() },
+                issue_id: "5".into(),
+            },
+            ClientRequest::ForgeRerunChecks {
+                account_id: None,
+                repo: repo.clone(),
+                number: 7,
+                expected_head: Some("abcd".into()),
+            },
+            ClientRequest::ForgeHandPrToAgent {
+                account_id: None,
+                repo,
+                number: 7,
+                thread_id: Some(thread_id.clone()),
+                target: None,
+                review_thread_id: None,
+            },
+        ];
+        let count = requests.len();
+        for (i, body) in requests.into_iter().enumerate() {
+            let text = serde_json::to_string(&ClientFrame { id: i as u64, body }).unwrap();
+            assert!(within("dispatch", conn.handle_text(&text)).await.is_none());
+        }
+        let stop = ClientFrame {
+            id: 10,
+            body: ClientRequest::Interrupt {
+                thread_id,
+                turn_id: None,
+            },
+        };
+        let text = serde_json::to_string(&stop).unwrap();
+        assert!(within("Stop", conn.handle_text(&text)).await.is_some());
+        assert!(rx.try_recv().is_err());
+        let before = server.received_requests().await.unwrap().len();
+        state.forge.remove_account("acct_pr").unwrap();
+        drop((slow_link, slow_change));
+        for _ in 0..count {
+            let Some(Outbound::Text(text)) = within("expired account", rx.recv()).await else {
+                panic!("expected refusal")
+            };
+            assert!(matches!(
+                serde_json::from_str::<ServerFrame>(&text).unwrap(),
+                ServerFrame::Response { result: Err(_), .. }
+            ));
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), before);
+    }
+
+    #[tokio::test]
     async fn linked_reads_recheck_accounts_before_publishing() {
         let (_data, mut state, thread_id) = replay_fixture().await;
         let (_server, _dir, forge, _repo) = crate::forge::tests::service_with_pr("abcd").await;

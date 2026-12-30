@@ -180,6 +180,9 @@ pub(super) enum Kind {
     CancelClone,
     Import,
     Forge,
+    ForgeChange,
+    LinkChange,
+    LinkList,
     Tools,
     History,
     Recovery,
@@ -224,6 +227,27 @@ impl<'a> Job<'a> {
                 ..
             } => (Kind::History, None),
             RetryDamagedThread { .. } => (Kind::Recovery, None),
+            ListThreadPullRequests { .. } | ListThreadIssues { .. } | ListPrThreads { .. } => {
+                (Kind::LinkList, None)
+            }
+            LinkPullRequest { .. }
+            | UnlinkPullRequest { .. }
+            | WatchPullRequest { .. }
+            | UnwatchPullRequest { .. }
+            | LinkIssue { .. }
+            | UnlinkIssue { .. } => (Kind::LinkChange, None),
+            ForgeHandPrToAgent { target, .. } => {
+                (Kind::ForgeChange, target.as_ref().map(|t| &t.host))
+            }
+            ForgeRerunChecks { .. }
+            | ForgeCreateIssue { .. }
+            | ForgeUpdateIssue { .. }
+            | LinearCreateIssue { .. }
+            | LinearCommentIssue { .. }
+            | JiraCreateIssue { .. }
+            | JiraUpdateIssue { .. }
+            | JiraTransitionIssue { .. }
+            | JiraCommentIssue { .. } => (Kind::ForgeChange, None),
             _ if handlers::forge::independent_read(body) => (Kind::Forge, None),
             _ => return None,
         };
@@ -335,6 +359,8 @@ pub(super) struct Work {
     active: Vec<Access>,
     pub(super) pages: Tail,
     projects: Tail,
+    links: Tail,
+    forge_changes: Tail,
     cancel_slots: Arc<Semaphore>,
     cancel_input: Arc<Semaphore>,
     slots: Arc<Semaphore>,
@@ -354,6 +380,8 @@ impl Default for Work {
             active: Vec::new(),
             pages: None,
             projects: None,
+            links: None,
+            forge_changes: None,
             cancel_slots: Arc::new(Semaphore::new(4)),
             cancel_input: Arc::new(Semaphore::new(64 * 1024)),
             slots: Arc::new(Semaphore::new(32)),
@@ -388,10 +416,13 @@ impl Work {
         ))
     }
 
-    fn order(&mut self, kind: Kind) -> (Tail, Option<oneshot::Sender<()>>) {
+    pub(super) fn order(&mut self, kind: Kind) -> (Tail, Option<oneshot::Sender<()>>) {
         match kind {
             Kind::History => append(&mut self.pages),
             Kind::Project => append(&mut self.projects),
+            // An unlink must follow the slow lookup that creates the link.
+            Kind::LinkList | Kind::LinkChange => append(&mut self.links),
+            Kind::ForgeChange => append(&mut self.forge_changes),
             _ => (None, None),
         }
     }
@@ -465,6 +496,8 @@ impl Work {
         self.generation.send_modify(|_| {});
         self.pages = None;
         self.projects = None;
+        self.links = None;
+        self.forge_changes = None;
     }
 }
 
@@ -521,6 +554,13 @@ impl Gate {
             | GenerateGitCommitMessage { thread_id, .. }
             | GeneratePullRequestText { thread_id, .. }
             | ForgeOpenPr { thread_id, .. }
+            | ForgeHandPrToAgent {
+                thread_id: Some(thread_id),
+                ..
+            }
+            | LinkPullRequest { thread_id, .. }
+            | WatchPullRequest { thread_id, .. }
+            | LinkIssue { thread_id, .. }
             | ListThreadPullRequests { thread_id }
             | ListThreadIssues { thread_id }
             | GetThread { thread_id, .. }
@@ -829,6 +869,9 @@ fn durable_write(body: &ClientRequest) -> bool {
             | ForgeMergePrStack { .. }
             | SkillsAddPackage { .. }
             | InstallAcpRegistryAgent { .. }
+    ) || matches!(
+        Job::of(body).map(|job| job.kind),
+        Some(Kind::LinkChange | Kind::ForgeChange)
     )
 }
 
@@ -1140,7 +1183,10 @@ impl Connection {
                         };
                         state.mcp.handle(request).await
                     }
-                    Kind::Forge => {
+                    Kind::LinkChange | Kind::ForgeChange => {
+                        handlers::forge::change(&state, &origin, viewer, current, body).await
+                    }
+                    Kind::Forge | Kind::LinkList => {
                         handlers::forge::read(&state, &gate.account, viewer, current, body).await
                     }
                     Kind::Recovery => {
@@ -1354,6 +1400,50 @@ fn a_recovery_retry_does_not_join_the_ordered_connection_queue() {
 }
 
 #[test]
+fn forge_changes_keep_their_host_check_and_grant_after_dispatch() {
+    let repo = rein_protocol::ForgeRepoRef {
+        forge: rein_protocol::ForgeKind::GitHub,
+        base_url: "https://github.com".into(),
+        owner: "parent".into(),
+        repo: "widget".into(),
+    };
+    let host = rein_protocol::HostId::new("another-host");
+    let handoff = ClientRequest::ForgeHandPrToAgent {
+        account_id: None,
+        repo: repo.clone(),
+        number: 7,
+        thread_id: None,
+        target: Some(rein_protocol::ForgeAgentTarget {
+            host: host.clone(),
+            harness: rein_protocol::HarnessKind::ClaudeCode,
+            model: "model".into(),
+            workspace_path: "/work".into(),
+        }),
+        review_thread_id: None,
+    };
+    assert_eq!(Job::of(&handoff).unwrap().host(), Some(&host));
+    assert!(durable_write(&handoff));
+    let mut work = Work::default();
+    let (_, slow) = work.order(Kind::LinkChange);
+    let unlink = ClientRequest::UnlinkPullRequest {
+        thread_id: rein_protocol::ThreadId::new("linked"),
+        repo,
+        number: 7,
+    };
+    assert!(durable_write(&unlink));
+    let mut prior = work.order(Job::of(&unlink).unwrap().kind).0.unwrap();
+    assert!(matches!(
+        prior.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(slow);
+    assert!(matches!(
+        prior.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
+}
+
+#[test]
 fn linked_lists_use_the_bounded_forge_readers() {
     let thread_id = rein_protocol::ThreadId::new("linked");
     for request in [
@@ -1364,7 +1454,7 @@ fn linked_lists_use_the_bounded_forge_readers() {
     ] {
         assert!(matches!(
             Job::of(&request).map(|job| job.kind),
-            Some(Kind::Forge)
+            Some(Kind::LinkList)
         ));
         assert!(!durable_write(&request));
     }

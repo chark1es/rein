@@ -22552,9 +22552,12 @@ Each page carries the cursor for continuing where it left off.
 
 Queued work checks the device's permission, engine and thread again after
 waiting and before replying. An account-backed read verifies its account
-generation when publishing. Disconnect and engine replacement cancel
-outstanding reads and writes still waiting for earlier saves. Once a write
-passes its dispatch check, losing the session cannot interrupt it halfway.
+generation when publishing. Link changes and listings keep their arrival
+order on a separate queue. Reruns, issue edits and handoffs use the same
+connection budgets and leave Stop and typing free. Disconnect and engine
+replacement cancel outstanding reads and writes waiting for dispatch.
+The socket reader signals closure before the ordered lane drains. Once a
+write passes its dispatch check, losing the session cannot interrupt it halfway.
 A stack merge can finish retargeting its dependents. Device, scope and
 account checks still apply at each step. A save already writing finishes
 in order and is audited. Only the original session and engine can receive

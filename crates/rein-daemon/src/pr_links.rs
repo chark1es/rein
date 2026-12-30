@@ -1327,6 +1327,12 @@ impl PrLinkService {
         Ok(self.journal.save_pr_watches(&rows, removed).await?)
     }
 
+    // A lookup or lock acquisition may have outlived the device or account
+    // grant. Check before starting a change, never halfway through saving it.
+    fn check_change() -> Result<(), PrLinkError> {
+        crate::server::check_effect().map_err(|error| PrLinkError::Forge(error.message))
+    }
+
     /// Links a PR after reading it once, so the caller gets its current state.
     pub async fn link(
         &self,
@@ -1365,6 +1371,7 @@ impl PrLinkService {
             .find(|row| row.repo == *repo && row.number == number)
             .and_then(|row| row.outcome);
         let order = self.link_order.lock().await;
+        Self::check_change()?;
         self.journal.upsert_pr_link(&record).await?;
         self.retire_other_accounts(&record).await?;
         // The read just made is the truth about how the PR ended: a PR linked
@@ -1993,6 +2000,7 @@ impl PrLinkService {
             ));
         }
         let key = PrKey::from_record(&record);
+        Self::check_change()?;
         let pending = self.source.recent_pending(&record.account_id, repo, number);
         let (generation, known) = {
             let mut watches = self.lock_watches();
@@ -2185,6 +2193,7 @@ impl PrLinkService {
         repo: &ForgeRepoRef,
         number: u32,
     ) -> Result<(), PrLinkError> {
+        Self::check_change()?;
         self.unwatch_unpersisted(thread_id, repo, number);
         self.save_after_removal(Some((thread_id, Some((repo, number)))))
             .await
