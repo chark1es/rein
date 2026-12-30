@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { pasteAttachesFiles } from "./paste";
+import { imagesBesideText, pasteAttachesFiles } from "./paste";
 
 const png = (name = "image.png") => new File(["x"], name, { type: "image/png" });
 
@@ -59,5 +59,28 @@ describe("pasteAttachesFiles", () => {
 
   it("has nothing to attach without files", () => {
     expect(pasteAttachesFiles({ files: [], text: "", html: "" })).toBe(false);
+  });
+});
+
+describe("imagesBesideText", () => {
+  const chat = '<p>Look at this</p><img src="https://chat.example/a.png">';
+
+  it("takes the picture of a copied chat message, once", () => {
+    const [first, second] = [png("a.png"), png("b.png")];
+    expect(imagesBesideText({ files: [first, second], html: chat })).toEqual([first]);
+  });
+
+  it("leaves out an Office copy's drawing of its own words", () => {
+    expect(
+      imagesBesideText({ files: [png()], html: "<table><tr><td>1</td></tr></table>" }),
+    ).toEqual([]);
+    expect(
+      imagesBesideText({ files: [png()], html: '<p>Look</p><img src="file:///C:/clip.png">' }),
+    ).toEqual([]);
+    expect(imagesBesideText({ files: [png()], html: "" })).toEqual([]);
+  });
+
+  it("has none when nothing but its address was copied", () => {
+    expect(imagesBesideText({ files: [], html: chat })).toEqual([]);
   });
 });
