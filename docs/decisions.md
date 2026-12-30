@@ -22788,8 +22788,11 @@ replacement beside its destination, flush the file with its mode, rename and flu
 directory. This applies in both directions. Shutdown can interrupt rollback between files.
 The next attempt skips completed paths and rechecks the others before writing.
 Live rollback after an apply or commit failure visits only paths actually
-replaced or removed. Remove skipped paths from the durable journal before
-continuing, so a restart leaves those files alone too. Verify the staged mode
+replaced or removed. Record plans separately from applied changes. Flush
+staging names before starting the renames. Replacing a path consumes its
+stage and deleting one moves it to its stage. A skipped path does neither,
+even if its content exactly matches the checkpoint. Record the outcome
+before removing the stages, including during recovery. Verify the staged mode
 where the drive supports it. Probe the nearest existing destination folder
 once per device, since a linked worktree can be on a different drive from
 its repository. If the probe finds synthetic modes, record that the mode

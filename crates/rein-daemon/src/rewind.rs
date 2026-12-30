@@ -490,6 +490,13 @@ struct RestoreRecordEntry {
     #[serde(default)]
     stage: Option<uuid::Uuid>,
     backup: BackupRecord,
+    /// A plan alone must never authorise rollback, even on a downgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    planned: Option<BackupRecord>,
+    /// The staging name is durable. A replacement consumes it and a
+    /// removal moves the old file into it, in one rename in either case.
+    #[serde(default)]
+    staged: bool,
     /// A legacy journal proves only the original state. Never overwrite
     /// something else on the assumption that this restore wrote it.
     #[serde(default)]
@@ -732,55 +739,60 @@ pub(crate) fn apply_restore(prepared: &PreparedRestore) -> Result<FileRestore, S
         ..FileRestore::default()
     };
     let mut written = Vec::new();
-    let mut record = std::borrow::Cow::Borrowed(&prepared.record);
-    for (index, op) in prepared.ops.iter().enumerate() {
-        let mut changed = false;
-        let applied = if op.already_matches(prepared.record.entries[index].mode_unknown) {
-            Ok(())
-        } else {
-            apply_op(prepared, index, &mut changed)
-        };
-        // An editor may have made the intended change since preparation,
-        // even while we staged the replacement. Exclude that path durably
-        // before continuing, or startup could undo the editor's work.
-        let applied = applied.and_then(|()| {
-            if !changed {
-                record
-                    .to_mut()
-                    .entries
-                    .retain(|entry| entry.path != op.path);
-                persist_record(&prepared.record_path, &record)?;
+    let mut plan = prepared.record.plan();
+    let apply = (|| {
+        stage_restore(prepared, &mut plan)?;
+        for (index, op) in prepared.ops.iter().enumerate() {
+            if !plan.entries[index].staged {
+                continue;
             }
-            Ok(())
-        });
-        // A failed folder sync can follow a successful replacement.
-        if changed {
-            written.push(index);
-        }
-        if let Err(error) = applied {
-            let rollback_error = rollback(prepared, &written).err();
-            return match rollback_error {
-                // The record is this restore's only way back; keep it until
-                // the rollback itself is on disk, so the next startup can
-                // finish the job.
-                Some(rollback_error) => Err(format!(
-                    "could not restore {}: {error}; putting back the files changed before it also failed: {rollback_error}, so the restore record is kept for the next startup",
-                    op.path
-                )),
-                None => {
-                    remove_record(&prepared.record_path);
-                    Err(format!("could not restore {}: {error}", op.path))
+            let mut changed = false;
+            let applied = apply_op(prepared, index, &mut changed);
+            // A failed folder sync can follow a successful replacement.
+            if changed {
+                written.push(index);
+                match op.change {
+                    RestoreChange::Remove => result.deleted += 1,
+                    RestoreChange::File { .. } | RestoreChange::Symlink { .. } => result.files += 1,
                 }
-            };
+            }
+            applied.map_err(|error| format!("could not restore {}: {error}", op.path))?;
         }
-        if !changed {
-            continue;
+        // Retire the rename evidence only after recording exactly which
+        // targets changed. Leave skipped stages named for crash cleanup.
+        let mut finished = plan.clone();
+        for entry in &mut finished.entries {
+            entry.staged = false;
         }
-        match op.change {
-            RestoreChange::Remove => result.deleted += 1,
-            RestoreChange::File { .. } | RestoreChange::Symlink { .. } => result.files += 1,
+        for &index in &written {
+            let entry = &mut finished.entries[index];
+            entry.applied = entry.planned.take();
+        }
+        persist_record(&prepared.record_path, &finished)
+    })();
+    if let Err(error) = &apply {
+        if let Err(rollback_error) = rollback(prepared, &written) {
+            // Keep the rename evidence for startup too.
+            return Err(format!(
+                "{error}; putting back the changed files also failed: {rollback_error}, so the restore record is kept for the next startup"
+            ));
+        }
+        // If retiring the journal fails, keep all remaining stages.
+        remove_file_durable(&prepared.record_path)
+            .map_err(|retire| format!("{error}; {retire}"))?;
+    }
+    for (index, entry) in plan.entries.iter().enumerate() {
+        // Only an applied removal or an unapplied replacement left a
+        // file here. Never clean a name that we did not create.
+        if entry.staged
+            && written.binary_search(&index).is_ok()
+                == matches!(entry.planned, Some(BackupRecord::Absent))
+            && let Err(error) = clean_stages(&prepared.record, &prepared.record.entries[index])
+        {
+            tracing::warn!(%error, "could not clean a restore stage");
         }
     }
+    apply?;
     prepared
         .changed
         .set(written)
@@ -819,41 +831,103 @@ impl RestoreOp {
     }
 }
 
-/// Applies one path, writing through nothing.
+impl RestoreRecord {
+    fn plan(&self) -> Self {
+        let mut plan = self.clone();
+        for entry in &mut plan.entries {
+            entry.planned = entry.applied.take();
+        }
+        plan
+    }
+}
+
+fn apply_stage(target: &Path, entry: &RestoreRecordEntry) -> Result<PathBuf, String> {
+    let id = entry
+        .stage
+        .ok_or_else(|| format!("missing staging name for {}", entry.path))?;
+    let staged = stage_path(target, id, false);
+    if staged == target {
+        return Err("invalid staging name in restore journal".into());
+    }
+    Ok(staged)
+}
+
+fn stage_exists(path: &Path) -> Result<bool, String> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("could not inspect {}: {error}", path.display())),
+    }
+}
+
+/// Flush all staging names before publishing a plan that can be applied.
+/// No target changes in this phase. A crash here needs only stage cleanup.
+fn stage_restore(prepared: &PreparedRestore, plan: &mut RestoreRecord) -> Result<(), String> {
+    for (index, op) in prepared.ops.iter().enumerate() {
+        let entry = &prepared.record.entries[index];
+        preflight_recorded_target(&prepared.root, &op.absolute, &op.path)?;
+        if op.already_matches(entry.mode_unknown) {
+            continue;
+        }
+        let replacement = match &op.change {
+            RestoreChange::File { bytes, .. } => {
+                let Some(BackupRecord::File {
+                    mode: Some(mode), ..
+                }) = &entry.applied
+                else {
+                    return Err(format!("missing recorded mode for {}", op.path));
+                };
+                Some(Replacement::File(
+                    bytes,
+                    (!entry.mode_unknown).then_some(*mode),
+                ))
+            }
+            RestoreChange::Symlink { target } => Some(Replacement::Link(target)),
+            RestoreChange::Remove => None,
+        };
+        let stage = apply_stage(&op.absolute, entry)?;
+        if let Some(replacement) = replacement {
+            create_dir_all_durable(op.absolute.parent().unwrap())?;
+            write_stage(&op.absolute, &stage, replacement)?;
+            plan.entries[index].staged = true;
+            sync_dir(op.absolute.parent().unwrap())?;
+        } else if stage_exists(&stage)? {
+            return Err(format!("staging name for {} is occupied", op.path));
+        } else {
+            plan.entries[index].staged = true;
+        }
+    }
+    persist_record(&prepared.record_path, plan)
+}
+
+/// A skip leaves the staging name exactly as recorded. Recovery can tell
+/// that even an exact checkpoint match was made by someone else.
 fn apply_op(prepared: &PreparedRestore, index: usize, changed: &mut bool) -> Result<(), String> {
     let op = &prepared.ops[index];
     let entry = &prepared.record.entries[index];
-    let original =
-        || rollback_path(&prepared.root, op.absolute.clone(), entry).map(|state| state.is_none());
     preflight_recorded_target(&prepared.root, &op.absolute, &op.path)?;
-    let replacement = match &op.change {
-        RestoreChange::File { bytes, .. } => {
-            // Exactly the bits recorded in the journal, including a private
-            // file's original mode. Never write through a link at the leaf.
-            let Some(BackupRecord::File {
-                mode: Some(mode), ..
-            }) = &entry.applied
-            else {
-                return Err(format!("missing recorded mode for {}", op.path));
-            };
-            Replacement::File(bytes, (!entry.mode_unknown).then_some(*mode))
+    let stage = apply_stage(&op.absolute, entry)?;
+    let remove = matches!(op.change, RestoreChange::Remove);
+    if remove {
+        if stage_exists(&stage)? {
+            return Err(format!("staging name for {} is occupied", op.path));
         }
-        RestoreChange::Symlink { target } => Replacement::Link(target),
-        RestoreChange::Remove => {
-            if original()? {
-                remove_and_sync(&op.absolute, changed)?;
-            }
-            return Ok(());
-        }
+    } else if rollback_path(&prepared.root, stage.clone(), entry)?.is_none() {
+        return Err(format!("staged contents changed for {}", op.path));
+    }
+    if op.already_matches(entry.mode_unknown)
+        || rollback_path(&prepared.root, op.absolute.clone(), entry)?.is_some()
+    {
+        return Ok(());
+    }
+    let (from, to) = if remove {
+        (&op.absolute, &stage)
+    } else {
+        (&stage, &op.absolute)
     };
-    replace(
-        &op.absolute,
-        entry.stage,
-        false,
-        replacement,
-        original,
-        changed,
-    )
+    fs::rename(from, to).map_err(|error| error.to_string())?;
+    *changed = true;
+    sync_dir(op.absolute.parent().unwrap())
 }
 
 /// Removes the restore journal after the cut committed.
@@ -1055,14 +1129,43 @@ pub(crate) fn recover_while_open(
             ));
         }
         let mut record = std::borrow::Cow::Borrowed(&pending.record);
-        for (index, entry) in pending.record.entries.iter().enumerate() {
+        if record.entries.iter().any(|entry| entry.staged) {
+            // Resolve the interrupted renames before removing any evidence.
+            // Another crash during cleanup then needs no new inference.
+            for entry in &mut record.to_mut().entries {
+                check()?;
+                if !entry.staged {
+                    continue;
+                }
+                let target = pending
+                    .record
+                    .base()
+                    .join(normalize_relative(&entry.path).map_err(|error| error.to_string())?);
+                preflight_recorded_target(pending.workspace(), &target, &entry.path)?;
+                let stage = apply_stage(&target, entry)?;
+                let remove = matches!(entry.planned, Some(BackupRecord::Absent));
+                if stage_exists(&stage)? == remove {
+                    if remove && rollback_path(pending.record.base(), stage, entry)?.is_some() {
+                        return Err(format!("unexpected removal stage for {}", entry.path));
+                    }
+                    entry.applied = entry.planned.take();
+                }
+                entry.staged = false;
+            }
+            persist_record(&pending.path, &record)?;
+        }
+        let mut new_names = Vec::new();
+        for (index, entry) in record.entries.iter().enumerate() {
             check()?;
-            if clean_stages(&pending.record, entry)? {
-                record.to_mut().entries[index].stage = Some(uuid::Uuid::now_v7());
+            if clean_stages(&record, entry)? {
+                new_names.push(index);
             }
         }
         // A second crash must still leave the next staging name on disk.
-        if matches!(record, std::borrow::Cow::Owned(_)) {
+        if !new_names.is_empty() {
+            for index in new_names {
+                record.to_mut().entries[index].stage = Some(uuid::Uuid::now_v7());
+            }
             check()?;
             persist_record(&pending.path, &record)?;
         }
@@ -1138,6 +1241,8 @@ fn write_record(
             path: ops[index].path.clone(),
             mode_unknown: ops[index].mode_unknown,
             stage: Some(uuid::Uuid::now_v7()),
+            planned: None,
+            staged: false,
             applied: Some(applied),
             backup,
         });
@@ -1153,7 +1258,7 @@ fn write_record(
         root: root.display().to_string(),
         entries,
     };
-    persist_record(path, &record)?;
+    persist_record(path, &record.plan())?;
     Ok(record)
 }
 
@@ -1171,6 +1276,9 @@ fn persist_record(path: &Path, record: &RestoreRecord) -> Result<(), String> {
 /// An interrupted write can leave a mixture of original and applied files.
 /// Only these two states are safe to see again on a later startup.
 fn rollback_target(base: &Path, entry: &RestoreRecordEntry) -> Result<Option<PathBuf>, String> {
+    if entry.planned.is_some() {
+        return Ok(None);
+    }
     let relative = normalize_relative(&entry.path)
         .map_err(|error| format!("{} cannot be put back: {error}", entry.path))?;
     rollback_path(base, base.join(relative), entry)
@@ -1514,6 +1622,15 @@ fn stage_path(path: &Path, id: uuid::Uuid, rollback: bool) -> PathBuf {
 /// sibling with the recorded contents or symlink target can be ours.
 /// Return true if a rollback needs a new name.
 fn clean_stages(record: &RestoreRecord, entry: &RestoreRecordEntry) -> Result<bool, String> {
+    let skipped_removal = matches!(entry.planned, Some(BackupRecord::Absent));
+    let mut plan;
+    let entry = if entry.planned.is_some() {
+        plan = entry.clone();
+        plan.applied = plan.planned.take();
+        &plan
+    } else {
+        entry
+    };
     let Some(id) = entry.stage else {
         return Ok(entry.applied.is_some());
     };
@@ -1523,6 +1640,9 @@ fn clean_stages(record: &RestoreRecord, entry: &RestoreRecordEntry) -> Result<bo
     // Check the shared parents using the destination. An unrelated
     // directory occupying a staging name is just another collision.
     preflight_recorded_target(Path::new(&record.workspace), &target, &entry.path)?;
+    if skipped_removal {
+        return Ok(false);
+    }
     for rollback in [false, true] {
         let staged = stage_path(&target, id, rollback);
         if staged == target {
@@ -1537,7 +1657,7 @@ fn clean_stages(record: &RestoreRecord, entry: &RestoreRecordEntry) -> Result<bo
         // A person's change to the staged file is never cleanup authority.
         if matches!(
             (
-                rollback,
+                rollback || matches!(entry.applied, Some(BackupRecord::Absent)),
                 rollback_path(record.base(), staged.clone(), entry)
             ),
             (true, Ok(None)) | (false, Ok(Some(_)))
@@ -1568,11 +1688,31 @@ fn replace(
         .ok_or_else(|| format!("{} has no parent folder", path.display()))?;
     create_dir_all_durable(parent)?;
     let staged = stage_path(path, stage.unwrap_or_else(uuid::Uuid::now_v7), rollback);
+    write_stage(path, &staged, replacement)?;
+    match still_needed().and_then(|needed| {
+        if needed {
+            fs::rename(&staged, path)
+                .map_err(|e| format!("could not replace {}: {e}", path.display()))?;
+        }
+        Ok(needed)
+    }) {
+        Ok(true) => {
+            *changed = true;
+            sync_dir(parent)
+        }
+        result => {
+            let _ = fs::remove_file(&staged);
+            result.map(|_| ())
+        }
+    }
+}
+
+fn write_stage(path: &Path, staged: &Path, replacement: Replacement<'_>) -> Result<(), String> {
     // Only clean up an entry we created. A collision must never remove
     // somebody else's file, or allow us to write through their link.
     let ready = match replacement {
         Replacement::Link(target) => {
-            make_symlink(target, &staged)?;
+            make_symlink(target, staged)?;
             Ok(())
         }
         Replacement::File(bytes, mode) => {
@@ -1584,7 +1724,7 @@ fn replace(
                 options.mode(0o600);
             }
             let mut file = options
-                .open(&staged)
+                .open(staged)
                 .map_err(|e| format!("could not stage {}: {e}", path.display()))?;
             (|| {
                 #[cfg(test)]
@@ -1611,26 +1751,14 @@ fn replace(
                 }
                 #[cfg(not(unix))]
                 let _ = mode;
-                sync_file(&mut file, &staged)
+                sync_file(&mut file, staged)
             })()
         }
     };
-    match ready.and_then(|()| still_needed()).and_then(|needed| {
-        if needed {
-            fs::rename(&staged, path)
-                .map_err(|e| format!("could not replace {}: {e}", path.display()))?;
-        }
-        Ok(needed)
-    }) {
-        Ok(true) => {
-            *changed = true;
-            sync_dir(parent)
-        }
-        result => {
-            let _ = fs::remove_file(&staged);
-            result.map(|_| ())
-        }
+    if ready.is_err() {
+        let _ = fs::remove_file(staged);
     }
+    ready
 }
 
 /// Creates a folder chain one level at a time, flushing each new folder in its
@@ -2808,6 +2936,39 @@ mod tests {
     }
 
     #[test]
+    fn a_crash_before_recording_skips_undoes_only_completed_renames() {
+        for staged in [false, true] {
+            let fixture = Fixture::new(&[("a", "before a"), ("b", "before b")]);
+            fixture.checkpoint("turn_1");
+            write(&fixture.repo, "a", "after a");
+            write(&fixture.repo, "b", "after b");
+            write(&fixture.repo, "c", "after c");
+            write(&fixture.repo, "d", "after d");
+            let prepared = fixture.prepare(&["turn_1"]).unwrap();
+            assert_eq!(prepared.ops.len(), 4);
+            if staged {
+                stage_restore(&prepared, &mut prepared.record.plan()).unwrap();
+            }
+            // The editor, rather than the rewind, replaced a and removed c.
+            write(&fixture.repo, "a", "before a");
+            fs::remove_file(fixture.repo.join("c")).unwrap();
+            if staged {
+                for index in 0..4 {
+                    let mut changed = false;
+                    apply_op(&prepared, index, &mut changed).unwrap();
+                    assert_eq!(changed, index == 1 || index == 3);
+                }
+            }
+            let pending = read_pending_restore(&fixture.store, prepared.restore_id()).unwrap();
+            recover_restore(&fixture.store, &pending, false).unwrap();
+            assert_eq!(read(&fixture.repo, "a"), "before a");
+            assert_eq!(read(&fixture.repo, "b"), "after b");
+            assert!(!fixture.repo.join("c").exists());
+            assert_eq!(read(&fixture.repo, "d"), "after d");
+        }
+    }
+
+    #[test]
     fn startup_rollback_leaves_a_match_skipped_after_preparation_alone() {
         let fixture = Fixture::new(&[("a", "before a"), ("b", "before b")]);
         fixture.checkpoint("turn_1");
@@ -2935,6 +3096,7 @@ mod tests {
         // Crash after the first path: every applied path is put back.
         let prepared = fixture.prepare(&["turn_1"]).expect("prepare");
         let id = prepared.restore_id().to_owned();
+        stage_restore(&prepared, &mut prepared.record.plan()).unwrap();
         apply_op(&prepared, 0, &mut false).expect("apply the first path");
         assert_eq!(read(&fixture.repo, "a.txt"), "before a");
         let pending = read_pending_restore(&fixture.store, &id).expect("read");
@@ -4017,6 +4179,7 @@ mod tests {
         let fixture = link_rollback_fixture();
         let prepared = fixture.prepare(&["turn_1"]).expect("prepare");
         let restore_id = prepared.restore_id().to_owned();
+        stage_restore(&prepared, &mut prepared.record.plan()).unwrap();
         apply_op(&prepared, 0, &mut false).expect("restore the link first");
 
         let pending = read_pending_restore(&fixture.store, &restore_id).expect("read");
