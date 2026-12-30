@@ -23452,6 +23452,14 @@ connection or the press it came from, never from what is selected now. Every lat
 its own transaction.** What was read before a wait only says what to look for: the transaction that writes or
 deletes reads it again and decides.
 
+- **A request belongs to the computer that was reached when it was made.** At a plain address another one can answer
+  after a drop. `ReinClient.request` compares the two right before every copy is written, the first as well, for
+  every request but the hello, the subscribe and the list asked for along with them. One that may have gone has an
+  unknown outcome, any other was not sent. What another computer is, one rule says (`reached.ts`): another
+  rein-connect machine or another journal, and without journals another host id. A restart, an update, a sign-in and
+  another host name change nothing. A copied disk names the same journal. Where it says that it does not go on from
+  what this device read, nothing with an id is sent to it again, as the ids are in the history it lacks. Work of more
+  than one request passes the computer it began with to each (`client.computer`).
 - **A connection says which computer it is.** Its threads, images and unsaved edits are saved under the journal its
   hello named and the owner of that computer (ADR-323). Two computers restored from one disk name the same journal.
   They share nothing, and removing one leaves the other's. What a released version saved, by the journal alone, goes
@@ -24025,7 +24033,11 @@ message with the words a search found, waited for whole lists, and could file an
 ### Decision
 
 **A field goes only to a daemon whose hello, on this very connection, offers it.** Everything else stays as it is with
-an older one. An answer is compared beside its effect, and a conflict is never repeated by itself.
+an older one. A request can wait through a reconnect, so what the caller saw of the hello is not enough. The fields a
+request depends on are in one table with the hello flag that says they are read (`guards.ts`), and `ReinClient.request`
+asks it right before it writes. Without the flag the request is refused, and the next press takes the way for an older
+daemon. Project settings take it at once: they read, merge and write again. An id that only makes a second copy safe
+holds back that copy, not the first. A test makes every new optional field choose. An answer is compared beside its effect, and a conflict is never repeated by itself.
 
 #### Threads, queue and reconnecting
 
@@ -24035,8 +24047,8 @@ an older one. An answer is compared beside its effect, and a conflict is never r
 - **A queue action names the revision of the row that was pressed.** On a conflict the queue is read again. Only when
   that row has another revision is it called changed. An edit keeps its words and notes the revision that is
   on screen by then, so the next Save replaces what the person could see. The revision is kept with an unsaved
-  edit on this device. After a save that was overtaken by more typing, the edit goes on from the row that
-  holds exactly what was saved.
+  edit on this device. After a save that was overtaken by more typing, the edit goes on from what was
+  saved, the text and the revision together: typing the old words again is a change by then.
 - **A waiting message is one's own by `client_message_id` alone.** Words decide only with a daemon that names none.
   A reply whose answer was lost is settled by its queue row, as it is by its transcript row.
 - **A side question has one id until the daemon answers it,** by computer, thread and words, together with the turn it
@@ -24058,18 +24070,19 @@ an older one. An answer is compared beside its effect, and a conflict is never r
   number falls, the thread list is read, since no event brings a repaired conversation. A list asked for
   before a count does not undo it.
 - **An answer to a question from before a restart notes what it carries before it goes.** The thread can say that the
-  question is over ahead of the reply, and the words must not come back to the composer then. Once taken, the card
-  cannot be pressed again.
+  question is over ahead of the reply, and the words must not come back to the composer then. A try that is refused
+  leaves the note of the one before it. Once taken, the card cannot be pressed again.
 
 #### Search, pickers and forms
 
 - **A search result is one message.** Find reads older pages until that item in that turn is there, and stands on the
   occurrence in the quote. Until then no match is current, and none is chosen instead of a message that is gone.
-  Another query, a step by hand, a rewind or another thread ends the jump. Where the message breaks the quoted words
+  Another query, a step by hand, a rewind or another thread ends the jump. A thread that was read again from a later
+  end after a gap does not: the old end is among the older pages. Where the message breaks the quoted words
   over lines, Find looks for the longest part it has whole.
 - **What a person chooses among stays where it is.** While a list still fills, the best match may come first. From the
   first move of the highlight or the pointer the files on screen keep their places and new ones join after them. Under a
-  highlighted thread, project or model nothing joins the files above it. We did not freeze the list from the start:
+  highlighted thread, project or model nothing joins the files above it. What joined is held too, once it is chosen from. We did not freeze the list from the start:
   the first part of a scan is any part, and the best match would often end last.
 - **Asking again slows down.** The pause doubles from 150 ms to 3 s, and ends with the scan, an error or the closing of
   the list. Questions are numbered, so an overtaken answer cannot start it again.
