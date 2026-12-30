@@ -1664,6 +1664,9 @@ The watch reads the forge through the service's read paths without asking the
 that show a PR; a watch has its own two-minute poll and leaves no entry behind
 when the watch or the link goes away.
 
+If rein cannot read saved watches at startup, it tries again at the next
+poll or when you change a watch. You can retry without restarting rein.
+
 A wake the daemon cannot deliver (it is shutting down, for example) keeps that
 watcher's previous snapshot, and the next poll recomputes the same events and
 tries again, also when the thread watched the PR again meanwhile. A snapshot is

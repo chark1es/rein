@@ -22258,8 +22258,8 @@ early, through one overlay for the whole list.
   time by which the join had been answered, on that computer's clock. A daemon that does not read `thread_ids`
   (no `hello.ungroup_members`) is not asked: the thread stays in the group, in sight. An ungroup names the group,
   so a thread that another device moved to another group meanwhile stays there. Taking one thread out goes the
-  same way: it names the group on screen at the press. An older daemon, which has no such request, is first asked
-  which group the thread is in; its row here may be late. A thread that left its group and came back goes by the
+  same way: it names the group on screen at the press. An older daemon can confirm the thread already left.
+  Otherwise the app asks for an update before removing it. A thread that left its group and came back goes by the
   later join.
 - **A change of a group is for the computers it had at the press.** They are asked one after the other, and one
   paired directly can be replaced by another under the same key before its turn, which may have the same group.
@@ -22421,7 +22421,9 @@ the loaded pages and the scroll position. Turning a phone started the page again
   where that one cannot be chosen any more, the dialog says so and waits for the person to pick another.
 - **A lost answer is not a refusal, on either page.** One rule tells them apart (`wasRefused` in `writeOnce.ts`):
   only an answer that turns the change down, or a request that never left, says that nothing changed. After anything
-  else the page says that it is not confirmed and reads again. A new issue says that it may already be filed, also when
+  else the page says that it is not confirmed and reads again. A conflict while filing can come from an older
+  daemon reading the issue back. Keep the warning unless the compared destination changed.
+  A new issue says that it may already be filed, also when
   the page or the app was left meanwhile. Its text is a form draft of the computer (ADR-260). Each send marks it with a
   name of its own, so an answer settles only its own mark, and only the words it was sent with. A hand-over that was not
   answered offers the agent's thread.
@@ -22612,14 +22614,19 @@ Each page carries the cursor for continuing where it left off.
 
 Queued work checks the device's permission, engine and thread again after
 waiting and before replying. An account-backed read verifies its account
-generation when publishing. Link changes keep their arrival order. Lists
-wait only for preceding changes, so one slow list never delays another.
-Forge, Linear and Jira changes have separate queues within the same
-connection budgets and leave Stop and typing free. Account setup and
-account listings follow that service's queue. A connection must still have
+generation when publishing. Link changes keep their arrival order. Link
+lists wait only for preceding link changes. Within a connection, edits to
+one issue, pull request or device flow keep their order. A stack change
+reserves each named layer. Changes to credentials and project mappings
+stay in order with writes using them. Independent changes share the
+connection's existing budget and leave Stop and typing free. Account and
+mapping lists return the current snapshot, so a caller that needs to see
+a change requests the list after its answer. A connection must still have
 permission to save credentials after validation. If a publication check
 withholds the result of a dispatched write, the client learns the outcome
-is uncertain. Disconnect and engine replacement cancel outstanding reads
+is uncertain. Publish a new forge account only after its metadata is saved.
+Account removal releases registry locks before deleting the credential on
+a blocking worker. Disconnect and engine replacement cancel outstanding reads
 and writes waiting for dispatch.
 The socket reader signals closure before the ordered lane drains. Once a
 write passes its dispatch check, losing the session cannot interrupt it halfway.
@@ -24117,8 +24124,9 @@ environment. Progress elsewhere leaves them queued. Check conflicts and
 required rebases independently against the latest known condition and
 the target branch named in a rebase instruction. A push
 leaves remarks in the queue. If the registry could not load, preserve
-guarded rows until the daemon can validate them and refuse new watches
-while earlier registrations remain unrestored. A person's edit
+guarded rows until the daemon can validate them. Retry on each scheduled
+poll and before changing a watch. A relink or settlement invalidates a
+load in progress. A person's edit
 removes the automatic guards.
 
 With Keep Awake enabled, a watched build counts as work for four minutes

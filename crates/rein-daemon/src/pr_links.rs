@@ -1145,13 +1145,26 @@ impl PrLinkService {
     /// the restart. Otherwise the first read becomes the new baseline instead
     /// of replaying changes that happened while rein was closed.
     pub async fn restore_watches(&self) {
-        let rows = match self.journal.pr_watches().await {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::warn!(%error, "could not read persisted PR watches");
-                return;
+        if self.load_watches().await.is_ok() {
+            self.prune_finished().await;
+            self.persist_watches().await;
+        }
+    }
+
+    // Retry on a poll or a watch request. Checking threads can wait on a
+    // record lock, so hold neither the persistence nor the link lock here.
+    async fn load_watches(&self) -> Result<(), PrLinkError> {
+        let revision = {
+            let watches = self.lock_watches();
+            if watches.loaded {
+                return Ok(());
             }
+            watches.load_revision
         };
+        let rows = self.journal.pr_watches().await.map_err(|error| {
+            tracing::warn!(%error, "could not read persisted PR watches");
+            PrLinkError::Journal("Could not read saved pull request watches. Try again.".into())
+        })?;
         let mut active = Vec::new();
         let mut quarantined = Vec::new();
         for row in rows {
@@ -1161,8 +1174,18 @@ impl PrLinkService {
                 active.push(row);
             }
         }
+        // A relink holds this through its database and registry changes.
+        let _order = self.persist.lock().await;
         {
             let mut watches = self.lock_watches();
+            if watches.loaded {
+                return Ok(());
+            }
+            if watches.load_revision != revision {
+                return Err(PrLinkError::Journal(
+                    "Pull request watches changed during recovery. Try again.".into(),
+                ));
+            }
             watches.loaded = true;
             watches.quarantined = quarantined;
             for row in active {
@@ -1210,10 +1233,7 @@ impl PrLinkService {
                 );
             }
         }
-        self.prune_finished().await;
-        // Keep the file in step with what was actually restored (an inactive
-        // thread's row is dropped here rather than polled forever).
-        self.persist_watches().await;
+        Ok(())
     }
 
     /// What each watcher was told so far, as a row that waits stores it.
@@ -1241,21 +1261,6 @@ impl PrLinkService {
         self.save_after_removal(None).await
     }
 
-    // Under persist. An empty store needs no restore. With existing
-    // watches, neither registration nor saving can proceed from scratch.
-    async fn require_loaded_watches(&self) -> Result<(), PrLinkError> {
-        if !self.lock_watches().loaded {
-            if !self.journal.pr_watches().await?.is_empty() {
-                return Err(PrLinkError::Journal(
-                    "The previous PR watches could not be restored. Restart rein before changing watches."
-                        .into(),
-                ));
-            }
-            self.lock_watches().loaded = true;
-        }
-        Ok(())
-    }
-
     async fn save_after_removal(
         &self,
         removed: Option<(&ThreadId, Option<(&ForgeRepoRef, u32)>)>,
@@ -1264,9 +1269,13 @@ impl PrLinkService {
         // persist that snapshotted before an unwatch could write after the
         // unwatch's own persist and bring the removed watch back on restart.
         let _order = self.persist.lock().await;
-        self.require_loaded_watches().await?;
         let rows: Vec<StoredPrWatch> = {
             let watches = self.lock_watches();
+            if !watches.loaded {
+                return Err(PrLinkError::Journal(
+                    "Pull request watches are still loading. Try again.".into(),
+                ));
+            }
             watches
                 .prs
                 .iter()
@@ -1434,6 +1443,7 @@ impl PrLinkService {
         let _persist = self.persist.lock().await;
         self.journal.upsert_pr_link(record).await?;
         let mut watches = self.lock_watches();
+        watches.load_revision += 1;
         let keep = |row: &StoredPrWatch| {
             row.thread_id != record.thread_id
                 || row.repo != record.repo
@@ -1463,6 +1473,7 @@ impl PrLinkService {
     ) -> Result<(), PrLinkError> {
         // A crash between these writes may leave a link, never a watch
         // with no link through which to stop it.
+        self.load_watches().await?;
         let order = self.link_order.lock().await;
         self.unwatch(thread_id, repo, number).await?;
         self.journal.remove_pr_link(thread_id, repo, number).await?;
@@ -1926,10 +1937,7 @@ impl PrLinkService {
         grant: Option<WatchGrant>,
         tells_agent: bool,
     ) -> Result<WatchStart, PrLinkError> {
-        if !self.lock_watches().loaded {
-            let _order = self.persist.lock().await;
-            self.require_loaded_watches().await?;
-        }
+        self.load_watches().await?;
         let outcome = self
             .watch_unpersisted(thread_id, repo, number, grant, tells_agent)
             .await;
@@ -2145,6 +2153,9 @@ impl PrLinkService {
 
     /// Stops every watch one thread holds (settling ends them, ADR-056).
     pub async fn unwatch_thread(&self, thread_id: &ThreadId) {
+        if self.load_watches().await.is_err() {
+            return;
+        }
         self.drop_thread_watches(thread_id);
         if let Err(error) = self.save_after_removal(Some((thread_id, None))).await {
             tracing::warn!(%error, "could not stop this thread's watches");
@@ -2155,6 +2166,7 @@ impl PrLinkService {
     /// was there. The caller persists.
     fn drop_thread_watches(&self, thread_id: &ThreadId) -> bool {
         let mut watches = self.lock_watches();
+        watches.load_revision += 1;
         let previous = watches.quarantined.len();
         watches
             .quarantined
@@ -2200,6 +2212,7 @@ impl PrLinkService {
         repo: &ForgeRepoRef,
         number: u32,
     ) -> Result<(), PrLinkError> {
+        self.load_watches().await?;
         Self::check_change()?;
         self.unwatch_unpersisted(thread_id, repo, number);
         self.save_after_removal(Some((thread_id, Some((repo, number)))))
@@ -2425,7 +2438,9 @@ impl PrLinkService {
     /// [`Self::poll_once`] at a given time, so a test need not wait for the
     /// events that depend on the clock.
     async fn poll_at(&self, now: DateTime<Utc>) {
-        self.poll(now, |_| true).await;
+        if self.load_watches().await.is_ok() {
+            self.poll(now, |_| true).await;
+        }
     }
 
     /// Whether a poll found the thread busy and kept its news back.
@@ -3330,6 +3345,8 @@ impl PrKey {
 struct WatchRegistry {
     limits: HashMap<String, (Instant, u32)>,
     loaded: bool,
+    /// A relink or settlement can retire saved rows during the initial read.
+    load_revision: u64,
     prs: HashMap<PrKey, WatchedPr>,
     quarantined: Vec<StoredPrWatch>,
     /// Dormant receipts for messages that outlive their watch. They
@@ -5772,33 +5789,32 @@ pub(crate) mod tests {
         let pool = first.journal.sql_pool().unwrap();
         let (later, _, sink) = service_with_journal(first.journal.clone());
         sink.add(&good);
+        let new = thread("new_after_failed_load");
+        sink.add(&new);
+        later.link_known(&new, "acct_1", &repo(), 7).await.unwrap();
         sqlx::query("ALTER TABLE daemon_pr_watches RENAME TO unavailable")
             .execute(pool)
             .await
             .unwrap();
         later.restore_watches().await;
+        assert!(matches!(
+            later.watch(&new, &repo(), 7).await,
+            Err(PrLinkError::Journal(message)) if message.contains("Try again")
+        ));
+        assert!(!later.is_watched(&new));
         sqlx::query("ALTER TABLE unavailable RENAME TO daemon_pr_watches")
             .execute(pool)
             .await
             .unwrap();
         assert!(later.save_watches().await.is_err());
-        let new = thread("new_after_failed_load");
-        sink.add(&new);
-        later.link_known(&new, "acct_1", &repo(), 7).await.unwrap();
-        assert!(matches!(
-            later.watch(&new, &repo(), 7).await,
-            Err(PrLinkError::Journal(message)) if message.contains("could not be restored")
-        ));
-        assert!(!later.is_watched(&new));
         sqlx::query("UPDATE daemon_pr_watches SET watched_at='invalid' WHERE thread_id=?")
             .bind(bad.as_str())
             .execute(pool)
             .await
             .unwrap();
-        later.restore_watches().await;
+        later.watch(&new, &repo(), 7).await.unwrap();
         assert!(later.is_watched(&good));
         assert!(!later.is_watched(&bad));
-        later.watch(&new, &repo(), 7).await.unwrap();
         assert!(later.is_watched(&new));
         later.save_watches().await.unwrap();
         assert_eq!(
@@ -5810,6 +5826,31 @@ pub(crate) mod tests {
             .unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_poll_retries_a_failed_watch_load_without_a_new_registration() {
+        let (first, _, sink) = service().await;
+        let id = thread("th_retry_load");
+        watched(&first, &sink, &id).await;
+        let (later, source, sink) = service_with_journal(first.journal.clone());
+        sink.add(&id);
+        let pool = first.journal.sql_pool().unwrap();
+        sqlx::query("ALTER TABLE daemon_pr_watches RENAME TO unavailable")
+            .execute(pool)
+            .await
+            .unwrap();
+        later.restore_watches().await;
+        assert!(!later.is_watched(&id));
+        sqlx::query("ALTER TABLE unavailable RENAME TO daemon_pr_watches")
+            .execute(pool)
+            .await
+            .unwrap();
+        later.poll_once().await;
+        assert!(later.is_watched(&id));
+        alice_commented(&source);
+        later.poll_once().await;
+        assert_eq!(sink.wakes().len(), 1);
     }
 
     #[tokio::test]

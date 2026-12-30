@@ -14,7 +14,7 @@ import type { ContinueInto } from "@/features/newThread/continueAfterAdd";
 import type { ThreadGroup, ThreadId, ThreadSummary } from "@/gen";
 import { useInboxInput } from "@/hooks/use-inbox-input";
 import { setBounded } from "@/lib/boundedMap";
-import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors";
+import { clientProto, protoError, ReinRequestError, toProtoError } from "@/lib/client/errors";
 import { i18n, translateNamespace } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { isSettled } from "@/lib/inbox";
@@ -304,8 +304,8 @@ function isSameJoin(shown: ThreadSummary["group"], listed: ThreadSummary["group"
 /**
  * Takes a thread out of the group it was in at the press, and out of no other:
  * while the request waited for an earlier press, another device may have moved
- * it, or that press was refused. An older daemon cannot be asked for that, so its
- * thread is looked at right before. Answers whether it was still in that group.
+ * it, or that press was refused. An older daemon can confirm it already left,
+ * but cannot make the check and removal together.
  */
 async function leaveGroup(
   key: MachineKey | null,
@@ -315,11 +315,24 @@ async function leaveGroup(
   const named = sliceIn(key, getState())?.ungroupMembers === true;
   const at = (named ? from.joinedAt : null) ?? (await askJoinedAt(key, threadId, from.id));
   if (at === null) return false;
-  await clientFor(key)?.request(
-    named
-      ? { type: "ungroup_threads", group_id: from.id, joined_before: at, thread_ids: [threadId] }
-      : { type: "set_thread_group", thread_id: threadId, group: null },
-  );
+  if (!named) {
+    const { machines, focus } = getState();
+    const computer = machines[key ?? focus ?? LOCAL_MACHINE]?.name;
+    throw new ReinRequestError(
+      protoError(
+        "unsupported",
+        i18n.t("sidebar:groups.toasts.leaveUpdate", {
+          computer: computer || i18n.t("shell:threadActions.theHost"),
+        }),
+      ),
+    );
+  }
+  await clientFor(key)?.request({
+    type: "ungroup_threads",
+    group_id: from.id,
+    joined_before: at,
+    thread_ids: [threadId],
+  });
   return true;
 }
 

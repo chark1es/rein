@@ -9103,13 +9103,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pending_device_poll_and_account_list_leave_stop_free() {
+    async fn a_pending_device_poll_leaves_account_lists_and_stop_free() {
         let (_data, state, thread_id) = replay_fixture().await;
         let (mut conn, mut rx) = replay_connection(&state, 4);
-        let (_, held) = conn.reads.order(reads::Kind::ForgeChange);
         let poll = ClientRequest::ForgeDeviceFlowPoll {
             flow_id: "no-such-flow".into(),
         };
+        let gate = reads::Gate::new(&conn, &poll).unwrap();
+        let held = conn.reads.changes.arrive(&poll, &gate);
         for (id, body) in [(1, poll), (2, ClientRequest::ForgeListAccounts)] {
             let text = serde_json::to_string(&ClientFrame { id, body }).unwrap();
             assert!(within("dispatch", conn.handle_text(&text)).await.is_none());
@@ -9123,9 +9124,8 @@ mod tests {
         };
         let text = serde_json::to_string(&stop).unwrap();
         assert!(within("Stop", conn.handle_text(&text)).await.is_some());
-        assert!(rx.try_recv().is_err());
-        drop(held);
-        for expected in [1, 2] {
+        let mut held = Some(held);
+        for expected in [2, 1] {
             let Some(Outbound::Reply { text, .. }) = within("account reply", rx.recv()).await
             else {
                 panic!("missing account reply")
@@ -9135,7 +9135,43 @@ mod tests {
             };
             assert_eq!(id, expected);
             assert_eq!(result.is_ok(), id == 2);
+            if id == 2 {
+                assert!(rx.try_recv().is_err());
+                drop(held.take());
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn a_pending_device_poll_only_holds_up_its_own_flow() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut conn, mut rx) = replay_connection(&state, 4);
+        let poll = |flow: &str| ClientRequest::ForgeDeviceFlowPoll {
+            flow_id: flow.to_owned(),
+        };
+        let first = poll("first");
+        let gate = reads::Gate::new(&conn, &first).unwrap();
+        let held = conn.reads.changes.arrive(&first, &gate);
+        for (id, body) in [(1, first), (2, poll("second"))] {
+            let text = serde_json::to_string(&ClientFrame { id, body }).unwrap();
+            assert!(within("dispatch", conn.handle_text(&text)).await.is_none());
+        }
+        let Some(Outbound::Reply { text, .. }) = within("independent poll", rx.recv()).await else {
+            panic!("missing poll response")
+        };
+        assert!(matches!(
+            serde_json::from_str::<ServerFrame>(&text).unwrap(),
+            ServerFrame::Response { id: 2, .. }
+        ));
+        assert!(rx.try_recv().is_err());
+        drop(held);
+        let Some(Outbound::Reply { text, .. }) = within("ordered poll", rx.recv()).await else {
+            panic!("missing poll response")
+        };
+        assert!(matches!(
+            serde_json::from_str::<ServerFrame>(&text).unwrap(),
+            ServerFrame::Response { id: 1, .. }
+        ));
     }
 
     #[tokio::test]
@@ -9145,7 +9181,6 @@ mod tests {
         state.forge = forge;
         let (mut conn, mut rx) = replay_connection(&state, 8);
         let (_, slow_link) = conn.reads.order(reads::Kind::LinkChange);
-        let (_, slow_change) = conn.reads.order(reads::Kind::ForgeChange);
         let requests = [
             ClientRequest::LinkPullRequest {
                 thread_id: thread_id.clone(),
@@ -9179,6 +9214,8 @@ mod tests {
                 review_thread_id: None,
             },
         ];
+        let gate = reads::Gate::new(&conn, &requests[3]).unwrap();
+        let slow_change = conn.reads.changes.arrive(&requests[3], &gate);
         let count = requests.len();
         for (i, body) in requests.into_iter().enumerate() {
             let text = serde_json::to_string(&ClientFrame { id: i as u64, body }).unwrap();

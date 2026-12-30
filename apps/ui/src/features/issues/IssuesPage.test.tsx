@@ -2924,6 +2924,23 @@ describe("filing an issue", () => {
     const title = (dialog: HTMLElement) =>
       within(dialog).getByLabelText<HTMLInputElement>("Title").value;
 
+    it("keeps the warning when an older daemon reports a conflict after filing", async () => {
+      const dialog = await openDialog();
+      mock.request.mockImplementation(async (request: ClientRequest) => {
+        if (request.type === "forge_create_issue") {
+          throw new ReinRequestError(protoError("conflict", "Read back failed"));
+        }
+        return mock.defaultRequest(request);
+      });
+      fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Overlap" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Create issue" }));
+      expect((await within(dialog).findByRole("alert")).textContent).toContain(
+        "may already be filed",
+      );
+      expect(formDrafts.read(NEW_ISSUE)).toHaveProperty("asked");
+      expect(requestsOfType("forge_create_issue")).toHaveLength(1);
+    });
+
     it("may be filed already: it says so, also after the page was left, and reads the list", async () => {
       loseAnswerTo("forge_create_issue");
       let dialog = await openDialog();

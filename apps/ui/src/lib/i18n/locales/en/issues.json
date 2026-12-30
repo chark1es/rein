@@ -40,7 +40,7 @@
     "useTarget": "Use {{target}}",
     "away": "You wrote this for {{target}}, which cannot be chosen here now. Choose where to file it.",
     "checking": "Checking where this project files issues…",
-    "unconfirmed": "No answer came back, so this issue may already be filed. Look for it on the tracker before you create it again."
+    "unconfirmed": "This issue may already be filed. Look for it on the tracker before you create it again."
   },
   "projects": {
     "label": "Projects",

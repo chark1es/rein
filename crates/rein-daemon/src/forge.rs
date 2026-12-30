@@ -1285,6 +1285,14 @@ impl ForgeService {
 
     /// Removes an account and its token.
     pub fn remove_account(&self, account_id: &str) -> Result<(), ForgeServiceError> {
+        self.remove_account_with(account_id, || self.tokens.remove(account_id))
+    }
+
+    fn remove_account_with(
+        &self,
+        account_id: &str,
+        delete_token: impl FnOnce(),
+    ) -> Result<(), ForgeServiceError> {
         let mut accounts = self.accounts.write().unwrap_or_else(|e| e.into_inner());
         let removed = {
             let position = accounts
@@ -1307,9 +1315,6 @@ impl ForgeService {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|(watched_by, _, _), _| watched_by != account_id);
-        if removed.source.stores_token() {
-            self.tokens.remove(account_id);
-        }
         self.ssh_hosts.set(account_id, None);
         self.repo_infos
             .lock()
@@ -1320,6 +1325,11 @@ impl ForgeService {
             .unwrap_or_else(|e| e.into_inner())
             .remove(account_id);
         drop(accounts);
+        // New accounts get new ids. No reader can still acquire this
+        // generation and the keychain must not hold up other accounts.
+        if removed.source.stores_token() {
+            delete_token();
+        }
         self.audit.record(
             "account.removed",
             account_id,
@@ -2429,7 +2439,11 @@ impl ForgeService {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         accounts.push(account);
-        save_accounts(&self.accounts_path, &accounts)
+        if let Err(error) = save_accounts(&self.accounts_path, &accounts) {
+            accounts.pop();
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Resolves the account and client for a repository.
@@ -2822,7 +2836,7 @@ impl ForgeService {
 
 /// The session cache key of one repository: forge, host, and the owner and
 /// name without case, as the forges compare them.
-fn repo_info_key(repo: &ForgeRepoRef) -> String {
+pub(crate) fn repo_info_key(repo: &ForgeRepoRef) -> String {
     format!(
         "{:?}|{}|{}/{}",
         repo.forge,
@@ -3530,7 +3544,12 @@ pub(crate) mod tests {
         assert!(!service.has_reader(19, "other", &repo, number));
         let permission = service.open_permission(&account);
         permission.check().unwrap();
-        service.remove_account("acct").expect("remove");
+        service
+            .remove_account_with("acct", || {
+                assert!(service.accounts.try_read().unwrap().is_empty());
+                assert!(permission.check().is_err());
+            })
+            .expect("remove");
         assert!(permission.check().is_err());
         let mut other = account.clone();
         other.account_id = "other".into();
@@ -3544,6 +3563,26 @@ pub(crate) mod tests {
             service.watched_prs(),
             vec![("other".to_owned(), repo, number)]
         );
+    }
+
+    #[tokio::test]
+    async fn failed_account_setup_leaves_no_account_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = ForgeService::open(dir.path()).unwrap();
+        service.shutdown();
+        std::fs::create_dir(&service.accounts_path).unwrap();
+        let account = ForgeAccount {
+            account_id: "failed".into(),
+            forge: ForgeKind::GitHub,
+            base_url: "https://github.com".into(),
+            username: None,
+            display_name: None,
+            scopes: Vec::new(),
+            source: ForgeCredentialSource::Pat,
+            created_at: Utc::now(),
+        };
+        assert!(service.insert_account(account).is_err());
+        assert!(service.list_accounts().0.is_empty());
     }
 
     #[test]

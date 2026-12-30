@@ -233,6 +233,7 @@
     "toasts": {
       "joinFailed": "无法把线程加入分组",
       "leaveFailed": "无法把线程移出分组",
+      "leaveUpdate": "请更新 {{computer}} 上的 rein，以便从分组中移出单个线程。",
       "renameFailed": "无法重命名分组",
       "ungroupFailed": "无法取消分组",
       "noComputer": "这个分组没有在线的电脑可以新建线程。",
