@@ -183,9 +183,70 @@ pub struct SnapshotStore {
     /// writers for one turn never drop each other's changes. Striped by the
     /// manifest's path: turns rarely share a stripe.
     manifest_locks: Arc<Vec<Mutex<()>>>,
+    slow: Arc<Mutex<SlowCheckouts>>,
     /// This data directory's id, the namespace of its checkpoint refs (see
     /// [`install_id`]).
     install: Arc<str>,
+}
+
+/// A missing checkpoint never substitutes for a new one. This cache only
+/// decides when another foreground attempt is worth delaying the prompt.
+#[derive(Debug, Default)]
+struct SlowCheckouts(HashMap<PathBuf, SlowCheckout>);
+
+#[derive(Debug)]
+struct SlowCheckout {
+    repeated: bool,
+    at: std::time::Instant,
+    warming: Arc<()>,
+}
+
+impl SlowCheckouts {
+    fn skip(&mut self, path: &Path, now: std::time::Instant) -> bool {
+        if self.0.get(path).is_some_and(|entry| {
+            now.saturating_duration_since(entry.at) >= std::time::Duration::from_secs(120)
+        }) {
+            self.0.remove(path);
+        }
+        self.0.get(path).is_some_and(|entry| entry.repeated)
+    }
+
+    fn timed_out(&mut self, path: &Path, now: std::time::Instant) -> Arc<()> {
+        if let Some(entry) = self.0.get_mut(path) {
+            entry.at = now;
+            entry.repeated = true;
+            return entry.warming.clone();
+        }
+        if self.0.len() >= 128
+            && let Some(oldest) = self
+                .0
+                .iter()
+                .min_by_key(|(_, entry)| entry.at)
+                .map(|(key, _)| key.clone())
+        {
+            self.0.remove(&oldest);
+        }
+        let warming = Arc::new(());
+        self.0.insert(
+            path.to_owned(),
+            SlowCheckout {
+                repeated: false,
+                at: now,
+                warming: warming.clone(),
+            },
+        );
+        warming
+    }
+
+    fn warmed(&mut self, path: &Path, epoch: &Arc<()>) {
+        if self
+            .0
+            .get(path)
+            .is_some_and(|entry| Arc::ptr_eq(epoch, &entry.warming))
+        {
+            self.0.remove(path);
+        }
+    }
 }
 
 /// The file in the data directory that holds [`SnapshotStore::install`].
@@ -258,6 +319,7 @@ impl SnapshotStore {
             blob_lock: Arc::new(Mutex::new(())),
             manifest_locks: Arc::new((0..MANIFEST_LOCKS).map(|_| Mutex::new(())).collect()),
             install: install.into(),
+            slow: Default::default(),
         })
     }
 
@@ -1076,10 +1138,24 @@ impl SnapshotStore {
                 crate::worktrees::git::CaptureError,
             > + Send
             + 'static,
-        W: FnOnce(&Path) + Send + 'static,
+        W: FnOnce(&Path) -> bool + Send + 'static,
     {
         use crate::worktrees::git::{CAPTURE_TOO_SLOW, CaptureError};
-        let deadline = std::time::Instant::now() + budget;
+        let now = std::time::Instant::now();
+        if lock(&self.slow).skip(&workspace, now) {
+            let store = self.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                store.record_checkpoint_incomplete(
+                    &workspace,
+                    &thread_id,
+                    &turn_id,
+                    CAPTURE_TOO_SLOW,
+                )
+            })
+            .await;
+            return CheckpointOutcome::TooSlow;
+        }
+        let deadline = now + budget;
         let gate = Arc::new(Mutex::new(Gate::Capturing));
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let store = self.clone();
@@ -1146,12 +1222,23 @@ impl SnapshotStore {
                     CheckpointOutcome::TooSlow
                 }
             };
+            let warming = if claimed && slow {
+                Some(lock(&store.slow).timed_out(&workspace, std::time::Instant::now()))
+            } else {
+                if claimed {
+                    lock(&store.slow).0.remove(&workspace);
+                }
+                None
+            };
             let _ = sender.send(outcome);
             if let Some((written, tree)) = reference {
                 keep_checkpoint(&root, written.as_deref(), &tree);
             }
-            if slow {
-                warm(&git_root);
+            if slow
+                && warm(&git_root)
+                && let Some(epoch) = warming
+            {
+                lock(&store.slow).warmed(&workspace, &epoch);
             }
         });
         let late = deadline + CHECKPOINT_GRACE;
@@ -1170,6 +1257,7 @@ impl SnapshotStore {
             // The capture finished in time and is being written down.
             return CheckpointOutcome::Recording;
         }
+        lock(&self.slow).timed_out(&fallback, std::time::Instant::now());
         let store = self.clone();
         let _ = tokio::task::spawn_blocking(move || {
             store.record_checkpoint_incomplete(&fallback, &thread_id, &turn_id, CAPTURE_TOO_SLOW)
@@ -2142,7 +2230,10 @@ mod tests {
                 turn.clone(),
                 std::time::Duration::from_secs(5),
                 |_, _| Err(crate::worktrees::git::CaptureError::TooSlow),
-                move |_| warmed.send(()).unwrap(),
+                move |_| {
+                    warmed.send(()).unwrap();
+                    true
+                },
             )
             .await;
         assert_eq!(outcome, CheckpointOutcome::TooSlow);
@@ -2154,6 +2245,62 @@ mod tests {
                 .checkpoint_refusal(&thread, &turn)
                 .contains("took longer")
         );
+    }
+
+    #[tokio::test]
+    async fn two_timeouts_skip_only_this_checkout_until_warm_or_a_timed_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("slow");
+        fs::create_dir_all(&ws).unwrap();
+        let store = SnapshotStore::new(dir.path()).unwrap();
+        let id = ThreadId::new("thread");
+        let budget = std::time::Duration::from_secs(5);
+        for turn in ["one", "two"] {
+            let outcome = store
+                .capture_turn_checkpoint_with(
+                    ws.clone(),
+                    id.clone(),
+                    TurnId::new(turn),
+                    budget,
+                    |_, _| Err(crate::worktrees::git::CaptureError::TooSlow),
+                    |_| false,
+                )
+                .await;
+            assert_eq!(outcome, CheckpointOutcome::TooSlow);
+        }
+        let turn = TurnId::new("skip");
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = attempts.clone();
+        assert_eq!(
+            store
+                .capture_turn_checkpoint_with(
+                    ws.clone(),
+                    id.clone(),
+                    turn.clone(),
+                    budget,
+                    move |_, _| {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(Some(fake_checkpoint()))
+                    },
+                    |_| false
+                )
+                .await,
+            CheckpointOutcome::TooSlow
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(store.checkpoint(&id, &turn).is_none());
+        assert!(store.checkpoint_refusal(&id, &turn).contains("took longer"));
+        let now = std::time::Instant::now();
+        let mut slow = lock(&store.slow);
+        assert!(!slow.skip(dir.path(), now));
+        let epoch = slow.0[&ws].warming.clone();
+        slow.warmed(&ws, &epoch);
+        assert!(!slow.skip(&ws, now));
+        slow.timed_out(&ws, now);
+        slow.timed_out(&ws, now);
+        slow.warmed(&ws, &epoch);
+        assert!(slow.skip(&ws, now));
+        assert!(!slow.skip(&ws, now + std::time::Duration::from_secs(121)));
     }
 
     #[tokio::test]
