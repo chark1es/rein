@@ -1601,6 +1601,32 @@ describe("secure transport on resume (ADR-113)", () => {
   });
 });
 
+describe("secure transport when the daemon refuses the device", () => {
+  // 4401 and 4403 stop the client; only 4403 deletes what is saved (ADR-297).
+  it.each([
+    // The daemon's answer to too many opens at once, among others: tried again.
+    ["handshake failed", 1011],
+    ["device is not paired", 4401],
+    ["device was revoked", 4403],
+    // Its word for a session it ended: the next handshake says why.
+    ["the daemon closed the session (0)", 1011],
+  ])("closes %s with %i", async (reason, code) => {
+    await withSockets(async () => {
+      const { frames } = start({
+        remote: remote(
+          [{ kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" }],
+          `test.refused-${code}`,
+        ),
+      });
+      await waitFor(() => cores.length === 1);
+      ((cores[0] as FakeCore).callbacks.closed as (reason: string) => void)(reason);
+      await flush();
+      expect(frames).toHaveLength(1);
+      expect(frames[0]?.code).toBe(code);
+    });
+  });
+});
+
 describe("secure transport when the daemon refuses the resume", () => {
   it("starts a fresh session at once, without closing, when nobody saw it open", async () => {
     await withSockets(async () => {

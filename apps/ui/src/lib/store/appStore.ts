@@ -63,7 +63,7 @@ import {
   withAvailableVersion,
 } from "@/lib/client/client";
 import { createClientFromEnv, readBootConfig } from "@/lib/client/config";
-import { deviceRefused } from "@/lib/client/connectionStatus";
+import { deviceRefused, deviceRevoked } from "@/lib/client/connectionStatus";
 import { clientProto, clientSource, toProtoError } from "@/lib/client/errors";
 import { setFrameFront, setFrameMachine } from "@/lib/client/frames";
 import { relayLink, reportedSlow, SLOW_RTT_MS } from "@/lib/client/linkPace";
@@ -3164,7 +3164,7 @@ function wireClient(app: ReinClient): void {
       }));
       if (connection.status === "online" && key !== undefined) leaveSleepingFront(key);
       if (key !== undefined && deviceRefused(connection) && !refusedBefore) {
-        forgetRefusedBackground(key, app);
+        hideRefusedBackground(key, app);
       }
       return;
     }
@@ -3173,12 +3173,8 @@ function wireClient(app: ReinClient): void {
     // A log read ahead also subscribes to every live delta. Release those
     // subscriptions when the link slows, retaining opened and pinned logs.
     if (app === client && warmOnly.length > 0 && limitThreadReads(connection)) trimWarm(0);
-    // The daemon refused this device (a revoked pairing or token): what was
-    // saved from it is forgotten, and no longer shown.
-    const code = connection.error?.code;
-    if (connection.status === "offline" && (code === "unauthorized" || code === "forbidden")) {
-      forgetRefusedHost(app);
-    }
+    // The daemon refuses this device: nothing of it is shown any more.
+    if (deviceRefused(connection)) hideRefusedHost(app);
   });
 
   // Each computer's load warnings (ADR-140), kept by computer.
@@ -4891,17 +4887,21 @@ async function showSavedHost(hostKey: string): Promise<void> {
 }
 
 /**
- * The same for a computer in the background: its saved threads and images, its
- * place in the next launch's list and its rows go. It stays listed, saying why
- * it cannot be reached, and what the person wrote for it stays on its rows.
+ * Takes a computer in the background that refuses this device off the screen:
+ * its rows and its place in the next launch's list go. It stays listed, saying
+ * why it cannot be reached, and what the person wrote for it stays on its
+ * rows. What is saved of it goes only when it said this device was revoked;
+ * any other refusal may pass, and its saved copy is there again then (ADR-297).
  */
-function forgetRefusedBackground(key: MachineKey, app: ReinClient): void {
+function hideRefusedBackground(key: MachineKey, app: ReinClient): void {
   const entry = background.get(key);
   if (entry?.client !== app) return;
   const { target, hostKey } = saveScopeOf(key);
   const host = hostKey ?? getState().elsewhere[key]?.savedData?.hostKey ?? null;
-  if (target !== null) void forgetSavedTarget(target);
-  if (host !== null) void forgetSavedHost(host);
+  if (deviceRevoked(getState().elsewhere[key]?.connection)) {
+    if (target !== null) void forgetSavedTarget(target);
+    if (host !== null) void forgetSavedHost(host);
+  }
   forgetSavedMachineOf(key);
   Object.assign(entry, {
     ready: null,
@@ -4924,15 +4924,19 @@ function forgetSavedMachineOf(key: MachineKey | undefined): void {
   if (machine !== null) forgetSavedMachine(machine);
 }
 
-/** Forgets what was saved from a daemon that refused this device. */
-function forgetRefusedHost(app: ReinClient): void {
+/** The same for the computer in front. */
+function hideRefusedHost(app: ReinClient): void {
   if (app !== client) return;
   forgetSavedMachineOf(clientKeys.get(app));
-  const hostKey = shownHostKey();
-  if (cacheTargetKey !== null) void forgetSavedTarget(cacheTargetKey);
-  if (hostKey !== null) void forgetSavedHost(hostKey);
+  if (deviceRevoked(getState().connection)) {
+    const hostKey = shownHostKey();
+    if (cacheTargetKey !== null) void forgetSavedTarget(cacheTargetKey);
+    if (hostKey !== null) void forgetSavedHost(hostKey);
+  }
   dropShownView();
   resetCacheSession();
+  const state = getState();
+  setState({ ...state, logs: withHeldRows(state.focus, state.logs) });
 }
 
 /**

@@ -117,9 +117,11 @@ function errorKind(error: ProtoError | null): string | null {
 }
 
 /**
- * Whether the computer refused this device for good: a revoked pairing or
- * token. A computer switched off for the account closes with the same code and
- * says so by its kind; nothing about this device changed then.
+ * Whether the computer refuses this device now, so nothing of it is shown. A
+ * computer switched off for the account closes with the same code and says so
+ * by its kind; nothing about this device changed then. This may still pass (a
+ * daemon also answers "not paired" while its own list of devices is not
+ * complete), so it deletes nothing: {@link deviceRevoked} does.
  */
 export function deviceRefused(
   link: Pick<ConnectionSnapshot, "status" | "error"> | undefined,
@@ -128,6 +130,21 @@ export function deviceRefused(
   return (
     (code === "unauthorized" || code === "forbidden") &&
     errorKind(link?.error ?? null) !== "relayHostDisabled"
+  );
+}
+
+/**
+ * Whether the computer said outright that this device was revoked: the only
+ * refusal that deletes what is saved of it (ADR-297). The transport closes
+ * with 4403 for that answer alone (`closeCodeFor` in `secure.ts`).
+ */
+export function deviceRevoked(
+  link: Pick<ConnectionSnapshot, "status" | "error"> | undefined,
+): boolean {
+  return (
+    link?.status === "offline" &&
+    link.error?.code === "forbidden" &&
+    errorKind(link.error) === "forbidden"
   );
 }
 
