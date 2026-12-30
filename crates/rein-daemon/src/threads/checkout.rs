@@ -783,6 +783,28 @@ impl Inner {
         }
     }
 
+    /// Whether the start that brings a worktree back is still wanted. An explicit
+    /// Restore or Run setup has none, and needs no turn.
+    async fn still_asked_for(
+        &self,
+        handle: &ThreadHandle,
+        start: Option<(u64, &Arc<TurnDispatch>)>,
+    ) -> bool {
+        let Some((generation, turn)) = start else {
+            return true;
+        };
+        let record = handle.read().await;
+        !record.closed
+            && !self.closed.load(Ordering::Relaxed)
+            && record.session.is_starting(generation)
+            && record
+                .active
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(&active.dispatch, turn))
+            && turn.state() == DispatchState::Pending
+            && self.grant_allows(turn.grant())
+    }
+
     /// Restores the thread's worktree at `path` unless it is there, and tells
     /// whoever has to know. Threads a person started run the project's worktree
     /// setup again: what it installed went with the folder (ADR-147). As for a new
@@ -841,23 +863,7 @@ impl Inner {
             Look::Begin(checkout) => checkout,
         };
         // A Stop can land while waiting for the folder or inspecting it.
-        // An explicit Restore or Run setup needs no turn.
-        let requested = async || {
-            let Some((generation, turn)) = start else {
-                return true;
-            };
-            let record = handle.read().await;
-            !record.closed
-                && !self.closed.load(Ordering::Relaxed)
-                && record.session.is_starting(generation)
-                && record
-                    .active
-                    .as_ref()
-                    .is_some_and(|a| Arc::ptr_eq(&a.dispatch, turn))
-                && turn.state() == DispatchState::Pending
-                && self.grant_allows(turn.grant())
-        };
-        if !requested().await {
+        if !self.still_asked_for(handle, start).await {
             return Ok(());
         }
         self.set_rewinds_aside(path, &thread_id).await?;
@@ -925,7 +931,7 @@ impl Inner {
             .worktree_hook
             .get()
             .filter(|_| person_started && !target.foreign)
-            && requested().await
+            && self.still_asked_for(handle, start).await
         {
             let (inner, hook) = (Arc::clone(self), Arc::clone(hook));
             let target = target.recorded(&checkout);
