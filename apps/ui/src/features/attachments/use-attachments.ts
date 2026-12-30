@@ -9,7 +9,7 @@ import {
   onThreadDraftMoved,
 } from "@/lib/drafts";
 import { formatNumber, i18n } from "@/lib/i18n";
-import { hasThread, mayGoTo } from "@/lib/keptHost";
+import { mayGoTo, mayThreadGoTo } from "@/lib/keptHost";
 import { holdBusy } from "@/lib/platform/otaSafeApply";
 import { onSpareBytesForgotten } from "@/lib/spareBytes";
 import { clientMachineKey, getClient, machineRef } from "@/lib/store/appStore";
@@ -379,11 +379,9 @@ export function whenAttachmentKept(itemKey: string): Promise<void> {
  */
 function mayUpload(trayKey: string | null, client: ReinClient): boolean {
   const host = trayKey === null ? null : trayHost(trayKey);
-  if (trayKey === null || host === null || mayGoTo(host, client)) return true;
-  // A daemon that says nothing of itself gets a new name with each hello. A thread
-  // that it listed since is its own all the same.
+  if (trayKey === null || host === null) return true;
   const thread = trayThread(trayKey);
-  return host.includes("@@once:") && thread !== null && hasThread(client, thread);
+  return thread === null ? mayGoTo(host, client) : mayThreadGoTo(host, thread, client);
 }
 
 function trayOf(task: DraftTask): string | null {
@@ -854,6 +852,8 @@ export async function prepareSubmission(
       .filter((task) => task.checking || needsCheck(task, now))
       .map((task) => check(task, client)),
   );
+  // Cancelled during the check.
+  if (signal?.aborted) return null;
   const submission: AttachmentSubmission = { keys: [], attachments: [] };
   for (const task of captured()) {
     const attachment = task.invalid ? null : attachmentOf(task);

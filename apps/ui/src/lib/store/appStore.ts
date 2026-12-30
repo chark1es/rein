@@ -8962,8 +8962,8 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 addBusyCheck(() => [...outbox, ...unsent.values()].some(({ held, stored }) => held && !stored));
 
 /** Forgets a reply's stored copy once nothing more can happen to it. */
-function release(entry: OutboxEntry): void {
-  if (entry.held) void endReply(entry.clientMessageId);
+function release(entry: OutboxEntry, how: "discarded" | "accepted" = "discarded"): void {
+  if (entry.held) void endReply(entry.clientMessageId, how);
   removeHeldReply(entry.host, entry.threadId, entry.clientMessageId);
   entry.held = false;
 }
@@ -8988,7 +8988,7 @@ function delivered(entry: OutboxEntry): boolean {
 function settleDelivered(entry: OutboxEntry): void {
   dequeue(entry);
   unsent.delete(entry.localId);
-  release(entry);
+  release(entry, "accepted");
   report(entry, "sent");
   patchPending(entry.machine, entry.threadId, entry.localId, null);
   entry.arrived?.();
@@ -9461,7 +9461,7 @@ async function pumpOutbox(
                   ...(attempt.queuedId ? { queuedId: attempt.queuedId } : {}),
                 },
           );
-          release(entry);
+          release(entry, "accepted");
           report(entry, "sent");
           break;
         }
@@ -9471,7 +9471,7 @@ async function pumpOutbox(
           // never invites a resend automatically.
           dequeue(entry);
           patchPending(machine, threadId, entry.localId, { sending: false, waiting: false });
-          release(entry);
+          release(entry, "accepted");
           const composer = report(entry, "unclear");
           pushToast({
             variant: "info",
@@ -9700,7 +9700,8 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
   const fresh = reason !== "gaveUp";
   // A new id is a new message: the old stored copy goes, the new one is held.
   if (fresh) release(entry);
-  // Before anything the outbox asks about it: this press comes after a discard.
+  // Before anything the outbox asks about it: this press comes after a discard. One that
+  // a daemon has stays over, whichever window had the answer.
   else void reviveReply(entry.clientMessageId);
   const clientMessageId = fresh ? newStartId() : entry.clientMessageId;
   const nextLocalId = fresh ? clientItemId(clientMessageId) : localId;
@@ -9894,15 +9895,7 @@ function takeBackHeld(tries: number): void {
       if (generation === outboxGeneration) takeBackHeld(tries + 1);
     }, wait);
   } else {
-    for (const threadId of unread) if (threadId !== null) stopAfterUnread(threadId);
-    // Not even which threads have any could be read. What is written from now on goes.
-    if (unread.has(null)) {
-      pushToast({
-        variant: "error",
-        title: i18n.t("shell:composerToasts.unread.unknown"),
-        description: i18n.t("shell:composerToasts.unread.unknownHint"),
-      });
-    }
+    for (const threadId of unread) stopAfterUnread(threadId);
     recovering = new Set();
   }
   wakeRecovery();
@@ -9915,16 +9908,28 @@ function wakeRecovery(): void {
 }
 
 /**
- * A reply of this thread stays unreadable. It is where it was, and the next start asks
+ * A reply of this thread stays unreadable, or null: not even which threads have any
+ * could be read, so it can be any. It is where it was, and the next start asks
  * for it again. What waited behind it is not sent past it, nor held any longer: it is
  * kept as Not sent, for the person to decide. What they write from now on goes.
  */
-function stopAfterUnread(threadId: ThreadId): void {
-  const behind = outbox.filter((entry) => entry.threadId === threadId);
+function stopAfterUnread(threadId: ThreadId | null): void {
+  const behind = outbox.filter((entry) => threadId === null || entry.threadId === threadId);
   for (const entry of behind) {
     report(entry, "queued");
     const deduplicates = outboxClient(entry.machine)?.clientMessageIds ?? false;
     keepUnsent(entry, mayResend(entry, deduplicates) ? "gaveUp" : "uncertain");
+  }
+  if (threadId === null) {
+    pushToast({
+      variant: "error",
+      title: i18n.t("shell:composerToasts.unread.unknown"),
+      description:
+        behind.length > 0
+          ? i18n.t("shell:composerToasts.unread.unknownBehind")
+          : i18n.t("shell:composerToasts.unread.unknownHint"),
+    });
+    return;
   }
   pushToast({
     variant: "error",

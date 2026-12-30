@@ -1329,6 +1329,11 @@ describe("since when the account is here, for words an older build kept", () => 
       expect(hereSince()).toBeNull();
       remoteStore.setState({ ...out, verified: { deviceId: "phone", machines: {} } });
       expect(hereSince()).toBeGreaterThan(Date.parse(created));
+      // A sign-in that fails says nothing of who was here, nor does an emptied record.
+      for (const phase of ["signing_in", "error", "signed_out"] as const) {
+        remoteStore.setState({ ...out, phase, verified: { deviceId: null, machines: {} } });
+        expect(hereSince()).toBeGreaterThan(Date.parse(created));
+      }
     } finally {
       remoteStore.setState(before);
     }

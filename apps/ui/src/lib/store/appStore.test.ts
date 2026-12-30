@@ -3347,6 +3347,23 @@ describe("the send outbox (ADR-093)", () => {
     expect(await sendMessage(threadId, "after the wait")).toBe("sent");
   });
 
+  it("sends nothing by itself that was written before it gave up on finding them", async () => {
+    vi.useFakeTimers();
+    setHeldReplyStorageForTests({
+      ...memoryStorage(),
+      get length(): number {
+        throw new Error("the disk is gone");
+      },
+    });
+    fake.request.mockResolvedValue(accepted);
+    restoreHeldReplies();
+    expect(await sendMessage(threadId, "during the wait")).toBe("queued");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sends()).toEqual([]);
+    expect(pending()).toMatchObject([{ text: "during the wait", unsent: true }]);
+    expect(lastToast()?.description).toContain("Retry sends it");
+  });
+
   it("knows its own waiting message by its id, never by its words (ADR-325)", async () => {
     fake.request.mockImplementationOnce(async () => {
       setConnection("offline");

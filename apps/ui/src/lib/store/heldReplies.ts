@@ -199,10 +199,33 @@ function writeList(store: HeldReplyStorage, key: string, list: readonly unknown[
  */
 export function saveHeldReply(host: string, threadId: ThreadId, reply: HeldReply): boolean {
   try {
-    openStorage()?.setItem(recordKey(host, threadId, reply.clientMessageId), JSON.stringify(reply));
+    const store = openStorage();
+    store?.setItem(recordKey(host, threadId, reply.clientMessageId), JSON.stringify(reply));
+    if (store) noteInList(store, threadKey(host, threadId), reply);
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * A build from before ADR-315 reads the old list alone. Where that has the reply, it says
+ * the same as the record: that it left already, or such a build would send it once more.
+ */
+function noteInList(store: HeldReplyStorage, key: string, reply: HeldReply): void {
+  try {
+    const list = readList(store, key);
+    const isIt = (held: unknown) =>
+      isHeldReply(held) && held.clientMessageId === reply.clientMessageId;
+    if (list.some(isIt)) {
+      writeList(
+        store,
+        key,
+        list.map((held) => (isIt(held) ? reply : held)),
+      );
+    }
+  } catch {
+    // The record says it, for this build.
   }
 }
 

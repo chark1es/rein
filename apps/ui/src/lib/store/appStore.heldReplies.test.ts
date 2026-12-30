@@ -422,6 +422,23 @@ describe("a daemon that takes a repeat as a second message", () => {
     expect(localStorage.getItem(`${HELD}host.t_1.c_1`)).toBeNull();
   });
 
+  it("gets nothing by a Retry in a window that did not hear that another one's went", async () => {
+    keep({ status: "gaveUp" });
+    const first = await openWindow();
+    const second = await openWindow();
+    for (const page of [first, second]) page.connect("jrn_a");
+    first.app.retryUnsentMessage("t_1", first.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(first.sent()).toHaveLength(1));
+    await settled();
+    // Its answer is there, and the copy is gone. The second window still shows the row.
+    expect(localStorage.getItem(`${HELD}host.t_1.c_1`)).toBeNull();
+    expect(second.rows()).toMatchObject([{ unsent: true }]);
+    second.app.retryUnsentMessage("t_1", second.rows()[0]?.id ?? "");
+    await settled();
+    expect(second.sent()).toEqual([]);
+    expect(second.rows()).toEqual([]);
+  });
+
   it("gets a reply that only this window has, though no storage takes anything", async () => {
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("full", "QuotaExceededError");

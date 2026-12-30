@@ -742,7 +742,8 @@
       "behind": "It stays here, and rein tries to read it again the next time it opens. What was waiting after it in the same thread was not sent, so nothing goes out of order: Retry sends it.",
       "alone": "It stays here. rein tries again the next time it opens.",
       "unknown": "Messages kept on this device can’t be read.",
-      "unknownHint": "If any were waiting, they stay here. rein tries again the next time it opens."
+      "unknownHint": "If any were waiting, they stay here. rein tries again the next time it opens.",
+      "unknownBehind": "They stay here, and rein tries to read them again the next time it opens. What you wrote since it opened was not sent, so nothing goes out of order: Retry sends it."
     },
     "notSent": {
       "title": "A reply wasn’t sent.",

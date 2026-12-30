@@ -137,6 +137,17 @@ function write(key: string, forNow: boolean, next: (review: DraftReview) => Draf
 }
 
 /**
+ * Takes a comment out as it was `shown`. This can run late, on what storage turns out to
+ * hold, and other words that another window gave the comment by then stay.
+ */
+const without = (id: string, shown: DraftComment | undefined) => (before: DraftReview) => ({
+  ...before,
+  comments: before.comments.filter(
+    (item) => item.id !== id || (shown !== undefined && item.body !== shown.body),
+  ),
+});
+
+/**
  * Drops the reviews an account started: without it nothing can submit them.
  * `only` names its forge when no other account there is known on this device:
  * then a review that does not say whose it is was this account's, too.
@@ -177,11 +188,18 @@ export function reviewsIn(account: string | null, repo: ForgeRepoRef, number: nu
       key,
       review,
       remove: (id: string) =>
+        change(
+          key,
+          without(
+            id,
+            review.comments.find((item) => item.id === id),
+          ),
+        ),
+      clearSummary: () =>
         change(key, (before) => ({
           ...before,
-          comments: before.comments.filter((item) => item.id !== id),
+          summary: before.summary === review.summary ? "" : before.summary,
         })),
-      clearSummary: () => change(key, (before) => ({ ...before, summary: "" })),
     }));
 }
 
@@ -263,11 +281,10 @@ export function useDraftReview(pull: string, account?: string | null): ReviewDra
           };
         });
       },
-      remove: (id) =>
-        change(key, (before) => ({
-          ...before,
-          comments: before.comments.filter((item) => item.id !== id),
-        })),
+      remove: (id) => {
+        const shown = setting.get()[key]?.comments.find((item) => item.id === id);
+        change(key, without(id, shown));
+      },
     }),
     [key],
   );

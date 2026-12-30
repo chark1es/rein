@@ -299,8 +299,10 @@ setAccountArrival(() => {
     const came = Date.parse(device?.created_at ?? "");
     return Number.isNaN(came) ? null : came;
   }
-  // Computers were checked for an account that is gone, whoever's it was.
-  return phase === "signed_out" && verified?.deviceId ? Date.now() : null;
+  if (phase === "loading") return null;
+  // Computers were checked for an account that is gone, whoever's it was: also when a
+  // sign-in is on its way or failed, and when a revoked device emptied the record.
+  return verified !== null ? Date.now() : null;
 });
 
 /**

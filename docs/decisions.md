@@ -23149,6 +23149,7 @@ covered only a browser tab, and not a process that is killed.
 - Undo history does not survive a reload; a phone still does not apply an update over an unsaved edit.
 - Of a comment that was sent or deleted a print of its key and of its words stays for a month (`textPrint`). It
   shows neither, and would not hide a guess that somebody with this device's storage tries, as in ADR-321.
+- An older daemon that names no journal and is signed out keeps no work here, and the tab asks.
 
 ### The life of a review comment, in two windows
 
@@ -23159,6 +23160,7 @@ covered only a browser tab, and not a process that is killed.
 | Typed (new) | after a pause, a row for its place | nothing. A window that opens the thread later shows it in its box, too |
 | Added | a row for the comment; the one for its place goes | shows it, and empties a box that only held A's words |
 | Stored by both with the same words, as when its lines moved | the first one's row | takes that row for its own |
+| Its edit is opened, and nothing typed | nothing | nothing. If B changes the comment, the open edit in A shows the new words |
 | Its edit is typed | a row for the edit, and the comment's month starts anew | nothing. Its own edit of the same comment is not stored beside A's: B asks before it is left |
 | Its edit is saved | the comment's row, by its revision | shows the new words, or keeps its open edit. If nothing told it, its next claim says that the comment changed, and it reads it then |
 | Claimed (Send to agent) | a mark: A has it, renewed every few seconds | hides the comment, unless its edit is open here. Can neither claim nor change it |
@@ -23180,7 +23182,9 @@ unsaved stores it again. What is done with a file, one step after another, is fo
 another one in front, or another pairing in its place, the next step is refused, and that computer's tabs are its own.
 Words that were undone while a save of others was out come back as unsaved, whatever the file holds: nobody heard
 whether the save landed, so a save then asks.
-- An older daemon that names no journal and is signed out keeps no work here, and the tab asks.
+
+Comments can reach the draft seconds after the press, when the claim was slow or the person chose **Add anyway**. The
+thread may be open again by then, so its box is told: else the next letter would write its older text over them.
 
 ## ADR-310: Writing a message never loses, changes or sends something by accident
 
@@ -23213,7 +23217,8 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   has it when the words arrive, they join the thread's draft. Dropping them loses speech, and T3
   Code's owner per target needs a place to show words for a text that is closed.
 - **One save of a queued message at a time, per thread.** The claim lives outside the composer, so
-  leaving and coming back cannot save twice. Newer words stay in the box. What became of the edit is read from
+  leaving and coming back cannot save twice. Newer words stay in the box. Two windows share one place for an unsaved
+  edit: one of another message that is there is stashed, never written over or deleted. What became of the edit is read from
   what is kept of it, under the place named at the press, never from the box: that can be closed by the time of the
   answer, and whichever box shows the thread then is told.
 - **Typed words that an answer leaves out go to the message box.** Every way to answer goes through
@@ -23268,23 +23273,26 @@ turn, because every place rein keeps is a row, and a turn is one row.
 
 - **Each held reply has a record of its own,** so keeping one never reads another. The old list is still
   read, and written only after it was read whole. What this build does not know in it stays. A reply that is
-  over with while the list cannot be changed leaves a mark, so that it cannot come back and go twice. A record,
+  over with while the list cannot be changed leaves a mark, so that it cannot come back and go twice. Where the list has
+  a reply, it says the same as the record: an older build on this storage reads the list alone, and would send
+  again what left already. A record,
   also one that cannot be read, hides the same reply in the old list: it may say that the reply gave up. A read
   the browser refuses is tried again for half a minute, and a write it refuses is said once. The limit of 20
   kept replies is gone: it deleted words nobody had sent. The limit on how many wait at once stays.
 - **Nothing goes out for a thread before its replies are all back.** One that cannot be read yet may have been
   written first. Each reply keeps its place in the thread, apart from the clock that a start gives it anew, so one
   that comes back late goes before those written after it. If a reply is still unreadable after that half minute, the
-  hold ends: what waited in that thread is kept as Not sent, a notice says why, and Retry sends it. Sending it by
+  hold ends: what waited in that thread (in any, where storage does not even say which have replies) is kept as Not sent, a notice says why, and Retry sends it. Sending it by
   itself would have put it before the missing one, and holding it on would have stopped the thread for good. What the
   person writes from then on goes. The unreadable reply stays stored, and the next start asks for it again. The
   notice says so, as it is sent by itself then. Where storage does not even say which threads have
   replies, the hold ends the same way, with a notice of its own. A stored copy that cannot be read at the moment of a send is not
   taken for one that never left, by a press on Retry neither: another window may have noted there that it went. One that is gone once
-  it can be read was settled by another window, and is not written back. It is
+  it can be read was settled by another window, and is not written back. What ended a reply is noted beside it: one that
+  a daemon has never goes again by a Retry in a window that did not hear of it, and one that was discarded does. The copy is
   not written over, and a daemon that takes repeats twice gets nothing until it can be read. After two minutes the
   reply is May have been delivered, and only Send again sends it. Where the
-  browser cannot even list what is stored, every thread is held for the same time, and then goes on. A browser that
+  browser cannot even list what is stored, every thread is held for the same time, and what is written after it goes. A browser that
   keeps the page from its storage altogether kept nothing there, so nothing is held.
 - **A refusal asks the box, not the caller.** That somebody waits for the answer says nothing about what the
   box holds. If the draft, its files and its chips are all still there, the box keeps them. If not, the
@@ -23470,7 +23478,8 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   Where storage is blocked for good,
   nobody could review at all, so **Keep until reload** takes the comment anyway, and a browser tab asks before
   it is left. That question now covers everything of a started review that is not stored. A changed comment that
-  waits for storage is a draft of its own once another window has submitted or removed the comment it changed.
+  waits for storage is a draft of its own once another window has submitted or removed the comment it changed. A
+  comment or summary that is discarded while storage refuses goes only as it was then: words another window gave it since stay.
 - **The latest thing opened stays in front.** An image link notes what is open at the press: the view, the
   panel, the preview, the draft, dialogs and menus. If something was opened by the time its image comes, the
   viewer stays closed. What was closed meanwhile does not count.
@@ -23885,7 +23894,7 @@ gives itself. That is made from the host's name. Two computers named alike had o
   as well. Words written after the sign-out are as before, and the computers of the account that left do not count for
   them. A build from before this one noted no sign-out. So for an account the day this device came to it counts too, by
   the account's own list of devices, and with nobody signed in, words from before now are nobody's if this device ever
-  checked a computer for an account.
+  checked a computer for an account. A sign-in that is on its way or failed is no evidence either.
 - **Where a thread's words are is remembered with its computer**, not only with the way in, which another pairing takes
   over. A box that opened before its computer was known keeps its place. It is the first computer's that answers
   there, and no later one's.
