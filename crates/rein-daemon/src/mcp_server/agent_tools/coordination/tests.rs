@@ -236,6 +236,27 @@ fn ids(answer: &Value, key: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn a_filtered_match_supplies_no_search_cursor() {
+    let setup = Setup::idle().await;
+    let newer = setup
+        .provider
+        .manager
+        .create_thread(new_thread(&setup.host, &setup.folder, "hiddenneedle"))
+        .await
+        .unwrap();
+    setup.settle(&newer.thread_id).await;
+    let result = setup
+        .ok(
+            "threads_search",
+            json!({"title":"login","query":"hiddenneedle","limit":1}),
+        )
+        .await;
+    assert!(ids(&result, "threads").is_empty());
+    assert!(result.get("next").is_none(), "{result}");
+    setup.stop().await;
+}
+
+#[tokio::test]
 async fn threads_are_listed_searched_and_read_across_the_projects() {
     let setup = Setup::idle().await;
     let target = setup.target.as_str().to_owned();

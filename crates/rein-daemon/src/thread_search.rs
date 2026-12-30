@@ -235,6 +235,7 @@ pub async fn search(
 ) -> Result<SearchPage, JournalError> {
     search_matching(
         journal,
+        Some(visible),
         |id| std::future::ready(visible.contains(&id)),
         raw_query,
         before_seq,
@@ -243,10 +244,10 @@ pub async fn search(
     .await
 }
 
-/// Check access only for a matching message or link. Hidden rows still
-/// advance the global cursor and count towards the same scan limit.
+/// Filter the journal page by scope, then recheck access on each hit.
 pub(crate) async fn search_matching<F: Future<Output = bool>>(
     journal: &dyn Journal,
+    scope: Option<&HashSet<ThreadId>>,
     visible: impl Fn(ThreadId) -> F,
     raw_query: &str,
     before_seq: Option<u64>,
@@ -255,7 +256,7 @@ pub(crate) async fn search_matching<F: Future<Output = bool>>(
     let query = SearchQuery::parse(raw_query);
     let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
     let mut page = SearchPage::default();
-    if query.is_empty() {
+    if query.is_empty() || scope.is_some_and(HashSet::is_empty) {
         return Ok(page);
     }
     let mut seen: HashSet<ThreadId> = HashSet::new();
@@ -263,7 +264,8 @@ pub(crate) async fn search_matching<F: Future<Output = bool>>(
     if before_seq.is_none() {
         let mut by_thread: HashMap<ThreadId, PrLinkRecord> = HashMap::new();
         for link in journal.all_pr_links().await? {
-            if pr_matches(&link, &query)
+            if scope.is_none_or(|ids| ids.contains(&link.thread_id))
+                && pr_matches(&link, &query)
                 && !by_thread.contains_key(&link.thread_id)
                 && visible(link.thread_id.clone()).await
             {
@@ -298,7 +300,7 @@ pub(crate) async fn search_matching<F: Future<Output = bool>>(
             page.next_before_seq = cursor;
             break;
         }
-        let batch: Vec<JournaledMessage> = journal.messages_before(cursor, PAGE).await?;
+        let batch: Vec<JournaledMessage> = journal.messages_before(cursor, PAGE, scope).await?;
         let Some(oldest) = batch.last().map(|message| message.seq) else {
             break;
         };
@@ -768,6 +770,19 @@ mod tests {
                 hit(&journal, "walrus", None).await.as_deref(),
                 Some("kept walrus")
             );
+        }
+
+        #[tokio::test]
+        async fn a_hidden_hit_cannot_exhaust_a_page_or_supply_its_cursor() {
+            let journal = SqliteJournal::in_memory().await.unwrap();
+            for id in ["hidden", "visible"] {
+                append(&journal, id, vec![message(id, MessageRole::User, "needle")]).await;
+            }
+            let page = search(&journal, &visible(&["visible"]), "needle", None, Some(1))
+                .await
+                .unwrap();
+            assert_eq!(page.hits.len(), 1);
+            assert_eq!(page.next_before_seq, None);
         }
 
         #[tokio::test]

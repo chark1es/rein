@@ -1,6 +1,6 @@
 //! `threads_list` and `threads_search`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rein_mcp::provider::ToolError;
@@ -333,11 +333,6 @@ impl AgentToolsProvider {
             Some(wanted) => Some(self.project_named(wanted).await?),
             None => None,
         };
-        let linked = match &pull_request {
-            Some(term) => Some(self.linked_threads(term).await?),
-            None => None,
-        };
-
         // The threads the filters leave, most recently active first.
         let mut order = Vec::new();
         let mut candidates: HashMap<ThreadId, ThreadSummary> = HashMap::new();
@@ -350,9 +345,6 @@ impl AgentToolsProvider {
             }) || title
                 .as_ref()
                 .is_some_and(|title| !title.matches(&summary.title))
-                || linked
-                    .as_ref()
-                    .is_some_and(|linked| !linked.contains_key(&summary.thread_id))
             {
                 continue;
             }
@@ -367,6 +359,17 @@ impl AgentToolsProvider {
             order.push(summary.thread_id.clone());
             candidates.insert(summary.thread_id.clone(), summary);
         }
+
+        let mut allowed: HashSet<_> = order.iter().cloned().collect();
+        let linked = match &pull_request {
+            Some(term) => {
+                let links = self.linked_threads(term, &allowed, caller).await?;
+                order.retain(|id| links.contains_key(id));
+                allowed.retain(|id| links.contains_key(id));
+                Some(links)
+            }
+            None => None,
+        };
 
         let mut found: Vec<Found> = Vec::new();
         // A continued search repeats nothing the first answer already gave.
@@ -408,10 +411,11 @@ impl AgentToolsProvider {
             for _ in 0..MAX_SEARCH_PAGES {
                 let page = self
                     .manager
-                    .search_threads(
+                    .search_threads_in(
                         query,
                         before,
                         Some(u32::try_from(limit).unwrap_or(MAX_HITS)),
+                        Some((&allowed, &self.host, caller)),
                     )
                     .await
                     .map_err(|_| ToolError::tool("Could not search messages"))?;
@@ -483,10 +487,20 @@ impl AgentToolsProvider {
     }
 
     /// The threads linked to a pull request, with the link as written.
-    async fn linked_threads(&self, term: &str) -> Result<HashMap<ThreadId, String>, ToolError> {
+    async fn linked_threads(
+        &self,
+        term: &str,
+        allowed: &HashSet<ThreadId>,
+        caller: &ThreadId,
+    ) -> Result<HashMap<ThreadId, String>, ToolError> {
         let page = self
             .manager
-            .search_threads(term, None, Some(MAX_HITS))
+            .search_threads_in(
+                term,
+                None,
+                Some(MAX_HITS),
+                Some((allowed, &self.host, caller)),
+            )
             .await
             .map_err(|_| ToolError::tool("Could not search pull requests"))?;
         Ok(page

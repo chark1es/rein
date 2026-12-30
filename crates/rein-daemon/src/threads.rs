@@ -19004,9 +19004,25 @@ impl ThreadManager {
         before_seq: Option<u64>,
         limit: Option<u32>,
     ) -> Result<crate::thread_search::SearchPage, crate::journal::JournalError> {
+        self.search_threads_in(query, before_seq, limit, None).await
+    }
+
+    pub(crate) async fn search_threads_in(
+        &self,
+        query: &str,
+        before_seq: Option<u64>,
+        limit: Option<u32>,
+        scope: Option<(&HashSet<ThreadId>, &HostId, &ThreadId)>,
+    ) -> Result<crate::thread_search::SearchPage, crate::journal::JournalError> {
         crate::thread_search::search_matching(
             self.inner.journal.as_ref(),
+            scope.map(|(ids, _, _)| ids),
             |id| async move {
+                if let Some((_, host, caller)) = scope
+                    && &id != caller
+                {
+                    return self.permits_agent_control(&id, host, None).await;
+                }
                 let Ok(handle) = self.inner.handle(&id).await else {
                     return false;
                 };

@@ -2279,12 +2279,14 @@ pub trait Journal: Send + Sync {
         &self,
         before: Option<u64>,
         limit: u32,
+        scope: Option<&HashSet<ThreadId>>,
     ) -> Result<Vec<JournaledMessage>, JournalError> {
         let mut messages: Vec<JournaledMessage> = self
             .read_wire_since_global(0)
             .await?
             .into_iter()
             .filter(|entry| before.is_none_or(|before| entry.seq < before))
+            .filter(|entry| scope.is_none_or(|ids| ids.contains(&entry.thread_id)))
             .filter_map(|entry| match entry.event {
                 Event::ItemCompleted {
                     turn_id,
@@ -5983,9 +5985,13 @@ impl Journal for SqliteJournal {
         &self,
         before: Option<u64>,
         limit: u32,
+        scope: Option<&HashSet<ThreadId>>,
     ) -> Result<Vec<JournaledMessage>, JournalError> {
         // The two `json_extract` terms repeat the partial index's condition,
         // which is what lets SQLite walk `idx_daemon_wire_events_messages`.
+        // Apply the caller's scope before LIMIT so a hidden thread can
+        // neither fill a page nor supply the continuation cursor.
+        let scope = scope.map(serde_json::to_string).transpose()?;
         let rows = sqlx::query(
             "SELECT seq, thread_id,
                     json_extract(event_json, '$.turn_id') AS turn_id,
@@ -5995,10 +6001,13 @@ impl Journal for SqliteJournal {
              WHERE json_extract(event_json, '$.type') = 'item_completed'
                AND json_extract(event_json, '$.item.kind') = 'message'
                AND seq < ?
+               AND (? IS NULL OR thread_id IN (SELECT value FROM json_each(?)))
              ORDER BY seq DESC
              LIMIT ?",
         )
         .bind(before.map_or(i64::MAX, |before| before.min(i64::MAX as u64) as i64))
+        .bind(&scope)
+        .bind(&scope)
         .bind(i64::from(limit))
         .fetch_all(&self.reader)
         .await?;
