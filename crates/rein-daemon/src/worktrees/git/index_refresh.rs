@@ -945,61 +945,65 @@ impl IndexBackup {
         input: Option<&[u8]>,
         limit: Duration,
     ) {
-        let predict = || -> Option<KeptIndex> {
-            let copy = match &self.staged {
-                Some(_) => KeptIndex::of(&self.expected.as_ref()?.0)?,
-                None => match &self.before {
-                    Some(old) => KeptIndex::of(&old.0)?,
-                    None if self.index.try_exists().ok()? => return None,
-                    None => {
-                        let copy = KeptIndex(private_path(&self.index));
-                        if copy.0.try_exists().ok()? {
-                            return None;
-                        }
-                        copy
+        self.expected = self.predict_add(dir, args, input, limit);
+    }
+
+    fn predict_add(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        input: Option<&[u8]>,
+        limit: Duration,
+    ) -> Option<KeptIndex> {
+        let copy = match &self.staged {
+            Some(_) => KeptIndex::of(&self.expected.as_ref()?.0)?,
+            None => match &self.before {
+                Some(old) => KeptIndex::of(&old.0)?,
+                None if self.index.try_exists().ok()? => return None,
+                None => {
+                    let copy = KeptIndex(private_path(&self.index));
+                    if copy.0.try_exists().ok()? {
+                        return None;
                     }
-                },
-            };
-            let started = Instant::now();
-            let mut settings = command(dir);
-            settings.args([
-                "config",
-                "--null",
-                "--name-only",
-                "--get-regexp",
-                r"^(filter\..*\.(clean|process)|hook\..*\.command)$",
-            ]);
-            let (status, names, _) = run_raw_command(&mut settings, limit).ok()?;
-            if !status.success() && status.code() != Some(1) {
+                    copy
+                }
+            },
+        };
+        let started = Instant::now();
+        let mut settings = command(dir);
+        settings.args([
+            "config",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            r"^(filter\..*\.(clean|process)|hook\..*\.command)$",
+        ]);
+        let (status, names, _) = run_raw_command(&mut settings, limit).ok()?;
+        if !status.success() && status.code() != Some(1) {
+            return None;
+        }
+        let mut add = command(dir);
+        add.env("GIT_INDEX_FILE", &copy.0).args(REFRESH_CONFIG);
+        for name in std::str::from_utf8(&names).ok()?.split_terminator('\0') {
+            let (key, _) = name.rsplit_once('.')?;
+            if key.contains('=') {
                 return None;
             }
-            let mut add = command(dir);
-            add.env("GIT_INDEX_FILE", &copy.0).args(REFRESH_CONFIG);
-            for name in std::str::from_utf8(&names).ok()?.split_terminator('\0') {
-                let (key, _) = name.rsplit_once('.')?;
-                if key.contains('=') {
-                    return None;
+            if key.starts_with("filter.") {
+                for setting in ["process=", "clean=", "required=true"] {
+                    add.arg("-c").arg(format!("{key}.{setting}"));
                 }
-                if key.starts_with("filter.") {
-                    for setting in ["process=", "clean=", "required=true"] {
-                        add.arg("-c").arg(format!("{key}.{setting}"));
-                    }
-                } else if key.starts_with("hook.") {
-                    add.arg("-c").arg(format!("{key}.enabled=false"));
-                } else {
-                    return None;
-                }
+            } else if key.starts_with("hook.") {
+                add.arg("-c").arg(format!("{key}.enabled=false"));
+            } else {
+                return None;
             }
-            add.args(args);
-            let result = run_raw_command_with_input(
-                &mut add,
-                input,
-                limit.saturating_sub(started.elapsed()),
-            );
-            let _ = std::fs::remove_file(with_suffix(&copy.0, ".lock"));
-            result.ok()?.0.success().then_some(copy)
-        };
-        self.expected = predict();
+        }
+        add.args(args);
+        let result =
+            run_raw_command_with_input(&mut add, input, limit.saturating_sub(started.elapsed()));
+        let _ = std::fs::remove_file(with_suffix(&copy.0, ".lock"));
+        result.ok()?.0.success().then_some(copy)
     }
 
     /// Called right after each `add` that succeeded.
