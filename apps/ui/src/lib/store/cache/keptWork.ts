@@ -79,7 +79,16 @@ export type Stored = {
 };
 type WorkRow = CacheRow & Stored;
 
-const work = (rows: readonly CacheRow[]) => rows.filter((row) => !isGeneration(row)) as IndexRow[];
+/**
+ * Beside the work: what came from this computer was dropped, and nothing of the
+ * kind is stored again until a hello says that the computer accepts this device.
+ * A write that waited meanwhile finds it in its own transaction.
+ */
+const DROPPED = "origins dropped\n";
+const droppedKey = (target: string): string => `${DROPPED}${target}`;
+
+const work = (rows: readonly CacheRow[]) =>
+  rows.filter((row) => !isGeneration(row) && !row.key.startsWith(DROPPED)) as IndexRow[];
 
 const bothRows = ({ key }: CacheRow) => [
   { store: "work" as const, key },
@@ -225,7 +234,18 @@ export function noteWorkOwner(
     target,
     name,
     // Read now: a computer forgotten from here on must stop what comes later.
-    pass: passOf(() => inTurn(({ fence }) => fence.take([hostKey, target]))),
+    pass: passOf(() =>
+      inTurn(async ({ backend, fence }) => {
+        const generations = await fence.take([hostKey, target]);
+        // It answered, so what comes from it may be kept with the work again.
+        await backend.change("workIndex", (rows) => {
+          const key = droppedKey(target);
+          const isDropped = allows(rows, generations) && rows.some((row) => row.key === key);
+          return isDropped ? { drop: [{ store: "workIndex", key }] } : null;
+        });
+        return generations;
+      }),
+    ),
     stillWanted: () => !retired.has(owner) && !signedOut(),
   };
   owners.set(at, owner);
@@ -334,6 +354,16 @@ export async function dropWorkOrigins(
     if (account && !allows(all, account)) return;
     for (const listener of [...forgetListeners]) listener("stripped", ({ target }) => gone(target));
     const rows = work(all).filter((row) => gone(row.target));
+    // Also of one with nothing stored yet: another tab may be about to.
+    const known = [...owners.values(), ...rows].map(({ target }) => target).filter(gone);
+    await backend.change("workIndex", (now) => {
+      if (account && !allows(now, account)) return null;
+      const put = [...new Set(known)].filter(gone).map((target) => ({
+        store: "workIndex" as const,
+        row: { key: droppedKey(target) },
+      }));
+      return put.length > 0 ? { put } : null;
+    });
     for (const { target, name = "" } of rows) left.set(target, name || (left.get(target) ?? ""));
     for (const { key, revision } of rows.filter((row) => !row.stripped)) {
       const stored = await backend.get<WorkRow>("work", key);
@@ -440,6 +470,8 @@ export type KeptWork<T> = {
    * latest word (`pending`), and the database hears them in order.
    */
   remove: (owner: WorkOwner, parts: readonly string[]) => void;
+  /** Removes an entry whichever window wrote it: it may hold what must not be stored at all. */
+  purge: (owner: WorkOwner, parts: readonly string[]) => void;
   /** Whether the last value written is stored, so that a reload finds it. */
   holds: (owner: WorkOwner, parts: readonly string[]) => boolean;
   /**
@@ -478,7 +510,7 @@ export function createKeptWork<T>(
   kind: string,
   { maxChars, sizeOf, mayKeep = () => true, split, join, onElsewhere, onDiscard }: Options<T>,
 ): KeptWork<T> {
-  type Pending = { owner: WorkOwner; value: T | null };
+  type Pending = { owner: WorkOwner; value: T | null; whoever?: boolean };
   /** Values not stored yet, and entries not removed yet (null). */
   const pending = new Map<string, Pending>();
   const saving = new Map<string, { entry: Pending; done: Promise<void> }>();
@@ -507,7 +539,10 @@ export function createKeptWork<T>(
   };
 
   /** Whether the entry needs no further try: stored, removed, or not to be kept any more. */
-  async function settle(key: string, { owner, value: given }: Pending): Promise<boolean> {
+  async function settle(
+    key: string,
+    { owner, value: given, whoever = false }: Pending,
+  ): Promise<boolean> {
     const generations = await owner.pass();
     // Asked here and not for every letter typed: it reads the whole text.
     const isAllowed = given !== null && mayKeep(given, partsOf(key)?.parts ?? []);
@@ -525,6 +560,7 @@ export function createKeptWork<T>(
         // be lost, and a removal must still find what it left.
         const isOurs =
           !there ||
+          whoever ||
           there.revision === seen.get(key)?.revision ||
           there.revision.startsWith(`${page}-`);
         if (value === null) {
@@ -537,8 +573,20 @@ export function createKeptWork<T>(
         if (others.reduce((sum, row) => sum + row.size, size) > maxChars) return null;
         settled = true;
         const { hostKey, target, name } = owner;
-        const row = { key, kind, hostKey, target, name, revision, size, updatedAt: Date.now() };
-        const stored: WorkRow = { key, ...split(value, partsOf(key)?.parts ?? []) };
+        const isStripped = rows.some((other) => other.key === droppedKey(target));
+        const row = {
+          key,
+          kind,
+          hostKey,
+          target,
+          name,
+          revision,
+          size,
+          updatedAt: Date.now(),
+          ...(isStripped ? { stripped: true } : {}),
+        };
+        const words = split(value, partsOf(key)?.parts ?? []);
+        const stored: WorkRow = { key, ...words, ...(isStripped ? { origin: null } : {}) };
         return {
           put: [
             { store: "workIndex", row },
@@ -573,11 +621,11 @@ export function createKeptWork<T>(
     if (pending.size > 0) timer ??= setTimeout(flush, KEPT_WORK_RETRY_MS);
   }
 
-  function put(owner: WorkOwner, parts: readonly string[], value: T | null): void {
+  function put(owner: WorkOwner, parts: readonly string[], value: T | null, whoever = false): void {
     const key = keyOf(owner, parts);
     clock += 1;
     touched.set(key, clock);
-    pending.set(key, { owner, value });
+    pending.set(key, { owner, value, whoever });
   }
 
   async function readAll(owner: WorkOwner, parts: readonly string[]): Promise<KeptEntry<T>[]> {
@@ -710,6 +758,10 @@ export function createKeptWork<T>(
       put(owner, parts, null);
       // Once the code that asked is done: work that is only being moved about is
       // put back by then, and its row was never gone.
+      queueMicrotask(() => void flush());
+    },
+    purge(owner, parts) {
+      put(owner, parts, null, true);
       queueMicrotask(() => void flush());
     },
     holds(owner, parts) {
