@@ -784,8 +784,10 @@ export class ThreadCache {
   async keepMachines(keep: ReadonlySet<string>, asked?: Pass): Promise<void> {
     const leaves = (target: string) =>
       target.startsWith("machine:") && !keep.has(target.slice("machine:".length));
-    const account = await asked?.();
+    // In its place in the queue at once: a save asked for right after this comes
+    // after it, and is refused.
     return this.serial(async () => {
+      const account = await asked?.();
       await this.forget((pointers) => {
         const leaving = [
           ...pointers.map(({ key }) => key),
@@ -827,9 +829,12 @@ export class ThreadCache {
     });
   }
 
-  /** The account as it is now, for what is asked of it and answered later ({@link keepMachines}). */
+  /**
+   * The account as it is now, for what is asked of it and answered later
+   * ({@link keepMachines}). Beside the queue, since a step in it waits for this.
+   */
   account(): Pass {
-    return passOf(() => this.serial(() => this.fence.take([])));
+    return passOf(() => this.fence.take([]));
   }
 
   /** Forgets everything saved, whichever tab saved it, and refuses what other tabs still write. */

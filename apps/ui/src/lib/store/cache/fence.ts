@@ -79,11 +79,17 @@ export class Fence {
     private readonly store: CacheStoreName,
   ) {}
 
-  /** Reads the database's generation, once: before anything a later write is made from. */
-  async open(): Promise<void> {
-    if (this.id !== undefined) return;
+  /**
+   * Reads the database's generation, once: before anything a later write is made
+   * from. Returns the one that was there when it was asked: a sign-out here that
+   * comes meanwhile names a new one, which this neither returns nor undoes.
+   */
+  async open(): Promise<string | null> {
+    if (this.id !== undefined) return this.id;
     const row = await this.backend.get<GenerationRow>(this.store, GENERATION);
-    this.id = row?.id ?? null;
+    const found = row?.id ?? null;
+    if (this.id === undefined) this.id = found;
+    return found;
   }
 
   /**
@@ -92,7 +98,7 @@ export class Fence {
    * here, until this tab is loaded again or forgets that computer itself.
    */
   async take(names: readonly string[]): Promise<Generations> {
-    await this.open();
+    const id = await this.open();
     if (!names.every((name) => this.scopes.has(name))) {
       const rows = await this.backend.getAll<GenerationRow>(this.store);
       for (const name of names) {
@@ -103,7 +109,7 @@ export class Fence {
       this.together.set(name, new Set([...(this.together.get(name) ?? []), ...names]));
     }
     return new Map([
-      [GENERATION, this.id ?? null],
+      [GENERATION, id],
       ...names.map((name) => [scopeKey(name), this.scopes.get(name) ?? null] as const),
     ]);
   }

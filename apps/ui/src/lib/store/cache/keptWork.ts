@@ -365,9 +365,17 @@ function tellForgotten(gone: (owner: Whose) => boolean, left: (owner: Whose) => 
   ownersChanged();
 }
 
-/** The account as it is now, for what is asked of it and answered later. */
+/**
+ * The account as it is now, for what is asked of it and answered later. Beside
+ * the queue, since a step in it waits for this.
+ */
 export function workAccount(): Pass {
-  return passOf(() => inTurn(({ fence }) => fence.take([])));
+  return passOf(async () => {
+    const db = openDatabase();
+    // i18n-ignore-next-line: an internal failure; never shown
+    if (!db) throw new Error("kept work: no database");
+    return db.fence.take([]);
+  });
 }
 
 /**
@@ -415,9 +423,9 @@ export async function dropWorkOrigins(
   asked?: Pass,
 ): Promise<{ target: string; name: string; host: null }[]> {
   const left = new Map<string, string>();
-  const account = await asked?.().catch(() => null);
-  if (account === null) return [];
+  // In its place in the queue at once, before whatever is stored after it.
   await inTurn(async ({ backend }) => {
+    const account = await asked?.();
     const all = await backend.getAll("workIndex");
     if (account && !allows(all, account)) return;
     for (const listener of [...forgetListeners]) listener("stripped", ({ target }) => gone(target));
