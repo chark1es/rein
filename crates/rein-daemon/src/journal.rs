@@ -4114,11 +4114,10 @@ async fn insert_send_receipt_on(
             .bind(queued)
             .execute(&mut *conn)
             .await?;
-        if queued {
-            for row in rows {
-                if row.try_get::<Option<String>, _>("after_told")?.is_none() {
-                    save_final_on(conn, pr_watch_from_row(row)?).await?;
-                }
+        // Earlier remarks may still be queued when the final notice starts at once.
+        for row in rows {
+            if row.try_get::<Option<String>, _>("after_told")?.is_none() {
+                save_final_on(conn, pr_watch_from_row(row)?).await?;
             }
         }
         sqlx::query(
@@ -6928,8 +6927,8 @@ impl Journal for SqliteJournal {
         // An older snapshot can have been taken while a send was in flight.
         // A committed receipt always wins over that snapshot. Keep the
         // receipt until no snapshot can still contain the pending ticket.
-        let accepted: std::collections::HashMap<String, bool> =
-            sqlx::query_as::<_, (String, bool)>("SELECT ticket,queued FROM daemon_pr_receipts")
+        let accepted: std::collections::HashSet<String> =
+            sqlx::query_scalar::<_, String>("SELECT ticket FROM daemon_pr_receipts")
                 .fetch_all(&mut *transaction)
                 .await?
                 .into_iter()
@@ -6968,18 +6967,15 @@ impl Journal for SqliteJournal {
             let mut dispatch = None;
             let mut after = None;
             if let Some((ticket, cursor)) = &watch.dispatch {
-                match accepted.get(ticket) {
-                    Some(queued) if cursor.is_none() => {
-                        if *queued {
-                            save_final_on(&mut transaction, watch.clone()).await?;
-                        }
+                if accepted.contains(ticket) {
+                    let Some(cursor) = cursor else {
+                        save_final_on(&mut transaction, watch.clone()).await?;
                         continue;
-                    }
-                    Some(_) => told = cursor.as_deref(),
-                    None => {
-                        dispatch = Some(ticket.as_str());
-                        after = cursor.as_deref();
-                    }
+                    };
+                    told = Some(cursor.as_str());
+                } else {
+                    dispatch = Some(ticket.as_str());
+                    after = cursor.as_deref();
                 }
             }
             let ceiling = match watch.grant.as_ref().and_then(|grant| grant.ceiling) {
@@ -8572,6 +8568,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_pr_receipt_commits_with_the_send_and_survives_an_older_snapshot() {
+        check_pr_receipt(Some(rein_protocol::QueuedMessageId::new("qm_1"))).await;
+    }
+
+    #[tokio::test]
+    async fn an_immediate_final_notice_also_preserves_the_receipt_for_earlier_remarks() {
+        check_pr_receipt(None).await;
+    }
+
+    async fn check_pr_receipt(queued_message_id: Option<rein_protocol::QueuedMessageId>) {
         let journal = SqliteJournal::in_memory().await.unwrap();
         let thread = ThreadId::new("th_pr_receipt");
         let ticket = format!("{}2:batch", crate::pr_links::RECEIPT_PREFIX);
@@ -8579,7 +8584,7 @@ mod tests {
             client_message_id: ticket.clone(),
             turn_id: TurnId::new("turn_1"),
             seq: 7,
-            queued_message_id: Some(rein_protocol::QueuedMessageId::new("qm_1")),
+            queued_message_id,
             unrecorded: false,
             recorded_at: Utc::now(),
         };
