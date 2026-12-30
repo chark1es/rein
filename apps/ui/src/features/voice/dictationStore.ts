@@ -1,5 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 
+import { onAccountTeardown } from "@/features/remote/accountTeardown";
 import type { DictationSettings, ProtoError } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
 import { dismissToast, getClient, useApp } from "@/lib/store/appStore";
@@ -217,3 +218,6 @@ export function useKeptRecording(scope: string): boolean {
     () => false,
   );
 }
+
+// Only a window that loaded this feature can have account data to forget.
+onAccountTeardown(dropFailedRecording);

@@ -10,7 +10,7 @@ import { useTranslation } from "react-i18next";
 
 import { PhoneSelectBar } from "@/components/inbox/BulkThreadActions";
 import { PhoneBackButton } from "@/components/shell/PhoneBack";
-import { pendingMcpApprovals, useMcp } from "@/features/mcp/store";
+import { pendingMcpApprovals, useMcp } from "@/features/mcp/inventory";
 import { useSelectMode } from "@/features/threads/selection";
 import type { ThreadSummary } from "@/gen";
 import { useNow } from "@/hooks/use-now";
