@@ -262,16 +262,17 @@
       "createPr": "Crear PR en {{repo}}"
     },
     "phase": {
-      "generating_message": "Escribiendo el mensaje de commit…",
+      "generating_message": "Escribiendo mensaje…",
       "committing": "Haciendo commit…",
       "pushing": "Haciendo push…",
       "pulling": "Haciendo pull…",
-      "creating_branch": "Creando la rama…",
-      "generating_pr": "Escribiendo la pull request…",
-      "opening_pr": "Abriendo la pull request…",
-      "checking_pr": "Buscando una pull request abierta…"
+      "creating_branch": "Creando rama…",
+      "generating_pr": "Escribiendo PR…",
+      "opening_pr": "Abriendo PR…",
+      "checking_pr": "Buscando PR…"
     },
     "hint": {
+      "approval": "Responde primero a la aprobación.",
       "loading": "Leyendo el estado de git…",
       "unavailable": "El estado de git no está disponible.",
       "unavailableBecause": "El estado de git no está disponible: {{error}}",

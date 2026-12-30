@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
-import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { SwapLabel } from "@/components/common/SwapLabel";
+import { HeldGroup, LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import {
   type FieldSpec,
@@ -159,23 +160,29 @@ export function AutoResumeSettings() {
 
 type PolicyField = keyof AutoResumePolicy;
 
+/** What a new computer has, drawn until the ones in scope have answered. */
+const NEW_POLICY: ScopedAutoResumePolicy = {
+  failover: false,
+  max_wait_ms: 6 * 60 * 60_000,
+  // The daemon's own words, which are not translated: they fill the same lines.
+  prompt:
+    "The usage limit reset. Continue the work from where you stopped; do not repeat completed steps.",
+  jitter_ms: 5_000,
+  observed: 0,
+};
+
 function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy> }) {
   const { t } = useTranslation(["settings", "common"]);
-  const { value: policy, saving, error, mixed } = scoped;
+  const { value: stored, saving, error, mixed } = scoped;
   // Only the fields edited here: every other field shows the latest policy,
   // so a change made on another device since shows as soon as it is read.
   const [edits, setEdits] = useState<Partial<AutoResumePolicy>>({});
 
-  if (!policy) {
-    return error ? (
-      <p className="q-danger text-xs mt-2">{errorWords(error).message}</p>
-    ) : (
-      <LoadingState label={t("common:loading")}>
-        <Skeleton className="h-3 w-60 rounded-sm" />
-        <Skeleton className="mt-4 h-30 rounded-md" />
-      </LoadingState>
-    );
+  if (!stored && error) {
+    return <p className="q-danger text-xs mt-2">{errorWords(error).message}</p>;
   }
+  const held = stored === null;
+  const policy = stored ?? NEW_POLICY;
 
   const draft: ScopedAutoResumePolicy = { ...policy, ...edits };
   const edited = Object.keys(edits) as PolicyField[];
@@ -205,7 +212,7 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
     <>
       <p className="lead">{t("resume.lead")}</p>
 
-      <div className="q-group">
+      <HeldGroup waiting={held} label={t("common:loading")}>
         <h2>{t("resume.policy")}</h2>
         <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
         <div className="q-field">
@@ -321,10 +328,10 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
             disabled={saving || edited.length === 0}
             onClick={save}
           >
-            {saving ? t("common:saving") : t("resume.savePolicy")}
+            <SwapLabel labels={[t("resume.savePolicy"), t("common:saving")]} on={saving} />
           </button>
         </div>
-      </div>
+      </HeldGroup>
     </>
   );
 }

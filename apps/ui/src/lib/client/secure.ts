@@ -79,6 +79,12 @@ export const IDLE_TICK_MS = 250;
 export const HIDDEN_TICK_MS = 500;
 
 /**
+ * A tick this much later than it was set for, by the wall clock, means the
+ * device slept in between: well past any delay of a busy page.
+ */
+export const SLEEP_GAP_MS = 5_000;
+
+/**
  * How long after the last frame in or out the fast tick is kept: enough for
  * the delayed ack (40 ms) and several retransmits (250 ms each).
  */
@@ -208,6 +214,8 @@ export type RemoteTransportConfig = {
   machineId: string;
   /** Storage key for the resume ticket, so machines do not share tickets. */
   sessionKey?: string;
+  /** Asked right before a ticket is kept under `sessionKey`; false keeps none. */
+  keepTicket?: (() => boolean) | null;
   /**
    * The machine's latest candidate paths. Read on every re-dial, so an
    * address the daemon republished (a new DHCP lease, Wi-Fi to Ethernet)
@@ -458,6 +466,11 @@ export class SecureTransport implements Transport {
   private timerDelay = 0;
   /** The `nowMs()` target of the pending engine-deadline timer. */
   private timerDeadline = 0;
+  /**
+   * The wall-clock time the pending tick is due, or null when the page was
+   * hidden as it was set: a browser holds back a hidden page's timers itself.
+   */
+  private timerDueAt: number | null = null;
   /** When `wasm.tick` last ran, used to enforce `MIN_TICK_GAP_MS`. */
   private lastTickAt = 0;
   /**
@@ -1774,6 +1787,12 @@ export class SecureTransport implements Transport {
     this.timer = null;
     this.timerDeadline = 0;
     if (!this.wasm) return;
+    const slept =
+      this.timerDueAt !== null && !pageHidden() && Date.now() - this.timerDueAt > SLEEP_GAP_MS;
+    this.timerDueAt = null;
+    // Before the engine judges its paths by a silence that was this device's.
+    if (slept) this.handlers?.onSlept?.();
+    if (!this.wasm || this.notifiedClose || this.closedByUs) return;
     this.dropSilentRelay();
     // Dropping the last path can end the session, and may have set a timer.
     if (!this.wasm || this.notifiedClose || this.closedByUs) return;
@@ -1821,7 +1840,7 @@ export class SecureTransport implements Transport {
       sinceTrafficMs: nowMs() - this.lastTrafficAt,
       hidden: pageHidden(),
     });
-    this.timer = setTimeout(() => this.tick(), this.timerDelay);
+    this.startTimer(this.timerDelay);
   }
 
   /**
@@ -1880,7 +1899,7 @@ export class SecureTransport implements Transport {
     this.stopTimer();
     this.timerDeadline = target;
     this.timerDelay = delay;
-    this.timer = setTimeout(() => this.tick(), delay);
+    this.startTimer(delay);
   }
 
   /** A frame went out or came in: ticks come fast again, from now. */
@@ -2067,7 +2086,15 @@ export class SecureTransport implements Transport {
     const code = closeCodeFor(reason, this.established, this.resumeAttempted, hasPendingPairing());
     // `finishClose` frees the wasm object; defer so the current wasm callback
     // has returned its borrow.
-    queueMicrotask(() => this.finishClose(code, reason, false, this.closeFailure() ?? undefined));
+    queueMicrotask(() =>
+      this.finishClose(
+        code,
+        reason,
+        false,
+        // Trouble on a path does not explain a revocation away.
+        code === 4403 ? undefined : (this.closeFailure() ?? undefined),
+      ),
+    );
   }
 
   /** Tears down this attempt quietly and starts a new logical session. */
@@ -2144,6 +2171,11 @@ export class SecureTransport implements Transport {
     this.finishClose(1011, message, false);
   }
 
+  private startTimer(delay: number): void {
+    this.timerDueAt = pageHidden() ? null : Date.now() + delay;
+    this.timer = setTimeout(() => this.tick(), delay);
+  }
+
   private stopTimer(): void {
     if (this.timer !== null) {
       clearTimeout(this.timer);
@@ -2153,6 +2185,7 @@ export class SecureTransport implements Transport {
   }
 
   private persistSession(session: StoredSession): void {
+    if (this.options.remote?.keepTicket?.() === false) return;
     void writeJson(this.sessionKey, session);
   }
 }
@@ -2181,13 +2214,6 @@ function dedupePaths(paths: readonly PathConfig[]): PathConfig[] {
 }
 
 /**
- * Maps an engine close reason to a WebSocket close code.
- *
- * `ReinClient` treats 4401 and 4403 as fatal, so a stale resume token or a
- * stale one-time PSK must not immediately become fatal while a fresh session
- * can still be attempted.
- */
-/**
  * The close for a session whose every path was lost. `detail` is the engine's
  * own text, shown as sent; without one the client words the failure itself
  * from the kind, so it follows the language.
@@ -2202,6 +2228,18 @@ export function noSecurePathClose(detail: string | null | undefined): {
   };
 }
 
+/**
+ * Maps an engine close reason to a WebSocket close code.
+ *
+ * `ReinClient` treats 4401 and 4403 as fatal, so a stale resume token or a
+ * stale one-time PSK must not immediately become fatal while a fresh session
+ * can still be attempted. 4403 is only for a device the daemon says it
+ * revoked: what is saved of the computer is deleted then (`deviceRevoked`).
+ *
+ * "handshake failed" is a failed connection, tried again: the daemon also
+ * answers it when several opens of one device are pending at once, and nothing
+ * in it tells that from a handshake it could not read.
+ */
 function closeCodeFor(
   reason: string,
   established: boolean,
@@ -2211,7 +2249,7 @@ function closeCodeFor(
   const text = reason.toLowerCase();
   if (text.includes("revoked")) return 4403;
   if (text.includes("unsupported")) return 4402;
-  if (text.includes("not paired") || text.includes("handshake failed")) {
+  if (text.includes("not paired")) {
     return established || (!resumeAttempted && !pendingPairing) ? 4401 : 1011;
   }
   if (text.includes("already in use")) return 1011;

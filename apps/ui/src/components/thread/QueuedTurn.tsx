@@ -72,7 +72,9 @@ export function QueuedTurn({
         </span>
         <span className="q-faint">{sendNowHint(summary, message)}</span>
       </div>
-      <div className="q-queued-text">{message.text}</div>
+      <div className="q-queued-text" dir="auto">
+        {message.text}
+      </div>
       {message.attachments.length > 0 ? (
         <MessageAttachments attachments={message.attachments} align="start" />
       ) : null}

@@ -24,6 +24,8 @@ const fake = vi.hoisted(() => {
       { name: string }
     >,
     online: { atlas: true, orion: true } as Record<string, boolean>,
+    /** A computer whose link is neither up nor given up, over `online`. */
+    link: {} as Record<string, { status: string; downSince?: number | null }>,
     // The computer in front's connection, as the store keeps it.
     connection: { status: "online" },
   };
@@ -46,7 +48,9 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
   const slice = (key: string) =>
     key in fake.state.online
       ? {
-          connection: { status: fake.state.online[key] ? "online" : "offline" },
+          connection: fake.state.link[key] ?? {
+            status: fake.state.online[key] ? "online" : "offline",
+          },
           threadLifecycle: fake.lifecycle[key] ?? 4,
           continueAfterRestart: true,
           managedPolicy: fake.policies[key] ?? null,
@@ -103,7 +107,9 @@ const { PreviewTunnelSetting } = await import("@/features/access/AccessSettings"
 const { ProxySettings } = await import("@/features/proxy/ProxySettings");
 const { HarnessSettings } = await import("@/features/harnesses/HarnessSettings");
 const { resetScopedResourcesForTests } = await import("./resource");
-const { resetSettingsScope, setSettingsScope } = await import("./scope");
+const { beginSettingsVisit, resetSettingsScope, setSettingsScope } = await import("./scope");
+const { ScopedPage } = await import("./ScopedPage");
+const { SCOPE_GRACE_MS } = await import("./scope");
 const { SettingsScopeBar } = await import("./SettingsScopeBar");
 
 function lifecycle(overrides: Partial<ThreadLifecycleSettings>): ThreadLifecycleSettings {
@@ -337,6 +343,7 @@ function notify() {
 
 beforeEach(() => {
   fake.state.online = { atlas: true, orion: true };
+  fake.state.link = {};
   fake.getClient.mockClear();
   resetScopedResourcesForTests();
   resetComputerStoresForTests();
@@ -925,6 +932,102 @@ describe("a form of several fields under All computers", () => {
       expect((screen.getByLabelText("Branch prefix") as HTMLInputElement).value).toBe("orion/"),
     );
   });
+});
+
+describe("a computer whose link drops while its page is open (ADR-297)", () => {
+  let endVisit: () => void = () => undefined;
+  const links = (link: typeof fake.state.link) =>
+    act(() => {
+      fake.state.link = link;
+      notify();
+    });
+
+  beforeEach(() => {
+    daemon("atlas", lifecycle({}));
+    daemon("orion", lifecycle({}));
+    setSchedulesRequesterForTests(async () => ({ type: "schedules", tasks: [] }) as never);
+    endVisit = beginSettingsVisit();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    act(() => endVisit());
+    setSchedulesRequesterForTests(null);
+  });
+
+  /** orion's Scheduled tasks with a prompt typed into a new one. */
+  async function typeTask(): Promise<HTMLTextAreaElement> {
+    act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
+    renderOpen(
+      <>
+        <SettingsScopeBar />
+        <ScopedPage>
+          <SchedulesSettings />
+        </ScopedPage>
+      </>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "New task" }));
+    const prompt = (await screen.findByRole("textbox", { name: "Prompt" })) as HTMLTextAreaElement;
+    fireEvent.change(prompt, { target: { value: "Review the diff." } });
+    return prompt;
+  }
+
+  it("keeps an unsaved task through a blip, and only holds its Save", async () => {
+    const prompt = await typeTask();
+    const save = screen.getByRole("button", { name: "Save task" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(false);
+
+    links({ orion: { status: "degraded", downSince: Date.now() } });
+    // The same field, never mounted again, and nothing says orion is gone.
+    expect(screen.getByRole("textbox", { name: "Prompt" })).toBe(prompt);
+    expect(prompt.value).toBe("Review the diff.");
+    expect(save.disabled).toBe(true);
+    expect(screen.queryByText(/orion is not reachable/)).toBeNull();
+
+    links({});
+    expect(screen.getByRole("textbox", { name: "Prompt" })).toBe(prompt);
+    expect(save.disabled).toBe(false);
+  });
+
+  it("says so once the drop lasts, and still keeps what was typed", async () => {
+    const prompt = await typeTask();
+    vi.useFakeTimers();
+    links({ orion: { status: "degraded", downSince: Date.now() } });
+    act(() => {
+      vi.advanceTimersByTime(SCOPE_GRACE_MS - 1_000);
+    });
+    expect(screen.queryByText(/orion is not reachable/)).toBeNull();
+    act(() => {
+      vi.advanceTimersByTime(1_000);
+    });
+    expect(screen.getByText(/orion is not reachable/)).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "Prompt" })).toBe(prompt);
+    expect(prompt.value).toBe("Review the diff.");
+  });
+
+  // Seen online earlier in this visit, or not at all yet.
+  it.each([true, false])(
+    "shows a computer that has not answered yet as loading, without a notice (seen before: %s)",
+    async (seen) => {
+      if (!seen) act(() => endVisit());
+      links({ atlas: { status: "connecting" }, orion: { status: "connecting" } });
+      if (!seen) endVisit = beginSettingsVisit();
+      render(
+        <>
+          <SettingsScopeBar />
+          <SchedulesSettings />
+        </>,
+      );
+      // Said to a screen reader, and shown as placeholders.
+      await waitFor(() =>
+        expect(
+          screen.getAllByRole("status").some((status) => status.textContent === "Loading…"),
+        ).toBe(true),
+      );
+      expect(document.querySelector('[data-slot="skeleton"]')).not.toBeNull();
+      expect(screen.queryByText(/not connected/)).toBeNull();
+      expect(screen.queryByText("Offline")).toBeNull();
+    },
+  );
 });
 
 describe("Settings → Scheduled tasks under the Settings scope", () => {
@@ -1694,6 +1797,8 @@ describe("settings an administrator locks", () => {
     const orion = daemon("orion", lifecycle({ auto_settle_after_days: 7 }));
     renderOpen(<AutoSettleSettings />);
     const days = (await screen.findByLabelText("Days before settling")) as HTMLInputElement;
+    // Past the stand-in values drawn while the computers are asked.
+    await waitFor(() => expect(days.closest("[data-held]")).toBeNull());
     await waitFor(() => expect(days.value).toBe("7"));
     expect(days.disabled).toBe(false);
     await screen.findByText(/^atlas doesn’t let this device change this/);

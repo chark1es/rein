@@ -266,6 +266,18 @@ describe("Settings → Sync (ADR-249)", () => {
 });
 
 describe("the Labs switch", () => {
+  it("keeps its switch, and the hint's room, for someone who is signed out", async () => {
+    setVaultSwitchApiForTests({ read: async () => null, write: async () => null });
+    const { container } = render(<SyncLabsGroup />);
+    const toggle = screen.getByRole("switch");
+    await screen.findByText("Sign in to rein-connect to sync between computers.");
+    // The same switch, off and not usable: its row does not change shape.
+    expect(screen.getByRole("switch")).toBe(toggle);
+    expect(toggle.hasAttribute("data-disabled")).toBe(true);
+    const held = [...container.querySelectorAll<HTMLElement>(".s [data-text]")];
+    expect(held.some((node) => node.dataset.text?.startsWith("Keep memory"))).toBe(true);
+  });
+
   it("is off by default and turns the account's switch", async () => {
     const writes: boolean[] = [];
     setVaultSwitchApiForTests({

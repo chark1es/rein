@@ -41,6 +41,7 @@ vi.mock("@tanstack/react-virtual", () => ({
       return { index, key: getItemKey(index), start: paddingStart + index * 160, size: 160 };
     },
     measureElement: () => undefined,
+    containerRef: () => undefined,
     scrollToIndex: virtual.scrollToIndex,
     scrollToOffset: virtual.scrollToOffset,
     scrollToEnd: () => undefined,

@@ -1,7 +1,8 @@
-import { ChevronDownIcon } from "lucide-react";
+import { ChevronDownIcon, XIcon } from "lucide-react";
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { Tip } from "@/components/ui/tooltip";
 import { problemAction } from "@/lib/client/connectionStatus";
 import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
@@ -20,9 +21,12 @@ import {
 } from "./useConnectionProblem";
 
 /**
- * The desktop connection banner (ADR-092): what is wrong in one plain
+ * The desktop connection notice (ADR-092): what is wrong in one plain
  * sentence, the one action that helps, and a Details disclosure with the
- * steps and the facts to copy. Cached content stays on screen beneath it.
+ * steps and the facts to copy. It floats under the header row with the other
+ * notices (ADR-299), so a link that drops and returns never moves the screen.
+ * An outage can last, and a card covers what is under it, so the person can
+ * put it away; another problem, or the next outage, shows it again.
  *
  * It is for failures only. A connection still coming up, or one rein has been
  * bringing back for less than `RECONNECT_GRACE_MS`, is loading: the toast in
@@ -32,13 +36,7 @@ import {
  * connection retrying could fix is the sidebar notice's to say; a blocked
  * reason is always said here (`sidebarSpeaksFor`).
  */
-export function OfflineBanner({
-  inline = false,
-  beside = "surface",
-}: {
-  inline?: boolean;
-  beside?: "surface" | "threads";
-}) {
+export function OfflineBanner({ beside = "surface" }: { beside?: "surface" | "threads" }) {
   const { problem, name } = useConnectionProblem();
   // Saved threads are worth a word only where threads are on screen, not
   // above Settings, Usage or Pull requests.
@@ -50,10 +48,13 @@ export function OfflineBanner({
   const { t } = useTranslation("shell");
   const reconnecting = useReconnectGrace(problem);
   const [open, setOpen] = useState(false);
+  /** The problem the person put away. */
+  const [hidden, setHidden] = useState<string | null>(null);
   const detailsId = useId();
+  if (!problem && hidden !== null) setHidden(null);
 
   if (beside === "threads" && sidebarOpen && sidebarSpeaksFor(problem, status)) return null;
-  if (!problem || reconnecting) return null;
+  if (!problem || reconnecting || problem.reason === hidden) return null;
 
   const secondary = connectionSecondary(problem, lastSyncAt, t, savedAt, beside === "threads");
   const action = problemAction(problem);
@@ -61,8 +62,7 @@ export function OfflineBanner({
 
   return (
     <div
-      className={cn("q-banner wrap q-conn", !inline && "q-banner-top", open && "open")}
-      style={inline ? { flex: "none", margin: "0 12px 8px" } : undefined}
+      className={cn("q-banner wrap q-conn q-notice-card", open && "open")}
       data-reason={problem.reason}
     >
       <span className="ic">
@@ -97,6 +97,19 @@ export function OfflineBanner({
           {label}
         </button>
       ) : null}
+      <Tip label={t("toasts.dismiss")}>
+        <button
+          type="button"
+          className="q-ibtn q-notice-x"
+          aria-label={t("toasts.dismiss")}
+          onClick={() => {
+            setOpen(false);
+            setHidden(problem.reason);
+          }}
+        >
+          <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+        </button>
+      </Tip>
       {open ? <ConnectionDetails id={detailsId} problem={problem} name={name} /> : null}
     </div>
   );

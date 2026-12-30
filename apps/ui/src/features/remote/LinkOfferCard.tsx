@@ -278,7 +278,10 @@ function DaemonOffer({ offer }: { offer: DaemonLinkOffer }) {
 export function LinkOfferCard() {
   const offer = useSyncExternalStore(subscribeLinkOffer, currentLinkOffer, currentLinkOffer);
   if (offer === null) return null;
-  if (offer.kind === "direct") return <DirectOffer offer={offer} />;
-  if (offer.kind === "daemon") return <DaemonOffer offer={offer} />;
-  return <ConnectOffer offer={offer} />;
+  // Keyed by all it says: the button that accepts one link is never the next one's,
+  // nor the same link's once it would replace another computer.
+  const key = JSON.stringify(offer);
+  if (offer.kind === "direct") return <DirectOffer key={key} offer={offer} />;
+  if (offer.kind === "daemon") return <DaemonOffer key={key} offer={offer} />;
+  return <ConnectOffer key={key} offer={offer} />;
 }

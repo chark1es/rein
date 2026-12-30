@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { ManagedFolderSettings } from "@/features/projects/ManagedFolderSettings";
 import {
@@ -181,7 +182,7 @@ function BranchPrefixForm({ scoped }: { scoped: ScopedSettings<WorktreeSettingsV
               });
             }}
           >
-            {scoped.saving ? t("common:saving") : t("common:save")}
+            <SwapLabel labels={[t("common:save"), t("common:saving")]} on={scoped.saving} />
           </button>
         </div>
       </div>
@@ -262,7 +263,7 @@ function WorktreeLocation({ computer }: { computer: ScopeComputer }) {
             disabled={disabled || !dirty}
             onClick={saveLocation}
           >
-            {saving ? t("common:saving") : t("common:save")}
+            <SwapLabel labels={[t("common:save"), t("common:saving")]} on={saving} />
           </button>
         </div>
       </div>
@@ -311,6 +312,7 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
     store.dismissWorktreeOutcome();
   }, [current, store]);
 
+  const settings = useComputerSetting(worktreeSettingsResource, part.computer);
   const inUse = inUseWorktrees(rows);
   const settled = settledWorktrees(rows);
   const clearable = clearableWorktrees(rows);
@@ -340,103 +342,112 @@ function ComputerWorktrees({ part }: { part: SettingsComputer }) {
   return (
     <>
       <WorktreeLocation computer={part.computer} />
-      <WorktreeCleanup computer={part.computer} />
+      {/* The computer's settings say whether it cleans up by itself: what stands
+          under that group waits for them, so it never gives way to it. */}
+      {settings.waiting ? null : (
+        <>
+          <WorktreeCleanup computer={part.computer} />
 
-      {/* The other folder rein manages on this machine: where clones go. */}
-      <ManagedFolderSettings computer={part.computer} />
+          {/* The other folder rein manages on this machine: where clones go. */}
+          <ManagedFolderSettings computer={part.computer} />
 
-      {page.kind === "groups" && inUse.length > 0 ? (
-        <div className="q-group">
-          <div className="q-group-head">
-            <h2>{t("worktrees.inUse")}</h2>
-          </div>
-          {inUse.map((row) => (
-            <WorktreeRow key={row.path} row={row} />
-          ))}
-        </div>
-      ) : null}
-
-      <div className="q-group">
-        <div className="q-group-head">
-          <h2>{t("worktrees.settled")}</h2>
-          <div className="flex gap-2">
-            <RefreshButton
-              disabled={loading || !online || !current}
-              onRefresh={store.loadWorktrees}
-            />
-            <button
-              type="button"
-              className="q-btn danger"
-              disabled={busy || clearable.length === 0}
-              onClick={() => setConfirmAll(store.captureClear(clearable, true))}
-            >
-              {t("worktrees.clearAll.button")}
-            </button>
-          </div>
-        </div>
-
-        {page.kind === "loading" ? (
-          online ? (
-            <LoadingState label={t("common:loading")}>
-              <SkeletonFields rows={3} />
-            </LoadingState>
-          ) : (
-            <p className="q-muted">{t("worktrees.offline")}</p>
-          )
-        ) : (
-          <>
-            {page.notice ? <p className="q-muted">{page.notice}</p> : null}
-
-            {outcome || clearError ? (
-              <div className="q-harness-out" role="status" aria-live="polite">
-                {outcome ? (
-                  <p className="res">{t("worktrees.removed", { count: outcome.removed })}</p>
-                ) : null}
-                {clearError ? <p className="res bad">{clearError}</p> : null}
-                {skipped.map((item) => (
-                  <p className="res" key={item.path}>
-                    <span className="q-mono" title={item.path}>
-                      {tildePath(item.path)}
-                    </span>{" "}
-                    · {item.reason}
-                  </p>
-                ))}
-                {forceable.length > 0 ? (
-                  <button
-                    type="button"
-                    className="q-btn secondary mt-2"
-                    disabled={busy}
-                    onClick={() =>
-                      setForcing(store.captureClear(forceable, outcome?.bulk ?? false))
-                    }
-                  >
-                    {t("worktrees.force.button")}
-                  </button>
-                ) : null}
-              </div>
-            ) : null}
-
-            {settled.length === 0 ? (
-              page.empty ? (
-                <p className="q-muted">{t("worktrees.empty")}</p>
-              ) : rows.length > 0 ? (
-                <p className="q-muted">{t("worktrees.nothingSettled")}</p>
-              ) : null
-            ) : (
-              settled.map((row) => (
-                <WorktreeRow
-                  key={row.path}
-                  row={row}
-                  action={{
-                    disabled: busy,
-                    onClick: () => setRemoving({ row, confirmation: store.captureClear([row]) }),
-                  }}
+          <div className="q-group">
+            <div className="q-group-head">
+              <h2>{t("worktrees.settled")}</h2>
+              <div className="flex gap-2">
+                <RefreshButton
+                  disabled={loading || !online || !current}
+                  onRefresh={store.loadWorktrees}
                 />
-              ))
+                <button
+                  type="button"
+                  className="q-btn danger"
+                  disabled={busy || clearable.length === 0}
+                  onClick={() => setConfirmAll(store.captureClear(clearable, true))}
+                >
+                  {t("worktrees.clearAll.button")}
+                </button>
+              </div>
+            </div>
+
+            {page.kind === "loading" ? (
+              online ? (
+                <LoadingState label={t("common:loading")}>
+                  <SkeletonFields rows={3} />
+                </LoadingState>
+              ) : (
+                <p className="q-muted">{t("worktrees.offline")}</p>
+              )
+            ) : (
+              <>
+                {page.notice ? <p className="q-muted">{page.notice}</p> : null}
+
+                {outcome || clearError ? (
+                  <div className="q-harness-out" role="status" aria-live="polite">
+                    {outcome ? (
+                      <p className="res">{t("worktrees.removed", { count: outcome.removed })}</p>
+                    ) : null}
+                    {clearError ? <p className="res bad">{clearError}</p> : null}
+                    {skipped.map((item) => (
+                      <p className="res" key={item.path}>
+                        <span className="q-mono" title={item.path}>
+                          {tildePath(item.path)}
+                        </span>{" "}
+                        · {item.reason}
+                      </p>
+                    ))}
+                    {forceable.length > 0 ? (
+                      <button
+                        type="button"
+                        className="q-btn secondary mt-2"
+                        disabled={busy}
+                        onClick={() =>
+                          setForcing(store.captureClear(forceable, outcome?.bulk ?? false))
+                        }
+                      >
+                        {t("worktrees.force.button")}
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {settled.length === 0 ? (
+                  page.empty ? (
+                    <p className="q-muted">{t("worktrees.empty")}</p>
+                  ) : rows.length > 0 ? (
+                    <p className="q-muted">{t("worktrees.nothingSettled")}</p>
+                  ) : null
+                ) : (
+                  settled.map((row) => (
+                    <WorktreeRow
+                      key={row.path}
+                      row={row}
+                      action={{
+                        disabled: busy,
+                        onClick: () =>
+                          setRemoving({ row, confirmation: store.captureClear([row]) }),
+                      }}
+                    />
+                  ))
+                )}
+              </>
             )}
-          </>
-        )}
-      </div>
+          </div>
+
+          {/* After the settled ones: the two lists arrive together, and these
+              would push their heading. */}
+          {page.kind === "groups" && inUse.length > 0 ? (
+            <div className="q-group">
+              <div className="q-group-head">
+                <h2>{t("worktrees.inUse")}</h2>
+              </div>
+              {inUse.map((row) => (
+                <WorktreeRow key={row.path} row={row} />
+              ))}
+            </div>
+          ) : null}
+        </>
+      )}
 
       <ConfirmDialog
         open={confirmAll !== null}

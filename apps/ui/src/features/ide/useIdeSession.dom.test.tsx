@@ -17,7 +17,8 @@ import type {
 } from "@/gen";
 import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
-import { forgetSavedThreads, noteLiveIdentity } from "@/lib/store/cache/instance";
+import { forgetSavedThreads } from "@/lib/store/cache/instance";
+import { noteWorkOwner } from "@/lib/store/cache/keptWork";
 
 import {
   DIFF_REFRESH_MS,
@@ -2756,11 +2757,11 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     ideCacheForTests().clear();
     workspace.computer = null;
     state.checkEtags = true;
-    noteLiveIdentity({ target: null, hostKey: "journal:a" });
+    noteWorkOwner({ target: null, hostKey: "journal:a" });
   });
 
   afterEach(() => {
-    noteLiveIdentity(null);
+    noteWorkOwner(null);
     delete workspace.computer;
   });
 
@@ -2814,11 +2815,11 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
 
   it("brings edits back once a late connection says whose they are", async () => {
     await edit("a.ts", "one\n", "mine\n");
-    noteLiveIdentity(null);
+    noteWorkOwner(null);
     await reload();
     await waitFor(() => tab("a.ts")?.loading === false);
     expect(tab("a.ts")?.content).toBe("one\n");
-    await act(async () => noteLiveIdentity({ target: null, hostKey: "journal:a" }));
+    await act(async () => noteWorkOwner({ target: null, hostKey: "journal:a" }));
     await flush();
     expect(tab("a.ts")?.content).toBe("mine\n");
     expect(isDirtyTab(tab("a.ts") ?? null)).toBe(true);
@@ -2826,10 +2827,10 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
 
   it("keeps them apart from the same path on another computer", async () => {
     workspace.computer = "machine:m_1";
-    noteLiveIdentity({ target: "machine:m_1", hostKey: "journal:a" });
+    noteWorkOwner({ target: "machine:m_1", hostKey: "journal:a" });
     await edit("a.ts", "one\n", "mine\n");
     workspace.computer = "machine:m_2";
-    noteLiveIdentity({ target: "machine:m_2", hostKey: "journal:b" });
+    noteWorkOwner({ target: "machine:m_2", hostKey: "journal:b" });
     await reload();
     await waitFor(() => tab("a.ts")?.loading === false);
     expect(tab("a.ts")?.content).toBe("one\n");
@@ -2838,7 +2839,7 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
 
   it("forgets them at sign-out, and writes none of them back", async () => {
     workspace.computer = "machine:m_1";
-    noteLiveIdentity({ target: "machine:m_1", hostKey: "journal:a" });
+    noteWorkOwner({ target: "machine:m_1", hostKey: "journal:a" });
     await edit("a.ts", "one\n", "mine\n");
     window.dispatchEvent(new Event("pagehide"));
     expect(rows()).toHaveLength(1);

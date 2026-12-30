@@ -208,6 +208,12 @@ export type TransportHandlers = {
    * WebSocket and mock transports stay unchanged.
    */
   onTransportStatus?: (status: TransportStatus) => void;
+  /**
+   * This device slept: a timer of the transport ran far later than it was set
+   * for, by the wall clock, on a page in view (ADR-297). The sockets may be
+   * dead without a close, as after a trip to the background.
+   */
+  onSlept?: () => void;
 };
 
 /** One socket attempt. Reconnection is owned by `ReinClient`, not the transport. */

@@ -132,8 +132,12 @@ export function forgetAllWork(): void {
 }
 
 /** Forgets the work of one target, and of the daemon last reached through it. */
-export function forgetWorkOf(target: string, hostKey: string | null): void {
-  forget((owner) => owner.target === target || (hostKey !== null && owner.hostKey === hostKey));
+export function forgetWorkOf(target: string | null, hostKey: string | null): void {
+  forget(
+    (owner) =>
+      (target !== null && owner.target === target) ||
+      (hostKey !== null && owner.hostKey === hostKey),
+  );
 }
 
 /** Forgets the work of rein-connect machines not in `keep` (ids). */

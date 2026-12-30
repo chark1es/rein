@@ -79,7 +79,7 @@
   /* Exits run at about two thirds of the entrance, on an ease-in curve. */
   --duration-micro: 120ms;
   --duration-popup: 180ms;
-  --duration-modal: 240ms;
+  --duration-modal: 200ms;
   --duration-micro-exit: 80ms;
   --duration-popup-exit: 120ms;
   --duration-modal-exit: 160ms;
@@ -87,6 +87,15 @@
      so an opening surface is readable at once (DESIGN.md, Motion). */
   --ease-enter: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+
+  /* A control that cannot be used now, everywhere. */
+  --disabled-opacity: 0.45;
+  /* A scrollbar's thumb: 3:1 on the page and on code, the edge of a control. */
+  --scroll-thumb: var(--line-strong);
+
+  /* What a reserved scrollbar gutter takes (scrollbarRoom.ts); nothing where
+     bars overlay or the webview reserves none. */
+  --bar-room: 0px;
 
   /*
    * shadcn names over the Quiet native palette. One clash: Quiet's --accent is
@@ -120,6 +129,12 @@
 
 :root[data-palette="contrast"] {
   --input: var(--line-strong);
+}
+
+@supports (scrollbar-gutter: stable) {
+  :root {
+    --bar-room: var(--scrollbar, 0px);
+  }
 }
 
 @media (prefers-contrast: more) {

@@ -1,11 +1,13 @@
+import { SwapLabel } from "@/components/common/SwapLabel";
 import "@/styles/secrets.css";
 
 import { CircleAlertIcon, CircleCheckIcon, ExternalLinkIcon } from "lucide-react";
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { EachComputer } from "@/features/settingsScope/ScopedPage";
+import { useReadWhileOnline } from "@/features/settingsScope/sectionLink";
 import type { OnePasswordStatus, SecretReferenceCheck, SecretsStatus } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { errorWords, ReinRequestError } from "@/lib/client/errors";
@@ -74,9 +76,7 @@ function ComputerSecrets({ client }: { client: ReinClient }) {
     }
   }, [client]);
 
-  useEffect(() => {
-    void load();
-  }, [load]);
+  useReadWhileOnline(load);
 
   return (
     <>
@@ -105,32 +105,37 @@ function ComputerSecrets({ client }: { client: ReinClient }) {
         </div>
       </div>
 
-      <div className="q-group">
-        <h2>{t("settings.references")}</h2>
-        <p className="desc">{t("settings.referencesBody")}</p>
-        <ReferenceTest client={client} disabled={!status} />
-      </div>
-
-      <div className="q-group">
-        <h2>{t("settings.cards")}</h2>
-        <p className="desc">{t("settings.cardsBody")}</p>
-        {status?.files_problem ? (
-          <p className="q-secret-off" role="status">
-            {t("settings.filesOff")}
-            <span className="why">{status.files_problem}</span>
-          </p>
-        ) : null}
-        {status && !status.files_problem ? (
-          <div className="q-field">
-            <div className="lab">
-              <div className="t">{t("settings.liveFiles")}</div>
-            </div>
-            <div className="ctl q-num">
-              {t("settings.liveFilesCount", { count: status.delivered_files })}
-            </div>
+      {/* Under a list whose length only the computer knows: they come with it. */}
+      {loading && !status ? null : (
+        <>
+          <div className="q-group">
+            <h2>{t("settings.references")}</h2>
+            <p className="desc">{t("settings.referencesBody")}</p>
+            <ReferenceTest client={client} disabled={!status} />
           </div>
-        ) : null}
-      </div>
+
+          <div className="q-group">
+            <h2>{t("settings.cards")}</h2>
+            <p className="desc">{t("settings.cardsBody")}</p>
+            {status?.files_problem ? (
+              <p className="q-secret-off" role="status">
+                {t("settings.filesOff")}
+                <span className="why">{status.files_problem}</span>
+              </p>
+            ) : null}
+            {status && !status.files_problem ? (
+              <div className="q-field">
+                <div className="lab">
+                  <div className="t">{t("settings.liveFiles")}</div>
+                </div>
+                <div className="ctl q-num">
+                  {t("settings.liveFilesCount", { count: status.delivered_files })}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </>
+      )}
     </>
   );
 }
@@ -273,7 +278,7 @@ function ReferenceTest({ client, disabled }: { client: ReinClient; disabled: boo
           className="q-btn secondary"
           disabled={disabled || busy || !reference.trim()}
         >
-          {busy ? t("settings.testing") : t("settings.testButton")}
+          <SwapLabel labels={[t("settings.testButton"), t("settings.testing")]} on={busy} />
         </button>
       </div>
       {result ? (

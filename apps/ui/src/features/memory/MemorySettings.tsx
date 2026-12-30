@@ -1,3 +1,4 @@
+import { SwapText } from "@/components/common/SwapLabel";
 import "@/styles/memory.css";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -17,6 +18,7 @@ import {
 import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
 import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import { type ScopeComputer, useResolvedSettingsScope } from "@/features/settingsScope/scope";
+import { useReadWhileOnline } from "@/features/settingsScope/sectionLink";
 import type {
   MemoryDeleteScope,
   MemorySettingsUpdate,
@@ -93,7 +95,9 @@ export function MemoryLabsGroup() {
           {errorWords(error).message}
         </p>
       ) : null}
-      <p className="q-field-note">{enabled ? t("labs.onNote") : t("labs.offNote")}</p>
+      <p className="q-field-note">
+        <SwapText texts={[t("labs.offNote"), t("labs.onNote")]} on={enabled} />
+      </p>
       {frontName ? (
         <p className="q-field-note">{t("labs.onComputer", { computer: frontName })}</p>
       ) : null}
@@ -168,7 +172,11 @@ export function MemorySettingsForm() {
           memoryOff={scoped.unused}
         />
       )}
-      <EachComputer>{(part) => <ComputerMemory part={part} />}</EachComputer>
+      {/* Each computer's own part waits for the settings above it, whose size
+          depends on whether memory is on at all. */}
+      {scoped.loading ? null : (
+        <EachComputer>{(part) => <ComputerMemory part={part} />}</EachComputer>
+      )}
       <AutoMemoryQuestion />
     </div>
   );
@@ -526,9 +534,7 @@ function Storage({
       setStatsError(toProtoError(error));
     }
   }, [client]);
-  useEffect(() => {
-    void loadStats();
-  }, [loadStats]);
+  useReadWhileOnline(loadStats);
   const deleteAllMemory = async (scope: MemoryDeleteScope) => {
     setDeleting(true);
     try {

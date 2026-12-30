@@ -1,3 +1,4 @@
+import { SwapLabel } from "@/components/common/SwapLabel";
 import "@/styles/secrets.css";
 
 import { ExternalLinkIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, LockIcon } from "lucide-react";
@@ -194,7 +195,7 @@ function SecretForm({ item, threadId }: { item: SecretRequestItem; threadId: str
           disabled={busy !== null || !complete}
           title={complete ? undefined : t("card.fillEvery")}
         >
-          {busy === "save" ? t("card.saving") : t("card.save")}
+          <SwapLabel labels={[t("card.save"), t("card.saving")]} on={busy === "save"} />
         </button>
       </div>
     </form>

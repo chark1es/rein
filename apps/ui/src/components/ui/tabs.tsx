@@ -79,7 +79,7 @@ function TabsTab({ className, ...props }: TabsTabProps) {
         "relative inline-flex min-w-0 shrink-0 cursor-default items-center justify-center gap-1.5 text-sm font-medium whitespace-nowrap text-muted-foreground select-none",
         "transition-colors duration-micro ease-enter hover:text-foreground data-selected:text-foreground",
         "outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring",
-        "data-disabled:pointer-events-none data-disabled:opacity-45",
+        "data-disabled:pointer-events-none data-disabled:opacity-(--disabled-opacity)",
         "group-data-[variant=underline]/tabs:focus-visible:-outline-offset-2 group-data-[variant=underline]/tabs:rounded-sm",
         "group-data-[variant=segmented]/tabs:rounded-md group-data-[variant=segmented]/tabs:px-2.5 group-data-[variant=segmented]/tabs:focus-visible:outline-offset-1 phone:group-data-[variant=segmented]/tabs:px-3",
         "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",

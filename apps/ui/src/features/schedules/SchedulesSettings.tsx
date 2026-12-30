@@ -104,6 +104,10 @@ const SchedulesStoreContext = createContext<SchedulesStore | null>(null);
 const ScheduleComputerContext = createContext<{
   key: MachineKey;
   front: boolean;
+  /** Whether a save can be sent now; the editor stays open either way. */
+  online: boolean;
+  /** Reconnecting for less than the pages' grace. */
+  waiting: boolean;
   harnesses: HarnessStore;
 } | null>(null);
 
@@ -446,6 +450,8 @@ function ScheduleEditor({
   // The section's own computer: its harnesses, agents, models and projects
   // (ADR-159), never the computer in front's.
   const on = useContext(ScheduleComputerContext);
+  // Said only once the scope bar says it too, not for a blip.
+  const offline = on !== null && !on.online && !on.waiting;
   const harnessStore = on?.harnesses ?? frontHarnessStore;
   const harnessesLoaded = harnessStore.useHarnesses((state) => state.loaded);
   const harnessRows = harnessStore.useHarnesses((state) => state.rows);
@@ -917,6 +923,10 @@ function ScheduleEditor({
           <span className="note" role="alert">
             {t("schedules.editor.fixFields")}
           </span>
+        ) : offline ? (
+          <span className="note" role="status">
+            {t("scope.notReached")}
+          </span>
         ) : null}
         <button type="button" className="q-btn ghost" onClick={onClose}>
           {t("common:cancel")}
@@ -924,7 +934,7 @@ function ScheduleEditor({
         <button
           type="button"
           className="q-btn primary"
-          disabled={saving}
+          disabled={saving || on?.online === false}
           onClick={() => void save()}
         >
           {saving ? t("common:saving") : t("schedules.editor.save")}
@@ -1116,20 +1126,37 @@ function ComputerSchedules({ part }: { part: SettingsComputer }) {
   return (
     <SchedulesStoreContext.Provider value={store}>
       <ScheduleComputerContext.Provider
-        value={{ key: part.computer.key, front: part.computer.front, harnesses }}
+        value={{
+          key: part.computer.key,
+          front: part.computer.front,
+          online: part.computer.online,
+          waiting: part.computer.waiting === true,
+          harnesses,
+        }}
       >
-        <ComputerTasks computer={part.computer.key} />
+        <ComputerTasks
+          computer={part.computer.key}
+          online={part.computer.online}
+          waiting={part.computer.waiting === true}
+        />
       </ScheduleComputerContext.Provider>
     </SchedulesStoreContext.Provider>
   );
 }
 
 /** One computer's tasks, their editor and their runs. */
-function ComputerTasks({ computer }: { computer: MachineKey }) {
+function ComputerTasks({
+  computer,
+  online,
+  waiting,
+}: {
+  computer: MachineKey;
+  online: boolean;
+  /** Not reached now, but not given up on yet: still loading (ADR-297). */
+  waiting: boolean;
+}) {
   const schedules = useSchedulesStore();
   const { t } = useTranslation(["settings", "common"]);
-  // A computer's section exists only while it is online.
-  const online = true;
   const host = useApp((state) => sliceFor(computer, state)?.localHostId ?? null);
   const daemonTimezone = useApp((state) => sliceFor(computer, state)?.daemonTimezone ?? null);
   const timezone = daemonTimezone || localTimezone();
@@ -1146,9 +1173,10 @@ function ComputerTasks({ computer }: { computer: MachineKey }) {
   const [historyFor, setHistoryFor] = useState<ScheduleTaskId | null>(null);
   const [removing, setRemoving] = useState<ScheduleTask | null>(null);
 
+  // Again after a reconnect: a change made meanwhile sent this page nothing.
   useEffect(() => {
-    void schedules.loadSchedules();
-  }, [schedules]);
+    if (online) void schedules.loadSchedules();
+  }, [schedules, online]);
   // Every computer's task frames arrive; each list takes its own computer's.
   useEffect(
     () =>
@@ -1199,7 +1227,7 @@ function ComputerTasks({ computer }: { computer: MachineKey }) {
             <button
               type="button"
               className="q-btn secondary"
-              disabled={!online || !host}
+              disabled={!host}
               onClick={() => setEditing("new")}
             >
               <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -1207,11 +1235,11 @@ function ComputerTasks({ computer }: { computer: MachineKey }) {
             </button>
           </div>
         </div>
-        {!loaded && online ? (
+        {!loaded && (online || waiting) ? (
           <LoadingState label={t("common:loading")}>
             <SkeletonFields rows={3} />
           </LoadingState>
-        ) : !online ? (
+        ) : !loaded ? (
           <p className="q-muted">{t("worktrees.offline")}</p>
         ) : tasks.length === 0 ? (
           <p className="q-muted">{t("schedules.empty")}</p>

@@ -111,7 +111,7 @@ elevation:
 motion:
   dur-1: "120ms  hover, press, colour (--duration-micro; exit 80ms)"
   dur-2: "180ms  focus, segmented change, switch, approval resolve, menus, palette in (--duration-popup; exit 120ms)"
-  dur-3: "240ms  dialog, sheet (--duration-modal; exit 160ms)"
+  dur-3: "200ms  dialog, sheet (--duration-modal; exit 160ms)"
   ease-out: "cubic-bezier(0.22, 1, 0.36, 1)  (--ease-enter)"
   ease-in: "cubic-bezier(0.4, 0, 1, 1)  (--ease-exit)"
 ---
@@ -274,7 +274,7 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 |---|---|---|---|
 | dur-1 | `--duration-micro` | 120 ms (exit 80) | hover, press, colour |
 | dur-2 | `--duration-popup` | 180 ms (exit 120) | focus, segmented change, switch thumb, approval card resolving, menus and popovers, palette pop |
-| dur-3 | `--duration-modal` | 240 ms (exit 160) | dialog, phone sheet rise |
+| dur-3 | `--duration-modal` | 200 ms (exit 160) | dialog, phone sheet rise |
 | ease-out | `--ease-enter` | `cubic-bezier(0.22, 1, 0.36, 1)` | entrances: a fast start, so a surface is readable at once |
 | ease-in | `--ease-exit` | `cubic-bezier(0.4, 0, 1, 1)` | exits |
 
@@ -282,12 +282,16 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 - Only `transform`/`translate`/`scale` and `opacity` move. A surface and its scrim share one duration and curve, so they move as one plane. Every transition can be interrupted by the next action.
 - A dialog or sheet rises the same way whether a button opened it or it was rendered open, and once it starts leaving it no longer catches taps.
 - Tab and segment indicators slide by translate; their width changes at once.
-- Something that arrives late (a connection status, a linked PR) takes room that does not move what is already there.
+- **Nothing moves by itself (ADR-299).** Something that arrives late (a connection status, a linked PR) takes room that does not move what is already there: a card floating under the header row, a line over the composer, room kept from the start. What changes in place keeps its size:
+  - a button whose words change (`Save`, `Saving…`) is as wide as its longest label (`SwapLabel`), and a spinner stands where an icon was (`BusyIcon`), never beside the words;
+  - a dialog is held by its top edge, so one that fills in grows downwards; a small question does not change and stays centred;
+  - a scroller with centred content keeps the scrollbar's room on both sides, a list or a dialog's body on its trailing side;
+  - a settings group stands with its heading, its words and a skeleton for the control while the computer answers, and a count is blank until it is known. Rows every computer has are drawn as they will be, held (`HeldGroup`): their words clear, their controls bars, none of it reachable. What only some computers have stands last in its page, or is there from the start and off, with the reason beside it.
 - Touch: no tap highlight from the WebView; buttons, rows and chips show a pressed state on touch, and every hover colour applies only where a pointer hovers. A hover that reveals an action (row tools) still answers a tap.
 
 - On the host map a line springs to its new shape when a computer connects, drops or is switched off, and a pulse runs along it only while something is being asked over it (ADR-232). Layout changes and reduced motion just place it.
 - One authored moment: **resolving an approval**. The card fades and drops 6 px over 180 ms, then collapses to a one-line receipt with Undo. Nothing else on the screen moves.
-- Live motion is limited to the orb (1.4 s orbit), the streaming caret (1 s blink), the skeleton pulse (1.6 s, opacity only), and a running tool call's word sweep (a 4.5 rem highlight crossing the label in 30 steps over 2.2 s). The orb means the agent; a tool call never uses it.
+- Live motion is limited to the orb (1.4 s orbit), the streaming caret (1 s blink), the skeleton pulse (1.6 s, opacity only), a running tool call's word sweep (a 4.5 rem highlight crossing the label in 30 steps over 2.2 s), and a title being written, which fades to half and back (1.1 s each way, opacity only). The orb means the agent; a tool call never uses it.
 - Skeletons appear only after 180 ms, so a fast load never flashes, and take the shape of the rows they stand in for. A loading region never shows a sentence such as "Loading…"; its name is a visually hidden label (ADR-072).
 - `prefers-reduced-motion: reduce` sets every duration to 1 ms and stops all animation. Orbs show a static frame with the particle at 50°, the caret stays solid, skeletons sit at 70% opacity, and a running tool call's words sit still while its meta says "running". Information never depends on motion.
 
@@ -299,7 +303,7 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 
 **Segmented control.** Used for MCP / Skills, ranges, and diff mode. It has a 2 px inset track and a raised thumb. Counts are shown in `fg-3`.
 
-**Thread header.** Title (15/600), one provenance line, the state (orb or glyph plus a word), then the view-specific actions (the overflow menu with Pin, Settle or Un-settle, Snooze or Wake and Auto-settle behavior), a hairline divider, and the fixed view cluster: `Thread | IDE` segment, Terminal, and Right panel. The cluster is always at the right edge, so it doesn't move between views. When the sidebar is hidden, show-sidebar and new-thread buttons lead the header. Below 820 px of main width the model drops from the provenance line, and below 640 px the branch drops too.
+**Thread header.** Title (15/600), one provenance line, the state (orb or glyph plus a word), then the view-specific actions (the overflow menu with Pin, Settle or Un-settle, Snooze or Wake and Auto-settle behavior), a hairline divider, and the fixed view cluster: `Thread | IDE` segment, Terminal, and Right panel. The cluster is always at the right edge, so it doesn't move between views. The git button is as wide as its longest action and step, and the state word as the longest common one, so neither moves the header through a commit, a tool call or an approval; the project's actions and the linked pull request, which arrive late, stand before them and take their room from the title. When the sidebar is hidden, show-sidebar and new-thread buttons lead the header. Below 820 px of main width the model drops from the provenance line, and below 640 px the branch drops too.
 
 **Stream.** User messages are a right-aligned `fill` bubble with attachments and time beneath. Agent turns start with a small header (harness blobatar, "Claude Code on atlas · 12:03") and no bubble. Tool calls are 28 px rows in T3 Code's work-log style (a still icon for the kind of tool, its name as words, a one-line mono target, the measured result) that open in place into a bounded mono well: the input as field and value, a hairline, then the output. A finished call has no status glyph, a failed one turns its icon red and says "failed", and a running one sweeps its words (never the orb). A row never shows raw JSON. A change set is the one bordered block in the stream: a header with totals and Review, file rows, and the first hunk inline. A delegated subagent appears as one bordered row that links into the tree; several launched together share one outline, split by hairlines. The live tail ends with a caret and a quiet "Writing · 61 tok/s" line.
 
@@ -321,7 +325,7 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 
 **IDE view.** Described under **Layout**. The file tree is the right panel's Files tab. Document tabs have a dirty dot, a path bar with an `Edit | Diff` segmented control, a source picker (Uncommitted, Turn, Branch, Commits), the base or commit for the wider scopes, and "Hand to agent", a scope strip that says whose changes these are and since when (with Revert file / Accept), and a code view with full-width diff bands and a sign column. The status bar is 26 px and neutral.
 
-**Controls.** Buttons, fields and selects share an 8 px radius (6 px in Settings, see below) and are 28 px tall on desktop. A control's resting edge is the soft `--input`, darker on hover, with the focus ring on keyboard focus. A checkbox is 16 px (20 px on a phone) with a 5 px radius; checked and indeterminate fill with the accent and draw a heavy tick or dash. A plain `<input>` checkbox or radio wears the same face. A switch is 32 × 18 (36 × 20 on a phone). A disabled primary button is neutral (`fill`, `fg-3`), never a faded blue.
+**Controls.** Buttons, fields and selects share an 8 px radius (6 px in Settings, see below) and are 28 px tall on desktop. A control's resting edge is the soft `--input`, darker on hover, with the focus ring on keyboard focus. A checkbox is 16 px (20 px on a phone) with a 5 px radius; checked and indeterminate fill with the accent and draw a heavy tick or dash. A plain `<input>` checkbox or radio wears the same face. A switch is 32 × 18 (36 × 20 on a phone). A disabled primary button is neutral (`fill`, `fg-3`), never a faded blue; every other disabled control is at `--disabled-opacity` (0.45). A button says more about itself with a tooltip (`Tip`), never the browser's `title`, and one that must say why it does nothing is `aria-disabled`, so it still takes the focus.
 
 **Skills.** The installed list and **Moved aside** select the same way: a checkbox per row, a select-all with an indeterminate state, shift-click for a range, Escape to clear (one list per press, the last one changed first), and a Select button on a phone. Moved aside offers Bring in, Restore and Delete for the selection, each acting only on rows that allow it (a brought-in original can only be deleted; managed mode restores nothing), one request at a time. Delete confirms with the names. What fails stays selected and is listed with its reason.
 
@@ -364,9 +368,10 @@ A heading never repeats its only row: related single rows share one section (Lab
 **Command palette.** 620 px, 14 px radius, `dialog` shadow over a scrim. It has a context chip for the focused thread. The "This thread" group comes first (approve, deny, changes, subagents, interrupt). Next is View (open *project* in the IDE, right panel, terminal, sidebar), then Threads and New thread in *project*, then Go to (Pull requests, MCP & skills, Usage, Hosts, Pair a device, Settings). Secondary destinations are always reachable here. Every row shows its shortcut, and the footer explains the keys and which hosts are being searched.
 
 **States.**
+- *One block* (`EmptyState`) says a place is empty or could not be read: a 22 px icon (`fg-3`, or `danger`), a 16/600 title, one or two sentences, then the actions.
 - *Empty (no projects):* the sidebar shows no sections and says "No projects yet" with what a project is and "Add a project…". The footer shows the one host. The main area becomes "Start a thread" with host, harness and folder pickers and a composer; the folder becomes the first project.
 - *Loading:* layout-shaped skeletons (project headers with monogram blocks, two-line rows), the footer shows a queued orb with "Connecting…", and the header says "Connecting to atlas…". No spinners.
-- *Offline:* a neutral banner at the top of the sidebar list ("Offline · as of 12:04 · Reconnect"), the footer reads "Offline", the thread stays readable with "Stream paused at 12:04", the approval is visible but disabled with a reason, and the composer saves a draft.
+- *Offline:* a neutral banner under the sidebar's list, above the footer ("Offline · as of 12:04 · Reconnect"), the footer reads "Offline", the thread stays readable with "Stream paused at 12:04", the approval is visible but disabled with a reason, and the composer saves a draft.
 - *Error:* partial failure is stated as such in the sidebar ("Couldn't reach buildbox. Showing 3 of 4 hosts. Retry"), and the hosts menu shows the unreachable host in `danger` with its last-seen time. A thread that can't load gets a centred message that names the host, says whether the run may still be active, offers Retry and Open host, and has a Details disclosure (route, last event, status, correlation ID, Copy diagnostics).
 
 ### Phone

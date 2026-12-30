@@ -252,16 +252,17 @@
       "createPr": "{{repo}} に PR を作成"
     },
     "phase": {
-      "generating_message": "コミットメッセージを作成中…",
+      "generating_message": "メッセージを作成中…",
       "committing": "コミット中…",
       "pushing": "プッシュ中…",
       "pulling": "プル中…",
       "creating_branch": "ブランチを作成中…",
-      "generating_pr": "プルリクエストを作成中…",
-      "opening_pr": "プルリクエストを開いています…",
-      "checking_pr": "開いているプルリクエストを確認中…"
+      "generating_pr": "PR を作成中…",
+      "opening_pr": "PR を開いています…",
+      "checking_pr": "PR を確認中…"
     },
     "hint": {
+      "approval": "先に承認に回答してください。",
       "loading": "git の状態を読み込み中…",
       "unavailable": "git の状態を取得できません。",
       "unavailableBecause": "git の状態を取得できません: {{error}}",

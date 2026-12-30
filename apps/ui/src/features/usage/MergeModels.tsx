@@ -1,6 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -18,6 +17,7 @@ import { errorWords } from "@/lib/client/errors";
 import { formatList, i18n } from "@/lib/i18n";
 import { sameIds, trimModelId } from "@/lib/model-id";
 import { fold } from "@/lib/palette";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { pushToast } from "@/lib/toast";
 import { changeMerges } from "./ModelControls";
 import { type ModelMerges, mergedRows, rowMembers, type SeenRows } from "./usageStore";
@@ -337,7 +337,7 @@ export function MergeModelsDialog({
         className="q-mono"
         onChange={(event) => setName(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Enter") {
+          if (event.key === "Enter" && !isImeKey(event)) {
             event.preventDefault();
             void submit();
           }

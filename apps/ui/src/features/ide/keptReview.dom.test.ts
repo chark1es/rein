@@ -3,8 +3,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadId } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
-import { forgetSavedThreads, noteLiveIdentity } from "@/lib/store/cache/instance";
+import { forgetSavedThreads } from "@/lib/store/cache/instance";
 import * as keptWork from "@/lib/store/cache/keptWork";
+import { noteWorkOwner } from "@/lib/store/cache/keptWork";
 import {
   addReviewComment,
   deleteReviewComment,
@@ -42,7 +43,7 @@ const words = () => listReviewComments(thread).map((comment) => comment.text);
 /** The thread's view opens on a live connection to the daemon. */
 async function open(hostKey = "journal:a", target: string | null = null): Promise<void> {
   const { renderHook } = await import("@testing-library/react");
-  noteLiveIdentity({ hostKey, target });
+  noteWorkOwner({ hostKey, target });
   const { result } = renderHook(() => keptWork.useWorkOwner(target));
   if (!result.current) throw new Error("no owner");
   restoreReviewComments(result.current, thread);

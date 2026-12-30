@@ -557,6 +557,10 @@
     background: linear-gradient(to bottom, transparent, var(--bg));
     pointer-events: none;
   }
+  /* Clear of the "Use suggestion" pill, which floats under it. */
+  .q-stream-jump-btn {
+    bottom: 32px;
+  }
   .q-ph-pill {
     display: flex;
     flex-direction: column;
@@ -666,12 +670,12 @@
     color: var(--fg-3);
   }
   /* A plain placeholder ("Reply to Codex") stays on one line and ends in an
-     ellipsis, so the empty pill is one row in every language and at 320 px.
-     An offered suggestion wraps instead (it is laid out like the words it
-     would become), and so does the reason the box can't send now: offline,
-     it says the reply waits and sends when the computer is back. */
-  .q-ph-text textarea:placeholder-shown:not([data-suggestion], [data-reason]),
-  .q-ph-text textarea:not([data-suggestion], [data-reason])::placeholder {
+     ellipsis, so the empty pill is one row in every language and at 320 px,
+     and so does an offered suggestion, which must not move the thread when it
+     comes. The reason the box can't send now wraps instead: offline, it says
+     the reply waits and sends when the computer is back. */
+  .q-ph-text textarea:placeholder-shown:not([data-reason]),
+  .q-ph-text textarea:not([data-reason])::placeholder {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -753,7 +757,7 @@
     fill: currentColor;
   }
   .q-ph-tools .q-send:disabled > svg {
-    opacity: 0.6;
+    opacity: var(--disabled-opacity);
   }
 }
 

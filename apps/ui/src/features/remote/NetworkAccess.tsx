@@ -10,18 +10,12 @@
  * be driving.
  */
 
-import {
-  CheckIcon,
-  CopyIcon,
-  LoaderIcon,
-  QrCodeIcon,
-  RefreshCwIcon,
-  SmartphoneIcon,
-} from "lucide-react";
+import { CheckIcon, CopyIcon, QrCodeIcon, RefreshCwIcon, SmartphoneIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-
+import { BusyIcon } from "@/components/common/BusyIcon";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Switch } from "@/components/ui/switch";
 import type { DirectDevice, PairScope } from "@/gen";
 import { useNow } from "@/hooks/use-now";
@@ -163,7 +157,7 @@ export function DirectPairingBlock({
             ) : (
               <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
             )}
-            {copied ? t("common:copied") : t("devices.pairing.copyLink")}
+            <SwapLabel labels={[t("devices.pairing.copyLink"), t("common:copied")]} on={copied} />
           </button>
           <button type="button" className="q-btn secondary" onClick={onNewCode}>
             <RefreshCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -461,7 +455,7 @@ export function NetworkAccessSettings() {
               onClick={() => setOpen(true)}
             >
               {state.creating ? (
-                <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
+                <BusyIcon />
               ) : (
                 <QrCodeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
               )}

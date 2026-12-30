@@ -24,7 +24,7 @@ async function ownerOf(page: Page, key: string | null = null): Promise<WorkOwner
 
 /** Connects the page to a daemon, and returns whose work it keeps from then on. */
 async function connected(page: Page, hostKey: string, target: string | null = null) {
-  page.noteLiveIdentity({ hostKey, target });
+  page.noteWorkOwner({ hostKey, target });
   const owner = await ownerOf(page, target?.startsWith("machine:") ? target : null);
   if (!owner) throw new Error("no owner");
   return owner;
@@ -115,11 +115,11 @@ describe("work kept on this device", () => {
 
   it("names nobody for a computer over SSH, or for another than the one connected", async () => {
     const page = await openPage();
-    page.noteLiveIdentity({ hostKey: "journal:a", target: null });
+    page.noteWorkOwner({ hostKey: "journal:a", target: null });
     expect(await ownerOf(page, "ssh:box")).toBeNull();
     expect(await ownerOf(page, "machine:m_1")).toBeNull();
     expect(await ownerOf(page, "local")).not.toBeNull();
-    page.noteLiveIdentity({ hostKey: "journal:b", target: "machine:m_1" });
+    page.noteWorkOwner({ hostKey: "journal:b", target: "machine:m_1" });
     expect(await ownerOf(page, "machine:m_2")).toBeNull();
     expect(await ownerOf(page, "local")).toBeNull();
   });

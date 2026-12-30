@@ -442,37 +442,48 @@ fn a_turn_without_a_snapshot_has_an_unavailable_baseline() {
 #[test]
 fn a_list_count_past_the_panes_edit_budget_is_the_panes_count() {
     let repo = Repo::new("main");
-    let before: String = (0..6_000).map(|index| format!("line {index}\n")).collect();
-    let after: String = (0..6_000)
-        .map(|index| {
-            if index % 4 == 3 {
-                format!("changed {index}\n")
-            } else {
-                format!("line {index}\n")
-            }
+    let lines: Vec<String> = (0..6_000).map(|index| format!("line {index}\n")).collect();
+    let before = lines.concat();
+    // Every fourth line is new. Lines one side lacks cost no budget, so the
+    // pane finds the 1,500 changed lines among the ones that stayed.
+    let scattered: String = lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| match index % 4 {
+            3 => format!("changed {index}\n"),
+            _ => line.clone(),
         })
         .collect();
-    repo.write("big.txt", &before);
+    // Every line is on both sides, in reverse: the pane is past its budget and
+    // draws all of them removed and added, where git keeps one line in place.
+    let reversed: String = lines.iter().rev().cloned().collect();
+    repo.write("scattered.txt", &before);
+    repo.write("reversed.txt", &before);
     repo.commit("initial");
     repo.git(&["checkout", "-q", "-b", "feature"]);
-    repo.write("big.txt", &after);
-    let sha = repo.commit("scatter");
+    repo.write("scattered.txt", &scattered);
+    repo.write("reversed.txt", &reversed);
+    let sha = repo.commit("rewrite");
 
-    // git's shortest diff is 1,500 lines each way; the pane is past its budget
-    // and draws every middle line removed and added. The list says the same.
-    let pane = count_lines(Some(&before), Some(&after));
-    assert_eq!(pane, (5_997, 5_997));
-    for against in [base(Some("main")), commit_against(&sha)] {
-        let files = repo
-            .service
-            .diff_files(repo.workspace(), &against)
-            .expect("list");
-        let big = files
-            .files
-            .iter()
-            .find(|file| file.path == "big.txt")
-            .expect("listed");
-        assert_eq!((big.added, big.removed), pane, "{against:?}");
+    let panes = [
+        ("scattered.txt", &scattered, (1_500, 1_500)),
+        ("reversed.txt", &reversed, (6_000, 6_000)),
+    ];
+    for (name, after, expected) in panes {
+        let pane = count_lines(Some(&before), Some(after));
+        assert_eq!(pane, expected, "{name}");
+        for against in [base(Some("main")), commit_against(&sha)] {
+            let files = repo
+                .service
+                .diff_files(repo.workspace(), &against)
+                .expect("list");
+            let file = files
+                .files
+                .iter()
+                .find(|file| file.path == name)
+                .expect("listed");
+            assert_eq!((file.added, file.removed), pane, "{name} {against:?}");
+        }
     }
 }
 

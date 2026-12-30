@@ -5,12 +5,20 @@
  * that decide which harnesses get rein's own tools. The daemon owns the state;
  * this page is the view and the two actions people need (copy the URL, revoke).
  */
+
 import { CheckIcon, CopyIcon, KeyRoundIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { SwapLabel, SwapText } from "@/components/common/SwapLabel";
 import { HarnessIcon } from "@/components/thread/HarnessIcon";
-import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
+import {
+  HeldGroup,
+  LoadingAnnouncement,
+  LoadingState,
+  SkeletonFields,
+  SwitchSkeleton,
+} from "@/components/ui/skeleton";
 import { useOwnDaemon } from "@/features/remote/ownDaemon";
 import { type FieldSpec, useScopedSettings } from "@/features/settingsScope/resource";
 import { OutdatedNote, ScopedSwitch } from "@/features/settingsScope/ScopedControls";
@@ -70,7 +78,7 @@ function CopyButton({ value, label }: { value: string; label: string }) {
       ) : (
         <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       )}
-      {copied ? t("common:copied") : t("access.copyMcpUrl")}
+      <SwapLabel labels={[t("access.copyMcpUrl"), t("common:copied")]} on={copied} />
     </button>
   );
 }
@@ -221,8 +229,10 @@ function ToolsSetting() {
   const scoped = useScopedSettings(agentToolsResource);
   if (scoped.writable.length === 0) return null;
   const switches = scoped.value;
+  // Every computer has the same rows, so they stand from the start.
+  const held = switches === null && scoped.loading;
   return (
-    <div className="q-group">
+    <HeldGroup waiting={held} label={t("common:loading")}>
       <h2>{t("access.tools")}</h2>
       <p className="q-faint" style={{ marginTop: -4, marginBottom: 12 }}>
         {t("access.toolsHint")}
@@ -243,41 +253,40 @@ function ToolsSetting() {
       ) : (
         <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
       )}
-      {switches === null ? (
-        scoped.loading ? (
-          <LoadingState label={t("common:loading")}>
-            <SkeletonFields rows={3} control="switch" />
-          </LoadingState>
-        ) : null
-      ) : (
-        TOOL_HARNESSES.map((harness) => {
-          const enabled = switches[harness];
-          const mixed = scoped.mixed((value) => value[harness]);
-          return (
-            <div className="q-field" key={harness}>
-              <div className="lab" style={{ flex: 1 }}>
-                <div className="t flex items-center gap-2">
-                  <HarnessIcon harness={harness} className="size-4 shrink-0" />
-                  {HARNESS_LABELS[harness]}
+      {switches === null && !held
+        ? null
+        : TOOL_HARNESSES.map((harness) => {
+            const enabled = switches?.[harness] ?? true;
+            const mixed = scoped.mixed((value) => value[harness]);
+            return (
+              <div className="q-field" key={harness}>
+                <div className="lab" style={{ flex: 1 }}>
+                  <div className="t flex items-center gap-2">
+                    <HarnessIcon harness={harness} className="size-4 shrink-0" />
+                    {HARNESS_LABELS[harness]}
+                  </div>
+                  <div className="s">
+                    {/* Its line stands empty while the answer is out, or not one. */}
+                    {held || mixed
+                      ? "\u00a0"
+                      : enabled
+                        ? t("access.toolsOn")
+                        : t("access.toolsOff")}
+                  </div>
                 </div>
-                <div className="s">
-                  {mixed ? "" : enabled ? t("access.toolsOn") : t("access.toolsOff")}
+                <div className="ctl" style={{ flex: "0 1 auto", justifyContent: "flex-end" }}>
+                  <ScopedSwitch
+                    checked={enabled}
+                    mixed={mixed}
+                    label={t("access.toolsIn", { harness: HARNESS_LABELS[harness] })}
+                    disabled={scoped.saving}
+                    onChange={(next) => void scoped.save({ [harness]: next })}
+                  />
                 </div>
               </div>
-              <div className="ctl" style={{ flex: "0 1 auto", justifyContent: "flex-end" }}>
-                <ScopedSwitch
-                  checked={enabled}
-                  mixed={mixed}
-                  label={t("access.toolsIn", { harness: HARNESS_LABELS[harness] })}
-                  disabled={scoped.saving}
-                  onChange={(next) => void scoped.save({ [harness]: next })}
-                />
-              </div>
-            </div>
-          );
-        })
-      )}
-    </div>
+            );
+          })}
+    </HeldGroup>
   );
 }
 
@@ -328,8 +337,9 @@ const CAPABILITY_FIELDS: Record<AgentCapability, FieldSpec<ToolSwitches>> = {
 function AgentCapabilitySettings() {
   const { t } = useTranslation("settings");
   const scoped = useScopedSettings(agentToolsResource);
-  // The group above shows the loading and error states the two share.
-  if (scoped.writable.length === 0 || scoped.value === null) return null;
+  // The group above says why a read failed, with the retry; while it runs this
+  // one already stands, each switch a skeleton.
+  if (scoped.writable.length === 0 || (scoped.value === null && !scoped.loading)) return null;
   return (
     <div className="q-group">
       <h2>{t("access.capabilities.title")}</h2>
@@ -344,7 +354,7 @@ function AgentCapabilitySettings() {
 }
 
 function CapabilitySwitch({ capability }: { capability: AgentCapability }) {
-  const { t } = useTranslation("settings");
+  const { t } = useTranslation(["settings", "common"]);
   const scoped = useScopedSettings(agentToolsResource, CAPABILITY_FIELDS[capability]);
   const label = t(`access.capabilities.${capability}.label`);
   const known = scoped.value !== null;
@@ -360,15 +370,19 @@ function CapabilitySwitch({ capability }: { capability: AgentCapability }) {
           <div className="t">{label}</div>
           <div className="s">{t(`access.capabilities.${capability}.hint`)}</div>
         </div>
-        {known ? (
+        {known || scoped.loading ? (
           <div className="ctl" style={{ flex: "0 1 auto", justifyContent: "flex-end" }}>
-            <ScopedSwitch
-              checked={scoped.value?.[capability] === true}
-              mixed={scoped.mixed((value) => value[capability] === true)}
-              label={label}
-              disabled={scoped.saving || !scoped.canEdit}
-              onChange={(next) => void change(next)}
-            />
+            {known ? (
+              <ScopedSwitch
+                checked={scoped.value?.[capability] === true}
+                mixed={scoped.mixed((value) => value[capability] === true)}
+                label={label}
+                disabled={scoped.saving || !scoped.canEdit}
+                onChange={(next) => void change(next)}
+              />
+            ) : (
+              <SwitchSkeleton label={t("common:loading")} />
+            )}
           </div>
         ) : null}
       </div>
@@ -526,11 +540,31 @@ function ComputerOutsideAgents({ part }: { part: SettingsComputer }) {
         </div>
       ) : outsideEnabled === false ? (
         <p className="q-faint">{t("access.inLabs")}</p>
+      ) : error ? (
+        // The computer is too old for outside agents, or did not answer: said, with
+        // another read, never a placeholder that stays. The poll clears it too.
+        <div className="q-group">
+          <h2>{t("access.outsideAgents")}</h2>
+          <div className="q-empty">
+            <p className="m-0">
+              {error.message}
+              {error.hint ? ` ${error.hint}` : ""}
+            </p>
+            <button
+              type="button"
+              className="q-btn secondary"
+              onClick={() => void store.loadAccess()}
+            >
+              {t("common:tryAgain")}
+            </button>
+          </div>
+        </div>
       ) : (
-        <LoadingState label={t("access.readingSetting")} className="q-group">
-          <Skeleton width={140} height={12} className="mb-3" />
-          <SkeletonFields rows={2} />
-        </LoadingState>
+        // Off is the default: the room of the line that says so.
+        <div className="q-faint" aria-busy="true">
+          <LoadingAnnouncement label={t("access.readingSetting")} />
+          <SwapText texts={["", t("access.inLabs")]} on={0} />
+        </div>
       )}
 
       <ConfirmDialog

@@ -162,6 +162,8 @@
       "needsApproval": "Requiere aprobación",
       "failed": "Fallido",
       "unreachable": "Host inaccesible",
+      "reconnecting": "Reconectando",
+      "lastSeenRunning": "Visto en marcha por última vez",
       "queued": "En cola",
       "scheduled": "Reanudación programada",
       "limited": "Limitado",

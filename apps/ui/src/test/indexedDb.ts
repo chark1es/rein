@@ -73,7 +73,7 @@ export function fakeIndexedDb(): FakeIndexedDb {
 
   function connection(name: string, database: FakeDatabase): IDBDatabase {
     let closed = false;
-    const transaction = (storeName: string, mode: IDBTransactionMode) => {
+    const transaction = (storeNames: string | string[], mode: IDBTransactionMode) => {
       if (closed) {
         // i18n-ignore-next-line: a test fake's own error, never shown to a person
         throw new DOMException("The database connection is closing.", "InvalidStateError");
@@ -85,7 +85,7 @@ export function fakeIndexedDb(): FakeIndexedDb {
         onerror: null as (() => void) | null,
         onabort: null as (() => void) | null,
         objectStore(requested: string) {
-          if (requested !== storeName) {
+          if (![storeNames].flat().includes(requested)) {
             // i18n-ignore-next-line: a test fake's own error, never shown to a person
             throw new Error(`store ${requested} not in transaction`);
           }
@@ -117,6 +117,7 @@ export function fakeIndexedDb(): FakeIndexedDb {
                 return row[store.keyPath];
               }, true),
             delete: (key: unknown) => run(() => store.rows.delete(key), true),
+            clear: () => run(() => store.rows.clear(), true),
           };
         },
       };

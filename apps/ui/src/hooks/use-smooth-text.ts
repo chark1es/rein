@@ -40,14 +40,16 @@ function snaps(text: string, shown: string): boolean {
  * painted, a step at most every `REVEAL_INTERVAL_MS`. Catch-up speed is
  * proportional to the backlog, so a burst never lags behind for long, and a
  * big open block or a very large burst shows at once. Reduced motion, and a
- * reply that is not streaming, show the full text immediately.
+ * reply that is not streaming, show the full text immediately, and so does
+ * the text already there on mount: a running thread opened, or its row
+ * scrolled back, was written before, so only what arrives next is paced.
  */
 export function useSmoothText(text: string, enabled = true): string {
   const reduced = usePrefersReducedMotion();
   const immediate = reduced || !enabled;
   // What has been revealed. A ref, so a delta that is shown at once costs
   // one render rather than a render and a state update.
-  const shown = useRef(immediate ? text : "");
+  const shown = useRef(text);
   const target = useRef(text);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [, repaint] = useReducer((count: number) => count + 1, 0);

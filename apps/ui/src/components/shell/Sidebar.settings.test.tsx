@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { installPopupStubs } from "@/test/popups";
@@ -9,6 +9,7 @@ vi.mock("@/features/harnesses/harnessStore", async (importOriginal) => {
   return { ...actual, useHarnessVersions: () => undefined, useHarnesses: () => 3 };
 });
 
+import { resetMcpStore, setMcpRequesterForTests } from "@/features/mcp/store";
 import {
   applyWorkflowEvent,
   resetWorkflowsForTests,
@@ -80,6 +81,34 @@ describe("settings sidebar", () => {
     expect(getState().ui.route).toMatchObject({ surface: "library", path: "/library/workflows" });
     setWorkflowRequesterForTests(null);
     resetWorkflowsForTests();
+  });
+
+  it("leaves a count blank until it is known, and never claims 0 (ADR-299)", async () => {
+    let answer: () => void = () => undefined;
+    const asked = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    resetMcpStore();
+    setMcpRequesterForTests(async () => {
+      await asked;
+      return { type: "mcp_servers", servers: [] } as never;
+    });
+    store.setState({
+      ...getState(),
+      localHostId: "host_1",
+      ui: {
+        ...getState().ui,
+        route: { kind: "placeholder", surface: "settings", path: "/settings/general" },
+      },
+    });
+    const count = () =>
+      screen.getByRole("button", { name: /^MCP servers/ }).querySelector(".ct")?.textContent;
+    render(<Sidebar />);
+    expect(count()).toBe("");
+    await act(async () => answer());
+    await waitFor(() => expect(count()).toBe("0"));
+    setMcpRequesterForTests(null);
+    resetMcpStore();
   });
 
   it("shows how many harness updates are available", () => {
