@@ -122,6 +122,7 @@ pub(super) enum Kind {
     Listing,
     Browse,
     Forge,
+    Tools,
     History,
 }
 
@@ -151,6 +152,9 @@ impl<'a> Job<'a> {
             FsDiff { host, .. } | FsDiffFiles { host, .. } | FsDiffCommits { host, .. } => {
                 (Kind::Review, Some(host))
             }
+            Mcp {
+                request: rein_protocol::McpRequest::ListTools { .. },
+            } => (Kind::Tools, None),
             GetThread {
                 before_seq: Some(_),
                 ..
@@ -392,6 +396,12 @@ impl Connection {
                             None
                         };
                         git_backed_fs(state.fs.clone(), body).await
+                    }
+                    Kind::Tools => {
+                        let ClientRequest::Mcp { request } = body else {
+                            unreachable!()
+                        };
+                        state.mcp.handle(request).await
                     }
                     Kind::Forge => {
                         handlers::forge::read(

@@ -8615,6 +8615,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listing_mcp_tools_uses_the_bounded_read_queue_while_stop_stays_inline() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 2);
+        let tools = ClientFrame {
+            id: 1,
+            body: ClientRequest::Mcp {
+                request: rein_protocol::McpRequest::ListTools {
+                    name: "unknown".into(),
+                },
+            },
+        };
+        assert!(
+            connection
+                .handle_text(&serde_json::to_string(&tools).unwrap())
+                .await
+                .is_none()
+        );
+        let stop = ClientFrame {
+            id: 2,
+            body: ClientRequest::Interrupt {
+                thread_id,
+                turn_id: None,
+            },
+        };
+        assert!(
+            connection
+                .handle_text(&serde_json::to_string(&stop).unwrap())
+                .await
+                .is_some()
+        );
+        assert!(matches!(
+            within("tools", rx.recv()).await,
+            Some(Outbound::Reply { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn a_full_read_queue_refuses_more_work_without_holding_stop() {
         let (_data, state, thread_id) = replay_fixture().await;
         let (mut connection, mut rx) = replay_connection(&state, 4);
