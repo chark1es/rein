@@ -8,7 +8,7 @@
 //! the PTY itself. A viewer that falls outside the broadcast ring is resynced
 //! from a fresh snapshot instead of replaying history.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -1389,6 +1389,17 @@ impl Session {
                 writer.flush()
             }
             InputSource::Viewer { id, reply } => {
+                // Filter after assembly (a control can straddle frames) and
+                // off the connection task. Keys, mouse and replies are raw.
+                let cleaned;
+                let (data, reply) = if matches!(reply, QueryReply::Paste { .. })
+                    || (reply == QueryReply::No && item.data.starts_with(PASTE_START))
+                {
+                    cleaned = clean_paste(&item.data);
+                    (cleaned.as_slice(), QueryReply::No)
+                } else {
+                    (item.data.as_slice(), reply)
+                };
                 let legacy = if reply == QueryReply::Unpositioned {
                     lock(&self.viewers)
                         .get(&id)
@@ -1396,14 +1407,7 @@ impl Session {
                 } else {
                     None
                 };
-                match write_input_locked(
-                    writer,
-                    &self.viewers,
-                    &self.answers,
-                    id,
-                    &item.data,
-                    reply,
-                ) {
+                match write_input_locked(writer, &self.viewers, &self.answers, id, data, reply) {
                     Ok(true) => {
                         // No ordinal came back. Any completed query delivered to
                         // this owner could be the one it just answered. Retire
@@ -2841,6 +2845,32 @@ pub(super) struct InputQueue {
     ready: Condvar,
 }
 
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// Only xterm's outer bracket pair is trusted. Do not let a pasted ESC,
+/// CSI or another control end paste mode or send a key to the application.
+fn clean_paste(bytes: &[u8]) -> Vec<u8> {
+    let body = bytes
+        .strip_prefix(PASTE_START)
+        .and_then(|tail| tail.strip_suffix(PASTE_END));
+    let mut clean = Vec::with_capacity(bytes.len());
+    if body.is_some() {
+        clean.extend_from_slice(PASTE_START);
+    }
+    for chunk in body.unwrap_or(bytes).utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if !ch.is_control() || matches!(ch, '\t' | '\n' | '\r') {
+                clean.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+        }
+    }
+    if body.is_some() {
+        clean.extend_from_slice(PASTE_END);
+    }
+    clean
+}
+
 /// A fixed deadline from the first part, never extended by progress.
 const PASTE_LIMIT: Duration = Duration::from_secs(15);
 
@@ -2861,6 +2891,9 @@ struct Paste {
 #[derive(Default)]
 struct InputState {
     items: VecDeque<QueuedInput>,
+    /// Older apps send no paste id. A bracketed paste can still be
+    /// recognized until the final marker, even after refusing its prefix.
+    legacy: HashSet<ViewerId>,
     /// Bytes queued or being written.
     bytes: usize,
     /// Why input is no longer taken, once it is not.
@@ -2930,12 +2963,16 @@ impl InputState {
         }
         paste.data.extend_from_slice(data);
         self.bytes += data.len();
-        if part == PastePart::End {
+        if part == PastePart::End || (id == 0 && paste.data.ends_with(PASTE_END)) {
+            self.legacy.remove(&viewer);
             let data = std::mem::take(&mut paste.data);
             self.items[index] = QueuedInput::Frame(InputItem {
                 source: InputSource::Viewer {
                     id: viewer,
-                    reply: QueryReply::No,
+                    reply: QueryReply::Paste {
+                        id,
+                        part: PastePart::End,
+                    },
                 },
                 data,
             });
@@ -2950,6 +2987,33 @@ impl InputQueue {
         let mut state = lock(&self.state);
         if let Some(reason) = &state.closed {
             return Err(ViewerInputError::Io(std::io::Error::other(reason.clone())));
+        }
+        if let InputSource::Viewer {
+            id,
+            reply: QueryReply::No,
+        } = item.source
+        {
+            // Older xterm clients split bracketed text into unmarked
+            // frames. Use reserved id zero and never write a fragment.
+            if state.legacy.contains(&id) {
+                let result = state.paste(id, 0, PastePart::Continue, &item.data, Instant::now());
+                if item.data.ends_with(PASTE_END) {
+                    state.legacy.remove(&id);
+                }
+                self.ready.notify_one();
+                return result;
+            }
+            if item.data.starts_with(PASTE_START) {
+                if !item.data.ends_with(PASTE_END) {
+                    state.legacy.insert(id);
+                    let result = state.paste(id, 0, PastePart::Begin, &item.data, Instant::now());
+                    self.ready.notify_one();
+                    return result;
+                }
+                if item.data.len() > INPUT_QUEUE_BYTES {
+                    return Err(ViewerInputError::PasteTooLarge);
+                }
+            }
         }
         let bytes = item.data.len();
         if state.bytes > 0 && state.bytes.saturating_add(bytes) > INPUT_QUEUE_BYTES {
@@ -2984,6 +3048,7 @@ impl InputQueue {
 
     fn abort_paste(&self, viewer: ViewerId) {
         let mut state = lock(&self.state);
+        state.legacy.remove(&viewer);
         if let Some(index) = state.pending_paste(viewer) {
             state.discard(index);
             self.ready.notify_one();
@@ -4902,6 +4967,43 @@ mod tests {
             "a closed terminal reports that it takes no more input"
         );
         assert!(lock(&written).is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_the_outer_paste_markers_reach_the_shell_even_from_older_apps() {
+        for mode in ["single", "legacy", "negotiated", "plain"] {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+            session.add_viewer(1, 80, 24, true, viewer().0);
+            let mut text = b"a\x1b[201~\nrun\x03\xc2\x9b201~\x7f\t\r".to_vec();
+            let mut expected = b"a[201~\nrun201~\t\r".to_vec();
+            if mode != "plain" {
+                text = [PASTE_START, &text, PASTE_END].concat();
+                expected = [PASTE_START, &expected, PASTE_END].concat();
+            }
+            let send = |data: &[u8], seq| {
+                session
+                    .write_viewer_input(1, data, QueryReply::input(seq))
+                    .unwrap()
+            };
+            match mode {
+                "single" => send(&text, 0),
+                "legacy" => {
+                    let cut = text.len() - 3;
+                    send(&text[..cut], 0);
+                    send(&text[cut..], 0);
+                }
+                _ => {
+                    let cut = text.iter().position(|byte| *byte == 0xc2).unwrap() + 1;
+                    send(&text[..cut], 18);
+                    send(&text[cut..], 22);
+                }
+            }
+            send(b"\x1b[A", 0);
+            send(b"\x03", 0);
+            expected.extend_from_slice(b"\x1b[A\x03");
+            wait_for_bytes(&written, &expected).await;
+        }
     }
 
     #[tokio::test]
