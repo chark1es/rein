@@ -5129,6 +5129,66 @@ async fn an_unaccepted_manual_request_survives_without_spending_the_clock_slot()
 }
 
 #[tokio::test]
+async fn a_cancelled_launch_cannot_change_an_idle_threads_session_or_settings() {
+    for destination in [
+        ScheduleDestination::ContinueThread,
+        ScheduleDestination::FreshSession,
+    ] {
+        let (harness, settings) = FakeHarness::new()
+            .with_resumable_sessions()
+            .with_session_settings();
+        let f = fixture(harness, Arc::new(ManualClock::at(Utc::now()))).await;
+        let id = a_finished_thread(&f).await;
+        let before = f.manager.thread_meta(&id).await.unwrap();
+        let original = settings.get();
+        let mut draft = draft(&f.workspace_path, every_minute(), destination);
+        draft.model = "cancelled-model".into();
+        draft.reasoning_effort = Some("high".into());
+        draft.runtime_mode = RuntimeMode::FullAccess;
+        let task = f
+            .service
+            .create_for_thread(draft, id.clone())
+            .await
+            .unwrap();
+        let (old, reservation) = f
+            .service
+            .admit(&task.task_id, Trigger::Manual, None)
+            .await
+            .unwrap();
+        f.service.set_enabled(&task.task_id, false).await.unwrap();
+        assert!(
+            f.service
+                .start_thread(&old, old.prompt.clone(), &reservation.launch)
+                .await
+                .is_err()
+        );
+
+        let live = f.manager.thread_meta(&id).await.unwrap();
+        let saved = f
+            .journal
+            .list_threads()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.thread_id == id)
+            .unwrap();
+        for row in [live, saved] {
+            assert_eq!(row.model, before.model);
+            assert_eq!(row.reasoning_effort, before.reasoning_effort);
+            assert_eq!(row.runtime_mode, before.runtime_mode);
+            assert_eq!(row.fast, before.fast);
+            assert_eq!(row.resume_id, before.resume_id);
+        }
+        f.manager
+            .send_message(&id, "mine".into(), Vec::new())
+            .await
+            .unwrap();
+        assert!(wait_idle(&f.manager, &id).await);
+        assert_eq!(settings.get(), original, "the next send kept the session");
+    }
+}
+
+#[tokio::test]
 async fn a_pause_after_admission_rejects_the_old_append_inside_the_transaction() {
     let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
     let task = f

@@ -962,6 +962,8 @@ struct SendWork {
     /// the append that accepts it, so a refused send leaves the goal as it
     /// was.
     goal: Option<GoalDispatch>,
+    /// End the old provider conversation only once this append succeeds.
+    fresh_session: bool,
     /// The scheduled task's run this send is (ADR-268).
     scheduled: Option<ScheduledRun>,
 }
@@ -13287,11 +13289,8 @@ impl ThreadManager {
     /// Sends one run of a scheduled task into the thread it continues
     /// (ADR-268).
     ///
-    /// It is an automatic message that names its task and what the task runs
-    /// on. An idle thread takes those settings now, so its live session can
-    /// switch in place. A thread that works, or has messages waiting, takes
-    /// them when this run's turn starts: the turn running now and the messages
-    /// ahead belong to somebody else.
+    /// The accepting append stores the settings with the prompt or its
+    /// queue row. A cancelled admission never changes a live session.
     pub(crate) async fn send_scheduled_message(
         &self,
         thread_id: &ThreadId,
@@ -13300,29 +13299,6 @@ impl ThreadManager {
         run: ScheduledRun,
         launch: Option<String>,
     ) -> Result<AcceptedMessage, ManagerError> {
-        let (waits, harness, meta_settings) = {
-            let handle = self.inner.handle(thread_id).await?;
-            let record = handle.read().await;
-            (
-                record.active.is_some() || !record.meta.queued.is_empty(),
-                record.meta.harness,
-                ThreadSettings::of(&record.meta),
-            )
-        };
-        if waits {
-            // Refused now, as the change itself would be, rather than as a
-            // turn that cannot start.
-            check_thread_controls(
-                harness,
-                meta_settings.runtime_mode,
-                run.reasoning_effort.as_deref(),
-                run.fast.unwrap_or(false),
-                &self.reported_efforts(harness, &run.model),
-            )?;
-        } else {
-            self.apply_run_settings(thread_id, &meta_settings, &run)
-                .await?;
-        }
         self.send_message_with_work(
             thread_id,
             text,
@@ -13349,47 +13325,20 @@ impl ThreadManager {
         run: &ScheduledRun,
         launch: &str,
     ) -> Result<AcceptedMessage, ManagerError> {
-        let current = {
-            let handle = self.inner.handle(thread_id).await?;
-            let record = handle.read().await;
-            ThreadSettings::of(&record.meta)
-        };
-        self.apply_run_settings(thread_id, &current, run).await?;
-        self.send_fresh_with_receipt(thread_id, text, ceiling, Some(launch.to_owned()))
-            .await
-    }
-
-    /// Makes an idle thread's settings match a scheduled run's.
-    ///
-    /// The permission mode is left as the person set it on the thread: the
-    /// run is capped by the task's mode instead (its ceiling), so it runs
-    /// with the stricter of the two and a downgrade made after the task was
-    /// saved always holds. An effort or a fast tier the task does not name
-    /// leaves the thread's own.
-    async fn apply_run_settings(
-        &self,
-        thread_id: &ThreadId,
-        current: &ThreadSettings,
-        run: &ScheduledRun,
-    ) -> Result<(), ManagerError> {
-        let (mut effort, mut fast) = (current.reasoning_effort.clone(), current.fast);
-        if current.model != run.model {
-            // A new model may not keep the level or the tier.
-            let changed = self.set_thread_model(thread_id, run.model.clone()).await?;
-            (effort, fast) = (changed.reasoning_effort, changed.fast);
-        }
-        if let Some(wanted) = &run.reasoning_effort
-            && effort.as_ref() != Some(wanted)
-        {
-            self.set_thread_reasoning_effort(thread_id, Some(wanted.clone()))
-                .await?;
-        }
-        if let Some(wanted) = run.fast
-            && fast != wanted
-        {
-            self.set_thread_fast(thread_id, wanted).await?;
-        }
-        Ok(())
+        self.send_message_with_work(
+            thread_id,
+            text,
+            Vec::new(),
+            SendWork {
+                fresh_session: true,
+                automatic: true,
+                ceiling,
+                scheduled: Some(run.clone()),
+                client_message_id: Some(launch.to_owned()),
+                ..SendWork::default()
+            },
+        )
+        .await
     }
 
     /// Notes that `turn_id` is a run of the scheduled task `task_id`, when it
@@ -13778,6 +13727,7 @@ impl ThreadManager {
             restart_of,
             replaces_binding,
             goal,
+            fresh_session,
             scheduled,
         } = work;
         // A watch ticket or schedule launch belongs only to the accepting
@@ -14390,6 +14340,27 @@ impl ThreadManager {
                 "the turn is no longer accepting a steer".into(),
             ));
         }
+        if fresh_session && record.active.is_some() {
+            return Err(ManagerError::Conflict(format!(
+                "thread {thread_id} is still working"
+            )));
+        }
+        if let Some(run) = &scheduled {
+            let meta = &record.meta;
+            check_thread_controls(
+                meta.harness,
+                meta.runtime_mode,
+                run.reasoning_effort.as_deref(),
+                run.fast.unwrap_or(false),
+                &self.reported_efforts(meta.harness, &run.model),
+            )?;
+            if run.fast == Some(true) && meta.model_fast.get(&run.model) == Some(&false) {
+                return Err(ManagerError::Unsupported(format!(
+                    "model `{}` has no fast tier",
+                    run.model
+                )));
+            }
+        }
         if side_start.is_some() && record.active.is_some() {
             return Err(ManagerError::Conflict(
                 "This side chat is already in use.".into(),
@@ -14538,6 +14509,40 @@ impl ThreadManager {
             return Err(ManagerError::NotFound(format!(
                 "thread {thread_id} is closed"
             )));
+        }
+        // Recheck under the same gate as the accepting append. A fresh
+        // send cannot join a queue or replace a session doing other work.
+        if fresh_session {
+            if record.active.is_some() || matches!(record.session, SessionSlot::Starting(_)) {
+                return Err(ManagerError::Conflict(format!(
+                    "thread {thread_id} is still working"
+                )));
+            }
+            if record.meta.restart.queue_held && record.typed_message_waits() {
+                return Err(ManagerError::Conflict(
+                    "the thread's queue is paused with messages waiting; send or remove them first"
+                        .into(),
+                ));
+            }
+            if record.goal_control_waits()
+                || record
+                    .meta
+                    .queued
+                    .iter()
+                    .any(|row| !row.message.delivery_unknown)
+            {
+                return Err(ManagerError::Conflict(
+                    "the thread has messages waiting".into(),
+                ));
+            }
+            if record
+                .live_generation()
+                .is_some_and(|generation| record.waits.runs_waited_work(generation))
+            {
+                return Err(ManagerError::Conflict(format!(
+                    "thread {thread_id} is waiting on background work in its session"
+                )));
+            }
         }
         if side_start.is_some()
             && (record.active.is_some()
@@ -14910,6 +14915,15 @@ impl ThreadManager {
         if replaces_binding {
             record.replace_peer_binding(grant.as_ref());
         }
+        let previous_conversation = fresh_session.then(|| {
+            let previous = (
+                record.meta.resume_id.take(),
+                record.meta.agent_fingerprint.take(),
+                record.meta.instructions.clone(),
+            );
+            record.meta.instructions.conversation_replaced();
+            previous
+        });
         if let Some(run) = &scheduled {
             let window = self.inner.run_window(&record, Some(run));
             record.take_run_settings(run, window);
@@ -15027,6 +15041,11 @@ impl ThreadManager {
                 if side_start.is_some() {
                     record.meta.start_id = None;
                 }
+                if let Some((resume_id, fingerprint, instructions)) = previous_conversation {
+                    record.meta.resume_id = resume_id;
+                    record.meta.agent_fingerprint = fingerprint;
+                    record.meta.instructions = instructions;
+                }
                 record.restore_start(snapshot);
                 record.meta.handoff_pending = previous_handoff;
                 return Err(error);
@@ -15044,7 +15063,13 @@ impl ThreadManager {
         // A setting this session could not switch in place (an effort or model
         // it only applies when starting) makes this the turn that must start a
         // session that really uses it.
-        let stale = record.detach_stale_session();
+        let stale = if fresh_session {
+            record
+                .live_generation()
+                .and_then(|generation| record.detach_session(generation))
+        } else {
+            record.detach_stale_session()
+        };
         let live = record.live_session().cloned();
         drop(record);
         self.inner.cancel_released_limit(thread_id, released).await;
@@ -16067,8 +16092,8 @@ impl ThreadManager {
     ///
     /// The thread's transcript stays readable, but the next session does not
     /// resume the old conversation: the stored resume id and agent fingerprint
-    /// are cleared and a live session is shut down before the message is sent.
-    /// This is the scheduled task's "one thread, fresh session each run" mode.
+    /// are cleared with the accepting append. The old session is detached
+    /// only after that succeeds.
     ///
     /// A thread whose previous turn is still running is refused rather than
     /// queued, so two scheduled runs can never overlap. So is one waiting on
@@ -16082,115 +16107,18 @@ impl ThreadManager {
         text: String,
         ceiling: Option<RuntimeMode>,
     ) -> Result<AcceptedMessage, ManagerError> {
-        self.send_fresh_with_receipt(thread_id, text, ceiling, None)
-            .await
-    }
-
-    async fn send_fresh_with_receipt(
-        &self,
-        thread_id: &ThreadId,
-        text: String,
-        ceiling: Option<RuntimeMode>,
-        launch: Option<String>,
-    ) -> Result<AcceptedMessage, ManagerError> {
-        let handle = self.inner.handle(thread_id).await?;
-        // An edit, move, switch or newer session can invalidate the old
-        // conversation while we wait for the detached process to exit.
-        let conversation = |record: &ThreadRecord| {
-            (
-                record.session_gen,
-                record.meta.switch_generation,
-                record.compaction.rewinds,
-                record.meta.workspace_path.clone(),
-                record.meta.handoff_pending,
-            )
-        };
-        let (detached, previous, owner) = {
-            let mut record = handle.lock().await;
-            if record.closed {
-                return Err(ManagerError::NotFound(format!(
-                    "thread {thread_id} is closed"
-                )));
-            }
-            if record.active.is_some() {
-                return Err(ManagerError::Conflict(format!(
-                    "thread {thread_id} is still working"
-                )));
-            }
-            // The run would wait behind the messages a held queue keeps
-            // (ADR-251), and they belong to the conversation this would drop.
-            if record.meta.restart.queue_held && record.typed_message_waits() {
-                return Err(ManagerError::Conflict(
-                    "the thread's queue is paused with messages waiting; send or remove them first"
-                        .into(),
-                ));
-            }
-            let generation = match &record.session {
-                SessionSlot::Live { generation, .. } => Some(*generation),
-                SessionSlot::Starting(_) => {
-                    return Err(ManagerError::Conflict(format!(
-                        "thread {thread_id} is starting a session"
-                    )));
-                }
-                SessionSlot::None => None,
-            };
-            // Ending the session would end the work the thread waits on.
-            if generation.is_some_and(|generation| record.waits.runs_waited_work(generation)) {
-                return Err(ManagerError::Conflict(format!(
-                    "thread {thread_id} is waiting on background work in its session"
-                )));
-            }
-            let previous = (
-                record.meta.resume_id.take(),
-                record.meta.agent_fingerprint.take(),
-                record.meta.instructions.clone(),
-            );
-            // Start them fresh replaces the provider conversation: nothing it
-            // was given of the person's instructions carries over (ADR-242).
-            record.meta.instructions.conversation_replaced();
-            let detached = generation.and_then(|generation| record.detach_session(generation));
-            (detached, previous, conversation(&record))
-        };
-        if let Some(session) = detached
-            && let Err(error) = session.lock().await.shutdown().await
-        {
-            tracing::warn!(%thread_id, %error, "harness shutdown before a fresh scheduled run failed");
-        }
-        let sent = self
-            .send_message_with_work(
-                thread_id,
-                text,
-                Vec::new(),
-                SendWork {
-                    mode: SendMode::Queue,
-                    ceiling,
-                    automatic: true,
-                    client_message_id: launch,
-                    ..SendWork::default()
-                },
-            )
-            .await;
-        if sent.is_err() {
-            // Nothing started: the next message resumes the conversation this
-            // run would have replaced, as if it had never been tried.
-            let mut record = handle.lock().await;
-            if record.active.is_none()
-                && record.meta.resume_id.is_none()
-                && matches!(record.session, SessionSlot::None)
-                && conversation(&record) == owner
-            {
-                let (resume_id, agent_fingerprint, instructions) = previous;
-                record.meta.resume_id = resume_id;
-                record.meta.agent_fingerprint = agent_fingerprint;
-                record.meta.instructions = instructions;
-                // Any write of the thread since they were taken stored the row
-                // without them, and a restart would start blank.
-                if let Err(error) = self.inner.journal.upsert_thread(&record.meta).await {
-                    tracing::warn!(%thread_id, %error, "could not save the conversation a failed fresh run gave back");
-                }
-            }
-        }
-        sent
+        self.send_message_with_work(
+            thread_id,
+            text,
+            Vec::new(),
+            SendWork {
+                fresh_session: true,
+                automatic: true,
+                ceiling,
+                ..SendWork::default()
+            },
+        )
+        .await
     }
 
     /// Whether any thread on `kind` has a turn in flight.
@@ -40864,33 +40792,19 @@ mod tests {
         );
         assert!(thread_row(&manager, thread).await.resume_id.is_some());
 
-        // Hold the detached adapter just before shutdown. The edit saves
-        // the cleared id before the scheduled send can try its append.
-        let handle = manager.inner.handle(thread).await.unwrap();
-        let session = handle.lock().await.live_session().unwrap().clone();
-        let held = session.lock().await;
-        let run = tokio::spawn({
-            let manager = manager.clone();
-            let thread = thread.clone();
-            async move {
-                manager
-                    .send_message_fresh(&thread, "run".into(), None)
-                    .await
-            }
-        });
-        assert!(
-            wait_until(|| handle
-                .try_lock()
-                .is_ok_and(|record| record.live_session().is_none()))
-            .await
-        );
+        // An edit already cleared the conversation. A refused append
+        // must preserve that new state, including its pending handoff.
         manager
             .rewind_thread(thread, &user_item_id(&later.turn_id), false)
             .await
             .unwrap();
         manager.fail_next_append("disk full");
-        drop(held);
-        assert!(run.await.unwrap().is_err());
+        assert!(
+            manager
+                .send_message_fresh(thread, "run".into(), None)
+                .await
+                .is_err()
+        );
         let row = thread_row(&manager, thread).await;
         assert_eq!(
             row.pending_rewind,
