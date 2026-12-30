@@ -387,10 +387,21 @@ When a commit fails, rein tries to undo only its own staging. If a hook
 staged another file, rein can keep that file staged and restore the hunks
 you chose in the first one. Newer staging on the same path takes precedence.
 If the branch moved, the index is locked or a comparison is inconclusive,
-review what is still staged before trying again. A private staging preview
-uses Git's normal path and mode handling with hooks off. Only the real add
+review what is still staged before trying again. Where a hook could reject
+the commit, a private staging preview uses Git's normal path and mode
+handling with hooks off. Only the real add
 runs clean filters such as Git LFS. Where a filter prevents the preview,
 rein leaves staging alone after a failure.
+
+When rollback is incomplete, the error includes the saved original index
+and a command to inspect it in the checkout. rein keeps up to three per
+checkout in its data folder for four weeks. It never installs one by itself.
+If an existing index cannot be backed up, staging stops. A new repository
+with no index yet can make its first commit as usual.
+
+A hook can amend a commit after Git creates it. rein records the original
+ID in the branch reflog, even where reflogs are normally off. If the branch
+has moved on, the commit still succeeded and a push of that ID stops.
 
 A whole-index commit stops if Git reports a name that the dialog cannot
 display as UTF-8. The error names the folder. Rename the file or use Git to

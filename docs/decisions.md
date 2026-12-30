@@ -22925,18 +22925,28 @@ leaving it untouched can lose a person's earlier selection of hunks.
 Compare the captured branch, tip and applicable remote with the confirmation.
 Check again at the write, including the first attempt. Push one explicit object
 to the named branch. Never repeat a real push after an uncertain result.
+Record the original commit with a transaction-specific reflog action. Enable
+reflogs for that command even where logging is off. A hook can amend the
+commit, so a match on its parent alone is insufficient. The app pins any
+subsequent push to the original ID.
 Pre-push hooks get the cancellable 30-minute safety ceiling for long writes.
 A forge request after a push retains its own time allowance.
 
 For a rejected commit, compare four versions of the index. Start with the
 original, predict what add would stage without hooks, then inspect the real
-post-add result and the latest index. Each batch costs a Git configuration
-read and a private add. Make external filters unavailable and required for
+post-add result and the latest index. With no rejecting hooks, each staging
+batch pays for a config probe and two path lookups, then one real add.
+With pre-commit, prepare-commit-msg, commit-msg or configured hooks, add
+one configuration read and one private add per batch. Check the real index
+again before staging. Make external filters unavailable and required for
 the prediction so only the real add runs them. If Git needs a filter, leave
 the index alone after failure.
 Keep newer staging. Restore only unambiguous entries on a private copy with
 hooks disabled, verify the result, then recheck the index and checkout under
-the index lock before installing it. Leave ambiguous state for inspection.
+the index lock before installing it. Compare intent-to-add separately from
+empty blobs. For incomplete recovery keep the latest three original indexes
+per checkout in the data directory, expiring after 28 days. Give a command
+to inspect one. Never install one automatically.
 Show changed submodule pointers even if the repository's display settings
 would hide what the commit includes.
 
@@ -22946,7 +22956,8 @@ Passive status reads back off on the actual worktree's index lock and never
 install their private refresh. A persistent lock leaves status readable with
 writes disabled. Cache up to 16 validated private refreshes within 32 MiB.
 Check the original index bytes and stamp, preserve the private mtime and let
-Git recheck working files on every read. Watch the directory containing HEAD for clients
+Git recheck working files on every read. Disable reuse when ctime is
+untrusted or stat checks are minimal. Watch the directory containing HEAD for clients
 that already request Git status updates. A switch or an index unlock prompts
 a new read. Focus refresh remains available when watching fails.
 
