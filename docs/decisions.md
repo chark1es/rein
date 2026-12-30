@@ -22186,7 +22186,9 @@ early, through one overlay for the whole list.
   keys picked at the press, so the order they land in does not matter. Joining a group still goes one by
   one, because a group lists its threads in the order they joined.
 - **An ungroup goes by the daemon's join times only.** A join still on its way shows with this device's
-  time, which must never be the cutoff: that thread is taken out by itself once its join is answered.
+  time, which must never be the cutoff. Once that join is answered, a second ungroup goes by the time its
+  computer gave it, read from there if the row does not say it yet. An ungroup names the group, so a thread
+  that another device moved to another group meanwhile stays there.
 
 ### Consequences
 
