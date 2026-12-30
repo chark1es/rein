@@ -449,7 +449,7 @@ pub struct StoredPrWatch {
     pub number: u32,
     /// The outside grant the watch was created under, when one was.
     pub grant: Option<WatchGrant>,
-    /// When the watch started (or last restarted).
+    /// When the watch started under this account and grant.
     pub watched_at: chrono::DateTime<chrono::Utc>,
     /// What the watcher had been told, as JSON, while news still waits for
     /// its thread. `None` when nothing waits: the first read after a restart
@@ -2013,12 +2013,18 @@ impl PrLinkService {
                 .watchers
                 .entry(thread_id.as_str().to_owned())
                 .or_insert_with(|| ThreadWatch {
-                    generation: fresh,
+                    instance: Utc::now(),
                     ..ThreadWatch::default()
                 });
             watch.ticket = None;
-            watch.account_created = self.source.account_created(&record.account_id, repo);
-            watch.instance = Utc::now();
+            // Refreshing a read supersedes in-flight polls, but queued
+            // remarks still belong to this watch under the same authority.
+            let account_created = self.source.account_created(&record.account_id, repo);
+            if watch.account_created != account_created || (grant.is_some() && watch.grant != grant)
+            {
+                watch.instance = Utc::now();
+                watch.account_created = account_created;
+            }
             watch.held |= watch.seen.pending_head.is_some();
             if watch.seen.baseline.is_none() && pending.is_some() {
                 watch.seen.pending_head = pending;
@@ -9074,6 +9080,51 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn watching_again_preserves_queued_remarks_and_failures_until_authority_changes() {
+        use crate::threads::LinkFactsSource;
+        let (service, source, sink) = service().await;
+        let id = thread("th_queued_rewatch");
+        watched(&service, &sink, &id).await;
+        source.set(|s| {
+            s.comments = comments(vec![comment("queued", "alice", "please check")], vec![]);
+            s.checks = checks(
+                "sha-1",
+                vec![check(
+                    "build",
+                    ForgeCheckStatus::Failure,
+                    Some(true),
+                    Some(3),
+                )],
+            );
+        });
+        service.poll_once().await;
+        let parts = sink.last_news.lock().unwrap().clone();
+        assert_eq!(parts.len(), 2);
+        source.set(|s| s.error = Some(PrSourceError::Transient("offline".into())));
+        service
+            .watch_with_grant(&id, &repo(), 7, None)
+            .await
+            .unwrap();
+        assert!(parts.iter().all(|part| service.current_news(&id, part)));
+        source.set(|s| s.error = None);
+        service
+            .watch_with_grant(&id, &repo(), 7, None)
+            .await
+            .unwrap();
+        assert!(parts.iter().all(|part| service.current_news(&id, part)));
+        let grant = WatchGrant {
+            client_id: "client".into(),
+            family: "other".into(),
+            ceiling: Some(RuntimeMode::ApprovalRequired),
+        };
+        service
+            .watch_with_grant(&id, &repo(), 7, Some(grant))
+            .await
+            .unwrap();
+        assert!(parts.iter().all(|part| !service.current_news(&id, part)));
+    }
+
+    #[tokio::test]
     async fn guarded_news_survives_restart_but_not_a_push_or_new_instance() {
         use crate::threads::LinkFactsSource;
         let (service, _, sink) = service().await;
@@ -9140,6 +9191,10 @@ pub(crate) mod tests {
         set_checks(&source, "sha-1", vec![]);
         restored.watch(&id, &repo(), 7).await.unwrap();
         assert!(!restored.current_news(&id, &part));
+        assert!(restored.current_news(&id, &remark));
+        restored.unwatch(&id, &repo(), 7).await.unwrap();
+        restored.watch(&id, &repo(), 7).await.unwrap();
+        assert!(!restored.current_news(&id, &remark));
     }
 
     #[tokio::test]

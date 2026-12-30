@@ -1605,11 +1605,12 @@ The answer to `watch_pull_request` says how the checks stand at the start,
 because that is the baseline and will not be reported: "already passed", which
 ones failed, how many run, what awaits approval, whether the branch is behind, or that the PR is already merged and is not watched.
 
-Each event is reported once per watch. Watching again repeats nothing and drops
-nothing: what the tool's answer says (checks, conflicts, merged or closed) counts
-as told, while a review or comment the agent has not heard still arrives when its
-turn ends. Watching again from the linked-items panel keeps held news.
-A message already in the queue belongs to the earlier watch. Only unwatching first starts from zero. Every watcher keeps its own snapshot and
+Watching again keeps queued messages under the same account and grant.
+The tool's answer covers current checks, conflicts and the PR's state.
+A queued failure may also appear in that answer. Comments and reviews
+the agent has yet to hear still arrive when its turn ends. Watching again
+from the linked-items panel keeps held news too. Only unwatching first
+starts from zero. Every watcher keeps its own snapshot and
 seen-failure state: a second thread watching the same PR, or a thread watching
 again, never replaces another watcher's baseline, so it can neither hide a
 change that watcher has not heard nor repeat one it has. A new watch starts
