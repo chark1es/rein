@@ -3091,6 +3091,54 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_or_withdrawn_steer_keeps_the_tail_until_the_block_is_complete() {
+        for cancelled in [true, false] {
+            for source in ["live", "saved", "missing"] {
+                let mut parser = OpenCodeParser::new();
+                parser.adopt_session(OWN);
+                parser.begin_post(100, Some("original".into()));
+                parser.posted();
+                parser.admission.begin("steer".into(), "tag".into());
+                let probe = parser.reconnected().unwrap();
+                parser.push_value(&json!({
+                    "type":"session.text.delta","data":{"assistantMessageID":"a","delta":"tail"}
+                }));
+                let released = if cancelled {
+                    parser.push_value(&ev("session.inbox.cancelled", json!({"inboxID":"steer"})))
+                } else {
+                    parser.withdraw_steer("steer")
+                };
+                assert!(
+                    !released
+                        .iter()
+                        .any(|e| matches!(e, HarnessEvent::TextDelta { .. }))
+                );
+                let mut events = Vec::new();
+                if source == "live" {
+                    events.extend(parser.push_value(&json!({
+                        "type":"session.text.ended","data":{"assistantMessageID":"a","text":"beginning tail"}
+                    })));
+                }
+                if source == "saved" {
+                    events.extend(
+                        parser.settle_from_history(&probe, &saved_blocks("a", &["beginning tail"])),
+                    );
+                } else {
+                    events.extend(parser.push_value(&own("session.execution.succeeded")));
+                }
+                let expected = if source == "missing" {
+                    "tail"
+                } else {
+                    "beginning tail"
+                };
+                assert!(matches!(events.as_slice(), [
+                    HarnessEvent::TextDelta { text }, HarnessEvent::TurnCompleted { .. }
+                ] if text == expected));
+            }
+        }
+    }
+
+    #[test]
     fn a_reconnect_in_the_middle_of_a_block_keeps_its_end_once() {
         for source in ["live", "saved", "missing"] {
             let mut parser = OpenCodeParser::new();
