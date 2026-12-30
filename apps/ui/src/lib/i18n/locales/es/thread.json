@@ -596,6 +596,7 @@
     "gone": "Ya no está",
     "saidGone": "Ese mensaje ya no está en este hilo",
     "unread": "Sin cargar",
+    "saidUnread": "No se pudieron cargar los mensajes anteriores",
     "previous": "Coincidencia anterior",
     "next": "Coincidencia siguiente",
     "close": "Cerrar búsqueda"

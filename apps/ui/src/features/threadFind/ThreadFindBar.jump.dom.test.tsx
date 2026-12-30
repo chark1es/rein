@@ -102,6 +102,36 @@ describe("Find opened on a search result (ADR-314)", () => {
     expect(rows).toEqual([0]);
   });
 
+  it("looks on when the thread was read again from a later end", () => {
+    mock.log = { earlier: 40, loaded: true };
+    const view = render(bar(newest));
+    act(() => openThreadFind("th", "deploy", target));
+    // A skipped gap: only its newest turns are here, and the old end is before them.
+    mock.log = { earlier: 90, loaded: true, cutTurns: [] };
+    view.rerender(bar([reply("u40", "m40", "later still")]));
+    expect(count()).toBe("Looking…");
+    mock.log = { loaded: true };
+    view.rerender(bar([...older, ...newest, reply("u40", "m40", "later still")]));
+    expect(rows).toEqual([1]);
+  });
+
+  it("gives up on a rewind also while older turns are still to read", () => {
+    mock.log = { earlier: 40, loaded: true };
+    const view = render(bar(newest));
+    act(() => openThreadFind("th", "deploy", target));
+    mock.log = { earlier: 40, loaded: true, cutTurns: ["u9"] };
+    view.rerender(bar([newest[0] as StreamTurn]));
+    expect(count()).toBe("Message gone");
+  });
+
+  it("reads out that older messages could not be loaded", () => {
+    mock.log = { earlier: 40, loaded: true, earlierFailed: true };
+    render(bar(newest));
+    act(() => openThreadFind("th", "deploy", target));
+    expect(count()).toBe("Not loaded");
+    expect(screen.getByRole("status").textContent).toBe("Older messages could not be loaded");
+  });
+
   it("gives up on a rewind while it reads", () => {
     mock.log = { earlier: 40, loaded: true };
     const view = render(bar(newest));
