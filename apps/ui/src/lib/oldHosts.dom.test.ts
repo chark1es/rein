@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const world = vi.hoisted(() => ({
-  computers: [] as { key: string; owner: string | null; names: string[]; hosts: string[] }[],
+  computers: [] as { key: string; owner: string | null; proofs: string[]; hosts: string[] }[],
   reachable: [] as string[],
   remote: { phase: "signed_out", machines: [], linkedMachines: [], lastSyncAt: null } as {
     phase: string;
@@ -17,6 +17,7 @@ const world = vi.hoisted(() => ({
 vi.mock("@/lib/store/appStore", () => ({
   namedComputers: () => world.computers,
   reachableOwners: () => world.reachable,
+  proofsOf: (key: string) => [key],
   onConnectionReady: () => () => undefined,
   store: {
     getState: () => ({ loadingThreads: world.loading, threads: {}, elsewhere: {} }),
@@ -33,8 +34,8 @@ const HOST = "host_studio";
 const SLOT = `rein.draft.v2.new-thread.${HOST}.${encodeURIComponent("~/code")}`;
 const computer = (id: string) => ({
   key: `machine:${id}`,
-  owner: `journal:${id}`,
-  names: [`machine:${id}`, `journal:${id}`],
+  owner: `machine:${id}`,
+  proofs: [`machine:${id}`],
   hosts: [HOST],
 });
 /** A computer as the account lists it, whose daemon names its host after it. */
@@ -58,7 +59,7 @@ beforeEach(() => {
   localStorage.clear();
   localStorage.setItem(SLOT, JSON.stringify({ text: "next task", updatedAt: Date.now() }));
   world.computers = [computer("a")];
-  world.reachable = ["journal:a"];
+  world.reachable = ["machine:a"];
   world.remote = { phase: "signed_out", machines: [], linkedMachines: [], lastSyncAt: null };
   world.mark = null;
   world.loading = false;
@@ -69,7 +70,7 @@ describe("words an older build kept under a host's name (ADR-323)", () => {
     expect(await look()).toEqual([]);
     expect(localStorage.getItem(SLOT)).toBeNull();
     expect(Object.keys(localStorage)).toEqual([
-      SLOT.replace(HOST, encodeURIComponent(`${HOST}@@journal:a`)),
+      SLOT.replace(HOST, encodeURIComponent(`${HOST}@@machine:a`)),
     ]);
   });
 

@@ -1,5 +1,6 @@
 import type { RuntimeMode } from "@/gen";
 import type { ComposerReference } from "@/lib/composerReferences";
+import { joinMoves, keyNow } from "@/lib/keptHost";
 import { type NewThreadDraftSubmission, slotHostOf } from "@/lib/newThreadDraft";
 import type { CreateThreadInput } from "@/lib/store/appStore";
 
@@ -50,8 +51,19 @@ function storage(): Pick<Storage, "getItem" | "setItem" | "removeItem"> | null {
 }
 
 function key(host: string, slotWorkspace: string): string {
-  return `${KEY_PREFIX}${encodeURIComponent(host)}.${encodeURIComponent(slotWorkspace)}`;
+  return keyNow(`${KEY_PREFIX}${encodeURIComponent(host)}.${encodeURIComponent(slotWorkspace)}`);
 }
+
+joinMoves({
+  // Memory is only read where there is no storage, and nothing moves there.
+  isWaiting: () => false,
+  store: () => undefined,
+  follow: (from, to) => {
+    const start = memory.get(from);
+    memory.delete(from);
+    if (start !== undefined) memory.set(to, start);
+  },
+});
 
 function readRaw(name: string): string | null {
   try {

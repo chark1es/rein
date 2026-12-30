@@ -15,6 +15,11 @@ export function createAsLoaded(readKey: (key: string) => string | null | undefin
     /** This tab loads or wrote the key now. */
     note: (key: string) => void seen.set(key, read(key)),
     forget: (key: string) => void seen.delete(key),
+    /** What was loaded or written as `from` is at `to` now; what was read of `to` is old. */
+    follow: (from: string, to: string) => {
+      if (seen.delete(from)) seen.set(to, read(to));
+      else seen.delete(to);
+    },
     last: (key: string) => seen.get(key) ?? "",
     isSame: (key: string) => !seen.has(key) || seen.get(key) === read(key),
   };

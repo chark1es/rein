@@ -534,12 +534,15 @@ export function NewThreadView() {
   );
 
   const { history, keepDraft } = box;
+  /** Drafts that came to the slot on screen from an older build's name for it. */
+  const [arrivals, setArrivals] = useState(0);
   /** Whether this view shows `slot` now; one that is gone shows none. */
   const mounted = useRef(false);
   const onScreen = useCallback((slot: DraftSlot) => {
     const shown = mounted.current ? sessionRef.current?.snapshot() : undefined;
     return (
-      shown !== undefined && slotHostOf(shown) === slot.host && shown.workspace === slot.target
+      shown !== undefined &&
+      slotStashKey(newThreadSlot(slotHostOf(shown), shown.workspace)) === slotStashKey(slot)
     );
   }, []);
   // Whatever puts a draft into the slot on screen or takes it out (a refused
@@ -549,9 +552,18 @@ export function NewThreadView() {
     mounted.current = true;
     const unsubscribe = subscribeSlots((slot, change) => {
       if (!onScreen(slot)) return;
+      const before = draftSession().snapshot();
       const draft = draftSession().reloadSlot();
-      if (change !== "take" || history.current.index < 0) return showDraft(draft);
-      // A prompt recalled over a draft that was sent or put aside stays.
+      if (change === "arrive") {
+        // Its files and chips came with it, by the stores that show them. A box that
+        // went along has its words already: nothing is put in it again.
+        setArrivals((count) => count + 1);
+        const same = JSON.stringify({ ...draft, slotHost: "" });
+        if (same === JSON.stringify({ ...before, slotHost: "" })) return;
+      }
+      const isRecalled = history.current.index >= 0;
+      if (!isRecalled || (change !== "take" && change !== "arrive")) return showDraft(draft);
+      // A prompt recalled over a draft that was sent, put aside or came in stays.
       keepDraft(draft.text);
       setPickedMode(draft.pickedMode);
       setPull(draft.pull);
@@ -1341,6 +1353,7 @@ export function NewThreadView() {
   // window is still running is joined, so Start stays busy. Any other (sent
   // before a reload, or from another tab) is only shown: Start sends it
   // again, never the open itself.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `arrivals` says that one came to the slot.
   useEffect(() => {
     if (!open || !slotHost) return;
     const pending = readPendingDraftStart(slotHost, workspace);
@@ -1350,7 +1363,7 @@ export function NewThreadView() {
       return;
     }
     setSavedStart(pending);
-  }, [open, slotHost, workspace, resendSaved]);
+  }, [open, slotHost, workspace, resendSaved, arrivals]);
 
   const submit = async (options: { fromOrigin?: boolean; background?: boolean } = {}) => {
     if (starting) return;

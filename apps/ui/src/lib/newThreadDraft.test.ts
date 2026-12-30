@@ -75,7 +75,7 @@ describe("NewThreadDraftSession", () => {
     front = "journal:b";
     expect(session.rebindHost("host_studio")).toMatchObject({
       host: "host_studio",
-      slotHost: "host_studio@@journal:b",
+      slotHost: "host_studio@@machine:b",
       text: "",
     });
     session.setText("for the second");
@@ -84,7 +84,7 @@ describe("NewThreadDraftSession", () => {
     // What was pressed there stays that one's, whichever is in front by then.
     const pressed = session.submission(DEFAULT_NEW_THREAD_WORKSPACE);
     front = "journal:b";
-    expect(pressed?.slotHost).toBe("host_studio@@journal:a");
+    expect(pressed?.slotHost).toBe("host_studio@@machine:a");
   });
 
   it("does not replace another window's newer text with a permission edit", () => {

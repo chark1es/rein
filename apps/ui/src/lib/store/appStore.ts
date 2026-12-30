@@ -80,12 +80,13 @@ import { type HostSwitches, onHostSwitchNews, withConnectSwitches } from "@/lib/
 import { i18n, translateNamespace } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { isArchived, isLegacySummary, isSettled, partitionThreads } from "@/lib/inbox";
-import { meetThread, renameOwner, setKeptHosts } from "@/lib/keptHost";
+import { meetThread, setKeptHosts } from "@/lib/keptHost";
 import { messageTooLong, tooLongError } from "@/lib/messageSize";
 import { trimMessage } from "@/lib/messageText";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
-import { isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
+import { localDaemonShell } from "@/lib/platform/localDaemonShell";
+import { hasLocalDaemon, isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
 import type { PullRequestStart } from "@/lib/pullStart";
 import { forgetVisits, rememberVisit, renameVisit } from "@/lib/recentThreads";
 import {
@@ -173,7 +174,7 @@ import {
   removeHeldReply,
   saveHeldReply,
 } from "./heldReplies";
-import { noteKeptComputer, settleKeptComputer } from "./keptComputers";
+import { noteKeptComputer, ownerFor, type Proofs, rememberComputer } from "./keptComputers";
 import { knownNotKept } from "./keptMachines";
 import {
   defaultNewThreadMachine,
@@ -191,6 +192,7 @@ import {
   writeLastNewThreadMachine,
   writeMachineColor,
   wslDistroOf,
+  wslMachineKey,
 } from "./machines";
 import {
   changedFields,
@@ -2850,8 +2852,8 @@ type BackgroundMachine = {
 const background = new Map<MachineKey, BackgroundMachine>();
 /** The hello of the client in front, kept for when it moves to the back. */
 let frontReady: ReadyInfo | null = null;
-/** What the words kept for the computer of each connection go under, from its last hello. */
-const ownerBy = new WeakMap<ReinClient, string>();
+/** Whose words a connection has that only its hello can say it of (`ownerOf`). */
+const unprovenOwners = new WeakMap<ReinClient, string>();
 /** The computer each connection's last hello came from. */
 const reachedBy = new WeakMap<ReinClient, ComputerIdentity>();
 
@@ -3984,44 +3986,76 @@ function imageHostOf(app: object): string | null {
     : (getState().elsewhere[key]?.savedData?.hostKey ?? null);
 }
 
-/**
- * What the words kept for `key`'s computer go under (`keptHost.ts`, ADR-323): the
- * journal its hello named, or before one the journal of its saved threads. Null
- * while neither is there, and in the demo and mock sessions, whose computer is no
- * other's.
- */
-function ownerOf(key: MachineKey): string | null {
-  const isFront = key === (getState().focus ?? frontKey());
-  const app = isFront ? client : background.get(key)?.client;
-  const named = app ? ownerBy.get(app) : undefined;
-  if (named !== undefined) return named;
-  return isFront ? viewHostKey : (getState().elsewhere[key]?.savedData?.hostKey ?? null);
+/** The daemon key of a computer the shell added over SSH; the sync of computers says. */
+const sshDaemonKeys = new Map<MachineKey, string>();
+export function noteSshDaemonKey(key: MachineKey, daemonKey: string): void {
+  sshDaemonKeys.set(key, daemonKey);
 }
 
 /**
- * Notes whose words the computer that just answered has. A daemon from before
- * journals had a name goes by the key it is pinned by. One without either, at an
- * address, could be any computer: its words are this one connection's, under a
- * name nothing else ever gets, and are offered once that is gone.
+ * What proves which computer `key` leads to (`keptComputers.ts`): what this device
+ * pinned, never what a hello says. Empty for a daemon at an address, which nothing
+ * proves. Null while a pairing is being made, and in the demo and mock sessions,
+ * whose computer is no other's.
+ */
+export function proofsOf(key: MachineKey): Proofs | null {
+  if (isDemoMode()) return null;
+  const config = readBootConfig();
+  if (config.mock) return null;
+  const machine = machineIdOf(key);
+  const target = cacheTargetFor(key);
+  const daemonKey = machine
+    ? remoteDescriptor(machine)?.daemonNoiseKey
+    : target?.startsWith("paired:")
+      ? target.slice("paired:".length)
+      : sshDaemonKeys.get(key);
+  const proven = daemonKey ? [`key:${daemonKey.toLowerCase()}`] : [];
+  if (target !== null) return [target, ...proven];
+  if (key !== LOCAL_MACHINE) return [key, ...proven];
+  if (config.localSecure) return null;
+  // The desktop's shell dials its own user's daemon and no other (ADR-261).
+  if (localDaemonShell() === null) return [];
+  return [config.wslPrimary ? wslMachineKey(config.wslPrimary) : "own"];
+}
+
+/**
+ * What the words kept for `key`'s computer go under (`keptHost.ts`, ADR-323): known
+ * before it answers, and the same after. Only a daemon at an address has to answer
+ * first. Null while nothing is known.
+ */
+function ownerOf(key: MachineKey): string | null {
+  const proofs = proofsOf(key);
+  if (proofs === null) return null;
+  if (proofs.length > 0) return ownerFor(proofs);
+  const app = key === (getState().focus ?? frontKey()) ? client : background.get(key)?.client;
+  return (app && unprovenOwners.get(app)) ?? null;
+}
+
+/**
+ * Notes the computer that just answered. At an address any computer can: its journal
+ * tells it apart there, and is no proof anywhere else. Without one its words are
+ * this one connection's, under a name nothing else ever gets, and are offered once
+ * that is gone.
  */
 function noteOwner(app: ReinClient, key: MachineKey, info: ReadyInfo): void {
-  if (isDemoMode() || readBootConfig().mock) return;
-  const pinned = cacheTargetFor(key) ?? (sshIdOf(key) === null ? null : key);
-  const owner =
-    hostKeyFor(info.journalId ?? null, info.daemonMachineId) ??
-    pinned ??
-    ownerBy.get(app) ??
-    `once:${newStartId()}`;
-  ownerBy.set(app, owner);
+  const proofs = proofsOf(key);
+  if (proofs === null) return;
   const own = info.hosts.find(({ host_id }) => host_id === info.localHostId);
   const hosts = [info.localHostId, ...info.hosts.map(({ host_id }) => host_id)];
-  const before = noteKeptComputer(owner, {
-    pinned,
+  const about = {
     way: key,
     name: getState().machines[key]?.name || (own?.name ?? ""),
     hosts: hosts.filter((host) => host !== null),
-  });
-  for (const other of before) settleKeptComputer(other, renameOwner(other, owner));
+  };
+  if (proofs.length > 0) {
+    noteKeptComputer(proofs, about);
+    return;
+  }
+  const named = info.journalId
+    ? `journal:${info.journalId}`
+    : (unprovenOwners.get(app) ?? `once:${newStartId()}`);
+  unprovenOwners.set(app, named);
+  noteKeptComputer(proofs, about, { named });
 }
 
 /** Words typed while a thread was starting go under its real id, on its own computer. */
@@ -4044,18 +4078,24 @@ export function reachableOwners(state: AppState = getState()): string[] {
     .filter((owner) => owner !== null);
 }
 
-/** The computers this app is connected to: every name each goes by, and its hosts' names. */
+/** The computers this app is connected to: what proves each, and its hosts' names. */
 export function namedComputers(
   state: AppState = getState(),
-): { key: MachineKey; owner: string | null; names: string[]; hosts: string[] }[] {
+): { key: MachineKey; owner: string | null; proofs: Proofs; hosts: string[] }[] {
   return connectedMachines(state).map((key) => {
     const slice = sliceFor(key, state);
     const owner = ownerOf(key);
-    const machine = slice?.daemonMachineId ? machineKeyFor(slice.daemonMachineId) : null;
+    const proofs = proofsOf(key) ?? [];
+    // Only for its place in the account's list: this computer's own daemon, or the
+    // one this page came from, is believed about that. No other one is.
+    const isOwn =
+      wslDistroOf(key) !== null ||
+      (key === LOCAL_MACHINE && hasLocalDaemon() && cacheTargetFor(key) === null);
+    const entry = isOwn && slice?.daemonMachineId ? machineKeyFor(slice.daemonMachineId) : null;
     return {
       key,
       owner,
-      names: [key, owner, machine].filter((name) => name !== null),
+      proofs: [...new Set([...proofs, owner, entry])].filter((proof) => proof !== null),
       hosts: [
         ...new Set([
           ...(slice?.localHostId ? [slice.localHostId] : []),
@@ -4064,6 +4104,16 @@ export function namedComputers(
       ],
     };
   });
+}
+
+/** Whether what is known of the computer whose words `owner` names is stored. */
+function rememberOwner(owner: string): boolean {
+  const known = namedComputers().find((computer) => computer.owner === owner);
+  const proofs = known ? proofsOf(known.key) : null;
+  // One at an address was noted at its hello, before it had a name.
+  if (!known || !proofs || proofs.length === 0) return true;
+  const name = getState().machines[known.key]?.name ?? "";
+  return rememberComputer(proofs, { way: known.key, name, hosts: known.hosts });
 }
 
 setKeptHosts({
@@ -4075,6 +4125,7 @@ setKeptHosts({
     return key === undefined ? null : ownerOf(key);
   },
   ofComputer: (machine) => ownerOf(machine ?? getState().focus ?? frontKey()),
+  remember: rememberOwner,
 });
 
 setImageHost(imageHostOf);

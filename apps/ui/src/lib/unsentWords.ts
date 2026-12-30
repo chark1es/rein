@@ -4,7 +4,7 @@
  * reach (`HiddenComputers.tsx`, ADR-321). Every kind of kept words that belongs
  * to a computer is listed here or there.
  */
-import { formHostAt } from "./keptHost";
+import { formHostAt, storedHost } from "./keptHost";
 import { dropStash, onStashes, stashesOf } from "./promptStash";
 import { approvalDrafts, type FormDraft, formDrafts, queuedEdits } from "./sideDrafts";
 
@@ -25,6 +25,10 @@ const joined = (texts: readonly string[]): string =>
 const wordsIn = (form: FormDraft): string =>
   joined(Object.entries(form).flatMap(([field, text]) => (field === "base" ? [] : [text])));
 
+/** The key of an entry as it is stored, with its host at `at`. */
+const stored = (parts: readonly string[], at: number): string[] =>
+  parts.map((part, index) => (index === at ? storedHost(part) : part));
+
 /** Everything of it kept under the hosts `isAsked` says yes to. */
 export function unsentWordsOf(isAsked: (host: string) => boolean): UnsentWords[] {
   const answers = approvalDrafts
@@ -37,7 +41,7 @@ export function unsentWordsOf(isAsked: (host: string) => boolean): UnsentWords[]
         kind: "answer",
         // An approved plan took its words along.
         text: left ? "" : joined([...answers.map(({ text }) => text), feedback]),
-        discard: () => approvalDrafts.write(parts, null),
+        discard: () => approvalDrafts.write(stored(parts, 0), null),
       };
     });
   const edits = queuedEdits
@@ -48,7 +52,7 @@ export function unsentWordsOf(isAsked: (host: string) => boolean): UnsentWords[]
         id: `queued ${parts.join(" ")}`,
         kind: "queued",
         text: value.text === value.originalText ? "" : value.text,
-        discard: () => queuedEdits.write(parts, null),
+        discard: () => queuedEdits.write(stored(parts, 0), null),
       }),
     );
   const forms = formDrafts
@@ -62,7 +66,7 @@ export function unsentWordsOf(isAsked: (host: string) => boolean): UnsentWords[]
         id: `form ${parts.join(" ")}`,
         kind: SIDE_FORMS.has(parts[0] ?? "") ? "side" : "form",
         text: wordsIn(value),
-        discard: () => formDrafts.write(parts, null),
+        discard: () => formDrafts.write(stored(parts, formHostAt(parts) ?? -1), null),
       }),
     );
   const stashed = stashesOf(isAsked).map(

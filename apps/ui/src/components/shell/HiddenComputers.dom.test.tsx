@@ -154,15 +154,10 @@ describe("a computer that refuses this device (ADR-297)", () => {
   });
 
   it("offers what is kept for that computer, and not for another of the same name", async () => {
-    noteKeptComputer("journal:orion", {
-      pinned: ORION,
-      way: ORION,
-      name: "orion",
-      hosts: ["host_orion"],
-    });
-    const mine = ownedHost("host_orion", "journal:orion");
+    noteKeptComputer([ORION], { way: ORION, name: "orion", hosts: ["host_orion"] });
+    const mine = ownedHost("host_orion", ORION);
     drafts.writeNewThreadDraft(mine, "~/code", "for orion");
-    drafts.writeNewThreadDraft(ownedHost("host_orion", "journal:nova"), "~/code", "for nova");
+    drafts.writeNewThreadDraft(ownedHost("host_orion", "machine:m_nova"), "~/code", "for nova");
     drafts.flush();
     noteRefusal(ORION, about);
     render(<HiddenComputers />);

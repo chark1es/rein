@@ -10,7 +10,7 @@
  * different threads never erase each other's.
  */
 import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } from "./drafts";
-import { formHostAt, onKeptMoved, threadPlace } from "./keptHost";
+import { formHostAt, joinMoves, keyNow, threadPlace } from "./keptHost";
 import { freeSpareBytes } from "./spareBytes";
 import { hostRefused } from "./store/refusals";
 
@@ -65,17 +65,24 @@ export function createSideDrafts<T>(
       at === null || host === undefined || thread === undefined
         ? parts
         : [...parts.slice(0, at), ...threadPlace(host, thread), ...parts.slice(at + 2)];
-    return prefix + place.map((part) => encodeURIComponent(part).replace(/\./g, "%2E")).join(".");
+    return keyNow(
+      prefix + place.map((part) => encodeURIComponent(part).replace(/\./g, "%2E")).join("."),
+    );
   };
   const partsOf = (key: string) => key.slice(prefix.length).split(".").map(decodeURIComponent);
 
   // An older build's entry is under its computer's own name now.
-  onKeptMoved((from, to) => {
-    const entry = entries.get(from);
-    if (!entry) return;
-    entries.delete(from);
-    if (!entries.has(to)) entries.set(to, entry);
-    if (pending.delete(from)) pending.add(to);
+  joinMoves({
+    isWaiting: (key) => pending.has(key),
+    store: () => flush(),
+    follow: (from, to) => {
+      if (!loaded || !to.startsWith(prefix)) return;
+      const entry = entries.get(from) ?? parseEntry(browserStorage()?.getItem(to) ?? null);
+      entries.delete(from);
+      if (entry) entries.set(to, entry);
+      if (pending.delete(from)) pending.add(to);
+      queueMicrotask(changed);
+    },
   });
 
   function parseEntry(raw: string | null): Entry<T> | null {

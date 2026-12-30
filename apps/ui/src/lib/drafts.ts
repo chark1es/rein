@@ -1,7 +1,7 @@
 import type { HostId, RuntimeMode, ThreadId } from "@/gen";
 import { createAsLoaded } from "./asLoaded";
 import { setBounded } from "./boundedMap";
-import { LOCAL_THREAD_PREFIX, threadPlace } from "./keptHost";
+import { joinMoves, type KeptStore, keyNow, LOCAL_THREAD_PREFIX, slotPlace } from "./keptHost";
 import { type PullRequestStart, parsePullStart, samePullStart } from "./pullStart";
 import { isRuntimeMode } from "./runtimeMode";
 import { setFreeingSpares } from "./spareBytes";
@@ -109,8 +109,8 @@ function encodePart(value: string): string {
 
 /** `host` as the computer reports it for a thread, or as `newThreadHost` gives it. */
 export function draftStorageKey(scope: DraftScope, host: string, target: string): string {
-  const place = scope === "thread" ? threadPlace(host, target) : [host, target];
-  return `${DRAFT_KEY_PREFIX}${scope}.${place.map(encodePart).join(".")}`;
+  const place = slotPlace(scope, host, target);
+  return keyNow(`${DRAFT_KEY_PREFIX}${scope}.${place.map(encodePart).join(".")}`);
 }
 
 export function parseDraftStorageKey(key: string): DraftTarget | null {
@@ -243,7 +243,7 @@ function storageDraftKeys(storage: DraftStorage): string[] {
 }
 
 function lastWorkspaceStorageKey(host: string): string {
-  return `${LAST_WORKSPACE_KEY_PREFIX}${encodePart(host)}`;
+  return keyNow(`${LAST_WORKSPACE_KEY_PREFIX}${encodePart(host)}`);
 }
 
 /**
@@ -925,7 +925,8 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
    * is the newer intent and is left alone.
    */
   function applyStorageEvent(key: string | null, newValue: string | null): DraftChange | null {
-    if (key === null) return null;
+    // Another window moved the draft: it is not gone.
+    if (key === null || keyNow(key) !== key) return null;
     const target = parseDraftStorageKey(key);
     if (!target) return null;
     if (pendingWrites.has(key) || pendingRemoves.has(key)) return null;
@@ -956,7 +957,29 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     return { ...target, ...draftEntry(value) };
   }
 
+  /** How the drafts take part when an entry goes to another key. */
+  const moves: KeptStore = {
+    isWaiting: (key) => pendingWrites.has(key) || pendingRemoves.has(key),
+    store: flush,
+    follow: (from, to) => {
+      const carry = <T>(known: Map<string, T>) => {
+        const value = known.get(from);
+        if (value === undefined) return;
+        known.delete(from);
+        known.set(to, value);
+      };
+      carry(memory);
+      carry(pendingWrites);
+      carry(pendingRemoves);
+      carry(writes);
+      if (failedWrites.delete(from)) failedWrites.add(to);
+      waits = waits.map((wait) => (wait.key === from ? { ...wait, key: to } : wait));
+      loadedAs.follow(from, to);
+    },
+  };
+
   return {
+    moves,
     readThreadDraft: readThread,
     readThreadDraftEntry: readThreadEntry,
     writeThreadDraft: writeThread,
@@ -1016,6 +1039,7 @@ export const drafts = createDraftStore(readBrowserStorage(), {
   onAdopt: emitDraftChange,
   outOfReach: hostRefused,
 });
+joinMoves(drafts.moves);
 
 export const readThreadDraft = drafts.readThreadDraft;
 export const readThreadDraftEntry = drafts.readThreadDraftEntry;

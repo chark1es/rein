@@ -9,22 +9,25 @@ import { referencesKey } from "./composerReferences";
 import { stashKey } from "./draftContents";
 import { draftStorageKey, drafts, parseDraftStorageKey } from "./drafts";
 import {
+  joinOwner,
   keptEntries,
+  keyNow,
   moveOldTo,
   newThreadHost,
   ownedHost,
   parseKeptKey,
-  renameOwner,
   resetKeptHostsForTests,
   setKeptHosts,
   setOnlyOne,
+  storedHost,
   threadPlace,
 } from "./keptHost";
 import { writePendingDraftStart } from "./pendingStarts";
 import { approvalDrafts, formDrafts, queuedEdits } from "./sideDrafts";
+import { textPrint } from "./textPrint";
 
 const HOST = "host_studio";
-const [A, B] = ["journal:a", "journal:b"];
+const [A, B] = ["paired:a", "paired:b"];
 const words = (text: string) => JSON.stringify({ text, updatedAt: Date.now(), nonce: "n" });
 const keys = () => Object.keys(localStorage).sort();
 
@@ -33,6 +36,7 @@ function twoStudios(): void {
   setKeptHosts({
     ofThread: (host, id) => (host !== HOST ? null : id === "t_a" ? A : id === "t_b" ? B : null),
     ofComputer: (machine) => (machine === "machine:a" ? A : B),
+    remember: () => true,
   });
 }
 
@@ -167,6 +171,25 @@ describe("what an older build kept under the name alone", () => {
     expect(keys()).toEqual([old, tray, moved(old)].sort());
   });
 
+  it("does not join files that are there on their own", () => {
+    localStorage.setItem(old, words("old words"));
+    localStorage.setItem(moved(tray), "{}");
+    twoStudios();
+    expect(drafts.readThreadDraft(HOST, "t_a")).toBe("");
+    expect(keys()).toEqual([old, moved(tray)].sort());
+  });
+
+  it("can be thrown away where it stayed, and nothing else with it", () => {
+    localStorage.setItem(old, words("old words"));
+    localStorage.setItem(moved(old), words("new words"));
+    twoStudios();
+    expect(drafts.readThreadDraft(HOST, "t_a")).toBe("new words");
+    const [offered] = drafts.slots.all((host) => host === HOST);
+    if (!offered) throw new Error("nothing is offered");
+    drafts.slots.clearIfRevision({ ...offered, host: storedHost(offered.host) }, offered.revision);
+    expect(keys()).toEqual([moved(old)]);
+  });
+
   it("is used where it is while storage has no room for the copy", () => {
     localStorage.setItem(old, words("old words"));
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
@@ -207,17 +230,102 @@ describe("what an older build kept under the name alone", () => {
     localStorage.setItem(old, words("archived thread"));
     localStorage.setItem(other, words("old"));
     localStorage.setItem(moved(other), words("new"));
-    expect(moveOldTo(HOST, A)).toBe(ownedHost(HOST, A));
+    expect(moveOldTo(HOST, A)).toBe(true);
     expect(keys()).toEqual([other, moved(other), moved(old)].sort());
   });
 });
 
-describe("a computer whose journal has another name", () => {
-  it("keeps its words", () => {
+describe("an owner that proved to be another one", () => {
+  it("gives it its words", () => {
     twoStudios();
     drafts.writeThreadDraft(HOST, "t_a", "still here");
     drafts.flush();
-    expect(renameOwner(A, "journal:a2")).toBe(true);
-    expect(keptEntries().map(({ host }) => host)).toEqual([ownedHost(HOST, "journal:a2")]);
+    expect(joinOwner(A, "machine:a")).toBe("moved");
+    expect(keptEntries().map(({ host }) => host)).toEqual([ownedHost(HOST, "machine:a")]);
+  });
+});
+
+describe("a move that did not come to its end", () => {
+  const from = draftStorageKey("new-thread", HOST, "~/code");
+  const to = draftStorageKey("new-thread", ownedHost(HOST, A), "~/code");
+  const move = (at: number, isCopied: boolean, text: string) =>
+    localStorage.setItem(
+      "rein.kept.move.x",
+      JSON.stringify({ at, isCopied, steps: [[from, to, textPrint(text)]] }),
+    );
+
+  it("is finished once every copy was there, whatever became of the copy", () => {
+    const old = words("old");
+    localStorage.setItem(from, old);
+    // The copy was sent already.
+    move(0, true, old);
+    expect(keptEntries()).toEqual([]);
+    expect(keys()).toEqual([]);
+  });
+
+  it("is undone when not every copy was", () => {
+    const old = words("old");
+    localStorage.setItem(from, old);
+    localStorage.setItem(to, old);
+    move(0, false, old);
+    expect(keptEntries().map(({ key }) => key)).toEqual([from]);
+    expect(keys()).toEqual([from]);
+  });
+
+  it("leaves alone what was written under the old name since", () => {
+    move(0, true, words("old"));
+    localStorage.setItem(from, words("newer"));
+    expect(keptEntries().map(({ key }) => key)).toEqual([from]);
+  });
+});
+
+describe("a move that another window makes", () => {
+  const from = draftStorageKey("new-thread", HOST, "~/code");
+  const own = ownedHost(HOST, A);
+  const to = draftStorageKey("new-thread", own, "~/code");
+  const NAME = "rein.kept.move.y";
+  const tell = (key: string, oldValue: string | null, newValue: string | null) =>
+    window.dispatchEvent(new StorageEvent("storage", { key, oldValue, newValue }));
+  /** The other window's steps, and what this one hears of them. */
+  function moveElsewhere(value: string): void {
+    const note = JSON.stringify({
+      at: Date.now(),
+      isCopied: true,
+      steps: [[from, to, textPrint(value)]],
+    });
+    localStorage.setItem(to, value);
+    localStorage.setItem(NAME, note);
+    localStorage.removeItem(from);
+    localStorage.removeItem(NAME);
+    tell(to, null, value);
+    tell(NAME, null, note);
+    tell(from, value, null);
+    tell(NAME, note, null);
+  }
+
+  it("takes along what is typed in a box that is open under the old name", () => {
+    localStorage.setItem(from, words("old"));
+    expect(drafts.readNewThreadDraft(HOST, "~/code")).toBe("old");
+    drafts.writeNewThreadDraft(HOST, "~/code", "old, and more");
+    moveElsewhere(localStorage.getItem(from) ?? "");
+    expect(keyNow(from)).toBe(to);
+    drafts.flush();
+    expect(keys()).toEqual([to]);
+    expect(drafts.readNewThreadDraft(HOST, "~/code")).toBe("old, and more");
+  });
+
+  it("does not take the place of what was just typed here, nor go under it", () => {
+    const old = words("old");
+    localStorage.setItem(from, old);
+    drafts.writeNewThreadDraft(own, "~/code", "typed here");
+    moveElsewhere(old);
+    drafts.flush();
+    expect(drafts.readNewThreadDraft(own, "~/code")).toBe("typed here");
+    expect(localStorage.getItem(from)).toBe(old);
+    expect(
+      keptEntries()
+        .map(({ host }) => host)
+        .sort(),
+    ).toEqual([HOST, own].sort());
   });
 });

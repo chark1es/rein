@@ -6,7 +6,7 @@ import { LazyModalOverlay, unsentDialog } from "@/components/shell/lazyDialogs";
 import { machineName } from "@/hooks/use-inbox-input";
 import { useLatest } from "@/hooks/use-latest";
 import { drafts, subscribeDraftChanges } from "@/lib/drafts";
-import { oldEntries, splitHost } from "@/lib/keptHost";
+import { oldEntries, splitHost, storedHost } from "@/lib/keptHost";
 import type { UnsureHost } from "@/lib/oldHosts";
 import {
   connectedMachines,
@@ -84,7 +84,10 @@ function useUnsent({ target, owners, bare, replies, discardReply }: Asked): {
             id: `${draft.scope} ${draft.host} ${draft.target}`,
             kind: "draft",
             text: draft.text,
-            discard: () => void drafts.slots.clearIfRevision(draft, draft.revision),
+            discard: () => {
+              const slot = { ...draft, host: storedHost(draft.host) };
+              drafts.slots.clearIfRevision(slot, draft.revision);
+            },
           }),
         ),
       ...(words?.unsentWordsOf(isAsked) ?? []),

@@ -10,26 +10,31 @@
  * Loaded only while there is something old, or a computer that gave way to
  * another one at its address.
  */
-import { tellSlots } from "@/features/drafts/changes";
 import { getRemoteState, remoteStore } from "@/features/remote/remoteStore";
 import { accountHost } from "./accountHost";
 import {
-  type KeptKey,
   keptEntries,
   moveOldTo,
   oldEntries,
   rereadOldEntries,
+  resumeMoves,
   setOnlyOne,
   splitHost,
   threadPlace,
 } from "./keptHost";
-import { namedComputers, onConnectionReady, reachableOwners, store } from "./store/appStore";
+import {
+  namedComputers,
+  onConnectionReady,
+  proofsOf,
+  reachableOwners,
+  store,
+} from "./store/appStore";
 import { accountMark } from "./store/cache/instance";
-import { keptComputers } from "./store/keptComputers";
+import { areOneComputer, keptComputers, type Proofs } from "./store/keptComputers";
 import { machineKeyFor } from "./store/machines";
 
-/** One computer, by every name that is known to be its own. */
-type Known = { names: Set<string>; hosts: Set<string> };
+/** One computer, by everything that proves it (`keptComputers.ts`), its owner's name included. */
+type Known = { proofs: Proofs; hosts: ReadonlySet<string> };
 
 /** Null while the account has not said which computers it has. */
 function knownComputers(): Known[] | null {
@@ -40,20 +45,23 @@ function knownComputers(): Known[] | null {
   }
   const account = isSignedIn ? [...machines, ...linkedMachines] : [];
   const known: Known[] = [];
-  const add = (names: readonly string[], hosts: readonly string[]) => {
-    const same = known.filter((each) => names.some((name) => each.names.has(name)));
+  const add = (proofs: Proofs, hosts: readonly string[]) => {
+    const same = known.filter((each) => areOneComputer(each.proofs, proofs));
     const all = {
-      names: new Set([...names, ...same.flatMap((each) => [...each.names])]),
+      proofs: [...new Set([...proofs, ...same.flatMap((each) => each.proofs)])],
       hosts: new Set([...hosts, ...same.flatMap((each) => [...each.hosts])]),
     };
     for (const each of same) known.splice(known.indexOf(each), 1);
     known.push(all);
   };
-  for (const [owner, { pinned, hosts }] of Object.entries(keptComputers())) {
-    add([owner, ...pinned], hosts);
+  for (const [owner, { proofs, hosts }] of Object.entries(keptComputers())) {
+    add([owner, ...proofs], hosts);
   }
-  for (const { names, hosts } of namedComputers()) add(names, hosts);
-  for (const machine of account) add([machineKeyFor(machine.id)], [accountHost(machine)]);
+  for (const { proofs, hosts } of namedComputers()) add(proofs, hosts);
+  for (const machine of account) {
+    const key = machineKeyFor(machine.id);
+    add(proofsOf(key) ?? [key], [accountHost(machine)]);
+  }
   return known;
 }
 
@@ -64,10 +72,8 @@ function named(host: string): Known[] | null {
 
 /** Moves what can be. */
 function moveOld(): void {
-  const slots = new Map<string, KeptKey>();
   for (const entry of oldEntries()) {
     if (entry.scope === "thread") threadPlace(entry.host, entry.target);
-    else slots.set(`${entry.host}\u0000${entry.target}`, entry);
   }
   rereadOldEntries();
   const connected = namedComputers();
@@ -75,18 +81,12 @@ function moveOld(): void {
     const only = named(host);
     if (only?.length !== 1) continue;
     const here = connected.find(
-      ({ owner, hosts }) => owner !== null && only[0]?.names.has(owner) && hosts.includes(host),
+      ({ owner, hosts }) =>
+        owner !== null && only[0]?.proofs.includes(owner) && hosts.includes(host),
     );
-    if (!here) continue;
-    // Threads as well that no list names, such as an archived one.
-    const to = here.owner === null ? null : moveOldTo(host, here.owner);
-    if (to === null) continue;
-    // A box that is open on the folder shows what came into it.
-    for (const slot of slots.values()) {
-      if (slot.host === host && slot.scope === "new-thread") {
-        tellSlots({ scope: "new-thread", host: to, target: slot.target }, "put");
-      }
-    }
+    // Threads as well that no list names, such as an archived one. A box that is
+    // open on one of the folders is told by the move.
+    if (here?.owner) moveOldTo(host, here.owner);
   }
 }
 
@@ -120,7 +120,8 @@ export function unsureHosts(): UnsureHost[] {
       continue;
     }
     const those = known.filter(({ hosts }) => hosts.has(host));
-    const isWaiting = those.length === 1 && ![...reachable].some((own) => those[0]?.names.has(own));
+    const isWaiting =
+      those.length === 1 && ![...reachable].some((own) => those[0]?.proofs.includes(own));
     // Nobody here has the name, and somebody signed out on this device since: the
     // words can be another person's. They stay unseen, as they were.
     const isForeign = those.length === 0 && accountMark() !== null;
@@ -151,6 +152,7 @@ export function start(): void {
   let isDue = false;
   const look = () => {
     isDue = false;
+    resumeMoves();
     rereadOldEntries();
     if (oldEntries().length > 0) moveOld();
     for (const listener of [...listeners]) listener();

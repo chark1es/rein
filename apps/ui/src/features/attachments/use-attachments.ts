@@ -9,6 +9,7 @@ import {
   onThreadDraftMoved,
 } from "@/lib/drafts";
 import { formatNumber, i18n } from "@/lib/i18n";
+import { joinMoves, KeptMap } from "@/lib/keptHost";
 import { holdBusy } from "@/lib/platform/otaSafeApply";
 import { onSpareBytesForgotten } from "@/lib/spareBytes";
 import { clientMachineKey, getClient, machineRef } from "@/lib/store/appStore";
@@ -24,10 +25,12 @@ import {
   createAttachmentStore,
   isPersistentTrayKey,
   MAX_STORED_FILE_BYTES,
+  parseAttachmentStorageKey,
   provideLiveTrays,
   readBrowserStorage,
   type StoredAttachment,
   threadTrayKey,
+  trayNow,
 } from "./persistence";
 import { pickWithDesktop } from "./picker";
 import {
@@ -153,7 +156,7 @@ export type AttachmentDrafts = {
  * Trays by key. In memory they survive navigation and reconnects with their
  * uploads still running; storage carries them across a reload (ADR-075).
  */
-const draftsByThread = new Map<string, DraftTask[]>();
+const draftsByThread = new KeptMap<DraftTask[]>(trayNow);
 /** Keys this session already read from storage; memory is the truth after that. */
 const hydrated = new Set<string>();
 
@@ -185,14 +188,15 @@ const loadedAs = createAsLoaded((key) => {
   const items = store.read(key)?.items ?? [];
   return JSON.stringify(items.map((item) => [item.key, item.blob?.id ?? item.data]));
 });
-export const isTrayAsLoaded = loadedAs.isSame;
+export const isTrayAsLoaded = (key: string): boolean => loadedAs.isSame(trayNow(key));
 
 /**
  * Loads a tray again for a box that opens on it, when another tab changed it.
  * Only here: uploads go on from what is loaded, to the computer in front, and
  * that is the box's own now. A file that storage does not have yet stays.
  */
-export function reopenTray(key: string): void {
+export function reopenTray(asked: string): void {
+  const key = trayNow(asked);
   if (isTrayAsLoaded(key)) return;
   const had = loadedAs.last(key);
   const own = (draftsByThread.get(key) ?? NO_TASKS).filter((task) => !had.includes(task.key));
@@ -314,7 +318,8 @@ function isStored(trayKey: string, task: DraftTask): boolean {
 }
 
 /** Whether a reload would find every file of the tray, `expected` among them. Writes what waits first. */
-export function isTrayStored(trayKey: string, expected: readonly Attachment[] = []): boolean {
+export function isTrayStored(asked: string, expected: readonly Attachment[] = []): boolean {
+  const trayKey = trayNow(asked);
   const all = () => {
     const blobs = new Set(store.read(trayKey)?.items.map((item) => item.blob?.id));
     return (
@@ -407,7 +412,8 @@ function storedItem(task: DraftTask): StoredAttachment | null {
   return task.data ? { ...base, data: task.data } : null;
 }
 
-export function persistNow(key: string): void {
+export function persistNow(asked: string): void {
+  const key = trayNow(asked);
   const timer = persistTimers.get(key);
   if (timer !== undefined) clearTimeout(timer);
   persistTimers.delete(key);
@@ -457,9 +463,10 @@ function holdWaiting(): void {
  * Writes a tray soon. An emptied tray is removed at once, so a reload right
  * after a send cannot bring back what was sent.
  */
-function schedulePersist(key: string | null): void {
+function schedulePersist(asked: string | null): void {
   holdWaiting();
-  if (key === null) return;
+  if (asked === null) return;
+  const key = trayNow(asked);
   if ((draftsByThread.get(key) ?? []).length === 0) {
     persistNow(key);
     return;
@@ -998,7 +1005,8 @@ export function restoreAttachments(trayKey: string, attachments: readonly Attach
  * that was still uploading comes back with its bytes and uploads again. The
  * daemon addresses blobs by content, so that upload never makes a duplicate.
  */
-function hydrate(key: string): void {
+function hydrate(asked: string): void {
+  const key = trayNow(asked);
   if (hydrated.has(key)) return;
   markHydrated(key);
   if (draftsByThread.has(key) || !isPersistentTrayKey(key)) return;
@@ -1027,6 +1035,37 @@ function hydrate(key: string): void {
   }
   if (tasks.length > 0) draftsByThread.set(key, tasks);
 }
+
+joinMoves({
+  isWaiting: (key) => {
+    const tray = parseAttachmentStorageKey(key);
+    if (tray === null) return false;
+    const tasks = draftsByThread.get(tray) ?? NO_TASKS;
+    return persistTimers.has(tray) || tasks.some((task) => !task.invalid && !isStored(tray, task));
+  },
+  store: (key) => persistNow(parseAttachmentStorageKey(key) ?? ""),
+  follow: (fromKey, toKey) => {
+    const [from, to] = [parseAttachmentStorageKey(fromKey), parseAttachmentStorageKey(toKey)];
+    if (from === null || to === null) return;
+    const tasks = draftsByThread.get(from);
+    const isKnown = hydrated.delete(from);
+    draftsByThread.delete(from);
+    const timer = persistTimers.get(from);
+    if (timer !== undefined) clearTimeout(timer);
+    persistTimers.delete(from);
+    // Read by nobody yet, it is read when a box shows it: the files that still
+    // have to go up go to that box's computer.
+    if (isKnown) hydrated.add(to);
+    else hydrated.delete(to);
+    if (tasks) putTray(to, tasks);
+    loadedAs.follow(from, to);
+    queueMicrotask(() => {
+      // Under its new name now, also what was not stored yet.
+      if (timer !== undefined) persistNow(to);
+      notifyTrays();
+    });
+  },
+});
 
 onThreadDraftMoved((host, fromThreadId, toThreadId) => {
   const from = threadTrayKey(host, fromThreadId);
@@ -1098,7 +1137,8 @@ function isShown(
   from: string,
   renamed: { from: string; to: string } | null,
 ): boolean {
-  return live !== null && (live === from || (renamed?.from === from && renamed.to === live));
+  if (live === null) return false;
+  return live === trayNow(from) || (renamed?.from === from && trayNow(renamed.to) === live);
 }
 
 /**
@@ -1110,7 +1150,7 @@ function isShown(
  * takes them offline too, and takes none while a queued message has the box.
  */
 export function useAttachmentDrafts(
-  threadId: string,
+  trayKey: string,
   options: {
     enabled: boolean;
     /** Why the tray's files cannot be sent while not `enabled`. */
@@ -1125,6 +1165,7 @@ export function useAttachmentDrafts(
     onLateFiles?: () => void;
   },
 ): AttachmentDrafts {
+  const threadId = trayNow(trayKey);
   const accepts = options.accepts ?? options.enabled;
   const refusal = options.refusal ?? options.disabledReason;
   const [, setRevision] = useState(0);
@@ -1153,7 +1194,7 @@ export function useAttachmentDrafts(
     () =>
       onThreadDraftMoved((host, fromThreadId, toThreadId) => {
         const from = threadTrayKey(host, fromThreadId);
-        if (liveKey.current !== from) return;
+        if (liveKey.current !== trayNow(from)) return;
         renamed.current = { from, to: threadTrayKey(host, toThreadId) };
       }),
     [],

@@ -13,6 +13,7 @@ import { startUsageWatch } from "@/features/usage/usageStore";
 import { oldEntries } from "@/lib/keptHost";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { startDaemonStateNotice } from "@/lib/platform/daemonState";
+import { startKeptComputers } from "@/lib/store/keptComputers";
 
 /**
  * Post-first-paint background watchers started by `App`. Loaded as one chunk
@@ -46,7 +47,9 @@ export function startBootWatchers(): void {
   initializeSubagents();
   // A computer that missed a group rename or ungroup catches up (ADR-145).
   startThreadGroupSync();
-  // Words an older build kept by a host's name alone (ADR-323).
+  // A computer without unsent words is forgotten after a month (ADR-323).
+  startKeptComputers();
+  // Words an older build kept by a host's name alone.
   if (oldEntries().length > 0) {
     void import("@/lib/oldHosts").then(
       ({ start }) => start(),

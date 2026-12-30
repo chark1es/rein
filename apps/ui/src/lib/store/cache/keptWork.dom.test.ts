@@ -332,7 +332,7 @@ describe("work kept on this device", () => {
     const page = await openPage();
     const { noteKeptComputer } = await import("../keptComputers");
     const studio = { way: "local", name: "studio", hosts: ["host_studio"] };
-    noteKeptComputer("journal:a", { ...studio, pinned: "paired:key_a" });
+    noteKeptComputer(["paired:key_a"], studio);
     const owner = await page.reach("journal:a", "paired:key_a");
     page.kept.write(owner, ["a"], "words|theirs");
     await page.kept.flush();

@@ -330,6 +330,7 @@ import {
   readNewThreadDraftEntry,
   writeNewThreadDraft,
 } from "@/lib/drafts";
+import { moveOldTo, ownedHost, resetKeptHostsForTests, setKeptHosts } from "@/lib/keptHost";
 import { readPendingDraftStart, writePendingDraftStart } from "@/lib/pendingStarts";
 import type { WindowCaptureBridge } from "@/lib/platform/windowCapture";
 import {
@@ -4753,6 +4754,38 @@ describe("NewThreadView drafts", () => {
       cleanup();
       takeDraft(here, readSlot(here))?.receipt.safe();
       mock.realTrays = false;
+    });
+
+    it("shows a whole draft that an older build kept, as it comes to the open box", async () => {
+      const mine = contents.everything as Draft;
+      putDraft(here, mine);
+      flushDrafts();
+      resetKeptHostsForTests();
+      setKeptHosts({
+        ofThread: () => null,
+        ofComputer: () => "machine:m_1",
+        remember: () => true,
+      });
+      try {
+        // Nobody can say yet whether it is this computer's.
+        await show();
+        expect(textarea().value).toBe("");
+        textarea().focus();
+        await act(async () => void moveOldTo("host_a", "machine:m_1"));
+        await waitFor(() => expect(textarea().value).toBe("words"));
+        expect(document.activeElement).toBe(textarea());
+        const now = newThreadSlot(ownedHost("host_a", "machine:m_1"), folder);
+        expect(readSlot(now).draft).toEqual(mine);
+        const page = document.body.innerHTML;
+        for (const part of ["a.png", "thr_a"]) expect(page).toContain(part);
+        // The box is that draft's: what is typed on goes the same way.
+        fireEvent.change(textarea(), { target: { value: "words, and more" } });
+        expect(readSlot(now).draft.text).toBe("words, and more");
+        takeDraft(now, readSlot(now))?.receipt.safe();
+      } finally {
+        cleanup();
+        resetKeptHostsForTests();
+      }
     });
 
     it.each(startable)("%s: is there again after each refused start", async (_what, mine) => {

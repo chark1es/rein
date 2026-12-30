@@ -2174,12 +2174,12 @@ describe("whose a person's words are (ADR-323)", () => {
     return parseDraftStorageKey(draftStorageKey("thread", "host_a", "t1"))?.host;
   };
 
-  it("says the journal, before the computer answers and after", async () => {
+  it("says what this device pinned, before the computer answers and after", async () => {
     await boot(await savedCache());
-    expect(await keptAs()).toBe("host_a@@journal:jrn_a");
+    expect(await keptAs()).toBe("host_a@@machine:m_1");
     connect(ready());
     await flush();
-    expect(await keptAs()).toBe("host_a@@journal:jrn_a");
+    expect(await keptAs()).toBe("host_a@@machine:m_1");
   });
 
   it("says the pinned key of a daemon that names no journal", async () => {
