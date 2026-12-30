@@ -6,6 +6,8 @@ import { i18n } from "@/lib/i18n";
 import { noteRenderCrash } from "@/lib/renderHealth";
 import { pushToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
+// By hand here: the shared block itself may be what failed to draw.
+import "@/components/common/EmptyState.css";
 
 /*
  * Containment for render errors outside the thread pane (which has its own

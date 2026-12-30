@@ -62,7 +62,7 @@ export function RouteOffer({ route, repo }: { route: PrRoute; repo: ForgeRepoRef
           {t("route.offerUse", {
             computer: computer.name,
             username: computer.account ? accountName(computer.account) : "",
-          })}{" "}
+          })}
         </button>
       ))}
     />
@@ -111,7 +111,7 @@ export function AccountQuestion({ route, repo }: { route: PrRoute; repo: ForgeRe
           className="q-btn secondary"
           onClick={() => route.chooseAccount(candidate.account_id)}
         >
-          {t("account.use", { username: accountName(candidate) })}{" "}
+          {t("account.use", { username: accountName(candidate) })}
         </button>
       ))}
     />

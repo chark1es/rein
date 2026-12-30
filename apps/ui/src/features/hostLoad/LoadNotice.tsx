@@ -41,7 +41,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
-import { TruncatedText } from "@/components/ui/tooltip";
+import { Tip } from "@/components/ui/tooltip";
 import type { HostLoad, LoadAgent, LoadLevel } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
 import { useNow } from "@/hooks/use-now";
@@ -269,12 +269,15 @@ function AgentList({ target, named }: { target: LoadTarget; named: boolean }) {
                   : formatSize(agent.memory_bytes);
               return (
                 <li key={key} className="q-load-agent">
-                  <TruncatedText
-                    className="q-load-agent-title"
-                    render={<button type="button" onClick={() => openThread(rowId)} />}
-                  >
-                    {title}
-                  </TruncatedText>
+                  <Tip lazy silent label={title}>
+                    <button
+                      type="button"
+                      className="q-load-agent-title"
+                      onClick={() => openThread(rowId)}
+                    >
+                      {title}
+                    </button>
+                  </Tip>
                   <span className="q-load-agent-amount q-num">{amount}</span>
                   <button
                     type="button"
