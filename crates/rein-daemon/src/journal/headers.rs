@@ -129,8 +129,11 @@ impl SqliteJournal {
     }
 
     async fn header_batch(&self, through: i64) -> Result<(i64, String), JournalError> {
+        // Advance over the entire page, even if none of it parses. Leave
+        // damaged events without a header so recovery still sees the error.
         Ok(sqlx::query_as(&format!(
-            "SELECT COALESCE(MIN(seq) - 1, 0), json_group_array(json_array(seq, {}))
+            "SELECT COALESCE(MIN(seq) - 1, 0),
+                    json_group_array(json_array(seq, {})) FILTER (WHERE json_valid(event_json))
              FROM (SELECT seq, thread_id, event_json FROM daemon_wire_events
                    WHERE seq <= ? ORDER BY seq DESC LIMIT 256)",
             fields("").join(", ")
@@ -357,6 +360,51 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(triggers, ["daemon_header_update"]);
+    }
+
+    #[tokio::test]
+    async fn unreadable_events_do_not_block_older_headers_or_disappear_from_replay() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        // Model an older wire table before today's triggers and expression
+        // indexes, which would reject a malformed insert.
+        sqlx::raw_sql(
+            "DROP TABLE daemon_wire_events;
+             CREATE TABLE daemon_wire_events (
+                 seq INTEGER PRIMARY KEY, thread_id TEXT, event_json TEXT, recorded_at TEXT
+             );
+             WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n < 513)
+             INSERT INTO daemon_wire_events
+             SELECT n, CASE WHEN n IN (1, 513) THEN 'old' ELSE 'bad' END,
+                    CASE WHEN n IN (1, 513)
+                         THEN json_object('type', 'message_delta', 'thread_id', 'old',
+                                          'turn_id', 't', 'item_id', 'reply', 'text', 'a')
+                         ELSE '{broken' END, '2026-01-01T00:00:00Z' FROM rows;
+             DELETE FROM daemon_journal_meta WHERE key = 'headers_remaining';",
+        )
+        .execute(&journal.pool)
+        .await
+        .unwrap();
+        journal.ensure_headers().await.unwrap();
+        assert!(journal.backfill_headers().await.unwrap());
+        assert!(journal.backfill_headers().await.unwrap(), "all malformed");
+        assert!(!journal.backfill_headers().await.unwrap());
+        let sequences: Vec<i64> =
+            sqlx::query_scalar("SELECT seq FROM daemon_event_headers ORDER BY seq")
+                .fetch_all(&journal.reader)
+                .await
+                .unwrap();
+        assert_eq!(sequences, [1, 513]);
+        let damaged: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM daemon_wire_events WHERE event_json = '{broken'",
+        )
+        .fetch_one(&journal.reader)
+        .await
+        .unwrap();
+        assert_eq!(damaged, 511);
+        assert!(matches!(
+            journal.read_wire_since(&ThreadId::new("bad"), 0).await,
+            Err(JournalError::Serialisation(_))
+        ));
     }
 
     #[tokio::test]
