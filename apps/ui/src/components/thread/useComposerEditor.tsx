@@ -177,48 +177,20 @@ const RECALL_CLOSED: HistoryState = { index: -1, draft: "" };
  * closed, a draft loaded) makes the box the draft again. `show` is the only
  * way to put such text in the box, and it always closes recall; recall's own
  * steps go through `showRecalled`. The raw state setter never leaves here.
- *
- * It also knows whether the box was used since its thread was opened (`open`),
- * for the approve and deny shortcuts: whatever put something in it, or took it
- * out again, went through here.
  */
 export function useComposerBox(initial: string | (() => string)) {
   const [text, setText] = useState(initial);
   const history = useRef<HistoryState>(RECALL_CLOSED);
-  /** The text shown, also before the render that follows a change. */
-  const shown = useRef(text);
-  const used = useRef(text !== "");
   const closeRecall = useCallback(() => {
     history.current = RECALL_CLOSED;
   }, []);
-  const put = useCallback((value: string) => {
-    // Emptying it is a use as well; showing nothing in an empty box is none.
-    if (value !== shown.current) used.current = true;
-    shown.current = value;
-    setText(value);
-  }, []);
-  const show = useCallback(
-    (value: string) => {
-      history.current = RECALL_CLOSED;
-      put(value);
-    },
-    [put],
-  );
-  const showRecalled = useCallback(
-    (value: string, place: HistoryState) => {
-      history.current = place;
-      put(value);
-    },
-    [put],
-  );
-  const open = useCallback((value: string, inUse: boolean) => {
+  const show = useCallback((value: string) => {
     history.current = RECALL_CLOSED;
-    used.current = inUse || value !== "";
-    shown.current = value;
     setText(value);
   }, []);
-  const use = useCallback(() => {
-    used.current = true;
+  const showRecalled = useCallback((value: string, place: HistoryState) => {
+    history.current = place;
+    setText(value);
   }, []);
   const keepDraft = useCallback((draft: string) => {
     history.current = { ...history.current, draft };
@@ -231,16 +203,10 @@ export function useComposerBox(initial: string | (() => string)) {
       show,
       showRecalled,
       closeRecall,
-      /** Shows another thread's draft; `inUse` when somebody was in the box already. */
-      open,
-      /** Notes that the box holds, or held, something besides text. */
-      use,
-      /** Whether anything was in the box since its thread was opened. */
-      used: used as Readonly<MutableRefObject<boolean>>,
       /** The draft that comes back after an open recall is this one now. */
       keepDraft,
     }),
-    [text, show, showRecalled, closeRecall, open, use, keepDraft],
+    [text, show, showRecalled, closeRecall, keepDraft],
   );
 }
 
@@ -297,13 +263,6 @@ export type ComposerEditorOptions = {
   /** Editing a queued message: Enter saves whatever the setting says. */
   enterAlwaysSends?: boolean;
   onSubmit: (opposite: boolean) => void;
-  /**
-   * Whether there is nothing here to send or save. Only then, and only in a
-   * box nothing was in (`box.used`), do the approve and deny shortcuts work
-   * from it: focus may be here without the person having put it
-   * (`autofocus.ts`).
-   */
-  nothingToSend?: () => boolean;
   /**
    * Runs first on every key the menu does not own; return true when it took
    * the key (editing the newest queued message, a send-and-go-next).
@@ -475,19 +434,6 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       window.removeEventListener(KEYBOARD_CHANGE_EVENT, later);
     };
   }, [menu, isPhone, inputRef]);
-
-  /**
-   * The one rule of the approve and deny shortcuts (ADR-310): from the message
-   * box they work only if nothing has been in it since its thread was opened,
-   * and nobody was in it at that moment. Whoever deletes the last word with
-   * Cmd/Ctrl+Backspace is not answering an approval.
-   */
-  const untouched = (): boolean =>
-    !latest.current.box.used.current &&
-    !latest.current.enterAlwaysSends &&
-    latest.current.box.text === "" &&
-    (inputRef.current?.value ?? "") === "" &&
-    (latest.current.nothingToSend?.() ?? false);
 
   const closeRecall = box.closeRecall;
 
@@ -845,7 +791,6 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       const mod = event.metaKey || event.ctrlKey;
       // Alt+Enter is no send chord (rein's own with Alt are taken above).
       if (event.altKey || altGraph) return;
-      if (command === "approval.approve" && untouched()) return;
       if (current.enterAlwaysSends) {
         if (!event.shiftKey) submit(false);
         return;
@@ -898,7 +843,6 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       const next = event.target.value;
       const caret = event.target.selectionStart ?? next.length;
       const input = (event.nativeEvent as InputEvent | undefined)?.inputType;
-      box.use();
       inputs.current += 1;
       if (input === "historyUndo" || input === "historyRedo") {
         const direction = input === "historyUndo" ? "undo" : "redo";
@@ -1036,17 +980,6 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   const dropTargetProps = {
     "data-composer-drop": options.menusEnabled ? "" : undefined,
     "data-composer-thread": currentThreadId ?? undefined,
-    /**
-     * The approve and deny shortcuts stop here unless the box is untouched,
-     * whichever of its keys or buttons they were pressed on. The key itself is
-     * left alone, so Cmd/Ctrl+Backspace still deletes a word.
-     */
-    onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
-      const chord = chordFromEvent(event);
-      const command = chord ? matchCommand(chord) : null;
-      if (command !== "approval.approve" && command !== "approval.deny") return;
-      if (!untouched()) event.stopPropagation();
-    },
   };
 
   return {

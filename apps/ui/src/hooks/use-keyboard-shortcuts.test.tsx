@@ -11,11 +11,7 @@ import { resetSettledTail, showMoreSettled } from "@/features/threads/settledTai
 import type { ThreadSummary } from "@/gen";
 import { projectKey } from "@/lib/grouping";
 import { getState, navigate, openNewThread, store } from "@/lib/store/appStore";
-import { createThreadLog } from "@/lib/store/projection";
 import { beginUndoClaim, resetThreadUndo, showUndoNotice } from "@/lib/threadUndo";
-
-const answerApproval = vi.hoisted(() => vi.fn(async () => true));
-vi.mock("@/lib/answerApproval", () => ({ answerApproval }));
 
 import { renderedThreadOrder, runCommand, useKeyboardShortcuts } from "./use-keyboard-shortcuts";
 
@@ -416,27 +412,6 @@ describe("flow commands (ADR-110)", () => {
     closeThreadFind();
   });
 
-  it("skips a question the way its card does, so what was typed is kept", () => {
-    inThread();
-    const state = getState();
-    const approval = {
-      kind: "approval" as const,
-      itemId: "i",
-      approvalId: "ap",
-      approvalKind: "question" as const,
-      prompt: "?",
-      options: [],
-    };
-    const turn = { id: "turn", startedAt: "", status: "running" as const, usage: null };
-    store.setState({
-      ...state,
-      logs: {
-        t1: { ...createThreadLog(), turns: [{ ...turn, items: [approval], changes: null }] },
-      },
-    });
-    expect(runCommand("approval.deny")).toBe(true);
-    expect(answerApproval).toHaveBeenCalledExactlyOnceWith("t1", "ap", "deny");
-  });
   afterEach(() => {
     store.setState(saved);
     closeThreadFind();

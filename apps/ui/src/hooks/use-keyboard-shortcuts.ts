@@ -27,7 +27,6 @@ import { recentThreads } from "@/lib/recentThreads";
 import { isSettingsRoute } from "@/lib/router";
 import { canSnooze, firstSnoozePreset } from "@/lib/snooze";
 import {
-  answerableApprovalIn,
   getState,
   interruptThread,
   navigate,
@@ -57,6 +56,7 @@ import { mergedRows } from "@/lib/store/machines";
 import { resetAppearance } from "@/lib/theme/appearance";
 import { moveClosed } from "@/lib/threadMenu";
 import { releaseUndoShortcut, undoClaimsShortcut, undoLatestThreadAction } from "@/lib/threadUndo";
+import { approvalForShortcut, leaveFieldForApproval } from "./approvalShortcut";
 
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -179,7 +179,7 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
     case "approval.approve":
     case "approval.deny": {
       if (!openId) return false;
-      const approvalId = answerableApprovalIn(state.logs[openId]);
+      const approvalId = approvalForShortcut(openId);
       if (!approvalId) return false;
       // A question is answered in its own fields (ADR-156); the approve
       // chord has nothing to send for it.
@@ -360,6 +360,10 @@ export function useKeyboardShortcuts(): void {
           return;
         }
         const route = state.ui.route;
+        if (route.kind === "thread" && leaveFieldForApproval(route.threadId)) {
+          event.preventDefault();
+          return;
+        }
         if (!isTypingTarget(event.target) && isSettingsRoute(route)) {
           event.preventDefault();
           goUp({ kind: "inbox" });

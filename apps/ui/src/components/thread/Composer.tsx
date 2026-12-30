@@ -478,7 +478,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     onReferencesChange: setReferences,
     attachments,
     enterAlwaysSends: editing !== null,
-    nothingToSend: () => editing === null && !blocked && !sendable,
     // While a turn runs the other chord is the opposite of queue or steer;
     // with nothing running there is no opposite, so it sends and goes to the
     // next thread (T3's "Send and go to next", ADR-110).
@@ -523,25 +522,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   useLayoutEffect(() => {
     shownThread.current = { host: summary.host, threadId: summary.thread_id };
     const entry = readThreadDraftEntry(summary.host, summary.thread_id);
-    // Whoever kept the focus in the box from the thread before is writing:
-    // "Send and go to next" pressed twice must not approve this one's command.
-    box.open(entry.text, ref.current !== null && ref.current === document.activeElement);
+    box.show(entry.text);
     revision.current = entry.revision;
     editor.reset();
     // An edit left open here is kept (`queuedEdits`) and reopens below.
     editLookedFor.current = null;
     setEditing(null);
     setUi({ queuedEdit: null });
-  }, [summary.host, summary.thread_id, editor.reset, box.open]);
-
-  // Files, chips, a queued message and a send on its way are in the box too,
-  // for the approve and deny shortcuts (`box.used`).
-  const holds =
-    editing !== null || sending || references.length > 0 || attachments.tasks.length > 0;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: another thread's box is noted anew
-  useLayoutEffect(() => {
-    if (holds) box.use();
-  }, [holds, summary.host, summary.thread_id, box.use]);
+  }, [summary.host, summary.thread_id, editor.reset, box.show]);
 
   useEffect(() => showComposer(summary.host, summary.thread_id), [summary.host, summary.thread_id]);
 

@@ -372,13 +372,13 @@ export const COMMANDS: readonly CommandSpec[] = [
     id: "approval.approve",
     group: "Thread",
     binding: "mod+enter",
-    inInputs: true,
+    inInputs: false,
   },
   {
     id: "approval.deny",
     group: "Thread",
     binding: "mod+backspace",
-    inInputs: true,
+    inInputs: false,
   },
   {
     id: "turn.interrupt",

@@ -72,12 +72,6 @@ export function AnswerField({
       onChange={(event) => onChange(event.target.value)}
       onKeyDown={(event) => {
         const mod = event.metaKey || event.ctrlKey;
-        // Over typed words this chord deletes some of them. It must not reach
-        // the page's Deny shortcut, which would skip the question and lose them.
-        if (mod && event.key === "Backspace" && value !== "") {
-          event.stopPropagation();
-          return;
-        }
         if (event.key !== "Enter" || event.shiftKey || event.altKey) return;
         if (isAltGraph(event) || isImeKey(event)) return;
         if (!mod && (multiline || isSoftwareKeyboardEnter(event))) return;

@@ -5,6 +5,7 @@
  * a terminal, a dialog, a menu, an approval, an embedded page, or a control
  * reached with the keys.
  */
+import { isAltGraph } from "@/lib/keybindings";
 
 /** How long after a press or a key something that opens still answers it, in ms. */
 export const PERSON_MS = 1_500;
@@ -47,6 +48,8 @@ if (typeof document !== "undefined") {
 /** A dialog, menu or list open over the page. */
 export const OPEN_LAYER =
   '[aria-modal="true"], :is([role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"])[data-open]';
+/** An approval's card whose shortcuts work: it needs no caret beside it. */
+const WAITS = "[data-approval-answerable]";
 /** Whatever has focus in here is using it. */
 const HOLDS =
   'input, textarea, select, [contenteditable=""], [contenteditable="true"], iframe, webview, .terminal-surface, [role="dialog"], [role="alertdialog"], [role="menu"], .q-ask';
@@ -62,6 +65,21 @@ function holds(element: Element | null): boolean {
 /** A desktop with a mouse: on touch, focus would open the keyboard over the thread. */
 function finePointer(): boolean {
   return typeof window.matchMedia === "function" && window.matchMedia("(pointer: fine)").matches;
+}
+
+/** The focus rein took for a thread that opened, and what was there to be read then. */
+let taken: { field: HTMLTextAreaElement; after: number; text: string } | null = null;
+
+/**
+ * Lets go of a box that has the focus only because rein put it there: nothing
+ * was pressed since, and nothing written. An approval that arrives calls this,
+ * so its shortcuts work for somebody who only opened the thread (ADR-310).
+ */
+export function giveFocusBack(): void {
+  const mine = taken;
+  taken = null;
+  if (!mine || person.at !== mine.after || document.activeElement !== mine.field) return;
+  if (mine.field.value === mine.text) mine.field.blur();
 }
 
 function take(field: HTMLTextAreaElement): void {
@@ -95,7 +113,10 @@ export function focusOnOpen(
     const box = field();
     if (!box || holds(active)) return;
     if (beside && !nowhere(active) && !person.focusedByPointer) return;
+    // The card may have come while this waited.
+    if (!beside && document.querySelector(WAITS)) return;
     take(box);
+    taken = { field: box, after: person.at, text: box.value };
   };
   if (beside) frame = requestAnimationFrame(attempt);
   else attempt();
@@ -110,8 +131,7 @@ export function focusIfNowhere(field: HTMLTextAreaElement | null): void {
 /** Whether a key press writes a character. Space scrolls, so it does not count. */
 function writes(event: KeyboardEvent): boolean {
   if (event.isComposing || event.keyCode === 229 || event.key === " ") return false;
-  const altGr = event.getModifierState?.("AltGraph") ?? false;
-  if (!altGr && (event.ctrlKey || event.metaKey || event.altKey)) return false;
+  if (!isAltGraph(event) && (event.ctrlKey || event.metaKey || event.altKey)) return false;
   return [...event.key].length === 1;
 }
 

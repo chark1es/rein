@@ -169,6 +169,9 @@ describe("the approve and deny shortcuts", () => {
 
   it("never answer a request behind the one on screen", async () => {
     const { runCommand } = await import("@/hooks/use-keyboard-shortcuts");
+    // Both cards' marks: the rule itself is what keeps B out.
+    document.body.innerHTML =
+      '<section data-approval-answerable="A"></section><section data-approval-answerable="B"></section>';
     expect(runCommand("approval.approve")).toBe(true);
     // A's card stays until its answer lands: a second press is not for B.
     expect(runCommand("approval.approve")).toBe(false);

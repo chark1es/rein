@@ -1,7 +1,9 @@
 import { BotIcon, ShieldCheckIcon } from "lucide-react";
+import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ShortcutCaps } from "@/components/ui/kbd";
+import { giveFocusBack } from "@/features/composer/autofocus";
 import {
   approvalPromptText,
   useApprovalAskerLine,
@@ -95,12 +97,22 @@ function ApprovalCardBody({
     if (waiting) return;
     void answerApproval(threadId, first.approvalId, kind, optionId);
   };
+  // It came while the caret was in the message box only because rein had put it
+  // there: the shortcuts are for whoever reads this now.
+  useEffect(() => {
+    if (shortcuts) giveFocusBack();
+  }, [shortcuts]);
   const isQuestion = first.approvalKind === "question";
   const isPlan = first.approvalKind === "plan";
   const keepPlanning = () => respond("deny", feedback.trim() || undefined);
 
   return (
-    <section className="q-ask" aria-label={t("approval.label")}>
+    <section
+      className="q-ask"
+      aria-label={t("approval.label")}
+      // What the approve and deny shortcuts may answer (`approvalShortcut.ts`).
+      data-approval-answerable={shortcuts && !waiting ? first.approvalId : undefined}
+    >
       <div className="q-ask-h">
         <ShieldCheckIcon className="q-icon" strokeWidth={1.5} aria-hidden />
         <span className="t">
@@ -142,7 +154,6 @@ function ApprovalCardBody({
             onChange={setFeedback}
             disabled={blocked}
             onKeepPlanning={keepPlanning}
-            shortcuts={shortcuts}
           />
         </>
       ) : (

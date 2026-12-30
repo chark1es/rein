@@ -207,24 +207,6 @@ describe("an answer not sent yet (ADR-260)", () => {
     expect(respondApproval).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the chord that deletes words from the page's Deny shortcut", () => {
-    seed(question);
-    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
-    const page = vi.fn();
-    window.addEventListener("keydown", page);
-    try {
-      const chord = { key: "Backspace", code: "Backspace", ctrlKey: true };
-      fireEvent.keyDown(field(), chord);
-      expect(page).toHaveBeenCalledTimes(1);
-      fireEvent.change(field(), { target: { value: "dark green" } });
-      // Not prevented either: the browser still deletes the word.
-      expect(fireEvent.keyDown(field(), chord)).toBe(true);
-      expect(page).toHaveBeenCalledTimes(1);
-    } finally {
-      window.removeEventListener("keydown", page);
-    }
-  });
-
   it("goes to the message box once a Skip is answered", () => {
     seed(question);
     render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
