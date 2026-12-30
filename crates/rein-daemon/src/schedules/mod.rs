@@ -2488,7 +2488,6 @@ impl ScheduleService {
         let mut refunded = None;
         if run.outcome == ScheduleRunOutcome::Failed
             && task.once_consumed
-            && task.enabled
             && let Some(key) = launch
         {
             let mut candidate = task.clone();
@@ -2507,10 +2506,12 @@ impl ScheduleService {
             .await?;
         if let Some(saved) = refunded {
             *task = saved;
-            self.defer_admission(&task.task_id);
-        } else {
-            lock(&self.inner.retries).remove(&task.task_id);
+            if task.enabled {
+                self.defer_admission(&task.task_id);
+                return Ok(());
+            }
         }
+        lock(&self.inner.retries).remove(&task.task_id);
         Ok(())
     }
 
@@ -2722,6 +2723,15 @@ impl ScheduleService {
         let schedule_is_webhook = draft.schedule.is_webhook();
         let computed_next = if schedule_is_webhook || once_consumed {
             None
+        } else if let Some(due) = existing
+            .filter(|task| {
+                once_slot.is_some() && task.schedule == draft.schedule && task.timezone == timezone
+            })
+            .and_then(|task| task.next_run_at)
+        {
+            // Editing a failed prompt must not invalidate its original
+            // reservation just because that instant is now in the past.
+            Some(due)
         } else {
             next_after(
                 &draft.schedule,
