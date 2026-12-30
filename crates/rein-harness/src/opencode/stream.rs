@@ -517,6 +517,13 @@ async fn reconcile_once(
     if let Some(snapshot) = inbox
         && !active.contains(&own)
     {
+        let _read = {
+            let mut parser = lock(&ctx.parser);
+            if parser.held_inbox().as_ref() != Some(&snapshot) {
+                return Ok(Vec::new());
+            }
+            parser.guard_idle_read()
+        };
         return ctx.settle_inbox(&own, snapshot).await;
     }
 
@@ -537,9 +544,7 @@ async fn reconcile_once(
             } else {
                 // Sending into an idle inbox can start a separate execution.
                 // Hold admission until this result is applied or abandoned.
-                let read = Arc::new(());
-                parser.idle_read = Some((probe.clone(), Arc::downgrade(&read)));
-                idle_read = Some(read);
+                idle_read = Some(parser.guard_idle_read());
             }
         }
         turn_end = ctx.turn_history(&own, probe, Some(&mut active)).await?;
@@ -2719,18 +2724,25 @@ mod tests {
             _ => page(vec![]),
         }))
         .await;
-        let mut parser = OpenCodeParser::new();
-        parser.adopt_session(OWN);
-        parser.begin_send(100);
-        let ctx = history_context(parser, &server);
-        let mut read = Box::pin(reconcile_now(&ctx));
-        tokio::select! {
-            _ = reading.notified() => {},
-            _ = &mut read => panic!("expected a pending history read"),
+        for missing_receipt in [false, true] {
+            let mut parser = OpenCodeParser::new();
+            parser.adopt_session(OWN);
+            parser.begin_send(100);
+            if missing_receipt {
+                parser.admission.begin("steer".into(), "tag".into());
+                parser.push_value(&own("session.execution.succeeded"));
+                assert!(parser.held_inbox().is_some());
+            }
+            let ctx = history_context(parser, &server);
+            let mut read = Box::pin(reconcile_now(&ctx));
+            tokio::select! {
+                _ = reading.notified() => {},
+                _ = &mut read => panic!("expected a pending history read"),
+            }
+            assert!(lock(&ctx.parser).turn_ended());
+            drop(read);
+            assert!(!lock(&ctx.parser).turn_ended());
         }
-        assert!(lock(&ctx.parser).turn_ended());
-        drop(read);
-        assert!(!lock(&ctx.parser).turn_ended());
     }
 
     #[tokio::test]

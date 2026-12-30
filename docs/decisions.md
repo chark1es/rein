@@ -15194,8 +15194,9 @@ down was gone, and nothing read them back:
 5. **Idle is a reason to look, not an end.** `session.idle` or `session.status idle` after a
    started execution whose end never arrived triggers the same catch-up after a short wait. Idle
    carries no outcome, and it may arrive before the end. During a confirmed idle session’s
-   history read, a steer stays with Rein’s queue. Dropping the read or finding the session
-   active releases that guard. A later execution has its own admission state.
+   history read, a steer stays with Rein’s queue, including while an earlier steer’s receipt
+   is being checked against the inbox. Dropping the read or finding the session active
+   releases that guard. A later execution has its own admission state.
 6. **Only the execution ends a turn.** A failed step adds its usage and keeps its error. A failed
    compaction keeps its error and is logged. An `execution.failed` without an error reports the
    kept one.
