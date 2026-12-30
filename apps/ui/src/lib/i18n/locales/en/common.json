@@ -95,5 +95,6 @@
     "partLoadFailed": "This part didn’t load.",
     "copyManual": "Copying isn’t available here. Select the text below to copy it."
   },
+  "pressTooSoon": "This just came up, so nothing was done. Press again.",
   "pressChanged": "It changed while you pressed, so nothing was done."
 }

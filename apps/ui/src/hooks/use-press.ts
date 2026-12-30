@@ -231,8 +231,9 @@ export function usePress({ asks = false }: { asks?: boolean } = {}) {
     const pointer = ended.find((press) => press.down);
     const now = event?.timeStamp ?? pointer?.down?.at ?? 0;
     const second = pointer !== undefined && isSecondHalf(pointer, now);
-    const unread =
-      pointer?.down !== undefined && pointer.down.at - shownAt.current < SECOND_PRESS_MS;
+    // Some webviews count an event's time from another start: far off says nothing.
+    const age = (pointer?.down?.at ?? Number.POSITIVE_INFINITY) - shownAt.current;
+    const unread = Math.abs(age) < SECOND_PRESS_MS;
     if (
       !second &&
       !unread &&
@@ -241,7 +242,7 @@ export function usePress({ asks = false }: { asks?: boolean } = {}) {
       if (pointer?.down) lastPress = { ...pointer.down, on: pointer.on, at: now };
       return true;
     }
-    pushToast({ title: t("pressChanged"), variant: "info" });
+    pushToast({ title: t(unread ? "pressTooSoon" : "pressChanged"), variant: "info" });
     return false;
   };
 

@@ -9,6 +9,7 @@
  */
 
 import { getThreadFind } from "@/features/threadFind/store";
+import { setBounded } from "@/lib/boundedMap";
 import { OPEN_LAYER } from "@/lib/openLayer";
 import { SECOND_PRESS_MS } from "@/lib/secondPress";
 import { answerableApprovalIn, getState } from "@/lib/store/appStore";
@@ -30,8 +31,10 @@ export function inTextField(): boolean {
 
 /** How the card of each approval that takes an answer now answers it. */
 const answers = new Map<string, (decision: "approve" | "deny") => void>();
-/** The request whose card was offered last, and when it took another one's place. */
-let offered: { id: string; replacedAt: number } | null = null;
+/** When the card of each request was first there; the first one of all was in nobody's place. */
+const shownSince = new Map<string, number>();
+/** Requests remembered for that; the older ones are answered long ago. */
+const MAX_SHOWN = 50;
 
 /**
  * A card says how it is answered, for as long as it can be. The shortcuts load
@@ -43,9 +46,9 @@ export function offerAnswer(
   answer: (decision: "approve" | "deny") => void,
 ): () => void {
   answers.set(approvalId, answer);
-  if (offered?.id !== approvalId) {
-    const replacedAt = offered ? performance.now() : Number.NEGATIVE_INFINITY;
-    offered = { id: approvalId, replacedAt };
+  if (!shownSince.has(approvalId)) {
+    const since = shownSince.size > 0 ? performance.now() : Number.NEGATIVE_INFINITY;
+    setBounded(shownSince, approvalId, since, MAX_SHOWN);
   }
   return () => {
     if (answers.get(approvalId) === answer) answers.delete(approvalId);
@@ -273,8 +276,8 @@ export function approvalOnScreen(threadId: string): { id: string; read: boolean 
  * Whether the request on screen took another one's place a moment ago: a chord now
  * is for that one, or the second of two quick ones. Nobody has read this one yet.
  */
-function justReplaced(): boolean {
-  return offered !== null && performance.now() - offered.replacedAt < SECOND_PRESS_MS;
+function justCame(approvalId: string): boolean {
+  return performance.now() - (shownSince.get(approvalId) ?? 0) < SECOND_PRESS_MS;
 }
 
 /**
@@ -290,7 +293,7 @@ export function approvalForShortcut(
   const card = answerableCard(approvalId);
   if (!card || !meansCard(card) || (decision === "approve" && !wasRead(card))) return null;
   const answer = answers.get(approvalId);
-  return answer && !justReplaced() ? { approvalId, answer } : null;
+  return answer && !justCame(approvalId) ? { approvalId, answer } : null;
 }
 
 /**

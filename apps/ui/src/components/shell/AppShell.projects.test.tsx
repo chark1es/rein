@@ -12,6 +12,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
   const client = () =>
     new Proxy(
       {
+        computer: 1,
         request: async (request: { type: string }) =>
           request.type === "list_projects"
             ? {

@@ -688,10 +688,8 @@ function ThreadGitActions({
       target.head_commit === undefined
         ? created
         : { ...created, branch: name, head_commit: target.head_commit };
-    const incomplete = [created.staged, created.unstaged, created.untracked].some(
-      (list) => list.truncated || list.count !== list.paths.length,
-    );
-    if (incomplete || changesKey(before) !== changesKey(created)) {
+    // Of a long list the count is compared as well.
+    if (changesKey(before) !== changesKey(created)) {
       const reason = t("gitButton.confirm.checkFiles");
       if (hasChanges(created)) {
         ask({
