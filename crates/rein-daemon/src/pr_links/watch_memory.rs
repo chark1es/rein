@@ -489,6 +489,7 @@ pub(super) fn actions_run(url: &str) -> Option<&str> {
 pub(super) fn same_hold(told: &str, now: &str) -> bool {
     let covers = |whole: &str, part: &str| {
         whole.starts_with("run:")
+            && !whole.contains('/')
             && part
                 .strip_prefix(whole)
                 .is_some_and(|rest| rest.starts_with('/'))
@@ -505,6 +506,9 @@ mod tests {
         assert!(same_hold("run:5", "run:5/production"));
         assert!(same_hold("run:5/production", "run:5"));
         assert!(!same_hold("run:5/staging", "run:5/production"));
+        assert!(same_hold("run:5", "run:5/prod/eu"));
+        assert!(!same_hold("run:5/prod", "run:5/prod/eu"));
+        assert!(!same_hold("run:5/prod/eu", "run:5/prod"));
         assert!(!same_hold("run:5", "run:55"));
         assert!(!same_hold("check:deploy", "check:deploy/prod"));
     }
