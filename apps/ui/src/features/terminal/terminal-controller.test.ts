@@ -657,58 +657,55 @@ describe("terminal controller query replies", () => {
     "menu",
     "command",
     "unmarked",
-  ])(
-    "pastes one bracketed command when the clipboard race ends with %s first",
-    async (first) => {
-      vi.useFakeTimers();
-      toasts.pushed.length = 0;
-      const read = Promise.withResolvers<string>();
-      vi.stubGlobal("navigator", {
-        platform: "Win32",
-        clipboard: { readText: () => read.promise },
-      });
-      try {
-        const sent: BinaryFrame[] = [];
-        const input = surface();
-        const { controller, term } = await startController(sent, 0, { view: { element: input } });
-        Object.assign(term, { textarea: input });
-        const text = "echo once\n";
-        const bracketed = `\x1b[200~${text}\x1b[201~`;
-        term.paste = (value) => term.input(`\x1b[200~${value}\x1b[201~`);
-        const native = (value = text) => {
-          const event = Object.assign(new Event("paste", { cancelable: true }), {
-            clipboardData: { getData: () => value },
-          });
-          if (input.dispatchEvent(event)) term.paste(value);
-        };
-        term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
-        await vi.advanceTimersByTimeAsync(151);
-        const release = () => window.dispatchEvent(Object.assign(new Event("keyup"), { key: "v" }));
-        if (first === "native") native();
-        if (first === "release") release();
-        if (first === "denied") read.reject(new Error("denied"));
-        else read.resolve(text);
-        await vi.advanceTimersByTimeAsync(0);
-        if (first === "releaseAfterRead") release();
-        if (!["native", "menu", "command", "unmarked"].includes(first)) {
-          native(first === "changed" ? "another command" : text);
-        }
-        expect(sent.map(payload)).toEqual([bracketed]);
-        if (first === "command") {
-          input.dispatchEvent(
-            Object.assign(new Event("beforeinput"), { inputType: "insertFromPaste" }),
-          );
-        } else if (first === "unmarked") await vi.advanceTimersByTimeAsync(1600);
-        else window.dispatchEvent(new Event("contextmenu"));
-        native();
-        expect(sent.map(payload)).toEqual([bracketed, bracketed]);
-        controller.dispose();
-      } finally {
-        vi.unstubAllGlobals();
-        vi.useRealTimers();
+  ])("pastes one bracketed command when the clipboard race ends with %s first", async (first) => {
+    vi.useFakeTimers();
+    toasts.pushed.length = 0;
+    const read = Promise.withResolvers<string>();
+    vi.stubGlobal("navigator", {
+      platform: "Win32",
+      clipboard: { readText: () => read.promise },
+    });
+    try {
+      const sent: BinaryFrame[] = [];
+      const input = surface();
+      const { controller, term } = await startController(sent, 0, { view: { element: input } });
+      Object.assign(term, { textarea: input });
+      const text = "echo once\n";
+      const bracketed = `\x1b[200~${text}\x1b[201~`;
+      term.paste = (value) => term.input(`\x1b[200~${value}\x1b[201~`);
+      const native = (value = text) => {
+        const event = Object.assign(new Event("paste", { cancelable: true }), {
+          clipboardData: { getData: () => value },
+        });
+        if (input.dispatchEvent(event)) term.paste(value);
+      };
+      term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
+      await vi.advanceTimersByTimeAsync(151);
+      const release = () => window.dispatchEvent(Object.assign(new Event("keyup"), { key: "v" }));
+      if (first === "native") native();
+      if (first === "release") release();
+      if (first === "denied") read.reject(new Error("denied"));
+      else read.resolve(text);
+      await vi.advanceTimersByTimeAsync(0);
+      if (first === "releaseAfterRead") release();
+      if (!["native", "menu", "command", "unmarked"].includes(first)) {
+        native(first === "changed" ? "another command" : text);
       }
-    },
-  );
+      expect(sent.map(payload)).toEqual([bracketed]);
+      if (first === "command") {
+        input.dispatchEvent(
+          Object.assign(new Event("beforeinput"), { inputType: "insertFromPaste" }),
+        );
+      } else if (first === "unmarked") await vi.advanceTimersByTimeAsync(1600);
+      else window.dispatchEvent(new Event("contextmenu"));
+      native();
+      expect(sent.map(payload)).toEqual([bracketed, bracketed]);
+      controller.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
 
   it.each(["blur", "window", "hide", "interrupt", "dispose"])(
     "invalidates a slow paste on %s even if the terminal comes back",

@@ -143,7 +143,8 @@ export function fileMentions(text: string, workspace = ""): FileMention[] {
       path = inside;
     }
     const line = Number(position[1] ?? position[2] ?? position[3]);
-    if (!line || !Number.isSafeInteger(line) || /^[\d.]*$/.test(path) || !terminalRef(path)) continue;
+    if (!line || !Number.isSafeInteger(line) || /^[\d.]*$/.test(path) || !terminalRef(path))
+      continue;
     const mention = { path, line, start, length: end - start };
     let within = spaced[current];
     while (within && start >= within.start + within.length) within = spaced[++current];
@@ -152,7 +153,10 @@ export function fileMentions(text: string, workspace = ""): FileMention[] {
       // prose is a fallback if the whole name does not exist.
       const name = within.start + workspace.trim().length + 1;
       const prose = text.slice(name, end).search(/\s/);
-      if (prose >= 0 && start > name + prose) (within.otherwise ??= []).push(mention);
+      if (prose >= 0 && start > name + prose) {
+        within.otherwise ??= [];
+        within.otherwise.push(mention);
+      }
     } else found.push(mention);
   }
   return found;
