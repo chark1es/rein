@@ -290,6 +290,9 @@ impl ProjectService {
                         "The project folder changed before it could be opened.",
                     ));
                 }
+                // This destination was just created or verified empty. A
+                // record from before the folder disappeared no longer applies.
+                self.forget_unfinished(&path, "");
                 if git_init {
                     git(&path, &["init", "--quiet"], Duration::from_secs(30)).await?;
                 }
@@ -347,6 +350,7 @@ impl ProjectService {
                 .await
                 .map_err(clone::CloneFailure::into_error)?;
                 finish_checkout(&path, &opened, &owner).await?;
+                self.forget_unfinished(&path, "");
                 cloned = Some(opened);
                 path
             }
@@ -388,7 +392,7 @@ impl ProjectService {
                 check_effect()?;
                 check_destination(&path, &opened)?;
                 self.refuse_chats_root(&path)?;
-                refuse_incomplete(&path)?;
+                self.check_checkout(&path)?;
                 projects
             }
         };
@@ -419,6 +423,15 @@ impl ProjectService {
         Ok(repo::described(project))
     }
 
+    fn check_checkout(&self, path: &Path) -> Result<(), ProtoError> {
+        // Release the records lock before reading the selected drive.
+        let record = lock(&self.unfinished)
+            .iter()
+            .find(|r| r.path == path)
+            .cloned();
+        refuse_incomplete(path, record.as_ref())
+    }
+
     /// All lookups on the selected drive happen here for startup recovery.
     pub(crate) fn prepare_project(
         &self,
@@ -427,7 +440,7 @@ impl ProjectService {
     ) -> Result<Project, ProtoError> {
         picker_path(path)?;
         self.refuse_chats_root(path)?;
-        refuse_incomplete(path)?;
+        self.check_checkout(path)?;
         let path_text = path.display().to_string();
         let git = path.join(".git").exists();
         Ok(Project {
@@ -834,10 +847,10 @@ impl ProjectService {
         self.save_unfinished(&unfinished);
     }
 
-    fn forget_unfinished(&self, path: &Path) {
+    fn forget_unfinished(&self, path: &Path, owner: &str) {
         let mut unfinished = lock(&self.unfinished);
         let before = unfinished.len();
-        unfinished.retain(|known| known.path != path);
+        unfinished.retain(|known| known.path != path || known.owner != owner);
         if unfinished.len() != before {
             self.save_unfinished(&unfinished);
         }
@@ -950,7 +963,7 @@ impl ProjectService {
             let unchanged = canonical(&path).ok().as_ref() == Some(&path)
                 && same_file::Handle::from_path(&path).ok().as_ref() == Some(&opened);
             if !unchanged || self.refuse_chats_root(&path).is_err() {
-                self.forget_unfinished(&path);
+                self.forget_unfinished(&path, &clone_id);
                 return Err(Some(changed_folder()));
             }
             check_effect().map_err(Some)?;
@@ -959,9 +972,9 @@ impl ProjectService {
                     if fresh {
                         let _ = std::fs::remove_dir(&path);
                     }
-                    self.forget_unfinished(&path);
+                    self.forget_unfinished(&path, &clone_id);
                 } else if discard_partial(&record) {
-                    self.forget_unfinished(&path);
+                    self.forget_unfinished(&path, &clone_id);
                 } else {
                     kept = true;
                 }
@@ -972,7 +985,7 @@ impl ProjectService {
             }
             // Git finished. Even if registration fails, this checkout may
             // already contain the person's work and must never be removed.
-            self.forget_unfinished(&path);
+            self.forget_unfinished(&path, &clone_id);
             finish_checkout(&path, &opened, &clone_id)
                 .await
                 .map_err(Some)?;
@@ -1276,7 +1289,12 @@ fn marker(config: &[u8]) -> Option<&[u8]> {
     None
 }
 
-fn refuse_incomplete(path: &Path) -> Result<(), ProtoError> {
+fn refuse_incomplete(path: &Path, record: Option<&Unfinished>) -> Result<(), ProtoError> {
+    // Older daemons recorded the destination but wrote no Git marker.
+    // HEAD alone cannot distinguish a finished checkout from a partial one.
+    if record.is_some_and(|record| record.owner.is_empty()) {
+        return Err(incomplete_checkout(path));
+    }
     let config = path.join(".git/config");
     if config.symlink_metadata().is_err_and(|e| {
         matches!(
@@ -1395,7 +1413,7 @@ fn same_folder(left: &Path, right: &Path) -> bool {
                 .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
 }
 
-async fn occupant(path: &Path, url: &str) -> Occupant {
+async fn occupant(path: &Path, url: &str, record: Option<&Unfinished>) -> Occupant {
     if path.is_symlink() {
         return Occupant::Other;
     }
@@ -1424,7 +1442,7 @@ async fn occupant(path: &Path, url: &str) -> Occupant {
         Ok(origin) if same_repository(origin.trim(), url) => {}
         _ => return Occupant::Other,
     }
-    if refuse_incomplete(path).is_err() {
+    if refuse_incomplete(path, record).is_err() {
         return Occupant::Partial;
     }
     // A clone killed part-way (the daemon quit or crashed) leaves `.git` with
@@ -1496,11 +1514,13 @@ async fn clone_destination(
         if busy.contains(&path) {
             return Err(already_cloning(&path));
         }
-        match occupant(&path, url).await {
+        let record = leftovers.iter().find(|known| known.path == path);
+        match occupant(&path, url, record).await {
             Occupant::Free { existed } => return Ok(Destination::Clone { path, existed }),
             Occupant::Same(opened) => return Ok(Destination::Reuse(path, opened)),
             Occupant::Partial => {
-                if let Some(leftover) = leftovers.iter().find(|known| known.path == path)
+                if let Some(leftover) = record
+                    && !leftover.owner.is_empty()
                     && reclaim(leftover)
                 {
                     return Ok(Destination::Clone {
@@ -2332,7 +2352,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(matches!(occupant(&path, &url).await, Occupant::Partial));
+        assert!(matches!(
+            occupant(&path, &url, None).await,
+            Occupant::Partial
+        ));
         assert!(
             projects
                 .start_clone(&url, None, Some("api"), None, None)
@@ -2349,6 +2372,79 @@ mod tests {
             std::fs::read_to_string(path.join("README.md")).unwrap(),
             "hello"
         );
+    }
+
+    #[tokio::test]
+    async fn a_legacy_unfinished_checkout_with_head_is_preserved_and_never_reused() {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let root = canonical(home.path()).unwrap();
+        let origin = root.join("src/acme/api");
+        if !origin_repo(&origin) {
+            eprintln!("git is not available; skipping the clone test");
+            return;
+        }
+        let url = format!("file://{}", origin.display());
+        let partial = root.join("rein/api");
+        std::fs::create_dir_all(&partial).unwrap();
+        git(
+            &partial,
+            &["clone", "--no-checkout", "--", &url, "."],
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        std::fs::write(partial.join("notes.md"), "mine").unwrap();
+        // The old file has no owner field. Git already knows the right
+        // origin and commit but has yet to write the index.
+        std::fs::write(
+            data.path().join(UNFINISHED_FILE),
+            serde_json::to_vec(&serde_json::json!([{"path": partial, "fresh": true}])).unwrap(),
+        )
+        .unwrap();
+        let projects = Arc::new(service(data.path(), home.path()));
+        let mut events = projects.subscribe_clones();
+        assert!(matches!(
+            occupant(&partial, &url, None).await,
+            Occupant::Same(_)
+        ));
+        let error = projects
+            .add(
+                ProjectSource::Existing {
+                    path: partial.display().to_string(),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ProtoErrorCode::Conflict);
+        let error = projects
+            .start_clone(&url, None, Some("api"), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ProtoErrorCode::Conflict);
+        assert!(projects.list().await.is_empty());
+
+        let started = projects
+            .start_clone(&url, None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(Path::new(&started.path), root.join("rein/api-acme"));
+        let done = until_ended(&mut events, &started.clone_id).await;
+        assert_eq!(done.state, CloneState::Done, "{:?}", done.error);
+        let again = projects
+            .start_clone(&url, None, None, None, None)
+            .await
+            .unwrap();
+        assert!(again.reused);
+        assert_eq!(again.path, done.path);
+        assert_eq!(projects.list().await.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(partial.join("notes.md")).unwrap(),
+            "mine"
+        );
+        assert!(!partial.join(".git/index").exists());
+        assert!(!partial.join("README.md").exists());
     }
 
     #[tokio::test]

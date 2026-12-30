@@ -3201,8 +3201,10 @@ seconds for cleanup alongside the rest of shutdown. Background clones
 record their destination and id in `unfinished-clones.json`. Git writes
 `rein.incomplete` in local config before checkout. A matching origin and a
 valid HEAD can precede both the files and the index. A marked checkout
-cannot be opened as a project or reused as a finished clone. Only success
-clears the marker, and registration checks the original directory identity
+cannot be opened as a project or reused as a finished clone. The same
+applies to a destination recorded by an older daemon without an owner id,
+since those versions wrote no marker. Only success clears the marker,
+and registration checks the original directory identity
 again. A retry may reclaim a partial folder only when its marker matches
 the saved id, it holds only `.git` and no running clone owns it. Other
 files stay in place. Startup drops records for folders known to be gone.
@@ -23944,8 +23946,10 @@ for the current filter without the cursor. Never append an old page to a new sna
 ### Folder safety and admission
 
 Compare the resolved parents of proposed and reserved folders even before the first chat
-exists. A clone writes its id in local Git configuration. A marked checkout is incomplete
-even if HEAD resolves. Check the directory identity before and after clearing the marker
+exists. A clone writes its id in local Git configuration. A checkout with this marker
+or an older unfinished record without an owner is incomplete even if HEAD resolves.
+Keep the older checkout intact and try another destination.
+Check the directory identity before and after clearing the marker
 and again at registration. Keep the checkout even if registration fails. A failed clone
 may remove its own marked Git metadata and an empty folder it created. Leave
 unmarked older partial clones and any folder with other entries for manual inspection.
