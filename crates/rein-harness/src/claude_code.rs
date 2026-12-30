@@ -497,7 +497,7 @@ impl Harness for ClaudeCodeHarness {
         }
 
         // Private files and project settings can be on a network mount.
-        let (mut spec, mcp_config, instructions, settings) = crate::agent_process::on_worker(move || {
+        let (mut spec, mcp_config, instructions, settings) = crate::agent_process::prepare(self.kind(), move || {
             let mcp_token = spec
                 .env_overrides
                 .get(ENV_MCP_AUTH_TOKEN)
@@ -547,7 +547,7 @@ impl Harness for ClaudeCodeHarness {
                 None
             };
             Ok::<_, HarnessError>((spec, mcp_config, instructions, settings))
-        }).await?;
+        }).await??;
         // The snapshot switch (ADR-243) goes only to a CLI that knows it, and
         // only with an appended file: without one, the conversation would
         // lose rein core entirely instead of replaying its recorded prompt.
@@ -598,13 +598,14 @@ impl Harness for ClaudeCodeHarness {
         // Last: the administrator's value wins over the session's own.
         program.apply_env(&mut command);
 
-        let mut child =
-            crate::agent_process::on_worker(move || crate::agent_process::spawn(command))
-                .await
-                .map_err(|error| HarnessError::Spawn {
-                    harness: self.kind(),
-                    message: format!("failed to spawn {}: {error}", install.path.display()),
-                })?;
+        let mut child = crate::agent_process::on_worker(self.kind(), move || {
+            crate::agent_process::spawn(command)
+        })
+        .await?
+        .map_err(|error| HarnessError::Spawn {
+            harness: self.kind(),
+            message: format!("failed to spawn {}: {error}", install.path.display()),
+        })?;
         let pid = child.id().ok_or_else(|| HarnessError::Spawn {
             harness: self.kind(),
             message: "claude exited before it reported a process id".into(),

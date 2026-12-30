@@ -338,7 +338,7 @@ async fn read_version(config: &AcpClientConfig) -> Option<String> {
     let mut args = config.args[..mode_position(&config.args)].to_vec();
     args.push("--version".into());
     let config = config.clone();
-    let mut child = crate::agent_process::on_worker(move || {
+    let mut child = crate::agent_process::on_worker(HARNESS, move || {
         spawn_agent(
             &config.program,
             &args,
@@ -348,6 +348,7 @@ async fn read_version(config: &AcpClientConfig) -> Option<String> {
         )
     })
     .await
+    .ok()?
     .ok()?;
     drop(child.stdin.take());
     let stdout = child.stdout.take()?;
@@ -908,7 +909,8 @@ impl Pi {
         label: String,
     ) -> Result<Spawned, HarnessError> {
         let config = config.clone();
-        crate::agent_process::on_worker(move || Self::spawn(&config, &args, &label)).await
+        crate::agent_process::on_worker(HARNESS, move || Self::spawn(&config, &args, &label))
+            .await?
     }
 
     fn spawn(

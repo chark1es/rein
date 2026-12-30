@@ -22046,15 +22046,20 @@ replace the executable during the launch.
 
 ### Decision
 
-Run these operations on Tokio's blocking pool, with eight slots shared by
-agent launches. Pass the thread family into the worker and keep a reference
-to the update permit while the worker can still launch the child. Native
-fork startup already holds its permit in a separate task through the copy
-deadline. Keep handshakes and retry waits outside the slots.
+Run these operations on Tokio's blocking pool. Allow eight concurrent
+starts. A call still blocked after one second gives up its normal slot so
+a healthy folder can proceed. Cap all outstanding calls at sixteen, including
+stalled ones. Wait at most three seconds for a slot and fifteen seconds for
+each operation. Keep handshakes and retry waits outside these limits.
+
+Pass the thread family to the worker. A worker takes a reference to the
+update permit just before it can launch a child, including for native forks.
+A folder check has no way to launch a child and needs no such reference.
 
 ### Consequences
 
-A blocked launch occupies a slot until the call returns. Cancelling its
+Sixteen stuck system calls still prevent new launches. The caller gets an
+error explaining the wait and can try again. Cancelling or timing out the
 caller closes the result channel. A late child loses its owner and is
 terminated under the usual process supervision. For ACP, a guard explicitly
 kills the client until a session takes over because the reader and supervisor

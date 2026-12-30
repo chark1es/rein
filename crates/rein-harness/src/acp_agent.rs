@@ -160,29 +160,30 @@ impl Harness for GenericAcpHarness {
                 message: format!("no ACP agent `{agent_id}` is configured on this host"),
             });
         };
-        let (agent, spec, program, workspace) = crate::agent_process::on_worker(move || {
-            let Some(program) = resolve_acp_command(&agent.command) else {
-                return Err(HarnessError::Spawn {
-                    harness: HarnessKind::Acp,
-                    message: format!(
-                        "ACP agent `{}` command `{}` was not found or is not executable",
-                        agent.name, agent.command
-                    ),
-                });
-            };
-            let workspace = agent_workspace(&agent, &spec)?;
-            // rein cannot know what a configured agent reads from the folder it
-            // works in, or how to stop it (ADR-266).
-            if spec.foreign && in_folder(&workspace, &spec.workspace) {
-                return Err(HarnessError::HeldCode {
-                    harness: HarnessKind::Acp,
-                    agent: agent.name,
-                });
-            }
+        let (agent, spec, program, workspace) =
+            crate::agent_process::prepare(HarnessKind::Acp, move || {
+                let Some(program) = resolve_acp_command(&agent.command) else {
+                    return Err(HarnessError::Spawn {
+                        harness: HarnessKind::Acp,
+                        message: format!(
+                            "ACP agent `{}` command `{}` was not found or is not executable",
+                            agent.name, agent.command
+                        ),
+                    });
+                };
+                let workspace = agent_workspace(&agent, &spec)?;
+                // rein cannot know what a configured agent reads from the folder it
+                // works in, or how to stop it (ADR-266).
+                if spec.foreign && in_folder(&workspace, &spec.workspace) {
+                    return Err(HarnessError::HeldCode {
+                        harness: HarnessKind::Acp,
+                        agent: agent.name,
+                    });
+                }
 
-            Ok::<_, HarnessError>((agent, spec, program, workspace))
-        })
-        .await?;
+                Ok::<_, HarnessError>((agent, spec, program, workspace))
+            })
+            .await??;
 
         let permissions = permissions_for(&agent);
         let mut args = agent.args.clone();
@@ -249,12 +250,12 @@ impl StartingClient {
         config: AcpClientConfig,
         kind: HarnessKind,
     ) -> Result<Self, HarnessError> {
-        crate::agent_process::on_worker(move || {
+        crate::agent_process::on_worker(kind, move || {
             AcpClient::spawn(config)
                 .map(|client| Self(Some(client)))
                 .map_err(|error| map_acp_error(error, kind))
         })
-        .await
+        .await?
     }
 
     pub(crate) fn client(&self) -> &AcpClient {

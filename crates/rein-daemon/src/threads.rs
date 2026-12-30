@@ -23197,13 +23197,12 @@ impl Inner {
         // The launch permit goes with the start: a start abandoned at the
         // deadline still launches, so an update waits for it (ADR-227).
         let mut task = tokio::spawn(async move {
-            let started = rein_harness::agent_process::in_family(
+            rein_harness::agent_process::in_launch(
                 family,
+                launch,
                 harness.start_session_with(spec, snapshot),
             )
-            .await;
-            drop(launch);
-            started
+            .await
         });
         match tokio::time::timeout_at(deadline, &mut task).await {
             Ok(Ok(Ok(session))) => Ok(session),

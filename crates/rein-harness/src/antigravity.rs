@@ -406,8 +406,10 @@ impl Harness for AntigravityHarness {
         }
 
         let mode = stream_mode(&spec);
-        let mut session =
-            crate::agent_process::on_worker(move || stream::spawn(&program, &spec, &mode)).await?;
+        let mut session = crate::agent_process::on_worker(self.kind(), move || {
+            stream::spawn(&program, &spec, &mode)
+        })
+        .await??;
         if let Some(notice) = notice {
             session.announce_fallback(notice);
         }
