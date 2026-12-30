@@ -376,18 +376,8 @@ impl ProjectService {
                         ));
                     }
                 }
-                let _reservation = {
-                    let mut inline = lock(&self.destinations);
-                    if inline.contains(&path)
-                        || lock(&self.clones)
-                            .values()
-                            .any(|job| job.clone.state == CloneState::Running && job.path == path)
-                    {
-                        return Err(already_cloning(&path));
-                    }
-                    inline.push(path.clone());
-                    InlineClone(self, path.clone())
-                };
+                self.reserve_destination(&path, None)?;
+                let _reservation = InlineClone(self, path.clone());
                 // No total deadline: only a clone that stops making progress
                 // is stopped. Background clones report the same progress.
                 let (_cancel, never) = watch::channel(false);
@@ -791,32 +781,16 @@ impl ProjectService {
         })?;
         let (cancel, cancel_rx) = watch::channel(false);
         let (ended_tx, ended) = watch::channel(false);
-        {
-            let inline = lock(&self.destinations);
-            if inline.contains(&path) {
-                return Err(already_cloning(&path));
-            }
-            let mut jobs = lock(&self.clones);
-            prune(&mut jobs);
-            // Checked again under the lock: two starts for one folder race.
-            if jobs
-                .values()
-                .any(|job| job.clone.state == CloneState::Running && job.path == path)
-            {
-                return Err(already_cloning(&path));
-            }
-            check_effect()?;
-            jobs.insert(
-                clone_id.clone(),
-                CloneJob {
-                    clone: clone.clone(),
-                    cancel,
-                    ended,
-                    path: path.clone(),
-                    ended_at: None,
-                },
-            );
-        }
+        self.reserve_destination(
+            &path,
+            Some(CloneJob {
+                clone: clone.clone(),
+                cancel,
+                ended,
+                path: path.clone(),
+                ended_at: None,
+            }),
+        )?;
         let service = Arc::clone(self);
         let permission = crate::server::current_permission();
         let runtime = tokio::runtime::Handle::current();
@@ -896,6 +870,28 @@ impl ProjectService {
             }
         };
         let _ = tokio::time::timeout(SHUTDOWN_CLONE_WAIT, all).await;
+    }
+
+    /// A background job and a synchronous Add Project request must see
+    /// one another before either creates the folder or records ownership.
+    fn reserve_destination(&self, path: &Path, job: Option<CloneJob>) -> Result<(), ProtoError> {
+        let mut inline = lock(&self.destinations);
+        let mut jobs = lock(&self.clones);
+        prune(&mut jobs);
+        if inline.iter().any(|active| active == path)
+            || jobs
+                .values()
+                .any(|job| job.clone.state == CloneState::Running && job.path == path)
+        {
+            return Err(already_cloning(path));
+        }
+        check_effect()?;
+        if let Some(job) = job {
+            jobs.insert(job.clone.clone_id.clone(), job);
+        } else {
+            inline.push(path.to_path_buf());
+        }
+        Ok(())
     }
 
     /// Removes rein's own half-finished clone so a new clone can go there.
@@ -3177,11 +3173,23 @@ mod tests {
             .unfinished_at(&target)
             .unwrap();
         assert!(!recorded.owner.is_empty());
+        let other = running_job(&target);
+        assert_eq!(
+            projects
+                .reserve_destination(&target, Some(other))
+                .unwrap_err()
+                .code,
+            ProtoErrorCode::Conflict
+        );
         assert!(!projects.reclaim_leftover(&recorded));
         assert!(target.join(".git").is_dir());
+        // Git is waiting for an HTTP reply. Advance the stall timer only
+        // after the real connection exists, without a wall-clock race.
+        tokio::time::pause();
+        let error = add.await.unwrap_err();
+        assert!(error.message.contains("no progress"), "{error:?}");
         drop(socket);
         drop(listener);
-        assert!(add.await.is_err());
         assert!(!target.exists());
         assert!(projects.unfinished_at(&target).is_none());
     }
