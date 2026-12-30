@@ -1235,8 +1235,11 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
      * tab, have it. A recalled prompt is only on screen.
      */
     const inBox = () => {
-      const files = readTray(trayKey).keys;
-      if (!submission.keys.every((key) => files.includes(key))) return false;
+      // The files themselves too: a picture drawn on again keeps its chip.
+      const files = readTray(trayKey);
+      if (!submission.keys.every((key) => files.keys.includes(key))) return false;
+      const ids = files.attachments.map((file) => file.id);
+      if (!submission.attachments.every((file) => ids.includes(file.id))) return false;
       const chips = readReferences(refsKey).map(referenceKey);
       if (!sentReferences.every((chip) => chips.includes(referenceKey(chip)))) return false;
       if (recalled) {
