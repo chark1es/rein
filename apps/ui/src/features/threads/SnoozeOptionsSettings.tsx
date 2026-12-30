@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { Button } from "@/components/ui/button";
-import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { HeldGroup } from "@/components/ui/skeleton";
 import { type FieldSpec, useScopedSettings } from "@/features/settingsScope/resource";
 import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
 import { lifecycleResource, snoozePresetsStored } from "@/features/threads/lifecycleSettings";
@@ -163,33 +163,10 @@ export function SnoozeOptionsSettings() {
     );
   }
   // The auto-settle section shows the load error and its retry. While the read
-  // runs this one holds the room of the usual list (ADR-299).
-  if (!settings) {
-    if (!scoped.loading) return null;
-    return (
-      <div className="q-group" id="snooze-options">
-        <h2>{t("threads.snooze.title")}</h2>
-        <div className="q-field">
-          <div className="lab">
-            <div className="t">{t("threads.snooze.options")}</div>
-            <div className="s">{t("threads.snooze.optionsHint")}</div>
-          </div>
-        </div>
-        <LoadingState label={t("common:loading")} bodyClassName="flex flex-col gap-2 py-2">
-          {DEFAULT_SNOOZE_PRESETS.map((preset) => (
-            <Skeleton
-              key={JSON.stringify(preset)}
-              shape="block"
-              width="100%"
-              height={28}
-              className="phone:h-8.5"
-            />
-          ))}
-        </LoadingState>
-      </div>
-    );
-  }
-  const presets = settings.snooze_presets ?? [];
+  // runs this one is the list a new computer has, held (ADR-299).
+  if (!settings && !scoped.loading) return null;
+  const held = settings === null;
+  const presets = settings ? (settings.snooze_presets ?? []) : DEFAULT_SNOOZE_PRESETS;
   // The list is one value: under All computers a change writes the whole list
   // to every computer, so they end up with the same options.
   const mixed = scoped.mixed((value) => value.snooze_presets ?? DEFAULT_SNOOZE_PRESETS);
@@ -197,7 +174,7 @@ export function SnoozeOptionsSettings() {
     void scoped.save({ snooze_presets: [...next] });
 
   return (
-    <div className="q-group" id="snooze-options">
+    <HeldGroup id="snooze-options" waiting={held} label={t("common:loading")}>
       <h2>{t("threads.snooze.title")}</h2>
       <div className="q-field">
         <div className="lab">
@@ -225,7 +202,7 @@ export function SnoozeOptionsSettings() {
         current={() => scoped.current()?.snooze_presets ?? presets}
       />
       <OutdatedNote computers={scoped.skipped} />
-    </div>
+    </HeldGroup>
   );
 }
 
