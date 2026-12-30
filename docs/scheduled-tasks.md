@@ -257,6 +257,8 @@ the run on its own task, so a slow harness never delays the caller. Two
 deliveries that arrive while one is starting start one run; the other is
 recorded as a skip. A skip during recovery names that reason in the response.
 If rein cannot save the launch, it returns HTTP 503 so the sender can retry.
+Once rein has read the complete request, it continues processing the delivery
+even if the sender disconnects. Check the run history before sending it again.
 
 ### Filters
 
