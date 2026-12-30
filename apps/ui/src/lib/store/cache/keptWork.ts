@@ -229,12 +229,13 @@ function tellWindows(keys: readonly string[]): void {
 /** Work nobody changed for a month goes, as an unsent draft does. */
 async function dropExpired(): Promise<void> {
   let old: string[] = [];
-  // A claim stays as long as its reply, which a refusal keeps for longer. One
-  // without a stored copy is a month past going by itself in any window.
-  const replies = storedReplyIds();
-  const isOver = ({ key }: ReplyClaim) => replies?.has(key.slice(CLAIMED.length)) === false;
   await inTurn(({ backend }) =>
     backend.change("workIndex", (rows) => {
+      // A claim stays as long as its reply, which a refusal keeps for longer. One
+      // without a stored copy is a month past going by itself in any window. Asked
+      // with the claims in hand: a reply can have been stored since this was due.
+      const replies = storedReplyIds();
+      const isOver = ({ key }: ReplyClaim) => replies?.has(key.slice(CLAIMED.length)) === false;
       const expired = work(rows).filter(isExpired);
       old = expired.map((row) => row.key);
       // A computer this page is still on has not been away, however long ago its
