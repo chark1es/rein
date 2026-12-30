@@ -57,7 +57,8 @@
   "reviewChip": {
     "changes_requested": "Cambios solicitados",
     "approved": "Aprobado",
-    "commented": "Comentarios de revisión"
+    "commented": "Comentarios de revisión",
+    "unknown": "Revisión desconocida"
   },
   "mergeable": {
     "mergeable": "Sin conflictos",
@@ -682,5 +683,9 @@
     "unread": "No se pudo leer aquello para lo que se escribió.",
     "unclaimed": "En este dispositivo se empezó aquí una revisión antes de que rein guardara qué cuenta la escribió.",
     "claim": "Es de esta cuenta"
+  },
+  "reviewsPartial": {
+    "held": "No se pudieron leer algunas revisiones, así que rein no sabe si una aprobación sigue en pie. La fusión espera a que se lean.",
+    "unknown": "No se pudieron leer algunas revisiones. El resultado es desconocido."
   }
 }

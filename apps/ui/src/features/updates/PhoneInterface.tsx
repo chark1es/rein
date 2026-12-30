@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next";
 
-import { formatDateTime, formatRelativeTime, i18n } from "@/lib/i18n";
+import { formatDateTime, i18n } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { type OtaStatus, shortBundleId } from "@/lib/platform/phoneOta";
 
 import { applyPhoneOta, checkPhoneOta, type PhoneOtaView, usePhoneOta } from "./phoneOtaStore";

@@ -43,7 +43,7 @@ import { forgetStreamPlaces } from "@/lib/store/streamPlaces";
 import { AT_END_PX, keyIntent } from "./streamFollow";
 import { ThreadStream } from "./ThreadStream";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 /** Every ResizeObserver the stream made, to report size changes by hand. */
 const observers: { callback: ResizeObserverCallback; targets: Element[] }[] = [];

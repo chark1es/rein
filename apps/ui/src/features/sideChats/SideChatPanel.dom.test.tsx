@@ -48,7 +48,7 @@ import { openThreadOrSideChat, visibleSideChat } from "./navigation";
 import { SideChatPanel } from "./SideChatPanel";
 import { openSideChatAsk, selectedSideChat, selectSideChat, useSideChatAsk } from "./sideChatStore";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread", "dialogs"]);
 
 function summary(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
   return {

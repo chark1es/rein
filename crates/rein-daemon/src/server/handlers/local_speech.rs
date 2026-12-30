@@ -56,6 +56,12 @@ pub(super) async fn handle(
             audit("local_speech.download_cancelled", None);
             view
         }
+        LocalSpeechRequest::RemovePartial { model_id } => {
+            let id = model_id.clone();
+            let view = blocking(move || service.remove_partial(&id)).await?;
+            audit("local_speech.partial_removed", Some(&model_id));
+            view
+        }
         LocalSpeechRequest::Remove { model_id } => {
             let id = model_id.clone();
             let view = blocking(move || service.remove(&id)).await?;

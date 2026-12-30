@@ -444,6 +444,14 @@ home_widgets?: boolean,
  */
 local_speech?: boolean, 
 /**
+ * Whether local speech reports saved downloads and supports removing them.
+ */
+local_speech_partials?: boolean, 
+/**
+ * Whether removal preserves local dictation and TranscribeAudio honors local_only.
+ */
+local_speech_guard?: boolean, 
+/**
  * Whether the daemon answers `ProjectFolders` and reads the object
  * form of `CreateThread.worktree` (ADR-278). An older daemon omits
  * it (`false`); a client then offers the project's own folder only.
@@ -590,6 +598,10 @@ mcp_edits?: boolean,
  * client reads a thread from its start.
  */
 thread_tail?: boolean, 
+/**
+ * The client can request folder badges and Git invalidations separately.
+ */
+workspace_updates?: boolean, 
 /**
  * A thread action, a Stop or an approval answer may be sent again
  * after a dropped connection (ADR-210): the daemon runs a request

@@ -818,6 +818,20 @@ date, link) for the Commits tab; forges that answer newest first are reversed.
 
 ## Pull request actions
 
+When GitHub cannot return all the reviews, the title, diff and checks can
+still be read. The list row or the pull request's summary carries
+`reviews_incomplete: true`. A known request for changes can still be shown.
+The verdict stays unknown until the reviews can be read in full. A watch
+keeps its last complete read and tries again. Merging, enabling auto-merge
+and joining the merge queue require a complete review read.
+
+The app shows such a verdict as **Review unknown** in the list, never as
+approved or as nothing, and says so beside the reviewers. The **Approved**
+filter leaves the row out; **No review shown** lists it. Merge, merge when
+ready, the merge queue and a stack's merge are off with the reason, and
+**Retry** reads the pull request again. Everything else, such as closing,
+approving or restacking, goes on (`merge` and `mergeFromHeader` in `mayAct`).
+
 `ForgeGetPrLifecycle` answers what the account can do to one pull request now,
 and `ForgeApplyPrLifecycle` does it. Neither says anything about a forge in general: the
 answer depends on the account, the repository's settings and the pull request's
@@ -1057,6 +1071,11 @@ what [pull request actions](#pull-request-actions) need.
 
 ## Choosing the account
 
+Repository information belongs to the account that read it. Removing the
+account discards its cached repositories and checks watches. An answer still
+on the way cannot bring them back. Linear and Jira reads also check that
+the account and the project's choice still match when the answer is sent.
+
 When several accounts on one computer serve the repository, such as a personal and a work login on
 github.com, the list's header has an **Account for owner/repo** menu. As on the Issues page, the first
 match is used until you pick another. The pull request and its comment box then say whose account it
@@ -1269,11 +1288,12 @@ last three rows for the commit in the header.
 
 | Action | Comes back when these were read |
 |---|---|
-| Merge, close, reopen, mark ready, approve, request changes | pull request, what the account may do, and the files if any are on screen |
-| The header's menu, stack merge and restack | pull request, their own list, and the files if any are on screen |
+| Close, reopen, mark ready, approve, request changes | pull request, what the account may do, and the files if any are on screen |
+| Merge | the same, and every review |
+| The header's menu, stack merge and restack | pull request, their own list, and the files if any are on screen; what merges also needs every review |
 | Submit a review with line comments | pull request, review tools, and the files if any are on screen |
 | Comment on a line, mark as viewed | pull request and files |
-| Work on this PR | as for a merge, and the folder it starts in |
+| Work on this PR | as for closing it, and the folder it starts in |
 | Resolve a conversation | pull request, conversation, and what the account may do |
 | Re-run failed checks | pull request and checks |
 | Reply, comment | pull request and conversation |

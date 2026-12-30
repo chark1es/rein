@@ -823,7 +823,11 @@ workspace: string,
 /**
  * Workspace-relative directory path.
  */
-path: string, } | { "type": "fs_read", 
+path: string, 
+/**
+ * Request later badges for this listing with hello.workspace_updates.
+ */
+listing_id?: string, } | { "type": "fs_read", 
 /**
  * Host that owns the filesystem.
  */
@@ -2401,7 +2405,11 @@ thread_id: ThreadId, } | { "type": "git_status",
 /**
  * Thread whose workspace is read.
  */
-thread_id: ThreadId, } | { "type": "git_commit", 
+thread_id: ThreadId, 
+/**
+ * Receive invalidations with hello.workspace_updates.
+ */
+updates?: boolean, } | { "type": "git_commit", 
 /**
  * Thread whose workspace is committed.
  */
@@ -2839,6 +2847,10 @@ model: string,
  * Explicit text generator in place of the coding agent.
  */
 generator_id: TextGeneratorId | null, } | { "type": "transcribe_audio", 
+/**
+ * Never forward this recording to a generator, even after a settings change.
+ */
+local_only?: boolean, 
 /**
  * Content address of the uploaded recording.
  */

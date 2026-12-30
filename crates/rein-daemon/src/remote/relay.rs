@@ -2211,10 +2211,14 @@ fn apply_device_event(service: &SecureService, registry: &DeviceRegistry, event:
         RelayServerEvent::Snapshot { devices, .. } => {
             apply_snapshot(service, registry, &devices);
         }
-        RelayServerEvent::DevicePaired { device, .. } => {
+        RelayServerEvent::DevicePaired { device, .. } if device.revoked_at.is_none() => {
             register_device(service, registry, &device);
         }
-        RelayServerEvent::DeviceRevoked { device_id, .. } => {
+        RelayServerEvent::DeviceRevoked { device_id, .. }
+        | RelayServerEvent::DevicePaired {
+            device: ConnectDevice { id: device_id, .. },
+            ..
+        } => {
             let before = registry.grants_before(registry.key_for_device(&device_id));
             let (key, persisted) = registry.remove(&device_id);
             if key.is_some() {
@@ -2329,6 +2333,9 @@ fn relay_hello() -> rein_protocol::RelayHello {
 
 /// Parses a connect device into a registry entry, skipping malformed keys.
 fn connect_entry(device: &ConnectDevice) -> Option<ConnectEntry> {
+    if device.revoked_at.is_some() {
+        return None;
+    }
     let encoded = device.noise_static_public_key.as_deref()?;
     let Some(key) = decode_key(encoded) else {
         tracing::warn!(device = %device.id, "paired device has a malformed Noise key");
@@ -2364,7 +2371,13 @@ fn register_device(service: &SecureService, registry: &DeviceRegistry, device: &
     let Some(entry) = connect_entry(device) else {
         return;
     };
-    let before = registry.grants_before([entry.key]);
+    let before = registry.grants_before(
+        std::iter::once(entry.key).chain(
+            registry
+                .key_for_device(&entry.device_id)
+                .filter(|key| *key != entry.key),
+        ),
+    );
     let written = if entry.account_trusted {
         registry.insert_account(
             entry.device_id.clone(),
@@ -3322,6 +3335,56 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_snapshot_revokes_live_keys_and_never_allows_their_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let registry = DeviceRegistry::open(&path);
+        let service = SecureService::new(rein_transport::server::SecureOptions::new(
+            rein_transport::keys::DeviceIdentity::generate().unwrap(),
+        ));
+        apply_snapshot(
+            &service,
+            &registry,
+            &[trusted("phone", 1), trusted("tablet", 2)],
+        );
+        assert!(service.is_allowed(&[1; KEY_LEN]));
+        assert!(service.is_allowed(&[2; KEY_LEN]));
+        let mut revoked = trusted("tablet", 2);
+        revoked.revoked_at = Some(chrono::Utc::now());
+        let snapshot = [
+            device("phone", 3, PairScope::ALL.to_vec()),
+            revoked,
+            trusted("new", 4),
+        ];
+        registry.fail_persist_once();
+        apply_snapshot(&service, &registry, &snapshot);
+        for n in 1..=4 {
+            assert!(!service.is_allowed(&[n; KEY_LEN]));
+            assert!(registry.authorization(&[n; KEY_LEN]).is_none());
+        }
+        assert!(path.with_file_name("devices.revoked").exists());
+        apply_snapshot(&service, &registry, &snapshot);
+        assert!(service.is_allowed(&[4; KEY_LEN]));
+        assert!(!service.is_allowed(&[2; KEY_LEN]));
+        assert!(!service.is_allowed(&[3; KEY_LEN]));
+        assert!(registry.is_pending(&[3; KEY_LEN]));
+        assert_eq!(registry.pending_confirmations().len(), 1);
+
+        let mut revoked = trusted("new", 4);
+        revoked.revoked_at = Some(chrono::Utc::now());
+        apply_device_event(
+            &service,
+            &registry,
+            RelayServerEvent::DevicePaired {
+                machine_id: "machine".into(),
+                device: revoked,
+            },
+        );
+        assert!(!service.is_allowed(&[4; KEY_LEN]));
+        assert!(service.is_revoked(&[4; KEY_LEN]));
+    }
+
+    #[test]
     fn a_device_of_this_account_is_admitted_at_once_and_leaves_with_its_link() {
         let service = SecureService::new(rein_transport::server::SecureOptions::new(
             rein_transport::keys::DeviceIdentity::generate().unwrap(),
@@ -3386,12 +3449,23 @@ mod tests {
         apply_snapshot(&service, &registry, &[trusted("phone", 7)]);
         for key in [8u8, 9, 10, 11] {
             assert!(!service.is_allowed(&[key; KEY_LEN]), "key {key}");
+            assert!(!service.is_revoked(&[key; KEY_LEN]), "key {key}");
             assert!(
                 registry.authorization(&[key; KEY_LEN]).is_none(),
                 "key {key}"
             );
         }
         assert!(service.is_allowed(&[7u8; KEY_LEN]));
+        apply_device_event(
+            &service,
+            &registry,
+            RelayServerEvent::DeviceRevoked {
+                machine_id: "machine".into(),
+                device_id: "phone".into(),
+            },
+        );
+        assert!(!service.is_allowed(&[7; KEY_LEN]));
+        assert!(service.is_revoked(&[7; KEY_LEN]));
     }
 
     #[test]
@@ -3559,7 +3633,7 @@ mod tests {
     }
 
     #[test]
-    fn rejecting_a_pending_device_removes_and_revokes_it() {
+    fn rejecting_a_pending_device_leaves_it_unpaired() {
         let service = SecureService::new(rein_transport::server::SecureOptions::new(
             rein_transport::keys::DeviceIdentity::generate().unwrap(),
         ));
@@ -3570,7 +3644,8 @@ mod tests {
             .0
             .expect("the pending pairing");
         assert!(!confirm);
-        service.revoke(key);
+        super::super::settle_grants(&service, &registry, vec![(key, None)]);
+        assert!(!service.is_revoked(&key));
         assert!(registry.authorization(&[3u8; KEY_LEN]).is_none());
         assert!(!service.is_allowed(&[3u8; KEY_LEN]));
         assert!(registry.pending_confirmations().is_empty());

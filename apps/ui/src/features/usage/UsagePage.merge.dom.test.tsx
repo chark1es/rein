@@ -123,7 +123,7 @@ const prices: UsagePrices = {
 };
 
 beforeAll(async () => {
-  await ensureNamespaces(["usage"]);
+  await ensureNamespaces(["usage", "thread"]);
   installPopupStubs();
 });
 

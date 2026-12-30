@@ -147,7 +147,7 @@ describe("settings sidebar", () => {
   });
 
   it("finds an accented section typed without its accent", async () => {
-    await ensureNamespaces(["sidebar"]);
+    await ensureNamespaces(["sidebar", "library"]);
     store.setState({
       ...getState(),
       ui: {

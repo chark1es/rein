@@ -12,7 +12,7 @@ import { Composer } from "./Composer";
 import { ThreadPane } from "./ThreadPane";
 import { ThreadStream } from "./ThreadStream";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 /** Renders of the composer, its pickers, the stream's turns and its message bodies. */
 const counts = vi.hoisted(() => ({ composer: 0, controls: 0, turns: 0, bodies: 0 }));

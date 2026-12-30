@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { NativeSubagentTranscript, NativeTranscriptEntry, SubagentView } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const harness = vi.hoisted(() => ({
   listeners: [] as Array<(payload: { event: unknown }) => void>,
@@ -26,6 +27,8 @@ import {
   loadSubagents,
   subagentStore,
 } from "./subagentStore";
+
+await ensureNamespaces(["thread"]);
 
 function view(overrides: Partial<SubagentView> = {}): SubagentView {
   return {

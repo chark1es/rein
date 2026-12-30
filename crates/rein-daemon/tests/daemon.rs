@@ -417,6 +417,8 @@ impl Client {
                 | ServerFrame::HarnessModelsEvent { .. }
                 | ServerFrame::HostUpdateEvent { .. }
                 | ServerFrame::HostUpdateAvailable { .. }
+                | ServerFrame::FolderBadges { .. }
+                | ServerFrame::GitStatusChanged { .. }
                 | ServerFrame::HostLoadChanged { .. }
                 | ServerFrame::MachineAppearance { .. }
                 | ServerFrame::HomeWidgetsChanged { .. }
@@ -7432,6 +7434,7 @@ async fn git_actions_answer_on_the_wire_and_never_block_the_socket() {
 
     let status = client
         .request(ClientRequest::GitStatus {
+            updates: false,
             thread_id: summary.thread_id.clone(),
         })
         .await
@@ -7534,6 +7537,7 @@ async fn a_wedged_worktree_listing_never_holds_the_thread_list() {
     let listing = client.send(ClientRequest::ListWorktrees).await;
     let status = client
         .send(ClientRequest::GitStatus {
+            updates: false,
             thread_id: summary.thread_id.clone(),
         })
         .await;
@@ -7635,6 +7639,7 @@ async fn a_wedged_git_status_never_holds_the_file_tree() {
     .await;
     client.wait_for_turn_completed().await;
     let list = || ClientRequest::FsList {
+        listing_id: None,
         host: host.clone(),
         workspace: repo.path().to_string_lossy().into_owned(),
         path: String::new(),
@@ -8014,6 +8019,7 @@ async fn a_pinned_git_chain_refuses_every_write_once_the_workspace_moves() {
     // What the button decides from.
     let status = match client
         .request(ClientRequest::GitStatus {
+            updates: false,
             thread_id: summary.thread_id.clone(),
         })
         .await
@@ -8031,6 +8037,7 @@ async fn a_pinned_git_chain_refuses_every_write_once_the_workspace_moves() {
         "the repository the push goes to"
     );
     let pinned = rein_protocol::GitTarget {
+        head_commit: None,
         branch: "feature".into(),
         push_remote: Some(target.remote.clone()),
         push_url: Some(target.url.clone()),

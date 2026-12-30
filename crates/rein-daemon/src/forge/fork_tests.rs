@@ -164,6 +164,7 @@ impl Fork {
     fn pin(&self, base: &ForgeRepoRef) -> GitTarget {
         let target = self.status().push_target.expect("a push target");
         GitTarget {
+            head_commit: None,
             branch: target.branch.clone(),
             push_remote: Some(target.remote.clone()),
             push_url: Some(target.url.clone()),
@@ -270,17 +271,49 @@ async fn open_into_parent(repo: &Fork, head: &str, fork_default: &str) {
     let service = ForgeService::open(data.path()).expect("forge service");
     service.shutdown();
 
+    let generation = rein_protocol::ForgeAccount {
+        account_id: "one".into(),
+        base_url: "https://github.com".into(),
+        forge: ForgeKind::GitHub,
+        username: None,
+        display_name: None,
+        scopes: vec![],
+        source: rein_protocol::ForgeCredentialSource::Pat,
+        created_at: chrono::Utc::now(),
+    };
+    let other = rein_protocol::ForgeAccount {
+        account_id: "two".into(),
+        ..generation.clone()
+    };
+    service
+        .accounts
+        .write()
+        .unwrap()
+        .extend([generation.clone(), other.clone()]);
+    service.clients.write().unwrap().insert(
+        "one".into(),
+        std::sync::Arc::new(rein_forge::GitHubClient::new(&server.uri(), "", 120).unwrap()),
+    );
     // The button's forge lookup, then the open's own confirmation: one GET.
     let info = service
-        .repo_info_with(&client, &github("alice", "fork"))
+        .repo_info(Some("one"), &github("alice", "fork"))
         .await
         .expect("repo info");
     assert_eq!(info, fork_info(fork_default, "main"));
     let again = service
-        .repo_info_with(&client, &github("alice", "fork"))
+        .repo_info(Some("one"), &github("alice", "fork"))
         .await
         .expect("cached");
     assert_eq!(again, info);
+    let fork = github("alice", "fork");
+    assert!(service.cached_repo_info(&other, &fork).unwrap().is_none());
+    service.remove_account("one").unwrap();
+    assert!(
+        service
+            .store_repo_info(&generation, &fork, info.clone())
+            .is_err()
+    );
+    assert!(service.repo_infos.lock().unwrap().is_empty());
 
     let pin = repo.pin(&github("acme", "parent"));
     let plan = repo.decide(&pin, Some(&info)).expect("plan");
@@ -293,11 +326,13 @@ async fn open_into_parent(repo: &Fork, head: &str, fork_default: &str) {
             plan.repo.clone(),
             &plan.push_remote,
             plan.head_repo.as_ref(),
+            Some(&pin),
             "Grow the widget",
             "Grows the widget.",
             "main",
             false,
             &client,
+            None,
             crate::git_actions::Deadline::after(crate::git_actions::OPEN_PR_BUDGET),
         )
         .await
@@ -710,6 +745,7 @@ async fn split_fetch_and_push_urls_mark_the_remote_counts_unknown() {
 /// Opens the request on `alice/fork` itself, as #170 did: the plain branch
 /// name as the head, no head repository.
 async fn open_in_fork(repo: &Fork, plan: &PinnedOpen, head: &str) {
+    let pin = repo.pin(&plan.repo);
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/v3/repos/alice/fork/pulls"))
@@ -751,11 +787,13 @@ async fn open_in_fork(repo: &Fork, plan: &PinnedOpen, head: &str) {
             plan.repo.clone(),
             &plan.push_remote,
             plan.head_repo.as_ref(),
+            Some(&pin),
             "Grow the widget",
             "Grows the widget.",
             "main",
             false,
             &client,
+            None,
             crate::git_actions::Deadline::after(crate::git_actions::OPEN_PR_BUDGET),
         )
         .await

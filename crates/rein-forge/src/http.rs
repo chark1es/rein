@@ -801,6 +801,10 @@ impl ForgeHttp {
         self.sanitize(trimmed)
     }
 
+    pub(crate) fn write_generation(&self) -> Option<Instant> {
+        *self.last_write.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn cached(&self, key: &str) -> Option<CachedResponse> {
         let cache = self.cache.lock().ok()?;
         let cached = cache.get(key)?;

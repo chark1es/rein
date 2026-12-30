@@ -22,7 +22,7 @@ vi.mock("@/lib/store/appStore", () => ({
 import { setMemoryRequesterForTests } from "@/features/memory/store";
 import { TryPrompt } from "./TryPrompt";
 
-await ensureNamespaces(["instructions", "memory"]);
+await ensureNamespaces(["instructions", "memory", "thread"]);
 
 const reinClient = client as unknown as ReinClient;
 let actions: MemoryTextAction[];

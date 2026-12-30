@@ -55,7 +55,8 @@
   "reviewChip": {
     "changes_requested": "要求修改",
     "approved": "已批准",
-    "commented": "有评审意见"
+    "commented": "有评审意见",
+    "unknown": "评审结果未知"
   },
   "mergeable": {
     "mergeable": "无冲突",
@@ -642,5 +643,9 @@
     "unread": "无法读取它所针对的内容。",
     "unclaimed": "在 rein 开始记录由哪个账户编写之前，此设备上已在这里开始了一次评审。",
     "claim": "它属于此账户"
+  },
+  "reviewsPartial": {
+    "held": "部分评审无法读取，因此 rein 无法判断批准是否仍然有效。读取完成之前无法合并。",
+    "unknown": "部分评审无法读取。评审结果未知。"
   }
 }

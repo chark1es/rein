@@ -1,3 +1,5 @@
+import "@/styles/connect.css";
+import "@/styles/viewParts.css";
 import "@/styles/ssh.css";
 
 import {

@@ -9,7 +9,7 @@ import { installPopupStubs, stubPhoneLayout } from "@/test/popups";
 import { measuredOrViewport } from "./streamRect";
 import { ThreadStream } from "./ThreadStream";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 function turn(index: number): StreamTurn {
   return {

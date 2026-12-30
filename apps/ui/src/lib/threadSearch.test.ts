@@ -2,18 +2,16 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { threadSummary as thread } from "@/test/threadSummary";
 import { matchesQuery } from "./inbox";
+import { parseSearchQuery, threadMatches, threadSearchFields } from "./threadSearch";
 import {
   clearSearchHistory,
   findTextForHit,
-  parseSearchQuery,
   readSearchHistory,
   rememberQuery,
   rememberSearch,
   resetSearchHistoryCache,
   searchThreads,
-  threadMatches,
-  threadSearchFields,
-} from "./threadSearch";
+} from "./threadSearchHits";
 
 describe("parseSearchQuery", () => {
   it("splits words and quoted phrases, folding case", () => {

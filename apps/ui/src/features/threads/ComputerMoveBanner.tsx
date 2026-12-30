@@ -1,7 +1,7 @@
 import { MonitorIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { HeldButton } from "@/components/ui/tooltip";
+import { HeldButton } from "@/components/ui/tips";
 import type { ComputerMove } from "@/gen";
 import { openThread, sliceFor, threadTarget, useApp } from "@/lib/store/appStore";
 import { scopedThreadId } from "@/lib/store/machines";

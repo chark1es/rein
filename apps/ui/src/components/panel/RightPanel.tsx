@@ -1,3 +1,6 @@
+import "@/styles/panels.css";
+import "@/styles/viewParts.css";
+
 import {
   BotIcon,
   EyeIcon,
@@ -117,7 +120,7 @@ export function RightPanel({
   /** Filling the window in place of the conversation (Cmd+Alt+E). */
   maximized?: boolean;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const tab = useApp((state) => state.ui.layout.panelTab);
   const panel = useRef<HTMLElement>(null);
   usePanelFocusReturn(panel);
@@ -142,7 +145,7 @@ export function RightPanel({
   const crowded = sideChatTab || deviceTab;
 
   return (
-    <aside ref={panel} className="q-rp" aria-label={t("panel.label")}>
+    <aside ref={panel} className="q-rp" aria-label={t("threadShell:panel.label")}>
       {/* Windows only: the empty top strip the window controls sit over (ADR-131). */}
       <div className="q-rp-strip" aria-hidden="true" />
       <Tabs
@@ -174,7 +177,7 @@ export function RightPanel({
             <PanelTabItem
               value="preview"
               icon={EyeIcon}
-              label={t("panel.preview")}
+              label={t("threadShell:panel.preview")}
               hint={previewPath ?? t("panel.previewHint")}
               crowded={crowded}
             />
@@ -182,7 +185,7 @@ export function RightPanel({
             <PanelTabItem
               value="browser"
               icon={GlobeIcon}
-              label={t("panel.browser")}
+              label={t("threadShell:panel.browser")}
               crowded={crowded}
             />
             <PanelTabItem

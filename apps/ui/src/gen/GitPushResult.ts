@@ -22,6 +22,10 @@ branch: string,
  */
 upstream: string, 
 /**
+ * The push landed but its status could not be refreshed.
+ */
+status_unavailable?: boolean, 
+/**
  * Fresh status after the push.
  */
 status: GitThreadStatus, };

@@ -5,12 +5,15 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { ApprovalCard } from "@/components/thread/ApprovalCard";
 import type { NativeSubagent, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { createThreadLog, type ThreadLog } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
 
 import { SubagentsPanel } from "./SubagentsPanel";
 import { subagentStore } from "./subagentStore";
+
+await ensureNamespaces(["thread"]);
 
 const initial = getState();
 const initialSubagents = subagentStore.getState();

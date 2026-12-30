@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { GitThreadStatus } from "@/gen";
 import "@/lib/i18n";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const daemon = vi.hoisted(() => ({
   request: vi.fn(),
@@ -44,6 +45,8 @@ import { noteWorktreeStatus } from "./missingWorktree";
 import { RunSetupDialog } from "./RunSetup";
 import { RunSetupItem } from "./RunSetupItem";
 import { useSetupAsked } from "./worktreeSetup";
+
+await ensureNamespaces(["thread"]);
 
 const status = (setup_held?: boolean) => ({ setup_held }) as unknown as GitThreadStatus;
 

@@ -148,7 +148,9 @@ async function readBlob(
 }
 
 function aborted(): Error {
-  return Object.assign(new Error(i18n.t("thread:attachments.cancelled")), { name: "AbortError" });
+  return Object.assign(new Error(i18n.t("threadShell:attachments.cancelled")), {
+    name: "AbortError",
+  });
 }
 
 /**

@@ -36,7 +36,7 @@ import { failedRecordingScope, keepFailedRecording } from "@/features/voice/dict
 import { readBootConfig } from "@/lib/client/config";
 import { machineSessionKeys, remoteSessionKey } from "@/lib/client/secure";
 import { peekSecret, rememberSecret } from "@/lib/platform/secrets";
-import { readSearchHistory, rememberSearch } from "@/lib/threadSearch";
+import { readSearchHistory, rememberSearch } from "@/lib/searchHistory";
 import { type ActiveRemote, readActiveRemote, writeActiveRemote } from "./active";
 import { deleteAccount, getRemoteState, onAccountTeardown, signOut } from "./remoteStore";
 import { savedMachineIds, saveMachines } from "./savedMachines";

@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 
 import type { ClientRequest, FsDiff, FsTurnFile, ResponseBody, ThreadSummary } from "@/gen";
 import { ReinRequestError } from "@/lib/client/errors";
+import { ensureNamespaces } from "@/lib/i18n";
 
 import {
   againstFor,
@@ -14,6 +15,8 @@ import {
   revertFiles,
   totalLines,
 } from "./store";
+
+await ensureNamespaces(["thread"]);
 
 const thread = {
   thread_id: "thr_1",

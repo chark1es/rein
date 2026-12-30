@@ -8,7 +8,11 @@ export type LocalSpeechRequest = { "type": "status" } | { "type": "download",
 /**
  * The model to download.
  */
-model_id: string, } | { "type": "cancel_download" } | { "type": "remove", 
+model_id: string, } | { "type": "cancel_download" } | { "type": "remove_partial", 
+/**
+ * The unfinished download to delete.
+ */
+model_id: string, } | { "type": "remove", 
 /**
  * The model to delete.
  */

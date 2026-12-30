@@ -27,7 +27,7 @@ import { setWorkingSection } from "@/features/threads/settings";
 import { partitionThreads } from "@/lib/inbox";
 import { ThreadSections } from "./ThreadSections";
 
-await ensureNamespaces(["composer"]);
+await ensureNamespaces(["composer", "thread"]);
 
 const ROW = 30;
 

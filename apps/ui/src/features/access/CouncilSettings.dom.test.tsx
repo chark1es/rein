@@ -31,7 +31,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 }));
 
 const { ensureNamespaces } = await import("@/lib/i18n");
-await ensureNamespaces(["settings", "common"]);
+await ensureNamespaces(["settings", "common", "thread"]);
 const { installPopupStubs } = await import("@/test/popups");
 const { resetScopedResourcesForTests } = await import("@/features/settingsScope/resource");
 const { resetComputerStoresForTests } = await import("@/features/settingsScope/ScopedPage");

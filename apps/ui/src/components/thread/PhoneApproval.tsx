@@ -1,3 +1,6 @@
+import "@/styles/conversation.css";
+import "@/styles/viewParts.css";
+
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
@@ -47,7 +50,7 @@ export function PhoneApprovalSheet({
   approval: ApprovalItem;
   onClose: () => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   // The asker's harness, computer and folder, not the parent's.
   const place = useApprovalPlaceText(thread, approval, thread.thread_id);
   const harness = place.harness;

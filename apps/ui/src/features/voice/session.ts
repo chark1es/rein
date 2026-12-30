@@ -1,5 +1,5 @@
 import type { ProtoError } from "@/gen";
-import { clientSource, toProtoError } from "@/lib/client/errors";
+import { clientProto, clientSource, toProtoError } from "@/lib/client/errors";
 import { getClient } from "@/lib/store/appStore";
 
 import { AttachmentUploader, describeUploadFailure } from "../attachments/upload";
@@ -293,6 +293,15 @@ function discardOnHost(blob: string): void {
     .catch(() => undefined);
 }
 
+// A failed recording is retried with the same Blob. Neither switching
+// computers nor changing settings can release its local-only restriction.
+const localRecordings = new WeakSet<Blob>();
+
+function localOnly(): boolean {
+  const view = getLocalSpeech().view;
+  return Boolean(view?.selected || view?.choice_required);
+}
+
 /** Uploads `recording` and asks the host to transcribe it. */
 async function transcribeOnHost(
   recording: Blob,
@@ -310,8 +319,16 @@ async function transcribeOnHost(
     out.fail({ kind: "tooLarge" });
     return;
   }
+  const client = getClient();
+  if (localOnly()) localRecordings.add(recording);
+  const local = localRecordings.has(recording);
   let audio = recording;
-  if (getLocalSpeech().view?.selected) {
+  if (local) {
+    if (!client.keepsSpeechLocal) {
+      const { message, hint } = clientProto("unsupported", "localSpeechGuardUnsupported");
+      out.fail({ kind: "host", message, hint, recording: null });
+      return;
+    }
     // The host's own speech model reads only WAV.
     try {
       audio = await toSpeechWav(recording);
@@ -329,7 +346,6 @@ async function transcribeOnHost(
   const type = audio.type || "audio/webm";
   const extension = ["wav", "mp4", "ogg"].find((candidate) => type.includes(candidate)) ?? "webm";
   const file = new File([audio], `dictation.${extension}`, { type });
-  const client = getClient();
   const uploader = new AttachmentUploader(client, file);
   onUploader(uploader);
   try {
@@ -357,7 +373,12 @@ async function transcribeOnHost(
       return;
     }
     const response = await client.request(
-      { type: "transcribe_audio", blob: blob.id, ...(path ? { path } : {}) },
+      {
+        type: "transcribe_audio",
+        blob: blob.id,
+        ...(path ? { path } : {}),
+        ...(local ? { local_only: true } : {}),
+      },
       { timeoutMs: HOST_TRANSCRIBE_TIMEOUT_MS },
     );
     out.text(response.type === "transcription" ? response.text : "");
@@ -407,6 +428,7 @@ export const FINAL_DATA_MS = 2_000;
 
 function startHostSession(callbacks: DictationCallbacks, path: string | null): DictationSession {
   const out = guard(callbacks);
+  const local = localOnly();
   let stream: MediaStream | null = null;
   let recorder: MediaRecorder | null = null;
   let uploader: AttachmentUploader | null = null;
@@ -461,8 +483,11 @@ function startHostSession(callbacks: DictationCallbacks, path: string | null): D
     stop();
   };
 
-  const recording = () =>
-    new Blob(chunks, { type: recorder?.mimeType || mimeType || "audio/webm" });
+  const recording = () => {
+    const blob = new Blob(chunks, { type: recorder?.mimeType || mimeType || "audio/webm" });
+    if (local || localOnly()) localRecordings.add(blob);
+    return blob;
+  };
 
   // The recorder failed, or stopped without being asked (the microphone was
   // unplugged, the OS took it): a part-recording is never sent as if the
@@ -544,10 +569,7 @@ function startHostSession(callbacks: DictationCallbacks, path: string | null): D
       return;
     }
     out.phase("listening");
-    timer = setTimeout(
-      () => cut("limit"),
-      getLocalSpeech().view?.selected ? MAX_LOCAL_RECORDING_MS : MAX_RECORDING_MS,
-    );
+    timer = setTimeout(() => cut("limit"), local ? MAX_LOCAL_RECORDING_MS : MAX_RECORDING_MS);
     heard = stream.getTracks().some((track) => !track.muted);
     for (const track of stream.getTracks()) {
       track.onmute = () => {

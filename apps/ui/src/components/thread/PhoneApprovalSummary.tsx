@@ -86,7 +86,7 @@ export function PhoneApprovalSummary({
   unclear?: boolean;
   onReview: () => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const place = useApprovalPlaceText(thread, approval, thread.thread_id);
   const harness = place.harness;
   const asker = useApprovalAskerLine(thread.thread_id, approval);

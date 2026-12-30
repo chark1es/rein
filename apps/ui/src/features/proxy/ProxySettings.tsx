@@ -47,7 +47,8 @@ import type {
   ThreadSummary,
 } from "@/gen";
 import { HARNESS_LABELS } from "@/lib/entities";
-import { formatList, formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
+import { formatList, formatNumber, i18n } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { sliceFor, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import {

@@ -114,11 +114,13 @@ impl ForgeService {
         number: u32,
         merge: &MergeRequest,
     ) -> Result<MergeOutcome, ForgeServiceError> {
+        let generation = self.account_for(account_id, repo)?;
         let (account, outcome) = self
-            .with_client(account_id, repo, |client| async move {
+            .with_client(Some(&generation.account_id), repo, |client| async move {
                 client.merge_pr(repo, number, merge).await
             })
             .await?;
+        let _current = self.current_account(&generation)?;
         self.note_pr_state(&account, repo, number, ForgePrState::Merged);
         self.audit.record(
             "pr.merged",
@@ -176,6 +178,7 @@ impl ForgeService {
         number: u32,
         expected: &str,
     ) -> Result<ForgeChecks, ForgeServiceError> {
+        let generation = self.account_for(account_id, repo)?;
         let (account, requested) = self
             .with_client(account_id, repo, |client| async move {
                 client.rerun_failed_checks_at(repo, number, expected).await
@@ -193,6 +196,7 @@ impl ForgeService {
                 client.list_checks(repo, number).await
             })
             .await?;
+        let _current = self.current_account(&generation)?;
         self.remember_checks(&account, repo, number, &checks);
         if !checks.head_sha.eq_ignore_ascii_case(expected.trim()) {
             // These checks are another commit's. Returning them would say
@@ -226,11 +230,16 @@ impl ForgeService {
     ) -> Result<ForgePullRequest, ForgeServiceError> {
         let meta = crate::git_actions::thread_info(manager, thread_id).await?;
         let push = self.branch_push(PathBuf::from(meta.workspace_path)).await?;
-        let default_branch = match self.repo_info(None, &push.repo).await {
+        let generation = self.account_for(None, &push.repo)?;
+        let default_branch = match self
+            .repo_info(Some(&generation.account_id), &push.repo)
+            .await
+        {
             Ok(info) => info.default_branch.or(push.default_branch),
             Err(error) if push.default_branch.is_none() => return Err(error),
             Err(_) => push.default_branch,
         };
+        drop(self.current_account(&generation)?);
         let base = pr_base(&push.branch, base, default_branch.as_deref())?;
         self.open_pr(
             manager,
@@ -247,6 +256,13 @@ impl ForgeService {
     }
 
     async fn branch_push(&self, workspace: PathBuf) -> Result<BranchPush, ForgeServiceError> {
+        // Pin before looking up the default branch on the forge. A commit
+        // made during that request did not belong to the agent's open.
+        let head = crate::git_actions::head_commit(&workspace)
+            .await
+            .ok_or_else(|| {
+                ForgeError::Conflict("The branch has no readable commit to push.".into())
+            })?;
         let hosts = self.hosts();
         tokio::task::spawn_blocking(move || -> Result<BranchPush, ForgeError> {
             let branch = crate::fs::git::branch(&workspace).ok_or_else(|| {
@@ -265,6 +281,7 @@ impl ForgeService {
             })?;
             Ok(BranchPush {
                 expect: GitTarget {
+                    head_commit: Some(head),
                     branch: branch.clone(),
                     push_remote: Some(target.remote),
                     push_url: Some(target.url),
@@ -372,6 +389,43 @@ mod tests {
         (data, service, server, repo)
     }
 
+    #[tokio::test]
+    async fn an_agent_pr_pins_the_commit_before_looking_up_the_default_branch() {
+        let (_data, service, _server, _repo) = service().await;
+        let folder = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(folder.path())
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        git(&["init", "-q", "-b", "feature"]);
+        git(&["commit", "--allow-empty", "-qm", "first"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/acme/widget.git",
+        ]);
+        let push = service.branch_push(folder.path().to_owned()).await.unwrap();
+        assert_eq!(
+            push.expect.head_commit,
+            crate::git_actions::head_commit(folder.path()).await
+        );
+        git(&["commit", "--allow-empty", "-qm", "later"]);
+        assert!(crate::git_actions::check_target(folder.path(), &push.expect, "opened").is_err());
+    }
+
     fn audit(data: &tempfile::TempDir) -> Vec<Value> {
         std::fs::read_to_string(data.path().join(super::super::AUDIT_FILE))
             .unwrap_or_default()
@@ -393,6 +447,11 @@ mod tests {
     #[tokio::test]
     async fn a_merge_uses_the_connected_account_and_is_audited_once() {
         let (data, service, server, repo) = service().await;
+        Mock::given(method("GET"))
+            .and(path(format!("{PULL}/reviews")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
         Mock::given(method("PUT"))
             .and(path(format!("{PULL}/merge")))
             .and(body_partial_json(

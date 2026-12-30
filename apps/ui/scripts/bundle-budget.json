@@ -1,7 +1,7 @@
 {
   "$comment": "What index.html loads before the app draws, gzip. Budget is 524 KB gzip (raised from 520 KB for the store's tail-first thread paging, ADR-229, which must sit with the log fold it joins). forbiddenInStartup checks emitted module IDs in .vite/bundle-modules.json over the static startup graph; locale catalogues other than the four startup English files are rejected by bundle-report itself. lazyNamespaceAllowlist names reads of a lazy i18n namespace that sit in a module a lazy screen imports for something else, so they never run on that screen.",
   "startupGzipBytes": 536576,
-  "startupNamespaces": ["common", "shell", "sidebar", "thread"],
+  "startupNamespaces": ["common", "shell", "sidebar", "threadShell"],
   "forbiddenInStartup": [
     {
       "id": "codemirror",
@@ -65,17 +65,37 @@
     {
       "id": "lazy-styles",
       "modules": [
+        "src/styles/connect.css",
+        "src/styles/conversation.css",
         "src/styles/draftAttachments.css",
         "src/styles/imageViewer.css",
+        "src/styles/pages.css",
+        "src/styles/panels.css",
         "src/styles/projectDialogs.css",
         "src/styles/ssh.css",
         "src/styles/subagents.css",
         "src/styles/threadArrangement.css",
         "src/styles/threadDetails.css",
         "src/styles/toolRows.css",
-        "src/styles/usage.css"
+        "src/styles/usage.css",
+        "src/styles/viewParts.css"
       ],
       "reason": "Screen and dialog styles load with their owners, leaving shell and skeleton rules in quiet.css"
+    },
+    {
+      "id": "later-code",
+      "modules": [
+        "src/components/ui/tips.tsx",
+        "src/features/memory/changes.ts",
+        "src/features/wsl/mockWslShell.ts",
+        "src/lib/agentGlyph.ts",
+        "src/lib/i18n/durations.ts",
+        "src/lib/referenceText.ts",
+        "src/lib/snoozeChoices.ts",
+        "src/lib/threadErrorText.ts",
+        "src/lib/threadSearchHits.ts"
+      ],
+      "reason": "Only the thread, the pages and the dialogs call these. They sit beside the startup module they were split from, because a chunk keeps every export its module has"
     },
     {
       "id": "device-push",

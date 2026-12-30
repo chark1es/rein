@@ -47,7 +47,7 @@ vi.mock("@tanstack/react-virtual", async (importOriginal) => ({
 
 import { ThreadStream } from "./ThreadStream";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 afterEach(() => {
   window.getSelection()?.removeAllRanges();

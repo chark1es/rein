@@ -54,13 +54,13 @@ export {
 
 function toggleFailedTitle(enabled: boolean, skill: string | undefined, harness: string): string {
   if (skill) {
-    return i18n.t(enabled ? "shell:skills.enableFailed" : "shell:skills.disableFailed", {
+    return i18n.t(enabled ? "library:skills.enableFailed" : "library:skills.disableFailed", {
       skill,
       harness,
     });
   }
   return i18n.t(
-    enabled ? "shell:skills.enableFailedUnnamed" : "shell:skills.disableFailedUnnamed",
+    enabled ? "library:skills.enableFailedUnnamed" : "library:skills.disableFailedUnnamed",
     {
       harness,
     },
@@ -104,10 +104,10 @@ export async function addSkill(input: {
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:skills.addFailed"),
+      title: i18n.t("library:skills.addFailed"),
       description: joinSentences([
         proto.message,
-        proto.hint ?? i18n.t("shell:skills.checkSkillFile"),
+        proto.hint ?? i18n.t("library:skills.checkSkillFile"),
       ]),
       variant: "error",
     });
@@ -130,8 +130,8 @@ export async function updateSkill(skillId: string, source: SkillSource): Promise
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:skills.updateFailed"),
-      description: joinSentences([proto.message, proto.hint ?? i18n.t("shell:skills.unchanged")]),
+      title: i18n.t("library:skills.updateFailed"),
+      description: joinSentences([proto.message, proto.hint ?? i18n.t("library:skills.unchanged")]),
       variant: "error",
     });
     return false;
@@ -256,8 +256,8 @@ export async function removeSkill(skillId: string): Promise<boolean> {
     if (state.host !== host) return false;
     set({ inventory: before });
     pushToast({
-      title: i18n.t("shell:skills.removeFailed"),
-      description: joinSentences([proto.message, i18n.t("shell:skills.stillRegistered")]),
+      title: i18n.t("library:skills.removeFailed"),
+      description: joinSentences([proto.message, i18n.t("library:skills.stillRegistered")]),
       variant: "error",
     });
     return false;
@@ -325,7 +325,7 @@ export async function setSkillEnabled(
     const skill = before.skills.find((entry) => entry.id === skillId);
     pushToast({
       title: toggleFailedTitle(enabled, skill?.name, HARNESS_LABELS[harness]),
-      description: joinSentences([proto.message, i18n.t("shell:skills.switchBack"), proto.hint]),
+      description: joinSentences([proto.message, i18n.t("library:skills.switchBack"), proto.hint]),
       variant: "error",
     });
     return false;
@@ -374,8 +374,8 @@ export async function setSkillOn(skillId: string, on: boolean): Promise<boolean>
     set({ inventory: before });
     const name = before.skills.find((entry) => entry.id === skillId)?.name ?? skillId;
     pushToast({
-      title: i18n.t(on ? "shell:skills.turnOnFailed" : "shell:skills.turnOffFailed", { name }),
-      description: joinSentences([proto.message, i18n.t("shell:skills.switchBack"), proto.hint]),
+      title: i18n.t(on ? "library:skills.turnOnFailed" : "library:skills.turnOffFailed", { name }),
+      description: joinSentences([proto.message, i18n.t("library:skills.switchBack"), proto.hint]),
       variant: "error",
     });
     return false;
@@ -408,7 +408,7 @@ export async function resolveSkillDuplicate(name: string, keepPath: string): Pro
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:skills.duplicateFailed", { name }),
+      title: i18n.t("library:skills.duplicateFailed", { name }),
       description: joinSentences([proto.message, proto.hint]),
       variant: "error",
     });
@@ -491,10 +491,10 @@ export async function previewSkillImport(
     options.onError?.(proto);
     if (options.quiet) return null;
     pushToast({
-      title: i18n.t("shell:skills.scanFailed"),
+      title: i18n.t("library:skills.scanFailed"),
       description: joinSentences([
         proto.message,
-        proto.hint ?? i18n.t("shell:skills.checkDirectories"),
+        proto.hint ?? i18n.t("library:skills.checkDirectories"),
       ]),
       variant: "error",
     });
@@ -526,8 +526,8 @@ export async function commitSkillImport(
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:skills.importFailed"),
-      description: joinSentences([proto.message, proto.hint ?? i18n.t("shell:skills.rescan")]),
+      title: i18n.t("library:skills.importFailed"),
+      description: joinSentences([proto.message, proto.hint ?? i18n.t("library:skills.rescan")]),
       variant: "error",
     });
     return false;
@@ -548,10 +548,10 @@ export async function previewManagedSkills(): Promise<SkillManagedPreview | null
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:skills.scanFailed"),
+      title: i18n.t("library:skills.scanFailed"),
       description: joinSentences([
         proto.message,
-        proto.hint ?? i18n.t("shell:skills.checkDirectories"),
+        proto.hint ?? i18n.t("library:skills.checkDirectories"),
       ]),
       variant: "error",
     });
@@ -584,17 +584,19 @@ export async function setSkillsManaged(input: {
     set({ inventory: normalise(response.inventory), checkedAt: Date.now() });
     if (!input.enabled && response.inventory.disabled.length > 0) {
       pushToast({
-        title: i18n.t("shell:skills.restoreKept", {
+        title: i18n.t("library:skills.restoreKept", {
           count: response.inventory.disabled.length,
         }),
-        description: i18n.t("shell:skills.restoreKeptBody"),
+        description: i18n.t("library:skills.restoreKeptBody"),
       });
     }
     return true;
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t(input.enabled ? "shell:skills.manageFailed" : "shell:skills.unmanageFailed"),
+      title: i18n.t(
+        input.enabled ? "library:skills.manageFailed" : "library:skills.unmanageFailed",
+      ),
       description: joinSentences([proto.message, proto.hint]),
       variant: "error",
     });
@@ -622,7 +624,7 @@ export async function setManagedSkillsLabs(enabled: boolean): Promise<boolean> {
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t(enabled ? "shell:skills.manageFailed" : "shell:skills.unmanageFailed"),
+      title: i18n.t(enabled ? "library:skills.manageFailed" : "library:skills.unmanageFailed"),
       description: joinSentences([proto.message, proto.hint]),
       variant: "error",
     });
@@ -664,7 +666,7 @@ export async function actOnDisabledSkill(
       return false;
     }
     pushToast({
-      title: i18n.t(`shell:skills.disabledFailed.${action}`, { name }),
+      title: i18n.t(`library:skills.disabledFailed.${action}`, { name }),
       description: joinSentences([proto.message, proto.hint]),
       variant: "error",
     });
@@ -689,8 +691,8 @@ export async function resolveSkillConflict(
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:skills.resolveFailed", { name }),
-      description: joinSentences([proto.message, i18n.t("shell:skills.stillOpen")]),
+      title: i18n.t("library:skills.resolveFailed", { name }),
+      description: joinSentences([proto.message, i18n.t("library:skills.stillOpen")]),
       variant: "error",
     });
     return false;
@@ -722,8 +724,8 @@ export async function diffSkill(
   } catch (error) {
     const proto = toProtoError(error);
     pushToast({
-      title: i18n.t("shell:skills.compareFailed"),
-      description: joinSentences([proto.message, i18n.t("shell:skills.pickVersions")]),
+      title: i18n.t("library:skills.compareFailed"),
+      description: joinSentences([proto.message, i18n.t("library:skills.pickVersions")]),
       variant: "error",
     });
     return null;

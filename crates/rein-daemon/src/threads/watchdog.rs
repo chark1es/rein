@@ -110,6 +110,7 @@ fn touch_of(event: &HarnessEvent) -> Touch {
         // the request the turn waits on.
         HarnessEvent::SteerReceipt { .. }
         | HarnessEvent::CommandsAdvertised { .. }
+        | HarnessEvent::SessionChanged { .. }
         | HarnessEvent::ControlsChanged
         | HarnessEvent::PromptSuggestion { .. }
         | HarnessEvent::InstructionsDelivered { .. }

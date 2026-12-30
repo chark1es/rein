@@ -64,6 +64,7 @@ import type {
   Transport,
   TransportHandlers,
 } from "./types";
+import { deliverWorkspaceUpdate } from "./workspaceUpdates";
 import { WebSocketTransport } from "./ws";
 
 /** Requests only a daemon that reports `hello.account_limits` understands. */
@@ -119,6 +120,17 @@ const PROJECT_CONFIG_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "run_project_action",
   "list_project_action_runs",
 ]);
+
+function needsLocalSpeechGuard(body: ClientRequest): boolean {
+  return (
+    (body.type === "transcribe_audio" && body.local_only === true) ||
+    (body.type === "local_speech" && body.request.type === "remove")
+  );
+}
+
+function removesPartialDownload(body: ClientRequest): boolean {
+  return body.type === "local_speech" && body.request.type === "remove_partial";
+}
 
 /** The project's other folders, and a start that names some (`hello.project_folders`, ADR-278). */
 function needsProjectFolders(body: ClientRequest): boolean {
@@ -1506,6 +1518,14 @@ export class ReinClient {
   private homeWidgetsSupported = false;
   /** Whether the daemon runs speech models itself (`hello.local_speech`). */
   private localSpeechSupported = false;
+  private localSpeechPartials = false;
+  private localSpeechGuard = false;
+
+  /** Check before uploading, and again at request time after a reconnect. */
+  get keepsSpeechLocal(): boolean {
+    return this.localSpeechGuard;
+  }
+
   private readonly homeWidgetsListeners = new Set<(view: HomeWidgetsView) => void>();
   /** Whether the daemon lets its agents use this app's browser (`hello.browser_agent`, ADR-148). */
   private browserAgentSupported = false;
@@ -1550,6 +1570,7 @@ export class ReinClient {
   private mcpEditsSupported = false;
   /** Whether the daemon reads a thread's newest turns first (`hello.thread_tail`, ADR-229). */
   private threadTailSupported = false;
+  workspaceUpdatesSupported = false;
   /**
    * Whether a Stop naming its turn and an approval answer may be resent after
    * a drop (`hello.idempotent_actions`, ADR-210).
@@ -2309,8 +2330,14 @@ export class ReinClient {
     if (body.type === "app_appearance" && !this.appAppearanceSupported) {
       throw new ReinRequestError(clientProto("unsupported", "appAppearanceUnsupported"));
     }
-    if (body.type === "local_speech" && !this.localSpeechSupported) {
+    if (
+      (body.type === "local_speech" && !this.localSpeechSupported) ||
+      (removesPartialDownload(body) && !this.localSpeechPartials)
+    ) {
       throw new ReinRequestError(clientProto("unsupported", "localSpeechUnsupported"));
+    }
+    if (needsLocalSpeechGuard(body) && !this.localSpeechGuard) {
+      throw new ReinRequestError(clientProto("unsupported", "localSpeechGuardUnsupported"));
     }
     if (body.type === "server_browser" && !this.serverBrowserSupported) {
       throw new ReinRequestError(clientProto("unsupported", "serverBrowserUnsupported"));
@@ -2528,6 +2555,9 @@ export class ReinClient {
 
     const id = ++this.frameId;
     const frame: ClientFrame = { id, body };
+    if (frame.body.type === "git_status" && this.workspaceUpdatesSupported) {
+      frame.body = { ...frame.body, updates: true };
+    }
     if (body.type === "subscribe") {
       // Remember the request so a late answer (after the request's own
       // timeout) can still close the replay at the boundary it names.
@@ -2821,6 +2851,8 @@ export class ReinClient {
       this.localServersSupported = hello.local_servers ?? false;
       this.homeWidgetsSupported = hello.home_widgets ?? false;
       this.localSpeechSupported = hello.local_speech ?? false;
+      this.localSpeechPartials = hello.local_speech_partials ?? false;
+      this.localSpeechGuard = hello.local_speech_guard ?? false;
       this.browserAgentSupported = hello.browser_agent ?? false;
       this.serverBrowserSupported = hello.server_browser ?? false;
       this.appAppearanceSupported = hello.app_appearance ?? false;
@@ -2845,6 +2877,7 @@ export class ReinClient {
       this.pingSupported = hello.ping ?? false;
       this.mcpEditsSupported = hello.mcp_edits ?? false;
       this.threadTailSupported = hello.thread_tail ?? false;
+      this.workspaceUpdatesSupported = hello.workspace_updates ?? false;
       this.idempotentActionsSupported = hello.idempotent_actions ?? false;
       this.daemonBootIdNow = hello.daemon_boot_id ?? null;
 
@@ -3322,6 +3355,11 @@ export class ReinClient {
         return;
       }
       emit(this.availableListeners, frame.available_version);
+      return;
+    }
+
+    if (frame.kind === "folder_badges" || frame.kind === "git_status_changed") {
+      if (this.workspaceUpdatesSupported) deliverWorkspaceUpdate(this, frame);
       return;
     }
 

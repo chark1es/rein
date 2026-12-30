@@ -63,7 +63,7 @@ import { pushToast } from "@/lib/store/appStore";
 import { AccessSettings } from "./AccessSettings";
 import { resetAccessStore, setAccessRequesterForTests } from "./store";
 
-await ensureNamespaces(["settings"]);
+await ensureNamespaces(["settings", "thread"]);
 
 const agent: OutsideAgentView = {
   client_id: "rein_client_1",

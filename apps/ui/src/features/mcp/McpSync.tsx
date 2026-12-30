@@ -27,7 +27,8 @@ import type { McpServerView, McpSyncConflict, McpSyncHold, McpSyncMachine } from
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { readBootConfig } from "@/lib/client/config";
-import { formatList, formatRelativeTime, i18n } from "@/lib/i18n";
+import { formatList, i18n } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { transportSummary } from "./labels";

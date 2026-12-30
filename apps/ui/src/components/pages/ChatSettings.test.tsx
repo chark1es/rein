@@ -23,6 +23,8 @@ await ensureNamespaces([
   "memory",
   "pullRequests",
   "settings",
+  "thread",
+  "library",
 ]);
 
 beforeEach(() => {

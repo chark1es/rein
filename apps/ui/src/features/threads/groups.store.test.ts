@@ -885,6 +885,9 @@ describe("thread group writes across computers (ADR-145)", () => {
   });
 
   it("asks once before Unpin group, and Cancel sends nothing", async () => {
+    // The dialog's own loader waits for these texts.
+    const { ensureNamespaces } = await import("@/lib/i18n");
+    await ensureNamespaces(["dialogs"]);
     const { setConfirmUnpin } = await import("./settings");
     const { ThreadGroupDialogs } = await import("./ThreadGroupDialogs");
     setConfirmUnpin(true);

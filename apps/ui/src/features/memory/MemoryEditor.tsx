@@ -19,15 +19,9 @@ import { Textarea } from "@/components/ui/textarea";
 import type { Memory, MemoryKind, MemoryScopeInput, ProtoError } from "@/gen";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatNumber } from "@/lib/i18n";
+import { createMemory, reviewMemory, updateMemory } from "./changes";
 import { KINDS, kindLabel, scopeLabel } from "./labels";
-import {
-  createMemory,
-  loadMemory,
-  reviewMemory,
-  updateMemory,
-  useMemory,
-  useMemoryProjects,
-} from "./store";
+import { loadMemory, useMemory, useMemoryProjects } from "./store";
 
 const TITLE_MAX = 120;
 const BODY_MAX_BYTES = 4096;

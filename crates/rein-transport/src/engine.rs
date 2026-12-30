@@ -759,10 +759,12 @@ impl TransportEngine {
                 // A losing ticketless dial, or a refusal of a ticket already
                 // rotated by a sibling Welcome, affects only that path. A
                 // stale snapshot can be retried if the engine has advanced
-                // since Open. Otherwise abandon the incompatible session.
+                // since Open. Busy says nothing about the ticket's validity:
+                // keep it and retry this path with the usual backoff.
                 let current = self.ticket.map(|t| t.token);
                 let refused_current = self.paths.get(&path).is_some_and(|p| {
-                    p.open_token.is_some()
+                    parsed != Some(RejectReason::Busy)
+                        && p.open_token.is_some()
                         && p.open_token == current
                         && (parsed != Some(RejectReason::PositionMismatch)
                             || p.open_positions == self.session.resume_state())
@@ -2320,6 +2322,42 @@ mod tests {
         responder
             .read(&packet.body)
             .expect("a resumed handshake message 1 must be readable as plain IK");
+    }
+
+    #[test]
+    fn busy_and_an_unknown_refusal_keep_distinct_retryable_reasons() {
+        // A pre-Busy engine takes the unknown-byte branch for byte 7.
+        // A newer engine must also understand the old daemon's byte 3.
+        for (code, expected) in [
+            (7, "daemon is busy"),
+            (255, "peer rejected the path"),
+            (3, "handshake failed"),
+        ] {
+            let session = [4; SESSION_ID_LEN];
+            let mut engine = TransportEngine::new(EngineConfig::new(
+                session,
+                DeviceIdentity::generate().unwrap(),
+                DeviceIdentity::generate().unwrap().public().noise_public,
+            ))
+            .unwrap();
+            let path = engine.add_path(PathSpec {
+                kind: TransportPathKind::Direct,
+                endpoint: "127.0.0.1:1".into(),
+            });
+            engine.on_path_open(path, 0).unwrap();
+            let packet = Packet {
+                kind: PacketKind::Reject,
+                session_id: session,
+                body: vec![code],
+            }
+            .encode();
+            let effects = engine.on_packet(path, &packet, 1).unwrap();
+            assert!(
+                effects.iter().any(
+                    |effect| matches!(effect, Effect::Closed { reason } if reason == expected)
+                )
+            );
+        }
     }
 
     #[test]

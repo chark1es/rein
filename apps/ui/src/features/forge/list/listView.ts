@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 
 import type { ForgeChecksState, ForgePrSummary, ForgeReviewState } from "@/gen";
 import { storedSetting } from "@/lib/storedSetting";
+import { reviewVerdict } from "../store";
 
 /** Which list the forge is asked for. */
 export const PR_LISTS = ["open", "mine", "review", "branch"] as const;
@@ -44,7 +45,11 @@ export function sameRefine(a: PrRefine, b: PrRefine): boolean {
 /** Every word must appear in the title, number, author or a branch name. */
 export function matchesRefine(pr: ForgePrSummary, refine: PrRefine): boolean {
   if (refine.checks !== "any" && pr.checks !== refine.checks) return false;
-  if (refine.review !== "any" && pr.review !== refine.review) return false;
+  if (refine.review !== "any") {
+    const verdict = reviewVerdict(pr);
+    // One that is not known is shown under "No review shown", never as approved.
+    if ((verdict === "unknown" ? "pending" : verdict) !== refine.review) return false;
+  }
   const draft = pr.draft || pr.state === "draft";
   if (refine.drafts !== "any" && draft !== (refine.drafts === "draft")) return false;
   const text =

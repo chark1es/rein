@@ -11,7 +11,7 @@ import { askToRunSetup, useSetupRunning } from "./worktreeSetup";
  * (ADR-266).
  */
 export function RunSetupItem({ threadId }: { threadId: string }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const held = useSetupHeld(threadId);
   const running = useSetupRunning(threadId);
   if (!held) return null;

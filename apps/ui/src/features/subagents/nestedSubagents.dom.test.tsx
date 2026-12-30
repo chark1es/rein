@@ -6,6 +6,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { PhonePanelSheet } from "@/components/panel/PhonePanelSheet";
 import { ApprovalCard } from "@/components/thread/ApprovalCard";
 import type { NativeSubagent, SubagentView, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { scopedThreadId } from "@/lib/store/machines";
 import { createThreadLog, type ThreadLog } from "@/lib/store/projection";
@@ -13,6 +14,8 @@ import { installPopupStubs } from "@/test/popups";
 
 import { SubagentsPanel } from "./SubagentsPanel";
 import { focusSubagent, subagentStore } from "./subagentStore";
+
+await ensureNamespaces(["thread"]);
 
 const request = vi.hoisted(() => vi.fn());
 const openThread = vi.hoisted(() => vi.fn());

@@ -17,13 +17,14 @@ import {
   GitDefaultBranchConfirmDialog,
 } from "@/components/shell/lazyDialogs";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
-import { CollapsedLabelTip } from "@/components/ui/tooltip";
+import { CollapsedLabelTip } from "@/components/ui/tips";
 import { ForgeApi, forgeLabel } from "@/features/forge/store";
 import { notifyThreadLinks } from "@/features/forge/threadLinks";
 import { useMissingWorktree } from "@/features/worktrees/missingWorktree";
-import type { GitThreadStatus, ThreadSummary } from "@/gen";
+import type { GitTarget, GitThreadStatus, ThreadSummary } from "@/gen";
 import { useFormDraft } from "@/hooks/use-form-draft";
 import { setBounded } from "@/lib/boundedMap";
+import { joinSentences } from "@/lib/i18n/sentences";
 import { openExternalUrl } from "@/lib/platform/openExternal";
 import { navigate, openThread, pushToast, useApp } from "@/lib/store/appStore";
 import { stableThreadId } from "@/lib/store/machines";
@@ -35,6 +36,7 @@ import {
   type ChainOutcome,
   chainTarget,
   describeError,
+  isConflict,
   NO_MESSAGE,
   runGitChain,
 } from "./chain";
@@ -48,12 +50,18 @@ import {
   hasChanges,
   isNotARepository,
   type MenuReason,
+  type Moved,
+  movedFrom,
+  movedSince,
   pullRequestBase,
   pushDefaultUnknown,
   pushesToDefaultBranch,
   type QuickAction,
   type QuickLabel,
   resolveQuickAction,
+  sameDestination,
+  unreadAction,
+  unreadMenu,
 } from "./logic";
 import {
   askGitQuestion,
@@ -64,6 +72,7 @@ import {
   type GitQuestion,
   gitActionsApi,
   gitThreadKey,
+  noteUnreadPush,
   requestTo,
   setGitStep,
   startGitAction,
@@ -142,6 +151,11 @@ function quickIcon(label: QuickLabel): ReactNode {
  * straight to the default branch, which can move the work to a new branch
  * instead. A clean branch behind its remote offers a fast-forward pull.
  *
+ * Whatever asks something (a question, the panel, a pull request being written)
+ * holds the status it asked about. When the branch, its latest commit or its
+ * remote is another one by then, it says so and offers to look again; it never
+ * goes on with what nobody has seen.
+ *
  * `showButton` is off on the phone, where the thread menu opens the panel.
  * `paused` keeps the button in its place, but does nothing, while an approval
  * waits for its answer.
@@ -184,14 +198,29 @@ function ThreadGitActions({
   // The strip above the composer brings a removed worktree back (ADR-264);
   // the status is read again when it has.
   const missing = useMissingWorktree(threadId) !== null;
+  /** A chain waiting for "push to the default branch?", with the status it was decided from. */
+  const [confirming, setConfirming] = useState<Pinned | null>(null);
+  /**
+   * A pull request the chain left to the person, at the commit the chain ended
+   * with; `reads` is how many statuses had been read by then, all older.
+   */
+  const [prDetails, setPrDetails] = useState<{
+    status: GitThreadStatus;
+    forge: ForgeContext;
+    reads: number;
+  } | null>(null);
   const repoState = useGitRepoState({
     threadId,
+    thread,
+    machine,
+    workspace: summary.workspace_path,
     activity: `${summary.last_activity}\u0000${summary.agent_state}\u0000${missing}`,
-    enabled: showButton,
+    // On the phone, only while a question has to notice that things moved.
+    enabled: showButton || confirming !== null || prDetails !== null,
     git,
     forge: forgeApi,
   });
-  const { status, statusError, forge, refresh, look } = repoState;
+  const { status, statusError, unread: pushUnread, reads, forge, refresh, look } = repoState;
 
   const notRepository = !status && isNotARepository(statusError);
   useEffect(() => {
@@ -208,23 +237,29 @@ function ThreadGitActions({
     if (wasRunning.current && !running) void refresh(true);
     wasRunning.current = running;
   }, [running, refresh]);
-  /** A chain waiting for "push to the default branch?", with the status it was decided from. */
-  const [confirming, setConfirming] = useState<Pinned | null>(null);
   /**
    * The chain the panel continues once the person writes a message, or
    * mends the commit that failed with `error`.
    */
   const [panelChain, setPanelChain] = useState<(Pinned & { error?: string }) | null>(null);
-  const [prDetails, setPrDetails] = useState<{
-    status: GitThreadStatus;
-    forge: ForgeContext;
-  } | null>(null);
   /** The name typed for a new branch, until the branch is there. */
   const branchName = useFormDraft(["new-branch", summary.host, threadId]);
 
+  /** Opens the panel on the workspace as it is now, for a person to look again. */
+  const lookAgain = () => {
+    setConfirming(null);
+    setPrDetails(null);
+    setPanelChain(null);
+    onPanelOpenChange(true);
+  };
+
   useGitQuestions(thread, (question) => {
+    if (question.kind === "look") {
+      lookAgain();
+      return;
+    }
     if (question.kind === "details") {
-      setPrDetails({ status: question.status, forge: question.forge });
+      setPrDetails({ status: question.status, forge: question.forge, reads });
       return;
     }
     const { kind: _, ...chain } = question;
@@ -237,7 +272,7 @@ function ThreadGitActions({
   );
   /** Asks on this thread; from another one, a toast names it and opens it. */
   const ask = useCallback(
-    (question: GitQuestion) => {
+    (question: Exclude<GitQuestion, { kind: "look" }>) => {
       if (askGitQuestion(thread, question)) return;
       pushToast({
         title: t(`gitButton.unfinished.${question.kind}`, {
@@ -274,6 +309,39 @@ function ThreadGitActions({
   const shown = useCallback(
     (error: string) => (error === NO_MESSAGE ? t("git.failed") : error),
     [t],
+  );
+
+  /**
+   * Why the daemon refused a write pinned to `pin`, from a status read after it:
+   * what changed, in words. Null when nothing did, and it refused for another
+   * reason; without words when the status cannot be read either.
+   */
+  const whyRefused = useCallback(
+    async (pin: GitTarget): Promise<{ text: string | null } | null> => {
+      const now = await git.status(threadId).catch(() => null);
+      if (!now) return { text: null };
+      const moved = movedFrom(pin, now);
+      if (!moved) return null;
+      if (moved === "branch") {
+        return {
+          text: now.branch
+            ? t("gitButton.refused.branch", { before: pin.branch, now: now.branch })
+            : t("gitButton.refused.detached", { before: pin.branch }),
+        };
+      }
+      return { text: t(`gitButton.refused.${moved}`, { branch: pin.branch }) };
+    },
+    [git, t, threadId],
+  );
+  /** Opens the panel on this thread, now or once it is on screen again. */
+  const lookAction = useCallback(
+    (question: GitQuestion = { kind: "look" }) => ({
+      label: t("git.lookAgain"),
+      onClick: () => {
+        if (!askGitQuestion(thread, question)) openThisThread();
+      },
+    }),
+    [openThisThread, t, thread],
   );
 
   /** What finished before the chain stopped, in one sentence. */
@@ -338,19 +406,20 @@ function ThreadGitActions({
         return;
       }
       if (done.push) {
+        const description = [
+          done.commit
+            ? withPlain(
+                t("git.committed", {
+                  commit: done.commit.short_commit,
+                  subject: done.commit.subject,
+                }),
+              )
+            : null,
+          done.push.status_unavailable ? t("git.pushedUnread") : null,
+        ].filter((text) => text != null);
         pushToast({
           title: t("git.pushed", { branch: done.push.branch, upstream: done.push.upstream }),
-          ...(done.commit
-            ? {
-                description:
-                  withPlain(
-                    t("git.committed", {
-                      commit: done.commit.short_commit,
-                      subject: done.commit.subject,
-                    }),
-                  ) ?? "",
-              }
-            : {}),
+          ...(description.length > 0 ? { description: joinSentences(description) } : {}),
           variant: "success",
         });
         return;
@@ -377,6 +446,7 @@ function ThreadGitActions({
       pinnedForge: ForgeContext,
       outcome: ChainOutcome,
       written: boolean,
+      refusal: { text: string | null } | null,
     ) => {
       switch (outcome.kind) {
         case "done":
@@ -384,7 +454,15 @@ function ThreadGitActions({
           return;
         case "failed": {
           const note = finishedNote(outcome.done, outcome.step === "commit" ? null : outcome.step);
-          const error = shown(outcome.error);
+          const error = refusal?.text ?? shown(outcome.error);
+          const question = {
+            kind: "message",
+            action,
+            status: pinned,
+            forge: pinnedForge,
+            error,
+          } as const;
+          const again = written && outcome.step === "commit";
           pushToast({
             title: t(`gitButton.failed.${outcome.step}`),
             // One paragraph: git's reason, then what had already finished.
@@ -392,23 +470,12 @@ function ThreadGitActions({
             variant: "error",
             ttlMs: FAILURE_TOAST_MS,
             // The message the person wrote is still in the panel's draft.
-            ...(written && outcome.step === "commit"
-              ? {
-                  action: {
-                    label: t("gitButton.editMessage"),
-                    onClick: () => {
-                      const question = {
-                        kind: "message",
-                        action,
-                        status: pinned,
-                        forge: pinnedForge,
-                        error,
-                      } as const;
-                      if (!askGitQuestion(thread, question)) openThisThread();
-                    },
-                  },
-                }
-              : {}),
+            // After a refusal it is a look at what is there now, never a retry.
+            ...(refusal
+              ? { action: lookAction(again ? question : undefined) }
+              : again
+                ? { action: { ...lookAction(question), label: t("gitButton.editMessage") } }
+                : {}),
           });
           return;
         }
@@ -425,7 +492,7 @@ function ThreadGitActions({
           return;
       }
     },
-    [announce, ask, finishedNote, openThisThread, shown, t, thread, threadId],
+    [announce, ask, finishedNote, lookAction, shown, t, threadId],
   );
 
   /**
@@ -473,28 +540,34 @@ function ThreadGitActions({
         if (outcome.done.pr || outcome.done.existingPr) notifyThreadLinks(threadId);
         // The commit took what the panel's draft was for.
         if (outcome.done.commit) clearCommitDraft(threadId);
-        report(action, pinned, pinnedForge, outcome, options.message !== undefined);
+        if (outcome.done.push?.status_unavailable) noteUnreadPush(thread);
+        const refusal =
+          outcome.kind === "failed" && outcome.refused ? await whyRefused(outcome.refused) : null;
+        report(action, pinned, pinnedForge, outcome, options.message !== undefined, refusal);
       } finally {
         endGitAction(thread);
       }
     },
-    [deps, forge, report, running, status, thread, threadId],
+    [deps, forge, report, running, status, thread, threadId, whyRefused],
   );
 
   /** Runs one step that is no chain, with its words on the button. */
   const runStep = async <T,>(
     step: "pulling" | "creating_branch",
+    pin: GitTarget,
     work: () => Promise<T>,
   ): Promise<T | null> => {
     if (!startGitAction(thread, step)) return null;
     try {
       return await work();
     } catch (cause) {
+      const refusal = isConflict(cause) ? await whyRefused(pin) : null;
       pushToast({
         title: t(step === "pulling" ? "gitButton.failed.pull" : "gitButton.failed.branch"),
-        description: shown(describeError(cause)),
+        description: refusal?.text ?? shown(describeError(cause)),
         variant: "error",
         ttlMs: FAILURE_TOAST_MS,
+        ...(refusal ? { action: lookAction() } : {}),
       });
       return null;
     } finally {
@@ -505,7 +578,7 @@ function ThreadGitActions({
   const pull = () => {
     const target = status && chainTarget(status, "push");
     if (!target) return;
-    void runStep("pulling", async () => {
+    void runStep("pulling", target, async () => {
       await git.pull(threadId, target);
       pushToast({
         title: t("gitButton.pulled", {
@@ -520,25 +593,36 @@ function ThreadGitActions({
   /**
    * Leaves the default branch for `name` and runs the chain from there. The
    * chain is pinned to the status of the new branch, so nothing it writes can
-   * reach the branch it left; a branch that could not be made runs nothing.
+   * reach the branch it left; a branch that could not be made runs nothing. The
+   * new branch starts at the commit the question was about, not at one that
+   * landed while it was made.
    */
   const continueOnNewBranch = async (pending: Pinned, name: string) => {
     const target = chainTarget(pending.status, "push");
     if (!target) return;
-    const created = await runStep("creating_branch", () =>
+    const created = await runStep("creating_branch", target, () =>
       git.createBranch(threadId, name, target),
     );
     if (!created) return;
     branchName.clear();
     void runChain(hasChanges(created) ? "commit_push_pr" : "push_pr", {
       confirmed: true,
-      pinned: created,
+      pinned:
+        target.head_commit === undefined
+          ? created
+          : { ...created, branch: name, head_commit: target.head_commit },
       pinnedForge: pending.forge,
     });
   };
 
-  const quick = resolveQuickAction(status, forge, statusError);
-  const menuItems = buildMenuItems(status, forge, phase !== null);
+  const live = resolveQuickAction(status, forge, statusError);
+  const quick = pushUnread ? unreadAction(live) : live;
+  const items = buildMenuItems(status, forge, phase !== null);
+  const menuItems = pushUnread ? unreadMenu(items) : items;
+  /** What is not as it was in the question on screen, or in the request being written. */
+  const confirmMoved = confirming && status ? movedSince(confirming.status, status) : null;
+  const detailsMoved: Moved | null =
+    prDetails && status && reads > prDetails.reads ? movedSince(prDetails.status, status) : null;
   /** The main project a fork's pull request opens on, named in the labels. */
   const intoRepo = forkBaseName(forge);
 
@@ -730,6 +814,16 @@ function ThreadGitActions({
           ? {
               chain: {
                 label: actionText(CHAIN_LABEL[panelChain.action], panelChain.forge),
+                status: panelChain.status,
+                // Looked at again: the chain goes on from what is shown now, or
+                // ends when that is another branch or remote, which would need
+                // the button's own questions again.
+                onSeen: (seen: GitThreadStatus) =>
+                  setPanelChain((current) => {
+                    if (!current || !sameDestination(current.status, seen)) return null;
+                    const { error: _, ...rest } = current;
+                    return { ...rest, status: seen };
+                  }),
                 ...(panelChain.error
                   ? { error: panelChain.error }
                   : {
@@ -766,6 +860,8 @@ function ThreadGitActions({
         summary={summary}
         status={prDetails?.status ?? null}
         {...(prDetails ? { forge: prDetails.forge } : {})}
+        moved={detailsMoved}
+        onLookAgain={lookAgain}
         open={prDetails !== null}
         onOpenChange={(open) => {
           if (!open) setPrDetails(null);
@@ -791,6 +887,8 @@ function ThreadGitActions({
                 })
               : t("gitButton.confirm.body", { branch: confirmBranch })
         }
+        moved={confirmMoved}
+        onLookAgain={lookAgain}
         cancelLabel={t("common:cancel")}
         continueLabel={t("gitButton.confirm.continue", { branch: confirmBranch })}
         {...(confirming && branchFrom

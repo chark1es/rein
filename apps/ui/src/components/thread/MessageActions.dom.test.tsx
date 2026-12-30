@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
 import { installPopupStubs } from "@/test/popups";
@@ -11,6 +12,8 @@ import {
   ThreadCite,
   TOUCH_SETTLE_MS,
 } from "./MessageActions";
+
+await ensureNamespaces(["thread"]);
 
 vi.mock("@/lib/toast", async (actual) => ({
   ...(await actual<typeof import("@/lib/toast")>()),

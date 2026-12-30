@@ -176,6 +176,8 @@ mod tests {
             tx: tx.clone(),
             origin,
             watches: HashMap::new(),
+            reads: Default::default(),
+            git_view: Default::default(),
             searches: HashMap::new(),
             downloads: tokio::task::JoinSet::new(),
             blob_sends: tokio::task::JoinSet::new(),

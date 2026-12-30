@@ -73,6 +73,7 @@ import {
 } from "@/lib/platform/sessionState";
 import { listenOnShell } from "@/lib/platform/tauri";
 import { AUTH_CALLBACK_ROUTE, isAuthCallbackPath, safeReturnTo, withBase } from "@/lib/router";
+import { clearSearchHistory } from "@/lib/searchHistory";
 import { forgetSpareBytes } from "@/lib/spareBytes";
 import {
   bringMachineToFront,
@@ -95,7 +96,6 @@ import {
 } from "@/lib/store/cache/instance";
 import { onComputerNamed } from "@/lib/store/computerNamed";
 import { LOCAL_MACHINE, machineIdOf as machineIdOfKey, machineKeyFor } from "@/lib/store/machines";
-import { clearSearchHistory } from "@/lib/threadSearch";
 import { runAccountTeardowns } from "./accountTeardown";
 import {
   type ActiveRemote,

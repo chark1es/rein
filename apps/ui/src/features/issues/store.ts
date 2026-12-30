@@ -26,7 +26,8 @@ import type {
   SavedIssueFilter,
   ThreadIssue,
 } from "@/gen";
-import { formatDateTime, formatRelativeTime, i18n } from "@/lib/i18n";
+import { formatDateTime, i18n } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 
 export type IssueRequest = (request: ClientRequest) => Promise<ResponseBody>;
 

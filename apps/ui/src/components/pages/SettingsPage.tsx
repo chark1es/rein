@@ -1,3 +1,5 @@
+import "@/styles/pages.css";
+import "@/styles/viewParts.css";
 import "@/styles/settings.css";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import type * as React from "react";

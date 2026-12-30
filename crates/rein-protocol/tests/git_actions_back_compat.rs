@@ -189,6 +189,7 @@ fn an_older_push_reply_parses_in_the_new_code() {
 #[test]
 fn a_new_push_reply_keeps_the_key_an_older_client_reads() {
     let result = GitPushResult {
+        status_unavailable: false,
         branch: "feature/widget".into(),
         remote_branch: "origin/feature/widget".into(),
         status: GitThreadStatus::default(),

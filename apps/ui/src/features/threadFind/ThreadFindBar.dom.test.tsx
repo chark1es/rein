@@ -2,10 +2,13 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ToolCall } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
 import { closeThreadFind, getThreadFind, openThreadFind } from "./store";
 import { FIND_ROW_EVENT, ThreadFindBar } from "./ThreadFindBar";
+
+await ensureNamespaces(["thread"]);
 
 beforeAll(() => installPopupStubs());
 

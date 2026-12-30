@@ -1,3 +1,5 @@
+import "@/styles/viewParts.css";
+
 /**
  * A shared MCP tool call waiting for this machine's decision (ADR-037).
  *
@@ -16,7 +18,7 @@ import { foldMcpApproval, useMcpApprovalCards } from "@/features/mcp/approvals";
 import { respondMcpApproval } from "@/features/mcp/inventory";
 import type { McpShareApproval } from "@/gen";
 import { useNow } from "@/hooks/use-now";
-import { formatRelativeTime } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { sshAvailable } from "@/lib/platform/sshShell";
 import { ADD_COMPUTER_ROUTE, type Route } from "@/lib/router";

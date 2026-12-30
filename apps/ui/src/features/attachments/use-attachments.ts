@@ -942,8 +942,8 @@ function tellLeftOut(count: number): void {
   if (count <= 0) return;
   pushToast({
     variant: "error",
-    title: i18n.t("thread:attachmentsLeftOut.title", { count }),
-    description: i18n.t("thread:attachmentsLeftOut.description", {
+    title: i18n.t("threadShell:attachmentsLeftOut.title", { count }),
+    description: i18n.t("threadShell:attachmentsLeftOut.description", {
       max: formatNumber(MAX_ATTACHMENTS),
     }),
   });
@@ -1398,12 +1398,14 @@ export function useAttachmentDrafts(
 
   const notReady = failed
     ? i18n.t(
-        retryable ? "thread:attachmentsBlocked.failed" : "thread:attachmentsBlocked.removeFailed",
+        retryable
+          ? "threadShell:attachmentsBlocked.failed"
+          : "threadShell:attachmentsBlocked.removeFailed",
       )
     : checking
-      ? i18n.t("thread:attachmentsBlocked.checking")
+      ? i18n.t("threadShell:attachmentsBlocked.checking")
       : drafts.length > MAX_ATTACHMENTS
-        ? i18n.t("thread:attachmentsBlocked.tooMany", {
+        ? i18n.t("threadShell:attachmentsBlocked.tooMany", {
             max: formatNumber(MAX_ATTACHMENTS),
             count: drafts.length - MAX_ATTACHMENTS,
           })
@@ -1411,7 +1413,7 @@ export function useAttachmentDrafts(
   const blockedReason = !options.enabled
     ? options.disabledReason
     : uploading
-      ? i18n.t("thread:attachmentsBlocked.uploading")
+      ? i18n.t("threadShell:attachmentsBlocked.uploading")
       : notReady;
   const sendBlockedReason = options.enabled
     ? notReady

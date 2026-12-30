@@ -8,8 +8,12 @@
  */
 
 import { useSyncExternalStore } from "react";
-import { type WslDistroStatus, type WslStatusSnapshot, wslShell } from "@/lib/platform/wslShell";
-import { installMockWslShell } from "./mockWslShell";
+import {
+  type WslDistroStatus,
+  type WslStatusSnapshot,
+  wslDevFixtureMode,
+  wslShell,
+} from "@/lib/platform/wslShell";
 import {
   invalidateWslEndpoint,
   resetWslClientsForTests,
@@ -169,12 +173,21 @@ export function trustedWslJournalId(distro: string): string | null {
 }
 
 let started = false;
+let fixtureAsked = false;
 let unsubscribeShell: (() => void) | null = null;
 
 /** Starts listening to the desktop WSL shell and loads initial state. Idempotent. */
 export function startWslStore(): void {
-  installMockWslShell();
   if (started) return;
+  if (!fixtureAsked && wslDevFixtureMode()) {
+    // `?wsl=mock`, in a dev build only: its data loads first, then this starts on it.
+    fixtureAsked = true;
+    void import("./mockWslShell").then(({ installMockWslShell }) => {
+      installMockWslShell();
+      startWslStore();
+    });
+    return;
+  }
   const shell = wslShell();
   if (!shell) {
     setState({ loaded: true });

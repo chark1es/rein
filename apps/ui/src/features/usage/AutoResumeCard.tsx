@@ -11,7 +11,7 @@ import {
   MenuItem,
   MenuTrigger,
 } from "@/components/ui/menu";
-import { HeldButton } from "@/components/ui/tooltip";
+import { HeldButton } from "@/components/ui/tips";
 import type { FailoverOptions, HarnessKind } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { harnessLabel } from "@/lib/entities";

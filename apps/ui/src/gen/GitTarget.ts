@@ -15,6 +15,10 @@ import type { ForgeRepoRef } from "./ForgeRepoRef";
  */
 export type GitTarget = { 
 /**
+ * The full commit at confirmation, empty on an unborn branch. Absent on older peers.
+ */
+head_commit?: string, 
+/**
  * The branch that must be checked out.
  */
 branch: string, 

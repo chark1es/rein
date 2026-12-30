@@ -365,6 +365,7 @@ impl CursorOriginClient {
             updated_at,
         );
         Some(ForgePrSummary {
+            reviews_incomplete: None,
             repo: repo.clone(),
             number,
             title: text(value, "title"),
