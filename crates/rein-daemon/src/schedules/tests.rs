@@ -4972,6 +4972,10 @@ async fn an_admitted_run_paused_before_it_starts_gives_its_once_slot_back() {
         .find(|stored| stored.task_id == task.task_id)
         .expect("stored task");
     assert!(!stored.once_consumed, "the give-back is durable");
+    assert_eq!(stored.once_retry, Some((slot, 0)));
+    let restarted = reopen_dispatch(&fixture).await;
+    let resumed = restarted.set_enabled(&task.task_id, true).await.unwrap();
+    assert_eq!(resumed.next_run_at, Some(slot));
     assert!(
         lock(&fixture.service.inner.in_flight).is_empty(),
         "the reservation is released"
@@ -5039,6 +5043,36 @@ async fn reopen_dispatch(f: &Fixture) -> ScheduleService {
     )
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn a_pause_interrupted_before_refund_preserves_the_overdue_once_slot() {
+    let f = fixture(
+        FakeHarness::new(),
+        Arc::new(ManualClock::at("2026-10-24T12:00:00Z".parse().unwrap())),
+    )
+    .await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            once_at_half_past_two(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .unwrap();
+    f.clock.advance(chrono::Duration::minutes(12 * 60 + 31));
+    let (_, reservation) = f
+        .service
+        .admit(&task.task_id, Trigger::Scheduled, task.next_run_at)
+        .await
+        .unwrap();
+    f.service.set_enabled(&task.task_id, false).await.unwrap();
+    drop(reservation);
+    let restarted = reopen_dispatch(&f).await;
+    let resumed = restarted.set_enabled(&task.task_id, true).await.unwrap();
+    assert_eq!(resumed.next_run_at, task.next_run_at);
+    assert_eq!(resumed.once_retry, task.next_run_at.map(|due| (due, 0)));
 }
 
 #[tokio::test]

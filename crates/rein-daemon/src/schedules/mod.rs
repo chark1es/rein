@@ -1411,6 +1411,9 @@ impl ScheduleService {
         }
         task.once_consumed_slot = spent.previous_slot.clone();
         task.once_consumed = spent.previous_consumed;
+        if let Some(due) = spent.original_due {
+            task.once_retry.get_or_insert((due, 0));
+        }
         if task.enabled && task.next_run_at.is_none() {
             task.next_run_at = spent.original_due;
         }
