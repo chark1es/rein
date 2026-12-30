@@ -3,7 +3,7 @@ import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { RuntimeMode, ThreadSummary } from "@/gen";
 import { setThreadRuntimeMode, useApp } from "@/lib/store/appStore";
 import { scopedThreadId, splitThreadId } from "@/lib/store/machines";
-import { heldTurnMode, onTurnModes } from "@/lib/store/turnModes";
+import { heldTurnMode, onTurnModes, turnModeUnknown } from "@/lib/store/turnModes";
 
 /**
  * A permission mode a person asked for. It decides what an agent may do without
@@ -64,6 +64,8 @@ export type ModeChange = {
   asked: RuntimeMode | null;
   /** The thread's own mode, which counts from the next turn only; null when it counts now. */
   next: RuntimeMode | null;
+  /** What was missed while the connection was down may have given the turn any mode. */
+  unknown: boolean;
   ask: (mode: RuntimeMode) => void;
 };
 
@@ -74,6 +76,7 @@ export function useModeChange(summary: ThreadSummary): ModeChange {
   const saved = summary.runtime_mode ?? "approval_required";
   const asked = useSyncExternalStore(subscribe, () => asks.get(id)?.mode ?? null);
   const held = useSyncExternalStore(onTurnModes, () => heldTurnMode(id));
+  const unknown = useSyncExternalStore(onTurnModes, () => turnModeUnknown(id));
 
   useEffect(() => {
     const current = asks.get(id);
@@ -86,6 +89,7 @@ export function useModeChange(summary: ThreadSummary): ModeChange {
     mode: held ?? saved,
     asked: asked === saved ? null : asked,
     next: held === null ? null : saved,
+    unknown,
     ask: useCallback((next: RuntimeMode) => void ask(id, next), [id]),
   };
 }

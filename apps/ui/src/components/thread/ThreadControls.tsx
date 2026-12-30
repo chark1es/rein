@@ -15,6 +15,7 @@ import type { HarnessKind, HarnessModel, ThreadSummary } from "@/gen";
 import { harnessLabel, threadHarnessLabel } from "@/lib/entities";
 import { HARNESS_DEFAULT_MODEL, isModelPlaceholder } from "@/lib/models";
 import { useApp } from "@/lib/store/appStore";
+import { loosestBeyond } from "@/lib/store/turnModes";
 import {
   isDefaultModelChoice,
   modelEffortsOf,
@@ -150,7 +151,13 @@ export function ThreadControls({
     pickEffort,
     pickFast,
   } = useThreadModelChoice(summary);
-  const { mode, asked: askedMode, next: nextMode, ask: askForMode } = useModeChange(summary);
+  const {
+    mode,
+    asked: askedMode,
+    next: nextMode,
+    unknown: modeUnknown,
+    ask: askForMode,
+  } = useModeChange(summary);
   const switching = choice.key !== providerKey;
   const preview = switching || choice.model !== summary.model ? choice.model : null;
   // A label only: what the session reported running (an agent's own model
@@ -162,6 +169,12 @@ export function ThreadControls({
     summary.harness,
     agent?.modes.map((mode) => mode.id),
   );
+  const maybeMode = modeUnknown
+    ? loosestBeyond(
+        mode,
+        modes.map((choice) => choice.value),
+      )
+    : null;
   // A configured agent's probed levels describe the model its session opened
   // on only, so they stand in only while the thread is on it and no session
   // has reported its own catalogue.
@@ -386,10 +399,14 @@ export function ThreadControls({
         value={mode}
         pending={askedMode}
         next={nextMode}
+        maybe={maybeMode}
         // Back to the mode in force is a choice too while another is to come.
-        allowReselect={askedMode !== null || nextMode !== null}
+        allowReselect={askedMode !== null || nextMode !== null || maybeMode !== null}
         // Quiet unless it differs from the mode new threads start in.
-        showLabel={permission === "full" && mode !== threadSettings.defaultPermissionMode}
+        showLabel={
+          permission === "full" &&
+          (maybeMode !== null || mode !== threadSettings.defaultPermissionMode)
+        }
         hiddenTrigger={permission === "hidden"}
         open={permissionsOpen}
         onOpenChange={setPermissionsOpen}

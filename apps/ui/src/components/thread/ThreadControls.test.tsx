@@ -5,7 +5,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetModelStoreForTests } from "@/features/models/modelStore";
 import type { ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
-import { noteTurnMode } from "@/lib/store/turnModes";
+import { noteTurnGap, noteTurnMode } from "@/lib/store/turnModes";
 import { installPopupStubs } from "@/test/popups";
 import { ThreadControls } from "./ThreadControls";
 
@@ -260,6 +260,22 @@ describe("ThreadControls", () => {
       // It is over: another device's change is no reason to show it again.
       rerender(<ThreadControls summary={own} />);
       expect(named()).toBe("Permissions: Full access");
+    });
+
+    it("says maybe, and claims no mode, when part of the running turn was missed", () => {
+      const own = summary({
+        thread_id: "th_gap",
+        harness: "codex",
+        agent_state: "thinking",
+        active_turn_id: "turn_1",
+      });
+      noteTurnMode("th_gap", own);
+      render(<ThreadControls summary={own} />);
+      expect(named()).toBe("Permissions: Approval required");
+      act(() => noteTurnGap(null, {}));
+      expect(trigger()?.textContent).toBe("Maybe Full access");
+      expect(named()).toMatch(/^Permissions: Maybe Full access · rein was disconnected/);
+      expect(named()).toContain("The thread is set to Approval required.");
     });
 
     it("is read out where the phone's one row has no control to name it", () => {

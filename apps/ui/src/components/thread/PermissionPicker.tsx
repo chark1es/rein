@@ -69,6 +69,7 @@ export function PermissionPicker({
   value,
   pending,
   next = null,
+  maybe = null,
   onChange,
   allowReselect = false,
   showLabel = true,
@@ -95,6 +96,11 @@ export function PermissionPicker({
    * counts from the next turn. Shown as `pending` is, but nothing is busy.
    */
   next?: RuntimeMode | null;
+  /**
+   * The loosest mode the running turn may have, when nobody can say which one it
+   * has. The control then says "maybe" and claims neither.
+   */
+  maybe?: RuntimeMode | null;
   onChange: (mode: RuntimeMode) => void;
   /** Drafts can turn the checked fallback or default into an explicit choice. */
   allowReselect?: boolean;
@@ -119,7 +125,8 @@ export function PermissionPicker({
   const changed = useRef(false);
   const [preview, setPreview] = useState<RuntimeMode | null>(null);
   const shown = preview ?? value;
-  const Icon = MODE_ICONS[value] ?? HandIcon;
+  const Icon = MODE_ICONS[maybe ?? value] ?? HandIcon;
+  const valueLabel = maybe ? t("controls.maybe", { mode: modeLabel(maybe) }) : modeLabel(value);
   /** What is to come after the mode in force, by its name. */
   const coming = pending ?? next;
   const changing = pending
@@ -127,7 +134,8 @@ export function PermissionPicker({
     : next
       ? t("controls.fromNextTurn", { mode: modeLabel(next) })
       : null;
-  const name = [`${t("controls.permissions")}: ${modeLabel(value)}`, changing]
+  const why = maybe ? t("controls.maybeWhy", { mode: modeLabel(next ?? value) }) : null;
+  const name = [`${t("controls.permissions")}: ${valueLabel}`, why, changing]
     .filter(Boolean)
     .join(" · ");
   /** What had focus when the menu opened, for a hidden trigger to give it back. */
@@ -160,6 +168,7 @@ export function PermissionPicker({
           data-permission-trigger=""
           data-pending={pending ?? undefined}
           data-next={(!pending && next) || undefined}
+          data-maybe={maybe ?? undefined}
         >
           {/* The same size as the icon it stands in for: nothing beside it moves. */}
           {pending ? (
@@ -167,14 +176,14 @@ export function PermissionPicker({
           ) : (
             <Icon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
           )}
-          {showLabel ? <span className="truncate">{modeLabel(value)}</span> : null}
+          {showLabel ? <span className="truncate">{valueLabel}</span> : null}
         </MenuTrigger>
       </Tip>
       {/* The closing menu puts the focus on its trigger, whose name says it. One
           out of sight has no name to read, and the focus goes elsewhere. */}
       {hiddenTrigger ? (
         <span className="sr-only" aria-live="polite">
-          {changing}
+          {changing ?? why}
         </span>
       ) : null}
       <MenuContent
@@ -201,6 +210,11 @@ export function PermissionPicker({
               t("controls.permissions")
             )}
           </div>
+          {why ? (
+            <p className="m-0 text-xs text-muted-foreground" data-mode-unknown="">
+              {why}
+            </p>
+          ) : null}
           {modes.length > 0 ? (
             <>
               <MenuRadioGroupPrimitive
