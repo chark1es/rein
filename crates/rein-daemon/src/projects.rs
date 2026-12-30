@@ -48,7 +48,7 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(250);
 /// How long a daemon shutdown waits, for all clones together, for cancelled
 /// clones' folders to go. It runs alongside the rest of the shutdown and must
 /// fit inside the desktop shell's quit budget (3.5 s, `shutdown.rs`); a folder
-/// still there afterwards is reclaimed by the next clone into it.
+/// still there afterwards is left intact for inspection.
 pub const SHUTDOWN_CLONE_WAIT: Duration = Duration::from_secs(2);
 /// How long a Cancel request waits before it answers, well inside a client's
 /// request timeout. git is signalled at once; removing a big partial folder
@@ -77,8 +77,7 @@ struct Unfinished {
     fresh: bool,
 }
 
-/// A late reply has no authority to forget a clone. Its marker is still
-/// required before a retry can reclaim anything at the same path.
+/// A late reply has no authority to forget a newer clone at the same path.
 pub(crate) struct PendingClones(std::sync::mpsc::Receiver<Unfinished>);
 
 impl PendingClones {
@@ -117,7 +116,7 @@ pub struct ProjectService {
     /// The managed folder the person chose; `None` is `~/rein`.
     managed_root: std::sync::Mutex<Option<PathBuf>>,
     clones: std::sync::Mutex<BTreeMap<String, CloneJob>>,
-    // Serializes destination reservation with reclaim, never with Cancel.
+    // Serializes destination reservations, never with Cancel.
     // Inline AddProject clones have no background job in `clones`.
     destinations: std::sync::Mutex<Vec<PathBuf>>,
     /// [`UNFINISHED_FILE`], as loaded and kept up to date.
@@ -372,21 +371,13 @@ impl ProjectService {
                 let path = parent.join(&folder);
                 self.refuse_chats_root(&path)?;
                 if path.is_symlink() || path.exists() && !is_empty_dir(&path) {
-                    let previous = self.unfinished_at(&path);
-                    let reclaimed = if let Some(record) = previous {
-                        matches!(
-                            occupant(&path, &url, Some(&record)).await,
-                            Occupant::Partial
-                        ) && self.reclaim_leftover(&record)
-                    } else {
-                        false
-                    };
-                    if !reclaimed {
-                        return Err(invalid(
-                            format!("{} already exists", path.display()),
-                            "Choose another folder name, or open the existing folder instead.",
-                        ));
+                    if self.unfinished_at(&path).is_some() {
+                        return Err(incomplete_checkout(&path));
                     }
+                    return Err(invalid(
+                        format!("{} already exists", path.display()),
+                        "Choose another folder name, or open the existing folder instead.",
+                    ));
                 }
                 self.reserve_destination(&path, None)?;
                 let _reservation = InlineClone(self, path.clone());
@@ -717,7 +708,6 @@ impl ProjectService {
             &busy,
             &leftovers,
             &self.chats_root(),
-            &|leftover| self.reclaim_leftover(leftover),
         )
         .await?;
 
@@ -870,8 +860,7 @@ impl ProjectService {
             .any(|job| job.clone.state == CloneState::Running)
     }
 
-    /// Wait up to SHUTDOWN_CLONE_WAIT for all clones together. A retry
-    /// can reclaim marked metadata only when no other files are present.
+    /// Wait up to SHUTDOWN_CLONE_WAIT for all clones together.
     pub async fn shutdown(&self) {
         let running: Vec<watch::Receiver<bool>> = lock(&self.clones)
             .values()
@@ -909,39 +898,6 @@ impl ProjectService {
             inline.push(path.to_path_buf());
         }
         Ok(())
-    }
-
-    /// Removes rein's own half-finished clone so a new clone can go there.
-    ///
-    /// The check and the removal happen under the destination lock, the
-    /// lock a new clone is registered under, so a folder that belongs to a
-    /// running clone (one that started after the caller looked) is never
-    /// removed.
-    ///
-    /// Only a folder that holds nothing but `.git` is removed: what git
-    /// leaves when it is stopped before checking anything out. A folder with
-    /// any other file in it may be the person's, whatever the record says.
-    fn reclaim_leftover(&self, leftover: &Unfinished) -> bool {
-        if !holds_only_git(&leftover.path) {
-            return false;
-        }
-        let inline = lock(&self.destinations);
-        let running: Vec<_> = lock(&self.clones)
-            .values()
-            .filter(|job| job.clone.state == CloneState::Running)
-            .map(|job| job.path.clone())
-            .collect();
-        if inline
-            .iter()
-            .chain(&running)
-            .any(|path| same_folder(path, &leftover.path))
-        {
-            return false;
-        }
-        if self.refuse_chats_root(&leftover.path).is_err() {
-            return false;
-        }
-        discard_partial(leftover)
     }
 
     /// Called only after the child exited and the destination was checked.
@@ -1633,10 +1589,9 @@ async fn occupant(path: &Path, url: &str, record: Option<&Unfinished>) -> Occupa
 /// like it moves on to `<repository>-<owner>`, and a typed folder name that
 /// lands on it is refused.
 ///
-/// A half-cloned folder of this repository is cloned into again only when
-/// `leftovers` records it as rein's own unfinished clone and `reclaim`
-/// removed it (it refuses a folder a running clone owns); anything else
-/// counts as occupied.
+/// An incomplete checkout is occupied. Only the original job can clean up
+/// at exit: after an interruption even an unborn repository may have a
+/// person's files under .git, including files with ordinary Git names.
 async fn clone_destination(
     parent: &Path,
     url: &str,
@@ -1644,7 +1599,6 @@ async fn clone_destination(
     busy: &[PathBuf],
     leftovers: &[Unfinished],
     reserved: &Path,
-    reclaim: &(dyn Fn(&Unfinished) -> bool + Send + Sync),
 ) -> Result<Destination, ProtoError> {
     let explicit = folder.is_some();
     let name = match folder {
@@ -1687,15 +1641,6 @@ async fn clone_destination(
             Occupant::Free { existed } => return Ok(Destination::Clone { path, existed }),
             Occupant::Same(opened) => return Ok(Destination::Reuse(path, opened)),
             Occupant::Partial => {
-                if let Some(leftover) = record
-                    && !leftover.owner.is_empty()
-                    && reclaim(leftover)
-                {
-                    return Ok(Destination::Clone {
-                        path,
-                        existed: !leftover.fresh,
-                    });
-                }
                 if explicit {
                     return Err(incomplete_checkout(&path));
                 }
@@ -2889,7 +2834,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_half_clone_rein_left_is_cloned_into_again() {
+    async fn retry_keeps_files_inside_an_interrupted_clones_git_directory() {
         let data = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let origin = home.path().join("src/acme/api");
@@ -2901,6 +2846,9 @@ mod tests {
         let partial = home.path().join("rein/api");
         half_clone(&partial, &url);
         // The daemon that started it recorded it, then was killed.
+        // Even a standard Git filename may now hold the person's work.
+        let notes = partial.join(".git/description");
+        std::fs::write(&notes, "mine").unwrap();
         service(data.path(), home.path()).note_unfinished(Unfinished {
             checked_out: false,
             owner: "cln_fixture".into(),
@@ -2914,14 +2862,19 @@ mod tests {
             .start_clone(&url, None, None, None, None)
             .await
             .unwrap();
-        assert_eq!(Path::new(&started.path), partial, "not moved to api-acme");
+        let other = home.path().join("rein/api-acme");
+        assert_eq!(Path::new(&started.path), other);
         let done = until_ended(&mut events, &started.clone_id).await;
         assert_eq!(done.state, CloneState::Done, "{:?}", done.error);
-        assert!(partial.join("README.md").exists());
-        assert!(
-            lock(&projects.unfinished).is_empty(),
-            "a finished clone is no longer recorded"
-        );
+        assert!(other.join("README.md").exists());
+        assert!(projects.unfinished_at(&other).is_none());
+        assert!(projects.unfinished_at(&partial).is_some());
+        let error = projects
+            .start_clone(&url, None, Some("api"), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ProtoErrorCode::Conflict);
+        assert_eq!(std::fs::read_to_string(notes).unwrap(), "mine");
     }
 
     fn running_job(path: &Path) -> CloneJob {
@@ -3075,7 +3028,6 @@ mod tests {
             &[],
             &[leftover],
             &home.path().join("rein/chats"),
-            &|leftover| projects.reclaim_leftover(leftover),
         )
         .await;
 
@@ -3183,7 +3135,6 @@ mod tests {
             &[],
             &[],
             &projects.chats_root(),
-            &|_| false,
         )
         .await
         .unwrap();
@@ -3450,7 +3401,7 @@ mod tests {
                 .code,
             ProtoErrorCode::Conflict
         );
-        assert!(!projects.reclaim_leftover(&recorded));
+        assert_eq!(projects.unfinished_at(&target), Some(recorded));
         assert!(target.join(".git").is_dir());
         // Git is waiting for an HTTP reply. Advance the stall timer only
         // after the real connection exists, without a wall-clock race.

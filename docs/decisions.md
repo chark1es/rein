@@ -3209,10 +3209,10 @@ cannot be opened as a project or reused as a finished clone. The same
 applies to a destination recorded by an older daemon without an owner id,
 since those versions wrote no marker. Only success clears the marker.
 A recorded success lets the next open retry clearing that same marker,
-and registration checks the directory identity again. A retry
-may reclaim a partial folder only when its marker matches the saved id,
-it holds only the initial Git metadata and no running clone owns it. Other
-files stay in place. Startup drops records for folders known to be gone.
+and registration checks the directory identity again. A retry leaves a
+partial folder intact. Even regular Git files may have been edited since
+the interruption. Try the alternate name or ask for a different destination
+if the person chose this one. Startup drops records for folders known to be gone.
 
 **The managed folder.** Clones without an explicit parent go into one folder,
 `~/rein` unless the person sets another (`get_project_settings`,
@@ -24270,8 +24270,8 @@ Keep the older checkout intact and try another destination. Record Git's success
 exit before clearing the marker. If that step fails, opening the folder or retrying
 the clone can clear only the recorded owner's marker, even after a restart.
 Check the directory identity before and after clearing the marker
-and again at registration. Keep the checkout even if registration fails. A failed clone
-may remove its own marked Git metadata only in the initial unborn layout with no
+and again at registration. Keep the checkout even if registration fails. Only the
+original job at exit may remove its marked Git metadata in the initial unborn layout with no
 refs, logs or index, and an empty folder it created. Leave unmarked older partial
 clones and any folder with other entries for manual inspection. Compare remotes
 as the project list does (including non-default ports and case-sensitive paths).
