@@ -29,6 +29,7 @@ export function StackMenu({
   accountId,
   about = "",
   held = false,
+  partialReviews = false,
   press,
   onOpenPr,
   onChanged,
@@ -40,8 +41,10 @@ export function StackMenu({
   about?: string;
   /** Nothing may be done now, so nothing is offered either. */
   held?: boolean;
+  /** Not every review could be read: a merge waits, a restack does not. */
+  partialReviews?: boolean;
   /** Asked when a change is sent: what it goes through, or null while it may not be done. */
-  press: () => Pick<Press, "api"> | null;
+  press: (action: "restack" | "merge") => Pick<Press, "api"> | null;
   onOpenPr: (number: number) => void;
   /** Layers were rebased or merged, this one perhaps among them. */
   onChanged: () => void;
@@ -81,6 +84,7 @@ export function StackMenu({
           stack={stack}
           number={number}
           held={held || !current}
+          partialReviews={partialReviews}
           onOpenPr={onOpenPr}
           onAsk={ask}
         />
@@ -93,7 +97,8 @@ export function StackMenu({
           number={number}
           accountId={accountId}
           held={held}
-          press={press}
+          partialReviews={partialReviews}
+          press={() => press(asked.action)}
           onOpenChange={setAsking}
           onSettled={() => {
             reload();
@@ -109,12 +114,14 @@ function Layers({
   stack,
   number,
   held,
+  partialReviews,
   onOpenPr,
   onAsk,
 }: {
   stack: ForgePrStack;
   number: number;
   held: boolean;
+  partialReviews: boolean;
   onOpenPr: (number: number) => void;
   onAsk: (action: "restack" | "merge", stack: ForgePrStack) => void;
 }) {
@@ -165,11 +172,13 @@ function Layers({
         </MenuItem>
         <MenuItem
           icon={<GitMergeIcon />}
-          disabled={held || !stack.complete || stack.merged_base !== null}
+          disabled={held || partialReviews || !stack.complete || stack.merged_base !== null}
           description={
             stack.merged_base !== null
               ? t("stack.restackFirst", { number: stack.merged_base })
-              : null
+              : partialReviews
+                ? t("reviewsPartial.held")
+                : null
           }
           onSelect={() => onAsk("merge", stack)}
         >

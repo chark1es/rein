@@ -42,6 +42,7 @@ export function StackDialog({
   number,
   accountId,
   held = false,
+  partialReviews = false,
   press,
   onOpenChange,
   onSettled,
@@ -53,6 +54,8 @@ export function StackDialog({
   accountId: string | null;
   /** The page has to read again what this changes before it may be sent. */
   held?: boolean;
+  /** Not every review could be read, so a merge may not be sent. */
+  partialReviews?: boolean;
   /** Asked when it is sent: what it goes through, or null while it may not be done. */
   press: () => Pick<Press, "api"> | null;
   onOpenChange: (open: boolean) => void;
@@ -117,13 +120,15 @@ export function StackDialog({
 
   const blocked = !merging
     ? null
-    : draft
-      ? t("stack.ask.draft", { number: draft.number })
-      : rules?.merge_queue
-        ? t("stack.ask.queue", { base })
-        : rules && methods.length === 0
-          ? t("stack.ask.noMethod")
-          : null;
+    : partialReviews
+      ? t("reviewsPartial.held")
+      : draft
+        ? t("stack.ask.draft", { number: draft.number })
+        : rules?.merge_queue
+          ? t("stack.ask.queue", { base })
+          : rules && methods.length === 0
+            ? t("stack.ask.noMethod")
+            : null;
   const ready = !merging || (rules !== null && method !== null && blocked === null);
 
   const run = async () => {

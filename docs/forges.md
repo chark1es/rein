@@ -825,6 +825,13 @@ The verdict stays unknown until the reviews can be read in full. A watch
 keeps its last complete read and tries again. Merging, enabling auto-merge
 and joining the merge queue require a complete review read.
 
+The app shows such a verdict as **Review unknown** in the list, never as
+approved or as nothing, and says so beside the reviewers. The **Approved**
+filter leaves the row out; **No review shown** lists it. Merge, merge when
+ready, the merge queue and a stack's merge are off with the reason, and
+**Retry** reads the pull request again. Everything else, such as closing,
+approving or restacking, goes on (`merge` and `mergeFromHeader` in `mayAct`).
+
 `ForgeGetPrLifecycle` answers what the account can do to one pull request now,
 and `ForgeApplyPrLifecycle` does it. Neither says anything about a forge in general: the
 answer depends on the account, the repository's settings and the pull request's
@@ -1282,6 +1289,7 @@ last three rows for the commit in the header.
 | Action | Comes back when these were read |
 |---|---|
 | Merge, close, reopen, mark ready, approve, request changes | pull request, what the account may do, and the files if any are on screen |
+| Merge, merge when ready, merge queue, merge a stack | the same as its place on the page needs, and every review |
 | The header's menu, stack merge and restack | pull request, their own list, and the files if any are on screen |
 | Submit a review with line comments | pull request, review tools, and the files if any are on screen |
 | Comment on a line, mark as viewed | pull request and files |

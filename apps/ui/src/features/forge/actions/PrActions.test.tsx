@@ -88,14 +88,14 @@ function serve(change: Partial<ForgePrLifecycle>, refusal?: Error) {
   });
 }
 
-function mount(props: { press?: () => null } = {}) {
+function mount(props: { press?: () => null; partialReviews?: boolean } = {}) {
   const calls = {
     onChanged: vi.fn(),
     onHeadMoved: vi.fn(),
     onOpenPr: vi.fn(),
     press: () => ({ api: frontApi() }),
   };
-  const draw = (held: boolean, about = "") => (
+  const draw = (held: boolean, about = "", more = {}) => (
     <PrActions
       summary={summary}
       accountId="acct_1"
@@ -104,6 +104,7 @@ function mount(props: { press?: () => null } = {}) {
       held={held}
       {...calls}
       {...props}
+      {...more}
     />
   );
   const view = render(draw(false));
@@ -111,6 +112,7 @@ function mount(props: { press?: () => null } = {}) {
     ...calls,
     hold: () => view.rerender(draw(true)),
     move: () => view.rerender(draw(false, "2")),
+    lose: () => view.rerender(draw(false, "", { partialReviews: true })),
   };
 }
 
@@ -156,6 +158,33 @@ describe("merging", () => {
         action: { type: "merge", method: "merge" },
       },
     ]);
+  });
+
+  it.each([
+    ["merge", "Squash and merge"],
+    ["enable_auto_merge", "Merge when ready"],
+    ["join_merge_queue", "Add to merge queue"],
+  ] as const)("does not %s over reviews that were not all read", async (kind, name) => {
+    serve({ actions: [kind, "close"] });
+    mount({ partialReviews: true });
+    const button = await screen.findByRole("button", { name });
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(button);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(sent()).toHaveLength(0);
+    // Closing rests on no review.
+    await choose("Close pull request");
+    await waitFor(() => expect(sent()).toMatchObject([{ action: { type: "close" } }]));
+  });
+
+  it("takes a merge's question back when the reviews turn out to be incomplete", async () => {
+    serve({ actions: ["merge"] });
+    const { lose } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Squash and merge" }));
+    await screen.findByRole("alertdialog");
+    lose();
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(sent()).toHaveLength(0);
   });
 
   it("takes an open question back once the controls are held", async () => {

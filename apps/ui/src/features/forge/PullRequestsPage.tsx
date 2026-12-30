@@ -60,7 +60,7 @@ import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
 import { HeldButton } from "@/components/ui/tips";
 import { Tip } from "@/components/ui/tooltip";
 import { PrActions } from "@/features/forge/actions/PrActions";
-import { hasNoActions, PANEL_ACTIONS } from "@/features/forge/actions/plan";
+import { hasNoActions, NEEDS_REVIEWS, PANEL_ACTIONS } from "@/features/forge/actions/plan";
 import { PrArtifacts } from "@/features/forge/artifacts";
 import { draftPlace, useCommentDrafts } from "@/features/forge/commentDrafts";
 import {
@@ -95,6 +95,7 @@ import { useRowIntent } from "@/features/forge/list/useRowIntent";
 import {
   actingName,
   BlockReasons,
+  PartialReviews,
   PrActionsPanel,
   ReviewButtons,
 } from "@/features/forge/PrActions";
@@ -168,6 +169,7 @@ import {
   requiredMark,
   rerunAction,
   reviewChip,
+  reviewVerdict,
   shortSha,
   stateLabel,
   summaryChecksLabel,
@@ -1216,7 +1218,7 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
               {visiblePrs.map((pr, index) => {
                 const state = stateLabel(pr.state);
                 const checks = summaryChecksLabel(pr.checks);
-                const review = reviewChip(pr.review);
+                const review = reviewChip(reviewVerdict(pr));
                 return (
                   <PrRow
                     key={`${pr.repo.owner}/${pr.repo.repo}#${pr.number}`}
@@ -1996,6 +1998,7 @@ function PrDetail({
             base,
             baseSha: detail.base_sha,
             forgeHead,
+            partialReviews: detail.summary.reviews_incomplete === true,
             passed: known.filter(
               (head) => !sameCommit(head, forgeHead) && !sameCommit(head, value.summary.head_sha),
             ),
@@ -2441,6 +2444,7 @@ function PrDetail({
           base: after.summary.base_branch,
           baseSha: after.base_sha,
           forgeHead: after.summary.head_sha,
+          partialReviews: after.summary.reviews_incomplete === true,
         },
       });
       setError(null);
@@ -2542,7 +2546,12 @@ function PrDetail({
    * when the head has moved; the next read of the actions then says so.
    */
   const act = async (action: ForgePrAction) => {
-    const go = action.type === "resolve_thread" ? press("resolve") : press("decide");
+    const go =
+      action.type === "resolve_thread"
+        ? press("resolve")
+        : action.type === "merge"
+          ? press("merge")
+          : press("decide");
     const seenHead = go?.from.head;
     if (!go || !seenHead || !beginPrWrite(place, "act", actingName(action))) return;
     const words = action.type === "review" ? action.body : "";
@@ -3056,6 +3065,16 @@ function PrDetail({
       (startIn ? null : t("start.needsProject")))
     : null;
   const deciding = can("decide");
+  /**
+   * The forge did not give all the reviews: no verdict stands, and what merges
+   * waits for them while the rest goes on. A row alone does not say so.
+   */
+  const partial =
+    pr?.summary.reviews_incomplete === true ||
+    (deciding && !can("merge")) ||
+    (can("lifecycle") && !can("mergeFromHeader"))
+      ? { reading: loading, retry: () => setDetailNonce((value) => value + 1) }
+      : null;
   /** The lines on screen are of the commit in the header. */
   const lines = can("lines");
   /** Nothing but its row is known, and the read failed. */
@@ -3176,7 +3195,8 @@ function PrDetail({
             accountId={account.account_id}
             about={about}
             held={!can("stack")}
-            press={() => press("stack")}
+            partialReviews={partial !== null}
+            press={(action) => (action === "merge" ? press("mergeFromHeader") : press("stack"))}
             onOpenPr={onOpenPr}
             onChanged={() => refreshInPlace(true)}
           />
@@ -3189,8 +3209,9 @@ function PrDetail({
             about={about}
             {...(panel ? { elsewhere: PANEL_ACTIONS } : {})}
             held={acting !== null || !can("lifecycle")}
+            partialReviews={partial !== null}
             press={(action) => {
-              const go = press("lifecycle");
+              const go = NEEDS_REVIEWS.has(action) ? press("mergeFromHeader") : press("lifecycle");
               if (!go || !beginPrWrite(place, "act", action)) return null;
               lifecycleFrom.current = go.from;
               return go;
@@ -3911,6 +3932,7 @@ function PrDetail({
                     checks={run.read && !otherChecks ? checks : null}
                     error={actionsError}
                     settling={!deciding}
+                    reviews={partial}
                     moved={moved}
                     doubt={inDoubt ? (loading ? "reading" : "failed") : null}
                     acting={acting}
@@ -4003,9 +4025,11 @@ function PrDetail({
                   </div>
                 )
               ) : pr.reviewers.length === 0 ? (
-                <p className="q-faint" style={{ fontSize: 12, margin: "4px 0" }}>
-                  {t("side.noReviews")}
-                </p>
+                partial ? null : (
+                  <p className="q-faint" style={{ fontSize: 12, margin: "4px 0" }}>
+                    {t("side.noReviews")}
+                  </p>
+                )
               ) : (
                 pr.reviewers.map((review) => (
                   <div className="q-chk" key={review.author}>
@@ -4031,6 +4055,7 @@ function PrDetail({
                   </div>
                 ))
               )}
+              {partial ? <PartialReviews words="unknown" {...partial} /> : null}
               <ReviewerPicker
                 discussion={discussion}
                 repo={repo}
