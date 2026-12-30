@@ -35,6 +35,7 @@ import { glyphForThread, isTurnRunning } from "@/lib/agent";
 import { useMultilineEnter } from "@/lib/chatSettings";
 import { belowDraft } from "@/lib/drafts";
 import { isUnread } from "@/lib/inbox";
+import { isAltGraph } from "@/lib/keybindings";
 import { isImeKey, isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
 import { ensureThread, getState, openThread, sendMessage, useApp } from "@/lib/store/appStore";
 import { stableThreadId } from "@/lib/store/machines";
@@ -192,12 +193,8 @@ function AskForm({
         disabled={reason !== null || busy}
         onChange={(event) => written.type({ text: event.currentTarget.value })}
         onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
-          if (event.key === "Backspace" && (event.metaKey || event.ctrlKey)) {
-            event.stopPropagation();
-            return;
-          }
-          // An IME's confirming Enter never submits.
-          if (isImeKey(event)) return;
+          // An IME's confirming Enter never submits, nor does AltGr's.
+          if (isImeKey(event) || event.altKey || isAltGraph(event)) return;
           if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();
             void submit();
@@ -378,16 +375,14 @@ function SideChatView({
           className={`min-h-10 ${QUIET_FOCUS}`}
           onChange={(event) => written.type({ text: event.currentTarget.value })}
           onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
-            if (event.key === "Backspace" && (event.metaKey || event.ctrlKey)) {
-              event.stopPropagation();
-              return;
-            }
-            // An IME's confirming Enter and an on-screen keyboard's plain
-            // Enter never send; the button does. Cmd/Ctrl+Enter always sends,
-            // so it never reaches the page's approve shortcut.
+            // An IME's confirming Enter, one with Alt or AltGr and an on-screen
+            // keyboard's plain Enter never send; the button does.
+            // Cmd/Ctrl+Enter always sends.
             if (
               event.key === "Enter" &&
               !event.shiftKey &&
+              !event.altKey &&
+              !isAltGraph(event) &&
               !isImeKey(event) &&
               (event.metaKey || event.ctrlKey || (!multiline && !isSoftwareKeyboardEnter(event)))
             ) {

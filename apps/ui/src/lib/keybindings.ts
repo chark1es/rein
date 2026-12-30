@@ -656,16 +656,34 @@ export function physicalKey(event: KeyPress): string | null {
   return key.length > 0 && key !== "unidentified" && key !== "dead" ? key : null;
 }
 
+/** Whether an Alt key that is no AltGr is down, by the keys pressed themselves. */
+const alt = { down: false };
+
+if (typeof window !== "undefined") {
+  const note = (event: KeyboardEvent) => {
+    // AltGr names itself; where a layout has none, the right key is an Alt too.
+    if (event.key === "Alt") alt.down = event.type === "keydown";
+    else if (event.key === "AltGraph" || !event.altKey) alt.down = false;
+  };
+  window.addEventListener("keydown", note, { capture: true, passive: true });
+  window.addEventListener("keyup", note, { capture: true, passive: true });
+  // Let go in another window: Alt+Tab.
+  window.addEventListener("blur", () => {
+    alt.down = false;
+  });
+}
+
 /** What tells AltGr from the Ctrl and Alt it may be reported as. */
 type AltGraphPress = { getModifierState?: (key: "AltGraph") => boolean };
 
 /**
  * Whether AltGr is held, which types a character on many layouts and is never
- * part of a shortcut: Windows reports it as Ctrl+Alt. A Mac has none, and
- * Firefox answers for its Option key there.
+ * part of a shortcut: Windows reports it as Ctrl+Alt. Firefox there answers the
+ * same for the two keys themselves, so an Alt key seen going down decides. A
+ * Mac has no AltGr, and Firefox answers for its Option key.
  */
 export function isAltGraph(event: AltGraphPress, apple = isApplePlatform): boolean {
-  return !apple && (event.getModifierState?.("AltGraph") ?? false);
+  return !apple && !alt.down && (event.getModifierState?.("AltGraph") ?? false);
 }
 
 export function chordFromEvent(
