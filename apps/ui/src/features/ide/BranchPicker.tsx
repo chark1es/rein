@@ -82,14 +82,19 @@ function useBranchPages(target: { host: HostId; workspace: string }, query: stri
         answer ??= await page(null);
         if (!live()) return;
         const { branches, default_base, current, next_cursor } = answer;
-        setPages((before) => ({
-          query: needle,
-          branches: from === null ? branches : [...before.branches, ...branches],
-          next: next_cursor ?? null,
-          defaultBase: default_base,
-          current: current ?? null,
-          status: "idle",
-        }));
+        setPages((before) =>
+          // The list this page goes on from was read again meanwhile.
+          from !== null && before.next !== from
+            ? before
+            : {
+                query: needle,
+                branches: from === null ? branches : [...before.branches, ...branches],
+                next: next_cursor ?? null,
+                defaultBase: default_base,
+                current: current ?? null,
+                status: "idle",
+              },
+        );
       } catch {
         if (live()) setPages((pages) => ({ ...pages, status: "error" }));
       }
