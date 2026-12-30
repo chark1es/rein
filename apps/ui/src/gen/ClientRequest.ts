@@ -1112,7 +1112,19 @@ host: HostId,
 /**
  * Canonical workspace root.
  */
-workspace: string, } | { "type": "mcp_list" } | { "type": "mcp_upsert", 
+workspace: string, 
+/**
+ * Case-insensitive substring for a branch page with search_details.
+ */
+query?: string, 
+/**
+ * Maximum names on a page, clamped to 1 through 200.
+ */
+limit?: number, 
+/**
+ * Continuation for the same workspace, ref snapshot and query.
+ */
+cursor?: string, } | { "type": "mcp_list" } | { "type": "mcp_upsert", 
 /**
  * Full configuration, including any new secret values.
  */

@@ -20,6 +20,7 @@
 //! LSP, debuggers and extensions are explicitly out of scope (ADR-013): this is
 //! "look at and lightly edit the file the agent touched".
 
+mod branches;
 mod checkpoint;
 mod download;
 mod find;
@@ -90,6 +91,17 @@ struct PickerRoot {
 }
 
 impl PickerRoot {
+    fn check(&self) -> Result<(), FsError> {
+        if self.path.canonicalize().ok().as_ref() != Some(&self.path)
+            || &Self::open(self.path.clone())? != self
+        {
+            return Err(FsError::Conflict(
+                "The workspace changed. Search again.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn open(path: PathBuf) -> Result<Self, FsError> {
         let identity =
             Arc::new(same_file::Handle::from_path(&path).map_err(|e| FsError::Io(e.to_string()))?);
@@ -133,6 +145,8 @@ pub struct FsService {
     statuses: Arc<Coalescer<PathBuf, Arc<git::StatusMap>>>,
     /// The file lists names are looked up in (ADR-256).
     files: Arc<find::FileLists>,
+    /// Bounded snapshots shared by queries on one checkout.
+    branch_lists: branches::Snapshots,
     /// One walk per workspace at a time for them. `None` is a walk that
     /// failed, which answers nobody after it.
     file_walks: Arc<Coalescer<PickerRoot, Option<Arc<find::FileList>>>>,
@@ -188,6 +202,7 @@ impl FsService {
             git_changes: tokio::sync::broadcast::channel(64).0,
             statuses: Arc::new(Coalescer::new(Duration::ZERO, 64)),
             files: Arc::default(),
+            branch_lists: branches::snapshots(),
             // The kept lists hold the answers; this only joins callers.
             file_walks: Arc::new(Coalescer::new(Duration::ZERO, 1)),
         })
@@ -1114,10 +1129,7 @@ impl FsService {
                             std::time::Instant::now() < deadline
                                 && permission.as_ref().is_none_or(|p| p.check().is_ok())
                         };
-                        if !active()
-                            || PickerRoot::open(root.path.clone())? != root
-                            || root.path.canonicalize().ok().as_ref() != Some(&root.path)
-                        {
+                        if !active() || root.check().is_err() {
                             return Ok(None);
                         }
                         Ok(this.files.walk(&root, this.watcher.subscribe(), active))

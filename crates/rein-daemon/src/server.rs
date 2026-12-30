@@ -5309,11 +5309,17 @@ async fn git_backed_fs(
         } => fs_block(fs, move |fs| fs.diff_commits(&workspace, base.as_deref()))
             .await
             .map(|commits| ResponseBody::FsDiffCommits { commits }),
-        ClientRequest::FsBranches { workspace, .. } => {
-            fs_block(fs, move |fs| fs.branches(&workspace))
-                .await
-                .map(|branches| ResponseBody::FsBranches { branches })
-        }
+        ClientRequest::FsBranches {
+            workspace,
+            query,
+            limit,
+            cursor,
+            ..
+        } => fs
+            .branch_page(workspace, query, limit, cursor)
+            .await
+            .map_err(FsError::into_proto)
+            .map(|branches| ResponseBody::FsBranches { branches }),
         other => Err(not_implemented(&other)),
     }
 }

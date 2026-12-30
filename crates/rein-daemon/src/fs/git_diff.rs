@@ -1323,36 +1323,72 @@ pub fn commits(workspace: &Path, requested: Option<&str>) -> Result<FsDiffCommit
 
 /// Local and remote-tracking branch names, plus the default base when one resolves.
 pub fn branches(workspace: &Path) -> Result<rein_protocol::FsBranchList, FsError> {
+    branch_list(workspace, false)
+}
+
+pub(super) fn branch_list(
+    workspace: &Path,
+    paged: bool,
+) -> Result<rein_protocol::FsBranchList, FsError> {
     let repo = repository_root(workspace)
         .ok_or_else(|| FsError::NotFound("This workspace is not a git repository.".into()))?;
-    let out = run_git(
-        &repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname)",
-            "refs/heads",
-            "refs/remotes",
-        ],
-    )?;
+    let mut args = vec!["for-each-ref", "--format=%(refname)"];
+    if paged {
+        args.push("--count=100001");
+    }
+    args.extend(["refs/heads", "refs/remotes"]);
+    let out = run_git(&repo, &args)?;
+    if paged
+        && (out.len() > 8 * 1024 * 1024 || out.iter().filter(|b| **b == b'\n').count() > 100_000)
+    {
+        return Err(FsError::TooLarge(
+            "This repository has too many branches to index.".into(),
+        ));
+    }
+    let current = if paged {
+        run_git_ok(&repo, &["symbolic-ref", "--quiet", "HEAD"])
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|name| crate::worktrees::git::branch_of_ref(&name))
+            .filter(|name| valid_base_name(name))
+    } else {
+        None
+    };
+    Ok(rein_protocol::FsBranchList {
+        branches: branch_names(&out),
+        default_base: default_base_name(workspace),
+        current,
+        next_cursor: None,
+    })
+}
+
+fn branch_names(out: &[u8]) -> Vec<String> {
     let mut local = BTreeSet::new();
     let mut remote = BTreeSet::new();
-    for line in text_of(&out).lines() {
+    for bytes in out.split(|b| *b == b'\n') {
+        let Ok(line) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        let line = line.trim_end_matches('\r');
         if let Some(name) = line.strip_prefix("refs/heads/") {
             if !name.is_empty() {
                 local.insert(name.to_owned());
             }
-        } else if let Some(name) = line.strip_prefix("refs/remotes/") {
-            if !name.is_empty() && !name.ends_with("/HEAD") {
-                remote.insert(name.to_owned());
-            }
+        } else if let Some(name) = line.strip_prefix("refs/remotes/")
+            && !name.is_empty()
+            && !name.ends_with("/HEAD")
+        {
+            remote.insert(name.to_owned());
         }
     }
-    let mut branches: Vec<String> = local.into_iter().collect();
-    branches.extend(remote);
-    Ok(rein_protocol::FsBranchList {
-        branches,
-        default_base: default_base_name(workspace),
-    })
+    remote.retain(|name| !local.contains(name));
+    local.into_iter().chain(remote).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn branches_deduplicate_local_names_and_skip_malformed_refs() {
+    let names=branch_names(b"refs/remotes/origin/topic\nrefs/heads/origin/topic\nrefs/remotes/origin/HEAD\nrefs/heads/bad\xff\nrefs/heads/main\n");
+    assert_eq!(names, ["main", "origin/topic"]);
 }
 
 /// Pin HEAD for both the path lookup and any rename detection. Only an
