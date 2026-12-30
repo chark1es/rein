@@ -214,8 +214,15 @@ impl FsService {
     /// [`FsService::workspace`], which canonicalises their input and compares it
     /// against this list.
     pub fn allow_root(&self, path: impl AsRef<Path>) -> Result<PathBuf, FsError> {
+        self.allow_checked(path.as_ref(), false)
+    }
+
+    pub(crate) fn allow_project(&self, path: &Path) -> Result<PathBuf, FsError> {
+        self.allow_checked(path, true)
+    }
+
+    fn allow_checked(&self, path: &Path, project: bool) -> Result<PathBuf, FsError> {
         let canonical = path
-            .as_ref()
             .canonicalize()
             .map_err(|error| FsError::NotFound(format!("workspace root: {error}")))?;
         if !canonical.is_dir() {
@@ -228,6 +235,12 @@ impl FsService {
             .roots
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if project {
+            if crate::service::strip_verbatim_prefix(canonical.clone()) != path {
+                return Err(FsError::Conflict("The project folder changed.".into()));
+            }
+            check_permission()?;
+        }
         if !roots.iter().any(|root| root.canonical == canonical) {
             roots.push(Root {
                 canonical: canonical.clone(),

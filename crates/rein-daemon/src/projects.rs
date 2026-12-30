@@ -20,6 +20,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::server::check_effect;
 use chrono::Utc;
 use rein_protocol::{
     CloneStage, CloneState, DirectoryListing, HostId, ProjectClone, ProjectCloneEvent,
@@ -219,6 +220,7 @@ impl ProjectService {
                 let folder = segment(&folder)?;
                 let path = parent.join(folder);
                 self.refuse_chats_root(&path)?;
+                check_effect()?;
                 match std::fs::create_dir(&path) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -294,7 +296,9 @@ impl ProjectService {
         picker_path(&path)?;
         self.refuse_chats_root(&path)?;
         let path_text = path.display().to_string();
+        let git = path.join(".git").exists();
         let mut projects = self.projects.lock().await;
+        check_effect()?;
         // A project added before paths were simplified on Windows is stored as
         // `\\?\C:\...`; re-adding the same folder must still find it.
         if let Some(existing) = projects.iter().find(|project| {
@@ -314,14 +318,16 @@ impl ProjectService {
                 .unwrap_or_else(|| folder_name(&path)),
             path: path_text,
             created_at: Utc::now(),
-            git: path.join(".git").exists(),
+            git,
             repo: None,
         };
-        projects.push(project.clone());
-        self.save(&projects)?;
+        let mut next = projects.clone();
+        next.push(project.clone());
+        self.save(&next)?;
+        *projects = next;
         drop(projects);
         if let Some(fs) = &self.fs
-            && let Err(error) = fs.allow_root(&project.path)
+            && let Err(error) = fs.allow_project(&path)
         {
             tracing::warn!(path = %project.path, %error, "the IDE cannot browse the new project");
         }
@@ -401,6 +407,7 @@ impl ProjectService {
         }
         let root = root.filter(|root| *root != self.default_managed_root());
         let projects = self.projects.lock().await;
+        check_effect()?;
         let previous = std::mem::replace(&mut *lock(&self.managed_root), root);
         if let Err(error) = self.save(&projects) {
             *lock(&self.managed_root) = previous;
@@ -447,6 +454,7 @@ impl ProjectService {
             None => {
                 let root = self.managed_root();
                 picker_path(&root)?;
+                check_effect()?;
                 std::fs::create_dir_all(&root).map_err(|error| {
                     ProtoError::new(
                         ProtoErrorCode::Internal,
@@ -558,6 +566,7 @@ impl ProjectService {
             {
                 return Err(already_cloning(&path));
             }
+            check_effect()?;
             jobs.insert(
                 clone_id.clone(),
                 CloneJob {
@@ -574,11 +583,15 @@ impl ProjectService {
         });
 
         let service = Arc::clone(self);
-        tokio::spawn(async move {
-            service
-                .run_clone(clone_id, parent, url, path, fresh, name, cancel_rx)
-                .await;
-            let _ = ended_tx.send(true);
+        let permission = crate::server::current_permission();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            runtime.block_on(crate::server::checked_task(permission, async move {
+                service
+                    .run_clone(clone_id, parent, url, path, fresh, name, cancel_rx)
+                    .await;
+                let _ = ended_tx.send(true);
+            }))
         });
         Ok(clone)
     }
@@ -599,6 +612,7 @@ impl ProjectService {
             if job.clone.state != CloneState::Running {
                 return Ok(job.clone.clone());
             }
+            check_effect()?;
             let _ = job.cancel.send(true);
             job.ended.clone()
         };
@@ -711,6 +725,7 @@ impl ProjectService {
                 return Err(None);
             }
             self.refuse_chats_root(&path).map_err(Some)?;
+            check_effect().map_err(Some)?;
             if fresh {
                 std::fs::create_dir(&path).map_err(|e| {
                     Some(internal(format!(
@@ -724,6 +739,7 @@ impl ProjectService {
             }
             let opened =
                 same_file::Handle::from_path(&path).map_err(|e| Some(internal(e.to_string())))?;
+            check_effect().map_err(Some)?;
             self.note_unfinished(record.clone());
             let result = clone::run(
                 &parent,
@@ -781,6 +797,7 @@ impl ProjectService {
                 self.forget_unfinished(&path);
                 return Err(Some(internal("The clone destination changed.")));
             }
+            check_effect().map_err(Some)?;
             if let Err(failure) = result {
                 if is_empty_dir(&path) {
                     if fresh {
@@ -853,13 +870,15 @@ impl ProjectService {
             return Err(invalid("a project needs a name", "Type a name."));
         }
         let mut projects = self.projects.lock().await;
-        let project = projects
+        let mut next = projects.clone();
+        let project = next
             .iter_mut()
             .find(|project| project.id == project_id)
             .ok_or_else(|| not_found(project_id))?;
         project.name = name.to_owned();
         let project = project.clone();
-        self.save(&projects)?;
+        self.save(&next)?;
+        *projects = next;
         drop(projects);
         Ok(repo::described(project))
     }
@@ -868,11 +887,14 @@ impl ProjectService {
     pub async fn remove(&self, project_id: &str) -> Result<(), ProtoError> {
         let mut projects = self.projects.lock().await;
         let before = projects.len();
-        projects.retain(|project| project.id != project_id);
-        if projects.len() == before {
+        let mut next = projects.clone();
+        next.retain(|project| project.id != project_id);
+        if next.len() == before {
             return Err(not_found(project_id));
         }
-        self.save(&projects)
+        self.save(&next)?;
+        *projects = next;
+        Ok(())
     }
 
     /// Lists the folders inside one directory.
@@ -973,6 +995,7 @@ impl ProjectService {
             managed_root,
         })
         .map_err(|error| internal(format!("could not encode projects: {error}")))?;
+        check_effect()?;
         crate::atomic_file::write_atomic(&self.path, &body)
             .map_err(|error| internal(format!("could not save projects: {error}")))
     }
@@ -1029,7 +1052,8 @@ fn already_cloning(path: &Path) -> ProtoError {
 fn discard_partial(record: &Unfinished) -> bool {
     let path = &record.path;
     let git = path.join(".git");
-    if record.owner.is_empty()
+    if check_effect().is_err()
+        || record.owner.is_empty()
         || canonical(path).ok().as_ref() != Some(path)
         || !holds_only_git(path)
         || git.is_symlink()
@@ -1051,6 +1075,9 @@ fn discard_partial(record: &Unfinished) -> bool {
     let Ok(opened) = same_file::Handle::from_path(&git) else {
         return false;
     };
+    if check_effect().is_err() {
+        return false;
+    }
     let Ok(temp) = tempfile::Builder::new()
         .prefix(".rein-cleanup-")
         .tempdir_in(path)
@@ -1059,13 +1086,14 @@ fn discard_partial(record: &Unfinished) -> bool {
     };
     let quarantine = temp.keep();
     let moved = quarantine.join("partial");
-    if std::fs::rename(&git, &moved).is_err() {
+    if check_effect().is_err() || std::fs::rename(&git, &moved).is_err() {
         let _ = std::fs::remove_dir(&quarantine);
         return false;
     }
     if moved.is_symlink()
         || same_file::Handle::from_path(&moved).ok().as_ref() != Some(&opened)
         || crate::worktrees::git::read_bounded(&moved.join("config")).as_ref() != Some(&config)
+        || check_effect().is_err()
         || std::fs::remove_dir_all(&moved).is_err()
     {
         return false;
@@ -1441,6 +1469,7 @@ async fn git(cwd: &Path, args: &[&str], timeout: Duration) -> Result<(), ProtoEr
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    check_effect()?;
     let output = tokio::time::timeout(timeout, command.output())
         .await
         .map_err(|_| internal(format!("git {} took too long and was stopped", args[0])))?
@@ -1478,6 +1507,7 @@ async fn git_output(cwd: &Path, args: &[&str], timeout: Duration) -> Result<Stri
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    check_effect()?;
     let output = tokio::time::timeout(timeout, command.output())
         .await
         .map_err(|_| internal(format!("git {} took too long and was stopped", args[0])))?
@@ -1592,6 +1622,47 @@ mod tests {
             home.path().join("api").is_dir(),
             "removing keeps the folder"
         );
+    }
+
+    #[tokio::test]
+    async fn losing_files_before_creation_or_registration_stops_the_change() {
+        use crate::server::{Permission, checked_task};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let projects = service(data.path(), home.path());
+        let allowed = Arc::new(AtomicBool::new(false));
+        let permission = Permission::new({
+            let allowed = allowed.clone();
+            move || {
+                if allowed.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(ProtoError::plain(ProtoErrorCode::Forbidden, "revoked"))
+                }
+            }
+        });
+        let source = ProjectSource::NewFolder {
+            parent: "~".into(),
+            name: "fresh".into(),
+            git_init: false,
+        };
+        let result = checked_task(Some(permission.clone()), projects.add(source, None)).await;
+        assert_eq!(result.unwrap_err().code, ProtoErrorCode::Forbidden);
+        assert!(!home.path().join("fresh").exists());
+        let held = projects.projects.lock().await;
+        allowed.store(true, Ordering::Release);
+        let add = checked_task(
+            Some(permission),
+            projects.add(ProjectSource::Existing { path: "~".into() }, None),
+        );
+        tokio::pin!(add);
+        tokio::select! {biased; _=&mut add=>panic!("registration passed its lock"), _=tokio::task::yield_now()=>{}}
+        allowed.store(false, Ordering::Release);
+        drop(held);
+        assert_eq!(add.await.unwrap_err().code, ProtoErrorCode::Forbidden);
+        assert!(projects.list().await.is_empty());
+        assert!(!data.path().join(FILE).exists());
     }
 
     #[tokio::test]

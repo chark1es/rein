@@ -165,6 +165,7 @@ pub(super) enum Kind {
     Review,
     Listing,
     Browse,
+    Project,
     Import,
     Forge,
     Tools,
@@ -193,6 +194,9 @@ impl<'a> Job<'a> {
             | FsRename { host, .. } => (Kind::Write, Some(host)),
             ScanSessionImports { host } | ImportSessions { host, .. } => (Kind::Import, Some(host)),
             BrowseDirectories { host, .. } => (Kind::Browse, Some(host)),
+            request if handlers::projects::host(request).is_some() => {
+                (Kind::Project, handlers::projects::host(request))
+            }
             FsList { host, .. } | FsFindFiles { host, .. } | FsBranches { host, .. } => {
                 (Kind::Listing, Some(host))
             }
@@ -316,6 +320,7 @@ pub(super) struct Work {
     pub(super) files: Tail,
     active: Vec<Access>,
     pub(super) pages: Tail,
+    projects: Tail,
     slots: Arc<Semaphore>,
     requests: Arc<Semaphore>,
     replies: Arc<Semaphore>,
@@ -330,6 +335,7 @@ impl Default for Work {
             files: None,
             active: Vec::new(),
             pages: None,
+            projects: None,
             slots: Arc::new(Semaphore::new(32)),
             requests: Arc::new(Semaphore::new(BYTES)),
             replies: Arc::new(Semaphore::new(BYTES)),
@@ -413,6 +419,7 @@ impl Work {
     pub(super) fn cancel(&mut self) {
         self.generation.send_replace(());
         self.pages = None;
+        self.projects = None;
     }
 }
 
@@ -830,10 +837,16 @@ impl Connection {
         };
         let (previous, done) = if matches!(kind, Kind::History) {
             append(&mut work.pages)
+        } else if matches!(kind, Kind::Project) {
+            append(&mut work.projects)
         } else {
             (None, None)
         };
-        let write = matches!(kind, Kind::Write);
+        let write = matches!(kind, Kind::Write | Kind::Project);
+        // A background clone outlives this socket. Its Files scope is
+        // still checked at every mutation, including final registration.
+        let permission =
+            gate.permission_for(matches!(&body, ClientRequest::StartProjectClone { .. }));
         let file_turn = workspace(&body).map(|path| (work.turn(write), path.to_owned()));
         let mut cancel = work.generation.subscribe();
         let reviews = work.reviews.clone();
@@ -881,6 +894,9 @@ impl Connection {
                     Kind::Read | Kind::Write => file(&state, &origin, device, limit, body).await,
                     Kind::Import => {
                         handlers::import::deferred(&state.import, body, || gate.check()).await
+                    }
+                    Kind::Project => {
+                        handlers::projects::deferred(state.projects.clone(), body).await
                     }
                     Kind::Browse => {
                         let ClientRequest::BrowseDirectories { path, .. } = body else {
@@ -968,7 +984,7 @@ impl Connection {
                 biased;
                 _ = cancel.changed(), if !write => return,
                 _ = tokio::time::sleep_until(deadline), if timed => Err(read_timeout()),
-                result = checked_task(gate.permission(), execute) => result,
+                result = checked_task(permission, execute) => result,
             };
 
             drop(input);

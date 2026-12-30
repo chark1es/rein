@@ -203,6 +203,7 @@ pub async fn run(
     // index-pack that git starts.
     #[cfg(unix)]
     command.process_group(0);
+    crate::server::check_effect().map_err(CloneFailure::Git)?;
     let mut child = command.spawn().map_err(|error| {
         CloneFailure::Git(ProtoError::new(
             ProtoErrorCode::Internal,
