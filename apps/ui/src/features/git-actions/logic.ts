@@ -803,23 +803,16 @@ export function commitSelection(
 /**
  * The files taken out of the commit that {@link commitSelection} cannot keep out
  * of it, because nothing can be chosen from what the daemon sent, or the others
- * cannot be named. Its `paths: null` would then take them along with everything
- * else, those too that are not among the changes just now, so while there are any,
- * nothing may be committed or described.
+ * cannot be named. Its `paths: null` takes what is there when git looks, also of
+ * the staged files alone: one that is not among the changes just now can be staged
+ * again by then. So while there are any, nothing may be committed or described.
  */
 export function lostExclusions(
   status: GitThreadStatus,
   includeUnstaged: boolean,
   excluded: readonly string[],
 ): readonly string[] {
-  if (excluded.length === 0) return [];
-  const { selectable, paths } = commitSelection(status, includeUnstaged, excluded);
-  // With everything on offer, git stages what is there when it looks.
-  if (paths === null && includeUnstaged) return excluded;
-  if (selectable) return [];
-  const offered = [status.staged, ...(includeUnstaged ? [status.unstaged, status.untracked] : [])];
-  if (offered.some((set) => set.truncated)) return excluded;
-  return excluded.filter((path) => offered.some((set) => set.paths.includes(path)));
+  return commitSelection(status, includeUnstaged, excluded).paths === null ? excluded : [];
 }
 
 /** Which of `excluded` are among the changes now, or may be, where a list is cut short. */

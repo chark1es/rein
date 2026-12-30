@@ -9,6 +9,14 @@ import { repoKey } from "../route/choice";
 import type { PrRoute } from "../route/usePrRoute";
 import type { PrList } from "./listView";
 
+/** A refused read that nobody waits for any more, with what it was asked with. */
+export type LateRefusal = {
+  memory: PrMemory;
+  era: number;
+  account: string | null;
+  repo: ForgeRepoRef;
+};
+
 type Rows = {
   /** The list these rows are of. */
   of: string;
@@ -78,8 +86,11 @@ export function usePrList({
   refusals: number;
   /** What a read that starts now is made with. */
   source: () => ReadSource;
-  /** The forge refused the account here: nothing it read may stay, anywhere. */
-  onRefused: () => void;
+  /**
+   * The forge refused the account here: nothing it read may stay, anywhere. `late`
+   * is a refusal of a read that this list does not wait for any more.
+   */
+  onRefused: (late?: LateRefusal) => void;
   /** Whether the connection cut a failed read off, so it is read again by itself. */
   interrupted: () => boolean;
 }) {
@@ -117,12 +128,12 @@ export function usePrList({
   /** Counts the reads, so one that was replaced lands nowhere. */
   const read = useRef(0);
   const shown = useLatest(rows);
-  const asked = useLatest({ repo, live, onRefused });
+  const asked = useLatest({ repo, live, onRefused, memory });
 
   useEffect(() => {
     void round;
     void access;
-    const { repo: target } = asked.current;
+    const { repo: target, memory: kept } = asked.current;
     if (!target) {
       setPending(null);
       return;
@@ -160,7 +171,17 @@ export function usePrList({
         setError(null);
         setPending(null);
       } catch (cause) {
-        if (replaced()) return;
+        if (replaced()) {
+          if (kept && mayNotRead(cause)) {
+            asked.current.onRefused({
+              memory: kept,
+              era: from.era,
+              account: accountId,
+              repo: target,
+            });
+          }
+          return;
+        }
         // The connection cut it off: it is read again once that is back. Until
         // then rows stay as they are, and a page without any says what is wrong.
         if (!away && interrupted() && shown.current.prs.length > 0) return;
@@ -221,7 +242,12 @@ export function usePrList({
       }));
       setError(null);
     } catch (cause) {
-      if (replaced()) return;
+      if (replaced()) {
+        if (memory && mayNotRead(cause)) {
+          asked.current.onRefused({ memory, era: from.era, account: accountId, repo });
+        }
+        return;
+      }
       const gone = mayNotRead(cause);
       if (gone) setRows(none(key));
       setError({ message: cause instanceof Error ? cause.message : String(cause), more: !gone });

@@ -18,6 +18,7 @@ import type {
 } from "@/gen";
 import { clientProto, protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
+import { type KeptHosts, resetKeptHostsForTests, setKeptHosts } from "@/lib/keptHost";
 import { goBack } from "@/lib/platform/goBack";
 import { formDrafts } from "@/lib/sideDrafts";
 
@@ -2401,6 +2402,88 @@ describe("a connection that drops", () => {
   });
 });
 
+describe("another computer of the same name", () => {
+  let answering: string;
+  beforeEach(() => {
+    answering = "journal:first";
+    setKeptHosts({
+      ofThread: () => null,
+      ofComputer: () => null,
+      ofClient: () => answering,
+      front: () => "",
+      countOf: () => 0,
+      mayTake: () => false,
+      hasThread: () => false,
+      remember: () => undefined,
+    } satisfies KeptHosts);
+  });
+  afterEach(resetKeptHostsForTests);
+
+  const box = () => screen.getByRole<HTMLInputElement>("textbox", { name: "Search issues" });
+
+  it("is not asked for what was searched on the first", async () => {
+    const view = render(<IssuesPage />);
+    await screen.findByText("#12");
+    fireEvent.change(box(), { target: { value: "unreleased" } });
+    fireEvent.submit(box().closest("form") as HTMLFormElement);
+    await waitFor(() =>
+      expect(requestsOfType("forge_list_issues").at(-1)).toMatchObject({ query: "unreleased" }),
+    );
+    await screen.findByText("#12");
+
+    dropSession(view);
+    mock.request.mockClear();
+    answering = "journal:second";
+    reconnect(view);
+    await waitFor(() => expect(requestsOfType("forge_list_issues")).toHaveLength(1));
+    expect(requestsOfType("forge_list_issues")[0]).toMatchObject({ query: null });
+    expect(box().value).toBe("");
+  });
+
+  it("keeps the search for the same one that is back", async () => {
+    const view = render(<IssuesPage />);
+    await screen.findByText("#12");
+    fireEvent.change(box(), { target: { value: "unreleased" } });
+    dropSession(view);
+    reconnect(view);
+    await act(async () => undefined);
+    expect(box().value).toBe("unreleased");
+  });
+});
+
+describe("a listing that is refused after the page was left", () => {
+  it("is not what the next visit starts with", async () => {
+    render(<IssuesPage />);
+    await screen.findByText("#12");
+    cleanup();
+
+    let refuse = () => {};
+    const refused = new Promise<void>((resolve) => {
+      refuse = resolve;
+    });
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type !== "forge_list_issues") return mock.defaultRequest(request);
+      await refused;
+      throw new ReinRequestError(protoError("forbidden", "No access."));
+    });
+    mock.request.mockClear();
+    render(<IssuesPage />);
+    expect(screen.getByText("#12")).toBeTruthy();
+    await waitFor(() => expect(requestsOfType("forge_list_issues")).toHaveLength(1));
+    cleanup();
+    await act(async () => refuse());
+
+    mock.request.mockImplementation((request: ClientRequest) =>
+      request.type === "forge_list_issues"
+        ? new Promise<ResponseBody>(() => undefined)
+        : mock.defaultRequest(request),
+    );
+    render(<IssuesPage />);
+    await act(async () => undefined);
+    expect(screen.queryByText("#12")).toBeNull();
+  });
+});
+
 describe("a client that is replaced", () => {
   const body = () => screen.getByLabelText<HTMLTextAreaElement>("Issue description");
   const updates = () => requestsOfType("forge_update_issue");
@@ -2834,7 +2917,70 @@ describe("filing an issue", () => {
       await waitFor(() =>
         expect(within(dialog).getByRole("alert").textContent).toBe("Not your team."),
       );
-      expect(formDrafts.read(NEW_ISSUE)).toEqual({ title: "Overlap" });
+      const kept = formDrafts.read(NEW_ISSUE);
+      expect(kept).toMatchObject({ title: "Overlap" });
+      expect(kept).not.toHaveProperty("asked");
+    });
+
+    it("takes along nothing that was typed since, on another visit", async () => {
+      resetTracker({ ...ENG_TEAM, repos: {} });
+      let dialog = await openLinear();
+      await waitFor(() => expect(create(dialog).disabled).toBe(false));
+      let answer = () => {};
+      const answered = new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      let isFirst = true;
+      mock.request.mockImplementation(async (request: ClientRequest) => {
+        // Only the look that the press began takes its time.
+        if (request.type === "linear_project_teams" && isFirst) {
+          isFirst = false;
+          await answered;
+        }
+        return mock.defaultRequest(request);
+      });
+      fireEvent.click(create(dialog));
+      cleanup();
+      dialog = await openLinear();
+      fireEvent.change(within(dialog).getByLabelText("Title"), {
+        target: { value: "Overlap, and more" },
+      });
+      await act(async () => answer());
+      await waitFor(() => expect(requestsOfType("linear_create_issue")).toHaveLength(1));
+      expect(requestsOfType("linear_create_issue")[0]).toMatchObject({
+        issue: { title: "Overlap" },
+      });
+      // The mark of that send is gone with its answer, and the newer words are not.
+      await waitFor(() => expect(formDrafts.read(NEW_ISSUE)).not.toHaveProperty("asked"));
+      expect(formDrafts.read(NEW_ISSUE)).toMatchObject({ title: "Overlap, and more" });
+    });
+  });
+
+  it("goes nowhere else by itself when the place it was written for is not here", async () => {
+    let dialog = await openDialog();
+    fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Secret" } });
+    cleanup();
+    resetIssuesMemory();
+
+    // The project was hidden or removed meanwhile, and only another one is left.
+    const gadget = { ...repo, repo: "gadget" };
+    resetTracker({ repos: { "/work/widget": gadget } });
+    dialog = await openDialog();
+    expect((await within(dialog).findByRole("alert")).textContent).toContain(
+      "You wrote this for acme/widget",
+    );
+    expect(create(dialog).disabled).toBe(true);
+    fireEvent.keyDown(within(dialog).getByLabelText("Title"), { key: "Enter" });
+    expect(requestsOfType("forge_create_issue")).toHaveLength(0);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Use acme/gadget" }));
+    await waitFor(() => expect(create(dialog).disabled).toBe(false));
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    fireEvent.click(create(dialog));
+    await waitFor(() => expect(requestsOfType("forge_create_issue")).toHaveLength(1));
+    expect(requestsOfType("forge_create_issue")[0]).toMatchObject({
+      repo: gadget,
+      issue: { title: "Secret" },
     });
   });
 
@@ -3116,6 +3262,46 @@ describe("a project that is mapped anew on another device", () => {
     expect(screen.queryByText(/Printer is on fire/)).toBeNull();
     await act(async () => undefined);
     expect(requestsOfType("jira_list_issues")).toHaveLength(lists + 1);
+  });
+
+  /** The computer refuses to go on from `cursor` for as long as `when` says. */
+  const refusePlace = (when: () => boolean) => {
+    const answer = mock.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "jira_list_issues" && request.cursor !== null && when()) {
+        throw new ReinRequestError(protoError("conflict", "The list is another one now."));
+      }
+      return answer(request);
+    });
+  };
+  const places = () =>
+    requestsOfType("jira_list_issues").map((request) => (request as { cursor?: unknown }).cursor);
+
+  it("starts again at the first page when the computer refuses to go on from the last one", async () => {
+    render(<IssuesPage />);
+    await screen.findByText("Printer is on fire of jira_1");
+    let refusals = 0;
+    refusePlace(() => {
+      refusals += 1;
+      return refusals === 1;
+    });
+    const before = places().length;
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    expect(await screen.findByText("Older ticket of jira_1")).toBeTruthy();
+    expect(screen.getByText("Printer is on fire of jira_1")).toBeTruthy();
+    expect(places().slice(before)).toEqual(["page-2", null, "page-2"]);
+  });
+
+  it("lists the new project when the old one's place is refused", async () => {
+    render(<IssuesPage />);
+    await screen.findByText("Printer is on fire of jira_1");
+    remap();
+    refusePlace(() => true);
+    const before = places().length;
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    expect(await screen.findByText("Printer is on fire of jira_2")).toBeTruthy();
+    expect(screen.queryByText(/of jira_1/)).toBeNull();
+    expect(places().slice(before)).toEqual(["page-2", null]);
   });
 
   it("is listed as before by a daemon that does not say where it read", async () => {

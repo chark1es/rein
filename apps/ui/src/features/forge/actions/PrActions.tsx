@@ -32,6 +32,7 @@ import {
   MenuTrigger,
 } from "@/components/ui/menu";
 import { Tip } from "@/components/ui/tooltip";
+import { wasRefused } from "@/features/forge/writeOnce";
 import type {
   ForgeLifecycleMergeMethod,
   ForgePrActionKind,
@@ -184,7 +185,7 @@ export function PrActions({
     } catch (cause) {
       failure = cause;
       pushToast({
-        title: t("lifecycle.failed"),
+        title: wasRefused(cause) ? t("lifecycle.failed") : t("toast.actUnknown", { number }),
         description: cause instanceof Error ? cause.message : String(cause),
         variant: "error",
       });

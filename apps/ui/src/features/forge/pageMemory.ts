@@ -19,14 +19,26 @@ import { repoKey } from "./route/choice";
 import type { WorkspaceRemotes } from "./route/useWorkspaceRemotes";
 
 /**
- * Whose memory it is: the key of the computer in front, null for none, and its
- * daemon's own host id, null until the daemon said it.
+ * Whose memory it is: the key of the computer in front, null for none, its
+ * daemon's own host id, null until the daemon said it, and the computer the
+ * connection is with (`clientOwner`), null while nothing says.
  */
-export type Owner = { machine: string | null; host: string | null };
+export type Owner = { machine: string | null; host: string | null; computer?: string | null };
 
-/** Whether both are the same computer. A host that is not known yet decides nothing. */
+/** Whether both are the same computer. What is not known yet decides nothing. */
 export function sameOwner(a: Owner, b: Owner): boolean {
-  return a.machine === b.machine && (a.host === null || b.host === null || a.host === b.host);
+  const agree = (x: string | null = null, y: string | null = null) =>
+    x === null || y === null || x === y;
+  return a.machine === b.machine && agree(a.host, b.host) && agree(a.computer, b.computer);
+}
+
+/** What `next` says of the same computer, and what only `before` said. */
+export function noteOwner(before: Owner | null, next: Owner): Owner {
+  return {
+    machine: next.machine,
+    host: next.host ?? before?.host ?? null,
+    computer: next.computer ?? before?.computer ?? null,
+  };
 }
 
 /** Names one list: the account that reads it, its repository, and which rows. */
@@ -158,6 +170,17 @@ export class PrMemory {
     this.ahead.clear();
   }
 
+  /**
+   * A refusal that nobody waits for any more: the page was left, or asks for
+   * something else by now. What another visit starts with goes all the same. False
+   * when another refusal said so since that read was asked for, in `era`.
+   */
+  forgetLate(era: number, account: string | null, repo: ForgeRepoRef): boolean {
+    if (era !== this.era) return false;
+    this.forgetRepo(account, repo);
+    return true;
+  }
+
   /** Everything an account read: rows, pull requests and reads on their way. */
   forgetRead(): void {
     this.era += 1;
@@ -179,7 +202,7 @@ let memories = new WeakMap<ReinClient, PrMemory>();
 export function prMemory(client: ReinClient, owner: Owner | null = null): PrMemory {
   const known = memories.get(client);
   if (known && (!owner || !known.owner || sameOwner(known.owner, owner))) {
-    if (owner && (!known.owner || owner.host !== null)) known.owner = owner;
+    if (owner) known.owner = noteOwner(known.owner, owner);
     return known;
   }
   const memory = new PrMemory(owner);

@@ -233,6 +233,7 @@
     },
     "noCommitYet": "sin commits todavía",
     "before": "Antes: {{place}}",
+    "fetchesFrom": "Trae los cambios de {{url}}",
     "now": "Ahora: {{place}}",
     "noDestination": {
       "several": "Este espacio de trabajo tiene varios remotos y rein no adivina adónde va un push: ninguno es origin, o el elegido tiene más de una dirección. Elige uno en una terminal y actualiza:",

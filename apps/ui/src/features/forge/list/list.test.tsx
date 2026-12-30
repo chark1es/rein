@@ -5,6 +5,7 @@ import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type { ClientRequest, ForgePrState, ForgePrSummary, ResponseBody } from "@/gen";
+import { clientProto, protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => ({
@@ -165,7 +166,9 @@ function serve(refused: number[] = []) {
   mock.request.mockImplementation(async (request) => {
     if (request.type === "forge_get_pr") throw new Error("not read");
     if (request.type !== "forge_apply_pr_lifecycle") throw new Error(`unexpected ${request.type}`);
-    if (refused.includes(request.number)) throw new Error("you may not close this");
+    if (refused.includes(request.number)) {
+      throw new ReinRequestError(protoError("forbidden", "you may not close this"));
+    }
     return {
       type: "forge_pr_lifecycle_applied",
       outcome: { action: request.action.type, commit: null, opened: null, in_progress: false },
@@ -224,6 +227,32 @@ describe("closing from the list", () => {
     expect(alert.textContent).toContain("#1 was not changed. you may not close this");
     expect(alert.closest("[data-pr-number]")?.getAttribute("data-pr-number")).toBe("1");
     expect(mock.toast).toHaveBeenCalledWith(expect.objectContaining({ variant: "error" }));
+  });
+
+  it("tells a lost answer, and a look-up that failed, from a refusal", async () => {
+    const close = async () => {
+      fireEvent.click(handle(1));
+      const dialog = await screen.findByRole("alertdialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: /^Close/ }));
+      return (await screen.findByRole("alert")).textContent;
+    };
+    mock.request.mockImplementation(async (request) => {
+      if (request.type === "forge_get_pr_lifecycle") throw new Error("the forge is busy");
+      throw new ReinRequestError(clientProto("internal", "requestTimeout"));
+    });
+    render(<List rows={[pr(1)]} />);
+    expect(await close()).toContain("Whether #1 was changed is not known.");
+    expect(mock.toast).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: "Whether 1 pull request was changed is not known." }),
+    );
+    cleanup();
+
+    // Its commit has to be looked up first, so nothing was asked of the forge yet.
+    render(<List rows={[pr(1, { head_sha: null })]} />);
+    expect(await close()).toContain("#1 was not changed. the forge is busy");
+    expect(mock.toast).toHaveBeenLastCalledWith(
+      expect.objectContaining({ title: "1 pull request was not changed." }),
+    );
   });
 
   it("closes with the account the question was asked for", async () => {

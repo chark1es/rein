@@ -1213,6 +1213,33 @@ describe("the thread a pull request goes to", () => {
     ]);
   });
 
+  it("may have reached the agent when the answer was lost, and leads to its thread", async () => {
+    let cause = new ReinRequestError(clientProto("internal", "requestTimeout"));
+    withThreads([thread("Widget fix", { branch: "alice/fix" })], (request) => {
+      if (request.type === "forge_hand_pr_to_agent") throw cause;
+      return null;
+    });
+    await openPr();
+    const hand = screen.getByRole<HTMLButtonElement>("button", { name: "Hand PR to agent" });
+    await waitFor(() => expect(hand.disabled).toBe(false));
+    fireEvent.click(hand);
+    await waitFor(() => expect(pushToast).toHaveBeenCalledTimes(1));
+    const lost = vi.mocked(pushToast).mock.calls[0]?.[0];
+    expect(lost?.title).toBe("Whether the agent has the PR is not known.");
+    expect(openThread).not.toHaveBeenCalled();
+    lost?.action?.onClick();
+    expect(openThread).toHaveBeenCalledWith("Widget fix");
+
+    cause = new ReinRequestError(protoError("forbidden", "not yours"));
+    await waitFor(() => expect(hand.disabled).toBe(false));
+    fireEvent.click(hand);
+    await waitFor(() => expect(pushToast).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(pushToast).mock.calls[1]?.[0]).toMatchObject({
+      title: "The PR was not handed to an agent.",
+      description: "not yours",
+    });
+  });
+
   it("prefers the linked thread, and hands over only the conversation it was asked for", async () => {
     const conversation: ForgeReviewThread = {
       thread_id: "PRRT_1",
@@ -1455,7 +1482,8 @@ describe("a pull request being written", () => {
       }
       if (request.type !== "forge_open_pr") return null;
       head = "b".repeat(40);
-      throw new Error("the request timed out");
+      // What the app's own client says when no answer comes.
+      throw new ReinRequestError(clientProto("internal", "requestTimeout"));
     });
     fireEvent.click(submit());
     await screen.findByText(/another latest commit now/);
@@ -2983,6 +3011,105 @@ describe("acting only on what was read", () => {
       expect(memory.detail(place)?.pr).toBeTruthy();
     },
   );
+
+  /** From now on `type` is refused, but only once that is let go. */
+  const refuseLater = (type: ClientRequest["type"]) => {
+    let refuse: () => void = () => {};
+    const refused = new Promise<void>((resolve) => {
+      refuse = resolve;
+    });
+    const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type !== type) return served(request);
+      await refused;
+      throw new ReinRequestError(protoError("forbidden", "no access"));
+    });
+    return () => act(async () => refuse());
+  };
+
+  it.each([
+    ["comments", "forge_list_pr_comments"],
+    ["checks", "forge_list_checks"],
+    ["commits", "forge_list_pr_commits"],
+    ["diff", "forge_get_pr_diff"],
+  ] as const)("forgets %s that are refused after the page was left", async (part, type) => {
+    await openPr();
+    await usable("Approve");
+    const memory = prMemory(mock.client as unknown as ReinClient);
+    const place = prPlace(null, "acct_1", repo, 7);
+    await waitFor(() => expect(memory.detail(place)?.[part]).toBeTruthy());
+    cleanup();
+
+    hold("forge_get_pr");
+    const refuse = refuseLater(type);
+    const before = requestsOfType(type);
+    await openPr();
+    await waitFor(() => expect(requestsOfType(type)).toBe(before + 1));
+    cleanup();
+    expect(memory.detail(place)?.[part]).toBeTruthy();
+    await refuse();
+    expect(memory.detail(place)?.[part]).toBeNull();
+    expect(memory.detail(place)?.pr).toBeTruthy();
+  });
+
+  it.each(["forge_get_pr", "forge_list_prs"] as const)(
+    "forgets the repository when %s is refused after the page was left",
+    async (type) => {
+      await openPr();
+      await usable("Approve");
+      const memory = prMemory(mock.client as unknown as ReinClient);
+      const place = prPlace(null, "acct_1", repo, 7);
+      await waitFor(() => expect(memory.detail(place)).not.toBeNull());
+      cleanup();
+
+      const refuse = refuseLater(type);
+      const before = requestsOfType(type);
+      render(<PullRequestsPage />);
+      if (type === "forge_get_pr") {
+        fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
+      }
+      await waitFor(() => expect(requestsOfType(type)).toBe(before + 1));
+      cleanup();
+      expect(memory.detail(place)).not.toBeNull();
+      await refuse();
+      expect(memory.detail(place)).toBeNull();
+    },
+  );
+
+  it("reads the list again when a pull request that was closed is refused", async () => {
+    const refuse = refuseLater("forge_get_pr");
+    render(<PullRequestsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
+    await waitFor(() => expect(requestsOfType("forge_get_pr")).toBe(1));
+    fireEvent.click(button("Pull requests"));
+    await waitFor(() => expect(requestsOfType("forge_list_prs")).toBe(2));
+    await settle();
+    await refuse();
+    // It says for itself whether it may stay, and does not wait for ever.
+    await waitFor(() => expect(requestsOfType("forge_list_prs")).toBe(3));
+    expect(await screen.findByRole("button", { name: /Fix the widget/ })).toBeTruthy();
+  });
+
+  it("does not say that checks did not run again when the answer was lost", async () => {
+    await openPr();
+    await usable("Re-run failed");
+    const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_rerun_checks") {
+        throw new ReinRequestError(clientProto("internal", "requestTimeout"));
+      }
+      return served(request);
+    });
+    vi.mocked(pushToast).mockClear();
+    const before = requestsOfType("forge_list_checks");
+    fireEvent.click(button("Re-run failed"));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Whether the checks run again is not known." }),
+      ),
+    );
+    await waitFor(() => expect(requestsOfType("forge_list_checks")).toBeGreaterThan(before));
+  });
 
   it("has the comment box where it stays, before the pull request is read again", async () => {
     await openPr();
