@@ -27,8 +27,6 @@ use crate::journal::WireEvent;
 thread_local! {
     /// Test-only: make the next this-many durability flushes fail.
     static FAIL_SYNC: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    #[cfg(unix)]
-    static IGNORE_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_PARTIAL_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test-only: every folder `sync_dir` has flushed, in order.
     static DIR_SYNCS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -482,6 +480,10 @@ impl RestoreRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RestoreRecordEntry {
     path: String,
+    /// A filesystem with synthetic permissions cannot verify a mode.
+    /// Older journals still require their recorded mode or executable bit.
+    #[serde(default)]
+    mode_unknown: bool,
     /// One random name for each direction, durable before either write.
     /// A UUID cannot redirect cleanup to another directory.
     #[serde(default)]
@@ -715,7 +717,7 @@ pub(crate) fn apply_restore(prepared: &PreparedRestore) -> Result<FileRestore, S
     };
     let mut written = Vec::new();
     for (index, op) in prepared.ops.iter().enumerate() {
-        if op.already_matches() {
+        if op.already_matches(prepared.entries[index].mode_unknown) {
             // The path already holds the checkpoint's bytes and mode: nothing
             // to write, and nothing to report as restored.
             continue;
@@ -759,7 +761,7 @@ pub(crate) fn apply_restore(prepared: &PreparedRestore) -> Result<FileRestore, S
 
 impl RestoreOp {
     /// Whether the path already is exactly what this op would make it.
-    fn already_matches(&self) -> bool {
+    fn already_matches(&self, mode_unknown: bool) -> bool {
         match &self.change {
             RestoreChange::File {
                 bytes, executable, ..
@@ -771,7 +773,7 @@ impl RestoreOp {
                     return false;
                 }
                 fs::read(&self.absolute).is_ok_and(|current| current == *bytes)
-                    && is_executable(&meta) == *executable
+                    && (mode_unknown || is_executable(&meta) == *executable)
             }
             RestoreChange::Symlink { target } => {
                 self.absolute
@@ -805,7 +807,7 @@ fn apply_op(prepared: &PreparedRestore, index: usize, changed: &mut bool) -> Res
             else {
                 return Err(format!("missing recorded mode for {}", op.path));
             };
-            Replacement::File(bytes, *mode)
+            Replacement::File(bytes, (!entry.mode_unknown).then_some(*mode))
         }
         RestoreChange::Symlink { target } => Replacement::Link(target),
         RestoreChange::Remove => {
@@ -1059,6 +1061,9 @@ fn write_record(
     ops: &[RestoreOp],
     backups: &[(PathBuf, Backup)],
 ) -> Result<Vec<RestoreRecordEntry>, String> {
+    // Use the same cached filesystem probe as the worktree checks. On
+    // Unix an inconclusive probe keeps the strict comparison.
+    let mode_unknown = !crate::worktrees::git::mode_config(root).contains(&"core.fileMode=true");
     let mut entries = Vec::with_capacity(backups.len());
     for (index, (_, backup)) in backups.iter().enumerate() {
         let backup = match backup {
@@ -1105,6 +1110,7 @@ fn write_record(
         };
         entries.push(RestoreRecordEntry {
             path: ops[index].path.clone(),
+            mode_unknown,
             stage: Some(uuid::Uuid::now_v7()),
             applied: Some(applied),
             backup,
@@ -1165,10 +1171,12 @@ fn rollback_path(
             },
             Ok(meta),
         ) if meta.is_file() => {
-            mode.map_or_else(
-                || is_executable(meta) == *executable,
-                |expected| mode_of(meta) == expected,
-            ) && fs::read(&absolute).is_ok_and(|bytes| crate::fs::text::etag(&bytes) == *blob)
+            (entry.mode_unknown
+                || mode.map_or_else(
+                    || is_executable(meta) == *executable,
+                    |expected| mode_of(meta) == expected,
+                ))
+                && fs::read(&absolute).is_ok_and(|bytes| crate::fs::text::etag(&bytes) == *blob)
         }
         (BackupRecord::Symlink { target }, Ok(meta)) if meta.file_type().is_symlink() => {
             fs::read_link(&absolute)
@@ -1251,7 +1259,7 @@ fn rollback_record(
                     &absolute,
                     entry.stage,
                     true,
-                    Replacement::File(&bytes, mode),
+                    Replacement::File(&bytes, (!entry.mode_unknown).then_some(mode)),
                     still_applied,
                     &mut false,
                 )
@@ -1463,7 +1471,7 @@ fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 enum Replacement<'a> {
-    File(&'a [u8], u32),
+    File(&'a [u8], Option<u32>),
     Link(&'a Path),
 }
 
@@ -1558,22 +1566,14 @@ fn replace(
                 file.write_all(bytes)
                     .map_err(|e| format!("could not write {}: {e}", path.display()))?;
                 #[cfg(unix)]
-                {
+                if let Some(mode) = mode {
                     use std::os::unix::fs::PermissionsExt;
-                    #[cfg(test)]
-                    let requested = if IGNORE_MODE.with(|flag| flag.replace(false)) {
-                        mode ^ 0o100
-                    } else {
-                        mode
-                    };
-                    #[cfg(not(test))]
-                    let requested = mode;
-                    file.set_permissions(fs::Permissions::from_mode(requested))
+                    file.set_permissions(fs::Permissions::from_mode(mode))
                         .map_err(|e| {
                             format!("could not restore the mode of {}: {e}", path.display())
                         })?;
-                    // A mount can accept chmod without changing the mode.
-                    // Refuse before replacing anything we could not verify.
+                    // On a drive that supports permissions a mismatch still
+                    // prevents an unverifiable replacement.
                     let actual = file.metadata().map_err(|e| e.to_string())?;
                     if mode_of(&actual) != mode {
                         return Err(format!("could not verify the mode of {}", path.display()));
@@ -1729,7 +1729,7 @@ fn rollback(prepared: &PreparedRestore, written: &[usize]) -> Result<(), String>
                     path,
                     entry.stage,
                     true,
-                    Replacement::File(bytes, *mode),
+                    Replacement::File(bytes, (!entry.mode_unknown).then_some(*mode)),
                     still_applied,
                     &mut false,
                 ),
@@ -2603,16 +2603,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_drive_that_ignores_mode_changes_cannot_leave_an_unverifiable_restore() {
+    fn a_drive_that_ignores_modes_restores_and_rolls_back_by_content() {
         let fixture = Fixture::new(&[("a.txt", "before")]);
         fixture.checkpoint("turn_1");
         write(&fixture.repo, "a.txt", "after");
-        let prepared = fixture.prepare(&["turn_1"]).unwrap();
-        IGNORE_MODE.with(|flag| flag.set(true));
-        let error = apply_restore(&prepared).unwrap_err();
-        assert!(error.contains("verify the mode"), "{error}");
+        crate::worktrees::git::FORCE_NO_MODE_SUPPORT.with(|flag| flag.set(true));
+        let prepared = fixture.prepare(&["turn_1"]);
+        crate::worktrees::git::FORCE_NO_MODE_SUPPORT.with(|flag| flag.set(false));
+        let prepared = prepared.unwrap();
+        let path = fixture.repo.join("a.txt");
+        chmod(&path, 0o777);
+        apply_restore(&prepared).unwrap();
+        assert_eq!(read(&fixture.repo, "a.txt"), "before");
+        let pending = read_pending_restore(&fixture.store, prepared.restore_id()).unwrap();
+        assert!(pending.record.entries[0].mode_unknown);
+        chmod(&path, 0o777);
+        recover_restore(&fixture.store, &pending, false).unwrap();
         assert_eq!(read(&fixture.repo, "a.txt"), "after");
-        assert!(!prepared.unresolved());
     }
 
     #[test]
@@ -2692,7 +2699,7 @@ mod tests {
         let link = fixture.repo.join("a_link");
         fs::remove_file(&link).unwrap();
         symlink("target.txt/", &link).unwrap();
-        assert!(!prepared.ops[0].already_matches());
+        assert!(!prepared.ops[0].already_matches(false));
         assert!(abort_restore(&prepared).is_err());
         assert_eq!(fs::read_link(&link).unwrap().as_os_str(), "target.txt/");
     }
