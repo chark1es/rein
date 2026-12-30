@@ -158,7 +158,9 @@ Scans and starts run in the background so the connection can still handle
 other requests. The daemon keeps up to 4,096 small previews in memory and
 reuses them while each file's path, size and modification time match.
 Import reads the transcript again and checks its identity before creating
-a thread. The daemon rechecks a remote client's permissions before starting
+a thread. If the full read fails or reveals a different project or session,
+the next scan reads a fresh preview even if the size and time stayed the same.
+The daemon rechecks a remote client's permissions before starting
 an import and before sending its reply.
 
 Command-only files leave room for older requests and are checked again on
@@ -194,7 +196,10 @@ already in rein is not checked again.
 An import creates one thread per conversation. A new project is added only
 after its first thread is created. The same transaction records the project
 folder until registration succeeds. If the daemon stops between those steps,
-it finishes registration at the next startup without rereading the transcript.
+it checks pending registrations alongside workspaces at startup, under one
+three-second deadline. No transcript is read again. An unavailable drive
+or a timeout leaves registration pending for the next start. A missing
+folder under a reachable parent ends the retry. The thread is kept.
 Removing a project after registration keeps it out of the sidebar.
 
 Each source file's identity (its session ID, or its path with size and

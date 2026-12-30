@@ -171,6 +171,16 @@ impl Fixture {
             .expect("the project")
     }
 
+    async fn recover_projects(&self) {
+        let mut startup = crate::fs::startup::StartupPaths::default();
+        let pending =
+            registration::queue(self.import.journal.as_ref(), &self.projects, &mut startup).await;
+        startup.probe(std::iter::empty()).await;
+        pending
+            .finish(self.import.journal.as_ref(), &self.projects)
+            .await;
+    }
+
     async fn threads(&self) -> usize {
         let every = ThreadFilter::default();
         self.manager.list_threads(&every).await.len()
@@ -1284,13 +1294,13 @@ async fn a_restart_finishes_the_registration_after_the_import_commit() {
     f.manager.shutdown().await;
     std::fs::remove_file(path).unwrap();
     f.import.journal = Arc::new(SqliteJournal::connect(&db).await.unwrap());
-    f.import.recover_projects().await;
+    f.recover_projects().await;
     let projects = f.projects.list().await;
     assert_eq!(projects.len(), 1);
     assert_eq!(normalise_path(Path::new(&projects[0].path)), f.workspace);
     assert_eq!(f.import.journal.list_threads().await.unwrap().len(), 1);
     f.projects.remove(&projects[0].id).await.unwrap();
-    f.import.recover_projects().await;
+    f.recover_projects().await;
     assert!(
         f.projects.list().await.is_empty(),
         "the user removed this project"
@@ -1309,7 +1319,7 @@ async fn completed_imports_never_restore_a_removed_project_on_startup() {
         }
         let projects = f.projects.list().await;
         f.projects.remove(&projects[0].id).await.unwrap();
-        f.import.recover_projects().await;
+        f.recover_projects().await;
         assert!(f.projects.list().await.is_empty());
         f.manager.shutdown().await;
     }
@@ -1421,5 +1431,37 @@ async fn refusing_a_replacement_refreshes_the_project_even_with_an_unchanged_sta
     assert!(f.import.import_session(found).await.is_err());
     assert!(f.import.scan().await.projects.is_empty());
     assert_eq!(f.threads().await, 0);
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn startup_retires_removed_import_folders_but_keeps_unreachable_ones_pending() {
+    let f = Fixture::new().await;
+    let gone = f.home.join("removed");
+    let offline = f.home.join("offline/checkout");
+    let pool = f.import.journal.sql_pool().unwrap();
+    for path in [&f.workspace, &gone, &offline] {
+        sqlx::query("INSERT INTO daemon_pending_import_projects (root) VALUES (?)")
+            .bind(path.display().to_string())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    f.recover_projects().await;
+    let pending =
+        sqlx::query_scalar::<_, String>("SELECT root FROM daemon_pending_import_projects")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, [offline.display().to_string()]);
+    assert_eq!(f.projects.list().await.len(), 1);
+
+    // Creating another project at the deleted name must not register it.
+    std::fs::create_dir(&gone).unwrap();
+    std::fs::create_dir_all(&offline).unwrap();
+    f.recover_projects().await;
+    let registered = f.projects.list().await;
+    assert_eq!(registered.len(), 2);
+    assert_eq!(normalise_path(Path::new(&registered[1].path)), offline);
     f.manager.shutdown().await;
 }

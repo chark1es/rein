@@ -551,6 +551,8 @@ impl DaemonBuilder {
         let mut startup =
             crate::fs::startup::StartupPaths::with_projects(&projects, project_folders.clone())
                 .await;
+        let pending_imports =
+            crate::import::registration::queue(journal.as_ref(), &projects, &mut startup).await;
         let manager = Arc::new(
             ThreadManager::open_checked(
                 &mut startup,
@@ -572,6 +574,7 @@ impl DaemonBuilder {
             })?,
         );
 
+        pending_imports.finish(journal.as_ref(), &projects).await;
         let _ = terminals.threads.set(Arc::downgrade(&manager));
         // Settling winds a thread's idle shells down, and a command running
         // in one keeps the thread from settling on its own (ADR-258).
@@ -820,7 +823,6 @@ impl DaemonBuilder {
                 home,
             ),
         });
-        import.recover_projects().await;
         // A harness subagent's transcript is read where the import reads
         // that harness's conversations (ADR-156).
         manager.set_harness_homes(
