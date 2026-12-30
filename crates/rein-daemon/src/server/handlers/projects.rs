@@ -8,10 +8,10 @@
 use rein_protocol::{ClientRequest, ProtoError, ResponseBody, ServerFrame};
 use tokio::task::JoinHandle;
 
-use crate::server::Connection;
 use crate::server::forward::{
     ForwardConfig, ForwardContext, ForwardFrame, LagPolicy, forward_loop,
 };
+use crate::server::{Connection, reads};
 
 /// Requests owned by this service.
 pub(super) fn matches(request: &ClientRequest) -> bool {
@@ -75,18 +75,6 @@ pub(in crate::server) async fn deferred(
         .await
 }
 
-const PARALLEL_LOOKUPS: usize = 4;
-
-async fn lookup(path: String) -> Result<Option<String>, ProtoError> {
-    static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PARALLEL_LOOKUPS);
-    crate::server::reads::bounded_read(&LOOKUPS, move || {
-        crate::projects::repo::read_key(std::path::Path::new(&path)).map_err(|error| {
-            ProtoError::plain(rein_protocol::ProtoErrorCode::Internal, error.to_string())
-        })
-    })
-    .await
-}
-
 async fn with_repositories<F>(
     projects: &crate::projects::ProjectService,
     mut list: Vec<rein_protocol::Project>,
@@ -96,19 +84,26 @@ where
     F: std::future::Future<Output = Result<Option<String>, ProtoError>>,
 {
     use futures::StreamExt;
-    // A slow first project must not prevent the next one being read.
-    // Keep registry order even when lookups complete out of order.
-    let mut paths = Vec::new();
+    // Queue independently by drive so even the futures waiting on a
+    // blocked drive cannot crowd other names out of the 300 ms window.
+    // The shared pool enforces both limits across callers and timeouts.
+    let mut groups = std::collections::BTreeMap::new();
     for (index, project) in list.iter_mut().enumerate().filter(|(_, p)| p.git) {
         project.repo = projects.known_repository(&project.id);
-        paths.push((index, project.path.clone()));
+        let group = reads::path_group(std::path::Path::new(&project.path));
+        groups
+            .entry(group)
+            .or_insert_with(Vec::new)
+            .push((index, project.path.clone()));
     }
-    let mut names = futures::stream::iter(paths)
-        .map(|(index, path)| {
-            let result = read(path);
-            async move { (index, result.await) }
-        })
-        .buffer_unordered(PARALLEL_LOOKUPS);
+    let mut names = futures::stream::select_all(groups.into_values().map(|paths| {
+        futures::stream::iter(paths)
+            .map(|(index, path)| {
+                let result = read(path);
+                async move { (index, result.await) }
+            })
+            .buffer_unordered(reads::REPOSITORY_LOOKUPS / 2)
+    }));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
     while let Ok(Some((index, result))) = tokio::time::timeout_at(deadline, names.next()).await {
         match result {
@@ -132,7 +127,8 @@ async fn execute(
 ) -> Result<ResponseBody, ProtoError> {
     match request {
         ClientRequest::ListProjects { .. } => {
-            let projects = with_repositories(&projects, projects.list().await, lookup).await?;
+            let projects =
+                with_repositories(&projects, projects.list().await, reads::repository).await?;
             Ok(ResponseBody::Projects { projects })
         }
         ClientRequest::AddProject {
@@ -245,22 +241,29 @@ mod tests {
         let mut other = project.clone();
         other.id = "other".into();
         other.path = "/local".into();
-        let list = vec![project, other];
+        let mut list = Vec::new();
+        for index in 0..reads::REPOSITORY_LOOKUPS {
+            let mut offline = project.clone();
+            offline.id = format!("offline-{index}");
+            offline.path = format!("/mnt/offline/{index}");
+            list.push(offline);
+        }
+        list.push(other);
         with_repositories(&projects, list.clone(), |path| async move {
             Ok(Some(format!("host{path}")))
         })
         .await
         .unwrap();
         let answer = with_repositories(&projects, list.clone(), |path| async move {
-            if path == "/offline" {
+            if path.starts_with("/mnt/offline/") {
                 std::future::pending::<()>().await;
             }
             Ok(Some("host/changed".into()))
         })
         .await
         .unwrap();
-        assert_eq!(answer[0].repo.as_deref(), Some("host/offline"));
-        assert_eq!(answer[1].repo.as_deref(), Some("host/changed"));
+        assert_eq!(answer[0].repo.as_deref(), Some("host/mnt/offline/0"));
+        assert_eq!(answer.last().unwrap().repo.as_deref(), Some("host/changed"));
         // A successful read without a remote clears the remembered name.
         let answer = with_repositories(&projects, list, |_| async { Ok(None) })
             .await

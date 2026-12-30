@@ -24117,8 +24117,9 @@ File URLs refer to distinct directories even when only a `.git` suffix differs.
 Recheck Files access after waits and before creating, initializing or registering a project.
 
 Registry changes keep their arrival order. Clone cancellation has reserved capacity
-and can pass a waiting project list. Read up to four remote names concurrently.
-After 300 ms return completed names and use the last known name for each unavailable
+and can pass a waiting project list. Read up to four remote names concurrently,
+at most two per path group. Queue each group separately so a blocked drive
+leaves room for others. After 300 ms return completed names and use the last known name for each unavailable
 project id. Keep those names in memory only. A successful read with no remote clears
 the previous name.
 
