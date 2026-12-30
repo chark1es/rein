@@ -33,6 +33,7 @@ import { askToRunSetup, useSetupAsked } from "@/features/worktrees/worktreeSetup
 import { useIsPhone } from "@/hooks/use-media-query";
 import { ensureNamespaces, type Namespace } from "@/lib/i18n";
 import { useBackLayer } from "@/lib/platform/backStack";
+import { loadAhead } from "@/lib/platform/staleChunks";
 import { closeNewThread } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { RegionBoundary } from "./ErrorBoundaries";
@@ -80,11 +81,15 @@ export type LazyPane<P> = {
   id: number;
   /** The screen itself once its code is in, else null. Read by `LoadedPane`. */
   ready: () => ComponentType<P> | null;
-  /** Imports again; resolves once the code is in, rejects if it is not. */
+  /** Asks for the code now, for a person: resolves once it is in, rejects if it is not. */
   retry: () => Promise<void>;
   /** Discards a cached rejected import so the next open tries afresh. */
   reset: () => void;
-  /** Starts loading the chunk in the background (e.g. on hover, idle, or OTA probation). */
+  /**
+   * Starts loading the chunk in the background (e.g. on hover, idle, or OTA
+   * probation). A failure never reloads the page, unless somebody opens the
+   * screen meanwhile.
+   */
   preload: () => Promise<void>;
 };
 
@@ -96,6 +101,8 @@ export function lazyPane<P>(
 ): LazyPane<P> {
   let ready: ComponentType<P> | null = null;
   let inFlight: Promise<ComponentType<P>> | null = null;
+  // Somebody waits for the code that is on its way.
+  let wanted = false;
   const imported = (): Promise<ComponentType<P>> => {
     if (ready) return Promise.resolve(ready);
     if (!inFlight) {
@@ -114,13 +121,22 @@ export function lazyPane<P>(
       })();
       inFlight = attempt;
       attempt.catch(() => {
-        if (inFlight === attempt) inFlight = null;
+        if (inFlight !== attempt) return;
+        inFlight = null;
+        // After whoever loaded ahead has looked at it.
+        queueMicrotask(() => {
+          if (inFlight === null) wanted = false;
+        });
       });
     }
     return inFlight;
   };
+  const demanded = (): Promise<ComponentType<P>> => {
+    wanted = true;
+    return imported();
+  };
   let pending: LazyExoticComponent<ComponentType<P>> = lazy(async () => ({
-    default: await imported(),
+    default: await demanded(),
   }));
   // biome-ignore lint/correctness/noComponentHookFactories: one component per loader, made once at module load (every `lazyPane` call is top-level), so its identity never changes between renders.
   function Pane(props: P) {
@@ -133,15 +149,15 @@ export function lazyPane<P>(
     id: ++lastPaneId,
     ready: () => ready,
     retry: async () => {
-      await imported();
+      await demanded();
     },
     reset: () => {
       if (ready) return;
       inFlight = null;
-      pending = lazy(async () => ({ default: await imported() }));
+      pending = lazy(async () => ({ default: await demanded() }));
     },
     preload: async () => {
-      await imported();
+      if (!ready) await loadAhead(imported(), () => wanted);
     },
   };
 }
@@ -166,7 +182,7 @@ export function LoadedPane<P extends object>({
 }) {
   // The first render asks for the code, so nothing waits for the paint.
   const [load, setLoad] = useState<{ pane: LazyPane<P>; error: unknown } | null>(() => {
-    if (pane.ready() === null) void pane.preload().catch(() => undefined);
+    if (pane.ready() === null) void pane.retry().catch(() => undefined);
     return null;
   });
   const Loaded = pane.ready();
@@ -175,7 +191,7 @@ export function LoadedPane<P extends object>({
     // Its code is in: there is nothing to wait for.
     if (drawn) return;
     let mounted = true;
-    pane.preload().then(
+    pane.retry().then(
       () => {
         if (mounted) setLoad({ pane, error: null });
       },
