@@ -6,6 +6,7 @@ import type { ForgeAccount, ForgeRepoRef } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { clientFor, connectedMachines, getClient, useApp } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
+import { prMemory } from "../pageMemory";
 import type { ForgeApi } from "../store";
 import {
   type Access,
@@ -78,7 +79,15 @@ const SEPARATOR = "\u0000";
  * names and capabilities come back; a daemon never sends a token.
  */
 function useOtherAccess(keys: string, nonce: number): Record<MachineKey, Access | "failed"> {
-  const [read, setRead] = useState<Record<MachineKey, Access | "failed">>({});
+  const [read, setRead] = useState<Record<MachineKey, Access | "failed">>(() =>
+    Object.fromEntries(
+      keys.split(SEPARATOR).flatMap((key) => {
+        const client = key === "" ? null : clientFor(key);
+        const known = client && prMemory(client).access;
+        return known ? [[key, known]] : [];
+      }),
+    ),
+  );
   useEffect(() => {
     void nonce;
     if (keys === "") return;
@@ -89,7 +98,13 @@ function useOtherAccess(keys: string, nonce: number): Record<MachineKey, Access 
       };
       computerApi(key, key)
         .accounts()
-        .then(settle, () => settle("failed"));
+        .then(
+          (access) => {
+            const client = clientFor(key);
+            settle(client ? prMemory(client).keepAccess(access) : access);
+          },
+          () => settle("failed"),
+        );
     }
     return () => {
       cancelled = true;
@@ -183,7 +198,10 @@ export function usePrRoute(
     account: away ? accountOn(target, routed) : frontAccount,
     frontAccount,
     chooseAccount: (accountId) => {
-      if (repo) chooseAccount(target, repo, accountId);
+      if (!repo) return;
+      // What the account before saw is not the next one's to show.
+      if (client) prMemory(client).forgetRead();
+      chooseAccount(target, repo, accountId);
     },
     computers,
     choosable: repo !== null && (machine !== null || usable.length > 0),

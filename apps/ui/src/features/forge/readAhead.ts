@@ -1,0 +1,74 @@
+/**
+ * How long a read started ahead still counts as the page's own first read: a
+ * press that ends beside its row opens nothing, and another one may come later.
+ */
+export const AHEAD_MS = 10_000;
+/** Reads kept for a press that may still come. */
+const AHEAD_MAX = 5;
+
+/**
+ * Reads what somebody is about to open, one at a time, so presses that open
+ * nothing do not spend a forge's request limit. While one is on its way only
+ * the last one asked for waits.
+ */
+export class ReadAhead<T> {
+  private readonly kept = new Map<string, { at: number; read: Promise<T> }>();
+  private running = false;
+  private next: { key: string; start: () => Promise<T> } | null = null;
+
+  start(key: string, start: () => Promise<T>): void {
+    if (this.fresh(key)) return;
+    if (this.running) {
+      this.next = { key, start };
+      return;
+    }
+    this.running = true;
+    const read = start();
+    this.kept.delete(key);
+    this.kept.set(key, { at: Date.now(), read });
+    for (const oldest of this.kept.keys()) {
+      if (this.kept.size <= AHEAD_MAX) break;
+      this.kept.delete(oldest);
+    }
+    const done = () => {
+      this.running = false;
+      const waiting = this.next;
+      this.next = null;
+      if (waiting) this.start(waiting.key, waiting.start);
+    };
+    read.then(done, () => {
+      // Nobody asked for it yet: the page reads for itself and words its own error.
+      if (this.kept.get(key)?.read === read) this.kept.delete(key);
+      done();
+    });
+  }
+
+  /** The pointer went away: what waits is not wanted any more. */
+  leave(): void {
+    this.next = null;
+  }
+
+  /** The read for `key`, once, while it is recent enough to stand for a new one. */
+  take(key: string): Promise<T> | null {
+    if (this.next?.key === key) this.next = null;
+    const entry = this.fresh(key);
+    this.kept.delete(key);
+    return entry?.read ?? null;
+  }
+
+  /** Something changed: a read from before says nothing about it now. */
+  forget(key: string): void {
+    this.kept.delete(key);
+    if (this.next?.key === key) this.next = null;
+  }
+
+  clear(): void {
+    this.kept.clear();
+    this.next = null;
+  }
+
+  private fresh(key: string) {
+    const entry = this.kept.get(key);
+    return entry && Date.now() - entry.at < AHEAD_MS ? entry : null;
+  }
+}

@@ -119,11 +119,14 @@ function serve(stack: ForgePrStack | Error, change?: ForgeStackOutcome | Error) 
 
 const api = () => new ForgeApi((request) => mock.request(request));
 
-function mount(change: Partial<ForgePrSummary> = {}) {
-  const calls = { onOpenPr: vi.fn(), onChanged: vi.fn() };
+function mount(
+  change: Partial<ForgePrSummary> = {},
+  props: { held?: boolean; press?: () => null } = {},
+) {
+  const calls = { onOpenPr: vi.fn(), onChanged: vi.fn(), press: () => ({ api: api() }) };
   render(
     <PrApiProvider value={api}>
-      <StackMenu summary={{ ...summary, ...change }} accountId="acct_1" {...calls} />
+      <StackMenu summary={{ ...summary, ...change }} accountId="acct_1" {...calls} {...props} />
     </PrApiProvider>,
   );
   return calls;
@@ -162,6 +165,28 @@ describe("the stack menu", () => {
     mount();
     await waitFor(() => expect(sent("forge_get_pr_stack")).toHaveLength(2));
     expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("offers no change while the page may not send one", async () => {
+    serve(three);
+    mount({}, { held: true });
+    fireEvent.click(await screen.findByRole("button", { name: /Stack 2 of 3/ }));
+    const items = (await screen.findAllByRole("menuitem")).slice(-2);
+    expect(items).toHaveLength(2);
+    for (const item of items) {
+      expect(item.getAttribute("aria-disabled")).toBe("true");
+    }
+  });
+
+  it("asks again when a confirmed change is sent", async () => {
+    serve(three);
+    mount({}, { press: () => null });
+    fireEvent.click(await screen.findByRole("button", { name: /Stack 2 of 3/ }));
+    fireEvent.click((await screen.findAllByRole("menuitem")).at(-2) as HTMLElement);
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restack" }));
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("nothing was sent");
+    expect(sent("forge_restack_prs")).toHaveLength(0);
   });
 
   it("does not ask about a merged pull request", () => {

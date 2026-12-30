@@ -1,3 +1,5 @@
+import "@/styles/threadDetails.css";
+
 import type { TFunction } from "i18next";
 import {
   CheckIcon,
@@ -16,7 +18,9 @@ import {
 import { memo, type ReactNode, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
+import { HeldButton, Tip } from "@/components/ui/tooltip";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import { ChangeSetCard } from "@/features/changes/ChangeSetCard";
 import { goalPromptKind, isGoalPromptItem } from "@/features/goals/goalItems";
@@ -47,6 +51,7 @@ import { harnessUpdateWait, isLegacyHookNotice, localizeThreadError } from "@/li
 import { useThreadToolCallMode, visibleTurnItems } from "@/lib/toolCallMode";
 import { stoppedNotice } from "@/lib/turn";
 import { cn } from "@/lib/utils";
+import { AnsweredQuestion } from "./AnsweredQuestion";
 import { CompactionRow } from "./CompactionRow";
 import { Markdown } from "./Markdown";
 import { MessageCopyButton, MessageShareButton } from "./MessageActions";
@@ -61,6 +66,7 @@ function AssistantMessage({
   threadId,
   workspace,
   fork,
+  live = null,
 }: {
   item: MessageItem;
   streaming: boolean;
@@ -71,6 +77,8 @@ function AssistantMessage({
   workspace: string;
   /** Set on the final reply of a turn that can be forked. */
   fork?: TurnFork | undefined;
+  /** What the agent is doing now, under the running turn's last words. */
+  live?: ReactNode;
 }) {
   const text = useSmoothText(item.text, streaming);
   const thread = useMemo(
@@ -84,16 +92,21 @@ function AssistantMessage({
       <MessageThreadContext.Provider value={thread}>
         <Markdown text={text} interceptHtmlLinks streaming={streaming} math />
       </MessageThreadContext.Provider>
-      {streaming ? null : (
-        <div className="q-msg-foot">
-          <MessageCopyButton text={item.text} />
-          <ReadAloudButton threadId={threadId} itemId={item.itemId} text={item.text} />
-          {shareTitle !== undefined ? (
-            <MessageShareButton text={item.text} title={shareTitle || undefined} />
-          ) : null}
-          {fork ? <TurnMenu {...fork} className="q-msg-act" /> : null}
-        </div>
-      )}
+      {/* There from the first word, with the live line in it: the actions
+          that come when the reply ends must not push the words up. */}
+      <div className="q-msg-foot">
+        {live}
+        {streaming ? null : (
+          <>
+            <MessageCopyButton text={item.text} />
+            <ReadAloudButton threadId={threadId} itemId={item.itemId} text={item.text} />
+            {shareTitle !== undefined ? (
+              <MessageShareButton text={item.text} title={shareTitle || undefined} />
+            ) : null}
+            {fork ? <TurnMenu {...fork} className="q-msg-act" /> : null}
+          </>
+        )}
+      </div>
     </div>
   );
 }
@@ -109,9 +122,11 @@ function TurnMenu({
   const { t } = useTranslation("thread");
   return (
     <Menu>
-      <MenuTrigger className={className} aria-label={label} title={label}>
-        <MoreHorizontalIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-      </MenuTrigger>
+      <Tip lazy label={label}>
+        <MenuTrigger className={className} aria-label={label}>
+          <MoreHorizontalIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+        </MenuTrigger>
+      </Tip>
       <MenuContent align="end" className="w-44">
         <MenuItem icon={<GitForkIcon />} onSelect={() => void forkThread(threadId, turnId)}>
           {t("turn.forkFromHere")}
@@ -150,12 +165,16 @@ function GoalPromptRow({ item, at }: { item: MessageItem; at: string }) {
             aria-expanded={open}
             onClick={() => setOpen((value) => !value)}
           >
-            {open ? t("turn.goalPrompt.hide") : t("turn.goalPrompt.show")}
+            <SwapLabel labels={[t("turn.goalPrompt.show"), t("turn.goalPrompt.hide")]} on={open} />
           </button>
         ) : null}
         <span className="when">{absoluteTime(at)}</span>
       </div>
-      {open && more ? <div className="q-goal-prompt-more">{more}</div> : null}
+      {open && more ? (
+        <div className="q-goal-prompt-more" dir="auto">
+          {more}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -179,7 +198,7 @@ const UserMessage = memo(function UserMessage({
   return (
     <div className="q-turn q-you-msg">
       {item.text ? (
-        <div className="q-bubble" data-find-item={item.itemId}>
+        <div className="q-bubble" dir="auto" data-find-item={item.itemId}>
           {item.text}
         </div>
       ) : null}
@@ -191,16 +210,15 @@ const UserMessage = memo(function UserMessage({
         {item.text ? <MessageCopyButton text={item.text} /> : null}
         <span>{absoluteTime(at)}</span>
         {onEdit ? (
-          <button
-            type="button"
+          <HeldButton
             className="q-btn ghost q-edit-here q-inline-end"
-            disabled={Boolean(editDisabledReason)}
-            title={editDisabledReason ?? t("turn.editHint")}
+            reason={editDisabledReason ?? null}
+            tip={t("turn.editHint")}
             onClick={() => onEdit(item)}
           >
             <PencilLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
             {t("turn.editFromHere")}
-          </button>
+          </HeldButton>
         ) : null}
       </div>
     </div>
@@ -386,6 +404,7 @@ const Item = memo(function Item({
   turnId,
   shareTitle,
   fork,
+  live,
 }: {
   item: TurnItem;
   threadId: string;
@@ -393,6 +412,8 @@ const Item = memo(function Item({
   turnId: string;
   shareTitle?: string | undefined;
   fork?: TurnFork | undefined;
+  /** For the running turn's last reply: the live line, in its foot. */
+  live?: ReactNode;
 }) {
   switch (item.kind) {
     case "message":
@@ -407,12 +428,15 @@ const Item = memo(function Item({
           threadId={threadId}
           workspace={workspace}
           fork={fork}
+          live={live}
         />
       );
     case "tool":
       return <ToolCard toolCall={item.toolCall} scope={toolScope(threadId, turnId)} />;
     case "approval":
-      return null;
+      return item.answers ? (
+        <AnsweredQuestion item={item} answers={item.answers} scope={toolScope(threadId, turnId)} />
+      ) : null;
     case "limit":
       return <LimitItemView resetAt={item.resetAt} autoResume={item.autoResume} />;
     case "delegated":
@@ -517,6 +541,29 @@ function TurnBlockView({
     [threadId, host, workspace],
   );
 
+  // Just what the agent is doing ("Thinking"): the composer already shows
+  // that the turn is running. One node while it says the same, so the reply
+  // it sits under keeps too.
+  const pausedAt = staleAt !== null && turn.status === "running" && !turn.imported ? staleAt : null;
+  const liveLabel = live ? glyph.label : null;
+  const liveLine = useMemo<ReactNode>(() => {
+    if (pausedAt !== null) {
+      return (
+        <div className="q-live-line">
+          <PauseIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          <span>{t("turn.paused", { time: absoluteTime(new Date(pausedAt).toISOString()) })}</span>
+        </div>
+      );
+    }
+    if (liveLabel === null) return null;
+    if (retry) return <RetryLine retry={retry} />;
+    return (
+      <div className="q-live-line q-live-state">
+        <span>{liveLabel}</span>
+      </div>
+    );
+  }, [pausedAt, liveLabel, retry, t]);
+
   if (turn.divider) {
     return (
       <div className="q-turn q-turn-divider">
@@ -565,6 +612,21 @@ function TurnBlockView({
   }
 
   const content: ReactNode[] = [];
+  const hasChanges = (turn.changes?.files.length ?? 0) > 0;
+  /** The reply the turn ends in so far, if it ends in one: the live line's place. */
+  let lastReply: { at: number; item: MessageItem } | null = null;
+  const replyRow = (item: TurnItem, live?: ReactNode) => (
+    <Item
+      key={`${turn.id}:${item.itemId}`}
+      item={item}
+      threadId={threadId}
+      workspace={workspace}
+      turnId={turn.id}
+      shareTitle={item.itemId === finalReplyId ? title : undefined}
+      fork={item.itemId === finalReplyId ? fork : undefined}
+      live={live}
+    />
+  );
   let toolGroup: ToolItem[] = [];
   const flushTools = () => {
     if (toolGroup.length === 0) return;
@@ -608,10 +670,11 @@ function TurnBlockView({
       toolGroup.push(item);
       continue;
     }
-    // An approval renders nothing here (it has its own card), and neither
-    // does a reply with no words (a blank line a harness sent between two
-    // tool calls), so neither splits one run of calls into two folds.
-    if (item.kind === "approval") continue;
+    // An approval renders nothing here (it has its own card) until it is a
+    // question with an answer, and neither does a reply with no words (a blank
+    // line a harness sent between two tool calls), so neither splits one run
+    // of calls into two folds.
+    if (item.kind === "approval" && !item.answers) continue;
     if (item.kind === "message" && item.role === "assistant" && item.text.trim() === "") continue;
     // The wait for an update is over once its turn has ended (ADR-227).
     if (item.kind === "error" && turn.status !== "running" && harnessUpdateWait(item.message)) {
@@ -628,19 +691,17 @@ function TurnBlockView({
           editDisabledReason={editDisabledReason}
         />
       ) : (
-        <Item
-          key={`${turn.id}:${item.itemId}`}
-          item={item}
-          threadId={threadId}
-          workspace={workspace}
-          turnId={turn.id}
-          shareTitle={item.itemId === finalReplyId ? title : undefined}
-          fork={item.itemId === finalReplyId ? fork : undefined}
-        />
+        replyRow(item)
       ),
     );
+    if (item.kind === "message" && item.role === "assistant") {
+      lastReply = { at: content.length - 1, item };
+    }
   }
   flushTools();
+  const liveInReply =
+    liveLine !== null && !hasChanges && lastReply !== null && lastReply.at === content.length - 1;
+  if (liveInReply && lastReply) content[lastReply.at] = replyRow(lastReply.item, liveLine);
 
   return (
     <div className="q-turn">
@@ -656,26 +717,10 @@ function TurnBlockView({
         </div>
       ) : null}
 
-      {turn.changes && turn.changes.files.length > 0 ? (
-        <ChangeSetCard turn={turn} summary={diffTarget} />
-      ) : null}
+      {hasChanges ? <ChangeSetCard turn={turn} summary={diffTarget} /> : null}
 
-      {staleAt !== null && turn.status === "running" && !turn.imported ? (
-        <div className="q-live-line">
-          <PauseIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          <span>{t("turn.paused", { time: absoluteTime(new Date(staleAt).toISOString()) })}</span>
-        </div>
-      ) : live ? (
-        // Just what the agent is doing ("Thinking"): the composer already
-        // shows that the turn is running.
-        retry ? (
-          <RetryLine retry={retry} />
-        ) : (
-          <div className="q-live-line q-live-state">
-            <span>{glyph.label}</span>
-          </div>
-        )
-      ) : null}
+      {/* Under tool calls it takes the row a reply's actions would. */}
+      {liveLine !== null && !liveInReply ? <div className="q-msg-foot">{liveLine}</div> : null}
 
       {stopped !== null ? (
         <div className={cn("q-live-line", "q-warn")}>

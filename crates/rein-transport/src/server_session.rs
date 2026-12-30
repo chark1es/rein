@@ -101,7 +101,8 @@ impl Retransmit {
         };
         let retry = self.sent_at.contains_key(&outgoing[0].seq);
         for record in outgoing {
-            self.sent_at.insert(record.seq, (now_ms, record.payload.len()));
+            self.sent_at
+                .insert(record.seq, (now_ms, record.payload.len()));
         }
         // A gap can also be reported by a returning path before its
         // first send of the missing sequence.
@@ -119,7 +120,10 @@ impl Retransmit {
         }
         if fresh && !retry && self.timed.is_none() {
             let bytes = if self.relay {
-                self.sent_at.range(..=newest).map(|(_, &(_, len))| len).sum()
+                self.sent_at
+                    .range(..=newest)
+                    .map(|(_, &(_, len))| len)
+                    .sum()
             } else {
                 0
             };
@@ -128,7 +132,11 @@ impl Retransmit {
     }
 
     fn forget_through(&mut self, ack: u64) {
-        while self.sent_at.first_key_value().is_some_and(|(&seq, _)| seq <= ack) {
+        while self
+            .sent_at
+            .first_key_value()
+            .is_some_and(|(&seq, _)| seq <= ack)
+        {
             self.sent_at.pop_first();
         }
         self.probes.retain(|&(through, _)| through > ack);
@@ -312,10 +320,13 @@ impl Retransmit {
     fn sendable(&mut self, layer: &mut SessionLayer, now_ms: u64, all: bool) -> Vec<Outgoing> {
         self.age_window(now_ms);
         let oldest = layer.oldest_unacked();
-        let (outgoing, fresh) =
-            layer.server_sendable(self.relay_limit(), now_ms, |record| {
-                if all { Some(0) } else { self.due_at(record, oldest) }
-            });
+        let (outgoing, fresh) = layer.server_sendable(self.relay_limit(), now_ms, |record| {
+            if all {
+                Some(0)
+            } else {
+                self.due_at(record, oldest)
+            }
+        });
         self.on_send(&outgoing, all, fresh, now_ms);
         outgoing
     }
@@ -339,7 +350,9 @@ impl Retransmit {
         }
         self.since_probe.0 += outgoing.len();
         self.since_probe.1 += outgoing.iter().map(|r| r.payload.len()).sum::<usize>();
-        let timeout = self.probe_due_at(layer.oldest_unacked()).is_some_and(|at| at <= now_ms);
+        let timeout = self
+            .probe_due_at(layer.oldest_unacked())
+            .is_some_and(|at| at <= now_ms);
         let repair = !all && layer.retransmits() > retries;
         if !timeout && !repair && self.since_probe.0 < 48 && self.since_probe.1 < 32 * 1024 {
             return (outgoing, None);
@@ -355,7 +368,13 @@ impl Retransmit {
         }
         let nonce = nonce.unwrap_or(through);
         self.probes.push_back((through, (nonce, now_ms)));
-        (outgoing, Some(Control::Ping { nonce, sent_ms: now_ms }))
+        (
+            outgoing,
+            Some(Control::Ping {
+                nonce,
+                sent_ms: now_ms,
+            }),
+        )
     }
 
     /// A control reply carries the same authenticated acknowledgement as a
@@ -369,13 +388,14 @@ impl Retransmit {
         probe: (u64, u64),
         now_ms: u64,
     ) {
-        if !self.relay
-            || ack < layer.peer_ack()
-            || ack >= layer.next_seq()
-        {
+        if !self.relay || ack < layer.peer_ack() || ack >= layer.next_seq() {
             return;
         }
-        let Some(index) = self.probes.iter().position(|&(_, pending)| pending == probe) else {
+        let Some(index) = self
+            .probes
+            .iter()
+            .position(|&(_, pending)| pending == probe)
+        else {
             return;
         };
         let through = self.probes[index].0;
@@ -1149,7 +1169,9 @@ impl ServerSession {
             // one full download fragment behind a modest event backlog.
             // This only queues it in sequence. The wire limit still applies.
             let admission = limit.saturating_add(16 * 1024).max(payload_len);
-            return self.layer.has_room_for_download_with_limit(payload_len, admission);
+            return self
+                .layer
+                .has_room_for_download_with_limit(payload_len, admission);
         }
         self.layer.has_room_for_download(payload_len)
     }
@@ -1160,8 +1182,13 @@ impl ServerSession {
     }
 
     #[cfg(feature = "native")]
-    pub(crate) fn send_batch(&mut self, now_ms: u64, all: bool) -> (Vec<Outgoing>, Option<Control>) {
-        self.retransmit.send_batch(&mut self.layer, now_ms, all, None)
+    pub(crate) fn send_batch(
+        &mut self,
+        now_ms: u64,
+        all: bool,
+    ) -> (Vec<Outgoing>, Option<Control>) {
+        self.retransmit
+            .send_batch(&mut self.layer, now_ms, all, None)
     }
 
     /// Control replies must never promote a standby path.
@@ -1175,7 +1202,8 @@ impl ServerSession {
         now_ms: u64,
     ) {
         if self.active_path == Some(path) {
-            self.retransmit.on_pong(&mut self.layer, ack, bits, probe, now_ms);
+            self.retransmit
+                .on_pong(&mut self.layer, ack, bits, probe, now_ms);
         }
     }
 
@@ -1460,7 +1488,9 @@ mod tests {
         session.attach(1, 1, 1, 0).unwrap();
         session.set_active_relay(true);
         for _ in 0..2 {
-            session.send(AppFrame::binary(vec![0; 512 * 1024]), 0).unwrap();
+            session
+                .send(AppFrame::binary(vec![0; 512 * 1024]), 0)
+                .unwrap();
         }
         let flight = session.sendable(0, true);
         assert_eq!(flight.len(), 1);
@@ -1468,7 +1498,10 @@ mod tests {
         assert!(session.sendable(1, false).is_empty());
         session.attach(2, 1, 1, 2).unwrap();
         let direct = session.sendable(2, true);
-        assert_eq!(direct.iter().map(|r| r.payload.len()).sum::<usize>(), 1024 * 1024);
+        assert_eq!(
+            direct.iter().map(|r| r.payload.len()).sum::<usize>(),
+            1024 * 1024
+        );
     }
 
     #[cfg(feature = "native")]
@@ -1522,7 +1555,9 @@ mod tests {
             let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
             session.attach(1, 1, 1, 0).unwrap();
             session.set_active_relay(true);
-            session.send(AppFrame::binary(vec![0; 512 * 1024]), 0).unwrap();
+            session
+                .send(AppFrame::binary(vec![0; 512 * 1024]), 0)
+                .unwrap();
             let mut now = 0;
             let mut flight = VecDeque::from(session.send_batch(now, false).0);
             let mut delivered = 0;
@@ -1550,7 +1585,9 @@ mod tests {
         let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
         session.attach(1, 1, 1, 0).unwrap();
         session.set_active_relay(true);
-        session.send(AppFrame::binary(vec![0; 60 * 1024]), 0).unwrap();
+        session
+            .send(AppFrame::binary(vec![0; 60 * 1024]), 0)
+            .unwrap();
         let (_, probe) = session.send_batch(0, false);
         let Some(Control::Ping { nonce, sent_ms }) = probe else {
             panic!("missing probe");
@@ -1568,7 +1605,9 @@ mod tests {
         let mut session = ServerSession::with_token([6u8; SESSION_ID_LEN], [7u8; TOKEN_LEN], 0);
         session.attach(1, 1, 1, 0).unwrap();
         session.set_active_relay(true);
-        session.send(AppFrame::binary(vec![0; 60 * 1024]), 0).unwrap();
+        session
+            .send(AppFrame::binary(vec![0; 60 * 1024]), 0)
+            .unwrap();
         session.attach(2, 1, 1, 10).unwrap();
         session.set_active_relay(true);
         let (records, probe) = session.send_batch(10, true);

@@ -1,12 +1,18 @@
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useLayoutEffect, useSyncExternalStore } from "react";
 
 import type { ThreadId } from "@/gen";
-import { type DiffSource, sourceDescription } from "./sources";
+import type { DraftRevision } from "@/lib/drafts";
+import { createKeptWork, onWorkForgotten, type WorkOwner } from "@/lib/store/cache/keptWork";
+import { mayHoldSecret } from "@/lib/store/cache/secretWork";
+import type { MachineKey } from "@/lib/store/machines";
+import { leaveGuard } from "./leaveGuard";
+import { DIFF_SOURCES, type DiffSource, sourceDescription } from "./sources";
 
 /**
  * Review comments live with a thread, not with the file or scope that was open
- * when they were written. They stay in page memory for the thread, so moving
- * between files, commits and diff modes never loses one; a reload clears them.
+ * when they were written, so moving between files, commits and diff modes never
+ * loses one. They are kept on this device until they are sent or deleted, and
+ * so is what is being typed (ADR-309): a reload or a restart brings them back.
  * Sending only appends text to the thread's composer draft; nothing leaves the
  * client until the person presses Send.
  */
@@ -22,6 +28,11 @@ export type QuotedLine = {
 
 export type ReviewComment = {
   id: string;
+  /**
+   * The computer the thread is on, as {@link useKeptReviewComments} names it:
+   * a thread's id is only unique on its own computer. Null where there is one.
+   */
+  computer?: string | null;
   threadId: ThreadId;
   path: string;
   side: ReviewSide;
@@ -46,6 +57,8 @@ export type ReviewComment = {
    * `sourceDescription` in the draft block.
    */
   sourceLabel: string | null;
+  /** Its file may hold a secret, so nothing of the comment is written to this device. */
+  secret?: boolean;
   createdAt: number;
 };
 
@@ -65,31 +78,405 @@ export type SelectableLine = {
  * A comment being written. It holds the lines it quotes, not their place in
  * the pane, so a diff that is read again underneath moves it with its lines.
  */
-export type ReviewDraft = { quote: ReviewQuote; text: string };
+export type ReviewDraft = { quote: ReviewQuote; text: string; secret?: boolean };
 
 /** The diff a comment is written on: its thread, file and scope (`ReviewComment.scope`). */
-export type ReviewPlace = { threadId: ThreadId | null; path: string | null; scope: string };
+export type ReviewPlace = {
+  computer?: string | null;
+  threadId: ThreadId | null;
+  path: string | null;
+  scope: string;
+};
 
 const EMPTY: ReviewComment[] = [];
+/** A thread on its computer: what every comment is filed under. */
+const threadKey = (computer: string | null | undefined, threadId: string): string =>
+  JSON.stringify([computer ?? null, threadId]);
+const parseThread = (key: string) => JSON.parse(key) as [computer: string | null, threadId: string];
+/** By {@link threadKey}. */
 const byThread = new Map<string, ReviewComment[]>();
 /**
  * What is typed and not saved yet: a new comment by its diff, and a saved
- * comment's edit by its id. Kept here for the same time as the comments, so
- * another file, scope or tab, or leaving the IDE, loses neither.
+ * comment's edit by its id. Kept for the same time as the comments, so another
+ * file, scope or tab, or leaving the IDE, loses neither.
  */
 const drafts = new Map<string, ReviewDraft>();
 const NO_EDITS: Readonly<Record<string, string>> = {};
 let edits = NO_EDITS;
 const listeners = new Set<() => void>();
-let sequence = 0;
+/** Comments keep the order they were written in, also two in one millisecond. */
+let lastCreatedAt = 0;
 
 function emit(): void {
   for (const listener of [...listeners]) listener();
+  askBeforeLeaving(holdsWork());
 }
 
-export function listReviewComments(threadId: ThreadId | null): ReviewComment[] {
+// ---------------------------------------------------------------------------
+// Kept on this device
+// ---------------------------------------------------------------------------
+
+/** Characters of kept comments with the lines they quote, over all computers. */
+const MAX_KEPT_REVIEW_CHARS = 2_000_000;
+
+/** What is kept, by thread: comments and their edits by id, new ones by place. */
+type KeptReview =
+  | { kind: "comment"; comment: ReviewComment }
+  | { kind: "draft"; draft: ReviewDraft }
+  | { kind: "edit"; text: string; path: string };
+
+const isText = (value: unknown): value is string => typeof value === "string";
+
+function isQuote(value: unknown): value is ReviewQuote {
+  const quote = value as Partial<ReviewQuote> | null | undefined;
+  return (
+    (quote?.side === "old" || quote?.side === "new") &&
+    Number.isInteger(quote.startLine) &&
+    Number.isInteger(quote.endLine) &&
+    Array.isArray(quote.lines) &&
+    quote.lines.every(
+      (line) =>
+        (line?.number === null || Number.isInteger(line?.number)) &&
+        ["+", "-", " "].includes(line.sign) &&
+        isText(line.text),
+    )
+  );
+}
+
+function isComment(value: unknown): value is ReviewComment {
+  const comment = value as Partial<ReviewComment> | null | undefined;
+  return (
+    !!comment &&
+    isQuote(value) &&
+    [comment.id, comment.threadId, comment.path, comment.text, comment.scope].every(isText) &&
+    DIFF_SOURCES.includes(comment.source as DiffSource) &&
+    (comment.sourceLabel === null || isText(comment.sourceLabel)) &&
+    typeof comment.createdAt === "number"
+  );
+}
+
+/** A quote without its text, which came from the computer. */
+const bare = <T extends ReviewQuote>(quote: T): T => ({
+  ...quote,
+  lines: quote.lines.map((line) => ({ ...line, text: "" })),
+});
+
+const textsOf = (quote: ReviewQuote): string[] => quote.lines.map((line) => line.text);
+
+function withTexts(quote: unknown, origin: unknown): unknown {
+  if (!Array.isArray(origin) || !isQuote(quote)) return quote;
+  return { ...quote, lines: quote.lines.map((line, at) => ({ ...line, text: origin[at] ?? "" })) };
+}
+
+const kept = createKeptWork<KeptReview>("ide-review", {
+  maxChars: MAX_KEPT_REVIEW_CHARS,
+  sizeOf: (value) => JSON.stringify(value).length,
+  onElsewhere: changedElsewhere,
+  onDiscard: (hostKey, parts) => void changedElsewhere(hostKey, parts, null, true),
+  split(value, [, , at = ""]) {
+    if (value.kind === "comment") {
+      const { text, path } = value.comment;
+      const more = { kind: value.kind, comment: { ...bare(value.comment), text: "" } };
+      return { about: path, text, more, origin: textsOf(value.comment) };
+    }
+    if (value.kind === "edit") {
+      const { kind, path, text } = value;
+      return { about: path, text, more: { kind, path }, origin: null };
+    }
+    const { quote, text } = value.draft;
+    const more = { kind: value.kind, quote: bare(quote) };
+    return { about: at, text, more, origin: textsOf(quote) };
+  },
+  join({ text, more, origin }) {
+    const entry = more as Partial<Record<string, unknown>> | null;
+    if (entry?.kind === "edit" && isText(entry.path)) {
+      return { kind: "edit", text, path: entry.path };
+    }
+    if (entry?.kind === "comment") {
+      const comment = withTexts({ ...(entry.comment as object), text }, origin);
+      return isComment(comment) ? { kind: "comment", comment } : null;
+    }
+    const quote = withTexts(entry?.quote, origin);
+    return entry?.kind === "draft" && isQuote(quote)
+      ? { kind: "draft", draft: { quote, text } }
+      : null;
+  },
+});
+
+/** Whose each thread is, by {@link threadKey}, once the connection said so. */
+const owners = new Map<string, WorkOwner>();
+/**
+ * Comments that went to the composer, and what a reload has to find of each
+ * until the draft that has them is stored.
+ */
+const leaving = new Map<string, Work[]>();
+/** Comments being asked for ({@link claimReviewComments}): a second press sends none twice. */
+const claiming = new Set<string>();
+
+/** Keeps one entry of a thread, or stops keeping it (null). */
+function keep(thread: string | null, parts: readonly string[], value: KeptReview | null): void {
+  const owner = thread === null ? undefined : owners.get(thread);
+  if (!owner || thread === null) return;
+  const [, threadId] = parseThread(thread);
+  if (value) kept.write(owner, [threadId, ...parts], value);
+  else kept.remove(owner, [threadId, ...parts]);
+}
+
+/** The words and the lines they quote: both can show a secret. */
+const says = (text: string, quote: ReviewQuote) =>
+  [text, ...quote.lines.map((line) => line.text)].join("\n");
+
+function keepComment(comment: ReviewComment): void {
+  const { computer, threadId, id, path, secret, text } = comment;
+  const mayKeep = !secret && !mayHoldSecret([path], [says(text, comment)]);
+  keep(
+    threadKey(computer, threadId),
+    ["comment", id],
+    mayKeep ? { kind: "comment", comment } : null,
+  );
+}
+
+/** The thread a comment is filed under. */
+const threadOf = (id: string): string | null =>
+  [...byThread].find(([, comments]) => comments.some((comment) => comment.id === id))?.[0] ?? null;
+
+type PlaceParts = [string | null, string | null, string | null, string];
+const parsePlace = (key: string) => {
+  const [computer, threadId, path, scope] = JSON.parse(key) as PlaceParts;
+  const thread = threadId === null ? null : threadKey(computer, threadId);
+  return { thread, path, scope };
+};
+
+/** A new comment's box with nothing typed in it is not work to keep. */
+function keepDraft(key: string): void {
+  const { thread, path, scope } = parsePlace(key);
+  const draft = drafts.get(key);
+  const mayKeep =
+    draft &&
+    draft.text.trim().length > 0 &&
+    !draft.secret &&
+    !mayHoldSecret([path], [says(draft.text, draft.quote)]);
+  keep(thread, ["draft", path ?? "", scope], mayKeep ? { kind: "draft", draft } : null);
+}
+
+type Work = { thread: string | null; parts: string[]; again: () => void };
+
+/** Everything of the threads that a reload has to find again. */
+function work(): Work[] {
+  return [
+    ...[...leaving.values()].flat(),
+    ...[...byThread].flatMap(([thread, comments]) =>
+      comments.flatMap((comment) => {
+        const edit = edits[comment.id];
+        return [
+          { thread, parts: ["comment", comment.id], again: () => keepComment(comment) },
+          ...(edit === undefined || edit === comment.text
+            ? []
+            : [{ thread, parts: ["edit", comment.id], again: () => keepEdit(comment.id) }]),
+        ];
+      }),
+    ),
+    ...[...drafts].flatMap(([key, draft]) => {
+      const { thread, path, scope } = parsePlace(key);
+      if (!draft.text.trim()) return [];
+      return [{ thread, parts: ["draft", path ?? "", scope], again: () => keepDraft(key) }];
+    }),
+  ];
+}
+
+function isKept({ thread, parts }: Work): boolean {
+  const owner = thread === null ? undefined : owners.get(thread);
+  if (!owner || thread === null) return false;
+  return kept.holds(owner, [parseThread(thread)[1], ...parts]);
+}
+
+function keepEdit(id: string): void {
+  const text = edits[id];
+  const thread = threadOf(id);
+  const comment = byThread.get(thread ?? "")?.find((other) => other.id === id);
+  // What may not be kept of the comment may not be kept of its edit: its words
+  // are about the same lines, and nothing could bring them back without it.
+  const mayKeep =
+    text !== undefined &&
+    comment !== undefined &&
+    !comment.secret &&
+    !mayHoldSecret([comment.path], [text, says(comment.text, comment)]);
+  keep(thread, ["edit", id], mayKeep ? { kind: "edit", text, path: comment.path } : null);
+}
+
+function holdsWork(): boolean {
+  return (
+    leaving.size > 0 ||
+    [...byThread.values()].some((comments) => comments.length > 0) ||
+    [...drafts.values()].some((draft) => draft.text.trim().length > 0)
+  );
+}
+
+const askBeforeLeaving = leaveGuard(() => {
+  const missing = work().filter((entry) => !isKept(entry));
+  for (const entry of missing) entry.again();
+  void kept.flush();
+  return missing.length > 0;
+});
+
+/** Files what was written before the computer's hello under the daemon it named. */
+function moveThread(from: string, to: string): void {
+  if (from === to) return;
+  const [computer] = parseThread(to);
+  const comments = (byThread.get(from) ?? []).map((comment) => ({ ...comment, computer }));
+  byThread.delete(from);
+  if (comments.length > 0) byThread.set(to, [...(byThread.get(to) ?? []), ...comments]);
+  for (const [key, draft] of [...drafts]) {
+    const { thread, path, scope } = parsePlace(key);
+    if (thread !== from) continue;
+    drafts.delete(key);
+    drafts.set(JSON.stringify([computer, parseThread(to)[1], path, scope]), draft);
+  }
+}
+
+/**
+ * Keeps a thread's comments for `owner` from now on, and brings back the ones
+ * kept before. What is in this page already is newer, and stays.
+ */
+export async function restoreReviewComments(owner: WorkOwner, threadId: ThreadId): Promise<void> {
+  const thread = threadKey(owner.hostKey, threadId);
+  const reading = owners.get(thread) === owner ? null : kept.list(owner, [threadId]);
+  owners.set(thread, owner);
+  for (const entry of work()) if (entry.thread === thread && !isKept(entry)) entry.again();
+  if (!reading) return;
+  const entries = await reading;
+  if (owners.get(thread) !== owner) return;
+  const here = new Set((byThread.get(thread) ?? []).map((comment) => comment.id));
+  const back: ReviewComment[] = [];
+  for (const { rest, value, take } of entries) {
+    const [, id = ""] = rest;
+    if (value.kind === "comment" && !here.has(id) && !leaving.has(id) && take()) {
+      back.push({ ...value.comment, computer: owner.hostKey, threadId });
+    } else if (value.kind === "draft") {
+      const [, path = "", scope = ""] = rest;
+      const key = placeKey({ computer: owner.hostKey, threadId, path: path || null, scope });
+      if (!drafts.get(key)?.text.trim() && take()) drafts.set(key, value.draft);
+    }
+  }
+  if (back.length > 0) {
+    const all = [...(byThread.get(thread) ?? []), ...back];
+    byThread.set(
+      thread,
+      all.sort((a, b) => a.createdAt - b.createdAt),
+    );
+  }
+  for (const { rest, value, take } of entries) {
+    const [, id = ""] = rest;
+    if (value.kind !== "edit" || id in edits || leaving.has(id) || !take()) continue;
+    if (threadOf(id) === thread) edits = { ...edits, [id]: value.text };
+    // Its comment was sent or deleted.
+    else keep(thread, ["edit", id], null);
+  }
+  emit();
+}
+
+/**
+ * Brings back and keeps a thread's comments while a view of it is open.
+ * Returns what names its computer here: the daemon, once a hello named one.
+ */
+export function useKeptReviewComments(
+  key: MachineKey | null,
+  owner: WorkOwner | null,
+  threadId: ThreadId | null,
+): string | null {
+  const computer = owner?.hostKey ?? key;
+  // Before the pane is drawn, so what was written until now does not blink.
+  useLayoutEffect(() => {
+    if (!owner || !threadId) return;
+    moveThread(threadKey(key, threadId), threadKey(owner.hostKey, threadId));
+    emit();
+    void restoreReviewComments(owner, threadId);
+  }, [key, owner, threadId]);
+  return computer;
+}
+
+function dropThread(thread: string): void {
+  for (const comment of byThread.get(thread) ?? []) {
+    const { [comment.id]: _gone, ...rest } = edits;
+    edits = rest;
+  }
+  byThread.delete(thread);
+  for (const key of [...drafts.keys()]) if (parsePlace(key).thread === thread) drafts.delete(key);
+}
+
+onWorkForgotten((how, which) => {
+  for (const [thread, owner] of [...owners]) {
+    if (!which(owner)) continue;
+    // The lines they quote go from memory once the words are safe on disk.
+    if (how === "stripped" && work().some((entry) => entry.thread === thread && !isKept(entry))) {
+      continue;
+    }
+    owners.delete(thread);
+    dropThread(thread);
+    for (const [id, [entry]] of [...leaving]) if (entry?.thread === thread) leaving.delete(id);
+  }
+  emit();
+});
+
+/**
+ * Two windows on one thread show the same comments: one sent or deleted in the
+ * other must not be sent from here again. `discarded` in this one by the person,
+ * it goes whatever is open.
+ */
+function changedElsewhere(
+  hostKey: string,
+  parts: string[],
+  value: KeptReview | null,
+  discarded = false,
+): boolean {
+  const [threadId = "", kind, id = ""] = parts;
+  const thread = threadKey(hostKey, threadId);
+  if (!owners.has(thread)) return false;
+  if (discarded && kind === "edit") {
+    const { [id]: _edit, ...rest } = edits;
+    edits = rest;
+    emit();
+  }
+  if (discarded && kind === "draft") {
+    const [, , path = "", scope = ""] = parts;
+    drafts.delete(
+      placeKey({
+        computer: hostKey,
+        threadId: threadId as ThreadId,
+        path: path || null,
+        scope,
+      }),
+    );
+    emit();
+  }
+  if (kind !== "comment") return false;
+  if (leaving.has(id) || (value && value.kind !== "comment")) return false;
+  const comments = byThread.get(thread) ?? [];
+  if (!value) {
+    // Open for editing here: the words typed are not the other window's to drop.
+    if (id in edits && !discarded) return false;
+    byThread.set(
+      thread,
+      comments.filter((comment) => comment.id !== id),
+    );
+  } else {
+    const comment = { ...value.comment, computer: hostKey, threadId: threadId as ThreadId };
+    const known = comments.some((other) => other.id === id);
+    byThread.set(
+      thread,
+      known ? comments.map((other) => (other.id === id ? comment : other)) : [...comments, comment],
+    );
+  }
+  emit();
+  return true;
+}
+
+export function listReviewComments(
+  threadId: ThreadId | null,
+  computer: string | null = null,
+): ReviewComment[] {
   if (!threadId) return EMPTY;
-  return byThread.get(threadId) ?? EMPTY;
+  return byThread.get(threadKey(computer, threadId)) ?? EMPTY;
 }
 
 export function subscribeReviewComments(listener: () => void): () => void {
@@ -100,13 +487,17 @@ export function subscribeReviewComments(listener: () => void): () => void {
 }
 
 export function addReviewComment(input: ReviewCommentInput): ReviewComment {
+  lastCreatedAt = Math.max(Date.now(), lastCreatedAt + 1);
   const comment: ReviewComment = {
     ...input,
     text: input.text.trim(),
-    id: `review-${Date.now().toString(36)}-${sequence++}`,
-    createdAt: Date.now(),
+    // Two windows can write one in the same millisecond.
+    id: `review-${lastCreatedAt.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    createdAt: lastCreatedAt,
   };
-  byThread.set(comment.threadId, [...(byThread.get(comment.threadId) ?? []), comment]);
+  const thread = threadKey(comment.computer, comment.threadId);
+  byThread.set(thread, [...(byThread.get(thread) ?? []), comment]);
+  keepComment(comment);
   emit();
   return comment;
 }
@@ -118,8 +509,10 @@ export function updateReviewComment(id: string, text: string): void {
     const next = [...comments];
     const current = next[index];
     if (!current) return;
-    next[index] = { ...current, text: text.trim() };
+    const changed = { ...current, text: text.trim() };
+    next[index] = changed;
     byThread.set(threadId, next);
+    keepComment(changed);
     emit();
     return;
   }
@@ -136,24 +529,43 @@ export function moveReviewComments(moved: readonly ReviewComment[]): void {
       comments.map((comment) => {
         const to = byId.get(comment.id);
         if (!to) return comment;
-        return { ...comment, startLine: to.startLine, endLine: to.endLine, lines: to.lines };
+        const { startLine, endLine, lines } = to;
+        const there = { ...comment, startLine, endLine, lines };
+        keepComment(there);
+        return there;
       }),
     );
   }
   emit();
 }
 
-function placeKey({ threadId, path, scope }: ReviewPlace): string {
-  return JSON.stringify([threadId, path, scope]);
+function placeKey({ computer, threadId, path, scope }: ReviewPlace): string {
+  return JSON.stringify([computer ?? null, threadId, path, scope]);
 }
 
-/** The comment being written on one diff, and how to change it. */
+/** The comment being written on one diff, as it is now. */
+export function readReviewDraft(place: ReviewPlace): ReviewDraft | null {
+  return drafts.get(placeKey(place)) ?? null;
+}
+
+/** The text of the comment being written, for the box it is typed in alone. */
+export function useReviewDraftText(place: ReviewPlace): string {
+  const key = placeKey(place);
+  const read = () => drafts.get(key)?.text ?? "";
+  return useSyncExternalStore(subscribeReviewComments, read, read);
+}
+
+/**
+ * The lines the comment being written on one diff is about, and how to change
+ * the comment. Not its text: a letter typed must not draw the whole diff again
+ * (`useReviewDraftText`).
+ */
 export function useReviewDraft(
   place: ReviewPlace,
-): [ReviewDraft | null, (change: (draft: ReviewDraft | null) => ReviewDraft | null) => void] {
+): [ReviewQuote | null, (change: (draft: ReviewDraft | null) => ReviewDraft | null) => void] {
   const key = placeKey(place);
-  const read = () => drafts.get(key) ?? null;
-  const draft = useSyncExternalStore(subscribeReviewComments, read, read);
+  const read = () => drafts.get(key)?.quote ?? null;
+  const quote = useSyncExternalStore(subscribeReviewComments, read, read);
   const change = useCallback(
     (next: (draft: ReviewDraft | null) => ReviewDraft | null) => {
       const before = drafts.get(key) ?? null;
@@ -161,19 +573,20 @@ export function useReviewDraft(
       if (after === before) return;
       if (after) drafts.set(key, after);
       else drafts.delete(key);
+      keepDraft(key);
       emit();
     },
     [key],
   );
-  return [draft, change];
+  return [quote, change];
 }
 
-/** The text of each saved comment open for editing, by the comment's id. */
-export function useReviewEdits(): Readonly<Record<string, string>> {
+/** The text of a saved comment open for editing, or undefined while it is not. */
+export function useReviewEdit(id: string): string | undefined {
   return useSyncExternalStore(
     subscribeReviewComments,
-    () => edits,
-    () => NO_EDITS,
+    () => edits[id],
+    () => undefined,
   );
 }
 
@@ -181,34 +594,99 @@ export function useReviewEdits(): Readonly<Record<string, string>> {
 export function editReviewComment(id: string, text: string | null): void {
   const { [id]: _before, ...rest } = edits;
   edits = text === null ? rest : { ...rest, [id]: text };
+  keepEdit(id);
   emit();
 }
 
-export function deleteReviewComment(id: string): void {
-  if (id in edits) editReviewComment(id, null);
-  for (const [threadId, comments] of byThread) {
-    const next = comments.filter((comment) => comment.id !== id);
-    if (next.length === comments.length) continue;
-    byThread.set(threadId, next);
-    emit();
-    return;
-  }
+/**
+ * Takes a comment out of the pane. Its kept copy goes with it, or `once` its
+ * text is safe elsewhere: until then a restart brings the comment back, and
+ * the page asks before it is left when it could not. Only this comment's copy
+ * goes, however late that is.
+ */
+export function deleteReviewComment(id: string, once?: Promise<unknown>): void {
+  const thread = threadOf(id);
+  if (thread === null) return;
+  const forget = () => {
+    leaving.delete(id);
+    keep(thread, ["edit", id], null);
+    keep(thread, ["comment", id], null);
+    askBeforeLeaving(holdsWork());
+  };
+  if (once) {
+    leaving.set(
+      id,
+      work().filter((entry) => entry.parts[0] !== "draft" && entry.parts[1] === id),
+    );
+    void once.then(forget, () => undefined);
+  } else forget();
+  const { [id]: _edit, ...rest } = edits;
+  edits = rest;
+  byThread.set(
+    thread,
+    (byThread.get(thread) ?? []).filter((comment) => comment.id !== id),
+  );
+  emit();
 }
 
-/** Tests share this module; clear it between cases. */
+/** The comments with these ids as they are now. */
+function commentsNow(ids: ReadonlySet<string>): ReviewComment[] {
+  return [...byThread.values()].flat().filter((comment) => ids.has(comment.id));
+}
+
+/**
+ * The ones of a thread's comments this window may send: another window on the
+ * same thread may be sending them, or have sent them already. Those go from the
+ * pane. Answers at once where no other window can know them.
+ */
+export function claimReviewComments(
+  comments: readonly ReviewComment[],
+): ReviewComment[] | Promise<ReviewComment[]> {
+  const asked = comments.filter((comment) => !claiming.has(comment.id));
+  const [first] = asked;
+  const thread = first ? threadKey(first.computer, first.threadId) : "";
+  const owner = owners.get(thread);
+  if (!first || !owner) return asked;
+  for (const { id } of asked) claiming.add(id);
+  return kept
+    .claim(
+      owner,
+      asked.map(({ id }) => [first.threadId, "comment", id]),
+    )
+    .catch(() => asked.map(() => true))
+    .then((mine) => {
+      for (const { id } of asked) claiming.delete(id);
+      const lost = asked.filter(({ id }, place) => !mine[place] && !(id in edits));
+      if (lost.length > 0) {
+        const gone = new Set(lost.map(({ id }) => id));
+        const left = (byThread.get(thread) ?? []).filter(({ id }) => !gone.has(id));
+        byThread.set(thread, left);
+        emit();
+      }
+      return commentsNow(new Set(asked.filter((_, place) => mine[place]).map(({ id }) => id)));
+    });
+}
+
+/** Tests share this module; clear it between cases. What is kept stays, as after a reload. */
 export function resetReviewComments(): void {
+  void kept.flush();
+  owners.clear();
+  leaving.clear();
+  claiming.clear();
   byThread.clear();
   drafts.clear();
   edits = NO_EDITS;
-  sequence = 0;
   emit();
 }
 
 /** Subscribes a component to one thread's pending comments. */
-export function useReviewComments(threadId: ThreadId | null): ReviewComment[] {
+export function useReviewComments(
+  threadId: ThreadId | null,
+  computer: string | null = null,
+): ReviewComment[] {
   return useSyncExternalStore(
     subscribeReviewComments,
-    () => listReviewComments(threadId),
+    () => listReviewComments(threadId, computer),
     () => EMPTY,
   );
 }
@@ -326,21 +804,28 @@ export function appendReviewBlocks(existing: string, comments: ReviewComment[]):
  * pane. It only touches draft storage; there is no send call anywhere in this
  * path, so nothing reaches the agent until the person presses Send. A comment
  * whose edit is still open goes with the edited text, which is what it shows.
+ *
+ * With `stored`, which settles once the draft is on this device, the comments'
+ * kept copies go only then: between the two a restart has them in one place or
+ * the other, never in neither.
  */
 export function sendCommentsToDraft(input: {
   host: string;
   threadId: ThreadId;
   comments: ReviewComment[];
   read: (host: string, threadId: ThreadId) => string;
-  write: (host: string, threadId: ThreadId, text: string) => void;
-  remove: (id: string) => void;
+  // biome-ignore lint/suspicious/noConfusingVoidType: a write that says nothing is one that is done
+  write: (host: string, threadId: ThreadId, text: string) => DraftRevision | null | void;
+  stored?: (host: string, threadId: ThreadId, revision: DraftRevision) => Promise<void>;
+  remove: (id: string, once?: Promise<void>) => void;
 }): string {
   const comments = input.comments.map((comment) => {
     const edited = edits[comment.id]?.trim();
     return edited ? { ...comment, text: edited } : comment;
   });
   const text = appendReviewBlocks(input.read(input.host, input.threadId), comments);
-  input.write(input.host, input.threadId, text);
-  for (const comment of input.comments) input.remove(comment.id);
+  const revision = input.write(input.host, input.threadId, text);
+  const once = revision ? input.stored?.(input.host, input.threadId, revision) : undefined;
+  for (const comment of input.comments) input.remove(comment.id, once);
   return text;
 }

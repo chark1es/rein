@@ -1,8 +1,11 @@
+import "@/styles/usage.css";
+
 import { ClockIcon, RefreshCwIcon, TagIcon, TriangleAlertIcon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingAnnouncement } from "@/components/ui/skeleton";
@@ -22,6 +25,7 @@ import { absoluteDateTime, absoluteTime, formatCost, formatTokens } from "@/lib/
 import { formatList, formatNumber, i18n } from "@/lib/i18n";
 import { trimModelId } from "@/lib/model-id";
 import { navigate, useApp } from "@/lib/store/appStore";
+import { useLinkDown } from "@/lib/store/linkDown";
 import { cn } from "@/lib/utils";
 
 import { AccountLimits, AccountLimitsChecked, AccountLimitsRemoteNote } from "./AccountLimits";
@@ -511,6 +515,9 @@ function Breakdown({
                 byModel &&
                 overrides !== undefined &&
                 (members ?? [group.key]).some((model) => Object.hasOwn(overrides, model));
+              const pricesLabel = members
+                ? t("merge.pricesFor", { row: group.key })
+                : t("prices.editFor", { model: group.key });
               return (
                 <tr key={group.key} className="hov">
                   <td>
@@ -528,24 +535,17 @@ function Breakdown({
                   </td>
                   <td className="r num" data-label={t("breakdown.cost")}>
                     {groupBy === "model" && editRow && priceable(group.key) ? (
-                      <button
-                        type="button"
-                        className={cn("q-usage-cost", group.totals.cost_micros <= 0 && "q-faint")}
-                        aria-label={
-                          members
-                            ? t("merge.pricesFor", { row: group.key })
-                            : t("prices.editFor", { model: group.key })
-                        }
-                        title={
-                          members
-                            ? t("merge.pricesFor", { row: group.key })
-                            : t("prices.editFor", { model: group.key })
-                        }
-                        // Prices stay per model, so a merged row opens them all.
-                        onClick={() => editRow(members ? null : group.key)}
-                      >
-                        {formatCost(group.totals.cost_micros)}
-                      </button>
+                      <Tip lazy label={pricesLabel}>
+                        <button
+                          type="button"
+                          className={cn("q-usage-cost", group.totals.cost_micros <= 0 && "q-faint")}
+                          aria-label={pricesLabel}
+                          // Prices stay per model, so a merged row opens them all.
+                          onClick={() => editRow(members ? null : group.key)}
+                        >
+                          {formatCost(group.totals.cost_micros)}
+                        </button>
+                      </Tip>
                     ) : (
                       <span className={cn(group.totals.cost_micros <= 0 && "q-faint")}>
                         {formatCost(group.totals.cost_micros)}
@@ -901,7 +901,8 @@ function LoadingStatus({ loading }: { loading: boolean }) {
 function OfflineNote() {
   const { t } = useTranslation(["usage", "common"]);
   const status = useApp((state) => state.connection.status);
-  if (status === "online") return null;
+  // A blip, or the first connect, inserts nothing above the charts.
+  if (!useLinkDown() || status === "online") return null;
   return (
     <div className="q-resume mb-5">
       <span className="q-warn">
@@ -1184,7 +1185,10 @@ export function UsagePage() {
                     className="q-btn ghost"
                     onClick={() => setTableView(!tableView)}
                   >
-                    {tableView ? t("chart.viewChart") : t("chart.viewTable")}
+                    <SwapLabel
+                      labels={[t("chart.viewTable"), t("chart.viewChart")]}
+                      on={tableView}
+                    />
                   </button>
                   <GroupPicker />
                   <MetricPicker />

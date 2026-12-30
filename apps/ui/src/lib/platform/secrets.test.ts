@@ -7,6 +7,7 @@ import {
   onSecretSaved,
   peekSecret,
   prepareSecrets,
+  readSecretFresh,
   resetSecretStoreForTests,
   SecretUnreadableError,
   setLegacyDatabaseTimeoutForTests,
@@ -906,6 +907,129 @@ describe("the browser store's wrapping key when it can't be read (ADR-100)", () 
     const again = getSecretStrict("rein.secure.identity");
     await vi.runAllTimersAsync();
     await expect(again).resolves.toBe("the-device-key");
+  });
+});
+
+describe("a connection to the secret database that was closed", () => {
+  const KEY = "rein.remote.credentials";
+  let idb: FakeIndexedDb;
+
+  beforeEach(async () => {
+    idb = fakeIndexedDb();
+    vi.stubGlobal("indexedDB", idb.factory);
+    stubWindow();
+    // A refused save is not tried again within these tests, so what lands
+    // landed on the first try.
+    setSaveRetryForTests([]);
+    await setSecret(KEY, "first");
+  });
+
+  /** What a new page load finds stored. */
+  async function afterRestart(): Promise<string | null> {
+    resetSecretStoreForTests();
+    await prepareSecrets();
+    return peekSecret(KEY);
+  }
+
+  it.each([
+    ["says so", true],
+    ["says nothing", false],
+  ])("still saves a renewed sign-in when the browser %s", async (_name, say) => {
+    const notSaved: string[] = [];
+    onSecretNotSaved((key) => notSaved.push(key));
+    idb.closeByBrowser("rein-secrets", say);
+
+    await setSecret(KEY, "renewed");
+    expect(notSaved).toEqual([]);
+    expect(await afterRestart()).toBe("renewed");
+  });
+
+  it("is opened again once for calls made together", async () => {
+    idb.closeByBrowser("rein-secrets", false);
+    await Promise.all([setSecret(KEY, "renewed"), setSecret("rein.secure.pin", "pin")]);
+    expect(idb.openConnections("rein-secrets")).toBe(1);
+    expect(await afterRestart()).toBe("renewed");
+    expect(peekSecret("rein.secure.pin")).toBe("pin");
+  });
+
+  it("makes way for another tab's upgrade and is opened again afterwards", async () => {
+    idb.versionChange("rein-secrets");
+    expect(idb.openConnections("rein-secrets")).toBe(0);
+    await setSecret(KEY, "renewed");
+    expect(await afterRestart()).toBe("renewed");
+  });
+
+  it("still signs out, and no save from before it comes back", async () => {
+    idb.closeByBrowser("rein-secrets", false);
+    const late = setSecret(KEY, "renewed");
+    await deleteSecret(KEY);
+    await late;
+    expect(await afterRestart()).toBeNull();
+  });
+
+  it("signs out on a later try when the store refuses the first", async () => {
+    setSaveRetryForTests([0, 0]);
+    idb.failWrites("rein-secrets", "records");
+    await deleteSecret(KEY);
+    idb.allowWrites("rein-secrets", "records");
+    await vi.waitFor(() => expect(idb.rows("rein-secrets", "records")?.size).toBe(0));
+  });
+
+  /** The same browser in another tab: its own copy of the module over the same stores. */
+  async function openTab() {
+    vi.resetModules();
+    return import("./secrets");
+  }
+
+  it("leaves a sign-in made in another tab alone when a sign-out is tried again", async () => {
+    const other = await openTab();
+    await other.prepareSecrets();
+    setSaveRetryForTests([80]);
+    idb.failWrites("rein-secrets", "records");
+    await deleteSecret(KEY);
+    idb.allowWrites("rein-secrets", "records");
+    await other.setSecret(KEY, "signed in again");
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    expect(await afterRestart()).toBe("signed in again");
+  });
+
+  it("leaves a sign-out made in another tab alone when a save is tried again", async () => {
+    const other = await openTab();
+    await other.prepareSecrets();
+    setSaveRetryForTests([80]);
+    idb.failWrites("rein-secrets", "records");
+    await setSecret(KEY, "renewed");
+    idb.allowWrites("rein-secrets", "records");
+    await other.deleteSecret(KEY);
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    expect(await afterRestart()).toBeNull();
+  });
+
+  it("signs in again after a sign-out, also when localStorage was emptied", async () => {
+    for (let round = 0; round < 3; round += 1) await deleteSecret(KEY);
+    window.localStorage.clear();
+    const other = await openTab();
+    await other.setSecret(KEY, "back");
+    expect(await afterRestart()).toBe("back");
+  });
+
+  it("keeps the sign-in of an open page when the browser emptied the store", async () => {
+    idb.databases.delete("rein-secrets");
+    idb.closeByBrowser("rein-secrets", true);
+    expect(await readSecretFresh(KEY)).toBe("first");
+    // Sealed under the new store's own key, so the next start can read it.
+    await setSecret(KEY, "renewed");
+    expect(await afterRestart()).toBe("renewed");
+  });
+
+  it("is not opened again for a write the quota refused", async () => {
+    const notSaved: string[] = [];
+    onSecretNotSaved((key) => notSaved.push(key));
+    const open = vi.spyOn(idb.factory, "open");
+    idb.failWrites("rein-secrets", "records");
+    await setSecret(KEY, "renewed");
+    await vi.waitFor(() => expect(notSaved).toEqual([KEY]));
+    expect(open).not.toHaveBeenCalled();
   });
 });
 

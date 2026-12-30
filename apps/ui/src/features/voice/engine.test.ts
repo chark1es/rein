@@ -110,6 +110,17 @@ describe("putting a transcript in the draft", () => {
     expect(insertTranscript("keep me", 2, 2, "   ")).toEqual({ value: "keep me", caret: 2 });
   });
 
+  it("leaves no gap in Japanese or Chinese, nor before a mark that is there", () => {
+    expect(insertTranscript("今日は晴れ", 3, 3, "とても").value).toBe("今日はとても晴れ");
+    expect(insertTranscript("打开", 2, 2, "GitHub").value).toBe("打开GitHub");
+    expect(insertTranscript("first, last", 5, 5, "of all").value).toBe("first of all, last");
+    expect(insertTranscript("call (now)", 6, 6, "me").value).toBe("call (me now)");
+  });
+
+  it("still separates Korean words", () => {
+    expect(insertTranscript("오늘은", 3, 3, "맑아요").value).toBe("오늘은 맑아요");
+  });
+
   it("appends when the box has no cursor yet", () => {
     expect(insertTranscript("hello", null, null, "world")).toEqual({
       value: "hello world",

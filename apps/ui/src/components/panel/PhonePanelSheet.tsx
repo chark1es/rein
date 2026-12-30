@@ -311,6 +311,9 @@ function PhoneNativeSubagent({
   );
 }
 
+/** The sheet has no editor to open a file in. */
+const noOpen = () => undefined;
+
 /**
  * On a phone the right panel becomes one sheet: Changes and Subagents share a
  * segmented control. Files and the editor are desktop surfaces, and the sheet
@@ -411,7 +414,7 @@ export function PhonePanelSheet({
           <SheetTitle className="sr-only">{t("panel.label")}</SheetTitle>
           <div className="flex h-11 shrink-0 items-center px-2">
             <span className="w-16 shrink-0" />
-            <span className="min-w-0 flex-1 truncate text-center text-lg font-semibold">
+            <span className="min-w-0 flex-1 truncate text-center text-lg font-semibold" dir="auto">
               {thread.title}
             </span>
             <SheetClose className="hit-area relative inline-flex h-11 min-w-16 shrink-0 items-center justify-end rounded-md ps-3 pe-2 text-lg text-accent-tx outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring">
@@ -666,8 +669,8 @@ export function PhonePanelSheet({
                           diff={changes.diffs[activeFile.path] ?? null}
                           added={activeFile.added}
                           removed={activeFile.removed}
-                          loading={changes.diffsLoading}
-                          onOpen={() => {}}
+                          loading={!(activeFile.path in changes.diffs)}
+                          onOpen={noOpen}
                         />
                       </div>
                     </>

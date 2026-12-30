@@ -1,6 +1,7 @@
 import { ChevronDownIcon, ClockIcon } from "lucide-react";
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 
 import {
   Menu,
@@ -10,6 +11,7 @@ import {
   MenuItem,
   MenuTrigger,
 } from "@/components/ui/menu";
+import { HeldButton } from "@/components/ui/tooltip";
 import type { FailoverOptions, HarnessKind } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { harnessLabel } from "@/lib/entities";
@@ -114,7 +116,10 @@ export function AutoResumeCards({
                 disabled={state !== undefined}
                 onClick={() => void cancelResume(schedule.thread_id)}
               >
-                {state === "cancel" ? t("resume.cancelling") : t("resume.cancel")}
+                <SwapLabel
+                  labels={[t("resume.cancel"), t("resume.cancelling")]}
+                  on={state === "cancel"}
+                />
               </button>
               <button
                 type="button"
@@ -122,7 +127,10 @@ export function AutoResumeCards({
                 disabled={state !== undefined}
                 onClick={() => void resumeNow(schedule.thread_id)}
               >
-                {state === "resume" ? t("resume.resuming") : t("resume.resumeNow")}
+                <SwapLabel
+                  labels={[t("resume.resumeNow"), t("resume.resuming")]}
+                  on={state === "resume"}
+                />
               </button>
             </div>
           </div>
@@ -160,17 +168,21 @@ function FailOverMenu({
   const { t } = useTranslation("usage");
   const none = options !== undefined && options.options.length === 0;
   // The daemon's own reason is shown as sent; ours covers a reply without one.
-  const reason = none ? (options.unavailable ?? t("resume.noFailover")) : undefined;
+  const reason = none ? (options.unavailable ?? t("resume.noFailover")) : null;
   // One reason shared by every row reads once, as the heading.
   const reasons = new Set(options?.options.map((choice) => choice.reason));
   const perRow = reasons.size > 1;
+  if (reason !== null) {
+    return (
+      <HeldButton className="q-resume-act" reason={reason}>
+        {label}
+        <ChevronDownIcon className="q-icon s12" strokeWidth={1.75} aria-hidden />
+      </HeldButton>
+    );
+  }
   return (
     <Menu>
-      <MenuTrigger
-        className="q-resume-act"
-        disabled={busy || options === undefined || none}
-        title={reason}
-      >
+      <MenuTrigger className="q-resume-act" disabled={busy || options === undefined}>
         {label}
         <ChevronDownIcon className="q-icon s12" strokeWidth={1.75} aria-hidden />
       </MenuTrigger>

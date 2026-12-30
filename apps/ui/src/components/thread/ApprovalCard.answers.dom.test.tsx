@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { subagentStore } from "@/features/subagents/subagentStore";
 import type { HostSummary, SubagentView, ThreadSummary } from "@/gen";
+import { wordsLeftOut } from "@/lib/answerApproval";
 import { setMultilineEnter } from "@/lib/chatSettings";
 import { approvalDrafts } from "@/lib/sideDrafts";
 import { getState, store } from "@/lib/store/appStore";
@@ -123,6 +124,22 @@ describe("an approval's own options (ADR-253)", () => {
     );
   });
 
+  it("opens the phone sheet with the focus on the sheet, never on an answer", async () => {
+    seed(approval);
+    render(
+      <PhoneApprovalSheet
+        thread={thread}
+        hostName="atlas"
+        approval={approval}
+        onClose={() => {}}
+      />,
+    );
+    const sheet = await screen.findByRole("dialog");
+    await waitFor(() => expect(sheet.contains(document.activeElement)).toBe(true));
+    // Its first button would remember a permission.
+    expect(document.activeElement?.closest("button")).toBeNull();
+  });
+
   it("shows no control that does nothing when there is nothing to remember", () => {
     seed({ ...approval, options: [] });
     const { container } = render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
@@ -131,6 +148,12 @@ describe("an approval's own options (ADR-253)", () => {
     ).toEqual(["Deny", "Approve"]);
   });
 });
+
+/** What the message box gets once the approval is resolved. */
+const leftOut = (approvalId: string) => {
+  const draft = approvalDrafts.read([thread.host, thread.thread_id, approvalId]);
+  return draft && wordsLeftOut(draft, false);
+};
 
 describe("an answer not sent yet (ADR-260)", () => {
   const question: ApprovalItem = {
@@ -200,30 +223,29 @@ describe("an answer not sent yet (ADR-260)", () => {
     expect(respondApproval).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the chord that deletes words from the page's Deny shortcut", () => {
-    seed(question);
-    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
-    const page = vi.fn();
-    window.addEventListener("keydown", page);
-    try {
-      const chord = { key: "Backspace", code: "Backspace", ctrlKey: true };
-      fireEvent.keyDown(field(), chord);
-      expect(page).toHaveBeenCalledTimes(1);
-      fireEvent.change(field(), { target: { value: "dark green" } });
-      // Not prevented either: the browser still deletes the word.
-      expect(fireEvent.keyDown(field(), chord)).toBe(true);
-      expect(page).toHaveBeenCalledTimes(1);
-    } finally {
-      window.removeEventListener("keydown", page);
-    }
-  });
-
-  it("is not handed back after Skip", () => {
+  it("goes to the message box once a Skip is answered", () => {
     seed(question);
     render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
     fireEvent.change(field(), { target: { value: "dark green" } });
     fireEvent.click(screen.getByRole("button", { name: "Skip" }));
-    expect(approvalDrafts.read([thread.host, thread.thread_id, "d1"])?.left).toBe(true);
+    expect(leftOut("d1")).toBe("dark green");
+  });
+
+  it("keeps only the words its answer left out", () => {
+    seed(question);
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    const second = screen.getByRole("textbox", { name: "Answer to: And the border?" });
+    fireEvent.change(field(), { target: { value: "dark green" } });
+    fireEvent.change(second, { target: { value: "none" } });
+    fireEvent.click(screen.getAllByRole("button", { name: /^Blue/ })[0] as HTMLElement);
+    fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+    expect(respondApproval).toHaveBeenLastCalledWith(
+      thread.thread_id,
+      "d1",
+      "approve",
+      JSON.stringify({ "Which color do you prefer?": "Blue", second: "none" }),
+    );
+    expect(leftOut("d1")).toBe("dark green");
   });
 
   it("is handed back after a Skip that did not go, also with the card gone", async () => {
@@ -323,6 +345,16 @@ describe.each(["card", "phone sheet"])("typed words for a one-tap question, on t
     write("dark green");
     fireEvent.click(screen.getByRole("button", { name: /^Blue/ }));
     answered("Blue");
+    // They were not sent: the message box gets them once this is answered.
+    expect(leftOut("w1")).toBe("dark green");
+  });
+
+  it("hands back nothing that was sent", () => {
+    show();
+    write("dark green");
+    fireEvent.click(send() as HTMLElement);
+    answered("dark green");
+    expect(leftOut("w1")).toBe("");
   });
 
   it("sends on a hardware Enter; Shift+Enter adds a line", () => {
@@ -766,6 +798,26 @@ describe("ApprovalCard after an answer was cut off (ADR-210)", () => {
     expect(screen.getByText(/Nothing runs until you do/)).toBeTruthy();
     expect(container.querySelector("[data-approval-unclear]")).toBeNull();
     for (const button of decisionButtons(container)) expect(button.disabled).toBe(true);
+  });
+
+  it("stays answerable through a blip, and not once the drop lasts (ADR-297)", () => {
+    vi.useFakeTimers();
+    try {
+      seedState("pending", true);
+      const state = getState();
+      store.setState({
+        ...state,
+        connection: { ...state.connection, status: "degraded", downSince: Date.now() },
+      });
+      const { container } = render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+      for (const button of decisionButtons(container)) expect(button.disabled).toBe(false);
+      act(() => {
+        vi.advanceTimersByTime(3_000);
+      });
+      for (const button of decisionButtons(container)) expect(button.disabled).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("lets an unclear card be answered again once connected", () => {

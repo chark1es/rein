@@ -2,7 +2,7 @@ import { useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
   DialogBody,
@@ -12,14 +12,15 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import type { ForgeIssueCapabilities, ForgeRepoRef, JiraIssueType } from "@/gen";
 import { formatList } from "@/lib/i18n";
-import { getClient, pushToast } from "@/lib/store/appStore";
+import { pushToast } from "@/lib/store/appStore";
 
-import { JiraApi, jiraIssueRow } from "./jira";
+import { jiraIssueRow } from "./jira";
+import { type IssuePress, issueApis } from "./press";
 import {
   forgeIssueRow,
-  type IssueApi,
   type IssueRow,
   issueError,
   linearIssueRow,
@@ -33,9 +34,9 @@ export type IssueTarget = {
   label: string;
   accountId: string;
   capabilities: ForgeIssueCapabilities;
+  /** Read on this visit. One an earlier visit left is shown, and nothing is sent to it. */
+  current: boolean;
 } & ({ kind: "forge"; repo: ForgeRepoRef } | { kind: "linear" | "jira"; projectId: string });
-
-const defaultJira = () => new JiraApi((request) => getClient().request(request));
 
 /**
  * Files an issue on the tracker. The draft stays when the tracker refuses it,
@@ -45,19 +46,28 @@ export function NewIssueDialog({
   open,
   onOpenChange,
   targets,
-  api,
-  jira = defaultJira,
+  press,
+  recheck,
   onCreated,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   targets: IssueTarget[];
-  api: () => IssueApi;
-  jira?: () => JiraApi;
+  /** Asked when the issue is sent: what it goes through, or null while it may not be. */
+  press: () => IssuePress | null;
+  /**
+   * Reads where the target's project files issues once more. Linear and Jira are
+   * asked for a project, and the computer picks its team as it is by then, so a
+   * mapping changed elsewhere would file the issue where nobody chose.
+   */
+  recheck: (target: IssueTarget, go: IssuePress) => Promise<boolean>;
   onCreated: (row: IssueRow, capabilities: ForgeIssueCapabilities) => void;
 }) {
   const { t } = useTranslation(["issues", "common"]);
-  const [targetKey, setTargetKey] = useState("");
+  // The target on screen when the dialog opened, or picked since. Another one never
+  // takes its place without being asked for.
+  const [seen, setSeen] = useState<IssueTarget | null>(null);
+  const [wasOpen, setWasOpen] = useState(false);
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [labels, setLabels] = useState("");
@@ -65,8 +75,28 @@ export function NewIssueDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const errorId = useId();
-  // A project that was hidden or removed meanwhile leaves the first one.
-  const target = targets.find((candidate) => candidate.key === targetKey) ?? targets[0];
+  const known = targets.find((candidate) => candidate.key === seen?.key);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) setSeen(known ?? targets[0] ?? null);
+  } else if (open && seen === null && targets[0]) {
+    setSeen(targets[0]);
+  }
+  const target = known ?? null;
+  // The project files somewhere else now, or was hidden or removed.
+  const instead =
+    seen === null || target
+      ? null
+      : (targets.find(
+          (candidate) =>
+            candidate.kind !== "forge" &&
+            seen.kind !== "forge" &&
+            candidate.projectId === seen.projectId,
+        ) ??
+        targets[0] ??
+        null);
+  const changed = seen !== null && target === null;
+  const kind = (target ?? seen)?.kind ?? "forge";
   const jiraProject = open && target?.kind === "jira" ? target.projectId : null;
   const [types, setTypes] = useState<{ project: string; list: JiraIssueType[] } | null>(null);
   const [typeId, setTypeId] = useState("");
@@ -76,14 +106,13 @@ export function NewIssueDialog({
     shownTypes.find((kind) => kind.id === typeId) ??
     shownTypes.find((kind) => kind.name.toLowerCase() === "task") ??
     shownTypes[0];
-  const ready = target !== undefined && title.trim() !== "" && !busy;
+  const ready = target?.current === true && title.trim() !== "" && !busy;
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `jira` is a factory; only another project has other types
   useEffect(() => {
     if (jiraProject === null) return;
     let cancelled = false;
-    jira()
-      .issueTypes(jiraProject)
+    issueApis()
+      .jira.issueTypes(jiraProject)
       .then((list) => {
         if (!cancelled) setTypes({ project: jiraProject, list });
       })
@@ -97,6 +126,12 @@ export function NewIssueDialog({
 
   const submit = async () => {
     if (!target || !ready) return;
+    // From here on it is this computer's, whichever is in front when it answers.
+    const go = press();
+    if (!go) {
+      setError(t("detail.notReadYet"));
+      return;
+    }
     setBusy(true);
     setError(null);
     const issue = {
@@ -106,9 +141,13 @@ export function NewIssueDialog({
       assignees: nameList(assignees),
     };
     try {
+      if (!(await recheck(target, go))) {
+        setError(t("create.targetChanged"));
+        return;
+      }
       let row: IssueRow;
       if (target.kind === "forge") {
-        const created = await api().createForgeIssue(target.accountId, target.repo, issue);
+        const created = await go.issues.createForgeIssue(target.accountId, target.repo, issue);
         row = forgeIssueRow(target.accountId, created.summary);
         // GitHub files the issue but drops what the account may not set.
         const dropped = namesLeftOut(issue, row);
@@ -120,10 +159,10 @@ export function NewIssueDialog({
           });
         }
       } else if (target.kind === "jira") {
-        const created = await jira().create(target.projectId, issue, issueType?.id ?? null);
+        const created = await go.jira.create(target.projectId, issue, issueType?.id ?? null);
         row = jiraIssueRow(target.accountId, created.summary);
       } else {
-        const created = await api().createLinearIssue(target.projectId, issue);
+        const created = await go.issues.createLinearIssue(target.projectId, issue);
         row = linearIssueRow(target.accountId, created.summary);
       }
       setTitle("");
@@ -152,8 +191,12 @@ export function NewIssueDialog({
               block
               label={t("create.target")}
               value={target?.key ?? ""}
+              placeholder={t("create.target")}
               options={targets.map((option) => ({ value: option.key, label: option.label }))}
-              onChange={setTargetKey}
+              onChange={(key) => {
+                setSeen(targets.find((option) => option.key === key) ?? null);
+                setError(null);
+              }}
               disabled={busy}
             />
           ) : null}
@@ -205,21 +248,42 @@ export function NewIssueDialog({
           </label>
           <label className="q-field" style={{ display: "block" }}>
             <span className="t">
-              {target && target.kind !== "forge" ? t("create.assignee") : t("detail.assignees")}
+              {kind !== "forge" ? t("create.assignee") : t("detail.assignees")}
             </span>
             <input
               className="q-input"
               value={assignees}
               readOnly={busy}
               placeholder={
-                target && target.kind !== "forge"
+                kind !== "forge"
                   ? t("create.assigneePlaceholder")
                   : t("detail.assigneesPlaceholder")
               }
               onChange={(event) => setAssignees(event.target.value)}
             />
           </label>
-          {error ? (
+          {changed ? (
+            <p className="m-0 text-xs text-danger" role="alert">
+              {t("create.targetChanged")}{" "}
+              {instead ? (
+                <button
+                  type="button"
+                  className="q-link"
+                  onClick={() => {
+                    setSeen(instead);
+                    setError(null);
+                  }}
+                >
+                  {t("create.useTarget", { target: instead.label })}
+                </button>
+              ) : null}
+            </p>
+          ) : target && !target.current ? (
+            <p className="m-0 text-xs text-fg-3" role="status">
+              {t("create.checking")}
+            </p>
+          ) : null}
+          {error && !changed ? (
             <p id={errorId} className="m-0 text-xs text-danger" role="alert">
               {error}
             </p>
@@ -229,13 +293,15 @@ export function NewIssueDialog({
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             {t("common:cancel")}
           </Button>
-          <Button
+          <ActButton
+            className={buttonVariants()}
+            busy={busy}
             disabled={!ready}
             aria-describedby={error ? errorId : undefined}
             onClick={() => void submit()}
           >
-            {busy ? t("create.submitting") : t("create.submit")}
-          </Button>
+            <SwapLabel on={busy ? 1 : 0} labels={[t("create.submit"), t("create.submitting")]} />
+          </ActButton>
         </DialogFooter>
       </DialogContent>
     </Dialog>

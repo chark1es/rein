@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
-import type { StreamTurn } from "@/lib/store/projection";
+import type { PendingMessage, StreamTurn } from "@/lib/store/projection";
 
 const virtual = vi.hoisted(() => ({
   scrollToIndex: vi.fn(),
@@ -28,6 +28,7 @@ vi.mock("@tanstack/react-virtual", () => ({
     getTotalSize: () => count * 160,
     getVirtualItemForOffset: () => undefined,
     measureElement: () => undefined,
+    containerRef: () => undefined,
     scrollToIndex: virtual.scrollToIndex,
     scrollToOffset: () => undefined,
     scrollToEnd: virtual.scrollToEnd,
@@ -134,13 +135,13 @@ const summary = {
   queued_count: 0,
 } as unknown as ThreadSummary;
 
-function stream(text: string) {
+function stream(text: string, pending: PendingMessage[] = []) {
   return (
     <ThreadStream
       threadId="thread_1"
       summary={summary}
       turns={[turn("turn_0", "Earlier", "completed"), turn("turn_1", text)]}
-      pending={[]}
+      pending={pending}
       onReply={() => undefined}
     />
   );
@@ -177,15 +178,20 @@ describe("ThreadStream follows its end by size", () => {
   });
 
   it("keeps the end in sight when a row grows after the turn ended", () => {
-    const { column } = mount();
+    const { scroller, column } = mount();
     // An image decoded, or a code block finished highlighting: no new text.
+    layout(scroller, { top: 4_500, height: 5_200 });
     resized(column);
-    runFrames();
+    // In the frame that shows the growth, not the one after it.
     expect(virtual.scrollToEnd).toHaveBeenCalledTimes(1);
   });
 
-  it("pins once per frame however many sizes change", () => {
+  it("pins once for one growth, however many sizes report it", () => {
     const { scroller, column } = mount();
+    layout(scroller, { top: 4_500, height: 5_200 });
+    virtual.scrollToEnd.mockImplementationOnce(() => {
+      scroller.scrollTop = 4_700;
+    });
     resized(scroller);
     resized(column);
     resized(column);
@@ -221,6 +227,56 @@ describe("ThreadStream leaves the end on the reader's intent", () => {
     expect(virtual.scrollToEnd).not.toHaveBeenCalled();
   });
 
+  it("leaves on a scrollbar drag right after a pin, as while a reply streams", () => {
+    const { scroller, column, rerender } = mount();
+    vi.spyOn(performance, "now").mockReturnValue(performance.now());
+    rerender(stream("Hello, and more"));
+    runFrames();
+    expect(virtual.scrollToEnd).toHaveBeenCalledTimes(1);
+    // No wheel, no finger, no key, and the pin is still settling.
+    layout(scroller, { top: 4_300 });
+    fireEvent.scroll(scroller);
+    expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+    layout(scroller, { top: 4_300, height: 5_200 });
+    resized(column);
+    rerender(stream("Hello, and more and more"));
+    runFrames();
+    expect(virtual.scrollToEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves on a slow drag too, a pixel at a time", () => {
+    const { scroller, rerender } = mount();
+    vi.spyOn(performance, "now").mockReturnValue(performance.now());
+    rerender(stream("Hello, and more"));
+    runFrames();
+    for (let top = 4_499; top >= 4_485; top -= 1) {
+      layout(scroller, { top });
+      fireEvent.scroll(scroller);
+    }
+    expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+  });
+
+  it("goes on following when content shrank and grew again under it", () => {
+    const { scroller, rerender } = mount();
+    vi.spyOn(performance, "now").mockReturnValue(performance.now());
+    rerender(stream("Hello, and more"));
+    runFrames();
+    layout(scroller, { top: 3_500, height: 4_000 });
+    fireEvent.scroll(scroller);
+    layout(scroller, { top: 3_500, height: 5_400 });
+    fireEvent.scroll(scroller);
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+  });
+
+  it("does not take a scroller inside the thread for its own scroll", () => {
+    const { scroller, column } = mount();
+    const well = document.createElement("div");
+    column.append(well);
+    scroller.scrollTop = 4_000;
+    fireEvent.scroll(well);
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+  });
+
   it("leaves on Page Up and follows again on End", () => {
     const { scroller } = mount();
     fireEvent.keyDown(scroller, { key: "PageUp" });
@@ -240,6 +296,131 @@ describe("ThreadStream leaves the end on the reader's intent", () => {
   });
 });
 
+describe("ThreadStream and a row the reader opens", () => {
+  /** A fold in the stream, and the growth its opening brings. */
+  function row(column: HTMLElement, attributes: Record<string, string>) {
+    const button = document.createElement("button");
+    for (const [name, value] of Object.entries(attributes)) button.setAttribute(name, value);
+    column.append(button);
+    return button;
+  }
+
+  it("keeps the row under the pointer, and follows again once it is closed", () => {
+    const { scroller, column } = mount();
+    const fold = row(column, { "aria-expanded": "false" });
+    fireEvent.click(fold);
+    fold.setAttribute("aria-expanded", "true");
+    layout(scroller, { top: 4_500, height: 5_320 });
+    resized(column);
+    runFrames();
+    runFrames();
+    expect(virtual.scrollToEnd).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+
+    fireEvent.click(fold);
+    layout(scroller, { top: 4_500 });
+    resized(column);
+    runFrames();
+    runFrames();
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+  });
+
+  it("goes on following when what opened left the end in sight", () => {
+    const { scroller, column } = mount();
+    fireEvent.click(row(column, { "aria-expanded": "false" }));
+    runFrames();
+    runFrames();
+    layout(scroller, { top: 4_500, height: 5_200 });
+    resized(column);
+    expect(virtual.scrollToEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not stop for a menu, which opens over the thread", () => {
+    const { scroller, column } = mount();
+    fireEvent.click(row(column, { "aria-expanded": "false", "aria-haspopup": "menu" }));
+    layout(scroller, { top: 4_500, height: 5_200 });
+    resized(column);
+    expect(virtual.scrollToEnd).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("ThreadStream and a message sent from here", () => {
+  const sent = (id: string, over: Partial<PendingMessage> = {}): PendingMessage => ({
+    id,
+    text: "One more thing",
+    attachments: [],
+    at: new Date().toISOString(),
+    sending: true,
+    ...over,
+  });
+
+  it("goes to the new message, wherever the reader had scrolled", () => {
+    const { scroller, rerender } = mount();
+    fireEvent.wheel(scroller, { deltaY: -200 });
+    virtual.scrollToEnd.mockClear();
+    rerender(stream("Hello", [sent("p1")]));
+    expect(virtual.scrollToEnd).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+    // The same row redrawn is not another send.
+    fireEvent.wheel(scroller, { deltaY: -200 });
+    rerender(stream("Hello", [sent("p1", { sending: false })]));
+    expect(virtual.scrollToEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("stays for one restored from before, and for one kept as Not sent", () => {
+    const { scroller, rerender } = mount();
+    fireEvent.wheel(scroller, { deltaY: -200 });
+    virtual.scrollToEnd.mockClear();
+    const before = new Date(Date.now() - 60_000).toISOString();
+    rerender(
+      stream("Hello", [
+        sent("held", { at: before, waiting: true }),
+        sent("kept", { sending: false, unsent: true }),
+      ]),
+    );
+    expect(virtual.scrollToEnd).not.toHaveBeenCalled();
+  });
+});
+
+describe("Reading back on a phone", () => {
+  afterEach(() => {
+    delete document.documentElement.dataset.keyboard;
+  });
+
+  /** A finger drag that scrolls the thread from its end to `top`. */
+  function drag(scroller: HTMLElement, tops: number[]) {
+    const touch = (clientY: number) => ({ touches: [{ clientY }] });
+    fireEvent.touchStart(scroller, touch(300));
+    let y = 300;
+    for (const top of tops) {
+      y += scroller.scrollTop - top;
+      scroller.scrollTop = top;
+      fireEvent.touchMove(scroller, touch(y));
+    }
+    fireEvent.touchEnd(scroller);
+  }
+
+  it("closes the keyboard once a drag went back, and not for one towards the end", () => {
+    const { scroller } = mount();
+    const box = document.createElement("textarea");
+    document.body.append(box);
+    document.documentElement.dataset.keyboard = "open";
+    box.focus();
+    drag(scroller, [4_490]);
+    expect(document.activeElement).toBe(box);
+    drag(scroller, [4_495, 4_500]);
+    expect(document.activeElement).toBe(box);
+    drag(scroller, [4_490, 4_480]);
+    expect(document.activeElement).not.toBe(box);
+    // With no keyboard up (a tablet's own keys) focus is left alone.
+    delete document.documentElement.dataset.keyboard;
+    box.focus();
+    drag(scroller, [4_400]);
+    expect(document.activeElement).toBe(box);
+    box.remove();
+  });
+});
+
 describe("Jump to latest", () => {
   it("shows once the reader left the end and takes them back", () => {
     const { scroller, column } = mount();
@@ -251,6 +432,7 @@ describe("Jump to latest", () => {
     expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
     // Following again: the next growth pins.
     virtual.scrollToEnd.mockClear();
+    layout(scroller, { top: 4_500, height: 5_200 });
     resized(column);
     runFrames();
     expect(virtual.scrollToEnd).toHaveBeenCalledTimes(1);

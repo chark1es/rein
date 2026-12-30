@@ -9,7 +9,7 @@ import type * as React from "react";
 import { cn } from "@/lib/utils";
 
 const segmentedControlVariants = cva(
-  "group/seg relative isolate inline-flex max-w-full shrink-0 items-stretch gap-0.5 rounded-lg bg-muted p-0.5 data-disabled:opacity-45 dark:shadow-[inset_0_0_0_1px_var(--line)]",
+  "group/seg relative isolate inline-flex max-w-full shrink-0 items-stretch gap-0.5 rounded-lg bg-muted p-0.5 data-disabled:opacity-(--disabled-opacity) dark:shadow-[inset_0_0_0_1px_var(--line)]",
   {
     variants: {
       size: {
@@ -67,7 +67,7 @@ function SegmentedControlItem({ className, ...props }: SegmentedControlItemProps
         "transition-colors duration-micro ease-enter",
         "hover:text-foreground data-checked:text-foreground",
         "outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-ring",
-        "data-disabled:pointer-events-none data-disabled:opacity-45",
+        "data-disabled:pointer-events-none data-disabled:opacity-(--disabled-opacity)",
         "phone:px-3",
         "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
         "group-data-[size=sm]/seg:text-xs",

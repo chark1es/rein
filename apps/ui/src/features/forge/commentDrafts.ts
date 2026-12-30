@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useReducer } from "react";
 import type { ForgeRepoRef } from "@/gen";
 import { createSideDrafts } from "@/lib/sideDrafts";
+import { forgetReviews } from "./discussion/draftReview";
+import { forgetKeptText } from "./discussion/keptText";
 
 /**
  * Comments and replies on pull requests and issues that were not posted yet.
@@ -65,11 +67,34 @@ export function draftPlace(
   return [accountId, kind, repo.base_url, `${repo.owner}/${repo.repo}`, String(number)];
 }
 
+/** Every unsent comment and reply of an account in a repository, or on one pull request of it. */
+export function commentDraftsIn(
+  accountId: string | null,
+  repo: ForgeRepoRef,
+  number: number | null,
+): { parts: string[]; thread: string; text: string }[] {
+  const all = draftPlace(accountId ?? "", "pull", repo, number ?? 0);
+  const at = number === null ? all.slice(0, -1) : all;
+  return drafts.list(at).map(({ rest, value }) => ({
+    parts: [...at, ...rest],
+    thread: rest.at(-1) ?? "",
+    text: value,
+  }));
+}
+export const onCommentDrafts = drafts.subscribe;
+export const dropCommentDraft = (parts: readonly string[]) => drafts.write(parts, null);
+
 /** Drops an account's drafts: without the account nothing can post them. */
-export function forgetAccountDrafts(accountId: string): void {
+export function forgetAccountDrafts(
+  accountId: string,
+  /** Its forge, when no other account there is known on this device (`forgetReviews`). */
+  only: Pick<ForgeRepoRef, "forge" | "base_url"> | null = null,
+): void {
   for (const store of [drafts, sent]) {
     for (const { rest } of store.list([accountId])) store.write([accountId, ...rest], null);
   }
+  forgetKeptText(accountId);
+  forgetReviews(accountId, only);
 }
 
 /**
@@ -100,14 +125,20 @@ export function useCommentDrafts(place: readonly string[]) {
         const at = [...parts, reviewThread];
         const own = JSON.stringify(at);
         waiting.add(own);
-        sent.write(at, { text, at: Date.now() });
+        const mine: Sent = { text, at: Date.now() };
+        sent.write(at, mine);
         // Written now: closing the app may be the next thing that happens.
         sent.flush();
         write("", reviewThread);
         return (posted) => {
           waiting.delete(own);
+          const now = sent.read(at);
+          // Taken away meanwhile: the account was removed, or another window
+          // already brought the words back.
+          if (now === null) return;
           if (!posted) putBack(at, text);
-          sent.write(at, null);
+          // Another window's words on their way are not these.
+          if (now.text === mine.text && now.at === mine.at) sent.write(at, null);
         };
       },
     };

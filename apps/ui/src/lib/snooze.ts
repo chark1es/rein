@@ -57,11 +57,33 @@ export function snoozePresetId(setting: SnoozePresetSetting): string {
     : `at:${setting.day}:${setting.time}`;
 }
 
-// Calendar days, not 24-hour steps: a DST day is 23 or 25 hours long.
-function addDays(base: Date, days: number): Date {
-  const next = new Date(base.getTime());
-  next.setDate(next.getDate() + days);
-  return next;
+/**
+ * The next time the clock reads `hour`:`minute` on a local day (`day` may run
+ * past the month's end), or the first time it does when all have passed.
+ *
+ * Built in one step from the day asked for, never by moving a time from day to
+ * day: an hour the clocks skip before midnight would carry it into the day
+ * after. Where they go back, the same time comes twice, and the second may
+ * still be ahead.
+ */
+function localTime(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  now: Date,
+): Date {
+  const first = new Date(year, month, day, hour, minute);
+  if (first.getTime() > now.getTime()) return first;
+  // A change's size is the difference between the offsets around it: an hour
+  // nearly everywhere, half an hour on Lord Howe Island.
+  const after = new Date(first.getTime() + 24 * 3_600_000);
+  const back = after.getTimezoneOffset() - first.getTimezoneOffset();
+  if (back <= 0) return first;
+  const second = new Date(first.getTime() + back * 60_000);
+  const same = second.getHours() === first.getHours() && second.getMinutes() === first.getMinutes();
+  return same && second.getTime() > now.getTime() ? second : first;
 }
 
 function durationLabel(minutes: number): SnoozeLabel {
@@ -102,8 +124,14 @@ export function resolveSnoozePreset(setting: SnoozePresetSetting, now: Date): Sn
     };
   }
   const ahead = daysAhead(setting, now);
-  const wake = addDays(now, ahead);
-  wake.setHours(Number(setting.time.slice(0, 2)), Number(setting.time.slice(3)), 0, 0);
+  const wake = localTime(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate() + ahead,
+    Number(setting.time.slice(0, 2)),
+    Number(setting.time.slice(3)),
+    now,
+  );
   // A today option whose time has passed is left out until tomorrow.
   if (wake.getTime() <= now.getTime()) return null;
   // "Next week" does not name the wake day, so its time shows the day.
@@ -257,7 +285,7 @@ export function localSnoozeTime(date: Date): string {
  * (T3's `resolveCustomSnooze`). A duration starts now, when it is confirmed,
  * and one day is 24 hours. A date and time are local; a date that rolls over
  * (February 30) or a time the clocks skip for daylight saving is refused
- * rather than moved.
+ * rather than moved. One they repeat is the next of the two.
  */
 export function resolveCustomSnooze(input: CustomSnoozeInput, now: Date): Date | null {
   let wake: Date;
@@ -268,7 +296,9 @@ export function resolveCustomSnooze(input: CustomSnoozeInput, now: Date): Date |
     wake = new Date(now.getTime() + amount * UNIT_MS[input.unit]);
   } else {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date) || !/^\d{2}:\d{2}$/.test(input.time)) return null;
-    wake = new Date(`${input.date}T${input.time}:00`);
+    const [year = 0, month = 0, day = 0] = input.date.split("-").map(Number);
+    const [hour = 0, minute = 0] = input.time.split(":").map(Number);
+    wake = localTime(year, month - 1, day, hour, minute, now);
     if (localSnoozeDate(wake) !== input.date || localSnoozeTime(wake) !== input.time) return null;
   }
   return Number.isFinite(wake.getTime()) && wake.getTime() > now.getTime() ? wake : null;

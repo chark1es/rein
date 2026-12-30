@@ -187,5 +187,15 @@ describe("mayContainMath", () => {
     expect(mayContainMath("one $ only")).toBe(false);
     expect(mayContainMath("$a\n$b")).toBe(false);
     expect(mayContainMath("plain text")).toBe(false);
+    expect(mayContainMath("`````math\nx\n`````")).toBe(true);
+    expect(mayContainMath("~~~ math\nx\n~~~")).toBe(true);
+  });
+
+  it("reads a very long run of fence marks once, not once from each mark", () => {
+    // Tried from every mark, 200,000 of them took minutes.
+    const started = performance.now();
+    expect(mayContainMath("`".repeat(200_000))).toBe(false);
+    expect(mayContainMath("~".repeat(200_000))).toBe(false);
+    expect(performance.now() - started).toBeLessThan(2_000);
   });
 });

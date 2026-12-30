@@ -157,6 +157,8 @@
       "needsApproval": "Needs approval",
       "failed": "Failed",
       "unreachable": "Host unreachable",
+      "reconnecting": "Reconnecting",
+      "lastSeenRunning": "Last seen running",
       "queued": "Queued",
       "scheduled": "Auto-resume scheduled",
       "limited": "Limited",

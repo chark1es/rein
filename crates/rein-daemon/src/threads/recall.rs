@@ -54,7 +54,8 @@ impl ThreadManager {
         let Some(pool) = self.inner.journal.sql_pool() else {
             return;
         };
-        let recall = ThreadRecall::new(pool.clone());
+        let reader = self.inner.journal.sql_reader().unwrap_or(pool);
+        let recall = ThreadRecall::with_reader(pool.clone(), reader.clone());
         // The daemon installs its redactor after this; the index reads it
         // each time and indexes nothing until it is there.
         let inner = Arc::downgrade(&self.inner);

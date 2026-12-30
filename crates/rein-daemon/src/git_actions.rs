@@ -319,16 +319,25 @@ impl PullRequestInput {
     }
 }
 
+/// Git needs the thread's current checkout, harness or title, never its log.
+pub(crate) async fn thread_info(
+    manager: &ThreadManager,
+    thread_id: &ThreadId,
+) -> Result<crate::journal::ThreadMeta, crate::threads::ManagerError> {
+    manager.thread_meta(thread_id).await.ok_or_else(|| {
+        crate::threads::ManagerError::NotFound(format!("thread {thread_id} does not exist"))
+    })
+}
+
 /// The workspace of a thread, refusing a path git could not use.
 pub async fn workspace(
     manager: &Arc<ThreadManager>,
     thread_id: &ThreadId,
 ) -> Result<PathBuf, GitActionError> {
-    let snapshot = manager
-        .get_thread(thread_id, 0)
+    let meta = thread_info(manager, thread_id)
         .await
         .map_err(|error| GitActionError::Local(error.to_string()))?;
-    let path = PathBuf::from(&snapshot.summary.workspace_path);
+    let path = PathBuf::from(meta.workspace_path);
     if !path.is_dir() {
         return Err(GitActionError::Local(format!(
             "the thread workspace {} is not a directory on this host",

@@ -78,8 +78,13 @@ describe("IDE unified diff", () => {
         "abcd".charAt(Math.floor(random() * 4)),
       );
     for (let round = 0; round < 200; round += 1) {
-      const before = sample();
-      const after = sample();
+      const left = sample();
+      const right = sample();
+      // Force some samples past the original budget without changing their
+      // longest common subsequence, including when a sample has repeats.
+      const padding = round % 10 === 0 ? 1_001 : 0;
+      const before = [...Array<string>(padding).fill("old"), ...left];
+      const after = [...right, ...Array<string>(padding).fill("new")];
       const lines = computeDiff(
         before.map((l) => `${l}\n`).join(""),
         after.map((l) => `${l}\n`).join(""),
@@ -87,8 +92,46 @@ describe("IDE unified diff", () => {
       expect(lines.filter((l) => l.kind !== "added").map((l) => l.text)).toEqual(before);
       expect(lines.filter((l) => l.kind !== "removed").map((l) => l.text)).toEqual(after);
       const { added, removed } = diffStats(lines);
-      expect(added + removed).toBe(before.length + after.length - 2 * lcsLength(before, after));
+      expect(added + removed).toBe(before.length + after.length - 2 * lcsLength(left, right));
     }
+  });
+
+  it("keeps the original choice between repeated, moved lines inside the budget", () => {
+    // Matching the common suffix again after filtering would keep the last b.
+    const before = `${"old\n".repeat(32)}a\nb\nb\n`;
+    const after = `b\na\nb\n${"new\n".repeat(32)}`;
+    const lines = computeDiff(before, after);
+    expect(lines.filter((line) => line.kind === "context")).toEqual([
+      { kind: "context", text: "a", oldLine: 33, newLine: 2 },
+      { kind: "context", text: "b", oldLine: 34, newLine: 3 },
+    ]);
+  });
+
+  it("restores line numbers, endings and ignored spaces across a rewrite", () => {
+    const before = numbered(6_000);
+    const after = before.map((_, index) =>
+      index % 12 === 2 ? `  line ${index - 1}` : `new ${index}`,
+    );
+    const lines = computeDiff(`${before.join("\r\n")}\r\n`, after.join("\n"), {
+      ignoreWhitespace: true,
+    });
+    const kept = lines.filter((line) => line.kind === "context");
+    expect(kept).toHaveLength(500);
+    expect(kept[499]).toEqual({
+      kind: "context",
+      text: "  line 5989",
+      oldLine: 5_990,
+      newLine: 5_991,
+      endingChanged: true,
+      whitespaceChanged: true,
+    });
+    expect(lines.slice(0, 4).map((line) => line.kind)).toEqual([
+      "removed",
+      "added",
+      "added",
+      "context",
+    ]);
+    expect(lines.at(-1)).toMatchObject({ kind: "added", newLine: 6_000, noNewline: true });
   });
 });
 
@@ -184,6 +227,10 @@ describe("hunk headers", () => {
 });
 
 describe("the counting rule shared with the daemon", () => {
+  type FixtureSide = string | null | [string, number][];
+  const expand = (side: FixtureSide) =>
+    Array.isArray(side) ? side.map(([text, n]) => text.repeat(n)).join("") : (side ?? "");
+
   // `crates/rein-daemon/src/fs/line_count.rs` reads the same file, so the list
   // counts the daemon reports and the diff the pane draws cannot drift apart.
   const fixture = JSON.parse(
@@ -194,18 +241,18 @@ describe("the counting rule shared with the daemon", () => {
   ) as {
     cases: Array<{
       name: string;
-      before: string | null;
-      after: string | null;
+      before: FixtureSide;
+      after: FixtureSide;
       added: number;
       removed: number;
     }>;
   };
 
   it.each(fixture.cases)("$name", ({ before, after, added, removed }) => {
-    expect(diffStats(computeDiff(before ?? "", after ?? ""))).toEqual({ added, removed });
+    expect(diffStats(computeDiff(expand(before), expand(after)))).toEqual({ added, removed });
   });
 
-  it("falls back to every middle line past the edit budget, as the daemon does", () => {
+  it("counts every line of a rewrite with nothing in common", () => {
     const before = Array.from({ length: 3_000 }, (_, index) => `old ${index}\n`).join("");
     const after = Array.from({ length: 3_000 }, (_, index) => `new ${index}\n`).join("");
     expect(diffStats(computeDiff(before, after))).toEqual({ added: 3_000, removed: 3_000 });

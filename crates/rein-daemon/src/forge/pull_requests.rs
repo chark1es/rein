@@ -228,10 +228,8 @@ impl ForgeService {
         base: Option<&str>,
         draft: bool,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
-        let snapshot = manager.get_thread(thread_id, 0).await?;
-        let push = self
-            .branch_push(PathBuf::from(&snapshot.summary.workspace_path))
-            .await?;
+        let meta = crate::git_actions::thread_info(manager, thread_id).await?;
+        let push = self.branch_push(PathBuf::from(meta.workspace_path)).await?;
         let generation = self.account_for(None, &push.repo)?;
         let default_branch = match self
             .repo_info(Some(&generation.account_id), &push.repo)

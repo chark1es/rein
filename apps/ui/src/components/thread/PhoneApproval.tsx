@@ -20,9 +20,9 @@ import {
   useApprovalUnreachable,
 } from "@/features/subagents/subagentStore";
 import type { ApprovalDecision, ThreadSummary } from "@/gen";
+import { answerApproval } from "@/lib/answerApproval";
 import { optionDecision } from "@/lib/approvalOptions";
 import { harnessSeed } from "@/lib/entities";
-import { respondApproval } from "@/lib/store/appStore";
 import type { ApprovalItem } from "@/lib/store/projection";
 import { cn } from "@/lib/utils";
 import { PlanBody, PlanFeedback, QuestionFields } from "./lazyAnswers";
@@ -59,14 +59,13 @@ export function PhoneApprovalSheet({
   const { feedback, setFeedback } = draft;
   const [open, setOpen] = useState(true);
   const respond = (decision: ApprovalDecision, optionId?: string) => () => {
-    void respondApproval(thread.thread_id, approval.approvalId, decision, optionId);
+    void answerApproval(thread.thread_id, approval.approvalId, decision, optionId);
   };
   // A question or a plan is answered in the sheet, then the sheet closes.
   const answer = (decision: "approve" | "deny", optionId?: string) => {
     // A second tap or Enter while the sheet slides away answers nothing.
     if (!open) return;
-    const sent = respondApproval(thread.thread_id, approval.approvalId, decision, optionId);
-    if (optionId === undefined) draft.leave(sent);
+    void answerApproval(thread.thread_id, approval.approvalId, decision, optionId);
     setOpen(false);
   };
   const isQuestion = approval.approvalKind === "question";
@@ -77,7 +76,8 @@ export function PhoneApprovalSheet({
       onOpenChange={setOpen}
       onOpenChangeComplete={(next) => (next ? undefined : onClose())}
     >
-      <SheetContent>
+      {/* On the sheet, not its first button: that is an answer. */}
+      <SheetContent initialFocus="content">
         <SheetHeader className="items-center gap-2.5">
           <EntityAvatar
             seed={harnessSeed(askerSeed?.host ?? thread.host, askerSeed?.harness ?? thread.harness)}
@@ -92,7 +92,7 @@ export function PhoneApprovalSheet({
                 : t("approval.phone.reviewRequestOn", { host: askerHost })}
             </SheetTitle>
             <SheetDescription className="truncate">
-              {harness} · {thread.title}
+              {harness} · <bdi>{thread.title}</bdi>
             </SheetDescription>
           </div>
         </SheetHeader>

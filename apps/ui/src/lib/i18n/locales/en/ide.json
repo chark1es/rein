@@ -21,6 +21,7 @@
     "pickAnother": "Pick another file",
     "deletedOnDisk": "This file was deleted on disk.",
     "changedOnDisk": "This file changed on disk while you were editing.",
+    "otherBranch": "You began this edit on {{from}}. The folder is on {{to}} now.",
     "reload": "Reload",
     "keepMine": "Keep mine",
     "reloadKept": "Your newer text in {{path}} was kept",
@@ -223,7 +224,9 @@
     "hidden_other": "{{count, number}} comments are on lines this diff does not show.",
     "added_one": "{{count, number}} review comment added to the draft",
     "added_other": "{{count, number}} review comments added to the draft",
-    "addedBody": "They send when you press Send in the composer."
+    "addedBody": "They send when you press Send in the composer.",
+    "sentElsewhere": "Already sent from another window",
+    "sentElsewhereBody": "These comments are in that window's draft, or were deleted there."
   },
   "workspace": {
     "filter": "Filter {{name}}",

@@ -1,24 +1,31 @@
 import type { Attachment, ThreadId } from "@/gen";
+import { hostRefused, refuses } from "./refusals";
 
 /**
  * Replies the outbox holds, kept on this device across reloads (ADR-093).
  *
  * A reply the person sent while the computer was out of reach, or whose
- * answer a drop lost, lives in the outbox in memory. This keeps a copy per
- * (host, thread) in localStorage, the storage drafts use, written when the
- * reply is held and removed when the daemon accepts it or the person
- * discards it. On the next start the outbox takes them back as rows and
- * resends them under the same id where that is safe.
+ * answer a drop lost, lives in the outbox in memory. This keeps a copy of each
+ * in localStorage, the storage drafts use, written when the reply is held and
+ * removed when the daemon accepts it or the person discards it. On the next
+ * start the outbox takes them back as rows and resends them under the same id
+ * where that is safe.
+ *
+ * Each reply has a record of its own, so keeping one never reads or rewrites
+ * another (ADR-315). Before that a thread's replies were one list, written back
+ * with every change: a read that failed once left only the newest. Such a list
+ * is still read, and changed only after it was read whole. What this build
+ * does not know in it stays as it is.
  *
  * Every storage call is guarded: a locked-down webview keeps the outbox in
- * memory only, as before.
+ * memory only, and `saveHeldReply` says so.
  */
 
 export const HELD_REPLY_KEY_PREFIX = "rein.heldReplies.v1.";
-/** Most replies kept per thread, matching the outbox's own limit. */
-export const MAX_HELD_PER_THREAD = 20;
-/** A held reply older than this is dropped when the app loads. */
-export const HELD_REPLY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** A held reply older than this is dropped when the app loads, as a draft is. */
+export const HELD_REPLY_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+/** One older than this is not sent by itself any more: it comes back as Not sent. */
+export const HELD_REPLY_RESEND_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Where a held reply stood when it was last written. */
 export type HeldStatus = "waiting" | "gaveUp" | "refused" | "uncertain";
@@ -43,6 +50,9 @@ export type HeldReply = {
   maybeSent: boolean;
   maybeSentUnkeyed: boolean;
   status: HeldStatus;
+  /** It was meant to steer the turn `observedTurn` names, not to follow it. */
+  steer?: boolean;
+  observedTurn?: string | null;
 };
 
 /** One thread's held replies, as `readAllHeldReplies` returns them. */
@@ -62,11 +72,15 @@ export function setHeldReplyStorageForTests(next: HeldReplyStorage | null | unde
   injected = next;
 }
 
-function storage(): HeldReplyStorage | null {
+/** Null where there is none at all; throws where the browser refuses it. */
+function openStorage(): HeldReplyStorage | null {
   if (injected !== undefined) return injected;
+  return typeof window === "undefined" ? null : window.localStorage;
+}
+
+function storage(): HeldReplyStorage | null {
   try {
-    if (typeof window === "undefined") return null;
-    return window.localStorage;
+    return openStorage();
   } catch {
     return null;
   }
@@ -77,19 +91,22 @@ function encodePart(part: string): string {
   return encodeURIComponent(part).replaceAll(".", "%2E");
 }
 
-function keyFor(host: string, threadId: ThreadId): string {
+/** What a thread's keys start with, and the key of its list from before ADR-315. */
+function threadKey(host: string, threadId: ThreadId): string {
   return `${HELD_REPLY_KEY_PREFIX}${encodePart(host)}.${encodePart(threadId)}`;
 }
 
-function parseKey(key: string): { host: string; threadId: ThreadId } | null {
-  if (!key.startsWith(HELD_REPLY_KEY_PREFIX)) return null;
+function recordKey(host: string, threadId: ThreadId, clientMessageId: string): string {
+  return `${threadKey(host, threadId)}.${encodePart(clientMessageId)}`;
+}
+
+/** Whose key it is; `id` is null for a thread's old list. */
+function parseKey(key: string): { host: string; threadId: ThreadId; id: string | null } | null {
   const parts = key.slice(HELD_REPLY_KEY_PREFIX.length).split(".");
-  if (parts.length !== 2) return null;
+  if (parts.length !== 2 && parts.length !== 3) return null;
   try {
-    return {
-      host: decodeURIComponent(parts[0] ?? ""),
-      threadId: decodeURIComponent(parts[1] ?? ""),
-    };
+    const [host = "", threadId = "", id = null] = parts.map(decodeURIComponent);
+    return { host, threadId, id };
   } catch {
     return null;
   }
@@ -107,6 +124,10 @@ function isHeldReply(value: unknown): value is HeldReply {
     typeof reply.maybeSent === "boolean" &&
     typeof reply.maybeSentUnkeyed === "boolean" &&
     (reply.machine === undefined || typeof reply.machine === "string") &&
+    (reply.steer === undefined || typeof reply.steer === "boolean") &&
+    (reply.observedTurn === undefined ||
+      reply.observedTurn === null ||
+      typeof reply.observedTurn === "string") &&
     (reply.status === "waiting" ||
       reply.status === "gaveUp" ||
       reply.status === "refused" ||
@@ -114,55 +135,86 @@ function isHeldReply(value: unknown): value is HeldReply {
   );
 }
 
-function readKey(store: HeldReplyStorage, key: string): HeldReply[] {
-  try {
-    const raw = store.getItem(key);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter(isHeldReply) : [];
-  } catch {
-    return [];
-  }
+/**
+ * In a record's place: this reply is over with, but the old list that still
+ * has it could not be changed. It must not come back, or it could go twice.
+ */
+const GONE = "gone";
+
+/** What a key holds, or undefined when it holds nothing. Throws when it cannot be read. */
+function readKey(store: HeldReplyStorage, key: string): unknown {
+  const raw = store.getItem(key);
+  return raw === null ? undefined : (JSON.parse(raw) as unknown);
 }
 
-function writeKey(store: HeldReplyStorage, key: string, replies: HeldReply[]): void {
-  try {
-    if (replies.length === 0) store.removeItem(key);
-    else store.setItem(key, JSON.stringify(replies));
-  } catch {
-    // A full or locked store keeps the reply in memory only.
-  }
+/** A thread's old list, all of it. Throws unless it could be read whole. */
+function readList(store: HeldReplyStorage, key: string): unknown[] {
+  const list = readKey(store, key);
+  if (list === undefined) return [];
+  if (Array.isArray(list)) return list;
+  // i18n-ignore-next-line: caught here, never shown
+  throw new Error("not a list of held replies");
+}
+
+function writeList(store: HeldReplyStorage, key: string, list: readonly unknown[]): void {
+  if (list.length === 0) store.removeItem(key);
+  else store.setItem(key, JSON.stringify(list));
 }
 
 /**
- * Writes (or rewrites) one held reply. A thread keeps its newest
- * [`MAX_HELD_PER_THREAD`]; an older one past that is no longer kept.
+ * Writes (or rewrites) one held reply. False when the browser refused: the
+ * reply is then only in memory, and goes when the app closes.
  */
-export function saveHeldReply(host: string, threadId: ThreadId, reply: HeldReply): void {
-  const store = storage();
-  if (!store) return;
-  const key = keyFor(host, threadId);
-  const kept = readKey(store, key);
-  const index = kept.findIndex((held) => held.clientMessageId === reply.clientMessageId);
-  // A rewrite keeps the reply's place, so the stored order stays the order
-  // the replies were written in.
-  const next =
-    index >= 0 ? kept.map((held, at) => (at === index ? reply : held)) : [...kept, reply];
-  writeKey(store, key, next.slice(-MAX_HELD_PER_THREAD));
+export function saveHeldReply(host: string, threadId: ThreadId, reply: HeldReply): boolean {
+  try {
+    openStorage()?.setItem(recordKey(host, threadId, reply.clientMessageId), JSON.stringify(reply));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Forgets one held reply: the daemon accepted it, or the person discarded it. */
 export function removeHeldReply(host: string, threadId: ThreadId, clientMessageId: string): void {
   const store = storage();
   if (!store) return;
-  const key = keyFor(host, threadId);
-  const kept = readKey(store, key);
-  const left = kept.filter((held) => held.clientMessageId !== clientMessageId);
-  if (left.length !== kept.length) writeKey(store, key, left);
+  const record = recordKey(host, threadId, clientMessageId);
+  try {
+    const list = threadKey(host, threadId);
+    const all = readList(store, list);
+    const left = all.filter(
+      (held) => !isHeldReply(held) || held.clientMessageId !== clientMessageId,
+    );
+    if (left.length !== all.length) writeList(store, list, left);
+    store.removeItem(record);
+  } catch {
+    try {
+      store.setItem(record, JSON.stringify(GONE));
+    } catch {
+      // Nothing can be written: it was marked as maybe sent before it went.
+    }
+  }
 }
 
-/** Every held reply on this device, oldest first per thread; stale ones go. */
-export function readAllHeldReplies(now = Date.now()): HeldThread[] {
+/** What one thread's keys hold together. */
+type Kept = {
+  host: string;
+  threadId: ThreadId;
+  /** The old list, or null when it could not be read. */
+  list: unknown[] | null;
+  records: HeldReply[];
+  gone: Set<string>;
+};
+
+/**
+ * Every held reply on this device, oldest first per thread; stale ones go. One
+ * for a computer that refuses this device stays however old it is: it could
+ * neither be sent nor seen meanwhile (ADR-297).
+ *
+ * `onUnread` is told when the browser refused to read some of them. They stay
+ * where they are, and can be asked for again.
+ */
+export function readAllHeldReplies(now = Date.now(), onUnread?: () => void): HeldThread[] {
   const store = storage();
   if (!store) return [];
   const keys: string[] = [];
@@ -172,15 +224,70 @@ export function readAllHeldReplies(now = Date.now()): HeldThread[] {
       if (key?.startsWith(HELD_REPLY_KEY_PREFIX)) keys.push(key);
     }
   } catch {
+    onUnread?.();
     return [];
   }
-  const threads: HeldThread[] = [];
+  const threads = new Map<string, Kept>();
+  let unread = false;
   for (const key of keys) {
     const target = parseKey(key);
-    const replies = readKey(store, key);
-    const fresh = replies.filter((reply) => now - reply.since < HELD_REPLY_MAX_AGE_MS);
-    if (fresh.length !== replies.length) writeKey(store, key, fresh);
-    if (target && fresh.length > 0) threads.push({ ...target, replies: fresh });
+    if (!target) continue;
+    const { host, threadId, id } = target;
+    const thread = threadKey(host, threadId);
+    const kept = threads.get(thread) ?? { host, threadId, list: [], records: [], gone: new Set() };
+    threads.set(thread, kept);
+    try {
+      if (id === null) {
+        kept.list = readList(store, key);
+        continue;
+      }
+      const record = readKey(store, key);
+      if (record === GONE) kept.gone.add(id);
+      else if (isHeldReply(record)) kept.records.push(record);
+    } catch (error) {
+      if (id === null) kept.list = null;
+      // Text that is no JSON reads the same the next time.
+      if (!(error instanceof SyntaxError)) unread = true;
+    }
   }
-  return threads;
+  if (unread) onUnread?.();
+  return [...threads.values()].flatMap((kept) => {
+    const replies = freshReplies(store, kept, now);
+    return replies.length > 0 ? [{ host: kept.host, threadId: kept.threadId, replies }] : [];
+  });
+}
+
+/** A thread's replies in the order they were sent; what is stale or over with leaves storage. */
+function freshReplies(store: HeldReplyStorage, kept: Kept, now: number): HeldReply[] {
+  const { host, threadId, records, gone } = kept;
+  const isStale = (reply: HeldReply) =>
+    now - reply.since >= HELD_REPLY_MAX_AGE_MS &&
+    !hostRefused(host) &&
+    !(reply.machine !== undefined && refuses(reply.machine));
+  const list = kept.list ?? [];
+  const left = list.filter(
+    (held) => !isHeldReply(held) || !(gone.has(held.clientMessageId) || isStale(held)),
+  );
+  try {
+    if (left.length !== list.length) writeList(store, threadKey(host, threadId), left);
+    // The mark is needed for as long as the list may still have the reply.
+    if (kept.list !== null) for (const id of gone) store.removeItem(recordKey(host, threadId, id));
+    for (const reply of records) {
+      if (isStale(reply)) store.removeItem(recordKey(host, threadId, reply.clientMessageId));
+    }
+  } catch {
+    // They go the next time.
+  }
+  const own = new Set(records.map((reply) => reply.clientMessageId));
+  return [
+    // A record is newer than the same reply in the old list.
+    ...left.filter(isHeldReply).filter((reply) => !own.has(reply.clientMessageId)),
+    ...records.filter((reply) => !isStale(reply)),
+  ]
+    .sort((a, b) => a.since - b.since)
+    .map((reply) =>
+      reply.status === "waiting" && now - reply.since >= HELD_REPLY_RESEND_MS
+        ? { ...reply, status: "gaveUp" as const }
+        : reply,
+    );
 }

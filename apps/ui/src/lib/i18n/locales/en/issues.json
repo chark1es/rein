@@ -35,7 +35,10 @@
     "assigneePlaceholder": "Name or email",
     "submit": "Create issue",
     "submitting": "Creating…",
-    "leftOut": "The issue was created, but the tracker left out some labels or assignees"
+    "leftOut": "The issue was created, but the tracker left out some labels or assignees",
+    "targetChanged": "Where this project files issues has changed, so nothing was sent. Check the target, then create the issue again.",
+    "useTarget": "Use {{target}}",
+    "checking": "Checking where this project files issues…"
   },
   "projects": {
     "label": "Projects",
@@ -97,7 +100,8 @@
     "writeComment": "Write a comment",
     "sending": "Sending…",
     "comment": "Comment",
-    "rejected": "The tracker did not accept that."
+    "rejected": "The tracker did not accept that.",
+    "notReadYet": "This is still being read, so nothing was sent. Try again in a moment."
   },
   "jira": {
     "readOnly": "This Jira project is not attached to a project here, so its issues are read-only. Choose it for a project in Settings → Source control & issues.",

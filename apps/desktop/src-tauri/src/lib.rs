@@ -82,6 +82,36 @@ pub use lifecycle::Quitting;
 pub use settings::{ShellSettings, ShellSettingsState, TrayAvailability};
 pub use updates::UpdateState;
 
+/// Only rein's own pages have connections to resume. The main view can
+/// share its window with browser tabs, so address that view directly.
+fn resume_pages(app: &tauri::AppHandle, paused: std::time::Duration) {
+    let script = app_resumed_script(paused);
+    if let Some(view) = main_view::webview(app) {
+        let _ = view.eval(&script);
+    }
+    for (label, window) in app.webview_windows() {
+        if conversation_windows::is_conversation(&label) {
+            let _ = window.eval(&script);
+        }
+    }
+}
+
+fn app_resumed_script(paused: std::time::Duration) -> String {
+    format!(
+        "window.dispatchEvent(new CustomEvent('rein-app-resumed', {{ detail: {{ pausedMs: {} }} }}));",
+        paused.as_millis()
+    )
+}
+
+fn register_schemes(app: &tauri::AppHandle) {
+    use tauri_plugin_deep_link::DeepLinkExt;
+    if let Err(error) = app.deep_link().register_all() {
+        diagnostics::warn(&format!(
+            "could not register the rein:// deep link: {error}"
+        ));
+    }
+}
+
 /// Stops the daemon on its own thread and then exits with `code`. Returns
 /// `false` when the thread could not start: the stop has then run here,
 /// bounded, and the exit can go ahead.
@@ -482,11 +512,8 @@ pub fn run() {
                 use tauri::Emitter;
                 use tauri_plugin_deep_link::DeepLinkExt;
 
-                if let Err(error) = app.deep_link().register_all() {
-                    diagnostics::warn(&format!(
-                        "could not register the rein:// deep link: {error}"
-                    ));
-                }
+                #[cfg(not(target_os = "linux"))]
+                register_schemes(&handle);
 
                 let deep_link_handle = app.handle().clone();
                 app.deep_link().on_open_url(move |event| {
@@ -542,9 +569,14 @@ pub fn run() {
 
             updates::spawn_background_checks(handle.clone());
 
-            // The forwards of computers added over SSH (ADR-142) start only
-            // when the normal session asks (`ssh_forwards_run`), never in
-            // demo mode.
+            let waking = handle.clone();
+            if let Err(error) = ssh::wake::spawn(move |paused| {
+                resume_pages(&waking, paused);
+                // Only checks forwards the normal session already started.
+                ssh::wake_forwards(&waking);
+            }) {
+                diagnostics::warn(&format!("could not watch for sleep: {error}"));
+            }
 
             tauri::async_runtime::spawn(async move {
                 // The same decision as the "did not apply" notice: while a
@@ -555,6 +587,20 @@ pub fn run() {
                     daemon::bootstrap(handle).await;
                 }
             });
+
+            // On Linux the plugin waits for xdg-mime and update-desktop-database.
+            // Neither has a deadline. Keep both off the event loop and the
+            // runtime's worker pool, even if registration never finishes.
+            #[cfg(target_os = "linux")]
+            {
+                let app = app.handle().clone();
+                if let Err(error) = std::thread::Builder::new()
+                    .name("rein-deep-link".to_owned())
+                    .spawn(move || register_schemes(&app))
+                {
+                    diagnostics::warn(&format!("could not start deep link registration: {error}"));
+                }
+            }
 
             Ok(())
         })
@@ -620,4 +666,29 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[test]
+fn linux_scheme_registration_runs_off_the_startup_path() {
+    let setup = include_str!("lib.rs")
+        .split_once(".setup(move |app|")
+        .unwrap()
+        .1
+        .split_once(".build(context)")
+        .unwrap()
+        .0;
+    assert!(!setup.contains("register_all("));
+    let compact = setup.split_whitespace().collect::<String>();
+    assert!(compact.contains(r#"#[cfg(not(target_os="linux"))]register_schemes(&handle)"#));
+    assert_eq!(setup.matches("register_schemes(").count(), 2);
+    let (_, after) = setup.split_once("daemon::bootstrap(handle)").unwrap();
+    assert!(after.contains(".spawn(move || register_schemes(&app))"));
+}
+
+#[test]
+fn a_desktop_wake_reports_the_pause_in_milliseconds_like_the_phone() {
+    assert_eq!(
+        app_resumed_script(std::time::Duration::from_secs(23)),
+        "window.dispatchEvent(new CustomEvent('rein-app-resumed', { detail: { pausedMs: 23000 } }));"
+    );
 }

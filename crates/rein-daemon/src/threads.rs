@@ -451,14 +451,6 @@ const TEXT_GATHER_WINDOW: Duration = Duration::from_millis(50);
 /// The most text one gathered event carries.
 const TEXT_GATHER_BYTES: usize = 16 * 1024;
 
-/// A fingerprint of a summary as clients receive it, or `None` when it cannot
-/// be serialised (then it is always published).
-fn summary_print(summary: &ThreadSummary) -> Option<[u8; 16]> {
-    serde_json::to_vec(summary)
-        .ok()
-        .map(|bytes| crate::journal::fingerprint(&bytes))
-}
-
 /// How long a shutdown waits for pumps to apply the text they were
 /// gathering, so a reply cut off by a restart keeps every word it streamed
 /// (ADR-124).
@@ -2214,6 +2206,8 @@ struct ThreadRecord {
     /// (ADR-228). A usage limit reported now is about the work they stopped,
     /// so it never arms an automatic resume.
     stopped_since_turn: bool,
+    /// One background writer is retrying the person's Stop hold.
+    retrying_stop: bool,
     /// Approvals and questions whose session left the slot or whose turn
     /// settled (ADR-196): nothing can answer them any more. Each is resolved
     /// on every client by the record's next append, and stays here until an
@@ -2241,12 +2235,9 @@ struct ThreadRecord {
     /// others' "Needs input" in place.
     pending_secrets: BTreeMap<String, PendingSecretCard>,
     last_signature: Option<SummarySignature>,
-    /// A fingerprint of the summary this thread last published (ADR-124).
-    ///
-    /// An append whose summary prints the same (every streamed delta, for
-    /// one) publishes no `ThreadUpserted`: a client already has it. `None`
-    /// until the first publish after a start, so that one always goes out.
-    last_published: Option<[u8; 16]>,
+    /// Last durable projection. Compare borrowed inputs before copying large
+    /// fields or encoding another summary for a stream batch (ADR-300).
+    last_published: Option<Box<ThreadSummary>>,
     /// The queue page also depends on live permission waits and dispatch state.
     last_steer_ready: bool,
     /// Steers the transport took that the provider has not answered yet
@@ -2787,10 +2778,23 @@ impl SessionSlot {
     }
 }
 
+/// Journal work still owed after the harness has taken the prompt.
+/// A boundary retry must never put the user item back in the pending set.
+struct AcceptedWrite {
+    generation: u64,
+    attempt: u64,
+    rewind: Option<u64>,
+    boundary: Option<crate::journal::ProviderTurnRecord>,
+}
+
 /// What a delivery claim decided.
 enum DeliveryClaim {
-    /// The prompt is this caller's to write on this generation.
-    Claimed(u64),
+    /// The prompt is this caller's to write on this generation, with
+    /// the indicated edit's handoff if it carried one.
+    Claimed {
+        generation: u64,
+        rewind: Option<u64>,
+    },
     /// Another path owns the turn or the session moved on.
     Lost,
     /// The grant that asked for the turn was revoked. The turn was settled
@@ -3066,12 +3070,11 @@ struct TurnDispatch {
     /// attempt starts or the turn ends without accepting them.
     write_attempt: AtomicU64,
     accepted_attempt: AtomicU64,
-    /// The attempt whose acceptance the journal has recorded.
-    ///
-    /// The harness accepting a prompt and the journal recording that are two
-    /// facts. Held output is released on the second: a completion is what lets a
-    /// switch hand the conversation over, and it must not be published before
-    /// the request it answers is durably the person's.
+    /// The journal knows the prompt reached the provider. Stop may
+    /// release its completion even if the boundary still needs a retry.
+    recorded_attempt: AtomicU64,
+    /// The attempt whose acceptance, handoff and boundary are all
+    /// recorded. This releases the held output in ordinary delivery.
     durable_attempt: AtomicU64,
     /// Wakes the pump when a write attempt settles: accepted, or failed.
     write_settled: tokio::sync::Notify,
@@ -3672,6 +3675,7 @@ impl TurnDispatch {
             on_the_wire: AtomicBool::new(false),
             write_attempt: AtomicU64::new(0),
             accepted_attempt: AtomicU64::new(0),
+            recorded_attempt: AtomicU64::new(0),
             durable_attempt: AtomicU64::new(0),
             write_settled: tokio::sync::Notify::new(),
             handoff_applied: AtomicBool::new(false),
@@ -4401,7 +4405,7 @@ impl ThreadFact {
     }
 }
 
-/// The provider boundary a rewind of the prompt at `index` would record.
+/// The provider boundary a rewind of `target` would record.
 ///
 /// `None` when only a bounded handoff can honestly be used: an imported
 /// conversation whose provider ids rein never chose, a thread that has no
@@ -4412,47 +4416,33 @@ impl ThreadFact {
 /// boundary names an abandoned session (a handoff fallback, or any other fresh
 /// session) cannot be used: resuming it would pair a message id with a
 /// `resume_id` that never saw it.
-fn native_rewind(
+async fn native_rewind(
+    journal: &dyn Journal,
     record: &ThreadRecord,
-    prompts: &[crate::rewind::LivePrompt],
-    index: usize,
+    target: &TurnId,
     advertised: rein_protocol::RewindMethod,
-) -> Option<rein_protocol::PendingRewind> {
-    let own_boundary = |turn: &TurnId| {
-        record
-            .meta
-            .provider_turns
-            .get(turn.as_str())
-            .filter(|boundary| {
-                boundary.provider_session.is_some()
-                    && boundary.provider_session == record.meta.resume_id
-            })
-    };
-    let target = prompts.get(index)?;
-    match (advertised, record.meta.harness) {
-        // An imported conversation's provider message ids were not chosen by
-        // rein, so a native boundary cannot name them reliably.
-        _ if record.meta.imported.is_some() => None,
-        (rein_protocol::RewindMethod::Native, _) if record.meta.resume_id.is_none() => None,
-        (rein_protocol::RewindMethod::Native, rein_protocol::HarnessKind::ClaudeCode) => {
-            own_boundary(&target.turn_id)
-                .and_then(|boundary| boundary.last_message_id.clone())
-                .map(|message| rein_protocol::PendingRewind::Native {
-                    session: rein_protocol::SessionRewind::ResumeAtMessage { message },
-                })
-        }
-        // Only the target prompt's own boundary counts. A later prompt's turn
-        // belongs to a message the person wants to keep, so borrowing it would
-        // revert before the kept message and silently keep the edited one.
-        (rein_protocol::RewindMethod::Native, rein_protocol::HarnessKind::Codex) => {
-            own_boundary(&target.turn_id)
-                .and_then(|boundary| boundary.turn_id.clone())
-                .map(|turn| rein_protocol::PendingRewind::Native {
-                    session: rein_protocol::SessionRewind::BeforeTurn { turn },
-                })
-        }
-        _ => None,
+) -> Result<Option<rein_protocol::PendingRewind>, ManagerError> {
+    if advertised != rein_protocol::RewindMethod::Native
+        || record.meta.imported.is_some()
+        || record.meta.resume_id.is_none()
+    {
+        return Ok(None);
     }
+    let boundary = journal
+        .provider_turn(&record.meta.thread_id, target)
+        .await
+        .map_err(|error| ManagerError::Internal(error.to_string()))?
+        .filter(|boundary| boundary.provider_session == record.meta.resume_id);
+    let session = match (record.meta.harness, boundary) {
+        (HarnessKind::ClaudeCode, Some(boundary)) => boundary
+            .last_message_id
+            .map(|message| rein_protocol::SessionRewind::ResumeAtMessage { message }),
+        (HarnessKind::Codex, Some(boundary)) => boundary
+            .turn_id
+            .map(|turn| rein_protocol::SessionRewind::BeforeTurn { turn }),
+        _ => None,
+    };
+    Ok(session.map(|session| rein_protocol::PendingRewind::Native { session }))
 }
 
 /// Every thread below `root`, however deep.
@@ -4796,11 +4786,11 @@ impl Inner {
         };
         let mut facts = Vec::with_capacity(handles.len());
         for handle in handles {
-            let thread_id = handle.lock().await.meta.thread_id.clone();
-            // Read outside the record lock: the watch registry is another
-            // service.
-            let background = self.link_facts(&thread_id).await.watched;
-            let record = handle.lock().await;
+            let record = handle.read().await;
+            let background = self
+                .link_facts
+                .get()
+                .is_some_and(|source| source.is_watched(&record.meta.thread_id));
             facts.push(ThreadFact {
                 thread_id: record.meta.thread_id.clone(),
                 parent_thread_id: record.meta.parent_thread_id.clone(),
@@ -5150,120 +5140,157 @@ impl ThreadRecord {
     }
 
     fn summary(&self, settings: &LifecycleSettings, now: DateTime<Utc>) -> ThreadSummary {
-        let tab = tab_for(&self.state, now, settings);
+        self.changed_summary(settings, now, None)
+            .expect("no previous summary")
+    }
+
+    fn changed_summary(
+        &self,
+        settings: &LifecycleSettings,
+        now: DateTime<Utc>,
+        previous: Option<&ThreadSummary>,
+    ) -> Option<ThreadSummary> {
         let state = &self.state;
         let working = rein_core::working_with_grace(state, now, settings);
         let snoozed = is_snoozed(state, now);
-        ThreadSummary {
-            computer_move: self.meta.moves.outgoing.clone(),
-            thread_id: self.meta.thread_id.clone(),
-            parent_thread_id: self.meta.parent_thread_id.clone(),
-            host: self.meta.host.clone(),
-            harness: self.meta.harness,
-            imported_from: self
-                .meta
-                .imported
-                .as_ref()
-                .map(|imported| imported.source.harness()),
-            agent_id: self.meta.agent_id.clone(),
-            title: self.meta.title.clone(),
-            chat: self.meta.chat,
-            start_id: self.meta.start_id.clone(),
-            workspace_path: self.meta.workspace_path.clone(),
-            project_path: self.meta.project_path(),
-            forked_from: self.meta.forked_from.as_ref().map(|forked| ForkRef {
-                thread_id: forked.thread_id.clone(),
-                turn_id: forked.turn_id.clone(),
-            }),
-            branch: self.branch.clone(),
-            model: self.meta.model.clone(),
-            reported_model: self.meta.reported_model.clone(),
-            runtime_mode: self.meta.runtime_mode,
-            reasoning_effort: self.meta.reasoning_effort.clone(),
-            reasoning_efforts: self.advertised_efforts.clone().unwrap_or_default(),
-            // Unknown levels are reported as "none", so a picker does not fall
-            // back to the probe's levels for a model it cannot reach.
-            reasoning_efforts_reported: self.advertised_efforts.is_some()
-                || self.default_levels_unknown(),
-            models: self.meta.advertised_models.clone(),
-            fast: self.meta.fast,
-            fast_models: Some(self.meta.model_fast.clone()),
-            fast_available: self.meta.fast_available(),
-            tab,
-            // True while the person's own placement is the newest thing that
-            // happened to the thread: a turn that starts or ends after it
-            // reports false, so notifiers can tell a move from a finish.
-            placed_by_user: state.user_placed_at.is_some_and(|placed| {
-                [state.returned_at, state.last_turn_started_at]
-                    .into_iter()
-                    .flatten()
-                    .all(|turn| placed >= turn)
-            }),
-            pinned: state.pinned(),
-            snoozed_until: snoozed.then_some(state.snoozed_until).flatten(),
-            lifecycle: Box::new(self.lifecycle_view(settings, now, working)),
-            last_activity: self.state.last_activity,
-            agent_state: self.state.agent_state,
-            usage: self.meta.usage.clone(),
-            ttft_ms: self.ttft_ms,
-            context_window: self.resolved_context_window(),
-            context_tokens: self.meta.context.as_ref().map(|reading| reading.tokens),
-            context_fill_percent: rein_protocol::context_fill_percent(
-                self.meta.context.as_ref().map(|reading| reading.tokens),
-                self.resolved_context_window(),
-            ),
-            needs_attention: needs_attention(&self.state, now, settings),
-            pending_guest_requests: self.state.pending_guest_requests,
-            unread: rein_core::is_unread(state),
-            resume_at: self.resume_at,
-            limit: self.limit.clone(),
-            rewind: self.rewind_method(),
-            file_rewind: self.offers_file_rewind(),
-            queued_count: self.visible_queue_len(),
-            queue_revision: self.queue_revision,
-            active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
-            provider_retry: self
-                .active
-                .as_ref()
-                .and_then(|active| active.window.retry_view()),
-            steer: self.steer_mode() != rein_protocol::SteerMode::None,
-            turn_controls: Some(rein_protocol::TurnControls {
-                stopping: self
-                    .active
+        // Name each field once, so adding a field to ThreadSummary also
+        // adds it to the comparison. Sample clock and dispatch state once.
+        macro_rules! project {
+            (borrow { $($key:ident: $source:expr,)* } derive { $($field:ident: $value:expr,)* }) => {{
+                $(let $key = &$source;)*
+                $(let $field = $value;)*
+                if let Some(last) = previous
+                    && $(*$key == last.$key &&)*
+                    $($field == last.$field &&)*
+                    last.fast_models.as_ref() == Some(&self.meta.model_fast)
+                    && last.reasoning_efforts == self.advertised_efforts.as_deref().unwrap_or_default()
+                    && last.waits == self.waits.current()
+                    && last.goal.as_deref() == self.meta.goal.as_ref()
+                    && last.suggested_prompt.as_deref() == self.suggested_prompt.as_ref()
+                    && last.group.as_deref() == self.meta.group.as_ref()
+                {
+                    return None;
+                }
+                Some(ThreadSummary {
+                    $($key: (*$key).clone(),)*
+                    $($field,)*
+                    fast_models: Some(self.meta.model_fast.clone()),
+                    reasoning_efforts: self.advertised_efforts.clone().unwrap_or_default(),
+                    waits: self.waits.current().to_vec(),
+                    goal: self.meta.goal.clone().map(Box::new),
+                    suggested_prompt: self.suggested_prompt.clone().map(Box::new),
+                    group: self.meta.group.clone().map(Box::new),
+                })
+            }};
+        }
+        project! {
+            borrow {
+                computer_move: self.meta.moves.outgoing,
+                thread_id: self.meta.thread_id,
+                parent_thread_id: self.meta.parent_thread_id,
+                host: self.meta.host,
+                agent_id: self.meta.agent_id,
+                title: self.meta.title,
+                start_id: self.meta.start_id,
+                workspace_path: self.meta.workspace_path,
+                branch: self.branch,
+                model: self.meta.model,
+                reported_model: self.meta.reported_model,
+                reasoning_effort: self.meta.reasoning_effort,
+                models: self.meta.advertised_models,
+                usage: self.meta.usage,
+                limit: self.limit,
+                previous_harnesses: self.meta.previous_harnesses,
+                side_chat_of: self.meta.side_chat_of,
+                pull_request: self.pull_request,
+            }
+            derive {
+                harness: self.meta.harness,
+                imported_from: self
+                    .meta
+                    .imported
                     .as_ref()
-                    .is_some_and(|a| a.dispatch.stopping.load(Ordering::SeqCst)),
-                force_stop: self
-                    .active
-                    .as_ref()
-                    .filter(|a| a.dispatch.stop_unresponsive.load(Ordering::SeqCst))
-                    .map(|a| format!("stop:{}", a.turn_id)),
-                steer_mode: Some(self.steer_mode()),
-                steer_ready: self.steer_ready(),
-                promoted: self.active.as_ref().and_then(|a| a.queue_id.clone()),
-                queue_held: self.meta.restart.queue_held && !self.meta.queued.is_empty(),
-            }),
-            waits: self.waits.current().to_vec(),
-            title_generating: self.title_generating,
-            suggested_prompt: self.suggested_prompt.clone().map(Box::new),
-            goal: self.meta.goal.clone().map(Box::new),
-            previous_harnesses: self.meta.previous_harnesses.clone(),
-            side_chat_of: self.meta.side_chat_of.clone(),
-            pull_request: self.pull_request.clone(),
-            restart_interrupted: self
-                .meta
-                .restart
-                .interrupted
-                .as_ref()
-                .filter(|_| self.active.is_none())
-                .map(|mark| {
-                    Box::new(rein_protocol::RestartInterruption {
-                        turn_id: mark.turn_id.clone(),
-                        at: mark.at,
-                        native_resume: self.resumes_natively(),
-                    })
+                    .map(|imported| imported.source.harness()),
+                chat: self.meta.chat,
+                project_path: self.meta.project_path(),
+                forked_from: self.meta.forked_from.as_ref().map(|forked| ForkRef {
+                    thread_id: forked.thread_id.clone(),
+                    turn_id: forked.turn_id.clone(),
                 }),
-            continue_after_restart: !self.meta.restart.opt_out,
-            group: self.meta.group.clone().map(Box::new),
+                runtime_mode: self.meta.runtime_mode,
+                // Unknown levels are reported as "none", so a picker does not fall
+                // back to the probe's levels for a model it cannot reach.
+                reasoning_efforts_reported: self.advertised_efforts.is_some()
+                    || self.default_levels_unknown(),
+                fast: self.meta.fast,
+                fast_available: self.meta.fast_available(),
+                tab: tab_for(state, now, settings),
+                // True while the person's own placement is the newest thing that
+                // happened to the thread: a turn that starts or ends after it
+                // reports false, so notifiers can tell a move from a finish.
+                placed_by_user: state.user_placed_at.is_some_and(|placed| {
+                    [state.returned_at, state.last_turn_started_at]
+                        .into_iter()
+                        .flatten()
+                        .all(|turn| placed >= turn)
+                }),
+                pinned: state.pinned(),
+                snoozed_until: snoozed.then_some(state.snoozed_until).flatten(),
+                lifecycle: Box::new(self.lifecycle_view(settings, now, working)),
+                last_activity: self.state.last_activity,
+                agent_state: self.state.agent_state,
+                ttft_ms: self.ttft_ms,
+                context_window: self.resolved_context_window(),
+                context_tokens: self.meta.context.as_ref().map(|reading| reading.tokens),
+                context_fill_percent: rein_protocol::context_fill_percent(
+                    self.meta.context.as_ref().map(|reading| reading.tokens),
+                    self.resolved_context_window(),
+                ),
+                needs_attention: needs_attention(&self.state, now, settings),
+                pending_guest_requests: self.state.pending_guest_requests,
+                unread: rein_core::is_unread(state),
+                resume_at: self.resume_at,
+                rewind: self.rewind_method(),
+                file_rewind: self.offers_file_rewind(),
+                queued_count: self.visible_queue_len(),
+                queue_revision: self.queue_revision,
+                active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
+                provider_retry: self
+                    .active
+                    .as_ref()
+                    .and_then(|active| active.window.retry_view()),
+                steer: self.steer_mode() != rein_protocol::SteerMode::None,
+                turn_controls: Some(rein_protocol::TurnControls {
+                    stopping: self
+                        .active
+                        .as_ref()
+                        .is_some_and(|a| a.dispatch.stopping.load(Ordering::SeqCst)),
+                    force_stop: self
+                        .active
+                        .as_ref()
+                        .filter(|a| a.dispatch.stop_unresponsive.load(Ordering::SeqCst))
+                        .map(|a| format!("stop:{}", a.turn_id)),
+                    steer_mode: Some(self.steer_mode()),
+                    steer_ready: self.steer_ready(),
+                    promoted: self.active.as_ref().and_then(|a| a.queue_id.clone()),
+                    queue_held: self.meta.restart.queue_held && !self.meta.queued.is_empty(),
+                }),
+                title_generating: self.title_generating,
+                restart_interrupted: self
+                    .meta
+                    .restart
+                    .interrupted
+                    .as_ref()
+                    .filter(|_| self.active.is_none())
+                    .map(|mark| {
+                        Box::new(rein_protocol::RestartInterruption {
+                            turn_id: mark.turn_id.clone(),
+                            at: mark.at,
+                            native_resume: self.resumes_natively(),
+                        })
+                    }),
+                continue_after_restart: !self.meta.restart.opt_out,
+            }
         }
     }
 
@@ -5360,7 +5387,7 @@ impl ThreadRecord {
     fn abandon_unwritten(&mut self, settings: &LifecycleSettings, now: DateTime<Utc>) {
         let summary = self.summary(settings, now);
         self.last_signature = Some(SummarySignature::of(&summary));
-        self.last_published = summary_print(&summary);
+        self.last_published = Some(Box::new(summary));
         self.closed = true;
     }
 
@@ -9950,10 +9977,10 @@ impl ThreadManager {
         let before = record.state.clone();
         match self
             .inner
-            .commit_emit(&mut record, domain, wire, None, None, commit)
+            .commit_emit(&mut record, domain, wire, None, None, &[], commit)
             .await
         {
-            Ok((_, seq)) => Ok(seq),
+            Ok(seq) => Ok(seq),
             Err(error) => {
                 record.state = before;
                 Err(error)
@@ -10699,6 +10726,7 @@ impl ThreadManager {
             native_orphans: Vec::new(),
             ended_crons: None,
             stopped_since_turn: false,
+            retrying_stop: false,
             dropped_approvals: Vec::new(),
             withdrawn_answers: VecDeque::new(),
             closed_tools: HashSet::new(),
@@ -11101,6 +11129,7 @@ impl ThreadManager {
             native_orphans: Vec::new(),
             ended_crons: None,
             stopped_since_turn: false,
+            retrying_stop: false,
             dropped_approvals: Vec::new(),
             withdrawn_answers: VecDeque::new(),
             closed_tools: HashSet::new(),
@@ -11304,7 +11333,7 @@ impl ThreadManager {
         let turns = self
             .inner
             .journal
-            .read_journaled_turns(thread_id)
+            .read_turns_for(thread_id, crate::journal::TurnRead::Through(turn_id))
             .await
             .map_err(|error| ManagerError::Internal(error.to_string()))?;
         let position = match turns.iter().position(|turn| &turn.turn_id == turn_id) {
@@ -11317,11 +11346,10 @@ impl ThreadManager {
                 let removed = self
                     .inner
                     .journal
-                    .read_wire_since(thread_id, 0)
+                    .prompt_was_removed(thread_id, turn_id)
                     .await
-                    .map(|events| crate::rewind::removed_turn_ids(&events))
-                    .unwrap_or_default();
-                if removed.contains(turn_id) {
+                    .map_err(|error| ManagerError::Internal(error.to_string()))?;
+                if removed {
                     return Err(ManagerError::Refused {
                         message:
                             "This message was removed by an edit, so there is nothing to fork."
@@ -11423,7 +11451,10 @@ impl ThreadManager {
             (None, Some(imported)) => !imported.native_resume,
             _ => true,
         };
+        // A pending edit has changed the journal but the saved provider
+        // session still contains the turns the person took back.
         let native_fork = owns_session
+            && meta.pending_rewind.is_none()
             && meta.resume_id.is_some()
             && match harness.native_fork_scope() {
                 None => false,
@@ -11776,6 +11807,7 @@ impl ThreadManager {
             native_orphans: Vec::new(),
             ended_crons: None,
             stopped_since_turn: false,
+            retrying_stop: false,
             dropped_approvals: Vec::new(),
             withdrawn_answers: VecDeque::new(),
             closed_tools: HashSet::new(),
@@ -11837,7 +11869,7 @@ impl ThreadManager {
         // thread that never exists. The record starts with the signature of the
         // summary it is about to publish, so only this fork publishes it.
         record.last_signature = Some(SummarySignature::of(&summary));
-        record.last_published = summary_print(&summary);
+        record.last_published = Some(Box::new(summary.clone()));
         wire.push(Event::ThreadUpserted(summary.clone()));
         let fork_meta = record.meta.clone();
         let handle = record_lock::ThreadCell::handle(record, &self.inner.write_gate);
@@ -11961,7 +11993,33 @@ impl ThreadManager {
         before_item_id: &str,
         restore_files: bool,
     ) -> Result<rein_protocol::RewoundPrompt, ManagerError> {
-        let _rewind = self.inner.rewind_lock.lock().await;
+        // A disconnected caller can abandon the checks. Once the restore
+        // or cut begins, its owner must finish the commit or rollback
+        // before another request can see the record or use this checkout.
+        let lock = self.inner.rewind_lock.clone().lock_owned().await;
+        let manager = self.clone();
+        let thread = thread_id.clone();
+        let item = before_item_id.to_owned();
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _rewind = lock;
+            let result = manager
+                .rewind_locked(&thread, &item, restore_files, &reply)
+                .await;
+            let _ = reply.send(result);
+        });
+        answer
+            .await
+            .map_err(|error| ManagerError::Internal(format!("rewind did not finish: {error}")))?
+    }
+
+    async fn rewind_locked(
+        &self,
+        thread_id: &ThreadId,
+        before_item_id: &str,
+        restore_files: bool,
+        reply: &tokio::sync::oneshot::Sender<Result<rein_protocol::RewoundPrompt, ManagerError>>,
+    ) -> Result<rein_protocol::RewoundPrompt, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
         record.check_move_open()?;
@@ -11997,22 +12055,17 @@ impl ThreadManager {
             });
         }
 
-        let events = self
+        let Some(crate::journal::RewindCut { target, removed }) = self
             .inner
             .journal
-            .read_wire_since(thread_id, 0)
+            .rewind_cut(thread_id, before_item_id)
             .await
-            .map_err(|error| ManagerError::Internal(error.to_string()))?;
-        let prompts = crate::rewind::live_prompts(&events);
-        let Some(index) = prompts
-            .iter()
-            .position(|prompt| prompt.item_id == before_item_id)
+            .map_err(|error| ManagerError::Internal(error.to_string()))?
         else {
             return Err(ManagerError::InvalidRequest(
                 "that message is not in the thread's current history".into(),
             ));
         };
-        let target = prompts[index].clone();
         // A steer is journaled as another user item inside its turn, so editing
         // it would remove the cue that came before it — a message the person
         // did not choose. Only a turn's first prompt can be edited.
@@ -12022,10 +12075,6 @@ impl ThreadManager {
                     .into(),
             ));
         }
-        // Only turns that are still part of this conversation are restored: a
-        // prompt an earlier rewind removed (and whose files were kept) must not
-        // be reverted by a later edit.
-        let removed = crate::rewind::removed_turns(&prompts, index);
         if !record.pending_approvals.is_empty() {
             return Err(ManagerError::Conflict(
                 "an approval is waiting; answer it before editing an earlier prompt".into(),
@@ -12094,6 +12143,14 @@ impl ThreadManager {
             )));
         }
 
+        // Do the fallible lookup before applying any file changes.
+        let native = native_rewind(
+            self.inner.journal.as_ref(),
+            &record,
+            &target.turn_id,
+            advertised,
+        )
+        .await?;
         let mut prepared = None;
         let mut reservation = None;
         // What the restore really did, not what the request asked for: a turn
@@ -12229,6 +12286,10 @@ impl ThreadManager {
                     )));
                 }
             };
+            if reply.is_closed() {
+                crate::rewind::finish_restore(&prepared_restore);
+                return Err(ManagerError::Conflict("rewind cancelled".into()));
+            }
             // Finding the changes takes a while, and the files belong into this very
             // checkout. Nothing is written yet, so putting back is only forgetting.
             let target = crate::worktrees::create::restore::Target::of(&record.meta);
@@ -12269,13 +12330,14 @@ impl ThreadManager {
             restored_files = outcome.files + outcome.deleted > 0;
             left_alone = outcome.left_alone;
             prepared = Some(prepared_restore);
+        } else if reply.is_closed() {
+            return Err(ManagerError::Conflict("rewind cancelled".into()));
         }
 
         // The provider boundary is the last kept message the provider really
         // recorded, never a local prompt index. A boundary that cannot be named
         // falls back to the handoff rather than sending a resume the CLI
         // refuses.
-        let native = native_rewind(&record, &prompts, index, advertised);
         let (pending, method) = match native {
             Some(pending) => (pending, rein_protocol::RewindMethod::Native),
             None => (
@@ -12294,7 +12356,6 @@ impl ThreadManager {
         let old_pending = record.meta.pending_rewind.clone();
         let old_resume = record.meta.resume_id.clone();
         let old_fingerprint = record.meta.agent_fingerprint.clone();
-        let old_provider = record.meta.provider_turns.clone();
         // The cut conversation is smaller than the last reading measured; the
         // next request reports it, as after a harness switch.
         let old_context = record.meta.context.take();
@@ -12306,17 +12367,22 @@ impl ThreadManager {
             record.meta.resume_id = None;
             record.meta.agent_fingerprint = None;
         }
+        // Continue (including the automatic one on restart) must
+        // lose its target in the same transaction as the prompt.
+        let old_interrupted = record
+            .meta
+            .restart
+            .interrupted
+            .take_if(|mark| removed.contains(&mark.turn_id));
         record.meta.pending_rewind = Some(pending);
-        for turn in &removed {
-            record.meta.provider_turns.remove(turn.as_str());
-        }
         // A suggestion predicted from the turns being cut is about a
         // conversation that no longer ends there (ADR-143).
-        record.suggested_prompt = None;
+        let old_suggestion = record.suggested_prompt.take();
         // A checkpoint still owed, or still being built, describes the cut
         // conversation (ADR-245).
+        let old_compaction = record.compaction.clone();
         record.compaction.rewound();
-        record.meta.instructions.checkpoint_owed = None;
+        let old_checkpoint = record.meta.instructions.checkpoint_owed.take();
         let now = self.now();
         let domain = vec![rein_core::ThreadEvent::Rewound {
             removed_turns: removed.len() as u32,
@@ -12329,12 +12395,23 @@ impl ThreadManager {
             restore_id: prepared.as_ref().map(|p| p.restore_id().to_owned()),
             at: now,
         }];
-        if let Err(error) = self.inner.emit(&mut record, domain, wire).await {
+        if let Err(error) = self
+            .inner
+            .commit_emit(&mut record, domain, wire, None, None, &removed, || async {
+                Ok(())
+            })
+            .await
+        {
+            if old_interrupted.is_some() {
+                record.meta.restart.interrupted = old_interrupted;
+            }
             record.meta.pending_rewind = old_pending;
             record.meta.resume_id = old_resume;
             record.meta.agent_fingerprint = old_fingerprint;
-            record.meta.provider_turns = old_provider;
             record.meta.context = old_context;
+            record.suggested_prompt = old_suggestion;
+            record.compaction = old_compaction;
+            record.meta.instructions.checkpoint_owed = old_checkpoint;
             record.state = old_state;
             if let Some(prepared) = &prepared
                 && let Err(rollback) = crate::rewind::abort_restore(prepared)
@@ -12406,32 +12483,34 @@ impl ThreadManager {
                 left_alone: Vec::new(),
             });
         }
-        let events = self
+        let Some(crate::journal::RewindCut { target, removed }) = self
             .inner
             .journal
-            .read_wire_since(thread_id, 0)
+            .rewind_cut(thread_id, before_item_id)
             .await
-            .map_err(|error| ManagerError::Internal(error.to_string()))?;
-        let prompts = crate::rewind::live_prompts(&events);
-        let Some(index) = prompts
-            .iter()
-            .position(|prompt| prompt.item_id == before_item_id)
+            .map_err(|error| ManagerError::Internal(error.to_string()))?
         else {
             return Err(ManagerError::InvalidRequest(
                 "that message is not in the thread's current history".into(),
             ));
         };
-        if !prompts[index].cue {
+        if !target.cue {
             return Err(ManagerError::InvalidRequest(
                 "only the first message of a turn can be edited; this message was steered into a turn that already started"
                     .into(),
             ));
         }
-        let method = match native_rewind(&record, &prompts, index, advertised) {
+        let method = match native_rewind(
+            self.inner.journal.as_ref(),
+            &record,
+            &target.turn_id,
+            advertised,
+        )
+        .await?
+        {
             Some(_) => rein_protocol::RewindMethod::Native,
             None => rein_protocol::RewindMethod::Handoff,
         };
-        let removed = crate::rewind::removed_turns(&prompts, index);
         let mut files_available = self.file_rewind_enabled() && record.linked_worktree;
         // Ignored paths the removed turns touched. The dialog says plainly
         // that they will stay as they are, because a restore never rewinds an
@@ -15815,41 +15894,71 @@ impl ThreadManager {
         observed: Option<&TurnId>,
     ) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        // The person's Stop: nothing rein would start on its own (a
-        // subagent's wake) starts here until they write again (ADR-225).
-        // Marked before the stop, so a wake that comes due while it lands
-        // is held back too, and taken back if the Stop is refused.
-        let previous = {
-            let mut record = handle.lock().await;
-            if stale_stop(&record, observed) {
-                return Ok(());
-            }
-            record.meta.restart.stopped_at.replace(self.now())
-        };
-        match self.request_stop(handle.clone(), None, observed).await {
-            Ok(true) => {}
-            // Another turn started between the two locks: leave it alone.
-            Ok(false) => {
-                handle.lock().await.meta.restart.stopped_at = previous;
-                return Ok(());
-            }
+        let mut record = handle.lock().await;
+        if stale_stop(&record, observed) {
+            return Ok(());
+        }
+        // Mark and target the turn under the same lock. A wake cannot
+        // slip in, and a stale Stop never marks the following turn.
+        let now = self.now();
+        let previous = record.meta.restart.stopped_at.replace(now);
+        match self.request_stop_locked(handle.clone(), record, None).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
             Err(error) => {
-                handle.lock().await.meta.restart.stopped_at = previous;
+                // A refused wait release. A new send or Stop may already
+                // have replaced this mark while we were away.
+                let mut record = handle.lock().await;
+                if record.meta.restart.stopped_at == Some(now) {
+                    record.meta.restart.stopped_at = previous;
+                }
                 return Err(error);
             }
         }
-        if previous.is_none() {
-            // Not every Stop writes the thread (one that lands while the
-            // turn is already stopping, say), and a restart must keep the
-            // mark.
-            let mut record = handle.lock().await;
-            if record.meta.restart.stopped_at.is_some()
-                && let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await
-            {
-                tracing::warn!(%thread_id, %error, "a Stop's mark was not saved");
+        // The cancel has already been requested. Keep the hold in force
+        // even if both the request's append and this save fail.
+        let mut record = handle.lock().await;
+        if record.meta.restart.stopped_at.is_some()
+            && let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await
+        {
+            if !record.retrying_stop {
+                record.retrying_stop = true;
+                self.retry_stop_hold(&handle);
             }
+            return Err(ManagerError::Internal(format!(
+                "Stop was requested, but the hold on automatic work could not be saved. The daemon will retry. Automatic work may resume after a restart. {error}"
+            )));
         }
         Ok(())
+    }
+
+    /// Only save the current row. A message that lifted the hold while
+    /// storage was unavailable must never have it put back by a retry.
+    fn retry_stop_hold(&self, handle: &ThreadHandle) {
+        let inner = Arc::downgrade(&self.inner);
+        let handle = Arc::downgrade(handle);
+        tokio::spawn(async move {
+            let mut delay = Duration::from_millis(50);
+            loop {
+                tokio::time::sleep(delay).await;
+                let (Some(inner), Some(handle)) = (inner.upgrade(), handle.upgrade()) else {
+                    return;
+                };
+                let mut record = handle.lock().await;
+                if inner.closed.load(Ordering::Relaxed)
+                    || record.closed
+                    || record.meta.restart.stopped_at.is_none()
+                    || inner
+                        .emit(&mut record, Vec::new(), Vec::new())
+                        .await
+                        .is_ok()
+                {
+                    record.retrying_stop = false;
+                    return;
+                }
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
+        });
     }
 
     /// Stops the running turn for rein itself (a parent agent cancelling its
@@ -15883,22 +15992,35 @@ impl ThreadManager {
         restart: Option<&TurnId>,
         observed: Option<&TurnId>,
     ) -> Result<bool, ManagerError> {
-        let mut record = handle.lock().await;
+        let record = handle.lock().await;
         if stale_stop(&record, observed) {
             return Ok(false);
         }
+        self.request_stop_locked(handle.clone(), record, restart)
+            .await?;
+        Ok(true)
+    }
+
+    /// Returns true when the Stop request itself saved the thread row.
+    /// A cancellation is still sent even when that append is refused.
+    async fn request_stop_locked(
+        &self,
+        handle: ThreadHandle,
+        mut record: record_lock::RecordGuard<'_>,
+        restart: Option<&TurnId>,
+    ) -> Result<bool, ManagerError> {
         if let Some(expected) = restart
             && record
                 .active
                 .as_ref()
                 .is_none_or(|active| &active.turn_id != expected)
         {
-            return Ok(true);
+            return Ok(false);
         }
         let Some(active) = record.active.as_ref() else {
             let thread_id = record.meta.thread_id.clone();
             drop(record);
-            return self.stop_waiting(&handle, &thread_id).await.map(|()| true);
+            return self.stop_waiting(&handle, &thread_id).await.map(|()| false);
         };
         let dispatch = active.dispatch.clone();
         if dispatch.stopping.swap(true, Ordering::SeqCst) {
@@ -15907,9 +16029,13 @@ impl ThreadManager {
             }
             if restart.is_none() && !record.meta.restart.queue_held {
                 record.meta.restart.queue_held = true;
-                self.inner.emit(&mut record, vec![], vec![]).await?;
+                if let Err(error) = self.inner.emit(&mut record, vec![], vec![]).await {
+                    tracing::warn!(%error, "could not publish the stopped queue");
+                    return Ok(false);
+                }
+                return Ok(true);
             }
-            return Ok(true);
+            return Ok(false);
         }
         let turn_id = active.turn_id.clone();
         let outcome = dispatch.stop();
@@ -15923,7 +16049,7 @@ impl ThreadManager {
         if outcome == StopOutcome::StoppedBeforeSend || !live {
             drop(record);
             self.finish_stopped_turn(handle, turn_id).await;
-            return Ok(true);
+            return Ok(false);
         }
         let manager = self.clone();
         let target = handle.clone();
@@ -15957,6 +16083,7 @@ impl ThreadManager {
         });
         if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
             tracing::warn!(%error, "could not publish Stop request");
+            return Ok(false);
         }
         Ok(true)
     }
@@ -20786,6 +20913,7 @@ impl Inner {
     /// between them leaves either a request that vanishes from the next handoff
     /// or a marker no message ever matches. `steer_item` marks a row as a steer
     /// written into the running turn, in the same commit as that row.
+    #[allow(clippy::too_many_arguments)]
     async fn commit_emit<F, Fut>(
         &self,
         record: &mut ThreadRecord,
@@ -20793,8 +20921,9 @@ impl Inner {
         mut wire: Vec<Event>,
         pending_item: Option<&str>,
         steer_item: Option<&str>,
+        removed: &[TurnId],
         commit: F,
-    ) -> Result<(ThreadSummary, u64), ManagerError>
+    ) -> Result<u64, ManagerError>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), ManagerError>>,
@@ -20810,7 +20939,8 @@ impl Inner {
             let thread_id = record.meta.thread_id.clone();
             let orphans: Vec<Event> = record
                 .native_orphans
-                .drain(..)
+                .iter()
+                .cloned()
                 .map(|(turn_id, subagent)| Event::NativeSubagentUpdated {
                     thread_id: thread_id.clone(),
                     turn_id,
@@ -20821,7 +20951,7 @@ impl Inner {
         }
         // Scheduled jobs that stopped with their session are said in the
         // thread (ADR-228), with this append.
-        if let Some(ended) = record.ended_crons.take() {
+        if let Some(ended) = record.ended_crons {
             wire.insert(
                 0,
                 Event::Error {
@@ -20939,13 +21069,12 @@ impl Inner {
                 record.note_queue_change();
             }
         }
-        let summary = record.summary(&self.options.settings, self.now());
-        // A client already holds an identical summary: a streamed delta, a
-        // tool update or a plan that moved nothing in the thread row sends
-        // none (ADR-124). The tick still publishes anything the clock moves.
-        let print = summary_print(&summary);
-        let publish = print.is_none() || record.last_published != print;
-        if publish {
+        let summary = record.changed_summary(
+            &self.options.settings,
+            self.now(),
+            record.last_published.as_deref(),
+        );
+        if let Some(summary) = &summary {
             wire.push(Event::ThreadUpserted(summary.clone()));
         }
         // The signature is cached only after the append succeeds. A failed
@@ -20959,73 +21088,75 @@ impl Inner {
         // A message the person wrote ends their Stop's hold on what rein
         // starts here on its own (ADR-225), in the append that accepts it:
         // a send that fails its checks or its write leaves the Stop standing.
-        let stop_mark = if domain.iter().any(|event| {
-            matches!(
-                event,
-                ThreadEvent::MessageReceived {
-                    source: rein_core::MessageSource::User,
-                    ..
-                }
-            )
-        }) {
-            record.meta.restart.stopped_at.take()
+        let clear_stop = record.meta.restart.stopped_at.is_some()
+            && domain.iter().any(|event| {
+                matches!(
+                    event,
+                    ThreadEvent::MessageReceived {
+                        source: rein_core::MessageSource::User,
+                        ..
+                    }
+                )
+            });
+        // A cancelled append must leave the Stop and provider boundaries
+        // alone. Stage only the rare write that changes either of them.
+        let mut staged;
+        let meta = if !clear_stop && removed.is_empty() {
+            &record.meta
         } else {
-            None
+            staged = Box::new(record.meta.clone());
+            if clear_stop {
+                staged.restart.stopped_at = None;
+            }
+            if !removed.is_empty() {
+                staged.provider_turns = crate::journal::ProviderTurns::Remove(removed.to_vec());
+            }
+            &staged
         };
         let _guard = self.emit_lock.lock().await;
         if let Some(message) = self.take_append_failure() {
-            record.meta.restart.stopped_at = stop_mark.or(record.meta.restart.stopped_at);
             return Err(ManagerError::Internal(message));
         }
         let appended = match (receipt, pending_item, steer_item) {
             (Some(receipt), pending_item, steer_item) => {
                 self.journal
-                    .append_receipted(
-                        &record.meta,
-                        &domain,
-                        &wire,
-                        pending_item,
-                        steer_item,
-                        &receipt,
-                    )
+                    .append_receipted(meta, &domain, &wire, pending_item, steer_item, &receipt)
                     .await
             }
             (None, Some(item_id), _) => {
                 self.journal
-                    .append_sent(&record.meta, &domain, &wire, item_id)
+                    .append_sent(meta, &domain, &wire, item_id)
                     .await
             }
             (None, None, Some(item_id)) => {
                 self.journal
-                    .append_steer(&record.meta, &domain, &wire, item_id)
+                    .append_steer(meta, &domain, &wire, item_id)
                     .await
             }
-            (None, None, None) => self.journal.append(&record.meta, &domain, &wire).await,
+            (None, None, None) => self.journal.append(meta, &domain, &wire).await,
         };
-        let seqs = match appended {
-            Ok(seqs) => seqs,
-            Err(error) => {
-                record.meta.restart.stopped_at = stop_mark.or(record.meta.restart.stopped_at);
-                return Err(ManagerError::Internal(error.to_string()));
-            }
-        };
-        if let Err(error) = commit().await {
-            record.meta.restart.stopped_at = stop_mark.or(record.meta.restart.stopped_at);
-            return Err(error);
+        let seqs = appended.map_err(|error| ManagerError::Internal(error.to_string()))?;
+        // The journal owns these notices now, even if the caller's
+        // follow-up fails. Before that point the next append still owes them.
+        record.native_orphans.clear();
+        record.ended_crons = None;
+        commit().await?;
+        if clear_stop {
+            record.meta.restart.stopped_at = None;
         }
         self.broadcast(&record.meta.thread_id, &wire, &seqs);
         // A completed turn's entries go to the recall index (ADR-246).
         self.recall_after_commit(&record.meta.thread_id, &wire);
         record.dropped_approvals.drain(..flushed_approvals);
-        record.last_signature = Some(SummarySignature::of(&summary));
+        if let Some(summary) = summary {
+            record.last_signature = Some(SummarySignature::of(&summary));
+            record.last_published = Some(Box::new(summary));
+        }
         // Anything an event changed (a snooze, say) is looked at again by the
         // next tick before the thread can be quiet.
         record.quiet_since_epoch = None;
-        if publish {
-            record.last_published = print;
-        }
         let seq = seqs.last().copied().unwrap_or(0);
-        Ok((summary, seq))
+        Ok(seq)
     }
 
     /// Applies `domain` to the lifecycle state, appends both logs, broadcasts,
@@ -21036,14 +21167,22 @@ impl Inner {
         domain: Vec<ThreadEvent>,
         wire: Vec<Event>,
     ) -> Result<(ThreadSummary, u64), ManagerError> {
-        self.commit_emit(record, domain, wire, None, None, || async { Ok(()) })
-            .await
+        let seq = self
+            .commit_emit(record, domain, wire, None, None, &[], || async { Ok(()) })
+            .await?;
+        Ok((
+            record
+                .last_published
+                .as_deref()
+                .expect("published by commit_emit")
+                .clone(),
+            seq,
+        ))
     }
 
     /// Says in the thread that scheduled jobs ended with a session the idle
     /// reaper or a settle retired (ADR-228). Like the stopped subagents
-    /// beside it, the notice is taken into this append whether or not it
-    /// lands; a refused write is logged.
+    /// beside it, the notice remains pending if this append fails.
     async fn flush_ended_crons(&self, record: &mut ThreadRecord) {
         if record.ended_crons.is_some()
             && let Err(error) = self.emit(record, Vec::new(), Vec::new()).await
@@ -21075,10 +21214,19 @@ impl Inner {
         wire: Vec<Event>,
         item_id: &str,
     ) -> Result<(ThreadSummary, u64), ManagerError> {
-        self.commit_emit(record, domain, wire, Some(item_id), None, || async {
-            Ok(())
-        })
-        .await
+        let seq = self
+            .commit_emit(record, domain, wire, Some(item_id), None, &[], || async {
+                Ok(())
+            })
+            .await?;
+        Ok((
+            record
+                .last_published
+                .as_deref()
+                .expect("published by commit_emit")
+                .clone(),
+            seq,
+        ))
     }
 
     /// [`Self::emit`] for a steer written into the running turn.
@@ -21093,10 +21241,19 @@ impl Inner {
         wire: Vec<Event>,
         item_id: &str,
     ) -> Result<(ThreadSummary, u64), ManagerError> {
-        self.commit_emit(record, domain, wire, None, Some(item_id), || async {
-            Ok(())
-        })
-        .await
+        let seq = self
+            .commit_emit(record, domain, wire, None, Some(item_id), &[], || async {
+                Ok(())
+            })
+            .await?;
+        Ok((
+            record
+                .last_published
+                .as_deref()
+                .expect("published by commit_emit")
+                .clone(),
+            seq,
+        ))
     }
 
     /// Waits at an approval answer's removal-to-routing window, when a test
@@ -21670,14 +21827,19 @@ impl Inner {
         }
         let mut words = Vec::new();
         let mut files = Vec::new();
-        for wire in self
+        // An older daemon could leave both the restart mark and
+        // pending item behind after a rewind. The outline folds cuts and
+        // late events before handing back any prompts, including steers.
+        let turn = self
             .journal
-            .read_wire_since(thread_id, 0)
+            .read_turns_for(thread_id, crate::journal::TurnRead::Outline)
             .await
             .map_err(unread)?
-        {
-            if let Event::ItemCompleted {
-                turn_id: of,
+            .into_iter()
+            .find(|turn| &turn.turn_id == turn_id)
+            .ok_or_else(|| ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()))?;
+        for item in turn.items {
+            if let crate::journal::JournaledItem::Item {
                 item:
                     Item::Message {
                         item_id,
@@ -21686,8 +21848,7 @@ impl Inner {
                         attachments,
                     },
                 ..
-            } = wire.event
-                && &of == turn_id
+            } = item
                 && pending.contains(&item_id)
             {
                 words.push(text);
@@ -21910,7 +22071,7 @@ impl Inner {
     /// provider's turn id; T3 Code checks its run id the same way). A
     /// suggestion that only repeats the last message sent with attachments
     /// is dropped too (T3 Code's `repeatsAttachmentPrompt`).
-    fn offer_prompt_suggestion(
+    async fn offer_prompt_suggestion(
         &self,
         record: &mut ThreadRecord,
         text: String,
@@ -21941,12 +22102,12 @@ impl Inner {
             return false;
         }
         if let Some(sampled) = sampled_turn {
-            let latest = record
-                .meta
-                .provider_turns
-                .get(turn_id.as_str())
-                .and_then(|provider| provider.turn_id.as_deref());
-            if latest != Some(sampled) {
+            let latest = self
+                .journal
+                .provider_turn(&record.meta.thread_id, &turn_id)
+                .await;
+            if !matches!(latest, Ok(Some(provider)) if provider.turn_id.as_deref() == Some(sampled))
+            {
                 return false;
             }
         }
@@ -22168,6 +22329,7 @@ impl Inner {
                 native_orphans: Vec::new(),
                 ended_crons: None,
                 stopped_since_turn: false,
+                retrying_stop: false,
                 dropped_approvals: Vec::new(),
                 withdrawn_answers: VecDeque::new(),
                 closed_tools: HashSet::new(),
@@ -22967,6 +23129,7 @@ impl Inner {
                 attempt_wire,
                 pending_item.as_deref(),
                 None,
+                &[],
                 || async { Ok(()) },
             )
             .await
@@ -24348,7 +24511,15 @@ impl Inner {
         };
         let bound = match harness.native_fork_scope() {
             None => false,
-            Some(rein_harness::NativeFork::ThroughTurn) => provider_turn_id.is_some(),
+            Some(rein_harness::NativeFork::ThroughTurn) => {
+                let source = self.threads.lock().await.get(source_id.as_str()).cloned();
+                match source {
+                    Some(source) if provider_turn_id.is_some() => {
+                        source.read().await.meta.pending_rewind.is_none()
+                    }
+                    _ => false,
+                }
+            }
             Some(rein_harness::NativeFork::LatestOnly) => {
                 self.source_tip_is(
                     &source_id,
@@ -24363,29 +24534,25 @@ impl Inner {
         if bound {
             return;
         }
-        let cleared = {
-            let mut record = handle.lock().await;
-            if !record
+        let mut record = handle.lock().await;
+        if !record.session.is_starting(generation)
+            || !record
                 .meta
                 .forked_from
                 .as_ref()
                 .is_some_and(|forked| forked.native_fork)
-            {
-                return;
-            }
-            record.meta.resume_id = None;
-            // The turn's prompt was written without its copied history, because
-            // the fork expected a native copy. It starts with the handoff now,
-            // so the person's request is still the request and the conversation
-            // up to the chosen turn is still in front of it. The claim builds
-            // that one block for this prompt.
-            record.meta.handoff_pending = true;
-            if let Some(forked) = record.meta.forked_from.as_mut() {
-                forked.native_fork = false;
-            }
-            record.meta.clone()
-        };
-        if let Err(error) = self.journal.upsert_thread(&cleared).await {
+        {
+            return;
+        }
+        // Keep the fallback live even if the journal is unavailable. A
+        // restart rechecks any native intent that survived on disk. Hold
+        // the record so this save cannot overwrite a newer startup.
+        record.meta.resume_id = None;
+        record.meta.handoff_pending = true;
+        if let Some(forked) = record.meta.forked_from.as_mut() {
+            forked.native_fork = false;
+        }
+        if let Err(error) = self.journal.upsert_thread(&record.meta).await {
             tracing::warn!(%error, "could not clear an unbounded native fork");
         }
     }
@@ -24413,11 +24580,16 @@ impl Inner {
             || record.active.is_some()
             || !record.meta.queued.is_empty()
             || !record.meta.claimed.is_empty()
+            || record.meta.pending_rewind.is_some()
             || record.meta.resume_id.as_deref() != resume_id
         {
             return false;
         }
-        match self.journal.read_journaled_turns(source_id).await {
+        match self
+            .journal
+            .read_turns_for(source_id, crate::journal::TurnRead::Outline)
+            .await
+        {
             Ok(turns) => {
                 if !turns.last().is_some_and(|last| &last.turn_id == turn_id) {
                     return false;
@@ -25371,6 +25543,15 @@ impl Inner {
         self.spawn_guarded(handle, guarded::GuardScope::Thread, "queue advance", future);
     }
 
+    /// Both lookups run after inheritance, outside the record lock. Neither
+    /// waits for the other or outlives the delivery that requested them.
+    async fn prompt_inputs<M, I>(
+        memory: impl std::future::Future<Output = M>,
+        instructions: impl std::future::Future<Output = I>,
+    ) -> (M, I) {
+        tokio::join!(memory, instructions)
+    }
+
     /// Writes a turn's prompt on the session that is attached now.
     ///
     /// The session lock is held across the claim and the write, so a Stop is
@@ -25492,39 +25673,46 @@ impl Inner {
         // Keyword retrieval only, under the turn's one deadline: a slow or
         // failing memory store leaves the prompt exactly as the person sent
         // it.
-        let memory = match (memory_request, self.memory.get()) {
-            (Some(request), Some(source)) => {
-                // Keyed by the session key the request was read for: a retry
-                // after a compaction cut the context (a new key) gets its own
-                // budget, a retry in the same one shares the first.
-                let deadline = dispatch.memory_deadline(source.budget(), &request.session_key);
-                if tokio::time::Instant::now() >= deadline {
-                    None
-                } else {
-                    match tokio::time::timeout_at(deadline, source.prompt_context(request)).await {
-                        Ok(prepared) => prepared,
-                        Err(_) => {
-                            source.note_timeout();
-                            None
+        let memory = async {
+            match (memory_request, self.memory.get()) {
+                (Some(request), Some(source)) => {
+                    // Keyed by the session key the request was read for: a retry
+                    // after a compaction cut the context (a new key) gets its own
+                    // budget, a retry in the same one shares the first.
+                    let deadline = dispatch.memory_deadline(source.budget(), &request.session_key);
+                    if tokio::time::Instant::now() >= deadline {
+                        None
+                    } else {
+                        match tokio::time::timeout_at(deadline, source.prompt_context(request))
+                            .await
+                        {
+                            Ok(prepared) => prepared,
+                            Err(_) => {
+                                source.note_timeout();
+                                None
+                            }
                         }
                     }
                 }
+                _ => None,
             }
-            _ => None,
         };
         // The block as it stands now, composed outside every lock: the
         // project lookup may ask git (bounded, and cached).
         let instruction_claude = instruction_request
             .as_ref()
             .is_some_and(|(_, _, claude)| *claude);
-        let instruction_session = match (instruction_request, self.instructions.get()) {
-            (Some(((thread_id, workspace), window, _)), Some(service)) => {
-                let mut session = service.for_workspace(&workspace, window).await;
-                self.note_folders(&thread_id, &mut session);
-                Some(session)
+        let instructions = async {
+            match (instruction_request, self.instructions.get()) {
+                (Some(((thread_id, workspace), window, _)), Some(service)) => {
+                    let mut session = service.for_workspace(&workspace, window).await;
+                    self.note_folders(&thread_id, &mut session);
+                    Some(session)
+                }
+                _ => None,
             }
-            _ => None,
         };
+        let (memory, instruction_session) = Self::prompt_inputs(memory, instructions).await;
         // A checkpoint a daemon restart left owed (ADR-245) is read back
         // from the journal before the bundle's slots are filled.
         // One still being built in the background is waited for (bounded),
@@ -25595,11 +25783,11 @@ impl Inner {
         let confirmation = self.confirm_peer_ahead(dispatch.grant()).await;
         let mut guard = session.lock().await;
         let cancel = session.cancel.lock().await;
-        let generation = match self
+        let (generation, rewind) = match self
             .claim_delivery(&handle, &dispatch, &session, handoff)
             .await
         {
-            DeliveryClaim::Claimed(generation) => generation,
+            DeliveryClaim::Claimed { generation, rewind } => (generation, rewind),
             DeliveryClaim::Lost => {
                 // The turn ended, or its session was replaced, while this
                 // waited for the session lock or the record lock.
@@ -25871,6 +26059,19 @@ impl Inner {
         }
         .await;
         drop(write_ticket);
+        // Take the adapter's answer before another delivery can acquire
+        // this session and replace the boundary it reports.
+        let boundary = sent
+            .is_ok()
+            .then(|| {
+                let provider = guard.provider_turn();
+                crate::journal::ProviderTurnRecord {
+                    turn_id: provider.turn_id,
+                    last_message_id: provider.last_message_id,
+                    provider_session: guard.session_id(),
+                }
+            })
+            .filter(|provider| provider.turn_id.is_some() || provider.last_message_id.is_some());
         drop(guard);
         match sent {
             Ok(()) => {
@@ -25884,6 +26085,11 @@ impl Inner {
                 {
                     source.delivered(prepared, Some(turn_id.clone()));
                 }
+                // Record the prompt first. A failure saving any other
+                // metadata (especially its native rewind boundary) must
+                // never leave a restart thinking it should send this again.
+                dispatch.accept_write(attempt);
+                self.mark_item_accepted(&handle, &dispatch, attempt).await;
                 // Remembered as the person wrote it: the memory block and a
                 // handoff are rein's, never part of what a suggestion repeats.
                 handle.lock().await.attachment_prompt =
@@ -25915,65 +26121,8 @@ impl Inner {
                     )
                     .await;
                 }
-                // Record which provider message or turn this prompt really
-                // became, so a rewind names the provider's boundary instead of
-                // counting local prompts. This happens before the write is
-                // accepted, because accepting it releases the output the pump
-                // was holding: a fast completion can settle the turn at once,
-                // and a settlement followed by a restart must still name this
-                // boundary. The boundary gets its own durable write for the
-                // same reason; the next append would otherwise be the only
-                // copy, and there may be no next append.
-                let (provider, provider_session) = {
-                    let session = session.lock().await;
-                    (session.provider_turn(), session.session_id())
-                };
-                if provider.turn_id.is_some() || provider.last_message_id.is_some() {
-                    let mut record = handle.lock().await;
-                    // The boundary belongs to the session that recorded it. A
-                    // fresh session's id can arrive just after its prompt was
-                    // written, so adopt it here too: a later rewind must never
-                    // pair this boundary with a different session.
-                    if record.meta.resume_id.is_none() {
-                        // An output-confirmed native fork never named a
-                        // session: the copy is already in front of this live
-                        // session, and the borrowed id was spent on purpose.
-                        // Adopting the process's local id here would make the
-                        // next start resume a conversation that was never
-                        // reported, and it would overwrite that durable spend.
-                        let satisfied = record.session.generation().is_some_and(|generation| {
-                            record.handoff_satisfied_by == Some(generation)
-                        });
-                        if !satisfied {
-                            record.meta.resume_id = provider_session.clone();
-                        }
-                    }
-                    record.meta.provider_turns.insert(
-                        turn_id.as_str().to_owned(),
-                        crate::journal::ProviderTurnRecord {
-                            turn_id: provider.turn_id,
-                            last_message_id: provider.last_message_id,
-                            provider_session,
-                        },
-                    );
-                    if let Err(error) = self.journal.upsert_thread(&record.meta).await {
-                        tracing::warn!(
-                            %error,
-                            thread = %record.meta.thread_id,
-                            "could not record the provider boundary of a prompt"
-                        );
-                    }
-                }
-                // The harness took the prompt: everything it reported during the
-                // write belongs to this turn. Its acceptance is recorded here,
-                // and its *durability* below, before any of it is published: a
-                // completion exposed before the acceptance is durable can be
-                // settled, switched and handed over while the journal still
-                // calls the person's prompt undelivered. The handoff would then
-                // contain the reply without the request that produced it.
                 {
                     let mut record = handle.lock().await;
-                    dispatch.accept_write(attempt);
                     if record.dispatch_for(&turn_id).is_some() && record.steer_ready() {
                         if let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await {
                             tracing::warn!(%error, "could not publish steer readiness");
@@ -25982,30 +26131,19 @@ impl Inner {
                 }
                 // It also ends a promoted claim, before the turn's held
                 // completion is released.
-                self.record_accepted_write(&handle, &dispatch, attempt)
-                    .await;
+                self.record_accepted_write(
+                    &handle,
+                    &dispatch,
+                    AcceptedWrite {
+                        generation,
+                        attempt,
+                        rewind,
+                        boundary,
+                    },
+                )
+                .await;
                 #[cfg(test)]
                 self.pause_accepted(&dispatch.original_text()).await;
-                let mut record = handle.lock().await;
-                // The accepted prompt carried the rewind's handoff, so a later
-                // turn resumes the new session instead of sending it again. A
-                // prompt that did not carry it must not clear a handoff a newer
-                // attempt has just armed.
-                if dispatch.handoff_applied()
-                    && matches!(
-                        record.meta.pending_rewind,
-                        Some(rein_protocol::PendingRewind::Handoff)
-                    )
-                {
-                    record.meta.pending_rewind = None;
-                    if let Err(error) = self.journal.upsert_thread(&record.meta).await {
-                        tracing::warn!(
-                            %error,
-                            thread = %record.meta.thread_id,
-                            "could not clear a delivered rewind handoff"
-                        );
-                    }
-                }
             }
             Err(error) => {
                 if let rein_harness::HarnessError::Protocol { message, .. } = &error
@@ -26224,7 +26362,13 @@ impl Inner {
         record
             .session
             .note_delivery_grant(generation, dispatch.grant().cloned());
-        DeliveryClaim::Claimed(generation)
+        let rewind = (dispatch.handoff_applied()
+            && matches!(
+                record.meta.pending_rewind,
+                Some(rein_protocol::PendingRewind::Handoff)
+            ))
+        .then_some(record.compaction.rewinds);
+        DeliveryClaim::Claimed { generation, rewind }
     }
 
     /// Gives a turn whose thread has no native session context the journaled
@@ -26273,6 +26417,44 @@ impl Inner {
             record.handoff_block(&dispatch.input, recovery, &messages);
     }
 
+    /// Save the ids that a native rewind of this exact prompt may use.
+    /// Rebuild the staged row under the lock on each retry, and never
+    /// restore a session or a turn a later edit or retry has replaced.
+    async fn save_provider_boundary(
+        &self,
+        handle: &ThreadHandle,
+        dispatch: &Arc<TurnDispatch>,
+        generation: u64,
+        attempt: u64,
+        provider: &crate::journal::ProviderTurnRecord,
+    ) -> bool {
+        let mut record = handle.lock().await;
+        if dispatch.write_attempt() != attempt
+            || !record
+                .active
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(&active.dispatch, dispatch))
+            || record.session.generation() != Some(generation)
+        {
+            return true;
+        }
+        let mut accepted = record.meta.clone();
+        // A fresh session's id can arrive with its first prompt. An
+        // output-confirmed native fork already spent its borrowed id and
+        // never reported a session, so it must not adopt a process-local id.
+        if accepted.resume_id.is_none() && record.handoff_satisfied_by != Some(generation) {
+            accepted.resume_id = provider.provider_session.clone();
+        }
+        accepted.provider_turns =
+            crate::journal::ProviderTurns::Accepted(dispatch.turn_id.clone(), provider.clone());
+        if let Err(error) = self.journal.upsert_thread(&accepted).await {
+            tracing::warn!(%error, thread = %record.meta.thread_id, "could not record the provider boundary of a prompt");
+            return false;
+        }
+        record.meta.resume_id = accepted.resume_id;
+        true
+    }
+
     /// Records the acceptance of `attempt`'s prompt, and the handoff clear that
     /// belongs to it, before the attempt is marked durable.
     ///
@@ -26280,9 +26462,8 @@ impl Inner {
     /// completion publish. A journal error must therefore leave it unset: the
     /// pump would otherwise publish a finished turn while the journal still
     /// calls the person's prompt undelivered, and a switch in that window would
-    /// hand the reply over without the request that produced it. Both writes
-    /// only change state the journal owns, so retrying them is safe; the retry
-    /// ends when they land or the turn stops being the one this write owns.
+    /// hand the reply over without the request that produced it. Retry the
+    /// journal writes until they land or the attempt loses its turn.
     ///
     /// A promoted prompt's claim ends here too, after the acceptance is
     /// recorded and before anything is released (see
@@ -26291,9 +26472,14 @@ impl Inner {
         &self,
         handle: &ThreadHandle,
         dispatch: &Arc<TurnDispatch>,
-        attempt: u64,
+        write: AcceptedWrite,
     ) {
-        let prompt_item = dispatch.prompt_item_id();
+        let AcceptedWrite {
+            generation,
+            attempt,
+            rewind,
+            mut boundary,
+        } = write;
         let mut delay = ACCEPTED_WRITE_RETRY;
         loop {
             if dispatch.state() != DispatchState::Claimed || dispatch.write_attempt() != attempt {
@@ -26308,7 +26494,17 @@ impl Inner {
                 dispatch.note_write_settled();
                 return;
             }
-            let accepted = self.mark_item_accepted(handle, prompt_item.clone()).await;
+            let recorded = dispatch.recorded_attempt.load(Ordering::SeqCst) == attempt
+                || self.mark_item_accepted(handle, dispatch, attempt).await;
+            if recorded
+                && let Some(provider) = &boundary
+                && self
+                    .save_provider_boundary(handle, dispatch, generation, attempt, provider)
+                    .await
+            {
+                boundary = None;
+            }
+            let accepted = recorded && boundary.is_none();
             let cleared = if accepted && dispatch.handoff_applied() {
                 match dispatch.handoff_generation() {
                     Some(generation) => self.clear_handoff_pending(handle, generation).await,
@@ -26317,7 +26513,11 @@ impl Inner {
             } else {
                 accepted
             };
-            if cleared {
+            if cleared
+                && self
+                    .clear_accepted_rewind(handle, dispatch, attempt, rewind)
+                    .await
+            {
                 self.deliver_promoted_claim(handle, &dispatch.turn_id).await;
                 dispatch.note_write_durable(attempt);
                 dispatch.note_write_settled();
@@ -26330,6 +26530,43 @@ impl Inner {
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(ACCEPTED_WRITE_RETRY_MAX);
         }
+    }
+
+    /// Clear the edit before releasing the completion. Once it is visible,
+    /// the person can edit again, even while this delivery is returning.
+    /// The rewind counter also fences a retry after a Stop or a failed save.
+    async fn clear_accepted_rewind(
+        &self,
+        handle: &ThreadHandle,
+        dispatch: &Arc<TurnDispatch>,
+        attempt: u64,
+        rewind: Option<u64>,
+    ) -> bool {
+        let Some(rewind) = rewind else {
+            return true;
+        };
+        let mut record = handle.lock().await;
+        if record.compaction.rewinds != rewind
+            || !matches!(
+                record.meta.pending_rewind,
+                Some(rein_protocol::PendingRewind::Handoff)
+            )
+            || dispatch.write_attempt() != attempt
+            || !record
+                .active
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(&active.dispatch, dispatch))
+        {
+            return true;
+        }
+        let mut cleared = record.meta.clone();
+        cleared.pending_rewind = None;
+        if let Err(error) = self.journal.upsert_thread(&cleared).await {
+            tracing::warn!(%error, thread = %record.meta.thread_id, "could not clear a delivered rewind handoff");
+            return false;
+        }
+        record.meta.pending_rewind = None;
+        true
     }
 
     /// Ends the claim of a promoted prompt the harness accepted: `delivered`,
@@ -26358,18 +26595,23 @@ impl Inner {
     ///
     /// Returns whether the journal now records the acceptance (or had nothing
     /// to record): the caller may mark the write durable only when it did.
-    async fn mark_item_accepted(&self, handle: &ThreadHandle, item_id: Option<String>) -> bool {
-        let Some(item_id) = item_id else {
-            return true;
-        };
-        let thread_id = handle.lock().await.meta.thread_id.clone();
-        match self.journal.mark_item_accepted(&thread_id, &item_id).await {
-            Ok(()) => true,
-            Err(error) => {
+    async fn mark_item_accepted(
+        &self,
+        handle: &ThreadHandle,
+        dispatch: &TurnDispatch,
+        attempt: u64,
+    ) -> bool {
+        if let Some(item_id) = dispatch.prompt_item_id() {
+            let thread_id = handle.lock().await.meta.thread_id.clone();
+            if let Err(error) = self.journal.mark_item_accepted(&thread_id, &item_id).await {
                 tracing::warn!(%error, "could not record an accepted user message");
-                false
+                return false;
             }
         }
+        dispatch
+            .recorded_attempt
+            .fetch_max(attempt, Ordering::SeqCst);
+        true
     }
 
     /// Ends a turn whose handoff history could not be read.
@@ -26627,20 +26869,14 @@ impl Inner {
             // Text gathered in this iteration, applied even when the manager
             // is closing (see the `closed` check below).
             let mut gathered: Option<Gathered> = None;
-            // Settle held output before anything read after it, so releasing it
-            // keeps the adapter's order. A dispatch that left `Claimed` (the
-            // write failed, the turn was stopped or settled) never accepted
-            // this attempt: drop what it held. A current attempt whose
-            // acceptance is durable gives its events back to the queue to apply
-            // in order. Acceptance alone is not enough: the completion gate and
-            // the promoted-write hold both re-hold output until the journal has
-            // the acceptance, so releasing earlier would release and re-hold the
-            // same events in an endless loop while SQLite is busy.
+            // A Stop can arrive after the adapter reported its only
+            // completion but before the journal accepted the boundary.
+            // Replay that attempt in order: the adapter may already have
+            // retired its turn id, so cancel will produce no second event.
+            // A failed or replaced attempt still loses its held output.
             if let Some((dispatch, attempt)) = held_owner.as_ref()
                 && !held.is_empty()
             {
-                let holding =
-                    dispatch.state() == DispatchState::Claimed && dispatch.holds_attempt(*attempt);
                 let active = {
                     let record = handle.lock().await;
                     record
@@ -26648,11 +26884,18 @@ impl Inner {
                         .as_ref()
                         .is_some_and(|active| Arc::ptr_eq(&active.dispatch, dispatch))
                 };
-                if !holding || !active {
+                let state = dispatch.state();
+                let stopped = state == DispatchState::ClaimedStopped
+                    && dispatch.write_accepted()
+                    && dispatch.write_attempt() == *attempt;
+                if !active
+                    || !dispatch.holds_attempt(*attempt)
+                    || (state != DispatchState::Claimed && !stopped)
+                {
                     held.clear();
                     held_counted = 0;
                     held_owner = None;
-                } else if dispatch.write_durable() {
+                } else if stopped || dispatch.write_durable() {
                     // The held events were read after anything already in
                     // `pending`, so they belong behind it, in their own order.
                     pending.extend(held.drain(..));
@@ -26789,6 +27032,17 @@ impl Inner {
             // that is not durable yet keeps both: releasing it here would hand
             // the accumulated events back to the top of the loop only to be
             // re-held, and a completion among them must wait for the journal.
+            // A Stop while the pump was reading must take the same
+            // path above before this later event can settle the turn.
+            if !buffered
+                && let Some((dispatch, _)) = held_owner.as_ref()
+                && !held.is_empty()
+                && dispatch.state() == DispatchState::ClaimedStopped
+                && dispatch.write_accepted()
+            {
+                lookahead = Some(event);
+                continue;
+            }
             if !buffered
                 && let Some((dispatch, attempt)) = held_owner.as_ref()
                 && !held.is_empty()
@@ -26983,7 +27237,10 @@ impl Inner {
             // A predicted next prompt describes the thread, not a turn: it is
             // offered on the live summary and never journalled (ADR-143).
             if let HarnessEvent::PromptSuggestion { text, turn_id } = event {
-                if self.offer_prompt_suggestion(&mut record, text, turn_id.as_deref()) {
+                if self
+                    .offer_prompt_suggestion(&mut record, text, turn_id.as_deref())
+                    .await
+                {
                     if let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await {
                         tracing::warn!(thread_id = %record.meta.thread_id, %error, "failed to publish a suggested prompt");
                     }
@@ -28021,6 +28278,23 @@ impl Inner {
                     .await;
                 }
                 HarnessEvent::TurnCompleted { status, usage } => {
+                    // A Stop can release a completion while the journal
+                    // still calls the prompt undelivered. End that turn as
+                    // interrupted. If only its rewind boundary is missing,
+                    // keep the provider's own result.
+                    let status = if status == TurnStatus::Completed
+                        && record.active.as_ref().is_some_and(|active| {
+                            let dispatch = &active.dispatch;
+                            dispatch.state() == DispatchState::ClaimedStopped
+                                && dispatch.write_accepted()
+                                && !dispatch.write_durable()
+                                && dispatch.recorded_attempt.load(Ordering::SeqCst)
+                                    != dispatch.write_attempt()
+                        }) {
+                        TurnStatus::Interrupted
+                    } else {
+                        status
+                    };
                     // The completion of a `/compact` rein sent for a refused
                     // prompt (ADR-245): the prompt goes again on this session,
                     // or the turn falls back to a fresh one.
@@ -28600,7 +28874,12 @@ impl Inner {
                 }
             }
 
-            if let Err(error) = self.emit(&mut record, domain, wire).await {
+            if let Err(error) = self
+                .commit_emit(&mut record, domain, wire, None, None, &[], || async {
+                    Ok(())
+                })
+                .await
+            {
                 tracing::error!(thread_id = %thread_id, %error, "failed to append harness event");
             }
             // Copied now, as the update is journaled, not when someone first
@@ -31141,11 +31420,14 @@ impl Inner {
         }
         // Settled replies' streamed text, below the same horizon (ADR-229).
         let mut removed = 0;
-        for batch in 0..COMPACTION_BATCHES {
+        if let Err(error) = self.prepare_delta_compaction().await {
+            tracing::warn!(%error, "could not index the journal's streamed text");
+            return;
+        }
+        for _ in 0..COMPACTION_BATCHES {
             if self.closed.load(Ordering::Relaxed) {
                 break;
             }
-            let _index = self.index_build(batch).await;
             match self
                 .journal
                 .compact_deltas(through, DELTA_COMPACTION_BATCH)
@@ -31268,7 +31550,7 @@ impl Inner {
                 Ok(seqs) => {
                     self.broadcast(&record.meta.thread_id, &wire, &seqs);
                     record.last_signature = Some(signature);
-                    record.last_published = summary_print(&summary);
+                    record.last_published = Some(Box::new(summary));
                 }
                 Err(error) => tracing::warn!(%error, "failed to append derived tab change"),
             }
@@ -32963,6 +33245,8 @@ mod tests {
     /// deterministic test. Everything except `append` is delegated.
     struct FlakyJournal {
         inner: Arc<dyn Journal>,
+        fail_boundaries: AtomicUsize,
+        boundary_failed: tokio::sync::Notify,
         fail_next_appends: std::sync::atomic::AtomicUsize,
         fail_next_reads: std::sync::atomic::AtomicUsize,
         skip_next_appends: std::sync::atomic::AtomicUsize,
@@ -33031,6 +33315,8 @@ mod tests {
         async fn in_memory() -> Arc<Self> {
             Arc::new(Self {
                 inner: Arc::new(SqliteJournal::in_memory().await.expect("journal")),
+                fail_boundaries: AtomicUsize::new(0),
+                boundary_failed: tokio::sync::Notify::new(),
                 fail_next_appends: std::sync::atomic::AtomicUsize::new(0),
                 fail_next_reads: std::sync::atomic::AtomicUsize::new(0),
                 skip_next_appends: std::sync::atomic::AtomicUsize::new(0),
@@ -33139,10 +33425,32 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Journal for FlakyJournal {
+        async fn provider_turn(
+            &self,
+            thread_id: &ThreadId,
+            turn_id: &TurnId,
+        ) -> Result<Option<crate::journal::ProviderTurnRecord>, crate::journal::JournalError>
+        {
+            self.inner.provider_turn(thread_id, turn_id).await
+        }
+
         async fn upsert_thread(
             &self,
             meta: &ThreadMeta,
         ) -> Result<(), crate::journal::JournalError> {
+            if matches!(
+                meta.provider_turns,
+                crate::journal::ProviderTurns::Accepted(..)
+            ) && self
+                .fail_boundaries
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                self.boundary_failed.notify_one();
+                return Err(crate::journal::JournalError::Io(std::io::Error::other(
+                    "injected boundary failure",
+                )));
+            }
             self.inner.upsert_thread(meta).await
         }
 
@@ -38248,6 +38556,60 @@ mod tests {
         );
         assert!(manager.inner.threads.lock().await.is_empty());
         manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_unsaved_stop_cancels_warns_and_retries_the_hold() {
+        let workspace = tempfile::tempdir().unwrap();
+        let host = HostId::new("host_test");
+        let journal = FlakyJournal::in_memory().await;
+        let (fake, cancels) = FakeHarness::with_events(running_script())
+            .with_ignored_interrupt()
+            .with_interrupt_count();
+        let manager = open_test_manager_with_journal(fake, host.clone(), journal.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host.clone(), workspace.path(), "work"))
+            .await
+            .unwrap();
+        let thread = &created.thread_id;
+        wait_for_running_turn(&mut events).await;
+        journal.fail_next_appends(usize::MAX);
+        let error = manager.interrupt(thread).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("hold on automatic work could not be saved")
+        );
+        assert!(wait_until(|| cancels.get() == 1).await);
+        assert!(manager.stopped_by_person(thread).await);
+        assert!(
+            journal.list_threads().await.unwrap()[0]
+                .restart
+                .stopped_at
+                .is_none()
+        );
+        // A repeat on the already stopping turn must still report the
+        // storage error. The adapter has no further event to send.
+        assert!(manager.interrupt(thread).await.is_err());
+        journal.fail_next_appends(0);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let row = journal.list_threads().await.unwrap().remove(0);
+                if row.restart.stopped_at.is_some() {
+                    assert!(row.restart.queue_held);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(cancels.get(), 1);
+        manager.shutdown().await;
+        let reopened = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+        assert!(reopened.stopped_by_person(thread).await);
+        reopened.shutdown().await;
     }
 
     /// ADR-225: the person's message ends their Stop's hold only in the append
@@ -60722,6 +61084,307 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prompt_lookups_both_start_before_either_finishes() {
+        let both = tokio::sync::Barrier::new(2);
+        let memory = async {
+            both.wait().await;
+            "memory"
+        };
+        let instructions = async {
+            both.wait().await;
+            "workspace"
+        };
+        let inputs = tokio::time::timeout(
+            Duration::from_secs(2),
+            Inner::prompt_inputs(memory, instructions),
+        )
+        .await
+        .expect("one lookup waited for the other");
+        assert_eq!(inputs, ("memory", "workspace"));
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_stream_skips_projection_and_a_failed_publish_retries() {
+        let host = HostId::new("host_summary");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let workspace = tempfile::tempdir().unwrap();
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "hello"))
+            .await
+            .unwrap();
+        next_turn_completion(&mut events).await;
+        wait_for_idle(&manager, &created.thread_id).await;
+        let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+        let mut record = handle.lock().await;
+        let settings = &manager.inner.options.settings;
+        let now = manager.now();
+        let summary = record.summary(settings, now);
+        assert!(
+            record
+                .changed_summary(settings, now, Some(&summary))
+                .is_none()
+        );
+        record.meta.title = "renamed".into();
+        manager.fail_next_append("refused");
+        assert!(
+            manager
+                .inner
+                .emit(&mut record, vec![], vec![])
+                .await
+                .is_err()
+        );
+        assert_ne!(record.last_published.as_ref().unwrap().title, "renamed");
+        let (published, seq) = manager
+            .inner
+            .emit(&mut record, vec![], vec![])
+            .await
+            .unwrap();
+        assert_ne!(seq, 0);
+        assert_eq!(published.title, "renamed");
+        record.state.snoozed_until = Some(now + chrono::TimeDelta::seconds(1));
+        let snoozed = record.summary(settings, now);
+        let later = now + chrono::TimeDelta::seconds(2);
+        assert_eq!(
+            record.changed_summary(settings, later, Some(&snoozed)),
+            Some(record.summary(settings, later))
+        );
+        drop(record);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_retried_side_question_cannot_send_an_edited_away_copy() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (fake, prompts) = FakeHarness::new().with_sent_prompts();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(fake, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "private"))
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let thread = &created.thread_id;
+        let turn = &created.turn_id;
+        let question = "explain";
+        // This is the empty side chat left by a refused first send.
+        let side = manager
+            .fork_thread_as(
+                thread,
+                turn,
+                Some(crate::threads::extras::side_chat_title(question)),
+            )
+            .await
+            .unwrap();
+        manager
+            .rewind_thread(thread, &user_item_id(turn), false)
+            .await
+            .unwrap();
+        assert!(matches!(
+            manager.start_side_chat(thread, Some(turn), question).await,
+            Err(ManagerError::Refused { .. })
+        ));
+        let copy = manager
+            .inner
+            .journal
+            .read_journaled_turns(&side.thread_id)
+            .await
+            .unwrap();
+        assert_eq!(copy.len(), 1);
+        assert_eq!(prompts.get().len(), 1);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rewinding_an_undelivered_turn_retires_continue_with_the_cut() {
+        let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        let host = HostId::new("host_test");
+        let workspace = tempfile::tempdir().unwrap();
+        let (fake, gate) = FakeHarness::new().with_start_gate();
+        let manager = open_test_manager_with_journal(fake, host.clone(), journal.clone()).await;
+        let created = manager
+            .create_thread(new_thread(host.clone(), workspace.path(), "take this back"))
+            .await
+            .unwrap();
+        let thread = &created.thread_id;
+        let turn = &created.turn_id;
+        let item = user_item_id(turn);
+        manager.shutdown().await;
+        drop(gate);
+
+        let manager =
+            open_test_manager_with_journal(FakeHarness::new(), host.clone(), journal.clone()).await;
+        let mark = manager
+            .thread_meta(thread)
+            .await
+            .unwrap()
+            .restart
+            .interrupted
+            .unwrap();
+        assert_eq!(&mark.turn_id, turn);
+        assert!(
+            journal
+                .pending_item_ids(thread)
+                .await
+                .unwrap()
+                .contains(&item)
+        );
+        manager.fail_next_append("edit refused");
+        assert!(manager.rewind_thread(thread, &item, false).await.is_err());
+        assert!(manager.restart_continuation(thread).await.is_some());
+        assert!(
+            journal.list_threads().await.unwrap()[0]
+                .restart
+                .interrupted
+                .is_some()
+        );
+        manager.rewind_thread(thread, &item, false).await.unwrap();
+        assert!(manager.restart_continuation(thread).await.is_none());
+        assert!(manager.continue_thread(thread, turn).await.is_err());
+        manager.shutdown().await;
+
+        let mut row = journal.list_threads().await.unwrap().remove(0);
+        assert!(row.restart.interrupted.is_none());
+        // A file an older daemon rewound still has both marks. Reading
+        // the surviving conversation must reject Continue on that file too.
+        row.restart.interrupted = Some(mark);
+        journal.upsert_thread(&row).await.unwrap();
+        let (fake, prompts) = FakeHarness::new().with_sent_prompts();
+        let restarted = open_test_manager_with_journal(fake, host, journal).await;
+        assert!(matches!(
+            restarted.continue_thread(thread, turn).await,
+            Err(ManagerError::Conflict(_))
+        ));
+        assert_eq!(restarted.continue_restarted_threads().await, 0);
+        assert!(prompts.get().is_empty());
+        restarted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_persistently_refused_boundary_never_makes_continue_resend_an_accepted_prompt() {
+        let journal = FlakyJournal::in_memory().await;
+        let host = HostId::new("host_test");
+        let manager = open_test_manager_with_journal(
+            FakeHarness::new().with_native_rewind(),
+            host.clone(),
+            journal.clone(),
+        )
+        .await;
+        let workspace = tempfile::tempdir().unwrap();
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host.clone(), workspace.path(), "A"))
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let thread = &created.thread_id;
+        journal.fail_boundaries.store(usize::MAX, Ordering::SeqCst);
+        let b = manager
+            .send_message(thread, "accepted once".into(), vec![])
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(5), journal.boundary_failed.notified())
+                .await
+                .unwrap();
+        }
+        assert!(journal.pending_item_ids(thread).await.unwrap().is_empty());
+        manager.shutdown().await;
+
+        let (fake, prompts) = FakeHarness::new().with_sent_prompts();
+        let restarted = open_test_manager_with_journal(fake, host, journal).await;
+        let mut events = restarted.subscribe();
+        restarted.continue_thread(thread, &b.turn_id).await.unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        assert_eq!(prompts.get(), vec![RESTART_CONTINUE_PROMPT.to_owned()]);
+        restarted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stop_releases_the_only_completion_while_the_boundary_keeps_failing() {
+        let journal = FlakyJournal::in_memory().await;
+        let host = HostId::new("host_test");
+        let fake = FakeHarness::new()
+            .with_kind(HarnessKind::Codex)
+            .with_ignored_interrupt();
+        let manager = open_test_manager_with_journal(fake, host.clone(), journal.clone()).await;
+        let workspace = tempfile::tempdir().unwrap();
+        let mut events = manager.subscribe();
+        journal.fail_boundaries.store(usize::MAX, Ordering::SeqCst);
+        let mut request = new_thread(host, workspace.path(), "done at the provider");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), journal.boundary_failed.notified())
+            .await
+            .unwrap();
+        let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+        let dispatch = handle
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .unwrap()
+            .dispatch
+            .clone();
+        assert!(wait_until(|| dispatch.held_holds() > 0).await);
+        manager.interrupt(&created.thread_id).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                settled_turn(&mut events, &created.turn_id)
+            )
+            .await
+            .unwrap(),
+            TurnStatus::Completed
+        );
+        assert!(handle.lock().await.active.is_none());
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_boundary_is_retried_before_completion_without_resending() {
+        let journal = FlakyJournal::in_memory().await;
+        let host = HostId::new("host_test");
+        let (harness, prompts) = FakeHarness::new().with_native_rewind().with_sent_prompts();
+        let manager = open_test_manager_with_journal(harness, host.clone(), journal.clone()).await;
+        let workspace = tempfile::tempdir().unwrap();
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "A"))
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+
+        journal.fail_boundaries.store(1, Ordering::SeqCst);
+        let b = manager
+            .send_message(&created.thread_id, "B".into(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            settled_turn(&mut events, &b.turn_id).await,
+            TurnStatus::Completed
+        );
+        assert_eq!(journal.fail_boundaries.load(Ordering::SeqCst), 0);
+        let boundary = journal
+            .provider_turn(&created.thread_id, &b.turn_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            boundary.last_message_id.as_deref(),
+            Some("provider-message-1")
+        );
+        assert_eq!(prompts.get().len(), 2);
+        let edit = manager
+            .rewind_thread(&created.thread_id, &user_item_id(&b.turn_id), false)
+            .await
+            .unwrap();
+        assert_eq!(edit.method, rein_protocol::RewindMethod::Native);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn an_accepted_provider_boundary_is_written_before_the_turn_can_settle() {
         let journal = FlakyJournal::in_memory().await;
         let manager = open_test_manager_with_journal(
@@ -60748,7 +61411,7 @@ mod tests {
             .deliver_pause
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pause.clone());
-        manager
+        let accepted = manager
             .send_message(&created.thread_id, "B".into(), Vec::new())
             .await
             .expect("send B");
@@ -60765,15 +61428,11 @@ mod tests {
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
-            let metas = journal.list_threads().await.expect("metas");
-            let meta = metas
-                .into_iter()
-                .find(|meta| meta.thread_id == created.thread_id)
-                .expect("the thread's meta");
-            if meta
-                .provider_turns
-                .values()
-                .any(|turn| turn.turn_id.is_some() || turn.last_message_id.is_some())
+            if journal
+                .provider_turn(&created.thread_id, &accepted.turn_id)
+                .await
+                .unwrap()
+                .is_some_and(|turn| turn.turn_id.is_some() || turn.last_message_id.is_some())
             {
                 break;
             }
@@ -61137,6 +61796,39 @@ mod tests {
         manager.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn restore_overlap_checks_use_the_live_watch_even_without_a_stored_link() {
+        struct LiveWatch;
+        #[async_trait::async_trait]
+        impl LinkFactsSource for LiveWatch {
+            async fn link_facts(&self, _: &ThreadId) -> rein_core::LinkFacts {
+                rein_core::LinkFacts::default()
+            }
+            fn is_watched(&self, _: &ThreadId) -> bool {
+                true
+            }
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "A"))
+            .await
+            .unwrap();
+        next_turn_completion(&mut events).await;
+        wait_for_idle(&manager, &created.thread_id).await;
+        manager.set_link_facts_source(Arc::new(LiveWatch));
+        let facts = manager.inner.thread_facts(&ThreadId::new("editing")).await;
+        let other = facts
+            .iter()
+            .find(|fact| fact.thread_id == created.thread_id)
+            .unwrap();
+        assert!(other.background);
+        assert!(!other.idle());
+        manager.shutdown().await;
+    }
+
     /// A rewind cuts the conversation, so the reading that measured it before
     /// the cut is cleared; the next request reports the new size.
     #[tokio::test]
@@ -61174,6 +61866,33 @@ mod tests {
             .expect("thread")
             .summary;
         assert!(before.context_tokens.is_some(), "{before:?}");
+
+        // Disconnect exactly when the record is staged. Even if the
+        // append then fails, the next edit must see the original turn.
+        let pause = manager.pause_next_append();
+        let caller = {
+            let manager = manager.clone();
+            let thread = created.thread_id.clone();
+            let item = user_item_id(&b.turn_id);
+            tokio::spawn(async move { manager.rewind_thread(&thread, &item, false).await })
+        };
+        tokio::time::timeout(Duration::from_secs(10), pause.arrived())
+            .await
+            .unwrap();
+        manager.fail_next_append("refuse the staged cut");
+        caller.abort();
+        let _ = caller.await;
+        pause.release();
+        let still_live = manager.get_thread(&created.thread_id, 0).await.unwrap();
+        assert_eq!(still_live.summary.context_tokens, before.context_tokens);
+        assert!(
+            manager
+                .thread_meta(&created.thread_id)
+                .await
+                .unwrap()
+                .pending_rewind
+                .is_none()
+        );
 
         manager
             .rewind_thread(&created.thread_id, &user_item_id(&b.turn_id), false)
@@ -62026,6 +62745,80 @@ mod tests {
             source_session.as_deref(),
             "the fork runs its own session, not the source's"
         );
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_pending_native_rewind_blocks_both_new_and_unstarted_native_forks() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (harness, starts) = FakeHarness::new()
+            .with_native_rewind()
+            .with_session_starts();
+        let (harness, prompts) = harness.with_sent_prompts();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let source = manager
+            .create_thread(new_thread(host, workspace.path(), "kept"))
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let early = manager
+            .fork_thread(&source.thread_id, &source.turn_id)
+            .await
+            .unwrap();
+        assert!(
+            manager
+                .thread_meta(&early.thread_id)
+                .await
+                .unwrap()
+                .forked_from
+                .unwrap()
+                .native_fork
+        );
+
+        let b = manager
+            .send_message(&source.thread_id, "taken back".into(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            settled_turn(&mut events, &b.turn_id).await,
+            TurnStatus::Completed
+        );
+        let cut = manager
+            .rewind_thread(&source.thread_id, &user_item_id(&b.turn_id), false)
+            .await
+            .unwrap();
+        assert_eq!(cut.method, rein_protocol::RewindMethod::Native);
+        let late = manager
+            .fork_thread(&source.thread_id, &source.turn_id)
+            .await
+            .unwrap();
+        let meta = manager.thread_meta(&late.thread_id).await.unwrap();
+        assert!(!meta.forked_from.unwrap().native_fork);
+        assert!(meta.handoff_pending && meta.resume_id.is_none());
+
+        // A is the tip again and still has the same session id. Even the
+        // fork created before B must use just the visible history.
+        for fork in [early, late] {
+            let sent = manager
+                .send_message(&fork.thread_id, "continue".into(), vec![])
+                .await
+                .unwrap();
+            assert_eq!(
+                settled_turn(&mut events, &sent.turn_id).await,
+                TurnStatus::Completed
+            );
+            let starts = starts.get();
+            let start = starts.last().unwrap();
+            assert!(!start.native_fork && start.resume_id.is_none());
+            let prompts = prompts.get();
+            let prompt = prompts.last().unwrap();
+            assert!(
+                prompt.contains("echo: kept") && !prompt.contains("taken back"),
+                "{prompt}"
+            );
+        }
         manager.shutdown().await;
     }
 
@@ -67472,6 +68265,84 @@ mod tests {
         manager.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn a_delayed_delivery_cannot_clear_the_next_edits_handoff() {
+        let workspace = tempfile::tempdir().unwrap();
+        let host = HostId::new("host_test");
+        let (harness, prompts) = FakeHarness::new().with_sent_prompts();
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "kept"))
+            .await
+            .unwrap();
+        let thread = &created.thread_id;
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let b = manager
+            .send_message(thread, "old".into(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            settled_turn(&mut events, &b.turn_id).await,
+            TurnStatus::Completed
+        );
+        manager
+            .rewind_thread(thread, &user_item_id(&b.turn_id), false)
+            .await
+            .unwrap();
+
+        let pause = Arc::new(AcceptedPause {
+            prompt: "replacement".into(),
+            ..Default::default()
+        });
+        *manager.inner.accepted_pause.lock().unwrap() = Some(pause.clone());
+        let c = manager
+            .send_message(thread, "replacement".into(), vec![])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), pause.released.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            settled_turn(&mut events, &c.turn_id).await,
+            TurnStatus::Completed
+        );
+        // Nothing after the pause may still owe the first edit its clear.
+        assert!(
+            manager
+                .thread_meta(thread)
+                .await
+                .unwrap()
+                .pending_rewind
+                .is_none()
+        );
+        assert!(
+            manager.inner.journal.list_threads().await.unwrap()[0]
+                .pending_rewind
+                .is_none()
+        );
+        manager
+            .rewind_thread(thread, &user_item_id(&c.turn_id), false)
+            .await
+            .unwrap();
+        pause.resume.notify_one();
+        let d = manager
+            .send_message(thread, "again".into(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            settled_turn(&mut events, &d.turn_id).await,
+            TurnStatus::Completed
+        );
+        let prompts = prompts.get();
+        let last = prompts.last().unwrap();
+        assert!(
+            last.contains("echo: kept") && !last.contains("replacement"),
+            "{last}"
+        );
+        manager.shutdown().await;
+    }
+
     /// An accepted prompt that did not carry a rewind handoff leaves one armed
     /// after it was accepted.
     ///
@@ -68090,9 +68961,11 @@ mod tests {
         manager.shutdown().await;
     }
 
-    #[test]
-    fn the_journal_names_the_subagents_still_working() {
-        let view = |task: &str, status| rein_protocol::NativeSubagent {
+    fn test_native_subagent(
+        task: &str,
+        status: rein_protocol::NativeSubagentStatus,
+    ) -> rein_protocol::NativeSubagent {
+        rein_protocol::NativeSubagent {
             task_id: task.into(),
             tool_call_id: None,
             title: task.into(),
@@ -68111,7 +68984,95 @@ mod tests {
             summary: None,
             harness: None,
             session_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_send_preserves_stop_and_a_refused_append_keeps_session_notices() {
+        use futures::FutureExt;
+        let workspace = tempfile::tempdir().unwrap();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "A"))
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+        let mut record = handle.lock().await;
+        let stopped = manager.now();
+        record.meta.restart.stopped_at = Some(stopped);
+        let held = manager.inner.emit_lock.hold_for_read().await;
+        let message = ThreadEvent::MessageReceived {
+            source: rein_core::MessageSource::User,
+            at: stopped,
         };
+        assert!(
+            manager
+                .inner
+                .emit(&mut record, vec![message], vec![])
+                .now_or_never()
+                .is_none()
+        );
+        drop(held);
+        assert_eq!(record.meta.restart.stopped_at, Some(stopped));
+
+        let ended = EndedCrons {
+            jobs: 2,
+            past_ceiling: false,
+        };
+        record.ended_crons = Some(ended);
+        record.native_orphans.push((
+            created.turn_id,
+            test_native_subagent("orphan", rein_protocol::NativeSubagentStatus::Stopped),
+        ));
+        manager.fail_next_append("refused");
+        assert!(
+            manager
+                .inner
+                .emit(&mut record, vec![], vec![])
+                .await
+                .is_err()
+        );
+        for _ in 0..2 {
+            manager
+                .inner
+                .emit(&mut record, vec![], vec![])
+                .await
+                .unwrap();
+        }
+        drop(record);
+        let written = manager
+            .inner
+            .journal
+            .read_wire_since(&created.thread_id, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            written
+                .iter()
+                .filter(|wire| {
+                    matches!(&wire.event, Event::Error { message, .. } if message == &ended.message())
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            written
+                .iter()
+                .filter(|wire| {
+                    matches!(&wire.event, Event::NativeSubagentUpdated { subagent, .. } if subagent.task_id == "orphan")
+                })
+                .count(),
+            1
+        );
+        manager.shutdown().await;
+    }
+
+    #[test]
+    fn the_journal_names_the_subagents_still_working() {
+        let view = test_native_subagent;
         let wire = |seq, subagent| crate::journal::WireEvent {
             seq,
             thread_id: ThreadId::new("th"),
@@ -70004,12 +70965,9 @@ mod tests {
         })
         .await
         .expect("a Stop left the turn running while its acceptance never landed");
-        // The provider already reported the turn, so the Stop may land on a
-        // completed turn or interrupt it; either way the turn ends.
-        assert!(
-            matches!(status, TurnStatus::Completed | TurnStatus::Interrupted),
-            "{status:?}"
-        );
+        // The journal still calls the prompt undelivered. Stop must
+        // end the turn without claiming that its reply is complete.
+        assert_eq!(status, TurnStatus::Interrupted);
         manager.shutdown().await;
     }
 

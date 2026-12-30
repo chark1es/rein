@@ -186,8 +186,14 @@
     "noOutput": "Aún no hay salida.",
     "noOutputDone": "Sin salida."
   },
+  "announce": {
+    "finished": "El agente terminó.",
+    "step": "Ejecutando {{tool}}"
+  },
   "approval": {
     "label": "Solicitud de aprobación",
+    "answered": "Respondida",
+    "noAnswer": "Sin respuesta",
     "theHost": "el host",
     "agent": "Agente",
     "fromSubagent": "Lo pide el subagente «{{name}}»",
@@ -387,7 +393,11 @@
       "changed_many": "{{count, number}} archivos cambiados",
       "changed_other": "{{count, number}} archivos cambiados",
       "review": "Revisar",
-      "openPanel": "Abrir en el panel «Cambios»"
+      "openPanel": "Abrir en el panel «Cambios»",
+      "showAll_one": "Mostrar {{count, number}} archivo",
+      "showAll_many": "Mostrar los {{count, number}} archivos",
+      "showAll_other": "Mostrar los {{count, number}} archivos",
+      "showLess": "Mostrar menos"
     },
     "diff": {
       "open": "Abrir {{name}} en el IDE",
@@ -714,6 +724,7 @@
     "label": "Buscar en el hilo",
     "placeholder": "Buscar en el hilo",
     "count": "{{current}} de {{total}}",
+    "said": "Coincidencia {{current}} de {{total}}",
     "none": "Sin coincidencias",
     "previous": "Coincidencia anterior",
     "next": "Coincidencia siguiente",

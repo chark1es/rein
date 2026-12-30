@@ -7,12 +7,14 @@
  * exact command, its output, and the sign-in link or code the CLI produced.
  */
 import "./welcome.css";
-import { CheckIcon, CopyIcon, ExternalLinkIcon, LoaderCircleIcon } from "lucide-react";
+import { CheckIcon, CopyIcon, ExternalLinkIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { PhoneBackBar } from "@/components/shell/PhoneBack";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { Tip } from "@/components/ui/tooltip";
 import { CopyCommand } from "@/features/harnesses/CopyCommand";
 import { ImportPanel } from "@/features/projects/ImportPanel";
 import { vouchedForByAccount } from "@/features/remote/accountTrust";
@@ -78,7 +80,7 @@ export function WelcomePage() {
               className={ready ? "q-btn primary" : "q-btn secondary"}
               onClick={finish}
             >
-              {ready ? t("start") : t("startWithout")}
+              <SwapLabel labels={[t("startWithout"), t("start")]} on={ready} />
             </button>
             {ready ? null : <span className="q-welcome-note">{t("startWithoutHint")}</span>}
           </div>
@@ -108,10 +110,10 @@ function AgentsSection() {
             disabled={settingUpAll}
             onClick={() => void setUpAllHarnesses(sameMachine)}
           >
-            {settingUpAll ? (
-              <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-            ) : null}
-            {settingUpAll ? t("agents.settingUpAll") : t("agents.setUpAll")}
+            <SwapLabel
+              labels={[t("agents.setUpAll"), t("agents.settingUpAll")]}
+              on={settingUpAll}
+            />
           </button>
         ) : null}
       </div>
@@ -347,24 +349,25 @@ function SignInPromptView({
           <span className="q-welcome-runs">{t("signIn.enterCode")}</span>
           <span className="q-welcome-code-row">
             <code className="q-mono">{prompt.user_code}</code>
-            <button
-              type="button"
-              className="q-btn ghost q-harness-copy"
-              aria-label={copied ? t("copied") : t("signIn.copyCode")}
-              title={copied ? t("copied") : t("signIn.copyCode")}
-              onClick={() => {
-                void navigator.clipboard?.writeText(prompt.user_code ?? "").then(
-                  () => setCopied(true),
-                  () => undefined,
-                );
-              }}
-            >
-              {copied ? (
-                <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-              ) : (
-                <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-              )}
-            </button>
+            <Tip lazy label={copied ? t("copied") : t("signIn.copyCode")}>
+              <button
+                type="button"
+                className="q-btn ghost q-harness-copy"
+                aria-label={copied ? t("copied") : t("signIn.copyCode")}
+                onClick={() => {
+                  void navigator.clipboard?.writeText(prompt.user_code ?? "").then(
+                    () => setCopied(true),
+                    () => undefined,
+                  );
+                }}
+              >
+                {copied ? (
+                  <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                ) : (
+                  <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                )}
+              </button>
+            </Tip>
           </span>
         </div>
       ) : null}

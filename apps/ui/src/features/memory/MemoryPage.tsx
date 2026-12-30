@@ -11,6 +11,7 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { EmptyState } from "@/components/common/EmptyState";
 import {
   PhoneBackButton,
   PhoneLargeTitle,
@@ -96,7 +97,8 @@ export function MemoryPage({ path }: { path: string }) {
     return <MemoryListShell loading />;
   }
   if (!settings.settings.enabled) return <MemoryUnavailable kind="off" />;
-  if (id) return <MemoryDetail id={decodeURIComponent(id)} />;
+  // Keyed: Accept and Reject on one suggestion are never the next one's.
+  if (id) return <MemoryDetail key={id} id={decodeURIComponent(id)} />;
   return <MemoryList />;
 }
 
@@ -132,12 +134,14 @@ function MemoryUnavailable({ kind }: { kind: "off" | "unsupported" | "error" }) 
           <span />
         </div>
       ) : null}
-      <div className="q-center-empty">
-        <div className="q-empty q-mem-gate">
-          <BookMarkedIcon className="q-icon s22 q-faint" strokeWidth={1.5} aria-hidden />
-          <h3>{t(`gate.${kind}.title`)}</h3>
-          <p>{kind === "error" && error ? errorWords(error).message : t(`gate.${kind}.body`)}</p>
-          {kind === "off" ? (
+      <EmptyState
+        fill
+        icon={BookMarkedIcon}
+        tone={kind === "error" ? "error" : "empty"}
+        title={t(`gate.${kind}.title`)}
+        description={kind === "error" && error ? errorWords(error).message : t(`gate.${kind}.body`)}
+        action={
+          kind === "off" ? (
             <Button
               variant="secondary"
               onClick={() =>
@@ -150,9 +154,9 @@ function MemoryUnavailable({ kind }: { kind: "off" | "unsupported" | "error" }) 
             <Button variant="secondary" onClick={() => void loadMemorySettings()}>
               {t("retry")}
             </Button>
-          ) : null}
-        </div>
-      </div>
+          ) : undefined
+        }
+      />
     </main>
   );
 }

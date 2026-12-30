@@ -12,16 +12,19 @@ import {
   Suspense,
   useEffect,
   useRef,
+  useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { EmptyState } from "@/components/common/EmptyState";
 import { ModalLoadFailed, PendingModalFrame } from "@/components/shell/PendingModalFrame";
 import { PhoneBackBar, PhoneThreadBar } from "@/components/shell/PhoneBack";
+import { PhoneSettingsBack } from "@/components/shell/PhoneNav";
 import {
   ThreadLoadClockProvider,
   ThreadLoadingSkeleton,
 } from "@/components/thread/ThreadSkeletons";
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
-import { closeReview, useProjectConfigState } from "@/features/projectConfig/store";
+import { closeReview, useProjectConfigState } from "@/features/projectConfig/runs";
 import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { showComputerMove, useComputerMove } from "@/features/threads/computerMove";
 import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
@@ -30,6 +33,7 @@ import { askToRunSetup, useSetupAsked } from "@/features/worktrees/worktreeSetup
 import { useIsPhone } from "@/hooks/use-media-query";
 import { ensureNamespaces, type Namespace } from "@/lib/i18n";
 import { useBackLayer } from "@/lib/platform/backStack";
+import { loadAhead } from "@/lib/platform/staleChunks";
 import { closeNewThread } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { RegionBoundary } from "./ErrorBoundaries";
@@ -73,13 +77,23 @@ export class PaneLoadError extends Error {
  */
 export type LazyPane<P> = {
   current: ComponentType<P>;
-  /** Imports again; resolves once the code is in, rejects if it is not. */
+  /** Tells this pane from the others: the key of the boundary around it. */
+  id: number;
+  /** The screen itself once its code is in, else null. Read by `LoadedPane`. */
+  ready: () => ComponentType<P> | null;
+  /** Asks for the code now, for a person: resolves once it is in, rejects if it is not. */
   retry: () => Promise<void>;
   /** Discards a cached rejected import so the next open tries afresh. */
   reset: () => void;
-  /** Starts loading the chunk in the background (e.g. on hover, idle, or OTA probation). */
+  /**
+   * Starts loading the chunk in the background (e.g. on hover, idle, or OTA
+   * probation). A failure never reloads the page, unless somebody opens the
+   * screen meanwhile.
+   */
   preload: () => Promise<void>;
 };
+
+let lastPaneId = 0;
 
 export function lazyPane<P>(
   load: () => Promise<ComponentType<P> | undefined>,
@@ -87,6 +101,8 @@ export function lazyPane<P>(
 ): LazyPane<P> {
   let ready: ComponentType<P> | null = null;
   let inFlight: Promise<ComponentType<P>> | null = null;
+  // Somebody waits for the code that is on its way.
+  let wanted = false;
   const imported = (): Promise<ComponentType<P>> => {
     if (ready) return Promise.resolve(ready);
     if (!inFlight) {
@@ -105,13 +121,22 @@ export function lazyPane<P>(
       })();
       inFlight = attempt;
       attempt.catch(() => {
-        if (inFlight === attempt) inFlight = null;
+        if (inFlight !== attempt) return;
+        inFlight = null;
+        // After whoever loaded ahead has looked at it.
+        queueMicrotask(() => {
+          if (inFlight === null) wanted = false;
+        });
       });
     }
     return inFlight;
   };
+  const demanded = (): Promise<ComponentType<P>> => {
+    wanted = true;
+    return imported();
+  };
   let pending: LazyExoticComponent<ComponentType<P>> = lazy(async () => ({
-    default: await imported(),
+    default: await demanded(),
   }));
   // biome-ignore lint/correctness/noComponentHookFactories: one component per loader, made once at module load (every `lazyPane` call is top-level), so its identity never changes between renders.
   function Pane(props: P) {
@@ -121,18 +146,89 @@ export function lazyPane<P>(
   }
   return {
     current: Pane,
+    id: ++lastPaneId,
+    ready: () => ready,
     retry: async () => {
-      await imported();
+      await demanded();
     },
     reset: () => {
       if (ready) return;
       inFlight = null;
-      pending = lazy(async () => ({ default: await imported() }));
+      pending = lazy(async () => ({ default: await demanded() }));
     },
     preload: async () => {
-      await imported();
+      if (!ready) await loadAhead(imported(), () => wanted);
     },
   };
+}
+
+/**
+ * A lazy screen in its place: `fallback` until its code is in, then the screen
+ * in the same frame. A failed import goes to the `PaneLoadBoundary` around it.
+ *
+ * It loads from state, not by suspending: once React has shown a Suspense
+ * fallback it keeps it for at least 300 ms, so a first opened terminal or page
+ * stood on its skeleton well after its code had arrived. The Suspense inside is
+ * for what the screen itself may wait on.
+ */
+export function LoadedPane<P extends object>({
+  pane,
+  props,
+  fallback,
+}: {
+  pane: LazyPane<P>;
+  props: P;
+  fallback: ReactNode;
+}) {
+  // The first render asks for the code, so nothing waits for the paint.
+  const [load, setLoad] = useState<{ pane: LazyPane<P>; error: unknown } | null>(() => {
+    if (pane.ready() === null) void pane.retry().catch(() => undefined);
+    return null;
+  });
+  const Loaded = pane.ready();
+  const drawn = Loaded !== null;
+  useEffect(() => {
+    // Its code is in: there is nothing to wait for.
+    if (drawn) return;
+    let mounted = true;
+    pane.retry().then(
+      () => {
+        if (mounted) setLoad({ pane, error: null });
+      },
+      (error: unknown) => {
+        if (mounted) setLoad({ pane, error });
+      },
+    );
+    return () => {
+      mounted = false;
+    };
+  }, [pane, drawn]);
+  if (load?.pane === pane && load.error) throw load.error;
+  return (
+    <Suspense fallback={fallback}>
+      {Loaded ? createElement(Loaded as ComponentType<object>, props) : fallback}
+    </Suspense>
+  );
+}
+
+/**
+ * Loads a screen's code when a pointer rests on, or focus reaches, the control
+ * that opens it, so the press shows the screen at once. Never on a connection
+ * that asks to save data.
+ */
+export function warmOn(preload: () => Promise<void>) {
+  const warm = () => {
+    if (savesData()) return;
+    void preload().catch(() => undefined);
+  };
+  return { onPointerEnter: warm, onFocus: warm };
+}
+
+/** Whether the person asked the browser to save data. */
+export function savesData(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const network = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+  return network?.saveData === true;
 }
 
 /**
@@ -314,6 +410,7 @@ export const preloadPanes = {
   memory: memory.preload,
   rightPanel: rightPanel.preload,
   thread: threadPane.preload,
+  threadExtras: threadExtras.preload,
   newThread: newThreadView.preload,
 };
 
@@ -417,15 +514,14 @@ export class PaneLoadBoundary extends Component<BoundaryProps, BoundaryState> {
 function LoadFailed({ retry, retrying }: { retry: () => void; retrying: boolean }) {
   const { t } = useTranslation("common");
   return (
-    <div className="q-center-empty">
-      <div className="q-empty w-fit max-w-115" style={{ padding: 0 }} role="alert">
-        <span className="q-danger">
-          <CircleAlertIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-        </span>
-        <h3 style={{ fontSize: 16, lineHeight: "24px", marginTop: 10 }}>
-          {t("paneLoadFailed.title")}
-        </h3>
-        <p className="m-0">{t("paneLoadFailed.body")}</p>
+    <EmptyState
+      fill
+      tone="error"
+      role="alert"
+      icon={CircleAlertIcon}
+      title={t("paneLoadFailed.title")}
+      description={t("paneLoadFailed.body")}
+      action={
         <button type="button" className="q-btn primary" onClick={retry} disabled={retrying}>
           <RefreshCwIcon
             className={cn("q-icon s14", retrying && "q-spin")}
@@ -434,8 +530,8 @@ function LoadFailed({ retry, retrying }: { retry: () => void; retrying: boolean 
           />
           {t("retry")}
         </button>
-      </div>
-    </div>
+      }
+    />
   );
 }
 
@@ -517,16 +613,16 @@ export function IdePane() {
       )}
     >
       {(attempt) => (
-        <Suspense
+        <LoadedPane
           key={attempt}
+          pane={ide}
+          props={{}}
           fallback={
             <main className="q-main" aria-label="IDE" style={{ flex: 1 }}>
               <EditorArriving />
             </main>
           }
-        >
-          <ide.current />
-        </Suspense>
+        />
       )}
     </PaneLoadBoundary>
   );
@@ -544,16 +640,16 @@ export function UsagePage() {
       )}
     >
       {(attempt) => (
-        <Suspense
+        <LoadedPane
           key={attempt}
+          pane={usage}
+          props={{}}
           fallback={
             <main className="q-main" aria-label={t("footer.usage")}>
               <PageArriving />
             </main>
           }
-        >
-          <usage.current />
-        </Suspense>
+        />
       )}
     </PaneLoadBoundary>
   );
@@ -587,9 +683,12 @@ export function TerminalPanel(props: ComponentProps<typeof terminal.current>) {
       failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
     >
       {(attempt) => (
-        <Suspense key={attempt} fallback={frame(<TerminalArriving />)}>
-          <terminal.current {...props} />
-        </Suspense>
+        <LoadedPane
+          key={attempt}
+          pane={terminal}
+          props={props}
+          fallback={frame(<TerminalArriving />)}
+        />
       )}
     </PaneLoadBoundary>
   );
@@ -598,8 +697,18 @@ export function TerminalPanel(props: ComponentProps<typeof terminal.current>) {
 /** Settings, any section; its code loads when Settings first opens. */
 export function SettingsPage(props: { section?: string | undefined }) {
   const { t } = useTranslation("sidebar");
+  // The page's own way back on a phone (SettingsPage.tsx), so its title does not
+  // drop by a nav bar when the code arrives.
+  const bar = useIsPhone() && props.section !== undefined && props.section !== "hosts";
   const frame = (body: ReactNode) => (
     <main className="q-main" aria-label={t("footer.settings")}>
+      {bar ? (
+        <div className="q-ph-nav">
+          <PhoneSettingsBack />
+          <span className="ttl" />
+          <span />
+        </div>
+      ) : null}
       {body}
     </main>
   );
@@ -609,16 +718,16 @@ export function SettingsPage(props: { section?: string | undefined }) {
       failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
     >
       {(attempt) => (
-        <Suspense
+        <LoadedPane
           key={attempt}
+          pane={settings}
+          props={props}
           fallback={frame(
             <div className="q-page">
               <FormArriving />
             </div>,
           )}
-        >
-          <settings.current {...props} />
-        </Suspense>
+        />
       )}
     </PaneLoadBoundary>
   );
@@ -674,16 +783,16 @@ export function ThreadExtrasDialogs() {
         )}
       >
         {(attempt) => (
-          <Suspense
+          <LoadedPane
             key={attempt}
+            pane={threadExtras}
+            props={{}}
             fallback={
               <PendingModalFrame title={title} onClose={close} opener={opener}>
                 <DialogArriving />
               </PendingModalFrame>
             }
-          >
-            <threadExtras.current />
-          </Suspense>
+          />
         )}
       </PaneLoadBoundary>
     </RegionBoundary>
@@ -717,16 +826,16 @@ export function ProjectConfigReviewDialog() {
         )}
       >
         {(attempt) => (
-          <Suspense
+          <LoadedPane
             key={attempt}
+            pane={projectConfigReview}
+            props={{}}
             fallback={
               <PendingModalFrame title={title} onClose={closeReview} opener={opener}>
                 <DialogArriving />
               </PendingModalFrame>
             }
-          >
-            <projectConfigReview.current />
-          </Suspense>
+          />
         )}
       </PaneLoadBoundary>
     </RegionBoundary>
@@ -748,14 +857,14 @@ export function ThreadPane(props: ComponentProps<typeof threadPane.current>) {
         failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
       >
         {(attempt) => (
-          <Suspense
+          <LoadedPane
             key={attempt}
+            pane={threadPane}
+            props={props}
             fallback={frame(
               <ThreadLoadingSkeleton key={props.threadId} threadId={props.threadId} />,
             )}
-          >
-            <threadPane.current {...props} />
-          </Suspense>
+          />
         )}
       </PaneLoadBoundary>
     </ThreadLoadClockProvider>
@@ -867,14 +976,15 @@ function LazyMainPage<P extends object>({
     </main>
   );
   return (
+    // One place in the tree can show one page after another (MCP servers, then
+    // Skills): what one of them is waiting for, or failed at, is not the other's.
     <PaneLoadBoundary
+      key={pane.id}
       retry={pane.retry}
       failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
     >
       {(attempt) => (
-        <Suspense key={attempt} fallback={frame(skeleton)}>
-          <pane.current {...props} />
-        </Suspense>
+        <LoadedPane key={attempt} pane={pane} props={props} fallback={frame(skeleton)} />
       )}
     </PaneLoadBoundary>
   );
@@ -1016,16 +1126,16 @@ export function SshComputersSection() {
       )}
     >
       {(attempt) => (
-        <Suspense
+        <LoadedPane
           key={attempt}
+          pane={sshComputers}
+          props={{}}
           fallback={
             <div className="q-group">
               <Skeleton width="40%" height={12} />
             </div>
           }
-        >
-          <sshComputers.current />
-        </Suspense>
+        />
       )}
     </PaneLoadBoundary>
   );
@@ -1078,9 +1188,12 @@ export function RightPanel(props: ComponentProps<typeof rightPanel.current>) {
       failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
     >
       {(attempt) => (
-        <Suspense key={attempt} fallback={frame(<RightPanelArriving />)}>
-          <rightPanel.current {...props} />
-        </Suspense>
+        <LoadedPane
+          key={attempt}
+          pane={rightPanel}
+          props={props}
+          fallback={frame(<RightPanelArriving />)}
+        />
       )}
     </PaneLoadBoundary>
   );
@@ -1099,9 +1212,12 @@ export function PreviewPanel(props: ComponentProps<typeof previewPanel.current>)
       failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
     >
       {(attempt) => (
-        <Suspense key={attempt} fallback={frame(<PageArriving />)}>
-          <previewPanel.current {...props} />
-        </Suspense>
+        <LoadedPane
+          key={attempt}
+          pane={previewPanel}
+          props={props}
+          fallback={frame(<PageArriving />)}
+        />
       )}
     </PaneLoadBoundary>
   );
@@ -1121,9 +1237,12 @@ export function BrowserPane(props: ComponentProps<typeof browserPane.current>) {
       failed={(retry, retrying) => frame(<LoadFailed retry={retry} retrying={retrying} />)}
     >
       {(attempt) => (
-        <Suspense key={attempt} fallback={frame(<RightPanelArriving />)}>
-          <browserPane.current {...props} />
-        </Suspense>
+        <LoadedPane
+          key={attempt}
+          pane={browserPane}
+          props={props}
+          fallback={frame(<RightPanelArriving />)}
+        />
       )}
     </PaneLoadBoundary>
   );
@@ -1159,9 +1278,7 @@ export function DevicePanel(props: ComponentProps<typeof devicePanel.current>) {
       failed={(retry, retrying) => <LoadFailed retry={retry} retrying={retrying} />}
     >
       {(attempt) => (
-        <Suspense key={attempt} fallback={<DeviceArriving />}>
-          <devicePanel.current {...props} />
-        </Suspense>
+        <LoadedPane key={attempt} pane={devicePanel} props={props} fallback={<DeviceArriving />} />
       )}
     </PaneLoadBoundary>
   );

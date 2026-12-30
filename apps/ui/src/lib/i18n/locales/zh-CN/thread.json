@@ -176,8 +176,14 @@
     "noOutput": "暂无输出。",
     "noOutputDone": "没有输出。"
   },
+  "announce": {
+    "finished": "智能体已完成。",
+    "step": "正在运行 {{tool}}"
+  },
   "approval": {
     "label": "审批请求",
+    "answered": "已回答",
+    "noAnswer": "没有回答",
     "theHost": "主机",
     "agent": "智能体",
     "fromSubagent": "由子智能体“{{name}}”请求",
@@ -363,7 +369,9 @@
     "card": {
       "changed_other": "更改了 {{count, number}} 个文件",
       "review": "查看",
-      "openPanel": "在“更改”面板中打开"
+      "openPanel": "在“更改”面板中打开",
+      "showAll_other": "显示全部 {{count, number}} 个文件",
+      "showLess": "收起"
     },
     "diff": {
       "open": "在 IDE 中打开 {{name}}",
@@ -668,6 +676,7 @@
     "label": "在线程中查找",
     "placeholder": "在线程中查找",
     "count": "第 {{current}} 个，共 {{total}} 个",
+    "said": "第 {{current}} 个匹配项，共 {{total}} 个",
     "none": "没有匹配项",
     "previous": "上一个匹配项",
     "next": "下一个匹配项",

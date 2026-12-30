@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Switch } from "@/components/ui/switch";
 import { loadProjects, useProjects } from "@/features/projects/store";
 import { useTextGeneration } from "@/features/text-generation/textGenerationStore";
@@ -81,7 +81,7 @@ function SaveBar({
         disabled={saving || !changed}
         onClick={onSave}
       >
-        {saving ? t("saving") : t("save")}
+        <SwapLabel labels={[t("save"), t("saving")]} on={saving} />
       </button>
     </div>
   );
@@ -271,7 +271,12 @@ function CleanupGroup({ host }: { host: string }) {
 export function WordsSettings() {
   const { t } = useTranslation("settings");
   const removed = useFillersRemoved();
-  const online = useApp((state) => state.connection.status === "online");
+  // A drop that rein is reconnecting keeps what was typed here (ADR-297).
+  const gone = useApp(
+    ({ connection }) =>
+      connection.status === "offline" ||
+      (connection.status !== "online" && connection.lastConnectedAt === null),
+  );
   const host = useApp((state) => state.localHostId);
   return (
     <>
@@ -291,7 +296,7 @@ export function WordsSettings() {
           </div>
         </div>
       </div>
-      {!online || !host ? null : voiceWordsSupported() ? (
+      {gone || !host ? null : voiceWordsSupported() ? (
         <>
           <SpellingsGroup host={host} />
           <CleanupGroup host={host} />

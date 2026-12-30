@@ -313,4 +313,36 @@ describe("resolveCustomSnooze", () => {
     expect(tomorrow && localSnoozeTime(tomorrow.wake)).toBe("09:00");
     expect(tomorrow?.wake.getTime()).toBe(now.getTime() + 22 * 3_600_000);
   });
+
+  it("keeps tomorrow on the next day when the clocks skip its last hour", () => {
+    process.env.TZ = "America/Nuuk";
+    // Friday 2026-03-27 23:30: on Saturday the clocks go from 23:00 to
+    // Sunday's midnight, so the same time a day later does not exist.
+    const now = new Date(2026, 2, 27, 23, 30);
+    const tomorrow = resolveSnoozePreset({ kind: "at", day: "tomorrow", time: "09:00" }, now);
+    expect(tomorrow && localSnoozeDate(tomorrow.wake)).toBe("2026-03-28");
+    expect(tomorrow && localSnoozeTime(tomorrow.wake)).toBe("09:00");
+  });
+
+  it("takes the second of a repeated time once the first has passed", () => {
+    process.env.TZ = "America/Toronto";
+    // 2027-11-07: 01:00 to 02:00 comes twice, first at -4 (05:00Z), then at -5.
+    const date = { mode: "date", date: "2027-11-07", time: "01:30" } as const;
+    const today = { kind: "at", day: "today", time: "01:30" } as const;
+    const second = new Date("2027-11-07T06:30:00Z");
+
+    const between = new Date("2027-11-07T06:15:00Z");
+    expect(localSnoozeTime(between)).toBe("01:15");
+    expect(resolveCustomSnooze(date, between)).toEqual(second);
+    expect(resolveSnoozePreset(today, between)?.wake).toEqual(second);
+
+    // Before the first it is the first, and after the second there is none.
+    const before = new Date("2027-11-07T04:00:00Z");
+    expect(resolveCustomSnooze(date, before)).toEqual(new Date("2027-11-07T05:30:00Z"));
+    const after = new Date("2027-11-07T06:45:00Z");
+    expect(resolveCustomSnooze(date, after)).toBeNull();
+    expect(resolveSnoozePreset(today, after)).toBeNull();
+    // A time that comes once stays past.
+    expect(resolveCustomSnooze({ ...date, time: "00:30" }, between)).toBeNull();
+  });
 });

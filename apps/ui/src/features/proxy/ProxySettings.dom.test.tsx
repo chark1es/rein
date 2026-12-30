@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ProxyCapabilities, ProxyTestReport } from "@/gen";
@@ -192,6 +192,24 @@ it("says the cached profiles' latest read failed, and a retry brings Probe and A
     false,
   );
   expect(screen.queryByText(/Couldn.t read the CLIProxyAPI profiles again/)).toBeNull();
+});
+
+it("draws the generators once the profiles above them are known", async () => {
+  await ensureNamespaces(["settings", "common"]);
+  let answerProfiles: (value: unknown) => void = () => undefined;
+  answers.reply = (body) =>
+    body.type === "list_proxy_profiles"
+      ? new Promise((resolve) => {
+          answerProfiles = resolve;
+        })
+      : new Promise(() => undefined);
+  render(<ProxySettings />);
+  // Nothing says there is no profile before the computer did.
+  expect(screen.queryByText("No profile yet")).toBeNull();
+  expect(screen.queryByRole("heading", { name: "Text generators" })).toBeNull();
+  await act(async () => answerProfiles({ type: "proxy_profiles", profiles: [] }));
+  expect(screen.getByText("No profile yet")).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Text generators" })).toBeTruthy();
 });
 
 describe("the probe", () => {

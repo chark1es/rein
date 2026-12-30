@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useLatest } from "@/hooks/use-latest";
+import type { ReinClient } from "@/lib/client/client";
 import type { ConnectionStatus } from "@/lib/client/types";
 import { getClient } from "@/lib/store/appStore";
 
@@ -43,9 +44,15 @@ export function useReadAgain(session: number, failed: boolean): number {
  * transport resumes keeps its daemon session, so it reads nothing, unless it
  * cut a read off. `keepsRows` is whether the page has rows to keep meanwhile.
  *
- * It is for one client: the page mounts afresh when the client is replaced.
+ * It is for one client: the Issues page mounts afresh when the client is
+ * replaced. One that stays mounted names the `client` in use instead, and reads
+ * again for the next one.
  */
-export function useTrackerReads(status: ConnectionStatus, keepsRows: boolean): TrackerReads {
+export function useTrackerReads(
+  status: ConnectionStatus,
+  keepsRows: boolean,
+  client?: ReinClient,
+): TrackerReads {
   const [session, setSession] = useState(0);
   const [lost, setLost] = useState(false);
   const keeps = useLatest(keepsRows);
@@ -82,14 +89,14 @@ export function useTrackerReads(status: ConnectionStatus, keepsRows: boolean): T
   }, [status, begin]);
 
   useEffect(() => {
-    const client = getClient();
-    const stopEnd = client.onSessionEnd(() => {
+    const from = client ?? getClient();
+    const stopEnd = from.onSessionEnd(() => {
       link.current.ended = true;
       setLost(true);
     });
     // The client publishes online before notifying ready listeners. If the
     // status already started a read, only a later drop warrants another.
-    const stopReady = client.onReady(() => {
+    const stopReady = from.onReady(() => {
       const at = link.current;
       if (at.tried !== "online" || at.ended || at.left) begin("online");
     });
@@ -97,7 +104,7 @@ export function useTrackerReads(status: ConnectionStatus, keepsRows: boolean): T
       stopEnd();
       stopReady();
     };
-  }, [begin]);
+  }, [begin, client]);
 
   const interrupted = useCallback(() => {
     const at = link.current;

@@ -176,8 +176,14 @@
     "noOutput": "まだ出力はありません。",
     "noOutputDone": "出力はありません。"
   },
+  "announce": {
+    "finished": "エージェントが完了しました。",
+    "step": "{{tool}} を実行中"
+  },
   "approval": {
     "label": "承認リクエスト",
+    "answered": "回答済み",
+    "noAnswer": "回答なし",
     "theHost": "ホスト",
     "agent": "エージェント",
     "fromSubagent": "サブエージェント「{{name}}」からの確認",
@@ -363,7 +369,9 @@
     "card": {
       "changed_other": "{{count, number}} 件のファイルを変更",
       "review": "確認",
-      "openPanel": "「変更」パネルで開く"
+      "openPanel": "「変更」パネルで開く",
+      "showAll_other": "{{count, number}} 件のファイルをすべて表示",
+      "showLess": "折りたたむ"
     },
     "diff": {
       "open": "{{name}} を IDE で開く",
@@ -668,6 +676,7 @@
     "label": "スレッド内を検索",
     "placeholder": "スレッド内を検索",
     "count": "{{current}} / {{total}}",
+    "said": "{{total}} 件中 {{current}} 件目",
     "none": "一致なし",
     "previous": "前の一致",
     "next": "次の一致",

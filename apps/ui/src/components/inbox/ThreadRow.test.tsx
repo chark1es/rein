@@ -81,13 +81,7 @@ function summary(branch: string | null): ThreadSummary {
 
 function renderRow(branch: string | null) {
   return render(
-    <ThreadRow
-      thread={summary(branch)}
-      host={undefined}
-      selected={false}
-      now={Date.parse("2026-01-01T00:00:00.000Z")}
-      onOpen={vi.fn()}
-    />,
+    <ThreadRow thread={summary(branch)} host={undefined} selected={false} onOpen={vi.fn()} />,
   );
 }
 
@@ -173,9 +167,7 @@ describe("ThreadRow", () => {
   afterEach(cleanup);
 
   it("shows Request in the sidebar while a guest message waits", () => {
-    render(
-      <ThreadRow thread={thread} host={host} selected={false} now={Date.now()} onOpen={vi.fn()} />,
-    );
+    render(<ThreadRow thread={thread} host={host} selected={false} onOpen={vi.fn()} />);
     expect(screen.getByText("Request")).toBeTruthy();
     expect(screen.getByRole("option", { name: /Fix the flaky auth test/ })).toBeTruthy();
   });
@@ -193,7 +185,6 @@ describe("ThreadRow", () => {
         thread={{ ...finished, section: "active", working: false }}
         host={host}
         selected={false}
-        now={Date.now()}
         onOpen={vi.fn()}
       />,
     );
@@ -204,7 +195,6 @@ describe("ThreadRow", () => {
         thread={{ ...finished, tab: "done" }}
         host={host}
         selected={false}
-        now={Date.now()}
         onOpen={vi.fn()}
       />,
     );
@@ -218,7 +208,6 @@ describe("ThreadRow", () => {
         thread={{ ...thread, agent_state: "awaiting_approval" }}
         host={host}
         selected={false}
-        now={Date.now()}
         onOpen={vi.fn()}
       />,
     );
@@ -232,7 +221,6 @@ describe("ThreadRow", () => {
           thread={{ ...thread, agent_state, needs_attention: false, pending_guest_requests: 0 }}
           host={host}
           selected={false}
-          now={Date.now()}
           onOpen={vi.fn()}
         />,
       );
@@ -268,7 +256,6 @@ describe("ThreadRow", () => {
         thread={thread}
         host={host}
         selected={false}
-        now={Date.now()}
         showHost
         machine={machine}
         onOpen={vi.fn()}
@@ -282,7 +269,6 @@ describe("ThreadRow", () => {
         thread={{ ...thread, host: "host_ubuntu" }}
         host={{ ...host, host_id: "host_ubuntu", name: "Ubuntu" }}
         selected={false}
-        now={Date.now()}
         showHost
         machine={machine}
         onOpen={vi.fn()}
@@ -310,16 +296,7 @@ describe("ThreadRow", () => {
       },
     });
     try {
-      render(
-        <ThreadRow
-          thread={thread}
-          host={host}
-          selected={false}
-          now={Date.now()}
-          showHost
-          onOpen={vi.fn()}
-        />,
-      );
+      render(<ThreadRow thread={thread} host={host} selected={false} showHost onOpen={vi.fn()} />);
       const meta = document.querySelector(".q-row-meta")?.textContent ?? "";
       expect(meta).toContain("Big box");
       expect(meta).not.toContain("atlas");
@@ -356,7 +333,7 @@ describe("ThreadRow", () => {
         }}
         host={{ ...host, online: false }}
         selected={false}
-        now={now}
+        snoozed
         onOpen={vi.fn()}
       />,
     );
@@ -370,7 +347,6 @@ describe("ThreadRow", () => {
         thread={{ ...thread, agent_state: "thinking", working: true, section: "working" }}
         host={{ ...host, online: false }}
         selected={false}
-        now={Date.now()}
         onOpen={vi.fn()}
       />,
     );
@@ -384,7 +360,6 @@ describe("ThreadRow", () => {
         thread={{ ...thread, chat: true, agent_state: "done" }}
         host={host}
         selected={false}
-        now={Date.now()}
         onOpen={vi.fn()}
       />,
     );
@@ -403,10 +378,10 @@ describe("ThreadRow actions", () => {
     render(
       <ThreadRow
         thread={{ ...thread, tab: "done", agent_state: "done", section: "active", ...patch }}
+        snoozed={patch.section === "snoozed"}
         host={host}
         selected
         tabStop
-        now={Date.parse("2026-11-23T10:00:00Z")}
         onOpen={vi.fn()}
       />,
     );
@@ -509,7 +484,6 @@ describe("ThreadRow on a daemon with thread lifecycle", () => {
         host={host}
         selected
         tabStop
-        now={Date.parse("2026-11-23T10:00:00Z")}
         onOpen={vi.fn()}
       />,
     );

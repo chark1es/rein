@@ -11,7 +11,7 @@ import {
   SmartphoneIcon,
   XIcon,
 } from "lucide-react";
-import { lazy, type ReactNode, Suspense } from "react";
+import { lazy, type ReactNode, Suspense, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { BrowserPane, DevicePanel } from "@/components/shell/lazyPanes";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -29,12 +29,12 @@ import {
   openPreview,
   type PanelTab,
   setPanelTab,
-  togglePanel,
   togglePanelMaximized,
   useApp,
 } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { ChangesSection } from "./ChangesSection";
+import { pressPanelToggle, usePanelFocusReturn } from "./panelFocus";
 import { usePanelChanges } from "./usePanelChanges";
 import { WorkspaceFiles } from "./WorkspaceFiles";
 
@@ -80,25 +80,26 @@ function PanelTabItem({
   children?: ReactNode;
 }) {
   return (
-    <TabsTab
-      value={value}
-      title={hint ?? label}
-      // The hit area reaches halfway into the gaps around a lone icon.
-      className="group/ptab before:absolute before:-inset-x-2 before:inset-y-0 data-selected:shrink"
-    >
-      <Icon className="q-icon" strokeWidth={1.5} aria-hidden />
-      <span
-        className={cn(
-          "min-w-0 truncate",
-          crowded
-            ? "@max-[780px]/rp:group-not-data-selected/ptab:sr-only"
-            : "@max-[620px]/rp:group-not-data-selected/ptab:sr-only",
-        )}
+    <Tip lazy label={hint ?? label} silent={hint === undefined}>
+      <TabsTab
+        value={value}
+        // The hit area reaches halfway into the gaps around a lone icon.
+        className="group/ptab before:absolute before:-inset-x-2 before:inset-y-0 data-selected:shrink"
       >
-        {label}
-      </span>
-      {children}
-    </TabsTab>
+        <Icon className="q-icon" strokeWidth={1.5} aria-hidden />
+        <span
+          className={cn(
+            "min-w-0 truncate",
+            crowded
+              ? "@max-[780px]/rp:group-not-data-selected/ptab:sr-only"
+              : "@max-[620px]/rp:group-not-data-selected/ptab:sr-only",
+          )}
+        >
+          {label}
+        </span>
+        {children}
+      </TabsTab>
+    </Tip>
   );
 }
 
@@ -118,9 +119,16 @@ export function RightPanel({
 }) {
   const { t } = useTranslation("thread");
   const tab = useApp((state) => state.ui.layout.panelTab);
+  const panel = useRef<HTMLElement>(null);
+  usePanelFocusReturn(panel);
   const ideActivePath = useApp((state) => state.ui.ideActivePath);
   // Diffs only for the Changes tab's own diff stream; the IDE reads files itself.
-  const changes = usePanelChanges(thread, tab === "changes" && !ide ? "all" : "none");
+  // The Files tab names the turn's files and lines, so it keeps the list fresh too.
+  const changes = usePanelChanges(
+    thread,
+    tab === "changes" && !ide ? "near" : "none",
+    tab === "changes" || tab === "files",
+  );
   const changeCount = changes.changes?.files.length ?? 0;
   const subagents = useSubagentCount(thread.thread_id);
   const subagentTotal = subagents.total;
@@ -134,7 +142,7 @@ export function RightPanel({
   const crowded = sideChatTab || deviceTab;
 
   return (
-    <aside className="q-rp" aria-label={t("panel.label")}>
+    <aside ref={panel} className="q-rp" aria-label={t("panel.label")}>
       {/* Windows only: the empty top strip the window controls sit over (ADR-131). */}
       <div className="q-rp-strip" aria-hidden="true" />
       <Tabs
@@ -234,7 +242,7 @@ export function RightPanel({
               type="button"
               className="q-ibtn"
               aria-label={t("panel.close")}
-              onClick={togglePanel}
+              onClick={pressPanelToggle}
             >
               <XIcon className="q-icon" strokeWidth={1.5} aria-hidden />
             </button>

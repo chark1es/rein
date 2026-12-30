@@ -3,7 +3,7 @@ import type { IBufferLine, ILink, ILinkProvider, Terminal } from "@xterm/xterm";
 import { previewLinkOpens } from "@/features/preview/previewLink";
 import { isLocalLink, openLocalLink } from "@/lib/browserLinks";
 import type { ReinClient } from "@/lib/client/client";
-import { parseLocalRef, workspaceRelative } from "@/lib/fileRefs";
+import { isWindowsDrivePath, parseLocalRef, workspaceRelative } from "@/lib/fileRefs";
 import { openExternalUrl } from "@/lib/platform/openExternal";
 import { openInIde } from "@/lib/store/appStore";
 
@@ -33,6 +33,8 @@ export type FileMention = {
   /** Where the text that names it starts, and its length. */
   start: number;
   length: number;
+  /** What the same text names if this file does not exist. */
+  otherwise?: FileMention[];
 };
 
 /**
@@ -48,9 +50,41 @@ const MENTIONS: readonly RegExp[] = [
   /File "([^"]+)", line (\d+)/g,
 ];
 
+/** A place in a file under the workspace, whose name may have spaces. Bounded: prose goes on. */
+const BELOW_ROOT =
+  /^([\\/][^"'`<>|*?:\t]{0,300}?[^\s"'`<>|*?:])(?::(\d+)(?::\d+)?|\((\d+)(?:,\d+)?\))(?!\w|\.\w)/;
+
+/**
+ * Positions written as a full path with spaces in it, which the patterns above
+ * end at. Only the known folder says where such a path starts.
+ */
+function spacedMentions(text: string, workspace: string): FileMention[] {
+  const windows = isWindowsDrivePath(workspace);
+  const plain = (value: string) =>
+    windows ? value.replaceAll("\\", "/").replace(/[A-Z]/g, (c) => c.toLowerCase()) : value;
+  const root = plain(workspace.trim()).replace(/\/+$/, "");
+  if (!root) return [];
+  const line = plain(text);
+  const starts: number[] = [];
+  for (let at = line.indexOf(`${root}/`); at >= 0; at = line.indexOf(`${root}/`, at + 1)) {
+    // The end of a longer path is another folder.
+    if (!/[\w.~\\/-]/.test(line[at - 1] ?? "")) starts.push(at);
+  }
+  return starts.flatMap((start, index) => {
+    const below = start + root.length;
+    const match = BELOW_ROOT.exec(text.slice(below, starts[index + 1]));
+    const at = Number.parseInt(match?.[2] ?? match?.[3] ?? "", 10);
+    if (!match || !at) return [];
+    const path = text.slice(start, below + (match[1] ?? "").length);
+    if (!path.includes(" ")) return [];
+    return [{ path, line: at, start, length: root.length + match[0].length }];
+  });
+}
+
 /** The file positions `text` names, whether or not the files exist. */
-export function fileMentions(text: string): FileMention[] {
-  const found: FileMention[] = [];
+export function fileMentions(text: string, workspace = ""): FileMention[] {
+  const spaced = spacedMentions(text, workspace);
+  const found: FileMention[] = [...spaced];
   for (const pattern of MENTIONS) {
     for (const match of text.matchAll(pattern)) {
       const written = match[1] ?? "";
@@ -63,6 +97,19 @@ export function fileMentions(text: string): FileMention[] {
       if (!parseLocalRef(path)) continue;
       const start = match.index + (written.length - path.length);
       const length = match[0].length - (written.length - path.length);
+      const within = spaced.find(
+        (each) => start < each.start + each.length && each.start < start + length,
+      );
+      if (within) {
+        // Part of the folder's own name is no file. A later word may be one,
+        // when the text before it was prose.
+        const name = workspace.trim().length + 1;
+        const prose = text.slice(within.start + name).search(/\s/);
+        if (prose >= 0 && start > within.start + name + prose) {
+          within.otherwise = [...(within.otherwise ?? []), { path, line, start, length }];
+        }
+        continue;
+      }
       if (found.some((each) => start < each.start + each.length && each.start < start + length)) {
         continue;
       }
@@ -133,6 +180,13 @@ export function terminalFileLinks(
     return files;
   };
 
+  const linksFor = async (mention: FileMention, places: Place[]): Promise<ILink[]> => {
+    const link = await linkFor(mention, places);
+    if (link) return [link];
+    const rest = await Promise.all((mention.otherwise ?? []).map((each) => linkFor(each, places)));
+    return rest.filter((each): each is ILink => each !== null);
+  };
+
   const linkFor = async (mention: FileMention, places: Place[]): Promise<ILink | null> => {
     const ref = parseLocalRef(mention.path);
     const path = ref ? workspaceRelative(ref, where.workspace) : null;
@@ -151,13 +205,13 @@ export function terminalFileLinks(
   return {
     provideLinks(y, callback) {
       const { text, places } = logicalLine(term, y);
-      const mentions = fileMentions(text);
+      const mentions = fileMentions(text, where.workspace);
       if (mentions.length === 0) {
         callback(undefined);
         return;
       }
-      void Promise.all(mentions.map((mention) => linkFor(mention, places))).then((links) =>
-        callback(links.filter((link): link is ILink => link !== null)),
+      void Promise.all(mentions.map((mention) => linksFor(mention, places))).then((links) =>
+        callback(links.flat()),
       );
     },
   };

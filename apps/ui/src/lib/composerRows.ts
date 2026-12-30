@@ -17,11 +17,13 @@ import {
   type ComposerTrigger,
   commandScore,
   fileReference,
+  mentionQuery,
   rankCommands,
   rankEntities,
   rankFilePaths,
 } from "@/lib/composerMenu";
 import type { ComposerReference } from "@/lib/composerReferences";
+import { fold } from "@/lib/palette";
 
 /** A model the `@` menu can mention. */
 export type MentionModel = { id: string; label: string; owner: string };
@@ -101,11 +103,28 @@ function withHeadings(rows: ComposerRow[]): ComposerRow[] {
   });
 }
 
+/**
+ * Whether a mention typed as `query`, a space in it, is still a name's: a
+ * file's from the start of a folder or file name on, or the start of a
+ * thread's, project's or model's.
+ */
+export function mentionGoesOn(query: string, sources: ComposerRowSources): boolean {
+  const needle = fold(mentionQuery(query));
+  const starts = (name: string) => fold(name).startsWith(needle);
+  return (
+    sources.files.some((path) => `/${fold(path)}`.includes(`/${needle}`)) ||
+    sources.threads.some((thread) => starts(thread.title)) ||
+    sources.projects.some((project) => starts(project.name || folderName(project.path))) ||
+    sources.models.some((model) => starts(model.label))
+  );
+}
+
 function mentionRows(
-  query: string,
+  typed: string,
   sources: ComposerRowSources,
   labels: ComposerRowLabels,
 ): ComposerRow[] {
+  const query = mentionQuery(typed);
   const empty = query.trim().length === 0;
   const entityLimit = empty ? EMPTY_QUERY_ENTITIES : MAX_ENTITIES;
   const threads = rankEntities(

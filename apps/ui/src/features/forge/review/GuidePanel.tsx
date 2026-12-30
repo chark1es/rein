@@ -10,6 +10,7 @@ import { isModelPlaceholder } from "@/lib/models";
 import { getClient, navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { usePrApi } from "../route/usePrRoute";
+import { ActButton, SwapLabel } from "../SwapLabel";
 import { shortSha } from "../store";
 import { guideFreshness } from "./guide";
 import {
@@ -29,7 +30,9 @@ import "./review.css";
  * agent thread's own. With neither, nobody is asked, because a diff never
  * goes to a provider the person did not pick.
  */
-function useGuideWriter(thread: ThreadSummary | null): GuideWriter | null {
+type AgentOf = Pick<ThreadSummary, "harness" | "model">;
+
+function useGuideWriter(thread: AgentOf | null): GuideWriter | null {
   const machine = useApp((state) => state.focus);
   const choice = readPromptModel(machine ?? null);
   if (choice && "generator_id" in choice) {
@@ -59,6 +62,7 @@ export function GuidePanel({
   revision,
   files,
   viewed,
+  held = false,
   thread,
   onJump,
 }: {
@@ -70,7 +74,9 @@ export function GuidePanel({
   /** The changed files loaded so far. */
   files: ForgeFileDiff[];
   viewed: ViewedFiles;
-  thread: ThreadSummary | null;
+  /** The files on screen are not the pull request's as it is now: none is marked. */
+  held?: boolean;
+  thread: AgentOf | null;
   onJump: (path: string) => void;
 }) {
   const { t } = useTranslation("pullRequests");
@@ -137,6 +143,7 @@ export function GuidePanel({
         {file ? (
           <Checkbox
             checked={viewed.state(file) === "viewed"}
+            disabled={held}
             aria-label={t("viewed.mark", { path })}
             onCheckedChange={(checked) => viewed.set(file, checked === true)}
           />
@@ -173,23 +180,12 @@ export function GuidePanel({
           </p>
         </div>
         <span className="grow" />
-        <button
-          type="button"
-          className="q-btn secondary"
-          disabled={!writer || writing}
-          aria-busy={writing || undefined}
-          onClick={start}
-        >
-          {writing ? t("guide.writing") : t("guide.rewrite")}
-        </button>
-        <button
-          type="button"
-          className="q-btn ghost"
-          disabled={writing}
-          onClick={() => deleteGuide(key)}
-        >
+        <ActButton className="q-btn secondary" busy={writing} disabled={!writer} onClick={start}>
+          <SwapLabel on={writing ? 1 : 0} labels={[t("guide.rewrite"), t("guide.writing")]} />
+        </ActButton>
+        <ActButton className="q-btn ghost" disabled={writing} onClick={() => deleteGuide(key)}>
           {t("guide.delete")}
-        </button>
+        </ActButton>
       </div>
       {failure}
       <p className="q-pr-guide-text">{guide.summary}</p>
@@ -275,17 +271,12 @@ export function GuideBar({
         <span className="q-warn">{t("guide.old")}</span>
       ) : null}
       <span className="grow" />
-      <button type="button" className="q-btn ghost" disabled={at === 0} onClick={() => go(at - 1)}>
+      <ActButton className="q-btn ghost" disabled={at === 0} onClick={() => go(at - 1)}>
         {t("guide.previous")}
-      </button>
-      <button
-        type="button"
-        className="q-btn secondary"
-        disabled={at === last}
-        onClick={() => go(at + 1)}
-      >
+      </ActButton>
+      <ActButton className="q-btn secondary" disabled={at === last} onClick={() => go(at + 1)}>
         {t("guide.next")}
-      </button>
+      </ActButton>
     </nav>
   );
 }

@@ -11,11 +11,11 @@
 
 import { type FormEvent, useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { useFrontClient } from "@/features/devices/devicesStore";
 import type { BrowserAppearance, ServerBrowserPrefs, ServerBrowserProfile } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
 import { ProfileFilePanel } from "./ProfileFilePanel";
@@ -205,8 +205,25 @@ export function ServerBrowserSettings() {
   const { t } = useTranslation(["browser", "common"]);
   const { view, act, error } = useServerBrowser();
   const [adding, setAdding] = useState(false);
-  // An older computer, or one not read yet, has nothing to set here.
-  if (!view) return null;
+  const client = useFrontClient();
+  if (!view) {
+    // Its hello says whether the computer has one: an older one shows nothing.
+    if (!client.serverBrowser) return null;
+    return (
+      <div className="q-lab">
+        <div className="q-field">
+          <div className="lab">
+            <div className="t">{t("server.settings.title")}</div>
+            <div className="s">{t("server.settings.hint")}</div>
+          </div>
+          <div className="ctl">
+            <Switch checked={false} disabled aria-label={t("server.settings.title")} />
+          </div>
+        </div>
+        <p className="q-field-note">{t("server.settings.note")}</p>
+      </div>
+    );
+  }
   const on = view.state !== "off";
   return (
     <div className="q-lab">

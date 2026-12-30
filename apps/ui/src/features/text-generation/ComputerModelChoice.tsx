@@ -1,8 +1,8 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ChipSelect } from "@/components/common/ChipSelect";
-import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
+import { SwapLabel } from "@/components/common/SwapLabel";
+import { HeldGroup, LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { useHarnessStoreOf } from "@/features/harnesses/harnessStore";
 import { type ScopedResource, useComputerSetting } from "@/features/settingsScope/resource";
 import type { ScopeComputer } from "@/features/settingsScope/scope";
@@ -149,6 +149,18 @@ function useComputerLists(computer: ScopeComputer): {
  * moment; Text generator is saved with its generator in one request, and
  * leaving it clears the generator and model on this computer.
  */
+/** What a new computer does, drawn until this one has answered. */
+const NEW_CHOICE: TextGenerationSettings = {
+  title: { mode: "coding_agent", harness: null, generator_id: null, model: null },
+  source_control: {
+    mode: "coding_agent",
+    harness: null,
+    generator_id: null,
+    model: null,
+    instructions: null,
+  },
+};
+
 export function ComputerModelChoice({
   computer,
   field,
@@ -164,38 +176,31 @@ export function ComputerModelChoice({
   const setting = useComputerSetting(textGenerationSettingsResource, computer);
   const lists = useComputerLists(computer);
   const [draft, setDraft] = useState<Draft>({});
-  const value = setting.value;
+  const value = setting.value ?? NEW_CHOICE;
 
-  if (!value) {
-    if (setting.error && !setting.loading) {
-      // Its read failed: the section stays, with why and a way to ask again.
-      return (
-        <div className="q-group">
-          <h2>{heading}</h2>
-          <p className="desc">{hint}</p>
-          <div className="q-empty">
-            <p className="m-0">{t("scope.unreadable", { computers: computer.name, count: 1 })}</p>
-            <p className="m-0 q-faint">{errorWords(setting.error).message}</p>
-            <button
-              type="button"
-              className="q-btn secondary"
-              style={{ marginTop: 12 }}
-              onClick={setting.reload}
-            >
-              {t("common:tryAgain")}
-            </button>
-          </div>
-        </div>
-      );
-    }
+  if (!setting.value && !setting.waiting) {
+    if (!setting.error) return null;
+    // Its read failed: the section stays, with why and a way to ask again.
     return (
-      <LoadingState label={t("sourceControl.readingSetting")} className="q-group">
-        <Skeleton width={96} height={12} className="mb-2.5" />
-        <Skeleton width="54%" height={10} className="mb-3" />
-        <SkeletonFields rows={2} />
-      </LoadingState>
+      <div className="q-group">
+        <h2>{heading}</h2>
+        <p className="desc">{hint}</p>
+        <div className="q-empty">
+          <p className="m-0">{t("scope.unreadable", { computers: computer.name, count: 1 })}</p>
+          <p className="m-0 q-faint">{errorWords(setting.error).message}</p>
+          <button
+            type="button"
+            className="q-btn secondary"
+            style={{ marginTop: 12 }}
+            onClick={setting.reload}
+          >
+            {t("common:tryAgain")}
+          </button>
+        </div>
+      </div>
     );
   }
+  const held = setting.value === null;
 
   const saved = value[field];
   const generators = lists.generators.state === "read" ? lists.generators.items : null;
@@ -323,13 +328,13 @@ export function ComputerModelChoice({
         disabled={!changes || blocked || setting.saving}
         onClick={save}
       >
-        {setting.saving ? t("common:saving") : t("common:save")}
+        <SwapLabel labels={[t("common:save"), t("common:saving")]} on={setting.saving} />
       </button>
     </>
   );
 
   return (
-    <div className="q-group">
+    <HeldGroup waiting={held} label={t("sourceControl.readingSetting")}>
       <h2>{heading}</h2>
       <p className="desc">{hint}</p>
       {setting.error && !setting.loading ? (
@@ -431,7 +436,7 @@ export function ComputerModelChoice({
           {actions}
         </div>
       )}
-    </div>
+    </HeldGroup>
   );
 }
 
@@ -512,7 +517,10 @@ function GeneratorPick({
                 if (pick.generator_id) void store.testTextGenerator(pick.generator_id, model);
               }}
             >
-              {testing ? t("textGeneration.testing") : t("textGeneration.test")}
+              <SwapLabel
+                labels={[t("textGeneration.test"), t("textGeneration.testing")]}
+                on={testing}
+              />
             </button>
           ) : null}
         </div>

@@ -2,13 +2,15 @@ import { ChevronDownIcon, ChevronUpIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Tip } from "@/components/ui/tooltip";
+import { useLatest } from "@/hooks/use-latest";
 import { useRootFlag } from "@/hooks/use-root-flag";
 import { formatNumber } from "@/lib/i18n";
+import { chordFromEvent, formatChord } from "@/lib/keybindings";
 import { fold } from "@/lib/palette";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { loadEarlierUntil, useApp } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
-import { findMatches, rangesIn, stepMatch } from "@/lib/threadFind";
+import { type FoldedItems, findMatches, matchId, rangesIn, stepMatch } from "@/lib/threadFind";
 import { closeThreadFind, revealToolForFind, setThreadFindQuery, useThreadFind } from "./store";
 
 /** The stream scrolls a row into view when it hears this (see ThreadStream). */
@@ -16,6 +18,9 @@ export const FIND_ROW_EVENT = "rein:find-row";
 
 const ALL = "rein-find";
 const CURRENT = "rein-find-current";
+
+/** The match on show, and the query it was found for. */
+type FindPlace = { query: string; index: number; id: string };
 
 type HighlightRegistry = {
   set: (name: string, value: unknown) => void;
@@ -36,6 +41,14 @@ function selectRange(range: Range): void {
   if (!selection) return;
   selection.removeAllRanges();
   selection.addRange(range);
+}
+
+/** Cmd/Ctrl+G steps forward, with Shift back, as in a browser's own find. */
+function stepOf(event: KeyboardEvent): 1 | -1 | null {
+  const chord = chordFromEvent(event);
+  if (!chord) return null;
+  const written = formatChord(chord);
+  return written === "mod+g" ? 1 : written === "mod+shift+g" ? -1 : null;
 }
 
 function clearHighlights(): void {
@@ -67,14 +80,32 @@ export function ThreadFindBar({
   useRootFlag("thread-find", open);
   const input = useRef<HTMLInputElement | null>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
-  const [index, setIndex] = useState(-1);
+  // Where the search stands; another query starts at its first match. The
+  // match is held by name: its number changes when older turns join above it,
+  // and it must not.
+  const [place, setPlace] = useState<FindPlace | null>(null);
+  /** Counts the person's own steps, so a step onto the same match shows it again. */
+  const [steps, setSteps] = useState(0);
   /** The current match is shown as the page selection (no highlight API). */
   const selectedMatch = useRef(false);
+  // One search's folded text, dropped when the bar closes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `open` starts a new search
+  const folded = useMemo<FoldedItems>(() => new WeakMap(), [open]);
   const matches = useMemo(
-    () => (open ? findMatches(turns, find.query) : []),
-    [open, turns, find.query],
+    () => (open ? findMatches(turns, find.query, folded) : []),
+    [open, turns, find.query, folded],
   );
+  const index = useMemo(() => {
+    if (place === null || place.query !== find.query) return matches.length > 0 ? 0 : -1;
+    const there = matches[place.index];
+    if (there && matchId(there) === place.id) return place.index;
+    const moved = matches.findIndex((match) => matchId(match) === place.id);
+    // It is gone (a rewind): the nearest one left.
+    return moved >= 0 ? moved : Math.min(place.index, matches.length - 1);
+  }, [matches, place, find.query]);
   const current = index >= 0 ? matches[index] : undefined;
+  const currentId = current ? matchId(current) : null;
+  const latest = useLatest({ matches, index, current });
   // A long thread opens at its newest turns (ADR-229). With no match among
   // them, Find reads older pages until one turns up or the thread's start
   // is reached, so text a message search found is never reported missing.
@@ -88,6 +119,11 @@ export function ThreadFindBar({
       !log.earlierFailed
     );
   });
+  /** Older pages may still have the query: nothing is said about it yet. */
+  const moreToRead = useApp((state) => {
+    const log = state.logs[threadId];
+    return log?.earlier !== undefined && !log.earlierFailed && !log.cached;
+  });
   const hasMatch = matches.length > 0;
   useEffect(() => {
     const query = find.query;
@@ -95,13 +131,13 @@ export function ThreadFindBar({
     let wanted = true;
     void loadEarlierUntil(
       threadId,
-      (loaded) => findMatches(loaded, query).length > 0,
+      (loaded) => findMatches(loaded, query, folded).length > 0,
       () => wanted,
     );
     return () => {
       wanted = false;
     };
-  }, [open, earlierReady, hasMatch, find.query, threadId]);
+  }, [open, earlierReady, hasMatch, find.query, threadId, folded]);
 
   // Each open (and Cmd+F again while open) focuses the field with its text selected.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `nonce` changes on every Cmd+F, which must select again
@@ -115,22 +151,39 @@ export function ThreadFindBar({
     input.current?.select();
   }, [open, find.nonce]);
 
-  // A new query starts at the first match.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: only the query resets the position
+  // Hold on to the match shown, however the thread grows or shrinks around it.
+  // With none (a query that finds nothing, the bar closed) the search is over:
+  // the next one starts at its first match, also for a query it had before.
   useEffect(() => {
-    setIndex(matches.length > 0 ? 0 : -1);
-  }, [find.query, open]);
+    setPlace(currentId === null ? null : { query: find.query, index, id: currentId });
+  }, [currentId, index, find.query]);
 
-  // The thread grew or shrank: keep the position in range.
+  // What is read out: where a search or a step of the person's own landed. The
+  // count beside it goes on by itself while a reply streams, unsaid (ADR-315).
+  const [said, setSaid] = useState("");
+  const searching = !hasMatch && moreToRead;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another query, a step and the end of a search are the triggers
   useEffect(() => {
-    if (index >= matches.length) setIndex(matches.length > 0 ? matches.length - 1 : -1);
-  }, [index, matches.length]);
+    if (searching) return;
+    const { matches, index } = latest.current;
+    setSaid(
+      !open || !find.query.trim()
+        ? ""
+        : matches.length === 0
+          ? t("find.none")
+          : t("find.said", {
+              current: formatNumber(index + 1),
+              total: formatNumber(matches.length),
+            }),
+    );
+  }, [open, find.query, steps, searching]);
 
   const stream = useCallback(() => root?.querySelector<HTMLElement>(".q-stream") ?? null, [root]);
 
   /** Marks every match on screen, and the current one, then brings it into view. */
   const paint = useCallback(
     (scrollToCurrent: boolean) => {
+      const { current } = latest.current;
       const container = stream();
       const api = highlights();
       const needle = fold(find.query.trim());
@@ -171,13 +224,17 @@ export function ThreadFindBar({
         container.scrollTop += target.top - box.top - box.height / 2;
       }
     },
-    [stream, find.query, current],
+    [stream, find.query],
   );
 
   // Move to the current match: reveal its tool call, have the stream render
-  // its row, then mark and centre it once the row is on screen.
+  // its row, then mark and centre it once the row is on screen. Only when it
+  // is another match, or the person asked: a running reply makes new matches
+  // many times a second, and the reader may have scrolled on (ADR-295).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `currentId` and `steps` are the triggers
   useEffect(() => {
     if (!open) return;
+    const { current } = latest.current;
     revealToolForFind(current?.toolCallId ?? null);
     if (!current) {
       paint(false);
@@ -194,7 +251,15 @@ export function ThreadFindBar({
       cancelAnimationFrame(first);
       cancelAnimationFrame(second);
     };
-  }, [open, current, threadId, paint]);
+  }, [open, currentId, steps, threadId, paint]);
+
+  // What the thread added since is marked too, and nothing moves for it.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `matches` is the trigger
+  useEffect(() => {
+    if (!open) return;
+    const frame = requestAnimationFrame(() => paint(false));
+    return () => cancelAnimationFrame(frame);
+  }, [open, matches, paint]);
 
   // Rows the virtualizer renders while the person scrolls get their marks too.
   useEffect(() => {
@@ -225,9 +290,37 @@ export function ThreadFindBar({
   };
   useBackLayer(open, close);
 
+  const step = (direction: 1 | -1) => {
+    const { matches, index } = latest.current;
+    const next = stepMatch(index, matches.length, direction);
+    const match = matches[next];
+    if (!match) return;
+    setPlace({ query: find.query, index: next, id: matchId(match) });
+    setSteps((count) => count + 1);
+  };
+  const stepRef = useLatest(step);
+
+  // Ahead of the chord's other uses, wherever focus is in the thread; a
+  // terminal keeps its own Ctrl+G.
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      const direction = stepOf(event);
+      if (direction === null) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest(".terminal-surface")) return;
+      if (target && target !== document.body && !root?.contains(target)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      stepRef.current(direction);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open, root]);
+
   if (!open) return null;
 
-  const step = (direction: 1 | -1) => setIndex((at) => stepMatch(at, matches.length, direction));
   const hasQuery = find.query.trim().length > 0;
 
   return (
@@ -260,7 +353,10 @@ export function ThreadFindBar({
           }
         }}
       />
-      <span className="q-find-count q-num" aria-live="polite">
+      <span className="sr-only" role="status" aria-live="polite">
+        {said}
+      </span>
+      <span className="q-find-count q-num">
         {hasQuery
           ? matches.length > 0
             ? t("find.count", {

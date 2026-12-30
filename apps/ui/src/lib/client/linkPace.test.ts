@@ -132,22 +132,25 @@ describe("pacing the engine on a relay path (ADR-293)", () => {
     expect(pace.gaveUp(18_501, 1)).toBe(false);
   });
 
-  it.each([true, false])("holds a 256 KiB upload at 128 kbit/s, browser queue visible = %s", (visible) => {
-    const link = new LinkQuality();
-    link.noteTrouble();
-    const pace = new RelayPace(link);
-    pace.activate(true, 0);
-    pace.sent(256 * 1024);
-    for (let at = 0; at <= 16_000; at += 250) {
-      const buffered = visible ? 256 * 1024 - 16 * at : 0;
-      pace.settle(at, { ...asked, deadline: 250, buffered });
-      expect(pace.now(at)).toBeLessThan(250);
-      expect(pace.gaveUp(at, undefined)).toBe(false);
-    }
-    pace.heard(16_500, 90);
-    pace.settle(16_500, { ...asked, deadline: pace.now(16_500) + 1_333 });
-    expect(pace.now(17_500)).toBeGreaterThan(250);
-  });
+  it.each([true, false])(
+    "holds a 256 KiB upload at 128 kbit/s, browser queue visible = %s",
+    (visible) => {
+      const link = new LinkQuality();
+      link.noteTrouble();
+      const pace = new RelayPace(link);
+      pace.activate(true, 0);
+      pace.sent(256 * 1024);
+      for (let at = 0; at <= 16_000; at += 250) {
+        const buffered = visible ? 256 * 1024 - 16 * at : 0;
+        pace.settle(at, { ...asked, deadline: 250, buffered });
+        expect(pace.now(at)).toBeLessThan(250);
+        expect(pace.gaveUp(at, undefined)).toBe(false);
+      }
+      pace.heard(16_500, 90);
+      pace.settle(16_500, { ...asked, deadline: pace.now(16_500) + 1_333 });
+      expect(pace.now(17_500)).toBeGreaterThan(250);
+    },
+  );
 
   it("protects the first attachment on a low-latency but narrow uplink", () => {
     const pace = new RelayPace(new LinkQuality());

@@ -7,6 +7,7 @@
  * path-aware fuzzy matching, quoting, range replacement) can be tested without
  * a DOM. The composer owns the textarea and the menu owns its own state.
  */
+import { fold } from "@/lib/palette";
 
 export type ComposerTrigger =
   | { kind: "file"; query: string; start: number; end: number }
@@ -98,13 +99,60 @@ function quotedTrigger(value: string, caret: number): ComposerTrigger | null | "
 }
 
 /**
+ * Whether `index` sits in Markdown code: an open or closed `inline span` of its
+ * line, or a fenced block. A backtick inside a word, or with a space after it,
+ * opens nothing, so a stray one does not turn the menus off.
+ */
+function isInCode(value: string, index: number): boolean {
+  const lineStart = index === 0 ? 0 : value.lastIndexOf("\n", index - 1) + 1;
+  let open = 0;
+  for (const run of value.slice(lineStart, index).matchAll(/`+/g)) {
+    const at = lineStart + run.index;
+    const length = run[0].length;
+    if (open > 0) {
+      if (length === open) open = 0;
+      continue;
+    }
+    const inWord = at > lineStart && IDENTIFIER.test(value[at - 1] ?? "");
+    if (!inWord && !isEscaped(value, at) && !isWhitespace(value[at + length])) open = length;
+  }
+  return open > 0 || isInFence(value, lineStart);
+}
+
+/** Whether the line that starts at `lineStart` is inside a fenced code block. */
+function isInFence(value: string, lineStart: number): boolean {
+  const before = value.slice(0, lineStart);
+  if (!before.includes("```") && !before.includes("~~~")) return false;
+  let fence: string | null = null;
+  for (const line of before.split("\n")) {
+    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    const [, marks = "", rest = ""] = match ?? [];
+    if (!match) continue;
+    if (fence === null) {
+      if (marks[0] === "~" || !rest.includes("`")) fence = marks;
+    } else if (marks[0] === fence[0] && marks.length >= fence.length && rest.trim() === "") {
+      fence = null;
+    }
+  }
+  return fence !== null;
+}
+
+/**
+ * A reference to a file's line, finished: `src/app.ts:42`, with whatever ends
+ * the sentence after it. No file is found by it, so it is only text.
+ */
+const FINISHED_REFERENCE = /[./\\][\p{L}_][^\s:./\\]*:\d+(?:[:-]\d+)*[)\]}"'.,;!?]*$/u;
+
+/**
  * The trigger the caret is inside, or `null`.
  *
  * `@` opens after any non-identifier character — start of input, whitespace,
  * `(`, `[`, `"`, `,`, and so on — but not inside a word, so `me@example.com`
  * is left alone. The query runs from the `@` to the caret, so path text may
  * contain `-` and `/`. `/` only opens as the first character of the composer;
- * a slash later in the prompt is path text, not a command.
+ * a slash later in the prompt is path text, not a command, and so is a first
+ * word with a second slash in it (`/tmp/build.sh`). In Markdown code nothing
+ * opens.
  */
 export function detectComposerTrigger(value: string, caretInput: number): ComposerTrigger | null {
   const caret = Math.max(0, Math.min(caretInput, value.length));
@@ -113,7 +161,7 @@ export function detectComposerTrigger(value: string, caretInput: number): Compos
   // reading the text inside the quotes, and a finished mention fires nothing.
   const quoted = quotedTrigger(value, caret);
   if (quoted === "complete") return null;
-  if (quoted) return quoted;
+  if (quoted) return isInCode(value, quoted.start) ? null : quoted;
 
   const end = tokenEnd(value, caret);
 
@@ -122,7 +170,9 @@ export function detectComposerTrigger(value: string, caretInput: number): Compos
   let at = caret - 1;
   while (at >= 0 && !isWhitespace(value[at]) && value[at] !== "@") at -= 1;
   if (at >= 0 && value[at] === "@" && isWordBoundary(value, at)) {
-    return { kind: "file", query: value.slice(at + 1, caret), start: at, end };
+    const query = value.slice(at + 1, caret);
+    if (FINISHED_REFERENCE.test(query) || isInCode(value, at)) return null;
+    return { kind: "file", query, start: at, end };
   }
 
   // `#` opens the pull request picker at the start of a word that follows
@@ -135,6 +185,7 @@ export function detectComposerTrigger(value: string, caretInput: number): Compos
     value[hash] === "#" &&
     (hash === 0 || isWhitespace(value[hash - 1]) || value[hash - 1] === "(")
   ) {
+    if (isInCode(value, hash)) return null;
     return { kind: "pr", query: value.slice(hash + 1, caret), start: hash, end };
   }
 
@@ -142,12 +193,39 @@ export function detectComposerTrigger(value: string, caretInput: number): Compos
     // Only the first token is a command: once whitespace ends it, the slash
     // text is part of the prompt.
     const firstTokenEnd = tokenEnd(value, 0);
-    if (caret <= firstTokenEnd) {
+    if (caret <= firstTokenEnd && !/[\\/]/.test(value.slice(1, firstTokenEnd))) {
       return { kind: "command", query: value.slice(1, caret), start: 0, end: firstTokenEnd };
     }
   }
 
   return null;
+}
+
+/**
+ * The `@` mention `open` still being typed past a space, or `null`: the menu is
+ * open, the caret is at the end of what was typed, and `goesOn` knows a name
+ * with these words in it (`@docs/Release No` for `docs/Release Notes.md`). Any
+ * other text after the space is the prompt's own.
+ */
+export function continueMention(
+  value: string,
+  caretInput: number,
+  open: ComposerTrigger | null,
+  goesOn: (query: string) => boolean,
+): ComposerTrigger | null {
+  if (open?.kind !== "file" || value[open.start] !== "@" || value[open.start + 1] === '"') {
+    return null;
+  }
+  const caret = Math.max(0, Math.min(caretInput, value.length));
+  if (caret < value.length && !isWhitespace(value[caret])) return null;
+  const query = value.slice(open.start + 1, caret);
+  if (!/^\S+[^\S\n]/.test(query) || query.includes("\n") || !goesOn(query)) return null;
+  return { kind: "file", query, start: open.start, end: caret };
+}
+
+/** What a mention's query looks for: `./docs` is `docs`, as the paths are written. */
+export function mentionQuery(query: string): string {
+  return query.replace(/^(?:\.\/)+/, "");
 }
 
 /**
@@ -325,11 +403,16 @@ export function phoneSheetGeometry({
  * Exact substrings score highest, then characters that start a path segment,
  * then runs of adjacent characters. `src/comp` therefore finds
  * `apps/ui/src/components/...` even though the query skips `apps/ui/`.
+ *
+ * Both sides are folded (`palette.ts`): `デ` matches however its marks are
+ * stored, and `resume` finds `résumé`.
  */
 export function fuzzyScore(query: string, value: string): number | null {
-  const needle = query.trim().toLowerCase();
+  return scoreFolded(fold(query.trim()), fold(value));
+}
+
+function scoreFolded(needle: string, haystack: string): number | null {
   if (needle.length === 0) return 0;
-  const haystack = value.toLowerCase();
   if (needle.length > haystack.length) return null;
 
   const exact = haystack.indexOf(needle);
@@ -374,21 +457,39 @@ function isBoundary(char: string | undefined): boolean {
   return char === "/" || char === "\\" || char === "." || char === "-" || char === "_";
 }
 
+/** The folded spelling of each path of a list, made once per list. */
+const foldedLists = new WeakMap<readonly string[], string[]>();
+
+function foldedPaths(paths: readonly string[]): string[] {
+  const known = foldedLists.get(paths);
+  if (known?.length === paths.length) return known;
+  const folded = paths.map(fold);
+  foldedLists.set(paths, folded);
+  return folded;
+}
+
 /**
  * Rank workspace paths for a query and cap the list. `text` is what of a path
- * the query is matched with, when not the path as it is.
+ * the query is matched with, when not the path as it is. Of two paths that
+ * match alike, the one spelled as typed, accents and all, is first.
  */
 export function rankFilePaths(
   paths: readonly string[],
   query: string,
   limit = 50,
-  text: (path: string) => string = (path) => path,
+  text?: (path: string) => string,
 ): string[] {
+  const needle = fold(query.trim());
+  const typed = query.trim().normalize("NFC").toLowerCase();
+  const accented = typed !== needle;
+  const folded = text ? paths.map((path) => fold(text(path))) : foldedPaths(paths);
   const scored: Array<{ path: string; score: number }> = [];
-  for (const path of paths) {
-    const score = fuzzyScore(query, text(path));
-    if (score !== null) scored.push({ path, score });
-  }
+  paths.forEach((path, index) => {
+    const score = scoreFolded(needle, folded[index] ?? "");
+    if (score === null) return;
+    const spelled = accented && path.normalize("NFC").toLowerCase().includes(typed);
+    scored.push({ path, score: spelled ? score + 10 : score });
+  });
   scored.sort(
     (left, right) =>
       right.score - left.score ||
@@ -520,12 +621,12 @@ export function rankEntities<T extends EntitySearchItem>(
   query: string,
   limit: number,
 ): T[] {
-  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const terms = fold(query).split(/\s+/).filter(Boolean);
   if (terms.length === 0) return items.slice(0, limit);
   const scored: Array<{ item: T; score: number; index: number }> = [];
   items.forEach((item, index) => {
-    const label = item.label.toLowerCase();
-    const haystack = `${label} ${(item.keywords ?? "").toLowerCase()}`;
+    const label = fold(item.label);
+    const haystack = `${label} ${fold(item.keywords ?? "")}`;
     if (!terms.every((term) => haystack.includes(term))) return;
     // Label matches first, then earlier and word-start matches.
     let score = 0;

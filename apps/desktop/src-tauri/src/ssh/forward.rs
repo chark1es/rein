@@ -1338,7 +1338,7 @@ mod tests {
                 start + Duration::from_secs(readings[index])
             },
             |_| next.get() >= readings.len(),
-            || woke += registry.wake(),
+            |_| woke += registry.wake(),
         );
         assert_eq!(woke, 1, "one forward woken, once");
         let seen = states_until(&states, Duration::from_secs(5), |states| {

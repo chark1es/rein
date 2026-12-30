@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { ToolCall } from "@/gen";
 import type { StreamTurn } from "@/lib/store/projection";
-import { countOccurrences, findMatches, stepMatch, toolFindKey } from "./threadFind";
+import {
+  countOccurrences,
+  type FoldedItems,
+  findMatches,
+  stepMatch,
+  toolFindKey,
+} from "./threadFind";
 
 function message(id: string, role: "user" | "assistant", text: string): StreamTurn {
   return {
@@ -70,6 +76,31 @@ describe("findMatches", () => {
 
   it("has nothing for a blank query", () => {
     expect(findMatches([message("t0", "user", "text")], "   ")).toEqual([]);
+  });
+
+  it("folds an item again only when it changed", () => {
+    const folded: FoldedItems = new WeakMap();
+    let reads = 0;
+    const counted = (id: string, text: string): StreamTurn => {
+      const turn = message(id, "assistant", text);
+      const item = turn.items[0] as StreamTurn["items"][number];
+      Object.defineProperty(item, "text", {
+        get: () => {
+          reads += 1;
+          return text;
+        },
+      });
+      return turn;
+    };
+    const earlier = Array.from({ length: 50 }, (_, index) => counted(`t${index}`, "needle"));
+    expect(findMatches([...earlier, counted("live", "a needle")], "needle", folded)).toHaveLength(
+      51,
+    );
+    reads = 0;
+    // The running reply grew: the fold replaced its item, and no other.
+    const grown = [...earlier, counted("live", "a needle, a needle")];
+    expect(findMatches(grown, "needle", folded)).toHaveLength(52);
+    expect(reads).toBe(1);
   });
 
   it("ignores case and accents on Latin letters", () => {

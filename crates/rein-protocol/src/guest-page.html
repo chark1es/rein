@@ -561,6 +561,8 @@
         const completed = new Set();
         let turn = null;
         let files = [];
+        /** Counts what is typed, so a send clears only the words it carried. */
+        let edits = 0;
         let busy = false;
 
         function el(tag, className, text) {
@@ -970,7 +972,27 @@
             els.composer.dataset.sending === "true";
         }
 
-        async function addFiles(list) {
+        /** Reads a file for its place in the message; answers whether that worked. */
+        function readFile(entry, file) {
+          return new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+              entry.data = String(reader.result || "");
+              resolve(true);
+            };
+            reader.onerror = () => {
+              files = files.filter((other) => other !== entry);
+              els.note.textContent = `${entry.name} could not be read.`;
+              renderFiles();
+              resolve(false);
+            };
+            reader.readAsDataURL(file);
+          });
+        }
+
+        // A file has its place at once: a message sent while it is still being
+        // read waits for it, instead of leaving it to the next one.
+        function addFiles(list) {
           for (const file of Array.from(list || [])) {
             if (files.length >= MAX_FILES) {
               els.note.textContent = `A message holds at most ${MAX_FILES} files.`;
@@ -985,32 +1007,31 @@
               els.note.textContent = "A message holds at most 10 MB of files.";
               break;
             }
-            const data = await new Promise((resolve, reject) => {
-              const reader = new FileReader();
-              reader.onload = () => resolve(String(reader.result || ""));
-              reader.onerror = () => reject(reader.error);
-              reader.readAsDataURL(file);
-            });
-            files.push({
+            const entry = {
               name: file.name,
               mime: file.type || "application/octet-stream",
               size: file.size,
-              data,
-            });
+              data: "",
+            };
+            entry.read = readFile(entry, file);
+            files.push(entry);
           }
           renderFiles();
         }
 
-        els.fileInput.addEventListener("change", async (event) => {
-          await addFiles(event.target.files);
+        els.fileInput.addEventListener("change", (event) => {
+          addFiles(event.target.files);
           event.target.value = "";
         });
-        els.message.addEventListener("input", renderFiles);
+        els.message.addEventListener("input", () => {
+          edits += 1;
+          renderFiles();
+        });
         els.message.addEventListener("paste", (event) => {
           const items = event.clipboardData && event.clipboardData.files;
           if (items && items.length) {
             event.preventDefault();
-            void addFiles(items);
+            addFiles(items);
           }
         });
         els.composer.addEventListener("dragover", (event) => {
@@ -1018,12 +1039,16 @@
         });
         els.composer.addEventListener("drop", (event) => {
           event.preventDefault();
-          if (event.dataTransfer) void addFiles(event.dataTransfer.files);
+          if (event.dataTransfer) addFiles(event.dataTransfer.files);
         });
         els.message.addEventListener("keydown", (event) => {
-          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-            els.composer.requestSubmit();
-          }
+          // Only the chord itself: with Shift or Alt it is another one, and an
+          // input method's Enter picks a word.
+          if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
+          if (event.shiftKey || event.altKey || event.isComposing || event.keyCode === 229) return;
+          event.preventDefault();
+          // A held key sends one message, not the next one too.
+          if (!event.repeat) els.composer.requestSubmit();
         });
 
         els.composer.addEventListener("submit", async (event) => {
@@ -1031,13 +1056,29 @@
           if (state !== "active" || els.composer.dataset.sending === "true") return;
           const text = els.message.value.trim();
           if (!text && files.length === 0) return;
+          // What this press sends. The box stays open while it is on its way:
+          // only these words and files leave it when they arrive.
+          let sent = [...files];
+          const sentEdits = edits;
           els.composer.dataset.sending = "true";
           els.send.disabled = true;
           els.note.textContent = "Sending to the owner…";
           try {
+            // Only a file still being read is waited for: words go at once.
+            if (sent.some((entry) => !entry.data)) {
+              const read = await Promise.all(sent.map((entry) => entry.read));
+              // Not without a file that was meant to go: the message stays.
+              if (read.includes(false)) throw new Error(els.note.textContent);
+            }
+            // One removed while the others were read stays out.
+            sent = sent.filter((entry) => files.includes(entry));
+            if (!text && sent.length === 0) {
+              els.note.textContent = "";
+              return;
+            }
             const body = {
               text,
-              attachments: files.map((entry) => ({
+              attachments: sent.map((entry) => ({
                 name: entry.name,
                 mime: entry.mime,
                 data: entry.data.includes(",") ? entry.data.slice(entry.data.indexOf(",") + 1) : entry.data,
@@ -1050,8 +1091,8 @@
               body: JSON.stringify(body),
             });
             if (!response.ok) throw new Error(await response.text());
-            els.message.value = "";
-            files = [];
+            if (edits === sentEdits) els.message.value = "";
+            files = files.filter((entry) => !sent.includes(entry));
             renderFiles();
             els.note.textContent = "Waiting for the owner to send it.";
           } catch (error) {

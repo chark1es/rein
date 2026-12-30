@@ -59,7 +59,7 @@ vi.mock("@/features/harnesses/harnessStore", () => {
 import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
 import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage";
 import { resetTextGenerationForTests } from "@/features/text-generation/textGenerationStore";
-import { expectSkeletonLoad } from "@/test/loading";
+import { expectHeldGroup } from "@/test/loading";
 import { SourceControlSettings, sourceControlSummary } from "./SourceControlSettings";
 
 await ensureNamespaces(["issues", "pullRequests", "settings"]);
@@ -114,11 +114,15 @@ describe("the Source control settings page", () => {
 });
 
 describe("the Source control page while its setting is read", () => {
-  it("draws the Messages group as placeholders, with no words", async () => {
+  it("draws the Messages group in its own words, its choice neither said nor changeable", async () => {
     resetTextGenerationForTests({ settingsLoading: true, loaded: true, generators: [] });
     render(<SourceControlSettings />);
-    await expectSkeletonLoad("Reading the setting…");
-    // The group's fields in their `.q-field` shape.
-    expect(document.querySelectorAll('[aria-busy="true"] .q-field').length).toBe(2);
+    const group = screen.getByText("Commit & PR messages").closest(".q-group") as HTMLElement;
+    // Its rows are the real ones, so nothing moves when the setting is in.
+    expect(group.textContent).toContain("Who writes messages");
+    expect(group.querySelector(".q-savebar")).not.toBeNull();
+    // The mode drawn is a stand-in: nobody is told it is the one in use.
+    expect(screen.queryByRole("radio", { name: "Coding agent" })).toBeNull();
+    await expectHeldGroup("Reading the setting…", group);
   });
 });

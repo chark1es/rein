@@ -1,4 +1,4 @@
-import { isDirty } from "./tabs";
+import { type IdeTab, isDirty } from "./tabs";
 import type { IdeState } from "./useIdeSession";
 
 /**
@@ -44,7 +44,14 @@ export function slimIdeState(state: IdeState): IdeState {
     treeLoading: true,
     conflict: state.conflict,
     external: {},
-    search: { ...state.search, running: false, results: [], truncated: false, searchId: null },
+    search: {
+      ...state.search,
+      running: false,
+      results: [],
+      stale: false,
+      truncated: false,
+      searchId: null,
+    },
     diff: null,
     diffFiles: null,
     diffCommits: null,
@@ -113,6 +120,19 @@ export class IdeWorkspaceCache {
       this.slim.delete(old);
       excess -= 1;
     }
+  }
+
+  /** Forgets a workspace, its unsaved edits too: the computer it is on is gone. */
+  drop(key: string): void {
+    this.entries.delete(key);
+    this.slim.delete(key);
+  }
+
+  /** The unsaved tabs of every workspace that has any. */
+  unsaved(): Array<{ key: string; tabs: IdeTab[] }> {
+    return [...this.entries]
+      .map(([key, { tabs }]) => ({ key, tabs: tabs.tabs.filter(isDirty) }))
+      .filter(({ tabs }) => tabs.length > 0);
   }
 
   /** Whether any workspace holds an edit not yet saved. */

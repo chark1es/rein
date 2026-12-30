@@ -6,6 +6,7 @@ import { PresenceDot } from "@/components/common/PresenceDot";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { Tip } from "@/components/ui/tooltip";
 import { useNow } from "@/hooks/use-now";
 import { harnessLabel, hostPlatformLabel, machineSeed } from "@/lib/entities";
 import { hostEnabled } from "@/lib/host-switch";
@@ -29,10 +30,12 @@ export function HostsPane() {
     <main className="flex h-full min-h-0 flex-1 flex-col bg-bg">
       <header className="flex h-12 shrink-0 items-center justify-between border-b border-line px-4">
         <h1 className="text-headline">{t("sidebar:hosts.title")}</h1>
-        <Button variant="secondary" size="sm" disabled title={t("hostsPane.pairingLater")}>
-          <SmartphoneIcon aria-hidden />
-          {t("hostsPane.pairDevice")}
-        </Button>
+        <Tip lazy label={t("hostsPane.pairingLater")}>
+          <Button variant="secondary" size="sm" aria-disabled>
+            <SmartphoneIcon aria-hidden />
+            {t("hostsPane.pairDevice")}
+          </Button>
+        </Tip>
       </header>
 
       <div className="min-h-0 flex-1 overflow-y-auto">

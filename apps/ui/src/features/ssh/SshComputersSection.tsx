@@ -1,6 +1,9 @@
+import "@/styles/ssh.css";
+
 import { PlusIcon, TerminalSquareIcon } from "lucide-react";
 import { type FormEvent, useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { TwoStepNote, useTwoStep } from "@/components/common/twoStep";
 import type { SshComputer, SshFailureKind, SshForwardState } from "@/lib/platform/sshShell";
 import { isSshFailure, sshShell } from "@/lib/platform/sshShell";
@@ -293,13 +296,19 @@ function Row({ computer }: { computer: SshComputer }) {
             askRemove.onClick(event);
           }}
         >
-          {confirming ? t("settings.removeConfirm", { name }) : t("settings.remove")}
+          <SwapLabel
+            labels={[t("settings.remove"), t("settings.removeConfirm", { name })]}
+            on={confirming}
+          />
         </button>
         {confirming ? null : (
           <>
             {typeof forward === "object" ? (
               <button type="button" className="q-btn secondary sm" onClick={() => void reconnect()}>
-                {needsSignIn ? t("settings.tryKey") : t("settings.reconnect")}
+                <SwapLabel
+                  labels={[t("settings.reconnect"), t("settings.tryKey")]}
+                  on={needsSignIn}
+                />
               </button>
             ) : null}
             {needsSignIn && !signingIn && !refused ? (

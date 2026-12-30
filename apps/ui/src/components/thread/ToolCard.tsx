@@ -1,3 +1,5 @@
+import "@/styles/toolRows.css";
+
 import {
   BotIcon,
   BrainIcon,
@@ -32,9 +34,11 @@ import { useTranslation } from "react-i18next";
 import { Tip } from "@/components/ui/tooltip";
 
 import { MemorySavedRow, memorySave } from "@/features/memory/MemorySavedRow";
+import { closeRevealedRow, useRevealed } from "@/features/threadFind/store";
 import type { ToolCall } from "@/gen";
 import { type AnsiRun, ansiOutput } from "@/lib/ansiOutput";
 import { setBounded } from "@/lib/boundedMap";
+import { copyText as putOnClipboard } from "@/lib/clipboard";
 import { toolStatsLabel } from "@/lib/format";
 import { formatDuration } from "@/lib/i18n";
 import { toolFindKey } from "@/lib/threadFind";
@@ -83,21 +87,34 @@ export function resetOpenRows() {
 
 const callKey = (scope: string, call: ToolCall) => `${scope}|call|${call.tool_call_id}`;
 
-/** A row's open state: what the person last chose, else `fallback`. */
-function useOpenRow(key: string, fallback: () => boolean = () => false) {
+/**
+ * A row's open state: what the person last chose, else `fallback`. Find in
+ * thread also opens a row while its match is there (`hasMatch`). That is not
+ * the person's choice, so it is not remembered, and closing the row closes it
+ * under the match too (ADR-315).
+ */
+export function useOpenRow(
+  key: string,
+  { fallback, hasMatch = false }: { fallback?: () => boolean; hasMatch?: boolean } = {},
+) {
   const [, rerender] = useReducer((count: number) => count + 1, 0);
   let open = openRows.get(key);
   if (open === undefined) {
-    open = fallback();
+    open = fallback?.() ?? false;
     // A row opened by its fallback stays open until the person closes it,
     // even when what made the fallback true changes later.
     if (open) rememberRow(key, true);
   }
+  const chosen = open;
+  const revealed = useRevealed(key, hasMatch);
+  const shown = chosen || revealed;
   const toggle = () => {
-    rememberRow(key, !open);
+    if (revealed) closeRevealedRow(key);
+    // One that only find had opened was closed all along.
+    if (chosen || !shown) rememberRow(key, !shown);
     rerender();
   };
-  return [open, toggle] as const;
+  return [shown, toggle] as const;
 }
 
 function isFailed(toolCall: ToolCall): boolean {
@@ -108,6 +125,22 @@ function elapsedOf(toolCall: ToolCall): number | null {
   return toolCall.completed_at
     ? Date.parse(toolCall.completed_at) - Date.parse(toolCall.started_at)
     : null;
+}
+
+/**
+ * The highlight that crosses a running row's words: a copy of them, drawn by
+ * the stylesheet from `data-text`, behind a window that moves (quiet.css).
+ */
+function Shine({ words }: { words: Array<{ className: string; text: string }> }) {
+  return (
+    <span className="q-tool-shine" aria-hidden>
+      <span className="q-tool-shine-words">
+        {words.map((word) => (
+          <span key={word.className} className={word.className} data-text={word.text} />
+        ))}
+      </span>
+    </span>
+  );
 }
 
 /** What the tool does, as a small line icon. It never moves. */
@@ -226,7 +259,8 @@ function ToolDetail({
       : "");
   const copy = () => {
     if (!copyText) return;
-    void navigator.clipboard?.writeText(copyText).then(() => {
+    void putOnClipboard(copyText).then((done) => {
+      if (!done) return;
       setCopied(true);
       if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
       copyTimer.current = window.setTimeout(() => setCopied(false), 2000);
@@ -314,16 +348,16 @@ export const ToolCard = memo(function ToolCard({
   toolCall: ToolCall;
   /** The thread and turn the call belongs to, so its open state is its own. */
   scope?: string;
-  /** Find in thread has its current match here: shown open while it does. */
+  /** Find in thread has its current match here: opened for it. */
   reveal?: boolean;
 }) {
-  const [remembered, toggle] = useOpenRow(callKey(scope, toolCall));
+  const [open, toggle] = useOpenRow(callKey(scope, toolCall), { hasMatch: reveal });
   const save = memorySave(toolCall);
-  const open = remembered || reveal;
   const rowId = useId();
   const detailId = useId();
   const failed = isFailed(toolCall);
   const summary = toolSummary(toolCall);
+  const label = toolLabel(toolCall.name);
   // An agent's save to memory reads as what it did, with Undo (ADR-240).
   if (save) return <MemorySavedRow save={save} />;
   return (
@@ -342,8 +376,16 @@ export const ToolCard = memo(function ToolCard({
           <KindIcon name={toolCall.name} />
         </span>
         <span className="lbl">
-          <span className="verb">{toolLabel(toolCall.name)}</span>
+          <span className="verb">{label}</span>
           {summary ? <span className="tgt">{summary}</span> : null}
+          {toolCall.status === "running" ? (
+            <Shine
+              words={[
+                { className: "verb", text: label },
+                ...(summary ? [{ className: "tgt", text: summary }] : []),
+              ]}
+            />
+          ) : null}
         </span>
         <ToolMeta toolCall={toolCall} />
         <ChevronRightIcon className="q-icon s14 chev" strokeWidth={1.5} aria-hidden />
@@ -383,7 +425,7 @@ type ToolGroupProps = {
   calls: ToolCall[];
   /** The thread and turn the calls belong to, so their open state is their own. */
   scope?: string;
-  /** The call find in thread is showing; its fold opens while it does. */
+  /** The call find in thread is showing; its fold opens for it. */
   reveal?: string | null;
 };
 
@@ -416,18 +458,18 @@ export const ToolGroup = memo(function ToolGroup({
   calls: ToolCall[];
   /** The thread and turn the calls belong to, so their open state is their own. */
   scope?: string;
-  /** The call find in thread is showing; its fold opens while it does. */
+  /** The call find in thread is showing; its fold opens for it. */
   reveal?: string | null;
 }) {
   const { t } = useTranslation("thread");
   // A lone call the person opened stays open when the next call arrives and
   // folds it: the fold starts open until the person closes it.
-  const [folded, toggle] = useOpenRow(
-    `${scope}|group|${calls[0]?.tool_call_id ?? ""}`,
-    () => calls.length > 1 && calls.some((call) => openRows.get(callKey(scope, call)) === true),
-  );
+  const [expanded, toggle] = useOpenRow(`${scope}|group|${calls[0]?.tool_call_id ?? ""}`, {
+    fallback: () =>
+      calls.length > 1 && calls.some((call) => openRows.get(callKey(scope, call)) === true),
+    hasMatch: calls.some((call) => call.tool_call_id === reveal),
+  });
   const listId = useId();
-  const expanded = folded || calls.some((call) => call.tool_call_id === reveal);
 
   const only = calls.length === 1 ? calls[0] : undefined;
   if (only) {
@@ -443,6 +485,8 @@ export const ToolGroup = memo(function ToolGroup({
     if (calls[index]?.status === "running") running = calls[index];
   }
   const failed = calls.filter(isFailed).length;
+  const count = t("tool.calls", { count: calls.length });
+  const kinds = breakdown(calls);
   return (
     <div className="q-tools">
       <button
@@ -457,8 +501,16 @@ export const ToolGroup = memo(function ToolGroup({
           <KindIcon name={running?.name ?? mostUsed(calls)} />
         </span>
         <span className="lbl">
-          <span className="cnt">{t("tool.calls", { count: calls.length })}</span>
-          <span className="tgt kinds">{breakdown(calls)}</span>
+          <span className="cnt">{count}</span>
+          <span className="tgt kinds">{kinds}</span>
+          {running ? (
+            <Shine
+              words={[
+                { className: "cnt", text: count },
+                { className: "tgt kinds", text: kinds },
+              ]}
+            />
+          ) : null}
         </span>
         <span className="m">
           {running

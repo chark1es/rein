@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/features/servers/serversStore", () => ({
@@ -123,5 +123,26 @@ describe("the Browser tab's find on page (ADR-271)", () => {
     expect(state.chords["mod+l"]).toBe(true);
     await press("mod+f");
     expect(bar()).toBeNull();
+  });
+});
+
+describe("the address bar and an input method", () => {
+  it("keeps the words on its Escape, and does not navigate with its Enter", async () => {
+    shell();
+    await show();
+    const address = screen.getByRole<HTMLInputElement>("textbox", { name: "Address" });
+    act(() => address.focus());
+    fireEvent.change(address, { target: { value: "にほん" } });
+    fireEvent.keyDown(address, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(address, { key: "Escape", keyCode: 229 });
+    expect(address.value).toBe("にほん");
+    expect(document.activeElement).toBe(address);
+    // The browser sends the form for an Enter nobody took.
+    expect(fireEvent.keyDown(address, { key: "Enter", isComposing: true })).toBe(false);
+    expect(fireEvent.keyDown(address, { key: "Enter", keyCode: 229 })).toBe(false);
+    expect(fireEvent.keyDown(address, { key: "Enter", keyCode: 13 })).toBe(true);
+    // Its own Escape still brings the page's address back.
+    fireEvent.keyDown(address, { key: "Escape", keyCode: 27 });
+    expect(address.value).toBe("https://example.com/");
   });
 });

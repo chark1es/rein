@@ -51,6 +51,7 @@ import { useRootFlag } from "@/hooks/use-root-flag";
 import { onLocalLink, takeLocalLink } from "@/lib/browserLinks";
 import { harnessLabel } from "@/lib/entities";
 import { chordKeys } from "@/lib/keybindings";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { setPanelTab, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { hostLabel, loopbackPort } from "./address";
@@ -178,6 +179,8 @@ function useStage(threadId: string, box: HTMLElement | null, enabled: boolean): 
       });
     };
     measure();
+    // A plain observer: the native page is placed by the shell, a message later in
+    // any case, and the overlays below are waited for with the same frame.
     const resize = new ResizeObserver(measure);
     resize.observe(box);
     // A notice card showing, growing or going away resizes its float; the
@@ -478,6 +481,11 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
   };
 
   const onAddressKey = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (isImeKey(event)) {
+      // The Enter that confirms a word would send the form in WebKit.
+      if (event.key === "Enter") event.preventDefault();
+      return;
+    }
     if (event.key === "Escape") {
       setEditing(false);
       setAddressError(null);
@@ -558,28 +566,29 @@ export function BrowserPane({ thread }: { thread: ThreadSummary }) {
             const selected = !blank && item.id === tab?.id;
             return (
               <div key={item.id} className={cn("q-bw-tab", selected && "on")}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  className="q-bw-tab-b"
-                  title={item.url}
-                  onClick={() => {
-                    setBlank(false);
-                    setEditing(false);
-                    setAddressError(null);
-                    selectTab(item.id);
-                  }}
-                >
-                  {item.owner === "agent" ? (
-                    <BotIcon
-                      className="q-icon s12 q-faint"
-                      strokeWidth={1.5}
-                      aria-label={t("browser:agentTab")}
-                    />
-                  ) : null}
-                  <span className="q-bw-tab-t">{tabLabel(item)}</span>
-                </button>
+                <Tip lazy side="top" label={item.url}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    className="q-bw-tab-b"
+                    onClick={() => {
+                      setBlank(false);
+                      setEditing(false);
+                      setAddressError(null);
+                      selectTab(item.id);
+                    }}
+                  >
+                    {item.owner === "agent" ? (
+                      <BotIcon
+                        className="q-icon s12 q-faint"
+                        strokeWidth={1.5}
+                        aria-label={t("browser:agentTab")}
+                      />
+                    ) : null}
+                    <span className="q-bw-tab-t">{tabLabel(item)}</span>
+                  </button>
+                </Tip>
                 <button
                   type="button"
                   className="q-bw-tab-x"

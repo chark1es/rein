@@ -1,0 +1,150 @@
+/* Phone: Arrange threads (T3's arrangement sheet). Section headers divide
+   the list; each card has a 44 px drag handle; the card under the finger
+   floats over the list and says what the drop does. */
+.q-arrange-hint {
+  margin: 0;
+  padding: 0 16px 12px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--fg-2);
+}
+.q-arrange {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-bottom: 16px;
+}
+.q-arrange.dragging {
+  user-select: none;
+}
+.q-arrange.dragging [data-arrange-row] {
+  transition: transform var(--duration-popup) var(--ease-enter);
+}
+.q-arrange-h {
+  display: flex;
+  align-items: flex-end;
+  min-height: 40px;
+  padding: 0 16px 6px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-2);
+}
+.q-arrange-h.target {
+  color: var(--accent-tx);
+  border-bottom-color: color-mix(in oklch, var(--accent) 50%, var(--line));
+}
+.q-arrange-h-lab,
+.q-arrange-h-btn {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 28px;
+  color: inherit;
+  text-align: left;
+}
+.q-arrange-h .ct {
+  font-weight: 400;
+  color: var(--fg-3);
+}
+.q-arrange-h .empty,
+.q-arrange-h .drop {
+  font-weight: 400;
+  color: var(--fg-3);
+}
+.q-arrange-h.target .drop {
+  color: var(--accent-tx);
+}
+.q-arrange-fill {
+  flex: 1;
+}
+.q-arrange-chev {
+  transition: transform var(--duration-popup) var(--ease-enter);
+}
+.q-arrange-chev.closed {
+  transform: rotate(-90deg);
+}
+.q-arrange-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 52px;
+  padding: 0 4px 0 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+.q-arrange-row.lifted {
+  opacity: 0;
+}
+.q-arrange-title {
+  display: -webkit-box;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 16px;
+  line-height: 22px;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.q-arrange-handle {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  color: var(--fg-3);
+  touch-action: none;
+  cursor: grab;
+}
+.q-arrange-handle:disabled {
+  opacity: var(--disabled-opacity);
+  cursor: default;
+}
+.q-arrange-handle:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.q-arrange-more {
+  flex: 1;
+  min-height: 44px;
+  font-size: 14px;
+  color: var(--fg-2);
+  text-align: left;
+}
+.q-arrange-card {
+  position: absolute;
+  top: 0;
+  right: 12px;
+  left: 12px;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 52px;
+  padding: 6px 14px;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-popup);
+  pointer-events: none;
+}
+.q-arrange-card .q-arrange-title {
+  -webkit-line-clamp: 1;
+  font-weight: 500;
+}
+.q-arrange-verb {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent-tx);
+}
+@media (prefers-reduced-motion: reduce) {
+  .q-arrange.dragging [data-arrange-row],
+  .q-arrange-chev {
+    transition: none;
+  }
+}

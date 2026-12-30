@@ -181,8 +181,14 @@
     "noOutput": "No output yet.",
     "noOutputDone": "No output."
   },
+  "announce": {
+    "finished": "The agent finished.",
+    "step": "Running {{tool}}"
+  },
   "approval": {
     "label": "Approval request",
+    "answered": "Answered",
+    "noAnswer": "No answer",
     "theHost": "the host",
     "agent": "Agent",
     "fromSubagent": "Asked by subagent “{{name}}”",
@@ -375,7 +381,10 @@
       "changed_one": "{{count, number}} file changed",
       "changed_other": "{{count, number}} files changed",
       "review": "Review",
-      "openPanel": "Open in the Changes panel"
+      "openPanel": "Open in the Changes panel",
+      "showAll_one": "Show {{count, number}} file",
+      "showAll_other": "Show all {{count, number}} files",
+      "showLess": "Show less"
     },
     "diff": {
       "open": "Open {{name}} in the IDE",
@@ -691,6 +700,7 @@
     "label": "Find in thread",
     "placeholder": "Find in thread",
     "count": "{{current}} of {{total}}",
+    "said": "Match {{current}} of {{total}}",
     "none": "No matches",
     "previous": "Previous match",
     "next": "Next match",

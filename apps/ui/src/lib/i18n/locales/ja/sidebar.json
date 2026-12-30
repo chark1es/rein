@@ -152,6 +152,8 @@
       "needsApproval": "承認が必要",
       "failed": "失敗",
       "unreachable": "ホストに到達不能",
+      "reconnecting": "再接続中",
+      "lastSeenRunning": "最後に確認したときは実行中",
       "queued": "キュー待ち",
       "scheduled": "自動再開を予定",
       "limited": "制限中",

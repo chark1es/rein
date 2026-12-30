@@ -1,7 +1,10 @@
 import { BotIcon, ShieldCheckIcon } from "lucide-react";
+import { useEffect, useLayoutEffect } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { ShortcutCaps } from "@/components/ui/kbd";
+import { giveFocusBack } from "@/features/composer/autofocus";
 import {
   approvalPromptText,
   useApprovalAskerLine,
@@ -9,9 +12,12 @@ import {
   useApprovalUnreachable,
 } from "@/features/subagents/subagentStore";
 import type { ApprovalDecision } from "@/gen";
+import { offerAnswer } from "@/hooks/approvalShortcut";
+import { answerApproval } from "@/lib/answerApproval";
 import { optionDecision } from "@/lib/approvalOptions";
 import { tildePath } from "@/lib/format";
-import { respondApproval, useApp } from "@/lib/store/appStore";
+import { useApp } from "@/lib/store/appStore";
+import { useLinkDown } from "@/lib/store/linkDown";
 import type { ApprovalItem } from "@/lib/store/projection";
 
 import { PlanBody, PlanFeedback, QuestionFields } from "./lazyAnswers";
@@ -68,7 +74,12 @@ function ApprovalCardBody({
   const log = useApp((state) => state.logs[threadId]);
   const summary = useApp((state) => state.threads[threadId]);
   const hosts = useApp((state) => state.hosts);
-  const connection = useApp((state) => state.connection.status);
+  const linkDown = useLinkDown();
+  // Before the first answer the card is this device's saved copy.
+  const firstConnect = useApp(
+    ({ connection }) =>
+      connection.status === "connecting" && (connection.downSince ?? null) === null,
+  );
   const asker = useApprovalAskerLine(threadId, first);
   const unreachable = useApprovalUnreachable(threadId, first);
   const draft = useQuestionDraft(first, threadId);
@@ -83,7 +94,7 @@ function ApprovalCardBody({
   // A copy saved on this device leaves the command out. Until the thread is
   // read, nobody can say what they would be approving.
   const unread = log?.cached === true && first.prompt.trim() === "";
-  const blocked = connection !== "online" || !hostOnline || unread;
+  const blocked = linkDown || firstConnect || !hostOnline || unread;
   const sending = status === "sending";
   const waiting = blocked || sending;
   // An answer that went out may have arrived: "Nothing runs until you do"
@@ -92,15 +103,30 @@ function ApprovalCardBody({
 
   const respond = (kind: ApprovalDecision, optionId?: string) => {
     if (waiting) return;
-    const answer = respondApproval(threadId, first.approvalId, kind, optionId);
-    if (optionId === undefined) draft.leave(answer);
+    void answerApproval(threadId, first.approvalId, kind, optionId);
   };
+  useLayoutEffect(() => {
+    if (!shortcuts || waiting) return;
+    return offerAnswer(first.approvalId, (decision) => {
+      void answerApproval(threadId, first.approvalId, decision);
+    });
+  }, [shortcuts, waiting, threadId, first.approvalId]);
+  // It came while the caret was in the message box only because rein had put it
+  // there: the shortcuts are for whoever reads this now.
+  useEffect(() => {
+    if (shortcuts) giveFocusBack();
+  }, [shortcuts]);
   const isQuestion = first.approvalKind === "question";
   const isPlan = first.approvalKind === "plan";
   const keepPlanning = () => respond("deny", feedback.trim() || undefined);
 
   return (
-    <section className="q-ask" aria-label={t("approval.label")}>
+    <section
+      className="q-ask"
+      aria-label={t("approval.label")}
+      // What the approve and deny shortcuts may answer (`approvalShortcut.ts`).
+      data-approval-answerable={shortcuts && !waiting ? first.approvalId : undefined}
+    >
       <div className="q-ask-h">
         <ShieldCheckIcon className="q-icon" strokeWidth={1.5} aria-hidden />
         <span className="t">
@@ -142,7 +168,6 @@ function ApprovalCardBody({
             onChange={setFeedback}
             disabled={blocked}
             onKeepPlanning={keepPlanning}
-            shortcuts={shortcuts}
           />
         </>
       ) : (
@@ -199,8 +224,11 @@ function ApprovalCardBody({
             : isPlan
               ? t("approval.keepPlanning")
               : t("approval.deny")}{" "}
-          {shortcuts && !isQuestion && !(isPlan && feedback) ? (
-            <ShortcutCaps command="approval.deny" />
+          {shortcuts && !isQuestion ? (
+            <ShortcutCaps
+              command="approval.deny"
+              className={isPlan && feedback ? "invisible" : undefined}
+            />
           ) : null}
         </button>
         {isQuestion && !draft.showSend ? null : (
@@ -216,18 +244,24 @@ function ApprovalCardBody({
               if (optionId !== null) respond("approve", optionId);
             }}
           >
-            {sending ? (
-              t("approval.approving")
-            ) : isQuestion ? (
-              t("approval.sendAnswer")
-            ) : (
-              <>
-                {isPlan ? t("approval.approvePlan") : t("approval.approve")}{" "}
-                {shortcuts && !(isPlan && feedback) ? (
-                  <ShortcutCaps command="approval.approve" />
-                ) : null}
-              </>
-            )}
+            <SwapLabel
+              labels={[
+                isQuestion
+                  ? t("approval.sendAnswer")
+                  : isPlan
+                    ? t("approval.approvePlan")
+                    : t("approval.approve"),
+                t("approval.approving"),
+              ]}
+              on={sending}
+            />
+            {/* The keys keep their room while they do nothing, so Deny stays put. */}
+            {shortcuts && !isQuestion ? (
+              <ShortcutCaps
+                command="approval.approve"
+                className={sending || (isPlan && feedback) ? "invisible" : undefined}
+              />
+            ) : null}
           </button>
         )}
       </div>

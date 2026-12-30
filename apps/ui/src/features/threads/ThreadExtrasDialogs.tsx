@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { Button } from "@/components/ui/button";
 import {
@@ -14,13 +13,15 @@ import {
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { useProjects } from "@/features/projects/store";
-import { closeSideChatAsk, showSideChat, useSideChatAsk } from "@/features/sideChats/sideChatStore";
+import { showSideChat } from "@/features/sideChats/navigation";
+import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { sideChatStart, sideQuestion } from "@/features/sideChats/sideChats";
 import { RunSetupDialog } from "@/features/worktrees/RunSetup";
 import { useSetupAsked } from "@/features/worktrees/worktreeSetup";
 import type { Project, ThreadSummary } from "@/gen";
 import { useFormDraft } from "@/hooks/use-form-draft";
 import { sameFolder } from "@/lib/paths";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import {
   openWhereStarted,
   screenMark,
@@ -234,7 +235,7 @@ function AskSideForm({ id, thread }: { id: string; thread: ThreadSummary }) {
               onKeyDown={(event) => {
                 // An IME's confirming Enter (Safari: keyCode 229) never submits.
                 if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-                if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                if (event.key === "Enter" && !isImeKey(event) && (event.metaKey || event.ctrlKey)) {
                   event.preventDefault();
                   void submit();
                 }

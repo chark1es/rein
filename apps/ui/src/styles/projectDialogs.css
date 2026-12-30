@@ -1,0 +1,493 @@
+/* Add project dialog */
+/* Four ways to add a project: two by two at every width, so none sits alone
+   on a row and the phone sheet keeps the folder picker in view. */
+.q-addp-modes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.q-addp-mode {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-content: start;
+  gap: 0 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--fg-2);
+  text-align: left;
+  transition:
+    background var(--duration-micro),
+    box-shadow var(--duration-micro);
+}
+@media (hover: hover) {
+  .q-addp-mode:hover {
+    background: var(--hover);
+  }
+}
+.q-addp-mode[aria-checked="true"] {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--focus);
+  color: var(--fg);
+}
+.q-addp-mode .q-icon {
+  grid-row: span 2;
+  margin-top: 1px;
+}
+.q-addp-mode-t {
+  font-weight: 600;
+  color: var(--fg);
+}
+.q-addp-mode-s {
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.q-addp-mode .tick {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  color: var(--accent-tx);
+}
+.q-addp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.q-addp-field > .lab {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-2);
+}
+.q-addp-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--fg);
+}
+.q-addp-check:has(input:focus-visible) .q-check {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.q-addp-sum {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-sunk);
+  font-size: 12px;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+
+.q-fb-list {
+  height: 196px;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  padding: 4px;
+  padding-inline-end: max(0px, calc(4px - var(--bar-room)));
+}
+.q-fb-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--fg-2);
+  text-align: left;
+}
+.q-fb-row:focus-visible {
+  background: var(--hover);
+  color: var(--fg);
+}
+@media (hover: hover) {
+  .q-fb-row:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+}
+.q-fb-nm {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.q-fb-row .tag {
+  font-size: 12px;
+}
+.q-fb-msg {
+  padding: 12px 8px;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.q-fb-msg.err {
+  color: var(--danger);
+}
+/* Add project: the clone's Advanced options, and its progress. */
+.q-addp-adv {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 10px;
+}
+.q-clone {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.q-clone-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--fg-2);
+}
+.q-clone-nm {
+  flex: none;
+  font-weight: 600;
+  color: var(--fg);
+}
+.q-clone-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.q-clone-bar {
+  position: relative;
+  height: 4px;
+  border-radius: 4px;
+  background: var(--line);
+  overflow: hidden;
+}
+.q-clone-fill {
+  position: absolute;
+  inset: 0;
+  background: var(--fg-2);
+  transform-origin: left;
+  transform: scaleX(0);
+  transition: transform var(--duration-popup) var(--ease-enter);
+}
+.q-clone-fill.failed {
+  background: var(--danger);
+}
+.q-clone-bar.indeterminate .q-clone-fill {
+  width: 30%;
+  animation: q-clone-slide 1.4s var(--ease-enter) infinite;
+}
+/* From just off the left edge to just off the right one; a percentage in
+   translate is of the fill's own 30%. */
+@keyframes q-clone-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(calc(100% / 0.3));
+  }
+}
+.q-clone-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--fg-2);
+  font-variant-numeric: tabular-nums;
+}
+.q-clone-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (prefers-reduced-motion: reduce) {
+  .q-clone-fill {
+    transition: none;
+  }
+  .q-clone-bar.indeterminate .q-clone-fill {
+    width: 100%;
+    transform: none;
+    opacity: 0.35;
+    animation: none;
+  }
+}
+
+/* Import: discovered projects, selection and run progress. */
+.q-imp {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.q-imp-bar,
+.q-imp-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+
+.q-imp-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.q-imp-link {
+  padding: 2px 4px;
+  border-radius: 6px;
+  color: var(--fg-2);
+  font-size: 12px;
+}
+
+.q-imp-link:focus-visible {
+  background: var(--hover);
+  color: var(--fg);
+}
+@media (hover: hover) {
+  .q-imp-link:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+}
+
+.q-imp-link.on {
+  color: var(--fg);
+}
+
+.q-imp-list {
+  max-height: 224px;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 1px var(--line);
+  padding: 4px;
+  padding-inline-end: max(0px, calc(4px - var(--bar-room)));
+}
+
+.q-imp-group + .q-imp-group {
+  margin-top: 4px;
+}
+
+.q-imp-group-h {
+  padding: 6px 8px 2px;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+
+.q-imp-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: var(--fg-2);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .q-imp-row:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+}
+
+.q-imp-row.done {
+  color: var(--fg-3);
+  cursor: default;
+}
+
+.q-imp-name {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.q-imp-nm {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.q-imp-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+
+.q-imp-meta {
+  flex: none;
+  font-size: 12px;
+  color: var(--fg-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.q-imp-status {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.q-imp-progress {
+  height: 2px;
+  border-radius: 4px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.q-imp-progress-bar {
+  display: block;
+  height: 100%;
+  background: var(--fg-3);
+  transform-origin: left;
+  transition: transform var(--duration-popup) var(--ease-enter);
+}
+
+.q-imp-note {
+  margin: 0;
+  font-size: 12px;
+}
+
+/* Limits a scan hit, in the same quiet voice as the list's metadata. */
+.q-imp-warn {
+  display: grid;
+  gap: 3px;
+  padding: 2px 2px 0;
+}
+.q-imp .q-imp-warn p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 15px;
+  color: var(--fg-3);
+  text-wrap: pretty;
+}
+
+.q-imp-row:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+/* Git actions: the branch's own state, quiet enough to sit in a dialog. */
+/* One height, whatever it holds: what is read late, a file more or a note takes
+   its room from the list, never from what stands under the box. */
+.q-git-status {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 10px;
+  height: 208px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-sunk);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.q-git-meta {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  color: var(--fg-3);
+  font-size: 12px;
+}
+.q-git-changes {
+  display: grid;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  /* The gutter reaches into the box's padding. */
+  margin-inline-end: calc(-1 * min(12px, var(--bar-room)));
+}
+.q-git-changes-row {
+  display: grid;
+  gap: 4px;
+}
+.q-git-paths {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 2px;
+}
+.q-git-paths li {
+  font-size: 12px;
+  color: var(--fg-3);
+  overflow-wrap: anywhere;
+}
+/* A path that can be left out of the commit. */
+.q-git-path {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 22px;
+  color: var(--fg-2);
+  cursor: pointer;
+}
+.q-git-path.off {
+  color: var(--fg-3);
+  cursor: default;
+}
+.q-git-paths .q-git-path.off .q-check {
+  opacity: 0.5;
+}
+.q-git-paths .q-git-path:has(input:focus-visible) .q-check {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.q-git-partly {
+  flex: none;
+  margin-left: auto;
+  color: var(--fg-3);
+}
+.q-git-note {
+  flex: none;
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+@media (pointer: coarse) {
+  .q-git-status {
+    height: 264px;
+  }
+  .q-git-path {
+    min-height: 44px;
+  }
+}
+.q-git-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.q-git-pr-fields {
+  display: grid;
+  gap: 12px;
+}
+.q-git-draft {
+  font-size: 13px;
+}
+/* Why the panel opened in the middle of a one-click chain, and the way to
+   make the next click run without it. */
+.q-git-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.q-git-notice-text {
+  flex: 1;
+  margin: 0;
+}
+.q-git-notice-go {
+  flex: none;
+}

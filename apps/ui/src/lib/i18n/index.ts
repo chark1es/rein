@@ -393,13 +393,60 @@ export function formatNumber(value: number, options?: Intl.NumberFormatOptions):
   return numberFormat(activeLocale(), options).format(value);
 }
 
+/** How long the device's time zone is taken as read; reading it builds a formatter. */
+const ZONE_FOR_MS = 60_000;
+let zone = { name: "", offset: 0, readAt: Number.NEGATIVE_INFINITY };
+
+/** The device's time zone now: it can change while the app is open. */
+function deviceZone(): string {
+  const now = Date.now();
+  const offset = new Date(now).getTimezoneOffset();
+  const age = now - zone.readAt;
+  if (age < 0 || age > ZONE_FOR_MS || offset !== zone.offset) {
+    zone = { name: new Intl.DateTimeFormat().resolvedOptions().timeZone, offset, readAt: now };
+  }
+  return zone.name;
+}
+
+/**
+ * Date formatters by language, time zone and options, for the same reason as
+ * {@link numberFormats}. A formatter keeps the zone it was built in, so the
+ * device's own is in the key: after a flight, times read in the new one.
+ */
+const dateFormats = new Map<string, Intl.DateTimeFormat>();
+
+function dateFormat(locale: Locale, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  const key = `${locale}\u0000${deviceZone()}\u0000${JSON.stringify(options)}`;
+  let format = dateFormats.get(key);
+  if (!format) {
+    format = new Intl.DateTimeFormat(locale, options);
+    dateFormats.set(key, format);
+  }
+  return format;
+}
+
+const relativeFormats = new Map<string, Intl.RelativeTimeFormat>();
+
+function relativeFormat(
+  locale: Locale,
+  options: Intl.RelativeTimeFormatOptions,
+): Intl.RelativeTimeFormat {
+  const key = `${locale}\u0000${JSON.stringify(options)}`;
+  let format = relativeFormats.get(key);
+  if (!format) {
+    format = new Intl.RelativeTimeFormat(locale, options);
+    relativeFormats.set(key, format);
+  }
+  return format;
+}
+
 export function formatDateTime(
   value: Date | number | string,
   options: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" },
 ): string {
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return "";
-  return new Intl.DateTimeFormat(activeLocale(), options).format(date);
+  return dateFormat(activeLocale(), options).format(date);
 }
 
 const RELATIVE_STEPS: Array<[Intl.RelativeTimeFormatUnit, number]> = [
@@ -421,7 +468,7 @@ export function formatRelativeTime(
   const time = value instanceof Date ? value.getTime() : new Date(value).getTime();
   if (Number.isNaN(time)) return "";
   let delta = (time - now) / 1000;
-  const format = new Intl.RelativeTimeFormat(activeLocale(), options);
+  const format = relativeFormat(activeLocale(), options);
   for (const [unit, size] of RELATIVE_STEPS) {
     if (Math.abs(delta) < size) return format.format(Math.round(delta), unit);
     delta /= size;
@@ -454,7 +501,7 @@ export function formatAge(value: Date | number | string, now: number = Date.now(
       });
     }
   }
-  return new Intl.RelativeTimeFormat(activeLocale(), { numeric: "auto" }).format(0, "second");
+  return relativeFormat(activeLocale(), { numeric: "auto" }).format(0, "second");
 }
 
 /**

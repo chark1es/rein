@@ -1,6 +1,7 @@
 import { MessageSquareIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { EmptyState } from "@/components/common/EmptyState";
 import { Button } from "@/components/ui/button";
 import { windowConversation } from "@/lib/platform/conversationWindow";
 import { connectedMachines, useApp } from "@/lib/store/appStore";
@@ -22,22 +23,20 @@ export function ConversationWindowAway() {
   });
   return (
     <main className="q-main" aria-label={t("window.awayLabel")}>
-      <div className="q-center-empty">
-        <div className="q-empty w-fit max-w-115" style={{ padding: 0 }}>
-          <MessageSquareIcon className="q-icon s22 q-faint" strokeWidth={1.5} aria-hidden />
-          <h3 style={{ fontSize: 16, lineHeight: "24px" }}>
-            {connected ? t("window.awayTitle") : t("window.waitingTitle")}
-          </h3>
-          <p className="m-0" role="status">
-            {connected ? t("window.awayBody") : t("window.waitingBody")}
-          </p>
-          {connected ? (
+      <EmptyState
+        fill
+        icon={MessageSquareIcon}
+        role="status"
+        title={connected ? t("window.awayTitle") : t("window.waitingTitle")}
+        description={connected ? t("window.awayBody") : t("window.waitingBody")}
+        action={
+          connected ? (
             <Button type="button" variant="secondary" onClick={() => showWindowConversation()}>
               {t("window.awayAction")}
             </Button>
-          ) : null}
-        </div>
-      </div>
+          ) : undefined
+        }
+      />
     </main>
   );
 }

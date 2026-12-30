@@ -1958,8 +1958,8 @@ impl ForgeService {
         expect: Option<&rein_protocol::GitTarget>,
         fork_prs: bool,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
-        let snapshot = manager.get_thread(thread_id, 0).await?;
-        let workspace = PathBuf::from(&snapshot.summary.workspace_path);
+        let meta = crate::git_actions::thread_info(manager, thread_id).await?;
+        let workspace = PathBuf::from(meta.workspace_path);
         if let Some(expect) = expect {
             return self
                 .open_pinned_pr(
@@ -3673,13 +3673,14 @@ pub(crate) mod tests {
         git(&["switch", "-c", "feature"]);
 
         let host = HostId::new("host_test");
+        let journal = Arc::new(
+            crate::journal::SqliteJournal::in_memory()
+                .await
+                .expect("journal"),
+        );
         let manager = Arc::new(
             ThreadManager::open(
-                Arc::new(
-                    crate::journal::SqliteJournal::in_memory()
-                        .await
-                        .expect("journal"),
-                ),
+                journal.clone(),
                 Arc::new(StaticHarnessCatalog::with(Arc::new(
                     rein_harness::FakeHarness::new(),
                 ))),
@@ -3746,6 +3747,14 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&refs.stdout).trim().to_owned()
         };
 
+        let reads = journal.whole_thread_reads();
+        let workspaces = futures::future::join_all(
+            (0..10).map(|_| crate::git_actions::workspace(&manager, &thread.thread_id)),
+        )
+        .await;
+        for workspace in workspaces {
+            assert_eq!(workspace.unwrap(), repo_dir.path());
+        }
         let error = open_on("other", "project")
             .await
             .expect_err("another project's repository");
@@ -3764,6 +3773,7 @@ pub(crate) mod tests {
         // empty remote above is the refusal's doing.
         open_on("acme", "widget").await.expect("open");
         assert_eq!(pushed(), "refs/heads/feature");
+        assert_eq!(journal.whole_thread_reads(), reads);
         manager.shutdown().await;
     }
 

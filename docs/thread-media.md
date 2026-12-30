@@ -95,6 +95,9 @@ Click it, or press Enter on it:
 | An image | The image viewer |
 | Outside the workspace | Nothing to open: its path is copied (the dotted underline and the tooltip say so) |
 
+An image is asked for at the thread's computer first. If you open something else before it comes (another
+image, a file, a page, a panel, a dialog), that stays in front and the late image does not open over it.
+
 On the phone, which has no editor, a page or Markdown file opens in Preview and any other file
 copies its path. A path in the home folder (`~/notes.md`) copies its path everywhere. A path written as
 inline code (`src/http.ts:42`) opens the same way and keeps the look of code: it needs a folder and an

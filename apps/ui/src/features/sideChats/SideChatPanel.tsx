@@ -8,7 +8,6 @@ import {
   type FormEvent,
   type KeyboardEvent,
   type ReactNode,
-  type UIEvent,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -21,12 +20,13 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { ApprovalCard } from "@/components/thread/ApprovalCard";
 import { Markdown } from "@/components/thread/Markdown";
 import { useTypedAnswersBack } from "@/components/thread/questionDraft";
-import { AT_END_PX, StreamFollow } from "@/components/thread/streamFollow";
+import { StreamFollow } from "@/components/thread/streamFollow";
 import { ToolGroup } from "@/components/thread/ToolCard";
 import { LimitItemView, SystemNotice } from "@/components/thread/TurnBlock";
 import { VisitWhileViewed } from "@/components/thread/VisitWhileViewed";
 import { Textarea } from "@/components/ui/textarea";
 import { Tip } from "@/components/ui/tooltip";
+import { focusIfNowhere, focusOnOpen } from "@/features/composer/autofocus";
 import { citeIntoComposer } from "@/features/composer/cite";
 import { startSideChat, useThreadExtras } from "@/features/threads/extras";
 import type { ThreadSummary } from "@/gen";
@@ -35,6 +35,7 @@ import { glyphForThread, isTurnRunning } from "@/lib/agent";
 import { useMultilineEnter } from "@/lib/chatSettings";
 import { belowDraft } from "@/lib/drafts";
 import { isUnread } from "@/lib/inbox";
+import { isAltGraph } from "@/lib/keybindings";
 import { isImeKey, isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
 import { ensureThread, getState, openThread, sendMessage, useApp } from "@/lib/store/appStore";
 import { stableThreadId } from "@/lib/store/machines";
@@ -75,6 +76,8 @@ export function SideChatPanel({ thread }: { thread: ThreadSummary }) {
   // none shows the form.
   const selected = shownSideChat(threads, thread.thread_id, chosen) ?? undefined;
   const selectedId = selected?.thread_id ?? null;
+  /** The side chat a question typed here just started: the typing goes on in it. */
+  const [asked, setAsked] = useState<string | null>(null);
 
   const options = sideChats.map((side) => ({ value: side.thread_id, label: side.title }));
 
@@ -121,17 +124,32 @@ export function SideChatPanel({ thread }: { thread: ThreadSummary }) {
         ) : null}
       </div>
       {selected ? (
-        <SideChatView key={selected.thread_id} parent={thread} side={selected} />
+        <SideChatView
+          key={selected.thread_id}
+          parent={thread}
+          side={selected}
+          asked={asked === selected.thread_id}
+        />
       ) : (
-        <AskForm parent={thread} supported={supported} />
+        <AskForm parent={thread} supported={supported} onAsked={setAsked} />
       )}
     </>
   );
 }
 
 /** The form that asks a new side question about `parent`. */
-function AskForm({ parent, supported }: { parent: ThreadSummary; supported: boolean }) {
+function AskForm({
+  parent,
+  supported,
+  onAsked,
+}: {
+  parent: ThreadSummary;
+  supported: boolean;
+  onAsked: (sideChatId: string) => void;
+}) {
   const { t } = useTranslation("thread");
+  const field = useRef<HTMLTextAreaElement | null>(null);
+  useEffect(() => focusOnOpen(() => field.current, { beside: true }), []);
   const turns = useApp((state) => state.logs[parent.thread_id]?.turns);
   // Before the transcript loads, the daemon picks the latest finished turn.
   const start = sideChatStart(turns);
@@ -155,7 +173,11 @@ function AskForm({ parent, supported }: { parent: ThreadSummary; supported: bool
     setBusy(false);
     if (id) {
       written.clear(sent);
+      onAsked(id);
       selectSideChat(own, id);
+    } else {
+      // Unavailable while it asked, the field had lost the focus.
+      requestAnimationFrame(() => focusIfNowhere(field.current));
     }
   };
 
@@ -163,6 +185,7 @@ function AskForm({ parent, supported }: { parent: ThreadSummary; supported: bool
     <form className="q-rp-body q-scroll q-side-ask" onSubmit={(event) => void submit(event)}>
       <p className="q-faint q-side-ask-note">{t("sideChat.lead")}</p>
       <Textarea
+        ref={field}
         aria-label={t("sideChat.ask")}
         placeholder={t("sideChat.placeholder")}
         value={question}
@@ -170,12 +193,8 @@ function AskForm({ parent, supported }: { parent: ThreadSummary; supported: bool
         disabled={reason !== null || busy}
         onChange={(event) => written.type({ text: event.currentTarget.value })}
         onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
-          if (event.key === "Backspace" && (event.metaKey || event.ctrlKey)) {
-            event.stopPropagation();
-            return;
-          }
-          // An IME's confirming Enter never submits.
-          if (isImeKey(event)) return;
+          // An IME's confirming Enter never submits, nor does AltGr's.
+          if (isImeKey(event) || event.altKey || isAltGraph(event)) return;
           if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();
             void submit();
@@ -205,16 +224,12 @@ function AskForm({ parent, supported }: { parent: ThreadSummary; supported: bool
 function useFollowEnd(turns: StreamTurn[]) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
-  /** Where the last pin left the scroller. */
-  const pinnedTop = useRef(0);
   const [follow] = useState(
     () =>
       new StreamFollow(true, {
         pin: () => {
           const scroller = scrollRef.current;
-          if (!scroller) return;
-          scroller.scrollTop = scroller.scrollHeight;
-          pinnedTop.current = scroller.scrollTop;
+          if (scroller) scroller.scrollTop = scroller.scrollHeight;
         },
         // A pin lands at once: none is ever left settling.
         cancel: () => undefined,
@@ -237,28 +252,27 @@ function useFollowEnd(turns: StreamTurn[]) {
     follow.request();
   }, [turns, follow]);
 
-  // `StreamFollow` takes an upward scroll soon after a pin for the pin's own,
-  // and a streaming answer pins all the time, so a scrollbar drag would be
-  // undone. These pins land at once: above the last one, while the end has not
-  // moved up (content that shrank), only the reader can have scrolled.
-  const onScroll = (event: UIEvent<HTMLDivElement>) => {
-    const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
-    const end = scrollHeight - clientHeight;
-    if (
-      follow.following &&
-      end - scrollTop > AT_END_PX &&
-      scrollTop < pinnedTop.current - 1 &&
-      end > pinnedTop.current - 1
-    ) {
-      follow.release({ cancel: true });
-    }
-  };
-
-  return { follow, scrollRef, contentRef, onScroll };
+  return { follow, scrollRef, contentRef };
 }
 
 /** One side chat: its own turns (not the history it copied) and a follow-up field. */
-function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSummary }) {
+function SideChatView({
+  parent,
+  side,
+  asked,
+}: {
+  parent: ThreadSummary;
+  side: ThreadSummary;
+  /** Its first question was just asked here. */
+  asked: boolean;
+}) {
+  const field = useRef<HTMLTextAreaElement | null>(null);
+  const justAsked = useRef(asked);
+  useEffect(() => {
+    // The form it was typed in, and the focus in it, went while it started.
+    if (justAsked.current) focusIfNowhere(field.current);
+    else return focusOnOpen(() => field.current, { beside: true });
+  }, []);
   const multiline = useMultilineEnter();
   const { t } = useTranslation("thread");
   const turns = useApp((state) => state.logs[side.thread_id]?.turns ?? NO_TURNS);
@@ -275,7 +289,7 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
     const now = written.read().text ?? "";
     if (!now.includes(words)) written.type({ text: belowDraft(now, words, "\n") });
   });
-  const { follow, scrollRef, contentRef, onScroll } = useFollowEnd(turns);
+  const { follow, scrollRef, contentRef } = useFollowEnd(turns);
 
   useEffect(() => {
     ensureThread(side.thread_id);
@@ -310,7 +324,7 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
   return (
     <>
       <VisitWhileViewed threadId={side.thread_id} unread={unread} />
-      <div ref={scrollRef} className="q-rp-body q-scroll q-side-chat" onScroll={onScroll}>
+      <div ref={scrollRef} className="q-rp-body q-scroll q-side-chat">
         {/* One element around it all, whose size says when the end moved. */}
         <div ref={contentRef}>
           {own.map((turn) => {
@@ -354,22 +368,21 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
         }}
       >
         <Textarea
+          ref={field}
           aria-label={t("sideChat.followUp")}
           placeholder={t("sideChat.followUp")}
           value={reply}
           className={`min-h-10 ${QUIET_FOCUS}`}
           onChange={(event) => written.type({ text: event.currentTarget.value })}
           onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
-            if (event.key === "Backspace" && (event.metaKey || event.ctrlKey)) {
-              event.stopPropagation();
-              return;
-            }
-            // An IME's confirming Enter and an on-screen keyboard's plain
-            // Enter never send; the button does. Cmd/Ctrl+Enter always sends,
-            // so it never reaches the page's approve shortcut.
+            // An IME's confirming Enter, one with Alt or AltGr and an on-screen
+            // keyboard's plain Enter never send; the button does.
+            // Cmd/Ctrl+Enter always sends.
             if (
               event.key === "Enter" &&
               !event.shiftKey &&
+              !event.altKey &&
+              !isAltGraph(event) &&
               !isImeKey(event) &&
               (event.metaKey || event.ctrlKey || (!multiline && !isSoftwareKeyboardEnter(event)))
             ) {
