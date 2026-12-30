@@ -23793,11 +23793,23 @@ A task keeps its last started thread even after the last hundred runs are skips.
 | Recording history | The receipt stays until history, previous thread, compatible binding and next clock commit together | Retry only bookkeeping. Preserve newer settings. Compute the next time after at least the original slot, even if the clock went back. |
 | Finished | The receipt is retired in that transaction | The next clock slot or another explicit request can run. |
 
-Unreadable receipts and missing thread records hold dispatch. An older spent
-marker with no launch record stays spent. The guarantee ends at acceptance by
+A failed Once prompt gets its original due time back with the failed history
+entry only if the same launch still has no receipt and remains unaccepted.
+The admission backoff applies again. A successful edit clears that wait and
+failure count. An interrupted launch uses crash recovery in the running daemon.
+Unreadable receipts and missing thread records hold dispatch. The task list
+shows the hold in the last-run field while the daemon rechecks the task.
+The hold never enters history. An older spent marker with no launch record
+stays spent. The guarantee ends at acceptance by
 rein. A provider can lose the connection after taking a message. If an older
 daemon already recorded a later start, its history takes precedence over an
 unfinished receipt. A skip or a failure never binds a thread to a task.
+
+This supersedes ADR-268's in-place switch for an idle session. Run settings
+and any fresh conversation take effect in the accepting append. Only then
+can the daemon detach an incompatible session and start a replacement.
+A queued run still takes its settings at promotion. The thread's permission
+mode remains the person's choice and the task's ceiling applies to its turn.
 
 A recovered queue row owns its prompt. Continue cannot also replay its
 pending transcript item. Every continuation takes its permission ceiling
@@ -23811,8 +23823,13 @@ agent's own question qualifies. With `hello.restart_questions`, an app sends
 ordered list of pairs of picked keys and typed text. An empty list dismisses.
 The ordinary message append consumes the mark under the thread lock. Racing
 answers cannot both succeed. The app waits for the question card before
-offering Continue. A Codex steer, including one held during a capacity
-retry, waits for the matching user item to confirm delivery.
+offering Continue.
+
+Codex accepts a steer tag as `clientUserMessageId` and echoes it as `clientId`
+on a user item. Once a root user item includes that field, even when null,
+ordinary and capacity-held steers wait for the matching turn and tag. Until
+then a successful RPC reply confirms delivery for compatibility with servers
+that omit the field. A timeout never counts as a successful reply.
 
 For `hello.schedule_revision`, send the exact `updated_at` the editor merged
 against in `update_schedule.expected_updated_at`. For

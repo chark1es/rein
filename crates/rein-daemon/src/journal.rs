@@ -6994,7 +6994,9 @@ impl Journal for SqliteJournal {
     ) -> Result<(), JournalError> {
         let mut tx = self.pool.begin().await?;
         if let Some(launch) = launch {
-            let retired=sqlx::query("UPDATE daemon_schedules SET launch=NULL,launch_json=NULL,launch_state=NULL,launch_receipt=NULL WHERE task_id=? AND launch=? AND (launch_receipt IS NOT NULL)=?")
+            let retired=sqlx::query("UPDATE daemon_schedules SET launch=NULL,launch_json=NULL,launch_state=NULL,launch_receipt=NULL WHERE task_id=? AND launch=? AND (launch_receipt IS NOT NULL)=?
+                AND ((launch_state='accepted' AND launch_receipt IS NOT NULL)
+                  OR (launch_state IN ('admitted','cancelled') AND launch_receipt IS NULL))")
                 .bind(task.task_id.as_str()).bind(launch).bind(run.outcome==ScheduleRunOutcome::Started).execute(&mut *tx).await?;
             if retired.rows_affected() != 1 {
                 return Err(JournalError::Migration(

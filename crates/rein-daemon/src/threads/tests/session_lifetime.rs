@@ -645,9 +645,8 @@ async fn a_session_replaced_after_the_cron_ceiling_does_not_blame_the_ceiling() 
     assert!(!notice.contains("hours"), "{notice}");
 }
 
-/// A fresh run that could not start gives the conversation back, on disk too:
-/// a write of the thread while its old session ended had stored the row
-/// without it.
+/// A fresh run that could not start leaves the live session and its
+/// durable resume id intact even across another settings write.
 #[tokio::test]
 async fn a_failed_fresh_run_saves_the_conversation_it_gives_back() {
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -685,30 +684,19 @@ async fn a_failed_fresh_run_saves_the_conversation_it_gives_back() {
         .cloned()
         .expect("a live session");
 
-    // The old session's shutdown waits for this lock.
-    let ending = session.lock().await;
-    let run = {
-        let (manager, thread_id) = (manager.clone(), thread_id.clone());
-        tokio::spawn(async move {
-            manager
-                .send_message_fresh(&thread_id, "nightly".into(), None)
-                .await
-        })
-    };
-    assert!(
-        wait_until(|| handle
-            .try_lock()
-            .is_ok_and(|record| matches!(record.session, SessionSlot::None)))
+    manager.fail_next_append("disk full");
+    manager
+        .send_message_fresh(&thread_id, "nightly".into(), None)
         .await
-    );
+        .expect_err("the append failed");
+    assert!(Arc::ptr_eq(
+        handle.lock().await.live_session().unwrap(),
+        &session
+    ));
     manager
         .set_thread_continue_after_restart(&thread_id, false)
         .await
-        .expect("a write meanwhile");
-    assert_eq!(stored().await, None);
-    manager.fail_next_append("disk full");
-    drop(ending);
-    run.await.expect("run").expect_err("the append failed");
+        .expect("another write");
     assert_eq!(stored().await, resume_id);
     manager.shutdown().await;
 }

@@ -548,6 +548,9 @@ struct SharedState {
     /// Steers sent while a capacity retry waited, for its replacement turn
     /// (ADR-212).
     held_steers: capacity::HeldSteers,
+    /// A root user item advertises client ids even when the opening
+    /// prompt has no tag (clientId: null). Older servers omit the field.
+    echoes_client_ids: bool,
     /// Ordinary turn/steer replies only say the input arrived. A user item
     /// with the same client id proves the turn actually took it.
     steer_echoes: HashMap<String, (String, Arc<AtomicBool>)>,
@@ -563,6 +566,16 @@ struct SharedState {
 }
 
 impl SharedState {
+    /// Only a successful RPC can take the legacy path. Remove its
+    /// registration under the same lock so a late item cannot count twice.
+    fn steer_acknowledged(&mut self, id: &str) -> bool {
+        if self.echoes_client_ids {
+            return false;
+        }
+        self.steer_echoes.remove(id);
+        true
+    }
+
     fn steer_echo(&mut self, frame: &Value) -> Option<HarnessEvent> {
         if !matches!(
             frame["method"].as_str(),
@@ -577,7 +590,8 @@ impl SharedState {
         {
             return None;
         }
-        let id = item["clientUserMessageId"].as_str()?;
+        self.echoes_client_ids |= item.get("clientId").is_some();
+        let id = item["clientId"].as_str()?;
         let (turn, echoed) = self.steer_echoes.get(id)?;
         if params["turnId"].as_str()? != turn || self.turn_id.as_ref() != Some(turn) {
             return None;
@@ -607,6 +621,7 @@ impl SharedState {
             capacity_wake: None,
             held_steers: capacity::HeldSteers::default(),
             steer_echoes: HashMap::new(),
+            echoes_client_ids: false,
             sent_turn: None,
             instructions_due: false,
             instruction_guard: None,
@@ -1512,6 +1527,8 @@ impl HarnessSession for CodexSession {
                 if !echoed.load(Ordering::Acquire) {
                     return Err(error);
                 }
+            } else if lock(&self.shared).steer_acknowledged(steer_id) {
+                return Ok(crate::SteerWrite::Delivered);
             }
             return Ok(crate::SteerWrite::Pending);
         }
@@ -1851,13 +1868,13 @@ fn spawn_stdout_reader(
                 Inbound::Raised(capacity::Raised::Frame(frame)) => {
                     (Ok(Some(frame.to_string())), true)
                 }
-                Inbound::Raised(capacity::Raised::SteerAnswered { tag, refused }) => {
+                Inbound::Raised(capacity::Raised::SteerAnswered { tag, receipt }) => {
                     let mut events: Vec<HarnessEvent> = {
                         let mut state = lock(&shared);
                         let retry_waits = state.capacity_wake.is_some();
                         let mut events: Vec<HarnessEvent> = state
                             .held_steers
-                            .answered(&tag, refused, retry_waits)
+                            .answered(&tag, receipt, retry_waits)
                             .into_iter()
                             .collect();
                         // The turn ended while this one was written: the
@@ -4230,6 +4247,7 @@ while IFS= read -r line; do
       @RETRY@ ;;
     *'"method":"turn/start"'*)
       ok turn-1
+      printf '%s\n' '@OPENING@'
       @FIRST@ ;;
   esac
 done
@@ -4239,6 +4257,22 @@ done
     const RETRY_COMPLETES: &str = r#"ok "turn-$n"; start "turn-$n"; finish "turn-$n""#;
     /// A retry whose replacement keeps running.
     const RETRY_RUNS: &str = r#"ok "turn-$n"; start "turn-$n""#;
+
+    fn user_item(method: &str, turn: &str, tag: Option<&str>) -> Value {
+        let mut frame = include_str!("../tests/fixtures/codex/basic.ndjson")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|line| {
+                line["method"] == method && line["params"]["item"]["type"] == "userMessage"
+            })
+            .expect("recorded user message");
+        frame["params"]["threadId"] = json!("thread-1");
+        frame["params"]["turnId"] = json!(turn);
+        *frame["params"]["item"]
+            .get_mut("clientId")
+            .expect("recorded client id") = json!(tag);
+        frame
+    }
 
     struct Fake {
         _workspace: tempfile::TempDir,
@@ -4253,11 +4287,29 @@ done
         }
 
         async fn with_first(first: &str, retry: &str, steer: &str, base: Duration) -> Self {
+            Self::with_opening(
+                first,
+                retry,
+                steer,
+                base,
+                user_item("item/started", "turn-1", None),
+            )
+            .await
+        }
+
+        async fn with_opening(
+            first: &str,
+            retry: &str,
+            steer: &str,
+            base: Duration,
+            opening: Value,
+        ) -> Self {
             let workspace = tempfile::tempdir().expect("tempdir");
             let log = workspace.path().join("frames.log");
             let path = workspace.path().join("codex");
             let script = SCRIPT
                 .replace("@LOG@", &log.display().to_string())
+                .replace("@OPENING@", &opening.to_string())
                 .replace("@FIRST@", first)
                 .replace("@RETRY@", retry)
                 .replace("@STEER@", steer);
@@ -4443,13 +4495,13 @@ done
     #[test]
     fn only_a_matching_user_message_can_confirm_an_ordinary_steer_once() {
         let mut state = SharedState::new();
-        state.session_id = Some("thread".into());
+        state.session_id = Some("thread-1".into());
         state.turn_id = Some("turn".into());
         let flag = Arc::new(AtomicBool::new(false));
         state
             .steer_echoes
             .insert("tag".into(), ("turn".into(), flag.clone()));
-        let item = |method: &str, turn: &str, tag: &str| json!({"method":method,"params":{"threadId":"thread","turnId":turn,"item":{"type":"userMessage","clientUserMessageId":tag}}});
+        let item = |method: &str, turn: &str, tag: &str| user_item(method, turn, Some(tag));
         assert!(
             state
                 .steer_echo(&item("item/started", "other", "tag"))
@@ -4469,6 +4521,59 @@ done
             state
                 .steer_echo(&item("item/completed", "turn", "tag"))
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_without_client_ids_confirms_ordinary_and_held_steers_by_reply() {
+        let mut opening = user_item("item/started", "turn-1", None);
+        opening["params"]["item"]
+            .as_object_mut()
+            .unwrap()
+            .remove("clientId");
+        let mut ordinary = Fake::with_opening(
+            "start turn-1",
+            RETRY_RUNS,
+            "completed turn-1",
+            Duration::from_millis(10),
+            opening.clone(),
+        )
+        .await;
+        assert_eq!(ordinary.steer("one", "qm_1").await, SteerWrite::Delivered);
+        assert!(receipts(&ordinary.until_completed().await).is_empty());
+
+        let mut held = Fake::with_opening(
+            "fail turn-1",
+            RETRY_RUNS,
+            "completed turn-2",
+            Duration::from_millis(300),
+            opening,
+        )
+        .await;
+        held.until_retry().await;
+        assert_eq!(held.steer("two", "qm_2").await, SteerWrite::Pending);
+        assert_eq!(
+            receipts(&held.until_completed().await),
+            vec![("qm_2".to_owned(), true, true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn recorded_codex_user_items_confirm_an_ordinary_steer_once() {
+        let started = user_item("item/started", "turn-1", Some("qm_1"));
+        let completed = user_item("item/completed", "turn-1", Some("qm_1"));
+        let steer = format!(r#"printf '%s\n' '{started}' '{completed}'; completed turn-1"#);
+        let mut fake = Fake::with_first(
+            "start turn-1",
+            RETRY_RUNS,
+            &steer,
+            Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(fake.steer("follow-up", "qm_1").await, SteerWrite::Pending);
+        assert_eq!(
+            receipts(&fake.until_completed().await),
+            vec![("qm_1".to_owned(), true, true)]
         );
     }
 
@@ -4662,13 +4767,12 @@ done
     /// replacement turn in order, each answered ahead of the turn's end.
     #[tokio::test]
     async fn steers_during_the_backoff_reach_the_replacement_in_order() {
-        let mut fake = Fake::start(
-            RETRY_RUNS,
-            r#"printf '{"method":"item/started","params":{"threadId":"thread-1","turnId":"turn-%s","item":{"type":"userMessage","clientUserMessageId":"qm_%s"}}}\n' "$n" "$s"
-              if [ "$s" -ge 2 ]; then finish "turn-$n"; fi"#,
-            Duration::from_millis(300),
-        )
-        .await;
+        let echo = user_item("item/started", "turn-2", Some("qm_%s"));
+        let steer = format!(
+            r#"printf '{echo}\n' "$s"
+              if [ "$s" -ge 2 ]; then finish "turn-$n"; fi"#
+        );
+        let mut fake = Fake::start(RETRY_RUNS, &steer, Duration::from_millis(300)).await;
         fake.until_retry().await;
         assert_eq!(fake.steer("first", "qm_1").await, SteerWrite::Pending);
         assert_eq!(fake.steer("second", "qm_2").await, SteerWrite::Pending);
