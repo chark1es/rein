@@ -4,6 +4,7 @@ import "@/styles/secrets.css";
 import { ExternalLinkIcon, EyeIcon, EyeOffIcon, KeyRoundIcon, LockIcon } from "lucide-react";
 import { type FormEvent, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { HeldButton } from "@/components/ui/tooltip";
 import type { SecretRequestField } from "@/gen";
 import { errorWords, ReinRequestError } from "@/lib/client/errors";
 import { absoluteTime } from "@/lib/format";
@@ -189,14 +190,14 @@ function SecretForm({ item, threadId }: { item: SecretRequestItem; threadId: str
         >
           {t("card.decline")}
         </button>
-        <button
+        <HeldButton
           type="submit"
           className="q-btn primary"
-          disabled={busy !== null || !complete}
-          title={complete ? undefined : t("card.fillEvery")}
+          disabled={busy !== null}
+          reason={complete ? null : t("card.fillEvery")}
         >
           <SwapLabel labels={[t("card.save"), t("card.saving")]} on={busy === "save"} />
-        </button>
+        </HeldButton>
       </div>
     </form>
   );

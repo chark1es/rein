@@ -199,27 +199,26 @@ export function ChangesSection({
                 const block = revertBlock(file);
                 return (
                   <div key={file.path} style={{ display: "flex", alignItems: "center", gap: 2 }}>
-                    <button
-                      type="button"
-                      className="q-fr"
-                      title={file.path}
-                      onClick={() => openInIde(file.path)}
-                    >
-                      <FileIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                      <span className="p q-mono">
-                        <span>{directory}</span>
-                        {name}
-                      </span>
-                      {shownAsNew(file) ? (
-                        <span className="q-badge ok" style={{ height: 18 }}>
-                          {t("changes.new")}
+                    <Tip lazy silent label={file.path}>
+                      <button type="button" className="q-fr" onClick={() => openInIde(file.path)}>
+                        <FileIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                        <span className="p q-mono">
+                          <span>{directory}</span>
+                          {name}
                         </span>
-                      ) : null}
-                      <span className="q-num q-pm">
-                        <span className="q-add">+{file.added}</span>
-                        {file.removed > 0 ? <span className="q-del"> −{file.removed}</span> : null}
-                      </span>
-                    </button>
+                        {shownAsNew(file) ? (
+                          <span className="q-badge ok" style={{ height: 18 }}>
+                            {t("changes.new")}
+                          </span>
+                        ) : null}
+                        <span className="q-num q-pm">
+                          <span className="q-add">+{file.added}</span>
+                          {file.removed > 0 ? (
+                            <span className="q-del"> −{file.removed}</span>
+                          ) : null}
+                        </span>
+                      </button>
+                    </Tip>
                     <Tip
                       label={
                         block ? blockLabel(block, t) : t("changes.revertFile", { name: file.path })

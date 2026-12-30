@@ -73,7 +73,7 @@ function DefaultPicker({
           </Tip>
           <PopoverContent
             align="end"
-            className="flex w-96 flex-col overflow-hidden p-0"
+            className="flex w-96 flex-col overflow-hidden p-0 [scrollbar-gutter:auto]"
             initialFocus={() => input.current}
           >
             <PopoverTitle className="sr-only">{title}</PopoverTitle>

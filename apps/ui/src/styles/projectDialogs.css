@@ -84,7 +84,9 @@
 .q-fb-list {
   height: 196px;
   overflow: auto;
+  scrollbar-gutter: stable;
   padding: 4px;
+  padding-inline-end: max(0px, calc(4px - var(--bar-room)));
 }
 .q-fb-row {
   display: flex;
@@ -262,9 +264,11 @@
 .q-imp-list {
   max-height: 224px;
   overflow: auto;
+  scrollbar-gutter: stable;
   border-radius: 8px;
   box-shadow: inset 0 0 0 1px var(--line);
   padding: 4px;
+  padding-inline-end: max(0px, calc(4px - var(--bar-room)));
 }
 
 .q-imp-group + .q-imp-group {
@@ -374,12 +378,14 @@
 }
 
 /* Git actions: the branch's own state, quiet enough to sit in a dialog. */
-/* The room of a short status with its files, held while it is read. */
+/* One height, whatever it holds: what is read late, a file more or a note takes
+   its room from the list, never from what stands under the box. */
 .q-git-status {
-  min-height: 116px;
-  align-content: start;
-  display: grid;
+  display: flex;
+  flex: none;
+  flex-direction: column;
   gap: 10px;
+  height: 208px;
   padding: 10px 12px;
   border-radius: 8px;
   background: var(--bg-sunk);
@@ -387,6 +393,7 @@
 }
 .q-git-meta {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 10px;
   color: var(--fg-3);
@@ -395,15 +402,18 @@
 .q-git-changes {
   display: grid;
   gap: 8px;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  /* The gutter reaches into the box's padding. */
+  margin-inline-end: calc(-1 * min(12px, var(--bar-room)));
 }
 .q-git-changes-row {
   display: grid;
   gap: 4px;
 }
 .q-git-paths {
-  max-height: 84px;
-  overflow: auto;
-  scrollbar-gutter: stable;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -441,13 +451,14 @@
   color: var(--fg-3);
 }
 .q-git-note {
+  flex: none;
   margin: 0;
   font-size: 12px;
   color: var(--fg-3);
 }
 @media (pointer: coarse) {
-  .q-git-paths:has(.q-git-path) {
-    max-height: 176px;
+  .q-git-status {
+    height: 264px;
   }
   .q-git-path {
     min-height: 44px;

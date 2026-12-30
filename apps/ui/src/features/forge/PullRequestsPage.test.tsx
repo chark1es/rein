@@ -1145,7 +1145,7 @@ describe("the thread a pull request goes to", () => {
     ]);
     render(<PullRequestsPage />);
     const button = () => screen.getByRole<HTMLButtonElement>("button", { name: "Open PR" });
-    await waitFor(() => expect(button().disabled).toBe(false));
+    await waitFor(() => expect(button().matches(":disabled, [aria-disabled]")).toBe(false));
     await waitFor(() => expect(requestsOfType("forge_repo_info")).toBe(1));
     await act(async () => undefined);
     fireEvent.click(button());
@@ -1163,7 +1163,12 @@ describe("the thread a pull request goes to", () => {
     render(<PullRequestsPage />);
     await waitFor(() => expect(requestsOfType("forge_detect_repo")).toBe(1));
     await act(async () => undefined);
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Open PR" }).disabled).toBe(true);
+    // Off, and it can still be reached to hear why.
+    const open = screen.getByRole("button", { name: "Open PR" });
+    expect(open.getAttribute("aria-disabled")).toBe("true");
+    expect(open.getAttribute("aria-description")).toBeTruthy();
+    fireEvent.click(open);
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.queryByRole("radio", { name: "This branch" })).toBeNull();
   });
 });
@@ -1196,7 +1201,7 @@ describe("a pull request being written", () => {
   ) {
     withThreads(threads, answer);
     render(<PullRequestsPage />);
-    await waitFor(() => expect(button().disabled).toBe(false));
+    await waitFor(() => expect(button().matches(":disabled, [aria-disabled]")).toBe(false));
     await act(async () => undefined);
     fireEvent.click(button());
     await screen.findByLabelText("Pull request title");
@@ -1297,7 +1302,7 @@ describe("a pull request being written", () => {
 
     fireEvent.click(await screen.findByRole("combobox", { name: /^Repository/ }));
     fireEvent.click(await screen.findByRole("option", { name: /gadget/ }));
-    await waitFor(() => expect(button().disabled).toBe(false));
+    await waitFor(() => expect(button().matches(":disabled, [aria-disabled]")).toBe(false));
     fireEvent.click(button());
     expect(title().value).toBe("G");
     expect(body().value).toBe("");

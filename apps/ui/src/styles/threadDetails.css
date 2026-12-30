@@ -559,7 +559,7 @@
 .q-resume-act.primary {
   color: var(--accent);
 }
-.q-resume-act:disabled {
+.q-resume-act:is(:disabled, [aria-disabled="true"]) {
   opacity: var(--disabled-opacity);
 }
 .q-resume-act:focus-visible {

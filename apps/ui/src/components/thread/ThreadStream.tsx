@@ -8,6 +8,8 @@ import { ArrowDownIcon, CircleCheckIcon, RotateCcwIcon, XIcon } from "lucide-rea
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
+import { Tip } from "@/components/ui/tooltip";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import { TimelineNav } from "@/features/timeline/TimelineNav";
 import { type TimelinePlace, TimelineReader } from "@/features/timeline/timeline";
@@ -101,15 +103,16 @@ export function PendingTurn({ threadId, message }: { threadId: string; message: 
           <span className={uncertain ? undefined : "q-unsent"}>
             {uncertain ? tc("queue.maybeDelivered") : t("stream.notSent")}
           </span>
-          <button
-            type="button"
-            className="q-btn ghost q-edit-here"
-            onClick={() => retryUnsentMessage(threadId, message.id)}
-            title={uncertain ? tc("queue.sendAgainTitle") : undefined}
-          >
-            <RotateCcwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            {uncertain ? tc("queue.sendAgain") : t("stream.retry")}
-          </button>
+          <Tip lazy label={tc("queue.sendAgainTitle")} disabled={!uncertain}>
+            <button
+              type="button"
+              className="q-btn ghost q-edit-here"
+              onClick={() => retryUnsentMessage(threadId, message.id)}
+            >
+              <RotateCcwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+              <SwapLabel labels={[t("stream.retry"), tc("queue.sendAgain")]} on={uncertain} />
+            </button>
+          </Tip>
           <button
             type="button"
             className="q-btn ghost q-edit-here"
@@ -656,11 +659,10 @@ export function ThreadStream({
                 if (earlierReady || earlierFailed) void loadEarlierTurns(threadId);
               }}
             >
-              {loadingEarlier
-                ? t("stream.loadingEarlier")
-                : earlierFailed
-                  ? t("stream.earlierRetry")
-                  : t("stream.earlier")}
+              <SwapLabel
+                labels={[t("stream.earlier"), t("stream.loadingEarlier"), t("stream.earlierRetry")]}
+                on={loadingEarlier ? 1 : earlierFailed ? 2 : 0}
+              />
             </button>
           </div>
         ) : null}

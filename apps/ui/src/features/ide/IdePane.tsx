@@ -4,7 +4,6 @@ import {
   FileCodeIcon,
   GitBranchIcon,
   HandIcon,
-  Loader2Icon,
   SearchIcon,
   TriangleAlertIcon,
   WifiOffIcon,
@@ -16,6 +15,7 @@ import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { type ChipOption, ChipSelect } from "@/components/common/ChipSelect";
 import { EmptyState } from "@/components/common/EmptyState";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { SidebarReveal } from "@/components/shell/Sidebar";
 import { ViewCluster } from "@/components/thread/ThreadHeader";
 import { Button } from "@/components/ui/button";
@@ -257,7 +257,7 @@ export function IdePane() {
   const [cursor, setCursor] = useState<CursorPosition>({ line: 1, column: 1 });
   const [pendingClose, setPendingClose] = useState<IdeTab | null>(null);
   const [closing, setClosing] = useState(false);
-  const [resolving, setResolving] = useState(false);
+  const [resolving, setResolving] = useState<"mine" | "theirs" | null>(null);
   // The question names a tab of the workspace it was asked in.
   // biome-ignore lint/correctness/useExhaustiveDependencies: the workspace is the trigger.
   useEffect(() => setPendingClose(null), [state.workspaceKey]);
@@ -683,7 +683,9 @@ export function IdePane() {
             <Tip label={t("header.backToThread")} command="view.toggle">
               <button type="button" className="q-tchip" onClick={backToThread}>
                 <AgentGlyph glyph={glyph} size={14} />
-                <span className="t">{thread.title}</span>
+                <span className="t" dir="auto">
+                  {thread.title}
+                </span>
                 {thread.needs_attention ? (
                   <span className="s">{t("header.needsApproval")}</span>
                 ) : null}
@@ -712,13 +714,21 @@ export function IdePane() {
         />
 
         <div className="q-ebar">
-          <Tip label={pathCopied ? t("common:copied") : t("workspace.copyPath")}>
+          <Tip
+            lazy
+            label={
+              // The path is cut in a narrow pane.
+              <span className="grid gap-0.5">
+                <span className="q-mono">{shownPath}</span>
+                <span>{pathCopied ? t("common:copied") : t("workspace.copyPath")}</span>
+              </span>
+            }
+          >
             <button
               type="button"
               className="q-mono -mx-1 inline-flex min-w-0 items-center gap-1.5 rounded-sm px-1 text-left transition-colors hover:bg-hover"
               // The bar names what the main area shows: the diff's file while the
               // diff is open (it can outlive its tab), the editor's file otherwise.
-              title={shownPath}
               style={{
                 fontSize: 12,
                 color: "var(--fg)",
@@ -1054,8 +1064,7 @@ export function IdePane() {
               {t("save.discard")}
             </Button>
             <Button onClick={() => void saveAndClose()} disabled={closing}>
-              {closing ? <Loader2Icon className="animate-spin" aria-hidden /> : null}
-              {t("save.saveAndClose")}
+              <SwapLabel labels={[t("save.saveAndClose"), t("common:saving")]} on={closing} />
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1105,30 +1114,35 @@ export function IdePane() {
             </Button>
             <Button
               variant="secondary"
-              disabled={resolving}
+              disabled={resolving !== null}
               onClick={() => {
                 const path = state.conflict?.path ?? "";
-                setResolving(true);
+                setResolving("theirs");
                 void session
                   .resolveConflictTakeTheirs()
                   .catch((error) => reloadFailed(path, error))
-                  .finally(() => setResolving(false));
+                  .finally(() => setResolving(null));
               }}
             >
-              {state.conflict?.deleted ? t("conflict.leaveDeleted") : t("conflict.takeTheirs")}
+              <SwapLabel
+                labels={[t("conflict.takeTheirs"), t("conflict.leaveDeleted")]}
+                on={state.conflict?.deleted === true}
+              />
             </Button>
             <Button
-              disabled={resolving}
+              disabled={resolving !== null}
               onClick={() => {
-                setResolving(true);
+                setResolving("mine");
                 void session
                   .resolveConflictKeepMine()
                   .catch(toastError)
-                  .finally(() => setResolving(false));
+                  .finally(() => setResolving(null));
               }}
             >
-              {resolving ? <Loader2Icon className="animate-spin" aria-hidden /> : null}
-              {state.conflict?.deleted ? t("conflict.recreate") : t("conflict.keepMine")}
+              <SwapLabel
+                labels={[t("conflict.keepMine"), t("conflict.recreate"), t("common:saving")]}
+                on={resolving === "mine" ? 2 : state.conflict?.deleted === true}
+              />
             </Button>
           </DialogFooter>
         </DialogContent>

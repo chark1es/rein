@@ -18,7 +18,9 @@ import {
 import { memo, type ReactNode, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
+import { HeldButton, Tip } from "@/components/ui/tooltip";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import { ChangeSetCard } from "@/features/changes/ChangeSetCard";
 import { goalPromptKind, isGoalPromptItem } from "@/features/goals/goalItems";
@@ -120,9 +122,11 @@ function TurnMenu({
   const { t } = useTranslation("thread");
   return (
     <Menu>
-      <MenuTrigger className={className} aria-label={label} title={label}>
-        <MoreHorizontalIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-      </MenuTrigger>
+      <Tip lazy label={label}>
+        <MenuTrigger className={className} aria-label={label}>
+          <MoreHorizontalIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+        </MenuTrigger>
+      </Tip>
       <MenuContent align="end" className="w-44">
         <MenuItem icon={<GitForkIcon />} onSelect={() => void forkThread(threadId, turnId)}>
           {t("turn.forkFromHere")}
@@ -161,7 +165,7 @@ function GoalPromptRow({ item, at }: { item: MessageItem; at: string }) {
             aria-expanded={open}
             onClick={() => setOpen((value) => !value)}
           >
-            {open ? t("turn.goalPrompt.hide") : t("turn.goalPrompt.show")}
+            <SwapLabel labels={[t("turn.goalPrompt.show"), t("turn.goalPrompt.hide")]} on={open} />
           </button>
         ) : null}
         <span className="when">{absoluteTime(at)}</span>
@@ -206,16 +210,15 @@ const UserMessage = memo(function UserMessage({
         {item.text ? <MessageCopyButton text={item.text} /> : null}
         <span>{absoluteTime(at)}</span>
         {onEdit ? (
-          <button
-            type="button"
+          <HeldButton
             className="q-btn ghost q-edit-here q-inline-end"
-            disabled={Boolean(editDisabledReason)}
-            title={editDisabledReason ?? t("turn.editHint")}
+            reason={editDisabledReason ?? null}
+            tip={t("turn.editHint")}
             onClick={() => onEdit(item)}
           >
             <PencilLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
             {t("turn.editFromHere")}
-          </button>
+          </HeldButton>
         ) : null}
       </div>
     </div>

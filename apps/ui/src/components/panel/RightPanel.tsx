@@ -80,25 +80,26 @@ function PanelTabItem({
   children?: ReactNode;
 }) {
   return (
-    <TabsTab
-      value={value}
-      title={hint ?? label}
-      // The hit area reaches halfway into the gaps around a lone icon.
-      className="group/ptab before:absolute before:-inset-x-2 before:inset-y-0 data-selected:shrink"
-    >
-      <Icon className="q-icon" strokeWidth={1.5} aria-hidden />
-      <span
-        className={cn(
-          "min-w-0 truncate",
-          crowded
-            ? "@max-[780px]/rp:group-not-data-selected/ptab:sr-only"
-            : "@max-[620px]/rp:group-not-data-selected/ptab:sr-only",
-        )}
+    <Tip lazy label={hint ?? label} silent={hint === undefined}>
+      <TabsTab
+        value={value}
+        // The hit area reaches halfway into the gaps around a lone icon.
+        className="group/ptab before:absolute before:-inset-x-2 before:inset-y-0 data-selected:shrink"
       >
-        {label}
-      </span>
-      {children}
-    </TabsTab>
+        <Icon className="q-icon" strokeWidth={1.5} aria-hidden />
+        <span
+          className={cn(
+            "min-w-0 truncate",
+            crowded
+              ? "@max-[780px]/rp:group-not-data-selected/ptab:sr-only"
+              : "@max-[620px]/rp:group-not-data-selected/ptab:sr-only",
+          )}
+        >
+          {label}
+        </span>
+        {children}
+      </TabsTab>
+    </Tip>
   );
 }
 

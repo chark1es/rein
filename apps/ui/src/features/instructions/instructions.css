@@ -237,6 +237,7 @@
   width: 380px;
   max-width: calc(100vw - 32px);
   padding: 12px 12px 10px;
+  padding-inline-end: max(0px, calc(12px - var(--bar-room)));
   display: flex;
   flex-direction: column;
   gap: 10px;

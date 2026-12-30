@@ -47,7 +47,6 @@ export function QuestionFields({
                       className="q-btn secondary q-ask-opt"
                       aria-pressed={picked}
                       disabled={disabled}
-                      title={option.description ?? undefined}
                       onClick={() => {
                         if (draft.oneTap) {
                           const optionId = draft.optionId({ index, key });

@@ -2,6 +2,7 @@ import { GitPullRequestIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { EmptyState } from "@/components/common/EmptyState";
 import type { ForgeRepoRef } from "@/gen";
 import { accountName, forgeLabel } from "../store";
 import type { PrRoute, RouteComputer } from "./usePrRoute";
@@ -43,33 +44,28 @@ export function RoutePicker({ route, repo }: { route: PrRoute; repo: ForgeRepoRe
 export function RouteOffer({ route, repo }: { route: PrRoute; repo: ForgeRepoRef }) {
   const { t } = useTranslation("pullRequests");
   return (
-    <div className="q-center-empty">
-      <div className="q-empty w-105">
-        <GitPullRequestIcon className="q-icon s22 q-faint" strokeWidth={1.5} aria-hidden />
-        <h3>
-          {t("route.offerTitle", {
-            computer: route.frontName,
-            repo: `${repo.owner}/${repo.repo}`,
+    <EmptyState
+      fill
+      icon={GitPullRequestIcon}
+      title={t("route.offerTitle", {
+        computer: route.frontName,
+        repo: `${repo.owner}/${repo.repo}`,
+      })}
+      description={t("route.offerBody")}
+      action={route.offers.map((computer) => (
+        <button
+          key={computer.key}
+          type="button"
+          className="q-btn secondary"
+          onClick={() => route.choose(computer.key)}
+        >
+          {t("route.offerUse", {
+            computer: computer.name,
+            username: computer.account ? accountName(computer.account) : "",
           })}
-        </h3>
-        <p>{t("route.offerBody")}</p>
-        <div className="flex flex-wrap justify-center gap-1.5">
-          {route.offers.map((computer) => (
-            <button
-              key={computer.key}
-              type="button"
-              className="q-btn secondary"
-              onClick={() => route.choose(computer.key)}
-            >
-              {t("route.offerUse", {
-                computer: computer.name,
-                username: computer.account ? accountName(computer.account) : "",
-              })}
-            </button>
-          ))}
-        </div>
-      </div>
-    </div>
+        </button>
+      ))}
+    />
   );
 }
 
@@ -103,25 +99,22 @@ export function AccountPicker({ route, repo }: { route: PrRoute; repo: ForgeRepo
 export function AccountQuestion({ route, repo }: { route: PrRoute; repo: ForgeRepoRef }) {
   const { t } = useTranslation("pullRequests");
   return (
-    <div className="q-center-empty">
-      <div className="q-empty w-105">
-        <GitPullRequestIcon className="q-icon s22 q-faint" strokeWidth={1.5} aria-hidden />
-        <h3>{t("account.askTitle", { repo: `${repo.owner}/${repo.repo}` })}</h3>
-        <p>{t("account.askBody", { computer: route.name })}</p>
-        <div className="flex flex-wrap justify-center gap-1.5">
-          {route.account.candidates.map((candidate) => (
-            <button
-              key={candidate.account_id}
-              type="button"
-              className="q-btn secondary"
-              onClick={() => route.chooseAccount(candidate.account_id)}
-            >
-              {t("account.use", { username: accountName(candidate) })}
-            </button>
-          ))}
-        </div>
-      </div>
-    </div>
+    <EmptyState
+      fill
+      icon={GitPullRequestIcon}
+      title={t("account.askTitle", { repo: `${repo.owner}/${repo.repo}` })}
+      description={t("account.askBody", { computer: route.name })}
+      action={route.account.candidates.map((candidate) => (
+        <button
+          key={candidate.account_id}
+          type="button"
+          className="q-btn secondary"
+          onClick={() => route.chooseAccount(candidate.account_id)}
+        >
+          {t("account.use", { username: accountName(candidate) })}
+        </button>
+      ))}
+    />
   );
 }
 

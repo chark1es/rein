@@ -3,6 +3,7 @@ import "./tryPrompt.css";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { reasonLabel } from "@/features/memory/labels";
@@ -171,7 +172,10 @@ export function TryPrompt({
                 aria-expanded={showText}
                 onClick={() => setShowText(!showText)}
               >
-                {showText ? t("tryPrompt.hideText") : t("tryPrompt.showText")}
+                <SwapLabel
+                  labels={[t("tryPrompt.showText"), t("tryPrompt.hideText")]}
+                  on={showText}
+                />
               </button>
               {showText ? <pre className="q-ins-text">{preview.text}</pre> : null}
             </>

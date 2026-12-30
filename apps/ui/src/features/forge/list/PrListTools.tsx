@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -77,7 +78,10 @@ export function PrListTools({
       />
       <Menu>
         <MenuTrigger className="q-btn ghost">
-          {filters > 0 ? t("refine.active", { count: filters }) : t("refine.label")}
+          <SwapLabel
+            labels={[t("refine.label"), t("refine.active", { count: Math.max(filters, 1) })]}
+            on={filters > 0}
+          />
         </MenuTrigger>
         <MenuContent align="end" className="min-w-52">
           <Choices
@@ -252,7 +256,7 @@ function SaveView({
           {t("common:cancel")}
         </Button>
         <Button disabled={!name.trim()} onClick={save}>
-          {taken ? t("views.replace") : t("common:save")}
+          <SwapLabel labels={[t("common:save"), t("views.replace")]} on={taken} />
         </Button>
       </DialogFooter>
     </>

@@ -347,23 +347,23 @@ export function ImageAnnotator({
               className="m-0 flex min-w-0 items-center gap-0.5 border-0 p-0"
             >
               {ANNOTATION_COLORS.map((swatch) => (
-                <button
-                  key={swatch.id}
-                  type="button"
-                  aria-pressed={color === swatch.value}
-                  aria-label={colorName(swatch.id)}
-                  title={colorName(swatch.id)}
-                  onClick={() => setColor(swatch.value)}
-                  className={cn(
-                    "flex size-8 items-center justify-center rounded-md transition-colors duration-micro hover:bg-fill focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none sm:size-7",
-                    color === swatch.value && "bg-fill-2",
-                  )}
-                >
-                  <span
-                    className="size-4 rounded-full ring-1 ring-black/15 ring-inset dark:ring-white/25"
-                    style={{ background: swatch.value }}
-                  />
-                </button>
+                <Tip key={swatch.id} lazy label={colorName(swatch.id)}>
+                  <button
+                    type="button"
+                    aria-pressed={color === swatch.value}
+                    aria-label={colorName(swatch.id)}
+                    onClick={() => setColor(swatch.value)}
+                    className={cn(
+                      "flex size-8 items-center justify-center rounded-md transition-colors duration-micro hover:bg-fill focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none sm:size-7",
+                      color === swatch.value && "bg-fill-2",
+                    )}
+                  >
+                    <span
+                      className="size-4 rounded-full ring-1 ring-black/15 ring-inset dark:ring-white/25"
+                      style={{ background: swatch.value }}
+                    />
+                  </button>
+                </Tip>
               ))}
             </fieldset>
             <span className="grow" />

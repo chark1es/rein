@@ -22,7 +22,7 @@ import {
 import { useTranslation } from "react-i18next";
 
 import { Skeleton } from "@/components/ui/skeleton";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { Tip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { whenBackOnline } from "@/features/attachments/download";
 import { LazyImageViewer } from "@/features/attachments/LazyMedia";
 import {
@@ -244,22 +244,23 @@ function ReadyImage({ blob, label }: { blob: BlobInfo; label: string }) {
 
   if (error) return <ImageFallback name={blob.name} reason={t("messageImage.failed")} />;
   return (
-    <button
-      ref={node}
-      type="button"
-      className="md-img-frame"
-      aria-label={t("attachments.open", { name: label })}
-      title={label}
-      onClick={() => gallery?.open(key)}
-    >
-      {url ? (
-        <img src={url} alt={label} draggable={false} />
-      ) : (
-        <span className="q-skel-wait md-img-skel" aria-hidden>
-          <Skeleton shape="block" className="size-full rounded-none" />
-        </span>
-      )}
-    </button>
+    <Tip lazy label={label}>
+      <button
+        ref={node}
+        type="button"
+        className="md-img-frame"
+        aria-label={t("attachments.open", { name: label })}
+        onClick={() => gallery?.open(key)}
+      >
+        {url ? (
+          <img src={url} alt={label} draggable={false} />
+        ) : (
+          <span className="q-skel-wait md-img-skel" aria-hidden>
+            <Skeleton shape="block" className="size-full rounded-none" />
+          </span>
+        )}
+      </button>
+    </Tip>
   );
 }
 

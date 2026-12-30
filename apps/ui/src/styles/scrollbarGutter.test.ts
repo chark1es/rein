@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 /**
@@ -7,7 +7,13 @@ import { describe, expect, it } from "vitest";
  * scrollers below keep the bar's room at all times (`scrollbar-gutter`), and
  * what sits beside them gives the same room back through `--bar-room`.
  */
-const css = ["./quiet.css", "./projectDialogs.css"]
+const css = [
+  "./quiet.css",
+  "./projectDialogs.css",
+  "./usage.css",
+  "../features/issues/issues.css",
+  "../features/forge/discussion/discussion.css",
+]
   .map((sheet) => readFileSync(new URL(sheet, import.meta.url), "utf8"))
   .join("\n")
   .replace(/\/\*[\s\S]*?\*\//g, "");
@@ -21,15 +27,53 @@ function rule(selector: string): string {
 }
 
 describe("scrollbar gutters", () => {
-  it.each([".q-stream", ".q-page", ".q-draft-stage"])(
+  it.each([".q-stream", ".q-page", ".q-draft-stage", ".q-scroll-mid"])(
     "%s keeps the bar's room on both sides of its centred column",
     (selector) => {
       expect(rule(selector)).toMatch(/scrollbar-gutter:\s*stable both-edges/);
     },
   );
 
-  it.each([".q-side-list", ".q-git-paths"])("%s keeps the bar's room", (selector) => {
+  // Lists and panels whose content changes while they are looked at.
+  it.each([
+    ".q-side-list",
+    ".q-git-changes",
+    ".q-scroll",
+    ".q-ph-body",
+    ".q-term-list",
+    ".q-diff-files",
+    ".q-pr-picks",
+    ".q-comp-menu-list",
+    ".q-tg-pick",
+    ".q-imp-list",
+    ".q-fb-list",
+    ".q-merge-list",
+    ".q-issues-list",
+    ".q-issues-detail",
+    ".q-dsc-choices",
+  ])("%s keeps the bar's room", (selector) => {
     expect(rule(selector)).toMatch(/scrollbar-gutter:\s*stable;/);
+  });
+
+  it("keeps no room in a popover whose list scrolls instead", () => {
+    const root = new URL("../", import.meta.url);
+    const popovers = readdirSync(root, { recursive: true, encoding: "utf8" })
+      .filter((file) => file.endsWith(".tsx") && !file.endsWith(".test.tsx"))
+      .flatMap((file) =>
+        [
+          ...readFileSync(new URL(file.replace(/\\/g, "/"), root), "utf8").matchAll(
+            /<PopoverContent\b[\s\S]*?\n\s*>/g,
+          ),
+        ].map(([tag]) => ({ file, tag })),
+      )
+      .filter(({ tag }) => tag.includes("overflow-hidden"));
+    expect(popovers.length).toBeGreaterThan(2);
+    // The ones that scroll as a whole keep it themselves.
+    expect(readFileSync(new URL("components/ui/popover.tsx", root), "utf8")).toContain(
+      "[scrollbar-gutter:stable]",
+    );
+    const double = popovers.filter(({ tag }) => !tag.includes("[scrollbar-gutter:auto]"));
+    expect(double.map(({ file }) => file)).toEqual([]);
   });
 
   it("gives the room back, so the stream lines up with the composer", () => {

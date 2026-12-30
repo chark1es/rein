@@ -15,6 +15,7 @@ import { useTranslation } from "react-i18next";
 
 import { BusyIcon } from "@/components/common/BusyIcon";
 import { Menu, MenuContent, MenuNote, MenuTrigger } from "@/components/ui/menu";
+import { Tip } from "@/components/ui/tooltip";
 import type { RuntimeMode } from "@/gen";
 import { type ModeChoice, modeLabel } from "@/lib/threadControls";
 import { cn } from "@/lib/utils";
@@ -136,24 +137,25 @@ export function PermissionPicker({
         onOpenChange?.(next);
       }}
     >
-      <MenuTrigger
-        className={hiddenTrigger ? "q-perm-anchor" : cn(triggerClassName, "shrink-0")}
-        disabled={disabled}
-        aria-label={name}
-        title={hiddenTrigger ? undefined : name}
-        tabIndex={hiddenTrigger ? -1 : undefined}
-        aria-hidden={hiddenTrigger ? true : undefined}
-        data-permission-trigger=""
-        data-pending={pending ?? undefined}
-      >
-        {/* The same size as the icon it stands in for: nothing beside it moves. */}
-        {pending ? (
-          <BusyIcon className="s14 shrink-0" />
-        ) : (
-          <Icon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
-        )}
-        {showLabel ? <span className="truncate">{modeLabel(value)}</span> : null}
-      </MenuTrigger>
+      <Tip lazy label={name} disabled={hiddenTrigger}>
+        <MenuTrigger
+          className={hiddenTrigger ? "q-perm-anchor" : cn(triggerClassName, "shrink-0")}
+          disabled={disabled}
+          aria-label={name}
+          tabIndex={hiddenTrigger ? -1 : undefined}
+          aria-hidden={hiddenTrigger ? true : undefined}
+          data-permission-trigger=""
+          data-pending={pending ?? undefined}
+        >
+          {/* The same size as the icon it stands in for: nothing beside it moves. */}
+          {pending ? (
+            <BusyIcon className="s14 shrink-0" />
+          ) : (
+            <Icon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
+          )}
+          {showLabel ? <span className="truncate">{modeLabel(value)}</span> : null}
+        </MenuTrigger>
+      </Tip>
       {/* The closing menu puts the focus on its trigger, whose name says it. One
           out of sight has no name to read, and the focus goes elsewhere. */}
       {hiddenTrigger ? (

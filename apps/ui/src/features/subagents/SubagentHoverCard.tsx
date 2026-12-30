@@ -61,7 +61,9 @@ function Content({ row, harness }: { row: SubagentRow; harness: HarnessKind }) {
     .join(" · ");
   return (
     <div className="q-sub-hc" data-subagent-hover>
-      <div className="q-sub-hc-t">{row.title}</div>
+      <div className="q-sub-hc-t" dir="auto">
+        {row.title}
+      </div>
       <div className="q-sub-hc-r">
         <BotIcon className="q-icon s12" strokeWidth={1.5} aria-hidden />
         <span className="q-mono q-sub-hc-m">

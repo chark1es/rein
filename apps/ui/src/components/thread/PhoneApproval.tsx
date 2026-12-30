@@ -92,7 +92,7 @@ export function PhoneApprovalSheet({
                 : t("approval.phone.reviewRequestOn", { host: askerHost })}
             </SheetTitle>
             <SheetDescription className="truncate">
-              {harness} · {thread.title}
+              {harness} · <bdi>{thread.title}</bdi>
             </SheetDescription>
           </div>
         </SheetHeader>

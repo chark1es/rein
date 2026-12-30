@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Tip } from "@/components/ui/tooltip";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
@@ -60,6 +61,13 @@ export function QueuedTurn({
   const { t } = useTranslation(["composer", "common"]);
   const steers =
     isTurnRunning(summary) && message.steerable && summary.turn_controls?.steer_ready !== false;
+  const sendTip = message.delivery_unknown
+    ? t("queue.sendAgainTitle")
+    : steers
+      ? t(summary.turn_controls?.steer_mode === "restart" ? "queue.restart" : "queue.steerTitle")
+      : isTurnRunning(summary)
+        ? t("queue.frontTitle")
+        : t("queue.sendNow");
   return (
     <div className="q-queued" data-editing={editing || undefined}>
       <div className="q-queued-h">
@@ -79,55 +87,51 @@ export function QueuedTurn({
         <MessageAttachments attachments={message.attachments} align="start" />
       ) : null}
       <div className="q-queued-a">
-        <button
-          type="button"
-          className="q-btn ghost"
-          onClick={() => void sendQueuedNow(threadId, message.message_id)}
-          title={
-            message.delivery_unknown
-              ? t("queue.sendAgainTitle")
-              : steers
-                ? t(
-                    summary.turn_controls?.steer_mode === "restart"
-                      ? "queue.restart"
-                      : "queue.steerTitle",
-                  )
-                : isTurnRunning(summary)
-                  ? t("queue.frontTitle")
-                  : t("queue.sendNow")
-          }
+        <Tip lazy label={sendTip}>
+          <button
+            type="button"
+            className="q-btn ghost"
+            onClick={() => void sendQueuedNow(threadId, message.message_id)}
+          >
+            <CornerDownRightIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            <SwapLabel
+              labels={[t("queue.sendNow"), t("queue.front"), t("queue.sendAgain")]}
+              on={message.delivery_unknown ? 2 : isTurnRunning(summary) && !steers}
+            />
+          </button>
+        </Tip>
+        <Tip lazy label={t("queue.editTitle")}>
+          <button
+            type="button"
+            className="q-btn ghost"
+            onClick={() =>
+              window.dispatchEvent(
+                new CustomEvent("rein:edit-queued", {
+                  detail: { threadId, message },
+                }),
+              )
+            }
+          >
+            <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            {t("common:edit")}
+          </button>
+        </Tip>
+        <Tip
+          lazy
+          label={message.delivery_unknown ? t("queue.discardTitle") : t("queue.removeTitle")}
         >
-          <CornerDownRightIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {message.delivery_unknown
-            ? t("queue.sendAgain")
-            : isTurnRunning(summary) && !steers
-              ? t("queue.front")
-              : t("queue.sendNow")}
-        </button>
-        <button
-          type="button"
-          className="q-btn ghost"
-          onClick={() =>
-            window.dispatchEvent(
-              new CustomEvent("rein:edit-queued", {
-                detail: { threadId, message },
-              }),
-            )
-          }
-          title={t("queue.editTitle")}
-        >
-          <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {t("common:edit")}
-        </button>
-        <button
-          type="button"
-          className="q-btn ghost"
-          onClick={() => void removeQueuedMessage(threadId, message.message_id)}
-          title={message.delivery_unknown ? t("queue.discardTitle") : t("queue.removeTitle")}
-        >
-          <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {message.delivery_unknown ? t("queue.discard") : t("common:remove")}
-        </button>
+          <button
+            type="button"
+            className="q-btn ghost"
+            onClick={() => void removeQueuedMessage(threadId, message.message_id)}
+          >
+            <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            <SwapLabel
+              labels={[t("common:remove"), t("queue.discard")]}
+              on={message.delivery_unknown}
+            />
+          </button>
+        </Tip>
         <span className="grow" />
         <Tip label={t("queue.moveUp")}>
           <button

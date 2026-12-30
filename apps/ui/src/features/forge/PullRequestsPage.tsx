@@ -34,6 +34,7 @@ import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { EmptyState } from "@/components/common/EmptyState";
 import { PhoneBackButton, PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
@@ -53,7 +54,7 @@ import {
   SkeletonText,
 } from "@/components/ui/skeleton";
 import { Tabs, TabsCount, TabsList, TabsTab } from "@/components/ui/tabs";
-import { Tip } from "@/components/ui/tooltip";
+import { HeldButton, Tip } from "@/components/ui/tooltip";
 import { PrActions } from "@/features/forge/actions/PrActions";
 import { hasNoActions, PANEL_ACTIONS } from "@/features/forge/actions/plan";
 import { PrArtifacts } from "@/features/forge/artifacts";
@@ -566,25 +567,78 @@ function CheckIcon({ status }: { status: string }) {
   return <CircleDashedIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />;
 }
 
-/** The list before anything is known of it, in the frame it will have. */
-function PrSkeleton() {
+/** Which pull requests the list shows. */
+function ListFilter({
+  lists,
+  value,
+  onChange,
+}: {
+  lists: readonly PrList[];
+  value: PrList;
+  onChange?: (list: PrList) => void;
+}) {
+  const { t } = useTranslation("pullRequests");
+  return (
+    <SegmentedControl
+      className="max-[760px]:order-last max-[760px]:basis-full max-[760px]:overflow-x-auto max-[760px]:[scrollbar-width:none] max-[760px]:[&>[data-slot=segmented-control-item]]:flex-1"
+      aria-label={t("filters.label")}
+      value={value}
+      onValueChange={(next) => {
+        if (next) onChange?.(next as PrList);
+      }}
+    >
+      {lists.map((key) => (
+        <SegmentedControlItem key={key} value={key}>
+          {t(`filters.${key}`)}
+        </SegmentedControlItem>
+      ))}
+    </SegmentedControl>
+  );
+}
+
+const outOfReach = () => undefined;
+
+/**
+ * The list before anything is known of it. What does not depend on an answer is
+ * the real thing, out of reach: the filters take a line of their own up to
+ * 760 px, and the rows below stay where they first stood.
+ */
+function PrSkeleton({ list, refine }: { list: PrList; refine: PrRefine }) {
   const { t } = useTranslation("pullRequests");
   const isPhone = useIsPhone();
+  // "This branch" is offered once a thread with a branch is known.
+  const shown = FILTERS.includes(list) ? list : "open";
   return (
     <main className="q-main" aria-label={t("title")}>
       {isPhone ? <PhoneLargeTitle title={t("title")} /> : null}
       <header className="q-page-head q-pr-list-head">
         {isPhone ? null : <h1>{t("title")}</h1>}
         <Skeleton width={96} height={9} className="q-skel-wait" />
+        <span className="grow" />
+        <div className="contents" inert aria-hidden>
+          <ListFilter lists={FILTERS} value={shown} />
+          <button type="button" className="q-btn secondary" disabled>
+            <GitPullRequestIcon className="q-icon s14" aria-hidden /> {t("open.button")}
+          </button>
+          {isPhone ? null : (
+            <button type="button" className="q-ibtn" aria-label={t("refresh")}>
+              <RefreshCwIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+            </button>
+          )}
+        </div>
       </header>
-      <div className="q-scroll">
-        <LoadingState label={t("loading")}>
-          <div className="q-pr-tools">
-            <Skeleton shape="block" height={28} style={{ flex: 1 }} />
-          </div>
-          <div className="q-rows q-pr-rows">
-            <PrRowsSkeleton rows={5} />
-          </div>
+      <div className="q-scroll q-scroll-mid">
+        <div className="contents" inert aria-hidden>
+          <PrListTools
+            list={shown}
+            lists={FILTERS}
+            refine={refine}
+            onRefine={outOfReach}
+            onApply={outOfReach}
+          />
+        </div>
+        <LoadingState className="q-rows q-pr-rows" label={t("loading")}>
+          <PrRowsSkeleton rows={5} />
         </LoadingState>
       </div>
     </main>
@@ -595,16 +649,17 @@ function EmptyForge({ onSettings }: { onSettings: () => void }) {
   const { t } = useTranslation("pullRequests");
   return (
     <div className="q-page">
-      <div className="q-center-empty">
-        <div className="q-empty w-100">
-          <GitPullRequestIcon className="q-icon s22 q-faint" strokeWidth={1.5} aria-hidden />
-          <h3>{t("noForge.title")}</h3>
-          <p>{t("noForge.body")}</p>
+      <EmptyState
+        fill
+        icon={GitPullRequestIcon}
+        title={t("noForge.title")}
+        description={t("noForge.body")}
+        action={
           <button type="button" className="q-btn primary" onClick={onSettings}>
             {t("noForge.action")}
           </button>
-        </div>
-      </div>
+        }
+      />
     </div>
   );
 }
@@ -613,16 +668,17 @@ function NoRepo({ onSettings }: { onSettings: () => void }) {
   const { t } = useTranslation("pullRequests");
   return (
     <div className="q-page">
-      <div className="q-center-empty">
-        <div className="q-empty w-105">
-          <GitPullRequestIcon className="q-icon s22 q-faint" strokeWidth={1.5} aria-hidden />
-          <h3>{t("noRepo.title")}</h3>
-          <p>{t("noRepo.body")}</p>
+      <EmptyState
+        fill
+        icon={GitPullRequestIcon}
+        title={t("noRepo.title")}
+        description={t("noRepo.body")}
+        action={
           <button type="button" className="q-btn secondary" onClick={onSettings}>
             {t("noRepo.action")}
           </button>
-        </div>
-      </div>
+        }
+      />
     </div>
   );
 }
@@ -962,26 +1018,28 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
     return (
       <main className="q-main" aria-label={t("title")}>
         <div className="q-page">
-          <div className="q-center-empty">
-            <div className="q-empty w-105">
-              <CircleAlertIcon className="q-icon s22 q-danger" strokeWidth={1.5} aria-hidden />
-              <h3>{t("accountsFailed")}</h3>
-              <p>{accountsError}</p>
+          <EmptyState
+            fill
+            tone="error"
+            icon={CircleAlertIcon}
+            title={t("accountsFailed")}
+            description={accountsError}
+            action={
               <ActButton className="q-btn secondary" busy={loadingAccounts} onClick={reload}>
                 {t("common:retry")}
               </ActButton>
-            </div>
-          </div>
+            }
+          />
         </div>
       </main>
     );
   }
-  if (loadingAccounts && !access) return <PrSkeleton />;
-  if (!canRead && route.reading) return <PrSkeleton />;
+  if (loadingAccounts && !access) return <PrSkeleton list={filter} refine={refine} />;
+  if (!canRead && route.reading) return <PrSkeleton list={filter} refine={refine} />;
   if (!canRead) return <EmptyForge onSettings={openSettings} />;
 
   if (!repo) {
-    if (!settled) return <PrSkeleton />;
+    if (!settled) return <PrSkeleton list={filter} refine={refine} />;
     return (
       <main className="q-main" aria-label={t("title")}>
         <header className="q-page-head">
@@ -1012,7 +1070,8 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
         ) : null}
         <header className="q-page-head q-pr-list-head">
           {isPhone ? null : <h1>{t("title")}</h1>}
-          <span className="q-faint text-xs">
+          {/* The picker says it too: one of them is enough where the line is short. */}
+          <span className={cn("q-faint text-xs", repos.length > 1 && "max-[760px]:hidden")}>
             {repo.owner}/{repo.repo}
           </span>
           {repos.length > 1 ? (
@@ -1037,20 +1096,7 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
           <RoutePicker route={route} repo={repo} />
           <AccountPicker route={route} repo={repo} />
           <span className="grow" />
-          <SegmentedControl
-            className="max-[760px]:order-last max-[760px]:basis-full max-[760px]:overflow-x-auto max-[760px]:[scrollbar-width:none] max-[760px]:[&>[data-slot=segmented-control-item]]:flex-1"
-            aria-label={t("filters.label")}
-            value={filter}
-            onValueChange={(value) => {
-              if (value) setFilter(value as PrList);
-            }}
-          >
-            {filters.map((key) => (
-              <SegmentedControlItem key={key} value={key}>
-                {t(`filters.${key}`)}
-              </SegmentedControlItem>
-            ))}
-          </SegmentedControl>
+          <ListFilter lists={filters} value={filter} onChange={setFilter} />
           <OpenPrButton
             key={repoKey(repo)}
             repo={repo}
@@ -1090,7 +1136,7 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
         </header>
         <div
           ref={scroller}
-          className="q-scroll"
+          className="q-scroll q-scroll-mid"
           onScroll={(event) => {
             if (event.currentTarget.clientHeight === 0) return;
             place.current = { list: list.key, top: event.currentTarget.scrollTop };
@@ -1114,45 +1160,47 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
             <RouteOffer route={route} repo={repo} />
           ) : list.error && list.rows.length === 0 ? (
             // It stays, with its button busy, until the next answer.
-            <div className="q-center-empty">
-              <div className="q-empty w-105">
-                <CircleAlertIcon className="q-icon s22 q-danger" strokeWidth={1.5} aria-hidden />
-                <h3>{t("listFailed")}</h3>
-                <p>{list.error.message}</p>
+            <EmptyState
+              fill
+              tone="error"
+              icon={CircleAlertIcon}
+              title={t("listFailed")}
+              description={list.error.message}
+              action={
                 <ActButton className="q-btn secondary" busy={listLoading} onClick={reload}>
                   {t("common:retry")}
                 </ActButton>
-                <KeptTexts account={accountId} repo={repo} number={null} />
-              </div>
-            </div>
+              }
+            >
+              <KeptTexts account={accountId} repo={repo} number={null} />
+            </EmptyState>
           ) : listLoading && list.rows.length === 0 ? (
             <LoadingState className="q-rows q-pr-rows" label={t("loading")}>
               <PrRowsSkeleton rows={5} />
             </LoadingState>
           ) : list.rows.length === 0 ? (
-            <div className="q-center-empty">
-              <div className="q-empty w-95">
-                <GitPullRequestIcon className="q-icon s22 q-faint" strokeWidth={1.5} aria-hidden />
-                <h3>
-                  {filter === "review"
-                    ? t("empty.review")
+            <EmptyState
+              fill
+              icon={GitPullRequestIcon}
+              title={
+                filter === "review"
+                  ? t("empty.review")
+                  : filter === "branch"
+                    ? t("empty.branch")
+                    : t("empty.open")
+              }
+              description={
+                filter === "mine"
+                  ? t("empty.mineBody")
+                  : filter === "review"
+                    ? t("empty.reviewBody")
                     : filter === "branch"
-                      ? t("empty.branch")
-                      : t("empty.open")}
-                </h3>
-                <p>
-                  {filter === "mine"
-                    ? t("empty.mineBody")
-                    : filter === "review"
-                      ? t("empty.reviewBody")
-                      : filter === "branch"
-                        ? threadBranch
-                          ? t("empty.branchBody", { branch: threadBranch })
-                          : t("empty.thisBranchBody")
-                        : t("empty.openBody")}
-                </p>
-              </div>
-            </div>
+                      ? threadBranch
+                        ? t("empty.branchBody", { branch: threadBranch })
+                        : t("empty.thisBranchBody")
+                      : t("empty.openBody")
+              }
+            />
           ) : (
             <div className="q-rows q-pr-rows">
               {visiblePrs.length === 0 ? (
@@ -1441,15 +1489,14 @@ function OpenPrButton({
 
   return (
     <Dialog open={open} onOpenChange={(next) => (next ? undefined : close())}>
-      <button
-        type="button"
+      <HeldButton
         className="q-btn secondary"
-        disabled={refused !== null || !first || !mayOpen(first.workspace_path)}
-        title={refused ?? undefined}
+        disabled={!first || !mayOpen(first.workspace_path)}
+        reason={refused}
         onClick={start}
       >
         <GitPullRequestIcon className="q-icon s14" aria-hidden /> {t("open.button")}
-      </button>
+      </HeldButton>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t("open.title", { branch: head?.branch ?? "" })}</DialogTitle>
@@ -3195,23 +3242,26 @@ function PrDetail({
           </p>
         ) : null}
         {failed ? (
-          <div className="q-center-empty">
-            <div className="q-empty w-105">
-              <CircleAlertIcon className="q-icon s22 q-danger" strokeWidth={1.5} aria-hidden />
-              <h3>{t("detail.failed")}</h3>
-              <p>{error}</p>
-              <div className="flex gap-1.5 justify-center">
+          <EmptyState
+            fill
+            tone="error"
+            icon={CircleAlertIcon}
+            title={t("detail.failed")}
+            description={error}
+            action={
+              <>
                 <button type="button" className="q-btn secondary" onClick={onBack}>
                   {t("detail.back")}
                 </button>
                 <ActButton className="q-btn secondary" busy={loading} onClick={retryPage}>
                   {t("common:retry")}
                 </ActButton>
-              </div>
-              {/* The words only, and nothing of where they were typed. */}
-              <KeptTexts account={accountId} repo={repo} number={number} />
-            </div>
-          </div>
+              </>
+            }
+          >
+            {/* The words only, and nothing of where they were typed. */}
+            <KeptTexts account={accountId} repo={repo} number={number} />
+          </EmptyState>
         ) : null}
         <div className="q-pr-cols" hidden={failed}>
           <div className="q-pr-main">

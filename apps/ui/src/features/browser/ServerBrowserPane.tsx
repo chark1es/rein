@@ -19,6 +19,7 @@ import { type FormEvent, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Tip } from "@/components/ui/tooltip";
 import type { ServerBrowserTab, ServerBrowserView, ThreadSummary } from "@/gen";
 import { onLocalLink, takeLocalLink } from "@/lib/browserLinks";
@@ -220,32 +221,33 @@ export function ServerBrowserPane({
             const Icon = item.owner === "agent" ? BotIcon : item.profile ? UserRoundIcon : null;
             return (
               <div key={item.id} className={cn("q-bw-tab", item === tab && "on")}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={item === tab}
-                  className="q-bw-tab-b"
-                  title={item.url}
-                  onClick={() => {
-                    setBlank(false);
-                    setEditing(false);
-                    setRefused(null);
-                    setPicked(item.id);
-                  }}
-                >
-                  {Icon ? (
-                    <Icon
-                      className="q-icon s12 q-faint"
-                      strokeWidth={1.5}
-                      aria-label={
-                        item.owner === "agent"
-                          ? t("browser:agentTab")
-                          : (profileName(item.profile) ?? undefined)
-                      }
-                    />
-                  ) : null}
-                  <span className="q-bw-tab-t">{label(item)}</span>
-                </button>
+                <Tip lazy side="top" label={item.url}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={item === tab}
+                    className="q-bw-tab-b"
+                    onClick={() => {
+                      setBlank(false);
+                      setEditing(false);
+                      setRefused(null);
+                      setPicked(item.id);
+                    }}
+                  >
+                    {Icon ? (
+                      <Icon
+                        className="q-icon s12 q-faint"
+                        strokeWidth={1.5}
+                        aria-label={
+                          item.owner === "agent"
+                            ? t("browser:agentTab")
+                            : (profileName(item.profile) ?? undefined)
+                        }
+                      />
+                    ) : null}
+                    <span className="q-bw-tab-t">{label(item)}</span>
+                  </button>
+                </Tip>
                 <button
                   type="button"
                   className="q-bw-tab-x"
@@ -379,7 +381,7 @@ export function ServerBrowserPane({
             className="q-btn secondary"
             onClick={() => void act({ type: "control", tab: tab.id, take: !mine })}
           >
-            {mine ? t("browser:agent.give") : t("browser:agent.take")}
+            <SwapLabel labels={[t("browser:agent.take"), t("browser:agent.give")]} on={mine} />
           </button>
         </div>
       ) : tab && named ? (

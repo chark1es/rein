@@ -346,50 +346,53 @@ export function ModelSelector({
       presentation={isPhone ? "sheet" : "popover"}
       modal={isPhone ? true : "trap-focus"}
     >
-      <PopoverTrigger
-        className="q-model min-w-0"
-        disabled={disabled}
-        title={summary}
-        data-model-picker-trigger=""
-        data-value={value}
-      >
-        <span className="sr-only">
-          {trigger === "icon" ? `${label}: ${modelName}` : `${label}: `}
-        </span>
-        {current ? <HarnessIcon harness={current.harness} className="size-3.5" /> : null}
-        {trigger === "icon" ? null : loading && !(value && current) ? (
-          // A bar in the label's place, after the same 180 ms wait as every
-          // placeholder; the wait sits on a wrapper so the bar keeps its pulse.
-          <span className="q-skel-wait block" data-model-selector-loading="">
-            <Skeleton className="h-3 w-24" />
+      <Tip lazy label={summary}>
+        <PopoverTrigger
+          className="q-model min-w-0"
+          disabled={disabled}
+          data-model-picker-trigger=""
+          data-value={value}
+        >
+          <span className="sr-only">
+            {trigger === "icon" ? `${label}: ${modelName}` : `${label}: `}
           </span>
-        ) : (
-          <span className={cn("min-w-0 truncate", !(value && current) && "text-muted-foreground")}>
-            {modelName}
-          </span>
-        )}
-        {effort !== null && trigger === "full" ? (
-          <span className="shrink-0 font-normal text-fg-3">{effortLabel(effort)}</span>
-        ) : null}
-        {fast?.value && trigger === "full" ? (
-          <ZapIcon
-            className="q-icon s14 shrink-0 fill-current"
+          {current ? <HarnessIcon harness={current.harness} className="size-3.5" /> : null}
+          {trigger === "icon" ? null : loading && !(value && current) ? (
+            // A bar in the label's place, after the same 180 ms wait as every
+            // placeholder; the wait sits on a wrapper so the bar keeps its pulse.
+            <span className="q-skel-wait block" data-model-selector-loading="">
+              <Skeleton className="h-3 w-24" />
+            </span>
+          ) : (
+            <span
+              className={cn("min-w-0 truncate", !(value && current) && "text-muted-foreground")}
+            >
+              {modelName}
+            </span>
+          )}
+          {effort !== null && trigger === "full" ? (
+            <span className="shrink-0 font-normal text-fg-3">{effortLabel(effort)}</span>
+          ) : null}
+          {fast?.value && trigger === "full" ? (
+            <ZapIcon
+              className="q-icon s14 shrink-0 fill-current"
+              strokeWidth={1.5}
+              aria-label={t("common:fast")}
+            />
+          ) : null}
+          <ChevronDownIcon
+            className={cn("q-icon s14 shrink-0", open && "q-rot180")}
             strokeWidth={1.5}
-            aria-label={t("common:fast")}
+            aria-hidden
           />
-        ) : null}
-        <ChevronDownIcon
-          className={cn("q-icon s14 shrink-0", open && "q-rot180")}
-          strokeWidth={1.5}
-          aria-hidden
-        />
-      </PopoverTrigger>
+        </PopoverTrigger>
+      </Tip>
       <PopoverContent
         side={side}
         align={align}
         ref={sheetSurfaceRef}
         className={cn(
-          "flex w-[38rem] flex-col overflow-hidden p-0 whitespace-normal",
+          "flex w-[38rem] flex-col overflow-hidden p-0 [scrollbar-gutter:auto] whitespace-normal",
           sheetSurface,
           // Override the SDK’s inline containment so a header swipe can scroll its snap viewport.
           "data-[driver=scroll-snap]:overscroll-auto! data-[presentation=sheet]:px-0 data-[presentation=sheet]:pt-0",

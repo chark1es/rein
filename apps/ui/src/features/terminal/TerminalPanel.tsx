@@ -614,7 +614,7 @@ export function TerminalPanel({
                 variant="bare"
                 aria-label={t("terminal.tabs")}
                 aria-keyshortcuts={controlsBinding ? ariaKeyShortcut(controlsBinding) : undefined}
-                title={
+                aria-description={
                   controlsBinding
                     ? t("terminal.controlsHint", { shortcut: chordText(controlsBinding) })
                     : undefined
@@ -623,6 +623,10 @@ export function TerminalPanel({
               >
                 {tabs.map((tab) => {
                   const label = labelOf(tab);
+                  const tabTip = t("terminal.tabTip", {
+                    title: tab.osc ?? (label || t("terminal.title")),
+                    host: hostName,
+                  });
                   return (
                     <div
                       key={tab.key}
@@ -632,36 +636,38 @@ export function TerminalPanel({
                       }}
                       className={cn("q-ttab-wrap q-ttab-row", tab.key === activeKey && "sel")}
                     >
-                      <TabsTab
-                        value={tab.key}
-                        className="q-ttab-v"
-                        aria-description={
-                          tab.failure === "closed"
-                            ? t("terminal.closedAway")
-                            : tab.failure
-                              ? t("terminal.failed")
-                              : undefined
-                        }
-                        title={t("terminal.tabTip", {
-                          title: tab.osc ?? (label || t("terminal.title")),
-                          host: hostName,
-                        })}
+                      <Tip
+                        lazy
+                        label={tabTip}
+                        command={tab.key === activeKey ? "terminal.focusControls" : undefined}
                       >
-                        {tab.failure ? (
-                          <CircleAlertIcon
-                            className="q-icon s14 q-danger"
-                            strokeWidth={1.5}
-                            aria-hidden
-                          />
-                        ) : (
-                          <TerminalIcon
-                            className="q-icon s14 q-faint"
-                            strokeWidth={1.5}
-                            aria-hidden
-                          />
-                        )}
-                        <span className="q-ttab-label">{label || "…"}</span>
-                      </TabsTab>
+                        <TabsTab
+                          value={tab.key}
+                          className="q-ttab-v"
+                          aria-description={
+                            tab.failure === "closed"
+                              ? t("terminal.closedAway")
+                              : tab.failure
+                                ? t("terminal.failed")
+                                : undefined
+                          }
+                        >
+                          {tab.failure ? (
+                            <CircleAlertIcon
+                              className="q-icon s14 q-danger"
+                              strokeWidth={1.5}
+                              aria-hidden
+                            />
+                          ) : (
+                            <TerminalIcon
+                              className="q-icon s14 q-faint"
+                              strokeWidth={1.5}
+                              aria-hidden
+                            />
+                          )}
+                          <span className="q-ttab-label">{label || "…"}</span>
+                        </TabsTab>
+                      </Tip>
                       <button
                         type="button"
                         aria-label={t("terminal.close", { name: label || t("terminal.title") })}

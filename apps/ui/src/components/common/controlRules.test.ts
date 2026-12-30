@@ -3,7 +3,7 @@ import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 /**
- * Two rules every control keeps (ADR-299), checked in the source.
+ * What every control and screen keeps to (ADR-299, ADR-318), checked in the source.
  *
  * - A button says more about itself with `Tip`, not the browser's `title`:
  *   that one comes late, unstyled, and never to someone on the keyboard.
@@ -15,31 +15,10 @@ const files = readdirSync(root, { recursive: true, encoding: "utf8" })
   .map((file) => file.replace(/\\/g, "/"))
   .filter((file) => file.endsWith(".tsx") && !file.endsWith(".test.tsx"));
 
-/** Screens with their own round of work. Take one off when it is done; add none. */
+/** Buttons that keep the browser's own, each with its reason. */
 const TITLES_ALLOWED = [
   // One per row of a list with hundreds of models: a tooltip each is not worth it.
   "features/models/ModelSelector.tsx",
-  "components/hosts/",
-  "components/panel/",
-  "components/thread/",
-  "features/attachments/",
-  "features/browser/",
-  "features/forge/",
-  "features/goals/",
-  "features/hostLoad/",
-  "features/ide/",
-  "features/issues/",
-  "features/newThread/",
-  "features/projects/SidebarProjects.tsx",
-  "features/secrets/SecretCard.tsx",
-  "features/terminal/",
-  "features/text-generation/EnhancePromptButton.tsx",
-  "features/threads/ComputerMoveBanner.tsx",
-  "features/usage/AutoResumeCard.tsx",
-  "features/usage/UsagePage.tsx",
-  "features/usage/UsagePrices.tsx",
-  "features/welcome/",
-  "features/workflows/",
 ];
 const ENTER_ALLOWED = [
   // Not a field: Enter presses the focused row, option, swatch or line.
@@ -119,6 +98,47 @@ describe("what every control does", () => {
 
   it("leaves the Enter of an input method alone", () => {
     expect(offences(ENTER_ALLOWED, bareEnters)).toEqual([]);
+  });
+
+  it("dims what cannot be used by one amount", () => {
+    const own = readdirSync(root, { recursive: true, encoding: "utf8" })
+      .map((file) => file.replace(/\\/g, "/"))
+      .filter((file) => file.endsWith(".css"))
+      .flatMap((file) =>
+        [
+          ...read(file)
+            .replace(/\/\*[\s\S]*?\*\//g, "")
+            .matchAll(/([^{};]*disabled[^{};]*)\{[^{}]*?\bopacity:\s*([^;}]+)/g),
+        ]
+          // 1: said by a colour of its own instead.
+          .filter(([, , amount]) => !/^(?:1|var\(--disabled-opacity\))$/.test(amount?.trim() ?? ""))
+          .map(([, selector]) => `${file}: ${selector?.trim()}`),
+      );
+    expect(own).toEqual([]);
+    const classes = files.filter((file) => /disabled:opacity-(?:\d|\[)/.test(read(file)));
+    expect(classes.filter((file) => !/disabled:opacity-100/.test(read(file)))).toEqual([]);
+  });
+
+  it("does not make a tab bolder once it is chosen, which would widen it", () => {
+    const css = read("styles/quiet.css").replace(/\/\*[\s\S]*?\*\//g, "");
+    const chosen = [...css.matchAll(/\.q-etab\[aria-selected="true"\]\s*\{([^}]*)\}/g)];
+    expect(chosen.length).toBeGreaterThan(0);
+    for (const [, body] of chosen) expect(body).not.toContain("font-weight");
+  });
+
+  it("draws a screen with nothing on it as an EmptyState", () => {
+    /** Those that do not, and why. */
+    const others = [
+      "components/common/EmptyState.tsx",
+      // Its looks by hand: the code that failed may be the block's.
+      "components/shell/ErrorBoundaries.tsx",
+      // Not empty: the first run's choices, a request to answer, a pane on its way.
+      "features/newThread/InboxStart.tsx",
+      "features/remote/DeviceApprovals.tsx",
+      "components/shell/lazyPanes.tsx",
+    ];
+    const byHand = files.filter((file) => read(file).includes("q-center-empty"));
+    expect(byHand.filter((file) => !others.includes(file))).toEqual([]);
   });
 
   it("finds the forms it guards against", () => {

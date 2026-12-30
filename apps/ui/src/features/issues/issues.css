@@ -68,14 +68,17 @@
   width: min(540px, 46%);
   flex: none;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   border-right: 1px solid var(--line);
   padding: 0 8px 24px;
+  padding-inline-end: max(0px, calc(8px - var(--bar-room)));
   container: issues / inline-size;
 }
 .q-issues-detail {
   flex: 1;
   min-width: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 .q-issues-group-head {
   display: flex;

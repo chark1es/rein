@@ -17,6 +17,7 @@ import { BusyIcon } from "@/components/common/BusyIcon";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Switch } from "@/components/ui/switch";
 import type { DistroInstallState, WslDistroStatus } from "@/lib/platform/wslShell";
 import { cn } from "@/lib/utils";
@@ -200,8 +201,10 @@ export function WslSection() {
               disabled={busy || anyInstalling}
               onClick={() => void installAllWsl()}
             >
-              {anyInstalling ? <BusyIcon /> : null}
-              {t("wsl.installAll")}
+              <SwapLabel
+                labels={[t("wsl.installAll"), t("wsl.status.installing")]}
+                on={anyInstalling}
+              />
             </button>
           ) : snapshot.available && hasUpdates ? (
             <button

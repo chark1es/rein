@@ -272,7 +272,7 @@ export function HarnessSwitch({ summary }: { summary: ThreadSummary }) {
       <PopoverContent
         side="bottom"
         align="start"
-        className="flex w-80 flex-col overflow-hidden p-0"
+        className="flex w-80 flex-col overflow-hidden p-0 [scrollbar-gutter:auto]"
       >
         <PopoverTitle className="flex h-8 shrink-0 items-center border-b border-border px-2.5 text-xs font-medium text-muted-foreground">
           {t("harnessSwitch.title")}

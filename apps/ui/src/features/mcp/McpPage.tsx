@@ -1,3 +1,4 @@
+import { EmptyState } from "@/components/common/EmptyState";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { Tip } from "@/components/ui/tooltip";
 import "@/styles/settings.css";
@@ -682,7 +683,7 @@ function Activity({ server }: { server: McpServerView }) {
   );
 }
 
-function EmptyState({
+function NoServers({
   detected,
   onAdd,
   onImport,
@@ -694,11 +695,12 @@ function EmptyState({
   const { t } = useTranslation(["library", "dialogs", "common"]);
   const found = detected?.count ?? 0;
   return (
-    <div className="q-center-empty">
-      <div className="q-empty q-box" style={{ alignItems: "flex-start", padding: 0 }}>
-        <h3>{t("mcp.empty.title")}</h3>
-        <p>{t("mcp.empty.body")}</p>
-        <div className="flex flex-wrap gap-2">
+    <EmptyState
+      fill
+      title={t("mcp.empty.title")}
+      description={t("mcp.empty.body")}
+      action={
+        <>
           <Button onClick={onAdd}>
             <PlusIcon className="q-icon s14" aria-hidden /> {t("dialogs:mcp.server.add")}
           </Button>
@@ -709,9 +711,9 @@ function EmptyState({
               on={found > 0}
             />
           </Button>
-        </div>
-      </div>
-    </div>
+        </>
+      }
+    />
   );
 }
 
@@ -860,7 +862,7 @@ function ComputerMcpServers() {
                 ))}
               </LoadingState>
             ) : servers.length === 0 ? (
-              <EmptyState detected={detected} onAdd={onAdd} onImport={onImport} />
+              <NoServers detected={detected} onAdd={onAdd} onImport={onImport} />
             ) : (
               <>
                 {servers.length > 8 || query ? (
