@@ -85,7 +85,7 @@ impl DictationError {
             ),
             Self::ChoiceChanged => (
                 ProtoErrorCode::Conflict,
-                "Choose a local speech model in Settings → Voice, then try again.",
+                "Choose a local speech model in Settings → Voice to retry this recording, or make a new recording.",
             ),
             Self::InvalidAudio(_) => (ProtoErrorCode::InvalidRequest, "Record again."),
             Self::Unauthorized => (
@@ -689,7 +689,9 @@ mod tests {
                 move || checks.fetch_add(1, Ordering::SeqCst) == 0,
             )
             .await;
-        assert!(matches!(result, Err(DictationError::ChoiceChanged)));
+        let error = result.unwrap_err();
+        assert!(matches!(error, DictationError::ChoiceChanged));
+        assert!(error.into_proto().hint.unwrap().contains("new recording"));
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
