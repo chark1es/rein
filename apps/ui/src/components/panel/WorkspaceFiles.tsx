@@ -84,7 +84,8 @@ export const FIND_REFRESH_MS = 1_000;
 /**
  * How long a folder read again keeps the badges it had while the new ones are
  * on their way. A folder without changes sends none, so they cannot be waited
- * for; it is as long as the daemon used to hold a listing for them.
+ * for; it is as long as the daemon used to hold a listing for them. It counts
+ * from the first reading that nothing confirmed, however many follow.
  */
 export const BADGES_LATE_MS = 3_000;
 /** Folders read at once. */
@@ -161,7 +162,6 @@ type Awaited = {
   /** Badges that were faster than their listing. */
   early: Badges | null;
   landed: boolean;
-  timer: ReturnType<typeof setTimeout> | null;
 };
 
 function parentOf(path: string): string {
@@ -436,9 +436,15 @@ function WorkspaceTree({
   listingsRef.current = listings;
   /** By folder, for a daemon that sends the git badges after the listing. */
   const awaited = useRef(new Map<string, Awaited>());
-  const dropAwaited = useCallback(() => {
-    for (const { timer } of awaited.current.values()) if (timer) clearTimeout(timer);
-    awaited.current.clear();
+  /**
+   * By folder, when the badges it kept go unless something confirms them. Neither
+   * another reading nor a reconnect starts it again: a clean folder that is read
+   * every few seconds would keep them for good.
+   */
+  const fading = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const confirmed = useCallback((path: string) => {
+    clearTimeout(fading.current.get(path));
+    fading.current.delete(path);
   }, []);
   const put = useCallback((path: string, listing: FsListing) => {
     // At once: a change that arrives before the next render must find it.
@@ -468,8 +474,8 @@ function WorkspaceTree({
         wait.early = update.badges;
         return;
       }
-      if (wait.timer) clearTimeout(wait.timer);
       awaited.current.delete(update.path);
+      confirmed(update.path);
       badge(update.path, update.badges);
     },
     // Every folder is read again on a reconnect, below.
@@ -483,15 +489,8 @@ function WorkspaceTree({
       asked.add(path);
       const client = getClient();
       const earlier = awaited.current.get(path);
-      if (earlier?.timer) clearTimeout(earlier.timer);
-      const expire = (of: Awaited) => {
-        of.timer = setTimeout(() => {
-          of.timer = null;
-          badge(path, []);
-        }, BADGES_LATE_MS);
-      };
       const wait: Awaited | null = client.workspaceUpdatesSupported
-        ? { id: nextListingId(), early: null, landed: false, timer: null }
+        ? { id: nextListingId(), early: null, landed: false }
         : null;
       if (wait) awaited.current.set(path, wait);
       else awaited.current.delete(path);
@@ -504,11 +503,15 @@ function WorkspaceTree({
           ...(wait ? { listing_id: wait.id } : {}),
         });
         if (started !== generation.current || response.type !== "fs_listing") return;
-        if (!wait) put(path, response.listing);
+        if (!wait) {
+          confirmed(path);
+          put(path, response.listing);
+        }
         // A newer listing of this folder is on its way, or already here.
         else if (awaited.current.get(path) !== wait) return;
         else if (wait.early) {
           awaited.current.delete(path);
+          confirmed(path);
           put(path, withBadges(response.listing, wait.early));
         } else {
           // Read again, it keeps the badges it had until the new ones are in,
@@ -516,7 +519,15 @@ function WorkspaceTree({
           const before = badgesOf(listingsRef.current[path]);
           wait.landed = true;
           put(path, withBadges(response.listing, before));
-          if (before.length > 0) expire(wait);
+          if (before.length > 0 && !fading.current.has(path)) {
+            fading.current.set(
+              path,
+              setTimeout(() => {
+                fading.current.delete(path);
+                badge(path, []);
+              }, BADGES_LATE_MS),
+            );
+          }
         }
         setError(null);
       } catch (cause) {
@@ -525,7 +536,6 @@ function WorkspaceTree({
           // The rows of the listing before stay, so its badges are awaited again.
           if (earlier) awaited.current.set(path, earlier);
           else awaited.current.delete(path);
-          if (earlier?.timer) expire(earlier);
         }
         const failure = toProtoError(cause);
         if (!quiet) {
@@ -542,7 +552,7 @@ function WorkspaceTree({
         if (started === generation.current && !quiet) setLoading(false);
       }
     },
-    [host, workspace, put, badge],
+    [host, workspace, put, badge, confirmed],
   );
 
   useEffect(() => {
@@ -600,7 +610,7 @@ function WorkspaceTree({
       // Answers on their way may be older than what happened.
       generation.current += 1;
       pending.current = new Set();
-      dropAwaited();
+      awaited.current.clear();
       changed = new Set(["", ...Object.keys(expandedRef.current)]);
       forget(() => true);
       findAgain(0);
@@ -635,14 +645,15 @@ function WorkspaceTree({
     return () => {
       generation.current += 1;
       pending.current = new Set();
-      dropAwaited();
+      awaited.current.clear();
+      for (const path of [...fading.current.keys()]) confirmed(path);
       if (timer) clearTimeout(timer);
       if (finding) clearTimeout(finding);
       off();
       release();
       stop();
     };
-  }, [host, workspace, load, dropAwaited]);
+  }, [host, workspace, load, confirmed]);
 
   // The tree asks for a folder's children only the first time it opens. One
   // whose rows were forgotten, or whose answer a reconnect dropped, is asked
