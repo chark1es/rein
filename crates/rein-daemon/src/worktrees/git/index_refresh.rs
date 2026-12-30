@@ -335,6 +335,106 @@ pub(crate) fn private_index(dir: &Path, budget: Duration) -> Option<ReadIndex> {
     refresh(dir, budget, false)
 }
 
+// A private refresh is useful on the next read too. Cache the two index
+// images, never a list of changed files. Git still stats the worktree on
+// every read, including the racily-clean check against the private mtime.
+// Bytes keep the cache bounded and leave no files behind on daemon exit.
+const CACHE_BYTES: usize = 32 * 1024 * 1024;
+const CACHE_SLOTS: usize = 16;
+struct CachedRefresh {
+    index: PathBuf,
+    source: Stamp,
+    original: Vec<u8>,
+    refreshed: Vec<u8>,
+    modified: SystemTime,
+}
+
+static PRIVATE: Mutex<Vec<std::sync::Arc<CachedRefresh>>> = Mutex::new(Vec::new());
+
+fn image(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let size = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if size > CACHE_BYTES / 2 {
+        return None;
+    }
+    let mut bytes = vec![0; size];
+    file.take(size as u64).read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn seed(index: &Path, path: &Path) -> Option<(Stamp, Stamp)> {
+    use std::io::Write;
+    let source = Stamp::of(index).ok()?;
+    let cached = PRIVATE
+        .lock()
+        .ok()?
+        .iter()
+        .find(|item| item.index == index && item.source == source)?
+        .clone();
+    if image(index)? != cached.original {
+        return None;
+    }
+    let mut options = std::fs::File::options();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut copy = options.create_new(true).write(true).open(path).ok()?;
+    let write = copy
+        .write_all(&cached.refreshed)
+        .and_then(|()| copy.set_modified(cached.modified));
+    drop(copy);
+    if write.is_ok()
+        && let Ok(stamp) = Stamp::of(path)
+        && stamp.modified == Some(cached.modified)
+        && Stamp::of(index).ok() == Some(source)
+    {
+        return Some((source, stamp));
+    }
+    let _ = std::fs::remove_file(path);
+    None
+}
+
+fn remember(
+    dir: &Path,
+    index: &Path,
+    source: Stamp,
+    private: &Path,
+    initial: Stamp,
+    limit: Duration,
+) -> Option<()> {
+    let after = Stamp::of(private).ok()?;
+    if initial == after
+        || source.size > CACHE_BYTES as u64 / 2
+        || after.size > CACHE_BYTES as u64 / 2
+        || !same_entries(dir, index, private, limit)
+    {
+        return None;
+    }
+    let item = CachedRefresh {
+        index: index.to_owned(),
+        source,
+        original: image(index)?,
+        refreshed: image(private)?,
+        modified: after.modified?,
+    };
+    if Stamp::of(index).ok() != Some(source) || Stamp::of(private).ok() != Some(after) {
+        return None;
+    }
+    let mut cache = PRIVATE.lock().ok()?;
+    cache.retain(|old| old.index != index);
+    cache.push(std::sync::Arc::new(item));
+    while cache.len() > CACHE_SLOTS
+        || cache
+            .iter()
+            .map(|i| i.original.len() + i.refreshed.len())
+            .sum::<usize>()
+            > CACHE_BYTES
+    {
+        cache.remove(0);
+    }
+    Some(())
+}
+
 fn refresh(dir: &Path, budget: Duration, publish: bool) -> Option<ReadIndex> {
     let started = Instant::now();
     let refresh_by = started + budget / 2;
@@ -358,7 +458,14 @@ fn refresh(dir: &Path, budget: Duration, publish: bool) -> Option<ReadIndex> {
     // A filesystem without hard links (FAT, some network shares) gets a
     // copy: still private, but it is never swapped in. A link is the same
     // file as the index, so it is the version it was linked from.
-    let linked = if links && std::fs::hard_link(&index, &read.path).is_ok() {
+    let cached = if publish {
+        None
+    } else {
+        seed(&index, &read.path)
+    };
+    let linked = if cached.is_some() {
+        None
+    } else if links && std::fs::hard_link(&index, &read.path).is_ok() {
         Some(Stamp::of(&read.path).ok())
     } else {
         copy_keeping_mtime(&index, &read.path).ok()?;
@@ -390,6 +497,12 @@ fn refresh(dir: &Path, budget: Duration, publish: bool) -> Option<ReadIndex> {
     }
     if publish && let (true, Some(Some(stamp))) = (read.refreshed, linked) {
         save_refresh(dir, &index, stamp, &read.path, left());
+    } else if !publish
+        && read.refreshed
+        && let Some((source, initial)) =
+            cached.or_else(|| linked.flatten().map(|stamp| (stamp, stamp)))
+    {
+        let _ = remember(dir, &index, source, &read.path, initial, left());
     }
     Some(read)
 }
@@ -1457,6 +1570,38 @@ mod tests {
             before,
             "the checkout's index was written"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passive_refresh_reuses_filter_results_until_files_or_staging_change() {
+        let dir = touched_repo();
+        let repo = dir.path();
+        let index = index_of(repo);
+        std::fs::write(repo.join(".gitattributes"), "a.txt filter=count\n").unwrap();
+        run(
+            repo,
+            [
+                "config",
+                "filter.count.clean",
+                "echo hit >> .git/count; cat",
+            ],
+        )
+        .unwrap();
+        let before = std::fs::read(&index).unwrap();
+        let read = || {
+            let copy = private_index(repo, Duration::from_secs(10)).unwrap();
+            unstaged(repo, Some(copy.path()))
+        };
+        assert_eq!(read(), "b.txt");
+        let hits = std::fs::read(repo.join(".git/count")).unwrap();
+        assert_eq!(read(), "b.txt");
+        assert_eq!(std::fs::read(repo.join(".git/count")).unwrap(), hits);
+        assert_eq!(std::fs::read(&index).unwrap(), before);
+        std::fs::write(repo.join("a.txt"), "a new edit\n").unwrap();
+        assert_eq!(read(), "a.txt\nb.txt");
+        run(repo, ["add", "a.txt"]).unwrap();
+        assert_eq!(read(), "b.txt");
     }
 
     #[test]
