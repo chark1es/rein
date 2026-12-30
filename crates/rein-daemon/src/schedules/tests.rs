@@ -5368,6 +5368,22 @@ async fn an_edit_compares_what_was_seen_even_if_the_clock_stepped_back() {
 }
 
 #[tokio::test]
+async fn a_task_cannot_silently_trim_its_workspace_to_another_folder() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let mut draft = draft(
+        &f.workspace_path,
+        every_minute(),
+        ScheduleDestination::NewThread,
+    );
+    draft.workspace_path.push(' ');
+    assert!(matches!(
+        f.service.create(draft).await,
+        Err(ScheduleServiceError::Invalid(_))
+    ));
+    assert!(f.service.list().await.is_empty());
+}
+
+#[tokio::test]
 async fn a_skip_cannot_attach_another_workspace_to_a_continuing_task() {
     let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
     let task = f

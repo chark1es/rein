@@ -2611,7 +2611,9 @@ impl ScheduleService {
                 self.inner.host
             )));
         }
-        let workspace = draft.workspace_path.trim();
+        let workspace = draft.workspace_path.as_str();
+        crate::projects::picker_path(std::path::Path::new(workspace))
+            .map_err(|error| ScheduleServiceError::Invalid(error.message))?;
         if workspace.is_empty() || !std::path::Path::new(workspace).is_absolute() {
             return Err(ScheduleServiceError::Invalid(
                 "The workspace must be an absolute path on this host.".into(),
