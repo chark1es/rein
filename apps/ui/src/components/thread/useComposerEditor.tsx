@@ -21,7 +21,14 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 
-import { pasteAttachesFiles } from "@/features/attachments/paste";
+import { imagesBesideText, pasteAttachesFiles } from "@/features/attachments/paste";
+import {
+  type DraftStep,
+  followNative,
+  recordEdit,
+  stepEdit,
+  type UndoDraft,
+} from "@/features/composer/draftUndo";
 import {
   type CommandTarget,
   useHarnessCommands,
@@ -30,14 +37,17 @@ import {
 import { useWorkspaceFiles, type WorkspaceTarget } from "@/features/composer/workspaceFiles";
 import { useModels } from "@/features/models/modelStore";
 import { useProjects } from "@/features/projects/store";
+import { insertionPoint } from "@/lib/caret";
 import { useMultilineEnter } from "@/lib/chatSettings";
 import type { ComposerCommand } from "@/lib/composerCommands";
-import { caretOnFirstLine, stepPromptHistory } from "@/lib/composerHistory";
+import { caretOnFirstLine, movedPromptIndex, stepPromptHistory } from "@/lib/composerHistory";
 import {
   applyCompletion,
   type ComposerTrigger,
+  continueMention,
   detectComposerTrigger,
   insertMentionToken,
+  mentionQuery,
   stepSelection,
   triggerKey,
 } from "@/lib/composerMenu";
@@ -47,7 +57,6 @@ import {
   REFERENCE_THREAD_EVENT,
   type ReferenceThreadDetail,
   removeReference,
-  threadIdFromLink,
 } from "@/lib/composerReferences";
 import {
   type ComposerRow,
@@ -55,14 +64,16 @@ import {
   type ComposerRowSources,
   composerRows,
   type MentionModel,
+  mentionGoesOn,
 } from "@/lib/composerRows";
 import { HARNESS_LABELS, harnessLabel } from "@/lib/entities";
 import { projectName } from "@/lib/grouping";
 import { useActiveLocale } from "@/lib/i18n";
-import { chordFromEvent, matchCommand } from "@/lib/keybindings";
+import { chordFromEvent, isAltGraph, isApplePlatform, matchCommand } from "@/lib/keybindings";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { KEYBOARD_CHANGE_EVENT } from "@/lib/platform/keyboardInset";
-import { isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
+import { threadIdFromLink } from "@/lib/referenceText";
+import { isImeKey, isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
 import { getState, useApp } from "@/lib/store/appStore";
 import { ComposerMenu } from "./ComposerMenu";
 import { ReferenceChips } from "./ReferenceChips";
@@ -143,8 +154,23 @@ export function caretAnchor(
   };
 }
 
+/** Whether a key asks to undo or redo typing, as a text field on this platform has it. */
+function undoKey(event: KeyboardEvent<HTMLTextAreaElement>): "undo" | "redo" | null {
+  if (event.altKey || !(isApplePlatform ? event.metaKey : event.ctrlKey)) return null;
+  // Another alphabet's Z has the same place on the keyboard.
+  const key = /^[a-z]$/i.test(event.key) ? event.key.toLowerCase() : event.code;
+  if (key === "z" || key === "KeyZ") return event.shiftKey ? "redo" : "undo";
+  if (!isApplePlatform && !event.shiftKey && (key === "y" || key === "KeyY")) return "redo";
+  return null;
+}
+
 /** Prompt recall's place: -1 while the in-progress text is showing. */
-export type HistoryState = { index: number; draft: string };
+export type HistoryState = {
+  index: number;
+  draft: string;
+  /** The prompts `index` counts in: older ones may load before them. */
+  prompts?: readonly string[];
+};
 
 const RECALL_CLOSED: HistoryState = { index: -1, draft: "" };
 
@@ -204,6 +230,13 @@ export type ComposerEditorOptions = {
   inputRef: MutableRefObject<HTMLTextAreaElement | null>;
   /** Prompts sent before, oldest first, for ArrowUp. */
   prompts: () => readonly string[];
+  /**
+   * Loads prompts older than those, and says whether it found any; null when
+   * there are none to load. It stops once `wanted` turns false.
+   */
+  loadEarlierPrompts?: (wanted: () => boolean) => Promise<boolean> | null;
+  /** Whose edits Undo brings back after the box was gone; none are kept without it. */
+  undo?: UndoDraft;
   /** Menus and chips need a live daemon; files go by `attachments.accepts`. */
   menusEnabled: boolean;
   isPhone: boolean;
@@ -237,12 +270,6 @@ export type ComposerEditorOptions = {
   /** Editing a queued message: Enter saves whatever the setting says. */
   enterAlwaysSends?: boolean;
   onSubmit: (opposite: boolean) => void;
-  /**
-   * Whether there is nothing here to send or save. Only then, and only in a
-   * box nothing was written in, do the approve and deny shortcuts work from
-   * it: focus may be here without the person having put it (`autofocus.ts`).
-   */
-  nothingToSend?: () => boolean;
   /**
    * Runs first on every key the menu does not own; return true when it took
    * the key (editing the newest queued message, a send-and-go-next).
@@ -279,6 +306,11 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   const [anchor, setAnchor] = useState({ left: 0, bottom: 0, lineHeight: 21 });
   /** True from compositionstart to compositionend; IME never drives the menu. */
   const composing = useRef(false);
+  /**
+   * The trigger being typed. Not the menu, which an input method closes while
+   * it composes: on a phone that is every word.
+   */
+  const typing = useRef<ComposerTrigger | null>(null);
   /** The trigger Escape dismissed; typing the same token does not reopen it. */
   const dismissed = useRef<string | null>(null);
   const language = useActiveLocale();
@@ -287,7 +319,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   const fileIndex = useWorkspaceFiles(
     workspace ?? NO_WORKSPACE,
     kind === "file" && !!workspace,
-    menu?.trigger.query,
+    menu ? mentionQuery(menu.trigger.query) : undefined,
   );
   const harnessCommands = useHarnessCommands(commandTarget, kind === "command");
   const pulls = useWorkspacePulls(workspace?.workspace ?? null, kind === "pr");
@@ -410,43 +442,71 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     };
   }, [menu, isPhone, inputRef]);
 
-  /**
-   * Whether the box has held words, or a queued message, since its thread was
-   * opened. Emptied again it still counts: whoever deletes the last word with
-   * Cmd/Ctrl+Backspace, or empties an edit, is not answering an approval.
-   */
-  const written = useRef(false);
-  // A box that kept the focus from the thread before is one somebody writes
-  // in: "Send and go to next" pressed twice must not approve the next thread's
-  // command.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: another thread is the trigger
-  useLayoutEffect(() => {
-    written.current = inputRef.current !== null && inputRef.current === document.activeElement;
-  }, [currentThreadId]);
-  const editingQueued = options.enterAlwaysSends ?? false;
-  useLayoutEffect(() => {
-    if (text !== "" || editingQueued) written.current = true;
-  }, [text, editingQueued]);
-  const untouched = (): boolean =>
-    !written.current &&
-    !latest.current.enterAlwaysSends &&
-    latest.current.box.text === "" &&
-    (inputRef.current?.value ?? "") === "" &&
-    (latest.current.nothingToSend?.() ?? false);
-
   const closeRecall = box.closeRecall;
 
+  /** The text the box shows, also between a change and the render that follows it. */
+  const shown = useRef(text);
+  shown.current = text;
+  /** Where the caret was before the change on its way. */
+  const caretBefore = useRef(0);
+  /** The box before an input method started composing: one word is one step to undo. */
+  const composedFrom = useRef<DraftStep | null>(null);
+  /** Counts the box's own input events, to tell whether the browser undid something. */
+  const inputs = useRef(0);
+
   // The caller's change shows the text through `box.show`, which closes recall.
-  const change = useCallback((value: string) => {
+  const change = useCallback((value: string, caret: number = value.length) => {
+    const before = { text: shown.current, caret: caretBefore.current };
+    const { undo } = latest.current;
+    if (undo && !composing.current) recordEdit(undo, before, { text: value, caret });
+    shown.current = value;
     latest.current.onTextChange(value);
   }, []);
+
+  /**
+   * The browser undoes first: it knows every key typed since the box was put
+   * on the page. When it had nothing to undo, the draft's older edits go on
+   * from there (`draftUndo.ts`).
+   */
+  const undoAfterBrowser = (
+    event: KeyboardEvent<HTMLTextAreaElement>,
+    direction: "undo" | "redo",
+  ) => {
+    const { undo } = latest.current;
+    if (!undo) return;
+    const element = event.currentTarget;
+    const { nativeEvent } = event;
+    const seen = inputs.current;
+    const { value } = element;
+    setTimeout(() => {
+      // The page took the key (undo of a settled thread), the browser undid
+      // something, or the box shows another draft by now.
+      if (nativeEvent.defaultPrevented || inputs.current !== seen) return;
+      if (inputRef.current !== element || document.activeElement !== element) return;
+      if (latest.current.undo?.key !== undo.key || element.value !== value) return;
+      const step = stepEdit(undo, value, direction);
+      if (!step) return;
+      setMenu(null);
+      shown.current = step.text;
+      latest.current.onTextChange(step.text);
+      focusCaret(step.caret);
+    }, 0);
+  };
+
+  /** The trigger at the caret, or the open mention when its name goes on past a space. */
+  const triggerAt = (value: string, caret: number): ComposerTrigger | null =>
+    detectComposerTrigger(value, caret) ??
+    continueMention(value, caret, typing.current, (query) =>
+      mentionGoesOn(query, sourcesRef.current),
+    );
 
   const syncMenu = (value: string, caret: number | null) => {
     if (!latest.current.menusEnabled) {
       setMenu(null);
       return;
     }
-    const trigger = detectComposerTrigger(value, caret ?? value.length);
+    const trigger = triggerAt(value, caret ?? value.length);
+    typing.current = trigger;
     if (!trigger) {
       setMenu(null);
       dismissed.current = null;
@@ -454,6 +514,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     }
     const key = triggerKey(trigger);
     if (dismissed.current === key) {
+      typing.current = null;
       setMenu(null);
       return;
     }
@@ -487,6 +548,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   );
 
   const closeMenu = useCallback((dismiss: boolean) => {
+    typing.current = null;
     setMenu((current) => {
       if (dismiss && current) dismissed.current = triggerKey(current.trigger);
       return null;
@@ -497,6 +559,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
 
   const reset = useCallback(() => {
     closeRecall();
+    typing.current = null;
     setMenu(null);
     dismissed.current = null;
   }, [closeRecall]);
@@ -520,7 +583,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     // same batch as text that replaced the trigger (`/` → `@`), before the rows
     // follow; accepting a row from the old menu then runs the wrong thing.
     const trigger = element
-      ? detectComposerTrigger(element.value, element.selectionStart ?? element.value.length)
+      ? triggerAt(element.value, element.selectionStart ?? element.value.length)
       : menu.trigger;
     if (!trigger || trigger.kind !== menu.trigger.kind) return;
     // Rank again for the query on screen right now: a key that lands before
@@ -530,8 +593,9 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     if (!entry) return;
     const { pick } = entry;
     const applied = applyCompletion(visibleText, trigger, pick.type === "insert" ? pick.text : "");
-    change(applied.value);
+    change(applied.value, applied.caret);
     dismissed.current = null;
+    typing.current = null;
     setMenu(null);
     if (pick.type === "reference") addReferences([pick.reference]);
     if (pick.type === "run") {
@@ -546,10 +610,9 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   const insertMention = () => {
     const element = inputRef.current;
     if (!element || !latest.current.menusEnabled) return;
-    const start = element.selectionStart ?? text.length;
-    const end = element.selectionEnd ?? start;
+    const { start, end } = insertionPoint(element);
     const next = insertMentionToken(text, start, end);
-    change(next.value);
+    change(next.value, next.caret);
     dismissed.current = null;
     // Run the same trigger detection the keyboard uses, so the menu opens for
     // exactly the token the next keystroke will keep filtering.
@@ -565,32 +628,71 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     (insert: string) => {
       const element = inputRef.current;
       const current = element?.value ?? latest.current.box.text;
-      const start = element?.selectionStart ?? current.length;
-      const end = element?.selectionEnd ?? start;
+      const { start, end } = element
+        ? insertionPoint(element)
+        : { start: current.length, end: current.length };
       const before = current.slice(0, start);
       const lead = before.length > 0 && !before.endsWith("\n") ? "\n\n" : "";
       const value = `${before}${lead}${insert}${current.slice(end)}`;
-      change(value);
-      focusCaret(start + lead.length + insert.length);
+      const caret = start + lead.length + insert.length;
+      change(value, caret);
+      focusCaret(caret);
     },
     [change, inputRef, focusCaret],
   );
 
+  /** The thread whose older prompts are being loaded for ArrowUp. */
+  const recallLoads = useRef<string | null>(null);
+  /**
+   * Past the oldest prompt loaded: loads older messages, then takes the step
+   * that was asked for, unless the person went on to something else meanwhile.
+   */
+  const recallEarlier = (element: HTMLTextAreaElement): boolean => {
+    const { currentThreadId: thread, loadEarlierPrompts: load } = latest.current;
+    if (!load || !thread) return false;
+    if (recallLoads.current === thread) return true;
+    const place = latest.current.box.history.current;
+    const { value, selectionStart } = element;
+    const wanted = () =>
+      latest.current.currentThreadId === thread &&
+      latest.current.box.history.current === place &&
+      inputRef.current === element &&
+      document.activeElement === element &&
+      element.value === value &&
+      element.selectionStart === selectionStart &&
+      element.selectionEnd === selectionStart;
+    const loading = load(wanted);
+    if (!loading) return false;
+    recallLoads.current = thread;
+    void loading.then((found) => {
+      if (recallLoads.current === thread) recallLoads.current = null;
+      if (found && wanted()) recallRef.current("backward");
+    });
+    return true;
+  };
+
   const recall = (direction: "backward" | "forward"): boolean => {
     const element = inputRef.current;
     if (!element) return false;
+    const { index: at, draft, prompts: before } = latest.current.box.history.current;
+    const prompts = latest.current.prompts();
+    const index = before ? movedPromptIndex(before, prompts, at) : at;
     const step = stepPromptHistory({
       direction,
-      prompts: latest.current.prompts(),
-      state: latest.current.box.history.current,
+      prompts,
+      state: { index, draft },
       current: element.value,
     });
-    if (!step) return false;
+    if (!step) return direction === "backward" && recallEarlier(element);
     // Recall never touches the stored draft: the user's in-progress text
     // stays there until they edit the recalled prompt or send something.
     // The caret starts at the top so another ArrowUp keeps walking back
     // through a multi-line prompt instead of moving inside it.
-    latest.current.box.showRecalled(step.text, { index: step.index, draft: step.draft });
+    latest.current.box.showRecalled(step.text, {
+      index: step.index,
+      draft: step.draft,
+      prompts,
+    });
     requestAnimationFrame(() => {
       element.focus();
       element.setSelectionRange(0, 0);
@@ -598,6 +700,9 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     });
     return true;
   };
+
+  const recallRef = useRef(recall);
+  recallRef.current = recall;
 
   // A thread dropped from the sidebar onto this composer becomes a chip.
   useEffect(() => {
@@ -626,7 +731,9 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     // An IME's Enter confirms the composition, never sends. Safari reports the
     // confirming key after compositionend, with keyCode 229 and no flag.
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (isImeKey(event)) return;
+    // AltGr can arrive as Ctrl+Alt, or as no modifier at all: it types.
+    const altGraph = isAltGraph(event);
     const element = event.currentTarget;
     const current = latest.current;
     // A held key goes on typing, deleting and moving, but a send, a stash or a
@@ -635,10 +742,14 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       event.preventDefault();
       if (!event.repeat) current.onSubmit(opposite);
     };
-    // While the picker is open its arrows and accept keys belong to it,
-    // not to history recall or send.
+    const undoing = undoKey(event);
+    if (undoing) undoAfterBrowser(event, undoing);
+    // While the picker is open its arrows and accept keys belong to it, not to
+    // history recall or send. With a modifier they are other keys: they select
+    // text, send, or move on, as with the menu closed.
+    const plain = !altGraph && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
     if (menu) {
-      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      if (plain && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
         event.preventDefault();
         if (rows.length === 0) return;
         const delta = event.key === "ArrowDown" ? 1 : -1;
@@ -651,7 +762,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       }
       // An empty `#` menu never swallows Enter: `#` is often just text.
       const accepts = rows.length > 0 || menu.trigger.kind !== "pr";
-      if (accepts && (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey))) {
+      if (accepts && plain && (event.key === "Tab" || event.key === "Enter")) {
         event.preventDefault();
         if (rows.length > 0 && !event.repeat) choose(activeIndex);
         return;
@@ -685,7 +796,8 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     if (current.onKeyDown?.(event)) return;
     if (event.key === "Enter") {
       const mod = event.metaKey || event.ctrlKey;
-      if (command === "approval.approve" && untouched()) return;
+      // Alt+Enter is no send chord (rein's own with Alt are taken above).
+      if (event.altKey || altGraph) return;
       if (current.enterAlwaysSends) {
         if (!event.shiftKey) submit(false);
         return;
@@ -736,22 +848,39 @@ export function useComposerEditor(options: ComposerEditorOptions) {
       menu && rows.length > 0 ? `${listId}-option-${activeIndex}` : undefined,
     onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => {
       const next = event.target.value;
-      written.current = true;
-      change(next);
+      const caret = event.target.selectionStart ?? next.length;
+      const input = (event.nativeEvent as InputEvent | undefined)?.inputType;
+      inputs.current += 1;
+      if (input === "historyUndo" || input === "historyRedo") {
+        const direction = input === "historyUndo" ? "undo" : "redo";
+        const { undo } = latest.current;
+        if (undo) followNative(undo, shown.current, { text: next, caret }, direction);
+        shown.current = next;
+        latest.current.onTextChange(next);
+      } else {
+        change(next, caret);
+      }
       if (!composing.current) syncMenu(next, event.target.selectionStart);
     },
     onSelect: (event: React.SyntheticEvent<HTMLTextAreaElement>) => {
+      caretBefore.current = event.currentTarget.selectionStart;
       if (!composing.current) {
         syncMenu(event.currentTarget.value, event.currentTarget.selectionStart);
       }
     },
-    onCompositionStart: () => {
+    onCompositionStart: (event: React.CompositionEvent<HTMLTextAreaElement>) => {
+      composedFrom.current = { text: shown.current, caret: event.currentTarget.selectionStart };
       composing.current = true;
       setMenu(null);
     },
     onCompositionEnd: (event: React.CompositionEvent<HTMLTextAreaElement>) => {
       composing.current = false;
-      syncMenu(event.currentTarget.value, event.currentTarget.selectionStart);
+      const { value, selectionStart } = event.currentTarget;
+      const from = composedFrom.current;
+      const { undo } = latest.current;
+      composedFrom.current = null;
+      if (from && undo) recordEdit(undo, from, { text: value, caret: selectionStart });
+      syncMenu(value, selectionStart);
     },
     onPaste: (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
       const { attachments, menusEnabled } = latest.current;
@@ -767,6 +896,12 @@ export function useComposerEditor(options: ComposerEditorOptions) {
           attachments.refuseFiles?.();
         }
         return;
+      }
+      // A message copied with its picture gives both: the text goes on below.
+      const pictures = imagesBesideText({ files, html });
+      if (pictures.length > 0) {
+        if (attachments.accepts ?? menusEnabled) attachments.addFiles(pictures);
+        else attachments.refuseFiles?.();
       }
       if (!menusEnabled) return;
       // A rein thread link becomes a chip instead of a URL in the prompt.
@@ -852,17 +987,6 @@ export function useComposerEditor(options: ComposerEditorOptions) {
   const dropTargetProps = {
     "data-composer-drop": options.menusEnabled ? "" : undefined,
     "data-composer-thread": currentThreadId ?? undefined,
-    /**
-     * The approve and deny shortcuts stop here unless the box is untouched,
-     * whichever of its keys or buttons they were pressed on. The key itself is
-     * left alone, so Cmd/Ctrl+Backspace still deletes a word.
-     */
-    onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
-      const chord = chordFromEvent(event);
-      const command = chord ? matchCommand(chord) : null;
-      if (command !== "approval.approve" && command !== "approval.deny") return;
-      if (!untouched()) event.stopPropagation();
-    },
   };
 
   return {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ThreadSearchHit } from "@/gen";
+import type { ProtoErrorCode, ThreadSearchHit } from "@/gen";
+import { toProtoError } from "@/lib/client/errors";
 import { getClient } from "@/lib/store/appStore";
 import { isEmptyQuery, parseSearchQuery } from "@/lib/threadSearch";
 
@@ -22,6 +23,8 @@ export type MessageSearch = {
   loading: boolean;
   /** Older messages were not searched yet: `searchOlder` continues. */
   more: boolean;
+  /** The last read failed, the first one included: `searchOlder` tries it again. */
+  failed: boolean;
   /** Reads the next pages of older messages for the same query. */
   searchOlder: () => void;
 };
@@ -42,7 +45,8 @@ type Request = (request: {
  * A page that fails ends the walk without losing what the earlier pages
  * found: `failed` is set and `next` is the failed page's own cursor, so
  * going on asks for that page again rather than one already merged. When
- * the very first page fails, `next` is `before` as given.
+ * the very first page fails, `next` is `before` as given. A daemon from before
+ * the search does not know the request: that is no failure to try again.
  */
 export async function collectMessageHits(
   request: Request,
@@ -70,8 +74,8 @@ export async function collectMessageHits(
         limit: MESSAGE_SEARCH_LIMIT,
         ...(next !== undefined ? { before_seq: next } : {}),
       });
-    } catch {
-      return { hits, next, failed: true };
+    } catch (cause) {
+      return { hits, next, failed: !UNKNOWN.has(toProtoError(cause).code) };
     }
     for (const hit of response.hits) {
       if (seen.has(hit.thread_id)) continue;
@@ -84,16 +88,29 @@ export async function collectMessageHits(
   return { hits, next, failed: false };
 }
 
+/** How a daemon refuses a request it does not know. */
+const UNKNOWN: ReadonlySet<ProtoErrorCode> = new Set<ProtoErrorCode>([
+  "invalid_request",
+  "unsupported",
+  "not_implemented",
+]);
+
 type State = Omit<MessageSearch, "searchOlder"> & { next: number | undefined };
 
-const NONE: State = { query: "", hits: [], loading: false, more: false, next: undefined };
+const NONE: State = {
+  query: "",
+  hits: [],
+  loading: false,
+  more: false,
+  failed: false,
+  next: undefined,
+};
 
 /**
  * Message text and linked pull requests matching `query`, from the daemon's
  * `search_threads` (ADR-110). A daemon that predates it gives no hits, and a
- * failed read keeps only the pages read before it (with `more` set to try
- * the failed page again): the palette still lists threads matched by their
- * own fields, so nothing is claimed that was not searched.
+ * failed read keeps the pages read before it and says `failed`, so the palette
+ * never says that nothing matches what was not searched.
  *
  * Hits belong to one query: when the query changes they are dropped at once,
  * never shown under the new one. The daemon's cursor is followed for
@@ -116,16 +133,16 @@ export function useMessageSearch(query: string, enabled: boolean): MessageSearch
       return;
     }
     const live = () => generation.current === mine;
-    setState({ query: trimmed, hits: [], loading: true, more: false, next: undefined });
+    setState({ ...NONE, query: trimmed, loading: true });
     const timer = setTimeout(() => {
       collectMessageHits((request) => getClient().request(request), trimmed, { live })
-        .then(({ hits, next }) => {
-          if (live()) {
-            setState({ query: trimmed, hits, loading: false, more: next !== undefined, next });
-          }
+        .then(({ hits, next, failed }) => {
+          if (!live()) return;
+          const more = next !== undefined;
+          setState({ query: trimmed, hits, loading: false, more, failed, next });
         })
         .catch(() => {
-          if (live()) setState({ ...NONE, query: trimmed });
+          if (live()) setState({ ...NONE, query: trimmed, failed: true });
         });
     }, MESSAGE_SEARCH_DELAY_MS);
     return () => {
@@ -136,7 +153,7 @@ export function useMessageSearch(query: string, enabled: boolean): MessageSearch
 
   const searchOlder = useCallback(() => {
     const current = stateRef.current;
-    if (current.loading || current.next === undefined) return;
+    if (current.loading || (current.next === undefined && !current.failed)) return;
     const mine = generation.current;
     const live = () => generation.current === mine;
     setState({ ...current, loading: true });
@@ -145,18 +162,19 @@ export function useMessageSearch(query: string, enabled: boolean): MessageSearch
       seen: new Set(current.hits.map((hit) => hit.thread_id)),
       live,
     })
-      .then(({ hits, next }) => {
+      .then(({ hits, next, failed }) => {
         if (!live()) return;
         setState({
           query: current.query,
           hits: [...current.hits, ...hits],
           loading: false,
           more: next !== undefined,
+          failed,
           next,
         });
       })
       .catch(() => {
-        if (live()) setState({ ...current, loading: false });
+        if (live()) setState({ ...current, loading: false, failed: true });
       });
   }, []);
 

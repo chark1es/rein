@@ -36,7 +36,12 @@ export function ResolveThread({
   };
   const Icon = open ? CheckIcon : RotateCcwIcon;
   return (
-    <ActButton className="q-btn secondary" busy={busy} onClick={() => void toggle()}>
+    <ActButton
+      className="q-btn secondary"
+      busy={busy}
+      disabled={!discussion.can({ type: "resolve_thread" })}
+      onClick={() => void toggle()}
+    >
       <Icon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       <SwapLabel on={open ? 0 : 1} labels={[t("discussion.resolve"), t("discussion.reopen")]} />
     </ActButton>

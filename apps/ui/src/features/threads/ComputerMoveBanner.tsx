@@ -1,6 +1,7 @@
 import { MonitorIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { HeldButton } from "@/components/ui/tips";
 import type { ComputerMove } from "@/gen";
 import { openThread, sliceFor, threadTarget, useApp } from "@/lib/store/appStore";
 import { scopedThreadId } from "@/lib/store/machines";
@@ -81,15 +82,13 @@ export function ComputerMoveBanner({ id, move }: { id: string; move: ComputerMov
             </button>
           ) : null}
           {phase.state === "departed" ? (
-            <button
-              type="button"
+            <HeldButton
               className="q-resume-act primary"
-              disabled={!target}
-              title={!target ? t("computerMove.needBoth") : undefined}
+              reason={target ? null : t("computerMove.needBoth")}
               onClick={() => target && openThread(target)}
             >
               {t("computerMove.open")}
-            </button>
+            </HeldButton>
           ) : null}
           {phase.state === "failed" && enabled ? (
             <button

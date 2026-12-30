@@ -21,7 +21,10 @@ import {
 import { Trans, useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { EmptyState } from "@/components/common/EmptyState";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { HeldButton } from "@/components/ui/tips";
 import { Tip } from "@/components/ui/tooltip";
 import type {
   FsDiff,
@@ -40,6 +43,8 @@ import { useIsPhone } from "@/hooks/use-media-query";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
+import { isImeKey } from "@/lib/softwareKeyboard";
+import { mayHoldSecret } from "@/lib/store/cache/secretWork";
 import { cn } from "@/lib/utils";
 import {
   collapseDiff,
@@ -88,6 +93,8 @@ type DiffViewProps = {
   host: HostId | null;
   harness: HarnessKind | null;
   threadId: ThreadId | null;
+  /** The computer the thread is on, as its review comments are filed (`ReviewComment.computer`). */
+  computer?: string | null;
   /**
    * The daemon's label for the diff on screen ("vs main", "Commit 1a2b3c4"),
    * stored with a new comment so it can name its diff later.
@@ -206,6 +213,8 @@ function CommentEditor({
         placeholder={t("comments.placeholder")}
         onChange={(event) => onText(event.target.value)}
         onKeyDown={(event) => {
+          // An input method's own Enter or Escape neither adds nor drops a comment.
+          if (isImeKey(event)) return;
           if (event.key === "Escape") {
             event.stopPropagation();
             onCancel();
@@ -271,6 +280,7 @@ function CommentNote({
             aria-label={t("comments.editField")}
             onChange={(event) => onEdit(event.target.value)}
             onKeyDown={(event) => {
+              if (isImeKey(event)) return;
               if (event.key === "Escape") {
                 event.stopPropagation();
                 onEdit(null);
@@ -456,6 +466,7 @@ export function DiffView({
   host,
   harness,
   threadId,
+  computer = null,
   scopeLabel,
   changeTitle,
   changeAt = null,
@@ -504,7 +515,7 @@ export function DiffView({
     row.kind === "removed"
       ? tokens.before?.[(row.oldLine ?? 0) - 1]
       : tokens.after?.[(row.newLine ?? 0) - 1];
-  const comments = useReviewComments(threadId);
+  const comments = useReviewComments(threadId, computer);
   const commentsForPath = useMemo(
     () => comments.filter((comment) => comment.path === path),
     [comments, path],
@@ -517,7 +528,7 @@ export function DiffView({
   const [selection, setSelection] = useState<LineSelection | null>(null);
   // The comment being written stays with the file and scope it is about: it is
   // there again when the person comes back to them.
-  const place: ReviewPlace = { threadId, path, scope: scopeKey };
+  const place: ReviewPlace = { computer, threadId, path, scope: scopeKey };
   const [quoted, setDraft] = useReviewDraft(place);
   /** Counts the times a comment box was opened here, each of which takes the focus. */
   const [draftOpened, setDraftOpened] = useState(0);
@@ -643,6 +654,7 @@ export function DiffView({
     const draft = readReviewDraft(place);
     if (!threadId || !path || !draft) return;
     addReviewComment({
+      computer,
       threadId,
       path,
       ...(draftQuote ?? draft.quote),
@@ -650,6 +662,7 @@ export function DiffView({
       scope: scopeKey,
       source,
       sourceLabel: scopeLabel,
+      ...(draft.secret ? { secret: true } : {}),
     });
     setDraft(() => null);
   };
@@ -713,7 +726,9 @@ export function DiffView({
     const quote = commentRange(visible, range.anchor, range.focus);
     if (!quote) return;
     setSelection(range);
-    setDraft((current) => ({ quote, text: current?.text ?? "" }));
+    // A key is one under its new name too, and any line quoted from it is part of it.
+    const secret = diff !== null && mayHoldSecret([path, diff.old_path], [diff.before, diff.after]);
+    setDraft((current) => ({ quote, text: current?.text ?? "", secret }));
     setDraftOpened((count) => count + 1);
   };
 
@@ -826,24 +841,23 @@ export function DiffView({
       );
     }
     return (
-      <div className="q-center-empty" style={{ flex: 1 }}>
-        <div className="q-empty" style={{ padding: 0 }}>
-          <FileTextIcon className="q-icon s18 q-faint" aria-hidden />
-          <h3 style={{ fontSize: 14 }}>
-            {emptyBranch
-              ? files?.base
-                ? t("diff.noBranchChanges", { base: files.base })
-                : t("diff.noBranchChangesDefault")
-              : emptyCommit
-                ? t("diff.emptyCommit")
-                : emptyRange
-                  ? commits?.base
-                    ? t("diff.noCommits", { base: commits.base })
-                    : t("diff.noCommitsDefault")
-                  : t("diff.openFile")}
-          </h3>
-        </div>
-      </div>
+      <EmptyState
+        fill
+        icon={FileTextIcon}
+        title={
+          emptyBranch
+            ? files?.base
+              ? t("diff.noBranchChanges", { base: files.base })
+              : t("diff.noBranchChangesDefault")
+            : emptyCommit
+              ? t("diff.emptyCommit")
+              : emptyRange
+                ? commits?.base
+                  ? t("diff.noCommits", { base: commits.base })
+                  : t("diff.noCommitsDefault")
+                : t("diff.openFile")
+        }
+      />
     );
   }
   // A binary or oversized file says so in the diff body. The file list, the
@@ -916,36 +930,36 @@ export function DiffView({
         const status = STATUS[file.status] ?? STATUS.modified;
         const { dir, name } = splitPath(file.path);
         return (
-          <button
-            key={`${file.path}-${file.old_path ?? ""}`}
-            type="button"
-            className={cn("q-diff-file", file.path === path && "sel")}
-            title={fileTitle(file)}
-            aria-label={fileTitle(file)}
-            aria-current={file.path === path ? "true" : undefined}
-            onClick={() => onSelectFile(file.path)}
-          >
-            <span className={cn("badge", status.tone)} aria-hidden>
-              {status.letter}
-            </span>
-            <span className="p">
-              <span className="dir">{dir}</span>
-              <span className="name">{name}</span>
-              {file.old_path ? <span className="was"> ← {file.old_path}</span> : null}
-            </span>
-            <span className="counts">
-              {file.binary ? (
-                <span className="q-faint">{t("files.binary")}</span>
-              ) : file.counts_omitted ? (
-                <span className="q-faint">{t("files.noCounts")}</span>
-              ) : (
-                <>
-                  <span className="q-add">+{formatNumber(file.added)}</span>{" "}
-                  <span className="q-del">−{formatNumber(file.removed)}</span>
-                </>
-              )}
-            </span>
-          </button>
+          <Tip lazy key={`${file.path}-${file.old_path ?? ""}`} label={fileTitle(file)}>
+            <button
+              type="button"
+              className={cn("q-diff-file", file.path === path && "sel")}
+              aria-label={fileTitle(file)}
+              aria-current={file.path === path ? "true" : undefined}
+              onClick={() => onSelectFile(file.path)}
+            >
+              <span className={cn("badge", status.tone)} aria-hidden>
+                {status.letter}
+              </span>
+              <span className="p">
+                <span className="dir">{dir}</span>
+                <span className="name">{name}</span>
+                {file.old_path ? <span className="was"> ← {file.old_path}</span> : null}
+              </span>
+              <span className="counts">
+                {file.binary ? (
+                  <span className="q-faint">{t("files.binary")}</span>
+                ) : file.counts_omitted ? (
+                  <span className="q-faint">{t("files.noCounts")}</span>
+                ) : (
+                  <>
+                    <span className="q-add">+{formatNumber(file.added)}</span>{" "}
+                    <span className="q-del">−{formatNumber(file.removed)}</span>
+                  </>
+                )}
+              </span>
+            </button>
+          </Tip>
         );
       })}
       {files?.truncated ? (
@@ -1055,18 +1069,16 @@ export function DiffView({
           <span className="grow" />
           {countsNode}
           {diff.before !== null && path ? (
-            <button
-              type="button"
+            <HeldButton
               className="q-btn ghost"
               style={{ height: 24 }}
               // Without both sides nobody can tell that the file is still
               // what is on screen, and an edit since would be lost.
-              disabled={diff.binary || diff.too_large}
-              title={diff.binary || diff.too_large ? t("diff.revertUnavailable") : undefined}
+              reason={diff.binary || diff.too_large ? t("diff.revertUnavailable") : null}
               onClick={() => onRevert(diff)}
             >
               {t("diff.revertFile")}
-            </button>
+            </HeldButton>
           ) : null}
           {path ? (
             <button
@@ -1131,25 +1143,31 @@ export function DiffView({
             style={{ height: 24 }}
             onClick={() => openDraft(0)}
           >
-            {range.endLine === range.startLine
-              ? t("comments.commentOn", { line: lineNumber(range.startLine) })
-              : t("comments.commentOnRange", {
+            {/* As wide for one line as for the range it may grow to. */}
+            <SwapLabel
+              labels={[
+                t("comments.commentOn", { line: lineNumber(range.startLine) }),
+                t("comments.commentOnRange", {
                   start: lineNumber(range.startLine),
                   end: lineNumber(range.endLine),
-                })}
+                }),
+              ]}
+              on={range.endLine !== range.startLine}
+            />
           </button>
         ) : null}
         <span className="q-diff-comments">{t("comments.count", { count: comments.length })}</span>
-        <button
-          type="button"
-          className="q-btn secondary"
-          style={{ height: 24 }}
-          disabled={comments.length === 0}
-          title={t("comments.sendHint")}
-          onClick={() => onSendComments(comments)}
-        >
-          {t("comments.send")}
-        </button>
+        <Tip lazy label={t("comments.sendHint")}>
+          <button
+            type="button"
+            className="q-btn secondary"
+            style={{ height: 24 }}
+            disabled={comments.length === 0}
+            onClick={() => onSendComments(comments)}
+          >
+            {t("comments.send")}
+          </button>
+        </Tip>
       </div>
       <div className="q-diff-body">
         {showFileList && !isPhone ? fileList : null}

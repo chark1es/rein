@@ -1,3 +1,6 @@
+import "@/styles/connect.css";
+import "@/styles/viewParts.css";
+
 import {
   AlertCircleIcon,
   ChevronLeftIcon,
@@ -21,7 +24,8 @@ import { useNow } from "@/hooks/use-now";
 import { DEFAULT_WS_URL } from "@/lib/client/config";
 import { machineSeed } from "@/lib/entities";
 import { machineEnabled } from "@/lib/host-switch";
-import { formatRelativeTime, i18n } from "@/lib/i18n";
+import { i18n } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { leavePage } from "@/lib/platform/goBack";
 import { isHostedWeb } from "@/lib/platform/hosted";
@@ -1031,8 +1035,10 @@ function PasteSection({ inputRef }: { inputRef: RefObject<HTMLInputElement | nul
           className={cn("q-btn sm", ready ? "primary" : "secondary")}
           disabled={!ready || sending || busy !== null}
         >
-          {sending || busy?.kind === "claimingPairing" ? <BusyIcon /> : null}
-          {t("add.paste.submit")}
+          <SwapLabel
+            labels={[t("add.paste.submit"), t("actions.pairing")]}
+            on={sending || busy?.kind === "claimingPairing"}
+          />
         </button>
       </form>
       {error ? (

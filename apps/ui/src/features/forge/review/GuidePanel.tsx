@@ -5,7 +5,7 @@ import { LoadingState, SkeletonText } from "@/components/ui/skeleton";
 import { readPromptModel } from "@/features/text-generation/promptModel";
 import type { ForgeFileDiff, ForgeRepoRef, ThreadSummary } from "@/gen";
 import { HARNESS_LABELS } from "@/lib/entities";
-import { formatRelativeTime } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { isModelPlaceholder } from "@/lib/models";
 import { getClient, navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";

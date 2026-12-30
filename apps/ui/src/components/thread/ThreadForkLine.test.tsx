@@ -2,8 +2,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { store } from "@/lib/store/appStore";
 import { ThreadForkLine } from "./ThreadForkLine";
+
+await ensureNamespaces(["thread"]);
 
 function summary(): ThreadSummary {
   return {

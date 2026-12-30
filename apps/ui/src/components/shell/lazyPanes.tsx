@@ -18,12 +18,13 @@ import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common/EmptyState";
 import { ModalLoadFailed, PendingModalFrame } from "@/components/shell/PendingModalFrame";
 import { PhoneBackBar, PhoneThreadBar } from "@/components/shell/PhoneBack";
+import { PhoneSettingsBack } from "@/components/shell/PhoneNav";
 import {
   ThreadLoadClockProvider,
   ThreadLoadingSkeleton,
 } from "@/components/thread/ThreadSkeletons";
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
-import { closeReview, useProjectConfigState } from "@/features/projectConfig/store";
+import { closeReview, useProjectConfigState } from "@/features/projectConfig/runs";
 import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { showComputerMove, useComputerMove } from "@/features/threads/computerMove";
 import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
@@ -32,6 +33,7 @@ import { askToRunSetup, useSetupAsked } from "@/features/worktrees/worktreeSetup
 import { useIsPhone } from "@/hooks/use-media-query";
 import { ensureNamespaces, type Namespace } from "@/lib/i18n";
 import { useBackLayer } from "@/lib/platform/backStack";
+import { loadAhead } from "@/lib/platform/staleChunks";
 import { closeNewThread } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { RegionBoundary } from "./ErrorBoundaries";
@@ -79,11 +81,15 @@ export type LazyPane<P> = {
   id: number;
   /** The screen itself once its code is in, else null. Read by `LoadedPane`. */
   ready: () => ComponentType<P> | null;
-  /** Imports again; resolves once the code is in, rejects if it is not. */
+  /** Asks for the code now, for a person: resolves once it is in, rejects if it is not. */
   retry: () => Promise<void>;
   /** Discards a cached rejected import so the next open tries afresh. */
   reset: () => void;
-  /** Starts loading the chunk in the background (e.g. on hover, idle, or OTA probation). */
+  /**
+   * Starts loading the chunk in the background (e.g. on hover, idle, or OTA
+   * probation). A failure never reloads the page, unless somebody opens the
+   * screen meanwhile.
+   */
   preload: () => Promise<void>;
 };
 
@@ -95,6 +101,8 @@ export function lazyPane<P>(
 ): LazyPane<P> {
   let ready: ComponentType<P> | null = null;
   let inFlight: Promise<ComponentType<P>> | null = null;
+  // Somebody waits for the code that is on its way.
+  let wanted = false;
   const imported = (): Promise<ComponentType<P>> => {
     if (ready) return Promise.resolve(ready);
     if (!inFlight) {
@@ -113,13 +121,22 @@ export function lazyPane<P>(
       })();
       inFlight = attempt;
       attempt.catch(() => {
-        if (inFlight === attempt) inFlight = null;
+        if (inFlight !== attempt) return;
+        inFlight = null;
+        // After whoever loaded ahead has looked at it.
+        queueMicrotask(() => {
+          if (inFlight === null) wanted = false;
+        });
       });
     }
     return inFlight;
   };
+  const demanded = (): Promise<ComponentType<P>> => {
+    wanted = true;
+    return imported();
+  };
   let pending: LazyExoticComponent<ComponentType<P>> = lazy(async () => ({
-    default: await imported(),
+    default: await demanded(),
   }));
   // biome-ignore lint/correctness/noComponentHookFactories: one component per loader, made once at module load (every `lazyPane` call is top-level), so its identity never changes between renders.
   function Pane(props: P) {
@@ -132,15 +149,15 @@ export function lazyPane<P>(
     id: ++lastPaneId,
     ready: () => ready,
     retry: async () => {
-      await imported();
+      await demanded();
     },
     reset: () => {
       if (ready) return;
       inFlight = null;
-      pending = lazy(async () => ({ default: await imported() }));
+      pending = lazy(async () => ({ default: await demanded() }));
     },
     preload: async () => {
-      await imported();
+      if (!ready) await loadAhead(imported(), () => wanted);
     },
   };
 }
@@ -165,7 +182,7 @@ export function LoadedPane<P extends object>({
 }) {
   // The first render asks for the code, so nothing waits for the paint.
   const [load, setLoad] = useState<{ pane: LazyPane<P>; error: unknown } | null>(() => {
-    if (pane.ready() === null) void pane.preload().catch(() => undefined);
+    if (pane.ready() === null) void pane.retry().catch(() => undefined);
     return null;
   });
   const Loaded = pane.ready();
@@ -174,7 +191,7 @@ export function LoadedPane<P extends object>({
     // Its code is in: there is nothing to wait for.
     if (drawn) return;
     let mounted = true;
-    pane.preload().then(
+    pane.retry().then(
       () => {
         if (mounted) setLoad({ pane, error: null });
       },
@@ -222,10 +239,11 @@ export function savesData(): boolean {
  * (docs/performance.md).
  */
 export const PANE_NAMESPACES = {
-  ide: ["ide", "dialogs", "composer", "memory", "instructions", "pullRequests", "issues"],
+  ide: ["thread", "ide", "dialogs", "composer", "memory", "instructions", "pullRequests", "issues"],
   usage: ["usage", "dialogs"],
-  terminal: ["commands"],
+  terminal: ["thread", "commands"],
   settings: [
+    "thread",
     "settings",
     "commands",
     "dialogs",
@@ -237,12 +255,12 @@ export const PANE_NAMESPACES = {
     "secrets",
     "sync",
   ],
-  threadExtras: ["dialogs"],
-  pullRequests: ["pullRequests", "dialogs"],
-  issues: ["issues", "dialogs"],
+  threadExtras: ["thread", "dialogs"],
+  pullRequests: ["thread", "pullRequests", "dialogs"],
+  issues: ["thread", "issues", "dialogs"],
   mcpPage: ["library", "dialogs", "settings"],
   skillsPage: ["library", "dialogs", "settings"],
-  workflowsPage: ["workflows", "settings"],
+  workflowsPage: ["thread", "workflows", "settings"],
   memory: ["memory", "dialogs", "settings"],
   pairing: ["pairing", "settings"],
   addComputer: ["pairing", "settings"],
@@ -250,11 +268,12 @@ export const PANE_NAMESPACES = {
   sshComputers: ["ssh"],
   approveComputer: ["pairing", "settings"],
   welcome: ["welcome", "settings", "dialogs"],
-  rightPanel: ["ide", "preview", "dialogs", "memory", "composer"],
-  previewPanel: ["preview", "ide"],
-  browser: ["browser", "preview", "composer"],
+  rightPanel: ["thread", "ide", "preview", "dialogs", "memory", "composer"],
+  previewPanel: ["thread", "preview", "ide"],
+  browser: ["thread", "browser", "preview", "composer"],
   devicePanel: ["devices"],
   threadPane: [
+    "thread",
     "composer",
     "dialogs",
     "commands",
@@ -267,7 +286,7 @@ export const PANE_NAMESPACES = {
     "secrets",
     "navigation",
   ],
-  newThreadView: ["composer", "dialogs", "commands", "navigation"],
+  newThreadView: ["thread", "composer", "dialogs", "commands", "navigation"],
   conversationWindowAway: ["navigation"],
 } as const satisfies Record<string, readonly Namespace[]>;
 
@@ -393,6 +412,7 @@ export const preloadPanes = {
   memory: memory.preload,
   rightPanel: rightPanel.preload,
   thread: threadPane.preload,
+  threadExtras: threadExtras.preload,
   newThread: newThreadView.preload,
 };
 
@@ -643,7 +663,7 @@ export function UsagePage() {
  * thread screen around it.
  */
 export function TerminalPanel(props: ComponentProps<typeof terminal.current>) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   // On a phone the terminal covers the thread, from the press that opens it:
   // Back closes it, whether its code is here yet or not (ADR-260).
   useBackLayer(useIsPhone() && !props.hidden, props.onClose);
@@ -679,8 +699,18 @@ export function TerminalPanel(props: ComponentProps<typeof terminal.current>) {
 /** Settings, any section; its code loads when Settings first opens. */
 export function SettingsPage(props: { section?: string | undefined }) {
   const { t } = useTranslation("sidebar");
+  // The page's own way back on a phone (SettingsPage.tsx), so its title does not
+  // drop by a nav bar when the code arrives.
+  const bar = useIsPhone() && props.section !== undefined && props.section !== "hosts";
   const frame = (body: ReactNode) => (
     <main className="q-main" aria-label={t("footer.settings")}>
+      {bar ? (
+        <div className="q-ph-nav">
+          <PhoneSettingsBack />
+          <span className="ttl" />
+          <span />
+        </div>
+      ) : null}
       {body}
     </main>
   );
@@ -712,7 +742,7 @@ export function SettingsPage(props: { section?: string | undefined }) {
  * person sees their click land.
  */
 export function ThreadExtrasDialogs() {
-  const { t } = useTranslation(["sidebar", "thread"]);
+  const { t } = useTranslation(["sidebar", "threadShell"]);
   const moving = useMovingThread();
   const computer = useComputerMove();
   const asking = useSideChatAsk();
@@ -725,9 +755,9 @@ export function ThreadExtrasDialogs() {
     : moving
       ? t("sidebar:extras.moveTitle")
       : asking
-        ? t("thread:sideChat.askTitle")
+        ? t("threadShell:sideChat.askTitle")
         : setup
-          ? t("thread:worktreeSetup.title")
+          ? t("threadShell:worktreeSetup.title")
           : grouping?.kind === "rename"
             ? t("sidebar:groups.renameDialog.title")
             : grouping?.kind === "unpin"
@@ -778,7 +808,7 @@ export function ThreadExtrasDialogs() {
  * the same namespaces.
  */
 export function ProjectConfigReviewDialog() {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const reviewing = useProjectConfigState((state) => state.reviewing !== null);
   const opener = useModalOpener(reviewing);
   if (!reviewing) return null;
@@ -815,7 +845,7 @@ export function ProjectConfigReviewDialog() {
 }
 
 export function ThreadPane(props: ComponentProps<typeof threadPane.current>) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const frame = (body: ReactNode) => (
     <main className="q-main" aria-label={t("pane.loading")}>
       <PhoneThreadBar />
@@ -1148,7 +1178,7 @@ export function WelcomePage() {
 }
 
 export function RightPanel(props: ComponentProps<typeof rightPanel.current>) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const frame = (body: ReactNode) => (
     <aside className="q-rp" aria-label={t("panel.label")}>
       {body}
@@ -1172,7 +1202,7 @@ export function RightPanel(props: ComponentProps<typeof rightPanel.current>) {
 }
 
 export function PreviewPanel(props: ComponentProps<typeof previewPanel.current>) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const frame = (body: ReactNode) => (
     <main className="q-main" aria-label={t("panel.preview")}>
       {body}
@@ -1197,7 +1227,7 @@ export function PreviewPanel(props: ComponentProps<typeof previewPanel.current>)
 
 /** The Browser tab (ADR-148): its code, page runtime and words load on first use. */
 export function BrowserPane(props: ComponentProps<typeof browserPane.current>) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const frame = (body: ReactNode) => (
     <section className="flex min-h-0 flex-1 flex-col" aria-label={t("panel.browser")}>
       {body}

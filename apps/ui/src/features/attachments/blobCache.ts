@@ -16,6 +16,7 @@
  * again after a restart and draws without a connection.
  */
 
+import { onAccountTeardown } from "@/features/remote/accountTeardown";
 import type { AttachmentId } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { i18n } from "@/lib/i18n";
@@ -23,7 +24,7 @@ import { MEMORY_PRESSURE_EVENT } from "@/lib/platform/memoryPressure";
 import {
   loadSavedImage,
   savedImageHost,
-  savedThreadsEpoch,
+  savedImagePass,
   saveImage,
 } from "@/lib/store/cache/instance";
 
@@ -132,7 +133,7 @@ async function readBlob(
 ): Promise<Blob> {
   const image = { hostKey, id, thumbnail };
   // Taken before the download: a sign-out or a removal during it stores nothing.
-  const epoch = savedThreadsEpoch({ hostKey });
+  const pass = savedImagePass(hostKey);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<null>((resolve) => {
     timer = setTimeout(() => resolve(null), SAVED_IMAGE_WAIT_MS);
@@ -142,12 +143,14 @@ async function readBlob(
   if (signal.aborted) throw aborted();
   if (saved) return new Blob([new Uint8Array(saved.bytes).buffer], { type: saved.mime });
   const { bytes, mime } = await downloadBlob(client, id, { thumbnail, signal });
-  if (mime.startsWith("image/")) void saveImage(image, { bytes, mime }, epoch);
+  if (mime.startsWith("image/")) void saveImage(image, { bytes, mime }, pass);
   return new Blob([new Uint8Array(bytes).buffer], { type: mime });
 }
 
 function aborted(): Error {
-  return Object.assign(new Error(i18n.t("thread:attachments.cancelled")), { name: "AbortError" });
+  return Object.assign(new Error(i18n.t("threadShell:attachments.cancelled")), {
+    name: "AbortError",
+  });
 }
 
 /**
@@ -249,3 +252,6 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
   // Images can all be downloaded again: they are the first thing to let go.
   window.addEventListener(MEMORY_PRESSURE_EVENT, clearBlobCache);
 }
+
+// Only a window that loaded this feature can have account data to forget.
+onAccountTeardown(clearBlobCache);

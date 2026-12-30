@@ -154,6 +154,29 @@ pub(crate) struct ParsedConversation {
     pub created_at: DateTime<Utc>,
     pub last_active: DateTime<Utc>,
     pub messages: Vec<KeptMessage>,
+    gaps: Vec<Gap>,
+}
+
+/// Positions in the original visible conversation, numbered from one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Gap {
+    before: usize,
+    start: usize,
+    end: usize,
+    total: usize,
+}
+
+impl Gap {
+    fn notice(&self) -> String {
+        if self.start == self.end {
+            format!("Import skipped message {} of {}.", self.start, self.total)
+        } else {
+            format!(
+                "Import skipped messages {}–{} of {}.",
+                self.start, self.end, self.total
+            )
+        }
+    }
 }
 
 /// The kept window while a transcript is streamed.
@@ -163,6 +186,8 @@ pub(crate) struct ParsedConversation {
 /// limit is enforced here, so a long first prompt is stored whole.
 pub(crate) struct History {
     first_user: Option<KeptMessage>,
+    first_position: Option<usize>,
+    total: usize,
     tail: VecDeque<KeptMessage>,
     /// Bytes of text in `tail`, so the limit is checked as the window grows.
     retained_bytes: usize,
@@ -176,6 +201,8 @@ impl History {
     pub(crate) fn new() -> Self {
         Self {
             first_user: None,
+            first_position: None,
+            total: 0,
             tail: VecDeque::new(),
             retained_bytes: 0,
             overflow: false,
@@ -192,10 +219,12 @@ impl History {
         if self.overflow {
             return;
         }
+        self.total += 1;
         if self.first_at.is_none() {
             self.first_at = Some(message.at);
         }
         if message.role == MessageRole::User && self.first_user.is_none() {
+            self.first_position = Some(self.total);
             self.first_user = Some(message.clone());
         }
         self.retained_bytes = self.retained_bytes.saturating_add(message_cost(&message));
@@ -245,14 +274,50 @@ impl History {
         self.first_user.as_ref().map(|message| message.text.clone())
     }
 
+    /// Pin the first request by its position, even when another request
+    /// has identical text and timestamp.
+    fn pinned(&self) -> Option<usize> {
+        self.first_position
+            .filter(|pos| *pos <= self.total.saturating_sub(MAX_KEPT_MESSAGES))
+    }
+
+    fn gaps(&self) -> Vec<Gap> {
+        let omitted = self.total.saturating_sub(MAX_KEPT_MESSAGES);
+        let mut gaps = Vec::new();
+        if let Some(position) = self.pinned() {
+            if position > 1 {
+                gaps.push(Gap {
+                    before: 0,
+                    start: 1,
+                    end: position - 1,
+                    total: self.total,
+                });
+            }
+            gaps.push(Gap {
+                before: 1,
+                start: position + 1,
+                end: omitted + 1,
+                total: self.total,
+            });
+        } else if omitted > 0 {
+            gaps.push(Gap {
+                before: 0,
+                start: 1,
+                end: omitted,
+                total: self.total,
+            });
+        }
+        gaps
+    }
+
     /// The final kept messages in order, capped at the import ceiling.
     pub(crate) fn finish(mut self) -> Result<Vec<KeptMessage>, SkipReason> {
         if self.overflow {
             return Err(SkipReason::TooMuchText);
         }
         let mut messages: Vec<KeptMessage> = self.tail.drain(..).collect();
-        if let Some(first) = self.first_user.take()
-            && !messages.contains(&first)
+        if self.pinned().is_some()
+            && let Some(first) = self.first_user.take()
         {
             messages.insert(0, first);
         }
@@ -964,7 +1029,7 @@ async fn prepare(
         return Ok(None);
     }
     let title = rein_forge::redact(parsed.title.trim());
-    let messages = parsed
+    let mut messages = parsed
         .messages
         .iter()
         .map(|message| ImportedThreadMessage {
@@ -975,6 +1040,18 @@ async fn prepare(
         .collect::<Vec<_>>();
     if messages.is_empty() {
         return Ok(None);
+    }
+    // System notices survive a restart with the transcript. They are
+    // excluded from search and from the journal history used for handoff.
+    for gap in parsed.gaps.iter().rev() {
+        messages.insert(
+            gap.before,
+            ImportedThreadMessage {
+                role: MessageRole::System,
+                at: messages[gap.before].at,
+                text: gap.notice(),
+            },
+        );
     }
     // The claim uses the identity the full parse found, not the scan's
     // provisional one: a record the scan's head did not reach may name the
@@ -1342,18 +1419,10 @@ fn discover_all(
     codex_home: &Path,
     warnings: &mut Vec<String>,
 ) -> Vec<Candidate> {
-    let mut candidates = discover(
-        claude_home.join("projects"),
-        ImportSource::ClaudeCode,
-        false,
-        warnings,
-    );
-    candidates.extend(discover(
-        codex_home.join("sessions"),
-        ImportSource::Codex,
-        true,
-        warnings,
-    ));
+    let mut candidates = scan_sources(warnings, |source, warnings| match source {
+        ImportSource::ClaudeCode => discover(claude_home.join("projects"), source, false, warnings),
+        ImportSource::Codex => discover(codex_home.join("sessions"), source, true, warnings),
+    });
     candidates.retain(|candidate| {
         if candidate.size > MAX_FILE_BYTES {
             warnings.push("A transcript larger than 4 GiB was skipped.".to_owned());
@@ -1368,6 +1437,30 @@ fn discover_all(
             .then_with(|| left.path.cmp(&right.path))
     });
     candidates
+}
+
+/// Only the two independent directory walks overlap. Preserve the original
+/// order for warnings, ties, and everything subject to a project quota.
+fn scan_sources(
+    warnings: &mut Vec<String>,
+    scan: impl Fn(ImportSource, &mut Vec<String>) -> Vec<Candidate> + Sync,
+) -> Vec<Candidate> {
+    std::thread::scope(|scope| {
+        let codex = std::thread::Builder::new().spawn_scoped(scope, || {
+            let mut second = Vec::new();
+            (scan(ImportSource::Codex, &mut second), second)
+        });
+        let mut candidates = scan(ImportSource::ClaudeCode, warnings);
+        match codex {
+            Ok(worker) => {
+                let (more, mut second) = worker.join().expect("Codex directory scan");
+                candidates.extend(more);
+                warnings.append(&mut second);
+            }
+            Err(_) => candidates.extend(scan(ImportSource::Codex, warnings)),
+        }
+        candidates
+    })
 }
 
 /// A transcript whose head was read, placed in its project.
@@ -1584,6 +1677,64 @@ mod tests {
             assert_eq!(github_repository(url).as_deref(), Some("acme/api"), "{url}");
         }
         assert_eq!(github_repository("https://gitlab.com/acme/api.git"), None);
+    }
+
+    #[test]
+    fn independent_walks_overlap_but_warnings_stay_in_source_order() {
+        let (done, wait) = std::sync::mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
+        let mut warnings = Vec::new();
+        scan_sources(&mut warnings, |source, warnings| {
+            match source {
+                ImportSource::ClaudeCode => {
+                    wait.lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    warnings.push("Claude".into());
+                }
+                ImportSource::Codex => {
+                    warnings.push("Codex".into());
+                    done.send(()).unwrap();
+                }
+            }
+            Vec::new()
+        });
+        assert_eq!(warnings, ["Claude", "Codex"]);
+    }
+
+    #[test]
+    fn positions_distinguish_duplicate_messages_and_both_edges_of_a_pinned_request() {
+        for (total, first, ranges) in [
+            (200, 1, vec![]),
+            (201, 1, vec![(1, 2, 2)]),
+            (201, 2, vec![(0, 1, 1)]),
+            (205, 3, vec![(0, 1, 2), (1, 4, 6)]),
+            (205, 206, vec![(0, 1, 5)]),
+        ] {
+            let mut history = History::new();
+            let at = Utc::now();
+            for index in 1..=total {
+                history.push(KeptMessage {
+                    role: if index < first {
+                        MessageRole::Assistant
+                    } else {
+                        MessageRole::User
+                    },
+                    text: "repeat".into(),
+                    at,
+                });
+            }
+            assert_eq!(
+                history
+                    .gaps()
+                    .iter()
+                    .map(|gap| (gap.before, gap.start, gap.end))
+                    .collect::<Vec<_>>(),
+                ranges
+            );
+            assert_eq!(history.finish().unwrap().len(), 200);
+        }
     }
 
     #[test]

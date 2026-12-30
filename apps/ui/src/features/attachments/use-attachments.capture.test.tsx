@@ -289,3 +289,44 @@ describe("attachments off", () => {
     expect(late).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("files that cannot be sent beside ones that can", () => {
+  const key = threadTrayKey("host_a", "thread_intake");
+  const empty = () => new File([], "empty.png");
+  const large = () => {
+    const file = new File(["x"], "large.bin");
+    Object.defineProperty(file, "size", { value: 50 * 1024 * 1024 + 1 });
+    return file;
+  };
+  const names = () => latest?.tasks.map((task) => task.file.name).slice(MAX_ATTACHMENTS - 1);
+
+  it.each(["the composer", "a capture"])("never take the last place, added by %s", (from) => {
+    render(<Probe trayKey={key} />);
+    act(() => {
+      latest?.addFiles(someFiles(MAX_ATTACHMENTS - 1));
+    });
+    const before = made.clients.length;
+    const files = [empty(), large(), ...someFiles(2, "good")];
+    act(() => {
+      if (from === "a capture") addAttachmentFiles(key, files, FRONT as never);
+      else latest?.addFiles(files);
+    });
+    expect(names()).toEqual(["good-0.png"]);
+    expect(made.clients.length).toBe(before + 1);
+    // Two are named with their reason, and one was over the limit.
+    const titles = toasts.pushToast.mock.calls.map(([toast]) => (toast as { title: string }).title);
+    expect(titles).toHaveLength(3);
+    expect(titles[0]).toContain("empty.png");
+    expect(titles[1]).toContain("large.bin");
+  });
+
+  it("say why on a chip while there is room, in the order they were picked", () => {
+    render(<Probe trayKey={key} />);
+    act(() => {
+      latest?.addFiles([empty(), ...someFiles(1, "good")]);
+    });
+    expect(latest?.tasks.map((task) => task.file.name)).toEqual(["empty.png", "good-0.png"]);
+    expect(latest?.tasks[0]?.failure).toEqual({ kind: "empty" });
+    expect(toasts.pushToast).not.toHaveBeenCalled();
+  });
+});

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const host = vi.hoisted(() => ({
   restarts: 0,
   forgotten: [] as string[],
+  signedOutElsewhere: false,
 }));
 
 // Saved threads (ADR-094): what each path asks to forget.
@@ -14,6 +15,7 @@ vi.mock("@/lib/store/cache/instance", () => ({
     host.forgotten.push(target);
   },
   forgetRemovedMachines: () => undefined,
+  signedOutElsewhere: () => host.signedOutElsewhere,
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
@@ -31,12 +33,13 @@ vi.mock("@/lib/store/appStore", () => ({
 
 import { failedRecordingScope, keepFailedRecording } from "@/features/voice/dictationStore";
 import { readBootConfig } from "@/lib/client/config";
-import { machineSessionKeys } from "@/lib/client/secure";
+import { machineSessionKeys, remoteSessionKey } from "@/lib/client/secure";
 import { peekSecret, rememberSecret } from "@/lib/platform/secrets";
 import { type ActiveRemote, readActiveRemote, writeActiveRemote } from "./active";
 import { deleteAccount, getRemoteState, onAccountTeardown, signOut } from "./remoteStore";
 import { savedMachineIds, saveMachines } from "./savedMachines";
 import { setConnectClient } from "./session";
+import { keepTicketFor, ticketMachineIds } from "./sessionTickets";
 
 const ACTIVE: ActiveRemote = {
   connectUrl: "https://connect.example",
@@ -139,6 +142,32 @@ describe("signing out before the account was read", () => {
 
     for (const key of keys) expect(peekSecret(key)).toBeNull();
     expect(savedMachineIds()).toEqual([]);
+  });
+});
+
+describe("a ticket of a computer no list names, such as one switched off", () => {
+  it("goes when signing out, and none is kept once another tab signed out", async () => {
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(null, { status: 204 })));
+    setConnectClient({ revokeSession: async () => undefined } as never);
+    expect(keepTicketFor("mac_off")).toBe(true);
+    const keys = machineSessionKeys("mac_off");
+    // An SSH computer's ticket is not the account's.
+    const ssh = remoteSessionKey("ssh:0123456789abcdef");
+    for (const key of [...keys, ssh]) rememberSecret(key, "{}");
+
+    await signOut();
+
+    for (const key of keys) expect(peekSecret(key)).toBeNull();
+    expect(peekSecret(ssh)).toBe("{}");
+    expect(ticketMachineIds()).toEqual([]);
+
+    host.signedOutElsewhere = true;
+    try {
+      expect(keepTicketFor("mac_off")).toBe(false);
+      expect(ticketMachineIds()).toEqual([]);
+    } finally {
+      host.signedOutElsewhere = false;
+    }
   });
 });
 

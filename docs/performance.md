@@ -21,7 +21,7 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Sidebar rows | `apps/ui/src/components/inbox/ThreadRow.renders.dom.test.tsx` | Any thread row redraws for 20 tokens and 100 terminal chunks through the client or for another computer's stream, the sidebar redraws for that stream, or one thread's change, a selection change or half a minute passing redraws a row it does not concern. |
 | Markdown while streaming | `apps/ui/src/lib/markdownBlocks.test.tsx` | Splitting a reply into blocks renders anything different from the whole reply, at any point of a stream; a split resumed from its checkpoint differs from a full one, character by character; a delta re-reads lines it already read; or a run of 50,000 `]` takes 5 s to parse. |
 | Streaming reveal | `apps/ui/src/hooks/use-smooth-text.dom.test.tsx` | A streaming reply hands Markdown a new text more than 30 times a second on a 120 Hz display, or a big open block is typed out instead of shown as it arrives. |
-| Layout shifts | `apps/ui/src/styles/layoutShift.sweep.test.ts` | In Chromium with classic scrollbars, a button, tab, row or heading moves by itself while a main route loads at desktop or phone width; or the thread header moves through a commit or an approval, anything moves when the link drops and returns, a dialog's title moves as it fills in, or centred content moves when a scrollbar appears (ADR-299). Routes not there yet are listed in the test as `MAY_STILL_SHIFT`. |
+| Layout shifts | `apps/ui/src/styles/layoutShift.sweep.test.ts` | In Chromium with classic scrollbars, a button, tab, row or heading moves by itself while a main route loads at desktop or phone width; or the thread header moves through a commit or an approval, anything moves when the link drops and returns, the Commit dialog's title, message or buttons move as it fills in, the pull request list moves when its skeleton gives way, or a list or centred content moves when a scrollbar appears (ADR-299, ADR-318). Routes not there yet are listed in the test as `MAY_STILL_SHIFT`. |
 | First open of a screen | `apps/ui/src/components/shell/lazyPanes.dom.test.tsx` | A lazy screen is still on its skeleton 250 ms after it was asked for, with its code there after 20 ms. |
 | Thinking orbs | `apps/ui/src/components/agent/AgentGlyph.orbs.dom.test.tsx` | An orb repaints more than 24 times a second, orbs use more than one timer or any animation frame, or one keeps painting while the page is hidden or with reduced motion. |
 | Big code and text | `apps/ui/src/components/thread/Markdown.perf.dom.test.tsx`, `apps/ui/src/lib/theme/codeTheme.test.ts` | A code block past 1,500 lines or 200 KB is sent to Shiki, a long block is highlighted in one go or differently from one pass, or a huge or bracket-heavy streaming block is parsed as Markdown on every flush, or a finished one is not parsed. |
@@ -43,7 +43,7 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Pull request files | `apps/ui/src/features/forge/PullRequestsPage.test.tsx` (`reads no patch again…`), `apps/ui/src/features/forge/discussion/discussion.test.tsx` (`a long diff`) | A change to an unrelated thread, or marking a file as viewed, parses a patch again, or a file of 10,000 lines mounts more than one page of them. |
 | Fork lookup | `apps/ui/src/lib/fork.test.ts` | Finding the newest forkable turn reads each row more than a fixed number of times. |
 | Secure transport tick | `apps/ui/src/lib/client/secure.test.ts` | A quiet connection ticks faster than every 250 ms (500 ms hidden), or traffic does not bring the 50 ms tick back. |
-| Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget (520 KB gzip) and `forbiddenInStartup` module-ID / startup-i18n / per-screen namespace guards in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the 520 KB gzip budget, a forbidden heavy module or lazy locale catalogue leaks into the static startup graph, a startup module references a non-startup i18n namespace, a lazy screen reads a namespace its loader does not await, or the report could not find the files it names. |
+| Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget (524 KB gzip) and `forbiddenInStartup` module-ID / startup-i18n / per-screen namespace guards in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the 524 KB gzip budget, a forbidden heavy module or lazy locale catalogue leaks into the static startup graph, a startup module references a non-startup i18n namespace, a lazy screen reads a namespace its loader does not await, or the report could not find the files it names. |
 | Idle connection pings | `crates/rein-transport/tests/multipath.rs` (`an_idle_session_pings_its_active_path_only_when_silent_and_standbys_rarely`, `traffic_on_the_active_path_replaces_its_pings`) | An idle minute pings the active LAN path more than once per 500 ms of silence or a standby more than once per 3 s, or a busy path is pinged beyond its 3 s RTT refresh (ADR-127). |
 | Idle connection wake-ups | `multipath.rs` (`a_caller_sleeping_until_the_next_deadline_wakes_rarely_when_idle`), `crates/rein-transport/src/server.rs` (`an_idle_path_sleeps_until_its_deadline_instead_of_ticking`) | A client driven by `next_deadline` wakes more than 200 times in an idle minute (a 25 ms tick is 2,400), or a daemon path task wakes more than twice in four idle seconds (it was 160). |
 | Failover with slow pings | `multipath.rs` (`failover_driven_by_deadlines_alone_stays_under_two_seconds`) | A LAN path that goes silent fails over in 2 s or more, or the promoted standby is failed for having been quiet between its pings. |
@@ -65,6 +65,23 @@ otherwise load it lazily (see below).
 
 ## How the app stays fast
 
+- **Stop and terminal input can pass slow reads.** The daemon handles file
+  operations, folder browsing, forge reads, MCP tool discovery and older
+  history pages outside the connection's command loop. Git actions and
+  workspace searches wait for earlier saves in the same folder tree. Saves
+  in separate workspaces can proceed independently. Older history arrives in pages
+  even on the same computer. A folder can appear before Git reports which
+  entries changed (ADR-301).
+- **Independent reads can overlap.** Git reads the index and working tree
+  alongside branch information. A commit diff reads both blobs from one
+  bounded stream and checks missing paths against the pinned tree. GitHub
+  checks run against one head commit. A later GitHub read can share pending
+  requests, but it refreshes completed reviews. MCP discovery starts up to four servers
+  at once and assigns tool names in registry order.
+- **Daily cleanup takes one preliminary inventory.** It compares project
+  folders, schedules and all thread checkouts with the candidate worktrees.
+  Removal repeats the checks under the folder lock and after moving the
+  worktree aside.
 - **The thread projection is copy-on-write.** Folding an event copies only the turn it touches, and
   a page of a replay folds into one draft, so a replay costs time proportional to its events, not
   events × turns. Turns an event did not touch keep their identity.
@@ -120,6 +137,9 @@ otherwise load it lazily (see below).
   time, and a resumed connection reads nothing. In a pull request's Files tab each file is memoised, parses its
   patch only while unfolded and mounts 2,000 lines at a time. The page reads threads through a selector
   (`features/forge/prThreads.ts`), so an agent working elsewhere does not redraw it.
+- **A pull request's comments, commits and files are always laid out (ADR-319).** They have no
+  `content-visibility`: nobody knows their height before they are drawn, so a jump to a file and scrolling
+  back up would pass guessed heights and move. A thread row has it because its height is known.
 - **Saving costs what changed.** The saved list is sized from each summary's remembered size, so a
   save encodes only the summaries that changed and never the whole list. A thread whose turn is
   still running is saved when the turn ends, or when the app is put away, a computer switched or the
@@ -207,14 +227,24 @@ otherwise load it lazily (see below).
     project, Custom snooze, Arrange threads, Link PR, Guest share, Rewind, Rename thread /
     computer, Git actions, Phone sheets, `ImageViewer`, `ImageAnnotator` and the BLAKE3 upload
     hasher (`@noble/hashes`).
-  - Translations: only the four startup English namespaces (`common`, `shell`, `sidebar`, `thread`)
+  - The shell keeps menu triggers, project run events, draft summaries, MCP approvals and library
+    counts live. The thread dialogs warm at idle. Settings warms the MCP and Skills pages when idle.
+    Attachment downloads and dictation register their own sign-out cleanup when first loaded.
+    The phone push watcher starts after paint, while sign-out can turn off alerts immediately.
+  - Screen-specific CSS loads with its owning views. The shell and loading skeletons keep their
+    styles in the startup sheets. What several screens share is in `styles/viewParts.css`,
+    `conversation.css`, `panels.css`, `pages.css` and `connect.css` (ADR-320).
+  - Translations: only the four startup English namespaces (`common`, `shell`, `sidebar`, `threadShell`)
     ship in the startup bundle; all other namespaces load in parallel with the lazy pane or dialog
     that uses them (`ensureNamespaces` in `lib/i18n/index.ts`), and non-English locales fetch only
     the active namespaces.
   - While a screen loads it shows a skeleton of its shape. If its code does not arrive (offline, or
     a deploy renamed it while the window was open), the page reloads once
     (`lib/platform/staleChunks.ts`); after that the screen says it did not load and offers Retry,
-    and the rest of the app keeps working.
+    and the rest of the app keeps working. Code fetched ahead of need never reloads the page: only
+    a screen somebody opened does.
+  - If the web app's own script, or one it needs to start, does not arrive, `public/theme-boot.js`
+    loads the page again, once per build in a tab, and then says so with **Retry**.
 - **Memory is bounded.** The logs of the 16 most recently opened threads stay in memory and follow
   live events (`OPEN_LOGS_MAX`); threads read ahead on hover are capped separately at 6
   (ADR-101). A thread waiting on the person (an approval, a question, a guest, a queued edit, a
@@ -288,17 +318,18 @@ first paint stays fast across desktop, phone and `/app/`:
 3. **Keep tiny helpers out of heavy modules.** Never import a 10-line helper from a large page or
    feature file (for example, `gitBadge` from `useIdeSession.ts`, `openMemory` from `MemoryPage.tsx`,
    or `previewPathFromLink` from `htmlPreview.ts`): static imports pull the whole file and its
-   dependencies back into startup. Put shared routes and predicates in small leaf modules.
+   dependencies back into startup. Put shared routes and predicates in small leaf modules. It holds the
+   other way round too: startup loads a module whole, so what only a later screen calls goes in a file
+   beside it (`lib/snoozeChoices.ts` beside `lib/snooze.ts`, `features/memory/changes.ts` beside
+   `store.ts`). What sends, answers, signs out or removes stays where startup has it.
 4. **Never import heavy parsers, editors, viewers or mock fixtures statically on the startup path.**
    Vite emits every chunk's module IDs and static imports into `dist/.vite/bundle-modules.json`, and
    `bun run --cwd apps/ui bundle:check` walks the static startup graph against `forbiddenInStartup`
    in `apps/ui/scripts/bundle-budget.json` (CodeMirror, xterm, Shiki, Mermaid, `parse5`, `react-markdown`,
    `qrcode-generator`, `@tanstack/react-virtual`, `@ui-sdk/core/tree`, `ImageAnnotator` and
    `lib/client/mock.ts`), and rejects every locale catalogue other than the four startup English
-   files, even one imported without a `t()` call. The startup budget sits at **520 KB gzip**
-   (~72 KB of headroom above the measured 448.3 KB for small shell features, while failing CI immediately if a
-   large lazy screen such as `ThreadPane` or `SettingsPage` is imported statically).
-5. **Keep startup i18n limited to `STARTUP_NAMESPACES`** (`common`, `shell`, `sidebar`, `thread`).
+   files, even one imported without a `t()` call. The startup budget sits at **524 KB gzip**.
+5. **Keep startup i18n limited to `STARTUP_NAMESPACES`** (`common`, `shell`, `sidebar`, `threadShell`).
    `bundle:check` fails if any `src/` module in the static startup graph reads a lazy namespace:
    `i18n.t("<ns>:…")`, `t("key", { ns: "<ns>" })`, `getFixedT(lng, "<ns>")` or
    `useTranslation("<ns>")`. Put boot/shell/error copy in a startup namespace, or use
@@ -322,7 +353,15 @@ first paint stays fast across desktop, phone and `/app/`:
    saves data. The lazy modal wrappers keep the element that opened them for the
    modal's whole life and return focus to it after every close, through the pending frame, an error
    frame, Retry and the real dialog.
-8. **Defer post-paint background watchers.** Subscriptions that only react to daemon/relay events
+8. **Put a rule where the first frame needs it, or with its screen.** `quiet.css` and `phone.css` load
+   before the app draws, so a rule goes there only when a module of the static startup graph uses its
+   classes, skeletons included. Otherwise it goes in the sheet of its feature, or in one of the five
+   shared ones above, which each lazy screen, dialog or panel imports itself: `import()` waits for the
+   sheet, so nothing shows unstyled. `styles/screenSheets.test.ts` fails when a screen uses such a rule
+   and does not load it. A sheet that loads later wins a tie, and two of them load in no fixed order. So
+   a rule that must lose to one in `quiet.css` with the same specificity stays there, and two rules that
+   tie on one element share a file.
+9. **Defer post-paint background watchers.** Subscriptions that only react to daemon/relay events
    after `startConnection()` belong in `apps/ui/src/bootWatchers.ts`, not statically in `App.tsx`.
    Keep handshake-sensitive listeners (such as local-daemon identity seeding) eager or seeded from
    `currentConnectionReady()`.

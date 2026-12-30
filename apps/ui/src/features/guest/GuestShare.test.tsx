@@ -65,7 +65,7 @@ vi.mock("@/lib/store/appStore", () => ({
 import { GuestRequestCard } from "@/components/thread/GuestRequestCard";
 import { GuestShareDialog } from "./GuestShareDialog";
 
-await ensureNamespaces(["composer", "dialogs"]);
+await ensureNamespaces(["composer", "dialogs", "thread"]);
 
 beforeEach(() => {
   harness.state.sharing = {};

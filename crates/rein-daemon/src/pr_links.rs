@@ -1979,6 +1979,11 @@ impl PrLinkService {
         number: u32,
     ) -> Result<Option<PrSnapshot>, PrSourceError> {
         let pr = self.source.get_pr(account_id, repo, number).await?;
+        if pr.summary.reviews_incomplete == Some(true) {
+            return Err(PrSourceError::Transient(
+                "The pull request reviews could not all be read. The watch will try again.".into(),
+            ));
+        }
         let head = pr.summary.head_sha.as_deref();
         let comments = self.source.list_comments(account_id, repo, number).await?;
         let checks = self.source.list_checks(account_id, repo, number).await?;
@@ -3519,6 +3524,7 @@ pub(crate) mod tests {
 
     fn summary(state: ForgePrState, head: &str) -> ForgePrSummary {
         ForgePrSummary {
+            reviews_incomplete: None,
             repo: repo(),
             number: 7,
             title: "Add PR watch".into(),
@@ -5122,6 +5128,30 @@ pub(crate) mod tests {
 
         service.poll_once().await;
         assert_eq!(sink.wakes().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn incomplete_reviews_cannot_wake_a_thread_or_advance_the_watch() {
+        let (service, source, sink) = service().await;
+        watched(&service, &sink, &thread("th_incomplete")).await;
+        source.set(|state| {
+            state.pr.summary.reviews_incomplete = Some(true);
+            state.comments = comments(
+                vec![],
+                vec![ForgeReview {
+                    author: "bob".into(),
+                    state: ForgeReviewState::Approved,
+                    submitted_at: Some(at(5)),
+                    body: None,
+                }],
+            );
+        });
+        service.poll_once().await;
+        assert!(sink.wakes().is_empty());
+        source.set(|state| state.pr.summary.reviews_incomplete = None);
+        service.clear_pause(&repo(), 7);
+        service.poll_once().await;
+        assert_eq!(sink.wakes().len(), 1);
     }
 
     #[tokio::test]

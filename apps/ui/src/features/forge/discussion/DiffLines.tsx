@@ -1,4 +1,4 @@
-import { Fragment, memo, useCallback, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { ForgeFileDiff } from "@/gen";
@@ -6,8 +6,8 @@ import { useFormDraft } from "@/hooks/use-form-draft";
 import type { FormDraft } from "@/lib/sideDrafts";
 import type { PatchRow } from "../store";
 import { useReturnFocus } from "../useReturnFocus";
-import { type DraftComment, type DraftLines, isAt } from "./draftReview";
-import { aboutLine, isOnRow, type KeptLine, lineDraft, NEW } from "./keptText";
+import { type DraftComment, type DraftLines, sitsOn } from "./draftReview";
+import { aboutLine, isOnRow, type KeptLine, type LineAt, lineDraft, NEW } from "./keptText";
 import { LINE_PAGE, type LineRange, mountedRanges } from "./linePages";
 import "./discussion.css";
 
@@ -35,21 +35,27 @@ function LineEditor({
   /** The lines are being replaced, so nothing can be written on one now. */
   held?: boolean;
   onFocus?: () => void;
-  onSave: (body: string) => void;
+  /** False when this device could not store it, and `forNow` did not say to go on. */
+  onSave: (body: string, forNow: boolean) => boolean;
   onClose: () => void;
 }) {
   const { t } = useTranslation(["pullRequests", "common"]);
   const kept = useFormDraft(parts);
+  const [refused, setRefused] = useState(false);
+  const refusedId = useId();
   const draft = kept.typed.text ?? body;
   const setDraft = (next: string) => {
     if (next === body) kept.clear();
     else kept.type({ ...about, text: next });
   };
-  const save = () => {
+  const save = (forNow = false) => {
     if (held || draft.trim() === "") return;
     // In the review first: the words are never in neither place.
     const sent = kept.read();
-    onSave(draft);
+    if (!onSave(draft, forNow)) {
+      setRefused(true);
+      return;
+    }
     kept.clear(sent);
     onClose();
   };
@@ -61,6 +67,7 @@ function LineEditor({
         ref={focus ? focusOnMount : undefined}
         onFocus={onFocus}
         aria-label={label}
+        aria-describedby={refused ? refusedId : undefined}
         placeholder={label}
         value={draft}
         onChange={(event) => setDraft(event.target.value)}
@@ -75,15 +82,30 @@ function LineEditor({
           }
         }}
       />
+      {refused ? (
+        <p id={refusedId} className="q-field-error q-dsc-note" role="alert">
+          {t("discussion.notStored")}
+        </p>
+      ) : null}
       <div className="q-cmt-a">
         <button
           type="button"
           className="q-btn primary"
           disabled={held || draft.trim() === ""}
-          onClick={save}
+          onClick={() => save()}
         >
           {t(body === "" ? "discussion.addToReview" : "common:save")}
         </button>
+        {refused ? (
+          <button
+            type="button"
+            className="q-btn secondary"
+            disabled={held || draft.trim() === ""}
+            onClick={() => save(true)}
+          >
+            {t("discussion.keepForNow")}
+          </button>
+        ) : null}
         <button
           type="button"
           className="q-btn ghost"
@@ -103,27 +125,32 @@ function DraftedComment({
   scope,
   draft,
   comment,
+  at,
+  line,
   kept,
 }: {
   scope: readonly string[];
   draft: DraftLines;
   comment: DraftComment;
-  /** A change to it was typed and not saved. */
-  kept: boolean;
+  /** The row it is shown on, which may be of a later commit than the comment. */
+  at: LineAt;
+  line: string;
+  /** A change to it that was typed on this very row and not saved. */
+  kept: KeptLine | undefined;
 }) {
   const { t } = useTranslation(["pullRequests", "common"]);
   const [pressed, setEditing] = useState(false);
-  const editing = pressed || kept;
+  const editing = pressed || kept !== undefined;
   const opener = useReturnFocus(editing);
   if (editing) {
     return (
       <LineEditor
-        parts={lineDraft(scope, comment, comment.id)}
-        about={aboutLine(comment, comment.line)}
+        parts={kept?.parts ?? lineDraft(scope, at, comment.id)}
+        about={aboutLine(at, line)}
         focus={pressed}
         label={t("discussion.commentText")}
         body={comment.body}
-        onSave={(body) => draft.edit(comment.id, body)}
+        onSave={(body, forNow) => draft.edit(comment.id, body, forNow)}
         onClose={() => setEditing(false)}
       />
     );
@@ -225,13 +252,13 @@ export function DiffLines({
   const write = useCallback((key: string) => setWriting(key), []);
 
   const at = (index: number) => rows[index] as PatchRow;
-  const keptOn = (row: PatchRow) =>
-    unfinished.find((line) => line.what === NEW && isOnRow(line, row));
+  const keptOn = (row: PatchRow, what: string = NEW) =>
+    unfinished.find((line) => line.what === what && isOnRow(line, row));
   const pinned = rows.flatMap((row, index) =>
     index >= LINE_PAGE &&
     row.kind !== "hunk" &&
     (lineKey(row) === writing ||
-      drafted.some((comment) => isAt(comment, row)) ||
+      drafted.some((comment) => sitsOn(comment, row, head)) ||
       keptOn(row) !== undefined)
       ? [index]
       : [],
@@ -273,7 +300,7 @@ export function DiffLines({
       );
     }
     const key = lineKey(row);
-    const here = drafted.filter((comment) => isAt(comment, row));
+    const here = drafted.filter((comment) => sitsOn(comment, row, head));
     const kept = keptOn(row);
     const spot = { path: file.path, head: head ?? "", oldLine: row.oldLine, newLine: row.newLine };
     const open = kept !== undefined || (writing === key && head !== null);
@@ -288,7 +315,9 @@ export function DiffLines({
                 scope={scope}
                 draft={draft}
                 comment={comment}
-                kept={unfinished.some((line) => line.what === comment.id)}
+                at={spot}
+                line={row.text}
+                kept={keptOn(row, comment.id)}
               />
             ))}
             {open ? (
@@ -301,18 +330,21 @@ export function DiffLines({
                 label={t("discussion.commentOnLine", { line: row.newLine ?? row.oldLine })}
                 body=""
                 held={held || !writable || head === null}
-                onSave={(body) => {
-                  if (!head) return;
-                  draft.add({
-                    path: file.path,
-                    previousPath: file.previous_path,
-                    oldLine: row.oldLine,
-                    newLine: row.newLine,
-                    line: row.text,
-                    head,
-                    body,
-                  });
-                }}
+                onSave={(body, forNow) =>
+                  head !== null &&
+                  draft.add(
+                    {
+                      path: file.path,
+                      previousPath: file.previous_path,
+                      oldLine: row.oldLine,
+                      newLine: row.newLine,
+                      line: row.text,
+                      head,
+                      body,
+                    },
+                    forNow,
+                  )
+                }
                 onClose={() => closeEditor(key)}
               />
             ) : null}

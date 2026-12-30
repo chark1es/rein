@@ -36,7 +36,8 @@ import type {
   SkillSummary,
 } from "@/gen";
 import { HARNESS_LABELS } from "@/lib/entities";
-import { formatDateTime, formatList, formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
+import { formatDateTime, formatList, formatNumber, i18n } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { cn } from "@/lib/utils";
 import { homePath, placeLabel } from "./labels";
 import { parseSkillsShInput } from "./skillsSh";
@@ -557,13 +558,17 @@ export function SkillImportDialog({ open, onClose }: { open: boolean; onClose: (
 
   // While the scan runs there is nothing to count yet, so the button just
   // says Add (disabled) rather than "Add 0 skills".
-  const actionLabel = busy
-    ? t("skills.import.working")
-    : scanning
+  const actionLabels = [
+    scanning
       ? t("common:add")
       : managing > 0 && adding === 0
         ? t("skills.import.manage", { count: managing })
-        : t("skills.import.add", { count: chosen.length });
+        : t("skills.import.add", { count: chosen.length }),
+    t("skills.import.working"),
+    // The most it can say, so ticking a skill never moves Cancel.
+    t("skills.import.add", { count: candidates.length }),
+    ...(manage ? [t("skills.import.manage", { count: candidates.length })] : []),
+  ];
 
   return (
     <Dialog open={open} onOpenChange={(value) => (value ? undefined : onClose())}>
@@ -691,7 +696,7 @@ export function SkillImportDialog({ open, onClose }: { open: boolean; onClose: (
             onClick={() => void importNow()}
             disabled={busy || scanning || chosen.length === 0}
           >
-            {actionLabel}
+            <SwapLabel labels={actionLabels} on={busy} />
           </Button>
         </DialogFooter>
       </DialogContent>

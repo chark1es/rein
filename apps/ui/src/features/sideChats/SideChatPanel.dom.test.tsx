@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, createEvent, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadSummary } from "@/gen";
 import { setMultilineEnter } from "@/lib/chatSettings";
@@ -44,17 +44,11 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 
 import { ThreadExtrasDialogs } from "@/features/threads/ThreadExtrasDialogs";
 import { sendAsSideChat } from "./composerSideChat";
+import { openThreadOrSideChat, visibleSideChat } from "./navigation";
 import { SideChatPanel } from "./SideChatPanel";
-import {
-  openSideChatAsk,
-  openThreadOrSideChat,
-  selectedSideChat,
-  selectSideChat,
-  useSideChatAsk,
-  visibleSideChat,
-} from "./sideChatStore";
+import { openSideChatAsk, selectedSideChat, selectSideChat, useSideChatAsk } from "./sideChatStore";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread", "dialogs"]);
 
 function summary(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
   return {
@@ -363,6 +357,29 @@ describe("the Side chat tab", () => {
     expect(toasts.pushToast).not.toHaveBeenCalled();
     fireEvent.keyDown(field, { key: "Enter", code: "Enter" });
     expect(toasts.pushToast).toHaveBeenCalled();
+  });
+
+  it("sends nothing on AltGr+Enter, which Windows reports as Ctrl+Alt+Enter", () => {
+    const parent = summary();
+    const side = summary({
+      thread_id: "side_1",
+      side_chat_of: "parent",
+      forked_from: { thread_id: "parent", turn_id: "t1" },
+    });
+    seed([parent, side], { parent: parentTurns, side_1: parentTurns });
+    selectSideChat("parent", "side_1");
+    render(<SideChatPanel thread={parent} />);
+    const field = screen.getByRole("textbox", { name: "Reply in the side chat" });
+    fireEvent.change(field, { target: { value: "/btw deeper?" } });
+    for (const held of [{ ctrlKey: true, altKey: true }, {}]) {
+      const press = createEvent.keyDown(field, { key: "Enter", code: "Enter", ...held });
+      Object.defineProperty(press, "getModifierState", {
+        value: (key: string) => key === "AltGraph",
+      });
+      fireEvent(field, press);
+      expect(press.defaultPrevented).toBe(false);
+    }
+    expect(toasts.pushToast).not.toHaveBeenCalled();
   });
 
   it("sends on an on-screen keyboard's Ctrl+Enter, so the page's approve chord never sees it", () => {

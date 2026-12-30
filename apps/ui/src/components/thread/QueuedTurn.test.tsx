@@ -6,7 +6,7 @@ import type { QueuedMessage, ThreadSummary } from "@/gen";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { QueuedTurn, sendNowHint } from "./QueuedTurn";
 
-await ensureNamespaces(["composer"]);
+await ensureNamespaces(["composer", "thread"]);
 
 const mock = vi.hoisted(() => ({
   sendQueuedNow: vi.fn(async () => true),
@@ -211,19 +211,17 @@ describe("QueuedTurn", () => {
   });
 
   it("only promises steering while a turn is really running", () => {
+    const sendTip = () =>
+      screen.getByRole("button", { name: "Send now" }).getAttribute("aria-description");
     const running = renderQueued();
     expect(screen.getByText("Send now steers it into this turn")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Send now" }).getAttribute("title") ?? "").toContain(
-      "Steer",
-    );
+    expect(sendTip()).toContain("Steer");
     running.unmount();
 
     // A paused thread has no running turn, so Send now starts the message next.
     renderQueued({ running: false });
     expect(screen.getByText("Send now starts it next")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Send now" }).getAttribute("title") ?? "").toContain(
-      "Send now",
-    );
+    expect(sendTip()).toContain("Send now");
   });
 });
 

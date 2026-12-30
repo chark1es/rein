@@ -723,6 +723,7 @@ fn map_pr_summary(repo: &ForgeRepoRef, value: &Value) -> Option<ForgePrSummary> 
     let merged_at = ended_at.filter(|_| state == ForgePrState::Merged);
     let (merged_at, closed_at) = end_times(state, merged_at, ended_at, updated_at);
     Some(ForgePrSummary {
+        reviews_incomplete: None,
         repo: repo.clone(),
         number,
         title: text(value, "title"),

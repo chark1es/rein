@@ -31,11 +31,11 @@ import {
   layPatches,
   type NewThreadPlace,
   type NewThreadTarget,
-  onPinPlaced,
   openNewChat,
   openNewThreadOn,
   type PatchPlan,
   patchMachine,
+  pinPlacedAt,
   pinThreadsQuietly,
   store,
   threadTarget,
@@ -48,7 +48,6 @@ import {
   machineOfRow,
   mergedRows,
   scopedThreadId,
-  splitThreadId,
 } from "@/lib/store/machines";
 import { shownThread } from "@/lib/store/pendingPatches";
 import { inTurnOneByOne } from "@/lib/store/threadTurns";
@@ -442,6 +441,8 @@ export async function pinThreadGroup(
 ): Promise<boolean> {
   const state = getState();
   const pressedAt = Date.now();
+  // What a press on a row has replaced no longer counts as waiting.
+  livePending();
   const now: Array<{ id: string; write: PinWrite }> = [];
   const waiting: UndoEntry[] = [];
   const wait = (id: string, write: PinWrite, entry: string) => {
@@ -948,7 +949,9 @@ function removeEntry(key: string, id: string): boolean {
 
 function livePending(): Stored[] {
   const now = Date.now();
-  for (const [key, entry] of [...pending]) if (!fresh(entry, now)) removeEntry(key, entry.id);
+  for (const [key, entry] of [...pending]) {
+    if (!fresh(entry, now) || replaced(entry, entry.at)) removeEntry(key, entry.id);
+  }
   return [...pending.values()];
 }
 
@@ -979,8 +982,15 @@ function remember(write: PendingWrite, at: number = Date.now()): string {
   return entry.id;
 }
 
-/** When the newest pin, unpin or settle each thread's computer took was pressed, by slot. */
-const pinPlacedAt = new Map<string, number>();
+/**
+ * Whether a thread's computer has since taken a pin, unpin or settle pressed on
+ * this device after `write`: a group's older one would only take that back.
+ */
+function replaced(write: PendingWrite, pressedAt: number): boolean {
+  if (write.kind !== "pin") return false;
+  const placed = pinPlacedAt(lineOf(write.machine, write.threadId));
+  return placed !== null && placed >= pressedAt;
+}
 
 /**
  * Keeps a write whose request failed, and tries it again after a pause; answers
@@ -988,8 +998,7 @@ const pinPlacedAt = new Map<string, number>();
  */
 function rememberFailed(write: PendingWrite, pressedAt: number): string | null {
   const key = slot(write);
-  const later = Math.max(pending.get(key)?.at ?? 0, pinPlacedAt.get(key) ?? 0);
-  if (later > pressedAt) return null;
+  if ((pending.get(key)?.at ?? 0) > pressedAt || replaced(write, pressedAt)) return null;
   const id = remember(write, pressedAt);
   const at = Date.now() + RETRY_MS;
   retryAt.set(`pending:${id}`, at);
@@ -1022,17 +1031,6 @@ export function pendingGroupWrites(): PendingWrite[] {
 export function pendingRetries(): number {
   return retryAt.size;
 }
-
-// A thread's computer took a pin, unpin or settle pressed on this device: a
-// group's older one still waiting for it would only take that back.
-onPinPlaced((id, pressedAt) => {
-  const { machine, threadId } = splitThreadId(id);
-  if (machine === null) return;
-  const place = `pin:${machine}:${threadId}`;
-  setBounded(pinPlacedAt, place, Math.max(pressedAt, pinPlacedAt.get(place) ?? 0), TAKEN_MAX);
-  const waiting = pending.get(place);
-  if (waiting && waiting.at <= pressedAt) removeEntry(place, waiting.id);
-});
 
 reconcile();
 if (typeof window !== "undefined") {
@@ -1174,7 +1172,7 @@ function send(
   const sent: Promise<unknown> =
     queued && entry?.kind === "pin"
       ? inThreadTurn([lineOf(machine, entry.threadId)], async () => {
-          if (pending.get(queued.place)?.id === entry.id) await ask();
+          if (pending.get(queued.place)?.id === entry.id && !replaced(entry, entry.at)) await ask();
         })
       : ask();
   void sent

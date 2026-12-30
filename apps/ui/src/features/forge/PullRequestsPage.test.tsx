@@ -237,6 +237,7 @@ import { PullRequestsPage } from "./PullRequestsPage";
 import { prMemory, resetPrMemory } from "./pageMemory";
 import { beginPrWrite, endPrWrite, prPlace, resetPrWrites } from "./prWrites";
 import { reloadGuides } from "./review/guideStore";
+import { prKey } from "./review/key";
 import { ACCOUNTS_KEY, accountChoiceKey, parseAccountChoices } from "./route/account";
 import { PR_ACTION_TIMEOUT_MS, parsePatch } from "./store";
 
@@ -1144,7 +1145,7 @@ describe("the thread a pull request goes to", () => {
     ]);
     render(<PullRequestsPage />);
     const button = () => screen.getByRole<HTMLButtonElement>("button", { name: "Open PR" });
-    await waitFor(() => expect(button().disabled).toBe(false));
+    await waitFor(() => expect(button().matches(":disabled, [aria-disabled]")).toBe(false));
     await waitFor(() => expect(requestsOfType("forge_repo_info")).toBe(1));
     await act(async () => undefined);
     fireEvent.click(button());
@@ -1162,7 +1163,12 @@ describe("the thread a pull request goes to", () => {
     render(<PullRequestsPage />);
     await waitFor(() => expect(requestsOfType("forge_detect_repo")).toBe(1));
     await act(async () => undefined);
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Open PR" }).disabled).toBe(true);
+    // Off, and it can still be reached to hear why.
+    const open = screen.getByRole("button", { name: "Open PR" });
+    expect(open.getAttribute("aria-disabled")).toBe("true");
+    expect(open.getAttribute("aria-description")).toBeTruthy();
+    fireEvent.click(open);
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.queryByRole("radio", { name: "This branch" })).toBeNull();
   });
 });
@@ -1195,7 +1201,7 @@ describe("a pull request being written", () => {
   ) {
     withThreads(threads, answer);
     render(<PullRequestsPage />);
-    await waitFor(() => expect(button().disabled).toBe(false));
+    await waitFor(() => expect(button().matches(":disabled, [aria-disabled]")).toBe(false));
     await act(async () => undefined);
     fireEvent.click(button());
     await screen.findByLabelText("Pull request title");
@@ -1296,7 +1302,7 @@ describe("a pull request being written", () => {
 
     fireEvent.click(await screen.findByRole("combobox", { name: /^Repository/ }));
     fireEvent.click(await screen.findByRole("option", { name: /gadget/ }));
-    await waitFor(() => expect(button().disabled).toBe(false));
+    await waitFor(() => expect(button().matches(":disabled, [aria-disabled]")).toBe(false));
     fireEvent.click(button());
     expect(title().value).toBe("G");
     expect(body().value).toBe("");
@@ -1315,6 +1321,23 @@ describe("an unsent comment", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
     return box();
   };
+
+  it("is posted as it was written, on Cmd/Ctrl+Enter alone", async () => {
+    const posted: string[] = [];
+    withThreads([], (request) => {
+      if (request.type !== "forge_comment") return null;
+      posted.push(request.body);
+      throw new Error("GitHub returned HTTP 502");
+    });
+    await openPr();
+    fireEvent.change(await box(), { target: { value: "    const a = 1;" } });
+    for (const extra of [{ shiftKey: true }, { altKey: true }, { keyCode: 229 }]) {
+      fireEvent.keyDown(await box(), { key: "Enter", ctrlKey: true, ...extra });
+    }
+    expect(posted).toEqual([]);
+    fireEvent.keyDown(await box(), { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(posted).toEqual(["    const a = 1;"]));
+  });
 
   it("is still there after a look at something else, and gone once posted", async () => {
     let fail = true;
@@ -1672,6 +1695,19 @@ describe("acting on a pull request", () => {
     expect(box.value).toBe("Add a test.");
   });
 
+  it("keeps the first line's indentation, which can make it code", async () => {
+    serve(allowed);
+    await openPr();
+    const box = await screen.findByLabelText("Comment on #7");
+    fireEvent.change(box, { target: { value: "\n    let a = 1;\n    a += 1;\n\nUse this.\n" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Request changes" }));
+    await waitFor(() =>
+      expect(sent()[0]).toMatchObject({
+        action: { type: "review", body: "    let a = 1;\n    a += 1;\n\nUse this." },
+      }),
+    );
+  });
+
   it("keeps words typed while a review was on its way", async () => {
     let answer: (body: ResponseBody) => void = () => undefined;
     serve(
@@ -1861,7 +1897,15 @@ describe("acting on a pull request", () => {
     const closed = await read({ state: "closed" });
     act(() => {
       beginPrWrite(place, "act", "close");
-      endPrWrite(place, "act", { pr: closed });
+      endPrWrite(place, "act", {
+        pr: closed,
+        from: {
+          client: mock.client as unknown as ReinClient,
+          account: "acct_1",
+          subject: prKey(repo, 7),
+          era: 0,
+        },
+      });
     });
     expect(badge("Closed")).toBe(true);
     await act(async () => late());
@@ -2451,12 +2495,12 @@ describe("acting only on what was read", () => {
     mock.client.request.mockImplementation(async (request: ClientRequest) => {
       await forge.held[request.type];
       if (forge.fail === request.type) throw new Error(`${request.type} failed`);
+      // Not after the shared answers: those refuse every diff.
+      if (request.type === "forge_get_pr_diff") return forge.diff();
       const body = await mock.defaultRequest(request);
       switch (request.type) {
         case "forge_pr_actions":
           return offer(forge.head);
-        case "forge_get_pr_diff":
-          return forge.diff();
         case "forge_list_checks": {
           const checks = mock.checksPayload(request.repo);
           return {
@@ -2622,6 +2666,186 @@ describe("acting only on what was read", () => {
     expect(screen.queryByRole("button", { name: /Fix the widget/ })).toBeNull();
   });
 
+  const replaceClient = async () => {
+    const next = { ...mock.client };
+    await act(async () => {
+      mock.inUse.client = next;
+      for (const listener of [...mock.clientListeners, ...mock.storeListeners]) listener();
+    });
+  };
+  const badge = () => document.querySelector(".q-pr-meta .q-badge")?.textContent;
+
+  it("takes nothing of an old client's late answer but that there is something to read", async () => {
+    await openPr();
+    await usable("Close");
+    const answer = hold("forge_act_on_pr");
+    const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      const body = await served(request);
+      if (request.type !== "forge_act_on_pr") return body;
+      const read = await mock.defaultRequest({ ...request, type: "forge_get_pr" } as ClientRequest);
+      if (read.type !== "forge_pr") throw new Error(read.type);
+      Object.assign(read.pr.summary, { state: "closed" });
+      return { type: "forge_pr_acted", pr: read.pr };
+    });
+    fireEvent.click(button("Close"));
+    await waitFor(() => expect(requestsOfType("forge_act_on_pr")).toBe(1));
+
+    const go = hold("forge_get_pr");
+    await replaceClient();
+    await answer();
+    expect(badge()).not.toBe("Closed");
+    expect(button("Hand PR to agent").disabled).toBe(true);
+    await go();
+    await waitFor(() => expect(badge()).toBe("Open"));
+  });
+
+  it("holds a re-run and an approval once pushed checks name a newer commit", async () => {
+    await openPr();
+    await usable("Re-run failed");
+    await usable("Approve");
+    hold("forge_list_checks");
+    hold("forge_get_pr");
+    act(() => {
+      for (const listener of [...mock.state.listeners]) {
+        listener({
+          event: {
+            type: "forge_checks_updated",
+            repo,
+            number: 7,
+            checks: {
+              ...mock.checksPayload(repo),
+              head_sha: "def456",
+              failed: 1,
+              rerun: { supported: true, reason: null },
+            },
+          },
+        });
+      }
+    });
+    await waitFor(() => expect(button("Approve").disabled).toBe(true));
+    for (const rerun of screen.queryAllByRole<HTMLButtonElement>("button", {
+      name: "Re-run failed",
+    })) {
+      expect(rerun.disabled).toBe(true);
+    }
+  });
+
+  /** Somebody pushes, and the page hears of it from the checks its computer watches. */
+  const push = (head: string) => {
+    Object.assign(forge, { head, checksHead: head });
+    act(() => {
+      for (const listener of [...mock.state.listeners]) {
+        listener({
+          event: {
+            type: "forge_checks_updated",
+            repo,
+            number: 7,
+            checks: {
+              ...mock.checksPayload(repo),
+              head_sha: head,
+              state: "failing",
+              failed: 1,
+              rerun: { supported: true, reason: null },
+            },
+          },
+        });
+      }
+    });
+  };
+  const allUsable = async () => {
+    for (const name of ["Approve", "Squash and merge", "Close", "Re-run failed"]) {
+      await usable(name);
+    }
+  };
+
+  it("gives every action back over the new commits, each time somebody pushes", async () => {
+    await openPr();
+    await allUsable();
+    push("def456");
+    await screen.findByRole("button", { name: "Show them" });
+    // Once more before anybody looked, and again after.
+    push("fed7890");
+    fireEvent.click(await screen.findByRole("button", { name: "Show them" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Show them" })).toBeNull());
+    await allUsable();
+    push("bbb2222");
+    fireEvent.click(await screen.findByRole("button", { name: "Show them" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Show them" })).toBeNull());
+    await allUsable();
+    fireEvent.click(button("Approve"));
+    await waitFor(() => expect(sent("forge_act_on_pr")).toMatchObject([{ head_sha: "bbb2222" }]));
+  });
+
+  it("asks once about checks that stay at another commit, and holds only the re-run", async () => {
+    forge.checksHead = "9999999";
+    await openPr();
+    await waitFor(() => expect(requestsOfType("forge_list_checks")).toBe(2));
+    await usable("Approve");
+    await usable("Squash and merge");
+    await settle();
+    expect(button("Re-run failed").disabled).toBe(true);
+    expect(requestsOfType("forge_get_pr")).toBe(2);
+    expect(requestsOfType("forge_list_checks")).toBe(2);
+    // They catch up by themselves.
+    push("abc123");
+    await usable("Re-run failed");
+  });
+
+  it("asks no more than once for each part of a pull request nobody pushed to", async () => {
+    await openPr();
+    await allUsable();
+    await settle();
+    for (const type of ["forge_get_pr", "forge_get_pr_diff", "forge_list_checks"]) {
+      expect(requestsOfType(type), type).toBe(1);
+    }
+  });
+
+  it("decides over the files it has when the same commit's cannot be read again", async () => {
+    await openPr();
+    await usable("Approve");
+    push("def456");
+    const show = await screen.findByRole("button", { name: "Show them" });
+    // The push is taken back before anybody looked.
+    Object.assign(forge, { head: "abc123", checksHead: "abc123", fail: "forge_get_pr_diff" });
+    fireEvent.click(show);
+    await waitFor(() => expect(requestsOfType("forge_get_pr_diff")).toBe(2));
+    await usable("Approve");
+    tab(/Files/);
+    expect(screen.getByText("first")).toBeTruthy();
+  });
+
+  it("reads everything again after a refusal and a reconnect, and nothing spins on", async () => {
+    await openPr();
+    const comments = hold("forge_list_pr_comments");
+    const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    let refuse = true;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      if (refuse && request.type === "forge_get_pr") {
+        throw new ReinRequestError(protoError("forbidden", "no access"));
+      }
+      return served(request);
+    });
+    // The state is asked for again; the conversation is still on its way then.
+    act(() => endPrWrite(prPlace(null, "acct_1", repo, 7), "act", { read: ["pr"] }));
+    await screen.findByText("This pull request did not load");
+    await comments();
+
+    // Turned to another layout meanwhile, the page brings no title back.
+    mock.state.ui.route = { kind: "placeholder", surface: "pulls" };
+    cleanup();
+    render(<PullRequestsPage />);
+    await screen.findByText("This pull request did not load");
+    expect(screen.queryByRole("heading", { name: /Fix the widget/ })).toBeNull();
+
+    refuse = false;
+    await reconnect();
+    expect(await screen.findByRole("heading", { name: /Fix the widget/ })).toBeTruthy();
+    expect(await screen.findByLabelText("Comment on #7")).toBeTruthy();
+    tab(/Commits/);
+    expect(await screen.findByText("No commits")).toBeTruthy();
+  });
+
   describe("words that lost their place", () => {
     const kept = () => screen.findByRole("region", { name: "Text you have not sent" });
     const refuse = { on: false };
@@ -2634,6 +2858,7 @@ describe("acting only on what was read", () => {
           throw new ReinRequestError(protoError("forbidden", "no access"));
         }
         if (request.type === "forge_get_pr_review_tools") {
+          if (forge.fail === request.type) throw new Error("no tools");
           return {
             type: "forge_pr_review_tools",
             tools: {
@@ -2693,6 +2918,17 @@ describe("acting only on what was read", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "Discard" }));
       expect(screen.queryByText("Half a thought")).toBeNull();
+    });
+
+    it("takes comments on lines again once the connection is back", async () => {
+      forge.fail = "forge_get_pr_review_tools";
+      await openPr();
+      tab(/Files/);
+      await screen.findByText("first");
+      expect(screen.queryByRole("button", { name: "Comment on line 2" })).toBeNull();
+      forge.fail = null;
+      await reconnect();
+      expect(await screen.findByRole("button", { name: "Comment on line 2" })).toBeTruthy();
     });
 
     it("lists a reply whose conversation is gone", async () => {

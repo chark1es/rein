@@ -372,13 +372,13 @@ export const COMMANDS: readonly CommandSpec[] = [
     id: "approval.approve",
     group: "Thread",
     binding: "mod+enter",
-    inInputs: true,
+    inInputs: false,
   },
   {
     id: "approval.deny",
     group: "Thread",
     binding: "mod+backspace",
-    inInputs: true,
+    inInputs: false,
   },
   {
     id: "turn.interrupt",
@@ -656,10 +656,42 @@ export function physicalKey(event: KeyPress): string | null {
   return key.length > 0 && key !== "unidentified" && key !== "dead" ? key : null;
 }
 
+/** Whether an Alt key that is no AltGr is down, by the keys pressed themselves. */
+const alt = { down: false };
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  const note = (event: KeyboardEvent) => {
+    // AltGr names itself; where a layout has none, the right key is an Alt too.
+    if (event.key === "Alt") alt.down = event.type === "keydown";
+    else if (event.key === "AltGraph" || !event.altKey) alt.down = false;
+  };
+  window.addEventListener("keydown", note, { capture: true, passive: true });
+  window.addEventListener("keyup", note, { capture: true, passive: true });
+  // Let go in another window: Alt+Tab.
+  window.addEventListener("blur", () => {
+    alt.down = false;
+  });
+}
+
+/** What tells AltGr from the Ctrl and Alt it may be reported as. */
+type AltGraphPress = { getModifierState?: (key: "AltGraph") => boolean };
+
+/**
+ * Whether AltGr is held, which types a character on many layouts and is never
+ * part of a shortcut: Windows reports it as Ctrl+Alt. Firefox there answers the
+ * same for the two keys themselves, so an Alt key seen going down decides. A
+ * Mac has no AltGr, and Firefox answers for its Option key.
+ */
+export function isAltGraph(event: AltGraphPress, apple = isApplePlatform): boolean {
+  return !apple && !alt.down && (event.getModifierState?.("AltGraph") ?? false);
+}
+
 export function chordFromEvent(
-  event: Pick<KeyboardEvent, "code" | "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey">,
+  event: Pick<KeyboardEvent, "code" | "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey"> &
+    AltGraphPress,
   keyOf: (event: KeyPress) => string | null = eventKey,
 ): Chord | null {
+  if (isAltGraph(event)) return null;
   const key = keyOf(event);
   if (!key) return null;
   // Option/Alt alone is only meaningful for a command that opted in; no other
@@ -707,45 +739,52 @@ export function parseChord(value: string): Chord | null {
 
 const STORAGE_KEY = "rein.keybindings";
 
-function loadOverrides(): Partial<Record<CommandId, string>> {
+type Overrides = Partial<Record<CommandId, string>>;
+
+/** The saved bindings as they are, those of a newer version included. */
+function readSaved(): Record<string, unknown> {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const out: Partial<Record<CommandId, string>> = {};
-    for (const [id, binding] of Object.entries(parsed)) {
-      if (SPEC.has(id as CommandId) && typeof binding === "string" && parseChord(binding)) {
-        out[id as CommandId] = binding;
-      }
-    }
-    return out;
+    const parsed: unknown = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "null");
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
   } catch {
     return {};
   }
+}
+
+/** The saved bindings this version knows: another tab may run a newer one. */
+function known(saved: Record<string, unknown>): Overrides {
+  const out: Overrides = {};
+  for (const [id, binding] of Object.entries(saved)) {
+    if (SPEC.has(id as CommandId) && typeof binding === "string" && parseChord(binding)) {
+      out[id as CommandId] = binding;
+    }
+  }
+  return out;
 }
 
 let version = 0;
 const listeners = new Set<() => void>();
 
 // Saved bindings are kept current across tabs (`storedSetting`): a rebind
-// starts from what is stored now, so another tab's rebinds stay.
-const storedOverrides = storedSetting<Partial<Record<CommandId, string>>>({
+// starts from what is stored now, so another tab's rebinds stay. They are kept
+// raw, so an entry this version cannot read goes back as it was.
+const storedOverrides = storedSetting<Record<string, unknown>>({
   key: STORAGE_KEY,
-  read: () => (typeof window === "undefined" ? {} : loadOverrides()),
+  read: () => (typeof window === "undefined" ? {} : readSaved()),
   write: (value) => window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value)),
   onChange: () => {
-    overrides = storedOverrides.get();
+    overrides = known(storedOverrides.get());
     version += 1;
     for (const listener of listeners) listener();
   },
 });
 
-let overrides: Partial<Record<CommandId, string>> = storedOverrides.get();
+let overrides: Overrides = known(storedOverrides.get());
 
 /** Changes the saved bindings from the stored ones; a refused write still applies. */
-function commit(
-  change: (latest: Partial<Record<CommandId, string>>) => Partial<Record<CommandId, string>>,
-): void {
+function commit(change: (latest: Record<string, unknown>) => Record<string, unknown>): void {
   storedOverrides.update(change);
 }
 

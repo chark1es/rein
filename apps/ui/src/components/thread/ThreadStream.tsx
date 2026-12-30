@@ -8,6 +8,8 @@ import { ArrowDownIcon, CircleCheckIcon, RotateCcwIcon, XIcon } from "lucide-rea
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
+import { Tip } from "@/components/ui/tooltip";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import { TimelineNav } from "@/features/timeline/TimelineNav";
 import { type TimelinePlace, TimelineReader } from "@/features/timeline/timeline";
@@ -15,7 +17,7 @@ import type { QueuedMessage, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { harnessLabel } from "@/lib/entities";
 import { absoluteTime, formatCost, formatTokens } from "@/lib/format";
-import { formatDuration } from "@/lib/i18n";
+import { formatDuration } from "@/lib/i18n/durations";
 import { isSettled, isWorking } from "@/lib/inbox";
 import {
   discardUnsentMessage,
@@ -34,8 +36,10 @@ import {
 } from "@/lib/store/streamPlaces";
 import { cn } from "@/lib/utils";
 import { QueuedTurn } from "./QueuedTurn";
+import { ReadingAnchor } from "./readingAnchor";
 import { StreamFollow } from "./streamFollow";
 import { measuredOrViewport } from "./streamRect";
+import { ThreadAnnouncer } from "./ThreadAnnouncer";
 import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
 /** The height a row is laid out at before it is measured, in px. */
@@ -90,19 +94,25 @@ export function PendingTurn({ threadId, message }: { threadId: string; message: 
           </div>
         ) : null}
         <MessageAttachments attachments={message.attachments} align="end" />
+        {message.why ? (
+          <div className="q-you-why" dir="auto">
+            {message.why}
+          </div>
+        ) : null}
         <div className="q-you-meta">
           <span className={uncertain ? undefined : "q-unsent"}>
             {uncertain ? tc("queue.maybeDelivered") : t("stream.notSent")}
           </span>
-          <button
-            type="button"
-            className="q-btn ghost q-edit-here"
-            onClick={() => retryUnsentMessage(threadId, message.id)}
-            title={uncertain ? tc("queue.sendAgainTitle") : undefined}
-          >
-            <RotateCcwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            {uncertain ? tc("queue.sendAgain") : t("stream.retry")}
-          </button>
+          <Tip lazy label={tc("queue.sendAgainTitle")} disabled={!uncertain}>
+            <button
+              type="button"
+              className="q-btn ghost q-edit-here"
+              onClick={() => retryUnsentMessage(threadId, message.id)}
+            >
+              <RotateCcwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+              <SwapLabel labels={[t("stream.retry"), tc("queue.sendAgain")]} on={uncertain} />
+            </button>
+          </Tip>
           <button
             type="button"
             className="q-btn ghost q-edit-here"
@@ -465,6 +475,15 @@ export function ThreadStream({
     return follow.attach(element, columnRef.current ? [columnRef.current] : []);
   }, [follow]);
 
+  // Away from the end, the line being read stays when a panel or the window
+  // makes the text wrap anew.
+  const [reading] = useState(() => new ReadingAnchor(() => follow.following));
+  useLayoutEffect(() => {
+    const [scroller, column] = [scrollRef.current, columnRef.current];
+    if (!scroller || !column) return;
+    return reading.attach(scroller, column);
+  }, [reading]);
+
   // A new row or token also pins while following, before any size settles.
   // biome-ignore lint/correctness/useExhaustiveDependencies: signature is the content fingerprint that retriggers the tail follow
   useEffect(() => {
@@ -492,7 +511,8 @@ export function ThreadStream({
   const stopPlacing = useCallback(() => {
     cancelAnimationFrame(placing.current);
     placing.current = 0;
-  }, []);
+    reading.release();
+  }, [reading]);
   useEffect(() => stopPlacing, [stopPlacing]);
 
   const goToTurn = useCallback(
@@ -606,7 +626,16 @@ export function ThreadStream({
   }, [threadId, virtualizer, follow, stopPlacing]);
 
   return (
-    <div ref={scrollRef} className="q-stream" aria-label={t("stream.label")} role="log">
+    // What is new is read out by the announcer: rows come and go here as the
+    // reader scrolls.
+    <div
+      ref={scrollRef}
+      className="q-stream"
+      aria-label={t("stream.label")}
+      role="log"
+      aria-live="off"
+    >
+      <ThreadAnnouncer turns={turns} />
       {/* Always mounted, so a change of what it says is announced. */}
       <span className="sr-only" role="status" aria-live="polite">
         {earlierStatus}
@@ -630,11 +659,10 @@ export function ThreadStream({
                 if (earlierReady || earlierFailed) void loadEarlierTurns(threadId);
               }}
             >
-              {loadingEarlier
-                ? t("stream.loadingEarlier")
-                : earlierFailed
-                  ? t("stream.earlierRetry")
-                  : t("stream.earlier")}
+              <SwapLabel
+                labels={[t("stream.earlier"), t("stream.loadingEarlier"), t("stream.earlierRetry")]}
+                on={loadingEarlier ? 1 : earlierFailed ? 2 : 0}
+              />
             </button>
           </div>
         ) : null}

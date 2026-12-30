@@ -37,7 +37,8 @@ sweepOrSkip("the height of a thread row out of sight", () => {
       });
       const page = await context.newPage();
       await page.goto(`${app.base}/?mock=1`);
-      await settle(page, ".q-inbox .q-row");
+      // The threads themselves: the rows a skeleton draws are `.q-row` too.
+      await settle(page, ".q-inbox [data-thread-id]");
       await inApp(
         page,
         `const state = store.getState();

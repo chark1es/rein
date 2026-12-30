@@ -201,7 +201,27 @@
       "hint": "A tool that comes with an MCP App shows it under the tool call, sandboxed. Off hides them on this computer’s threads; the tools still run.",
       "toggle": "Show {{name}}’s apps in threads",
       "failed": "Couldn’t change {{name}}’s apps"
-    }
+    },
+    "saveFailed": "Couldn't save {{name}}.",
+    "nothingChanged": "Nothing changed on this machine.",
+    "removeFailed": "Couldn't remove {{name}}.",
+    "stillConfigured": "The server is still configured.",
+    "turnOnFailed": "Couldn't turn on {{name}}.",
+    "turnOffFailed": "Couldn't turn off {{name}}.",
+    "switchBack": "The switch is back where it was; the daemon still has the old setting.",
+    "importFailed": "Couldn't apply the import.",
+    "resolveFailed": "Couldn't resolve the conflict for {{name}}.",
+    "conflictOpen": "The conflict is still open.",
+    "shareFailed": "Couldn't share {{name}}.",
+    "stillLocal": "The server is still local only.",
+    "unshareFailed": "Couldn't unshare {{name}}.",
+    "stillReachable": "That machine can still reach the server.",
+    "toolsFailed": "Couldn't list {{name}} tools.",
+    "stillStarting": "The server may still be starting.",
+    "callFailed": "Couldn't call {{tool}}.",
+    "checkServer": "Check the server status and arguments.",
+    "syncResolveFailed": "Couldn't settle the conflict",
+    "syncConfirmFailed": "Couldn't confirm the computer"
   },
   "skills": {
     "findExisting": "Find existing",
@@ -386,6 +406,38 @@
       "keepSelected": "Keep selected",
       "fixing": "Fixing…",
       "twins": "{{names}} have the same files under different names."
-    }
+    },
+    "addFailed": "Couldn't add that skill.",
+    "checkSkillFile": "Check SKILL.md exists and the path is readable.",
+    "updateFailed": "Couldn't update the skill.",
+    "unchanged": "The current version is unchanged.",
+    "removeFailed": "Couldn't remove the skill.",
+    "stillRegistered": "It is still in the registry.",
+    "enableFailed": "Couldn't enable {{skill}} for {{harness}}.",
+    "disableFailed": "Couldn't disable {{skill}} for {{harness}}.",
+    "enableFailedUnnamed": "Couldn't enable the skill for {{harness}}.",
+    "disableFailedUnnamed": "Couldn't disable the skill for {{harness}}.",
+    "switchBack": "The switch is back where it was.",
+    "scanFailed": "Couldn't scan the harness skill directories.",
+    "checkDirectories": "Check that the harness directories are readable.",
+    "importFailed": "Couldn't import those skills.",
+    "rescan": "Rescan and try again.",
+    "resolveFailed": "Couldn't resolve the conflict for {{name}}.",
+    "stillOpen": "The conflict is still open.",
+    "compareFailed": "Couldn't compare those versions.",
+    "pickVersions": "Pick two versions the registry still has.",
+    "restoreKept_one": "{{count, number}} skill stayed aside",
+    "restoreKept_other": "{{count, number}} skills stayed aside",
+    "restoreKeptBody": "A folder with the same name is already there. Restore or delete them under Moved aside.",
+    "manageFailed": "Couldn't turn on managed skills.",
+    "unmanageFailed": "Couldn't turn off managed skills.",
+    "disabledFailed": {
+      "restore": "Couldn't restore {{name}}.",
+      "import": "Couldn't bring in {{name}}.",
+      "delete": "Couldn't delete {{name}}."
+    },
+    "turnOnFailed": "Couldn't turn {{name}} on.",
+    "turnOffFailed": "Couldn't turn {{name}} off.",
+    "duplicateFailed": "Couldn't fix the duplicate {{name}}."
   }
 }

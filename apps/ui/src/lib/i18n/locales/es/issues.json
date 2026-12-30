@@ -100,7 +100,8 @@
     "writeComment": "Escribe un comentario",
     "sending": "Enviando…",
     "comment": "Comentar",
-    "rejected": "El gestor no aceptó el cambio."
+    "rejected": "El gestor no aceptó el cambio.",
+    "notReadYet": "Aún se está leyendo, así que no se envió nada. Inténtalo de nuevo en un momento."
   },
   "jira": {
     "readOnly": "Este proyecto de Jira no está asociado a ningún proyecto de aquí, así que sus issues son de solo lectura. Elígelo para un proyecto en Ajustes → Control de versiones e incidencias.",

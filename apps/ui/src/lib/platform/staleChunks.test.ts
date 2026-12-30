@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { RELOAD_WINDOW_MS, recoverFromStaleChunks } from "./staleChunks";
+import { loadAhead, RELOAD_WINDOW_MS, recoverFromStaleChunks } from "./staleChunks";
 
 /** A window with its own session storage and a reload that only counts. */
 function fakeWindow(storage: Pick<Storage, "getItem" | "setItem"> = memoryStorage()) {
@@ -23,9 +23,20 @@ function memoryStorage(): Pick<Storage, "getItem" | "setItem"> {
 }
 
 /** Vite's event for a chunk that did not load; cancelling it means "handled". */
-function preloadError(): Event {
-  return new Event("vite:preloadError", { cancelable: true });
+function preloadError(payload?: Error): Event {
+  return Object.assign(new Event("vite:preloadError", { cancelable: true }), { payload });
 }
+
+/** An import as Vite wraps it: it tells the window, then fails, unless that was handled. */
+async function failingImport(win: ReturnType<typeof fakeWindow>): Promise<undefined> {
+  await Promise.resolve();
+  const error = new Error("404");
+  const event = preloadError(error);
+  win.dispatchEvent(event);
+  if (!event.defaultPrevented) throw new Error("The screen did not load", { cause: error });
+  return undefined;
+}
+const passed = () => new Promise((resolve) => setTimeout(resolve, 5));
 
 describe("recovering from code a deploy renamed (ADR-114)", () => {
   it("reloads once, then lets the screen offer Retry instead of reloading in a loop", () => {
@@ -54,6 +65,39 @@ describe("recovering from code a deploy renamed (ADR-114)", () => {
     now += RELOAD_WINDOW_MS;
     win.dispatchEvent(preloadError());
     expect(win.location.reload).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a working page when only code fetched ahead is missing, however often", async () => {
+    const win = fakeWindow();
+    let now = 1_000_000;
+    const stop = recoverFromStaleChunks(win, () => now);
+    for (let round = 0; round < 3; round += 1) {
+      await expect(loadAhead(failingImport(win), () => false)).rejects.toThrow("did not load");
+      await passed();
+      now += RELOAD_WINDOW_MS;
+    }
+    expect(win.location.reload).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("reloads for a screen somebody opened, beside such a load or on the same one", async () => {
+    const win = fakeWindow();
+    let now = 1_000_000;
+    const stop = recoverFromStaleChunks(win, () => now);
+    const idle = loadAhead(failingImport(win), () => false).catch(() => undefined);
+    await failingImport(win).catch(() => undefined);
+    await idle;
+    await passed();
+    expect(win.location.reload).toHaveBeenCalledTimes(1);
+
+    now += RELOAD_WINDOW_MS;
+    let wanted = false;
+    const shared = loadAhead(failingImport(win), () => wanted).catch(() => undefined);
+    wanted = true;
+    await shared;
+    await passed();
+    expect(win.location.reload).toHaveBeenCalledTimes(2);
+    stop();
   });
 
   it("never reloads when it cannot remember having reloaded", () => {

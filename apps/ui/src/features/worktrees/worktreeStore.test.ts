@@ -45,7 +45,7 @@ import {
   worktreeSubline,
 } from "./worktreeStore";
 
-await ensureNamespaces(["settings"]);
+await ensureNamespaces(["settings", "thread"]);
 
 const request = harness.clientA.request;
 const clientA = harness.clientA as unknown as ReinClient;

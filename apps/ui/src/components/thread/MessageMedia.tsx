@@ -22,7 +22,7 @@ import {
 import { useTranslation } from "react-i18next";
 
 import { Skeleton } from "@/components/ui/skeleton";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { Tip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { whenBackOnline } from "@/features/attachments/download";
 import { LazyImageViewer } from "@/features/attachments/LazyMedia";
 import {
@@ -49,7 +49,8 @@ import {
   workspaceRelative,
 } from "@/lib/fileRefs";
 import { i18n } from "@/lib/i18n";
-import { openInIde, openPreview } from "@/lib/store/appStore";
+import { OPEN_LAYER } from "@/lib/openLayer";
+import { getState, openInIde, openPreview } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
 
 /** The thread a message belongs to, for the daemon that resolves its paths. */
@@ -61,6 +62,35 @@ export type MessageThread = {
   /** The message is still being written: the daemon has not recorded it. */
   streaming: boolean;
 };
+
+/** How often something was opened from a message. */
+let openings = 0;
+
+/** What is open beside or over the conversation; null for a place with nothing in it. */
+function openNow(): (string | null)[] {
+  const { layout, preview, newThreadOpen } = getState().ui;
+  return [
+    layout.view === "ide" ? "ide" : null,
+    layout.panelOpen ? layout.panelTab : null,
+    preview ? `${preview.threadId} ${preview.path}` : null,
+    newThreadOpen ? "draft" : null,
+  ];
+}
+
+/**
+ * Notes that something opens now, and answers later whether it is still the
+ * last: an image that took long must not open over what was opened since.
+ */
+function noteOpening(): () => boolean {
+  openings += 1;
+  const mine = openings;
+  const before = openNow();
+  const layers = new Set(document.querySelectorAll(OPEN_LAYER));
+  return () =>
+    mine === openings &&
+    openNow().every((open, place) => open === null || open === before[place]) &&
+    [...document.querySelectorAll(OPEN_LAYER)].every((layer) => layers.has(layer));
+}
 
 export const MessageThreadContext = createContext<MessageThread | null>(null);
 
@@ -104,6 +134,7 @@ export function MessageGallery({ children }: { children: ReactNode }) {
         });
         const index = ordered.findIndex(([entryKey]) => entryKey === key);
         if (index < 0) return;
+        noteOpening();
         setOpen({ images: ordered.map(([, entry]) => entry.image), index });
       },
       openOne: (image) => setOpen({ images: [image], index: 0 }),
@@ -213,22 +244,23 @@ function ReadyImage({ blob, label }: { blob: BlobInfo; label: string }) {
 
   if (error) return <ImageFallback name={blob.name} reason={t("messageImage.failed")} />;
   return (
-    <button
-      ref={node}
-      type="button"
-      className="md-img-frame"
-      aria-label={t("attachments.open", { name: label })}
-      title={label}
-      onClick={() => gallery?.open(key)}
-    >
-      {url ? (
-        <img src={url} alt={label} draggable={false} />
-      ) : (
-        <span className="q-skel-wait md-img-skel" aria-hidden>
-          <Skeleton shape="block" className="size-full rounded-none" />
-        </span>
-      )}
-    </button>
+    <Tip lazy label={label}>
+      <button
+        ref={node}
+        type="button"
+        className="md-img-frame"
+        aria-label={t("attachments.open", { name: label })}
+        onClick={() => gallery?.open(key)}
+      >
+        {url ? (
+          <img src={url} alt={label} draggable={false} />
+        ) : (
+          <span className="q-skel-wait md-img-skel" aria-hidden>
+            <Skeleton shape="block" className="size-full rounded-none" />
+          </span>
+        )}
+      </button>
+    </Tip>
   );
 }
 
@@ -344,10 +376,12 @@ function Reference({
   const activate = () => {
     if (!thread) return;
     if (image !== null) {
+      const isLatest = noteOpening();
       void resolveMessageImage(thread.threadId, image)
         .then((answer) => {
-          if (answer.state === "ready") gallery?.openOne(blobAsAttachment(answer.blob));
-          else pushToast({ title: answer.name, description: unavailableText(answer) });
+          if (answer.state === "ready") {
+            if (isLatest()) gallery?.openOne(blobAsAttachment(answer.blob));
+          } else pushToast({ title: answer.name, description: unavailableText(answer) });
         })
         .catch(() =>
           pushToast({ title: fileBasename(ref.path), description: unavailableText("failed") }),
@@ -365,6 +399,7 @@ function Reference({
     // A page opens in Preview everywhere. The phone has no editor, so a
     // Markdown file opens in Preview there and anything else copies its path.
     if (isHtmlPath(relative) || (isPhone && isMarkdownPath(relative))) {
+      noteOpening();
       openPreview(relative, thread.threadId);
       return;
     }
@@ -372,6 +407,7 @@ function Reference({
       copy(t("fileRef.phone"));
       return;
     }
+    noteOpening();
     openInIde(relative, ref.line ?? null);
   };
 

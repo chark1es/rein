@@ -1,4 +1,5 @@
 import type { ReinClient } from "@/lib/client/client";
+import type { ForgeApi } from "./store";
 
 /**
  * What a pull request's page has really read, and what may be done with it
@@ -25,6 +26,11 @@ export type ReadStamp = ReadSource &
     round: number;
     /** The forge's own head, where the page still shows an earlier one. */
     forgeHead?: string | null;
+    /**
+     * Of the header: commits something had named when it was asked for, and that it
+     * did not name itself. A part that still names one is late, not ahead.
+     */
+    passed?: readonly string[];
   };
 
 /** A part of the page. Without a stamp it is remembered, and only to be looked at. */
@@ -83,7 +89,9 @@ export type PrPart =
 export type PrReads = Partial<Record<PrPart, ReadStamp | null>>;
 
 /** Parts that say something about one commit, so they have to be about the header's. */
-const OF_CODE: ReadonlySet<PrPart> = new Set(["actions", "diff", "checks"]);
+const OF_CODE: ReadonlySet<PrPart> = new Set(["actions", "diff", "checks", "tools"]);
+/** Parts that say by themselves which commit they are of, so the first news of a push. */
+const NAMING: readonly PrPart[] = ["actions", "checks", "tools"];
 /** Parts the computer in front answers for, whatever the page is routed through. */
 const OF_FRONT: ReadonlySet<PrPart> = new Set(["thread", "folder"]);
 
@@ -120,6 +128,13 @@ const RULES = {
 } as const satisfies Record<string, Rule>;
 
 export type PrAct = keyof typeof RULES;
+export const PR_ACTS = Object.keys(RULES) as PrAct[];
+
+/**
+ * What was captured when the person pressed. A write goes through its `api`,
+ * which holds on to one client, and its answer counts only for its `from`.
+ */
+export type Press = { api: ForgeApi; from: ReadStamp };
 
 /** The page as it is now: what every stamp is held against. */
 export type PrNow = ReadSource & {
@@ -130,20 +145,52 @@ export type PrNow = ReadSource & {
 };
 
 /**
+ * A commit that one of `parts` names and the header knows nothing of: somebody
+ * pushed since it was asked for. Reading the header again settles it, whatever
+ * the answer is, so nothing waits for good on a part that is late.
+ */
+export function unknownHead(
+  reads: PrReads,
+  now: ReadSource,
+  parts: readonly PrPart[] = NAMING,
+): string | null {
+  const { header } = reads;
+  if (!header?.head) return null;
+  const known = [header.head, header.forgeHead ?? null, ...(header.passed ?? [])];
+  for (const part of parts) {
+    const read = reads[part];
+    if (!read?.head || !sameSource(read, now)) continue;
+    if (!known.some((head) => sameCommit(head, read.head))) return read.head;
+  }
+  return null;
+}
+
+/** Whether the forge has, or some part of the page names, a newer commit than the header's. */
+export function isBehind(reads: PrReads, now: ReadSource): boolean {
+  const { header } = reads;
+  if (!header?.head) return false;
+  if (header.forgeHead && !sameCommit(header.forgeHead, header.head)) return true;
+  return unknownHead(reads, now) !== null;
+}
+
+/**
  * Whether `act` may be done now: every part it needs was read through this
- * client, with this account, for this pull request, and the ones about a commit
- * are about the header's.
+ * client, with this account, for this pull request. One that decides over a
+ * commit also needs those parts to be of the header's commit and from the same
+ * round, and no part of the page to name a newer commit: that is a push nobody
+ * has looked at.
  */
 export function mayAct(act: PrAct, reads: PrReads, now: PrNow): boolean {
   const rule: Rule = RULES[act];
   const { header } = reads;
   if (!header || !sameSource(header, now)) return false;
-  if (rule.code && (now.doubt || header.round !== now.round)) return false;
+  if (rule.code && (now.doubt || header.round !== now.round || isBehind(reads, now))) return false;
   const agrees = (part: PrPart): boolean => {
     const read = reads[part];
     if (!read) return false;
     if (OF_FRONT.has(part)) return read.client !== null && read.client === now.front;
-    return sameSource(read, now) && (!OF_CODE.has(part) || sameCode(read, header));
+    if (!sameSource(read, now)) return false;
+    return !rule.code || !OF_CODE.has(part) || (read.round === now.round && sameCode(read, header));
   };
   return (
     rule.read.every(agrees) &&

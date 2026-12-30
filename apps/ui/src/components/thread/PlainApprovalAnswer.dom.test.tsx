@@ -6,6 +6,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import "@/lib/i18n";
 import { subagentStore } from "@/features/subagents/subagentStore";
 import type { SubagentView, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { ApprovalItem } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
 
@@ -26,6 +27,8 @@ vi.mock("@/lib/store/appStore", async (original) => ({
 
 import { PhoneApprovalSheet } from "@/components/shell/lazyDialogs";
 import { PlainApprovalAnswer } from "./PlainApprovalAnswer";
+
+await ensureNamespaces(["thread"]);
 
 beforeAll(installPopupStubs);
 afterEach(() => {

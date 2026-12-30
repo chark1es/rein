@@ -378,6 +378,7 @@ describe("ThreadRow actions", () => {
     render(
       <ThreadRow
         thread={{ ...thread, tab: "done", agent_state: "done", section: "active", ...patch }}
+        snoozed={patch.section === "snoozed"}
         host={host}
         selected
         tabStop

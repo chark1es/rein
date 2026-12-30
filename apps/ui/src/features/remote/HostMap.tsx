@@ -1,4 +1,3 @@
-import { BusyIcon } from "@/components/common/BusyIcon";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { Tip } from "@/components/ui/tooltip";
 import "./hostMap.css";
@@ -206,7 +205,9 @@ function ThreadsFact({ threads, up }: { threads: readonly ThreadSummary[]; up: b
         return (
           <li key={thread.thread_id}>
             <button type="button" onClick={() => openThread(thread.thread_id)}>
-              <span className="ttl">{thread.title}</span>
+              <span className="ttl" dir="auto">
+                {thread.title}
+              </span>
               <span className={cn("sts", status.tone)}>
                 {t(`sidebar:row.status.${status.key}`, { rate: status.rate, what: status.what })}
               </span>
@@ -649,8 +650,10 @@ export function HostMap({
                         disabled={busy !== null}
                         onClick={() => node.machine && void activateMachine(node.machine.id)}
                       >
-                        {node.machine.id === connectingId ? <BusyIcon /> : null}
-                        {t("hosts.connect")}
+                        <SwapLabel
+                          labels={[t("hosts.connect"), t("hosts.connecting")]}
+                          on={node.machine.id === connectingId}
+                        />
                       </button>
                     ) : null}
                   </div>

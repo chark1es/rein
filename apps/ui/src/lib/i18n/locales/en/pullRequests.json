@@ -523,7 +523,8 @@
     "askTitle_other": "Close {{count, number}} pull requests?",
     "askBody": "They close without merging. Branches stay, and you can reopen them.",
     "askConfirm_one": "Close {{count, number}} pull request",
-    "askConfirm_other": "Close {{count, number}} pull requests"
+    "askConfirm_other": "Close {{count, number}} pull requests",
+    "moved": "It has changed since this list was read, so nothing was sent. Refresh the list and look again."
   },
   "viewed": {
     "label": "Viewed",
@@ -611,6 +612,8 @@
     "toolsFailed": "What you can change here did not load.",
     "draft": "Draft, not submitted yet",
     "addToReview": "Add to review",
+    "notStored": "This device's storage is full or blocked, so the comment was not added. Try again, or keep it until you close or reload rein.",
+    "keepForNow": "Keep until reload",
     "commentOnLine": "Comment on line {{line}}",
     "review": "Review",
     "reviewCount_one": "Review with {{count, number}} comment",
@@ -656,6 +659,8 @@
     "later": "Its file is not loaded.",
     "open": "Open the file",
     "discard": "Discard",
-    "unread": "What it was written for could not be read."
+    "unread": "What it was written for could not be read.",
+    "unclaimed": "A review was started here on this device, before rein kept which account wrote it.",
+    "claim": "It is from this account"
   }
 }

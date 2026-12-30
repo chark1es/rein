@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
@@ -22,6 +23,7 @@ import type {
 } from "@/gen";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { pushToast } from "@/lib/store/appStore";
+import type { Press } from "../reads";
 import { usePrApi } from "../route/usePrRoute";
 import { ActButton } from "../SwapLabel";
 import { shortSha } from "../store";
@@ -39,7 +41,8 @@ export function StackDialog({
   stack,
   number,
   accountId,
-  allow = () => true,
+  held = false,
+  press,
   onOpenChange,
   onSettled,
 }: {
@@ -48,8 +51,10 @@ export function StackDialog({
   stack: ForgePrStack;
   number: number;
   accountId: string | null;
-  /** Whether the page has read what this changes; asked again when it is sent. */
-  allow?: () => boolean;
+  /** The page has to read again what this changes before it may be sent. */
+  held?: boolean;
+  /** Asked when it is sent: what it goes through, or null while it may not be done. */
+  press: () => Pick<Press, "api"> | null;
   onOpenChange: (open: boolean) => void;
   /** The change ended, well or not, so what the page shows may be old. */
   onSettled: () => void;
@@ -122,7 +127,8 @@ export function StackDialog({
   const ready = !merging || (rules !== null && method !== null && blocked === null);
 
   const run = async () => {
-    if (!allow()) {
+    const go = press();
+    if (!go) {
       setError(t("notReadYet"));
       return;
     }
@@ -133,9 +139,9 @@ export function StackDialog({
       let done: ForgeStackOutcome;
       if (merging) {
         if (!method) return;
-        done = await api().mergePrStack(stack.repo, accountId, base, pins, method);
+        done = await go.api.mergePrStack(stack.repo, accountId, base, pins, method);
       } else {
-        done = await api().restackPrs(stack.repo, number, accountId, base, pins);
+        done = await go.api.restackPrs(stack.repo, number, accountId, base, pins);
       }
       setOutcome(done);
       if (!visible.current) {
@@ -159,10 +165,6 @@ export function StackDialog({
 
   const resultTitle = (done: ForgeStackOutcome) =>
     done.complete ? t(`stack.result.${done.action}`) : t(`stack.result.${done.action}Partly`);
-
-  const confirm = merging
-    ? t("stack.ask.mergeConfirm", { count: taken.length })
-    : t("stack.ask.restackConfirm");
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -252,17 +254,29 @@ export function StackDialog({
         </DialogBody>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            {outcome || busy ? t("common:close") : t("common:cancel")}
+            <SwapLabel
+              labels={[t("common:cancel"), t("common:close")]}
+              on={busy || outcome !== null}
+            />
           </Button>
           {outcome ? null : (
             // After a refusal the pins are old, so the question starts over.
             <ActButton
               className={buttonVariants()}
               busy={busy}
-              disabled={!ready || error !== null}
+              disabled={held || !ready || error !== null}
               onClick={() => void run()}
             >
-              {confirm}
+              <SwapLabel
+                // As wide as for the whole stack, so picking a layer never moves Cancel.
+                labels={
+                  merging
+                    ? [taken.length, path.length].map((count) =>
+                        t("stack.ask.mergeConfirm", { count }),
+                      )
+                    : [t("stack.ask.restackConfirm")]
+                }
+              />
             </ActButton>
           )}
         </DialogFooter>

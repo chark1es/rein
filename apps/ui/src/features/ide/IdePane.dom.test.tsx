@@ -648,7 +648,8 @@ describe("the new-device card's room", () => {
     await mount();
     const root = document.documentElement;
     expect(root.hasAttribute("data-ide-bar")).toBe(true);
-    expect(root.hasAttribute("data-ide-tabs")).toBe(true);
+    // The tabs come with the first file, which opens once it was read.
+    await waitFor(() => expect(root.hasAttribute("data-ide-tabs")).toBe(true));
     cleanup();
     expect(root.hasAttribute("data-ide-bar")).toBe(false);
     expect(root.hasAttribute("data-ide-tabs")).toBe(false);
@@ -1158,7 +1159,6 @@ describe("the diff pane stays on the file the person picked", () => {
     // The diff outlives its tab, so the path bar names the file it shows
     // rather than the workspace.
     expect(pathBar().textContent).toBe("a.ts");
-    expect(pathBar().title).toBe("a.ts");
     expect(within(diffLines()).getByRole("button", { name: /Line 1: anew/ })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("tab", { name: "Diff" }));

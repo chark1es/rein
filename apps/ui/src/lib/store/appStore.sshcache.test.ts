@@ -83,6 +83,8 @@ const fake = vi.hoisted(() => {
       stop() {
         client.stopped += 1;
       },
+      // A store of an earlier test still hears the page come into view.
+      reconnectNow: () => undefined,
       seedCursor: () => undefined,
       cursor: () => ({ journalId: null, seq: 0 }),
       replayReady(info: ReadyInfo) {
@@ -279,7 +281,7 @@ async function flush(): Promise<void> {
 describe("a computer added over SSH is never saved on this device (ADR-142)", () => {
   let cache: import("./cache/threadCache").ThreadCache;
 
-  beforeEach(async () => {
+  const boot = async () => {
     window.localStorage.clear();
     window.history.replaceState(null, "", "/");
     fake.made.length = 0;
@@ -308,7 +310,8 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
     connectClient("laptop", journalReady("host_laptop", "m_laptop", "jrn_laptop"));
     connectClient("box", journalReady("host_box", null, "jrn_box"));
     await flush();
-  });
+  };
+  beforeEach(boot);
 
   it("writes no background list of it, while another computer's is saved", async () => {
     expect(store.getState().elsewhere[BOX]?.threads.t_3?.title).toBe("On the SSH computer");
@@ -327,11 +330,11 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
     (await cache.loadHost(`journal:${journal}`))?.threads.map((row) => row.title) ?? null;
 
   it("keeps the saved copy of a computer in the background current while it changes (ADR-297)", async () => {
-    await vi.waitFor(async () =>
-      expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
-    );
     vi.useFakeTimers();
     try {
+      // From the start: the wait for the next save begins with the first list.
+      await boot();
+      expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]);
       upsert("laptop", 5, thread("t_2", "host_laptop", "Finished"));
       upsert("box", 5, thread("t_3", "host_box", "Finished"));
       await flush();
@@ -343,6 +346,32 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
       expect(await savedTitles("jrn_box")).toBeNull();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("saves what the computer said, not a change it has not confirmed (ADR-296)", async () => {
+    await vi.waitFor(async () =>
+      expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
+    );
+    const { shownThread } = await import("./pendingPatches");
+    const { scopedThreadId } = await import("./machines");
+    // The laptop never answers the rename.
+    clientNamed("laptop").request = (() => new Promise(() => undefined)) as never;
+    void store.renameThread(scopedThreadId(LAPTOP, "t_2"), "My own name");
+    const laptop = store.getState().elsewhere[LAPTOP];
+    if (!laptop) throw new Error("no laptop");
+    expect(shownThread(laptop, "t_2")?.title).toBe("My own name");
+
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      // Something of its own to save, beside the rename.
+      upsert("laptop", 6, thread("t_4", "host_laptop", "Another"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.waitFor(async () =>
+        expect((await savedTitles("jrn_laptop"))?.sort()).toEqual(["Another", "On the laptop"]),
+      );
+    } finally {
+      visibility.mockRestore();
     }
   });
 
@@ -369,8 +398,48 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
     }
   });
 
-  it("forgets a computer in the background that refuses this device", async () => {
-    const { saveImage, loadSavedImage, replaceSavedImages } = await import("./cache/instance");
+  /** The laptop's connection stops on `error`. */
+  const refuse = async (error: unknown) => {
+    for (const listener of clientNamed("laptop").handlers.status) {
+      listener({ ...online(), status: "offline", error });
+    }
+    await flush();
+  };
+
+  it.each([
+    ["is not paired", "unauthorized", "unauthorized"],
+    ["was revoked", "forbidden", "forbidden"],
+    ["is refused by the daemon's own words", "forbidden", null],
+  ] as const)(
+    "hides a computer in the background when this device %s, and deletes nothing",
+    async (_why, code, kind) => {
+      const { clientProto } = await import("@/lib/client/errors");
+      await vi.waitFor(async () =>
+        expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
+      );
+      await refuse(kind ? clientProto(code, kind) : { code, message: "no", hint: null });
+      expect(store.getState().elsewhere[LAPTOP]?.threads).toEqual({});
+      expect(store.getState().elsewhere[LAPTOP]?.logs).toEqual({});
+      expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]);
+      expect(await cache.loadTarget(LAPTOP)).not.toBeNull();
+      const { keptDataAccess } = await import("./refusals");
+      expect(keptDataAccess(LAPTOP)).toBe("hide");
+      expect(keptDataAccess("local")).toBe("use");
+
+      // It accepts this device again: its list is back by itself, and is saved again.
+      fake.lists.laptop = [thread("t_2", "host_laptop", "Back")];
+      connectClient("laptop", journalReady("host_laptop", "m_laptop", "jrn_laptop"));
+      await flush();
+      expect(keptDataAccess(LAPTOP)).toBe("use");
+      expect(store.getState().elsewhere[LAPTOP]?.threads.t_2?.title).toBe("Back");
+      await vi.waitFor(async () => expect(await savedTitles("jrn_laptop")).toEqual(["Back"]));
+    },
+  );
+
+  it("keeps everything of a computer that says it revoked this device, out of sight, for 7 days", async () => {
+    const { saveImage, loadSavedImage, replaceSavedImages, savedImageHost } = await import(
+      "./cache/instance"
+    );
     const { ImageCache } = await import("./cache/imageCache");
     const { memoryBackend } = await import("./cache/backend");
     const { saveMachines, savedMachineIds } = await import("@/features/remote/savedMachines");
@@ -380,13 +449,8 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
     await vi.waitFor(async () =>
       expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]),
     );
-    const { savedThreadsEpoch } = await import("./cache/instance");
     const image = { hostKey: "journal:jrn_laptop", id: "img", thumbnail: true };
-    await saveImage(
-      image,
-      { bytes: new Uint8Array(3), mime: "image/png" },
-      savedThreadsEpoch(image),
-    );
+    await saveImage(image, { bytes: new Uint8Array(3), mime: "image/png" });
     const descriptor = {
       connectUrl: "https://connect.example",
       machineId: "m_laptop",
@@ -400,26 +464,78 @@ describe("a computer added over SSH is never saved on this device (ADR-142)", ()
       { descriptor, accountTrusted: true },
     ]);
 
-    for (const listener of clientNamed("laptop").handlers.status) {
-      listener({
-        ...online(),
-        status: "offline",
-        error: { code: "unauthorized", message: "revoked", hint: null },
-      });
-    }
-    await flush();
+    const { clientProto } = await import("@/lib/client/errors");
+    const laptop = clientNamed("laptop");
+    expect(savedImageHost(laptop)).toBe("journal:jrn_laptop");
+    await refuse(clientProto("forbidden", "forbidden"));
+    expect(store.getState().elsewhere[LAPTOP]?.threads).toEqual({});
+    // Its images are not looked for either.
+    expect(savedImageHost(laptop)).toBeNull();
     expect(store.getState().elsewhere[LAPTOP]).toMatchObject({
-      threads: {},
-      logs: {},
       loadingThreads: false,
-      connection: { error: { code: "unauthorized" } },
+      connection: { error: { code: "forbidden" } },
     });
-    await vi.waitFor(async () => expect(await savedTitles("jrn_laptop")).toBeNull());
-    expect(await cache.loadTarget(LAPTOP)).toBeNull();
-    expect(await loadSavedImage(image)).toBeNull();
-    expect(savedMachineIds()).toEqual([]);
+    // All of it is still on the device, its way in too.
+    expect(await savedTitles("jrn_laptop")).toEqual(["On the laptop"]);
+    expect(await loadSavedImage(image)).not.toBeNull();
+    expect(savedMachineIds()).toEqual(["m_laptop"]);
+
+    // Refused all week: another refusal then deletes what came from it.
+    const { REFUSED_KEEP_MS, keptDataAccess } = await import("./refusals");
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + REFUSED_KEEP_MS + 1_000);
+    try {
+      for (const listener of laptop.handlers.status)
+        listener({ ...online(), status: "connecting" });
+      await refuse(clientProto("forbidden", "forbidden"));
+      expect(keptDataAccess(LAPTOP)).toBe("delete");
+      await vi.waitFor(async () => expect(await cache.loadTarget(LAPTOP)).toBeNull());
+      expect(await savedTitles("jrn_laptop")).toBeNull();
+      expect(await loadSavedImage(image)).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
     // The others keep theirs.
     expect(store.getState().threads.t_1?.title).toBe("On the desktop");
+  });
+
+  it("goes on with a computer it is connected to when another tab was refused", async () => {
+    const { keptDataAccess } = await import("./refusals");
+    window.localStorage.setItem(
+      "rein.refused.computers",
+      JSON.stringify({ [LAPTOP]: { computer: LAPTOP, since: 1, name: "Laptop", host: null } }),
+    );
+    expect(keptDataAccess(LAPTOP)).toBe("delete");
+    window.dispatchEvent(new StorageEvent("storage", { key: "rein.refused.computers" }));
+    expect(keptDataAccess(LAPTOP)).toBe("use");
+    expect(await cache.loadTarget(LAPTOP)).not.toBeNull();
+  });
+
+  it("asks a computer that refuses again, less and less often (ADR-297)", async () => {
+    const { clientProto } = await import("@/lib/client/errors");
+    const laptop = clientNamed("laptop");
+    const reconnectNow = vi.fn();
+    Object.assign(laptop, { reconnectNow });
+    vi.useFakeTimers();
+    try {
+      await refuse(clientProto("forbidden", "forbidden"));
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(reconnectNow).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(reconnectNow).toHaveBeenCalledTimes(1);
+      // Coming back to the app asks at once.
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(reconnectNow).toHaveBeenCalledTimes(2);
+
+      // Accepted: nothing is asked any more.
+      connectClient("laptop", journalReady("host_laptop", "m_laptop", "jrn_laptop"));
+      await flush();
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(20 * 60_000);
+      expect(reconnectNow).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("goes on saving a computer after another one was removed", async () => {

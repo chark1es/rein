@@ -510,7 +510,8 @@
     "closed_other": "已关闭 {{count, number}} 个拉取请求。",
     "askTitle_other": "关闭 {{count, number}} 个拉取请求？",
     "askBody": "它们会直接关闭而不合并。分支会保留，你可以重新打开它们。",
-    "askConfirm_other": "关闭 {{count, number}} 个拉取请求"
+    "askConfirm_other": "关闭 {{count, number}} 个拉取请求",
+    "moved": "自读取此列表后它已更改，因此未发送任何内容。请刷新列表后重新查看。"
   },
   "viewed": {
     "label": "已查看",
@@ -594,6 +595,8 @@
     "toolsFailed": "未能加载你可以在此更改的内容。",
     "draft": "草稿，尚未提交",
     "addToReview": "加入评审",
+    "notStored": "此设备的存储已满或不可用，因此评论未加入。请重试，或将其保留到关闭或重新加载 rein 为止。",
+    "keepForNow": "保留到重新加载",
     "commentOnLine": "评论第 {{line}} 行",
     "review": "评审",
     "reviewCount_other": "评审（{{count, number}} 条评论）",
@@ -636,6 +639,8 @@
     "later": "其文件尚未加载。",
     "open": "打开文件",
     "discard": "丢弃",
-    "unread": "无法读取它所针对的内容。"
+    "unread": "无法读取它所针对的内容。",
+    "unclaimed": "在 rein 开始记录由哪个账户编写之前，此设备上已在这里开始了一次评审。",
+    "claim": "它属于此账户"
   }
 }

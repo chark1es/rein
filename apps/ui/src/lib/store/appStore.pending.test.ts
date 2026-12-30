@@ -61,12 +61,15 @@ import { currentUndoNotice, resetThreadUndo, undoLatestThreadAction } from "@/li
 import { lastToast } from "@/test/toasts";
 import {
   archiveThread,
+  dropThread,
   getState,
   interruptThread,
   openNewThread,
   pinThread,
   renameThread,
   runBulkThreadAction,
+  sendMessage,
+  setThreadRuntimeMode,
   settleThread,
   snoozeThread,
   store,
@@ -242,6 +245,15 @@ describe("a thread action shows nothing early", () => {
     expect(currentUndoNotice()).toEqual({ action: "settled", count: 1 });
   });
 
+  it("when it is dropped on Settled while it waits for an approval", async () => {
+    seed([row("a", { agent_state: "awaiting_approval" })]);
+    const done = dropThread("a", { kind: "settle" }, "settled");
+    expect(kinds()).toEqual(["settle_thread"]);
+    expect(section("active")).toEqual(["a"]);
+    waiting()[0]?.refuse();
+    expect(await done).toBe(false);
+  });
+
   it("while its computer is not online", () => {
     seed([row("a")], "degraded");
     void settleThread("a");
@@ -360,6 +372,24 @@ describe("presses on one thread keep their order", () => {
       "rename_thread",
       "regenerate_thread_title",
     ]);
+  });
+
+  it("sends a permission mode ahead of the message pressed after it, and holds up neither", async () => {
+    seed([row("a", { runtime_mode: "full_access" })]);
+    const taken = setThreadRuntimeMode("a", "plan");
+    void sendMessage("a", "Go on");
+    await flush();
+    // Both are out before either is answered, in the order they were pressed.
+    expect(kinds()).toEqual(["set_thread_runtime_mode", "send_message"]);
+    expect(summaryOf("a")?.runtime_mode).toBe("full_access");
+    waiting().shift()?.refuse();
+    expect(await taken).toBe(false);
+    expect(lastToast()).toMatchObject({
+      variant: "error",
+      title: expect.stringMatching(/mode/i),
+    });
+    expect(kinds()).toEqual(["send_message"]);
+    await answerAll();
   });
 
   it("lets a Stop past, and keeps its mark when the action before it is answered", async () => {

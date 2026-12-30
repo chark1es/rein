@@ -10,6 +10,7 @@ vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request: mock.request }),
 }));
 
+import { protoError, ReinRequestError } from "@/lib/client/errors";
 import {
   collectMessageHits,
   MESSAGE_SEARCH_DELAY_MS,
@@ -145,6 +146,58 @@ describe("useMessageSearch", () => {
     expect(result.current.hits.map((h) => h.thread_id)).toEqual(["th_a"]);
     expect(result.current.loading).toBe(false);
     expect(result.current.more).toBe(true);
+    expect(result.current.failed).toBe(true);
+  });
+
+  it("says that the first page failed, and reads it again", async () => {
+    mock.request.mockRejectedValueOnce(new Error("socket closed"));
+    const { result } = renderHook(() => useMessageSearch("deploy", true));
+    expect(result.current).toMatchObject({ loading: true, failed: false });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(MESSAGE_SEARCH_DELAY_MS);
+    });
+    expect(result.current).toMatchObject({ loading: false, failed: true, hits: [] });
+    mock.request.mockResolvedValueOnce({ hits: [hit("th_a")] });
+    await act(async () => {
+      result.current.searchOlder();
+      await vi.runAllTimersAsync();
+    });
+    expect(result.current).toMatchObject({ loading: false, failed: false, more: false });
+    expect(result.current.hits.map((h) => h.thread_id)).toEqual(["th_a"]);
+  });
+
+  it("drops the failure of a query that was changed meanwhile", async () => {
+    let refuse = (_cause: Error) => {};
+    mock.request.mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        refuse = reject;
+      }),
+    );
+    const { result, rerender } = renderHook(({ query }) => useMessageSearch(query, true), {
+      initialProps: { query: "first" },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(MESSAGE_SEARCH_DELAY_MS);
+    });
+    rerender({ query: "second" });
+    mock.request.mockResolvedValue({ hits: [hit("th_second")] });
+    await act(async () => {
+      refuse(new Error("socket closed"));
+      await vi.advanceTimersByTimeAsync(MESSAGE_SEARCH_DELAY_MS);
+    });
+    expect(result.current).toMatchObject({ query: "second", failed: false });
+    expect(result.current.hits.map((h) => h.thread_id)).toEqual(["th_second"]);
+  });
+
+  it("offers no other try to a daemon that does not know the search", async () => {
+    mock.request.mockRejectedValue(
+      new ReinRequestError(protoError("invalid_request", "unknown request")),
+    );
+    const { result } = renderHook(() => useMessageSearch("deploy", true));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(MESSAGE_SEARCH_DELAY_MS);
+    });
+    expect(result.current).toMatchObject({ loading: false, failed: false, more: false });
   });
 
   it("after a failed older search, goes on from the last page it merged", async () => {

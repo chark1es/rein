@@ -49,6 +49,9 @@ function PopoverContent({
       className={cn(
         popupSurfaceClassName,
         "max-h-(--available-height) w-80 max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain p-4",
+        // The bar's room is kept and taken from the padding. One that scrolls a list
+        // of its own (`overflow-hidden`) gives it up with `[scrollbar-gutter:auto]`.
+        "[scrollbar-gutter:stable] pe-[max(0px,calc(1rem-var(--bar-room)))]",
         className,
       )}
       {...props}

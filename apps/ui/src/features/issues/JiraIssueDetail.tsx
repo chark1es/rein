@@ -17,8 +17,9 @@ import type {
 import { toProtoError } from "@/lib/client/errors";
 import { formatList } from "@/lib/i18n";
 import type { FormDraft } from "@/lib/sideDrafts";
-import { getClient, pushToast } from "@/lib/store/appStore";
+import { pushToast } from "@/lib/store/appStore";
 
+import { joined, useCommentPages } from "./commentPages";
 import {
   type IssueField,
   type IssueSave,
@@ -26,12 +27,13 @@ import {
   UnsavedEdits,
   useIssueEdits,
 } from "./issueEdits";
-import { JiraApi } from "./jira";
+import type { JiraApi } from "./jira";
 import type { IssuesMemory } from "./pageMemory";
+import { type IssuePress, issueApis, useIssuePress } from "./press";
 import { type IssueRow, issueError, relativeIssueAge } from "./store";
 import { useReadAgain } from "./useTrackerReads";
 
-const defaultApi = () => new JiraApi((request) => getClient().request(request));
+const defaultApi = () => issueApis().jira;
 
 /** Jira has one assignee, whose name may have a comma in it. */
 const onePerson = (text: string): string[] => (text.trim() ? [text.trim()] : []);
@@ -48,11 +50,14 @@ function issueText(issue: JiraIssue): IssueText {
 
 /** Comments already shown keep their place when a page repeats one. */
 function withComments(issue: JiraIssue, more: JiraIssueComment[]): JiraIssue {
-  const seen = new Set(issue.comments.map((comment) => comment.id));
-  return {
-    ...issue,
-    comments: [...issue.comments, ...more.filter((comment) => !seen.has(comment.id))],
-  };
+  return { ...issue, comments: joined(issue.comments, more) };
+}
+
+/** What a change answers with, which has the first comments only, with those on screen. */
+function changed(now: JiraIssue | null, answer: JiraIssue): JiraIssue {
+  if (!now) return answer;
+  const { comments, comments_next_cursor } = withComments(now, answer.comments);
+  return { ...answer, comments, comments_next_cursor };
 }
 
 /**
@@ -113,8 +118,15 @@ export function JiraIssueDetail({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [visibility, setVisibility] = useState<JiraCommentVisibility | null>(null);
+  const pages = useCommentPages();
   const [commentError, setCommentError] = useState<string | null>(null);
   const hintId = useId();
+  const pressed = useIssuePress(fresh);
+  const press = (): Pick<IssuePress, "jira"> | null => {
+    const go = pressed();
+    // A test, or a page with its own reader, gives its own.
+    return go && (api === defaultApi ? go : { jira: api() });
+  };
   const again = useReadAgain(session, error !== null);
 
   const canWrite = opened && !readOnly && capabilities.write;
@@ -140,11 +152,16 @@ export function JiraIssueDetail({
     let cancelled = false;
     setLoading(true);
     setAnswers(false);
-    api()
-      .read(row.accountId, row.id, null)
-      .then((result) => {
+    const read = (cursor: string | null) => api().read(row.accountId, row.id, cursor);
+    const commentPage = async (from: ReturnType<typeof read>) => {
+      const page = (await from).issue;
+      return { comments: page.comments, next: page.comments_next_cursor };
+    };
+    const detail = read(null);
+    Promise.all([detail, pages.reread(commentPage(detail), (cursor) => commentPage(read(cursor)))])
+      .then(([result, page]) => {
         if (cancelled) return;
-        setIssue(result.issue);
+        setIssue({ ...result.issue, comments: page.comments, comments_next_cursor: page.next });
         setReadOnly(result.readOnly);
         setError(null);
         setLoading(false);
@@ -164,7 +181,7 @@ export function JiraIssueDetail({
     return () => {
       cancelled = true;
     };
-  }, [row.accountId, row.id, again, savedElsewhere, retries]);
+  }, [row.accountId, row.id, again, savedElsewhere, retries, pages]);
   useEffect(() => {
     if (fresh && issue) memory?.details.set(detailKey, { jira: issue, comments: [], readOnly });
   }, [fresh, issue, readOnly, memory, detailKey]);
@@ -204,16 +221,27 @@ export function JiraIssueDetail({
     }
   };
 
+  /** Sends one change, unless the issue is being read again by now. */
+  const act = async (action: (go: Pick<IssuePress, "jira">) => Promise<void>) => {
+    const go = press();
+    if (go) return run(() => action(go));
+    pushToast({
+      title: t("detail.rejected"),
+      description: t("detail.notReadYet"),
+      variant: "error",
+    });
+  };
+
   // A field shows what Jira saved, unless it holds an edit that was not sent.
   const update = (change: Partial<ForgeIssueUpdate>, sent: FormDraft) =>
-    run(async () => {
-      const updated = await api()
+    act(async (go) => {
+      const updated = await go.jira
         .update(row.accountId, row.id, change)
         .catch((cause: unknown) => {
           if (toProtoError(cause).code === "conflict") edits.refused();
           throw cause;
         });
-      setIssue(updated);
+      setIssue((now) => changed(now, updated));
       edits.saved(sent);
       onChanged();
     });
@@ -222,33 +250,42 @@ export function JiraIssueDetail({
   };
 
   const move = (transitionId: string) =>
-    run(async () => {
-      setIssue(await api().transition(row.accountId, row.id, transitionId));
+    act(async (go) => {
+      const moved = await go.jira.transition(row.accountId, row.id, transitionId);
+      setIssue((now) => changed(now, moved));
       edits.saved({});
       onChanged();
     });
 
   const loadMore = () =>
-    run(async () => {
-      const result = await api().read(row.accountId, row.id, issue.comments_next_cursor);
-      setIssue((current) =>
-        current
-          ? {
-              ...withComments(current, result.issue.comments),
-              comments_next_cursor: result.issue.comments_next_cursor,
-            }
-          : current,
-      );
-    });
+    run(() =>
+      pages.more(
+        () => api().read(row.accountId, row.id, issue.comments_next_cursor),
+        (result) =>
+          setIssue((current) =>
+            current
+              ? {
+                  ...withComments(current, result.issue.comments),
+                  comments_next_cursor: result.issue.comments_next_cursor,
+                }
+              : current,
+          ),
+      ),
+    );
 
   const audienceMissing = needsAudience && visibility === null;
 
   const post = async () => {
-    if (!fresh || !comment.trim() || audienceMissing) return;
+    if (!comment.trim() || audienceMissing) return;
+    const go = press();
+    if (!go) {
+      setCommentError(t("detail.notReadYet"));
+      return;
+    }
     setBusy(true);
     setCommentError(null);
     try {
-      const posted = await api().comment(
+      const posted = await go.jira.comment(
         row.accountId,
         row.id,
         comment,
@@ -268,10 +305,10 @@ export function JiraIssueDetail({
   };
 
   const toggleLink = () =>
-    run(async () => {
+    act(async (go) => {
       if (!threadId) return;
-      if (linked) await api().unlinkIssue(threadId, row.scope, row.id);
-      else await api().linkIssue(threadId, row.accountId, row.scope, row.id);
+      if (linked) await go.jira.unlinkIssue(threadId, row.scope, row.id);
+      else await go.jira.linkIssue(threadId, row.accountId, row.scope, row.id);
       onLinkChange();
     });
 

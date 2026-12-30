@@ -1,28 +1,6 @@
-import { type ComponentProps, type ReactNode, useState } from "react";
-import "./SwapLabel.css";
+import { type ComponentProps, useState } from "react";
 
-/**
- * The words of a button that says something else while it works. All of them
- * are laid out in one cell, so the button is as wide as the longest from the
- * start; only the one at `on` is seen or read out.
- */
-export function SwapLabel({ on, labels }: { on: number; labels: readonly ReactNode[] }) {
-  return (
-    <span className="q-swap q-swap-label">
-      {labels.map((label, index) => (
-        <span
-          // biome-ignore lint/suspicious/noArrayIndexKey: a fixed list, told apart by place
-          key={index}
-          className="q-swap-i"
-          data-on={index === on || undefined}
-          aria-hidden={index !== on || undefined}
-        >
-          {label}
-        </span>
-      ))}
-    </span>
-  );
-}
+export { SwapLabel } from "@/components/common/SwapLabel";
 
 /**
  * A button that never drops the keyboard's focus. A browser takes the focus

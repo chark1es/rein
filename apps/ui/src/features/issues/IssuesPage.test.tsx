@@ -16,6 +16,7 @@ import type {
   ResponseBody,
   SavedIssueFilter,
 } from "@/gen";
+import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { goBack } from "@/lib/platform/goBack";
 
@@ -1249,6 +1250,40 @@ describe("the Issues page", () => {
     ).toBe(true);
   });
 
+  it("keeps the loaded comments through the read after a refused edit, and when it fails", async () => {
+    resetTracker({ commentsCursor: "2" });
+    await openIssue();
+    fireEvent.click(await screen.findByRole("button", { name: "Load more comments" }));
+    await screen.findByText("Also on Linux.");
+    const refuse = (failing: string | null) =>
+      mock.request.mockImplementation(async (request: ClientRequest) => {
+        if (request.type === "forge_update_issue") {
+          throw new ReinRequestError(protoError("conflict", "Somebody changed the title."));
+        }
+        if (request.type === failing) throw new Error("the tracker is briefly unavailable");
+        return mock.defaultRequest(request);
+      });
+    const reads = () => requestsOfType("forge_get_issue").length;
+    const edit = (title: string) => {
+      const field = screen.getByLabelText("Issue title");
+      fireEvent.change(field, { target: { value: title } });
+      fireEvent.blur(field);
+    };
+    refuse(null);
+    const before = reads();
+    edit("Mine");
+    await waitFor(() => expect(reads()).toBe(before + 1));
+    await waitFor(() => expect(screen.getByRole("article").getAttribute("aria-busy")).toBeNull());
+    expect(screen.getByText("Reproduced.")).toBeTruthy();
+    expect(screen.getByText("Also on Linux.")).toBeTruthy();
+
+    refuse("forge_get_issue");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText(/briefly unavailable/)).toBeTruthy();
+    expect(screen.getByText("Also on Linux.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+  });
+
   it("offers no reason or mentions filter where the tracker cannot honour them", async () => {
     const gitlabRepo: ForgeRepoRef = {
       forge: "gitlab",
@@ -1276,7 +1311,8 @@ describe("the Issues page", () => {
     render(<IssuesPage />);
     await screen.findByText("#12");
     expect(screen.queryByRole("radio", { name: "Mentioning me" })).toBeNull();
-    await openIssue();
+    fireEvent.click(screen.getByRole("button", { name: /Dark mode flickers/ }));
+    await screen.findByLabelText("Issue title");
     expect(screen.queryByLabelText("Close reason")).toBeNull();
   });
 
@@ -1284,6 +1320,8 @@ describe("the Issues page", () => {
     for (const forge of ["gitlab", "gitea", "azure_devops"] as const) {
       mock.request.mockClear();
       cleanup();
+      // Each is a computer of its own: the rows of the one before would be drawn first.
+      resetIssuesMemory();
       const base =
         forge === "gitlab"
           ? "https://gitlab.com"
@@ -1666,6 +1704,84 @@ describe("issue paging", () => {
     mock.state.failPage2 = false;
     fireEvent.click(screen.getByRole("button", { name: "Load more" }));
     expect(await screen.findByText("Stale page row")).toBeTruthy();
+  });
+
+  describe("behind an issue that is changed", () => {
+    /** Three pages of one row each, and what was read of them. */
+    function threePages() {
+      resetTracker({ hasMore: { widget: true } });
+      mock.request.mockImplementation(async (request: ClientRequest) => {
+        const answer = await mock.defaultRequest(request);
+        if (request.type !== "forge_list_issues" || answer.type !== "forge_issues") return answer;
+        const summary = mock.issue(request.repo, `Row ${request.page}`).summary;
+        return request.page === 1
+          ? { ...answer, has_more: true }
+          : {
+              ...answer,
+              issues: [{ ...summary, number: 100 + request.page }],
+              has_more: request.page < 4,
+            };
+      });
+    }
+    const pagesRead = () =>
+      requestsOfType("forge_list_issues").map((value) =>
+        value.type === "forge_list_issues" ? value.page : null,
+      );
+    const more = () => fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    /** Saves another title, which reads the list again. */
+    function rename(title: string) {
+      const field = screen.getByLabelText("Issue title");
+      fireEvent.change(field, { target: { value: title } });
+      fireEvent.blur(field);
+    }
+    async function openWithPages() {
+      threePages();
+      await openIssue();
+      more();
+      await screen.findByText("Row 2");
+      more();
+      await screen.findByText("Row 3");
+      expect(pagesRead()).toEqual([1, 2, 3]);
+    }
+
+    it("reads as many pages again, with the rows on screen until then", async () => {
+      await openWithPages();
+      let release = () => {};
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      mock.state.page1Gate = { repo: "widget", promise };
+      rename("Another title");
+      await waitFor(() => expect(pagesRead()).toEqual([1, 2, 3, 1]));
+      expect(screen.getByText("Row 3")).toBeTruthy();
+      release();
+      await waitFor(() => expect(pagesRead()).toEqual([1, 2, 3, 1, 2, 3]));
+      await act(async () => undefined);
+      expect(screen.getAllByText("Row 3")).toHaveLength(1);
+    });
+
+    it("keeps a page that was on its way when the list was read again", async () => {
+      await openWithPages();
+      let release = () => {};
+      mock.state.page2Gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      more();
+      await waitFor(() => expect(pagesRead()).toEqual([1, 2, 3, 4]));
+      rename("Another title");
+      await waitFor(() => expect(pagesRead()).toEqual([1, 2, 3, 4, 1, 2]));
+      release();
+      await waitFor(() => expect(pagesRead()).toEqual([1, 2, 3, 4, 1, 2, 3, 4]));
+      expect(await screen.findAllByText("Row 4")).toHaveLength(1);
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Load more" })).toBeNull());
+    });
+
+    it("reads no tracker again for a link", async () => {
+      await openWithPages();
+      fireEvent.click(screen.getByRole("button", { name: /Link to this thread/ }));
+      expect(await screen.findByRole("button", { name: /Unlink/ })).toBeTruthy();
+      expect(pagesRead()).toEqual([1, 2, 3]);
+    });
   });
 
   it("drops a page that arrives after its project is hidden", async () => {
@@ -2570,6 +2686,31 @@ describe("filing an issue", () => {
     await waitFor(() => expect(requestsOfType("linear_create_issue")).toHaveLength(1));
   });
 
+  it("files with the computer that checked the team, whichever is in front by then", async () => {
+    resetTracker({ ...ENG_TEAM, repos: {} });
+    const dialog = await openLinear();
+    await waitFor(() => expect(create(dialog).disabled).toBe(false));
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "linear_project_teams") await answered;
+      return mock.defaultRequest(request);
+    });
+    fireEvent.click(create(dialog));
+    const other = vi.fn(mock.defaultRequest);
+    act(() => {
+      mock.inUse.client = { ...mock.client, request: other };
+      for (const listener of [...mock.changed]) listener();
+    });
+    await act(async () => answer());
+    await waitFor(() => expect(requestsOfType("linear_create_issue")).toHaveLength(1));
+    expect(other.mock.calls.some(([request]) => request.type === "linear_create_issue")).toBe(
+      false,
+    );
+  });
+
   it("asks again when the team changed while the dialog was open", async () => {
     resetTracker({ ...ENG_TEAM, repos: {} });
     const dialog = await openLinear();
@@ -2700,6 +2841,32 @@ describe("Jira on the issues page", () => {
   });
 });
 
+describe("a change that is no longer about what is on screen", () => {
+  it("is not sent once another computer is in front", async () => {
+    mock.state.linked = false;
+    await openIssue();
+    const other = vi.fn(mock.defaultRequest);
+    // The page has not drawn that yet: its buttons are still on.
+    mock.inUse.client = { ...mock.client, request: other };
+    vi.mocked(pushToast).mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Close issue" }));
+    fireEvent.click(screen.getByRole("button", { name: /Link/ }));
+    fireEvent.change(screen.getByLabelText("New comment"), { target: { value: "Here" } });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    fireEvent.change(screen.getByLabelText("Issue title"), { target: { value: "Another" } });
+    fireEvent.blur(screen.getByLabelText("Issue title"));
+    await waitFor(() => expect(pushToast).toHaveBeenCalledTimes(4));
+    for (const request of [mock.request, other]) {
+      const types = request.mock.calls.map(([body]) => (body as ClientRequest).type);
+      for (const write of ["forge_update_issue", "link_issue", "forge_comment_issue"]) {
+        expect(types).not.toContain(write);
+      }
+    }
+    // The words are still there.
+    expect(screen.getByLabelText<HTMLTextAreaElement>("New comment").value).toBe("Here");
+  });
+});
+
 describe("a second visit", () => {
   /** Holds one request type until it is let go. */
   function hold(type: ClientRequest["type"]) {
@@ -2717,14 +2884,14 @@ describe("a second visit", () => {
   it("draws the last rows, filter and search at once, and says they are read again", async () => {
     render(<IssuesPage />);
     await screen.findByText("#12");
-    fireEvent.click(screen.getByRole("radio", { name: "All" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Closed" }));
     await screen.findByText("#12");
     cleanup();
 
     const go = hold("forge_list_issues");
     render(<IssuesPage />);
     expect(screen.getByText("#12")).toBeTruthy();
-    expect(screen.getByRole("radio", { name: "All" }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("radio", { name: "Closed" }).getAttribute("aria-checked")).toBe("true");
     await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Refreshing…"));
     await waitFor(() => expect(requestsOfType("forge_list_issues").length).toBeGreaterThan(2));
     await go();

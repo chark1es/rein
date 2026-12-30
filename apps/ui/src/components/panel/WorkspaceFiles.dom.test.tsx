@@ -55,8 +55,9 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
       const held = daemon.hold;
       daemon.hold = null;
       daemon.listed.push(folder);
-      await held;
+      // As it was when asked for: a slow answer is an old one.
       const inside = daemon.folders[folder];
+      await held;
       if (inside === null) throw new ReinRequestError(protoError("not_found", "no such folder"));
       return {
         type: "fs_listing",
@@ -289,13 +290,13 @@ describe("the Files tree beside a working agent (ADR-294)", () => {
     daemon.listed.length = 0;
     fireEvent.click(screen.getByText("services"));
     await waitFor(() => expect(daemon.listed).toEqual(["services"]));
+    daemon.folders = { services: ["old.ts", "new.ts"] };
     await changed("services/new.ts");
     await wait();
     // Not beside the first: the older answer could land last.
     expect(daemon.listed).toEqual(["services"]);
     await act(async () => answer());
     await screen.findByTitle("services/old.ts");
-    daemon.folders = { services: ["old.ts", "new.ts"] };
     await screen.findByTitle("services/new.ts");
     await wait();
     expect(daemon.listed).toEqual(["services", "services"]);

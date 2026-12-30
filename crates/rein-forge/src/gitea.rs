@@ -1063,6 +1063,7 @@ pub(crate) fn map_pr_summary(repo: &ForgeRepoRef, value: &Value) -> Option<Forge
         updated_at,
     );
     Some(ForgePrSummary {
+        reviews_incomplete: None,
         repo: repo.clone(),
         number,
         title: text(value, "title"),

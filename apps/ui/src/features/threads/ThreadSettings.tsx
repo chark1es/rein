@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
-import { LoadingState, SkeletonFields, SwitchSkeleton } from "@/components/ui/skeleton";
+import { HeldGroup, SwitchSkeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { DefaultModelSettings } from "@/features/models/DefaultModelSettings";
 import {
@@ -10,15 +10,6 @@ import {
   useScopedSettings,
 } from "@/features/settingsScope/resource";
 import { MixedLabel, OutdatedNote, ScopedSwitch } from "@/features/settingsScope/ScopedControls";
-import {
-  AUTO_SETTLE_DEFAULT_DAYS,
-  AUTO_SETTLE_MAX_DAYS,
-  AUTO_SETTLE_MIN_DAYS,
-  lifecycleResource,
-  SUBAGENT_LIMIT_DEFAULT,
-  SUBAGENT_LIMIT_MAX,
-  wholeWithin,
-} from "@/features/threads/lifecycleSettings";
 import {
   setConfirmUnpin,
   setDefaultPermissionMode,
@@ -34,6 +25,15 @@ import { isImeKey } from "@/lib/softwareKeyboard";
 import { clientFor, getState, patchMachine, useApp } from "@/lib/store/appStore";
 import { MODE_CHOICES } from "@/lib/threadControls";
 import { setThreadGroupsOn } from "./groups";
+import {
+  AUTO_SETTLE_DEFAULT_DAYS,
+  AUTO_SETTLE_MAX_DAYS,
+  AUTO_SETTLE_MIN_DAYS,
+  lifecycleResource,
+  SUBAGENT_LIMIT_DEFAULT,
+  SUBAGENT_LIMIT_MAX,
+  wholeWithin,
+} from "./lifecycleSettings";
 
 /**
  * Settings → Threads → New threads covers the model and permission mode a new thread starts
@@ -226,40 +226,37 @@ export function AutoSettleSettings() {
       </div>
     );
   }
-  if (!settings) {
+  if (!settings && error && !loading) {
     return (
       <div className="q-group">
         <h2>{t("threads.autoSettle.title")}</h2>
-        {error && !loading ? (
-          <div className="q-empty">
-            <p className="m-0">{errorWords(error).message}</p>
-            <button
-              type="button"
-              className="q-btn secondary"
-              style={{ marginTop: 12 }}
-              onClick={scoped.reload}
-            >
-              {t("common:tryAgain")}
-            </button>
-          </div>
-        ) : (
-          <LoadingState label={t("common:loading")}>
-            <SkeletonFields rows={3} control="switch" />
-          </LoadingState>
-        )}
+        <div className="q-empty">
+          <p className="m-0">{errorWords(error).message}</p>
+          <button
+            type="button"
+            className="q-btn secondary"
+            style={{ marginTop: 12 }}
+            onClick={scoped.reload}
+          >
+            {t("common:tryAgain")}
+          </button>
+        </div>
       </div>
     );
   }
-  const days = inactive.value?.auto_settle_after_days ?? null;
+  // Its own rows with a new computer's rules until the read answers.
+  const held = settings === null;
+  const days = held ? AUTO_SETTLE_DEFAULT_DAYS : (inactive.value?.auto_settle_after_days ?? null);
   const inactiveMixed = inactive.mixed((value) => value.auto_settle_after_days === null);
   const inactiveDisabled = inactive.saving || !inactive.canEdit;
   // Keeping threads with a pull request matters wherever inactive ones settle,
   // also on a computer whose day count is locked.
   const settlesInactive =
+    held ||
     settings.auto_settle_after_days !== null ||
     mixed((value) => value.auto_settle_after_days === null);
   return (
-    <div className="q-group">
+    <HeldGroup waiting={held} label={t("common:loading")}>
       <h2>{t("threads.autoSettle.title")}</h2>
       <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
       <div className="q-field">
@@ -267,7 +264,7 @@ export function AutoSettleSettings() {
           <div className="t">{t("threads.autoSettle.inactive")}</div>
           <div className="s">{t("threads.autoSettle.inactiveHint")}</div>
         </div>
-        {inactive.value ? (
+        {inactive.value || held ? (
           <div className="ctl">
             <ScopedSwitch
               checked={days !== null}
@@ -311,10 +308,10 @@ export function AutoSettleSettings() {
               <div className="t">{t("threads.autoSettle.keepPullRequests")}</div>
               <div className="s">{t("threads.autoSettle.keepPullRequestsHint")}</div>
             </div>
-            {keep.value ? (
+            {keep.value || held ? (
               <div className="ctl">
                 <ScopedSwitch
-                  checked={keep.value.keep_pull_requests}
+                  checked={keep.value?.keep_pull_requests === true}
                   mixed={keep.mixed((value) => value.keep_pull_requests)}
                   label={t("threads.autoSettle.keepPullRequests")}
                   disabled={keep.saving || !keep.canEdit}
@@ -354,7 +351,7 @@ export function AutoSettleSettings() {
         <OutdatedNote computers={merge.skipped} readOnly={merge.readOnly} />
       ) : null}
       <p className="q-field-note">{t("threads.autoSettle.note")}</p>
-    </div>
+    </HeldGroup>
   );
 }
 

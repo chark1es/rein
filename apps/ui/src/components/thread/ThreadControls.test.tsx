@@ -8,14 +8,14 @@ import { ensureNamespaces } from "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
 import { ThreadControls } from "./ThreadControls";
 
-await ensureNamespaces(["composer", "dialogs", "settings"]);
+await ensureNamespaces(["composer", "dialogs", "settings", "thread"]);
 
 const mock = vi.hoisted(() => ({
   actions: {
     setThreadFast: vi.fn(async () => true),
     setThreadModel: vi.fn(async () => true),
     setThreadReasoningEffort: vi.fn(async () => true),
-    setThreadRuntimeMode: vi.fn(async () => true),
+    setThreadRuntimeMode: vi.fn(async (_threadId: string, _mode: string) => true),
     switchThreadHarness: vi.fn(
       async (): Promise<{ ok: true; dropped: { setting: string; value: string }[] }> => ({
         ok: true,
@@ -203,6 +203,106 @@ describe("ThreadControls", () => {
     ).toEqual(["Approval required", "Auto-accept edits", "Plan", "Full access"]);
     fireEvent.click(within(row).getByRole("menuitemradio", { name: "Plan" }));
     expect(mock.actions.setThreadRuntimeMode).toHaveBeenCalledWith("th_1", "plan");
+  });
+
+  describe("a permission mode on its way", () => {
+    /** Picks a mode, whose answer the test gives. */
+    function pick(name: string) {
+      let answer: (taken: boolean) => void = () => {};
+      mock.actions.setThreadRuntimeMode.mockReturnValueOnce(
+        new Promise<boolean>((resolve) => {
+          answer = resolve;
+        }),
+      );
+      press(permissionTrigger());
+      fireEvent.click(screen.getByRole("menuitemradio", { name }));
+      return (taken: boolean) => act(async () => answer(taken));
+    }
+    // Also while its menu is open, which hides the page from the roles.
+    const trigger = () => document.querySelector<HTMLElement>("[data-permission-trigger]");
+    const named = () => trigger()?.getAttribute("aria-label");
+    const pendingMark = () => trigger()?.getAttribute("data-pending") ?? null;
+    const announced = () =>
+      [...document.querySelectorAll('[aria-live="polite"]')].map((region) => region.textContent);
+
+    it("names the mode in force until the computer confirms the other", async () => {
+      const own = summary({ thread_id: "th_ask", runtime_mode: "full_access" });
+      const { rerender } = render(<ThreadControls summary={own} />);
+      const answer = pick("Plan");
+      // The stricter mode is not in force yet, and nothing says it is.
+      expect(named()).toBe("Permissions: Full access · Changing to Plan…");
+      expect(trigger()?.textContent).toBe("Full access");
+      expect(pendingMark()).toBe("plan");
+      // The busy mark stands in for the icon: one mark, never one more.
+      expect(trigger()?.querySelectorAll("svg")).toHaveLength(1);
+      expect(trigger()?.querySelector("svg.q-spin.s14")).not.toBeNull();
+      // The focus is back on the control: its name is read, and nothing says it again.
+      expect(announced().filter(Boolean)).toEqual([]);
+      press(permissionTrigger());
+      const checked = (name: string) =>
+        screen.getByRole("menuitemradio", { name }).getAttribute("aria-checked");
+      expect([checked("Full access"), checked("Plan")]).toEqual(["true", "false"]);
+      expect(document.querySelector("[data-asked-mode]")?.textContent).toBe("Plan");
+      const described = screen
+        .getByRole("menuitemradio", { name: "Plan" })
+        .getAttribute("aria-describedby");
+      expect(described?.split(" ").map((id) => document.getElementById(id)?.textContent)).toContain(
+        "Changing to Plan…",
+      );
+
+      // Taken, but the thread itself does not say so yet.
+      await answer(true);
+      expect(named()).toBe("Permissions: Full access · Changing to Plan…");
+      rerender(<ThreadControls summary={{ ...own, runtime_mode: "plan" }} />);
+      expect(named()).toBe("Permissions: Plan");
+      expect(pendingMark()).toBeNull();
+      // It is over: another device's change is no reason to show it again.
+      rerender(<ThreadControls summary={own} />);
+      expect(named()).toBe("Permissions: Full access");
+    });
+
+    it("is read out where the phone's one row has no control to name it", () => {
+      mock.actions.setThreadRuntimeMode.mockReturnValueOnce(new Promise<boolean>(() => {}));
+      render(<ThreadControls summary={summary({ thread_id: "th_row" })} permission="hidden" />);
+      expect(announced()).toEqual([""]);
+      act(() => {
+        window.dispatchEvent(new CustomEvent("rein:permissions"));
+      });
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "Plan" }));
+      expect(trigger()?.getAttribute("aria-hidden")).toBe("true");
+      expect(announced()).toEqual(["Changing to Plan…"]);
+    });
+
+    it("goes when the computer refuses it, and when the thread said it first", async () => {
+      const own = summary({ thread_id: "th_refused" });
+      const { rerender } = render(<ThreadControls summary={own} />);
+      const refuse = pick("Full access");
+      expect(pendingMark()).not.toBeNull();
+      await refuse(false);
+      expect(named()).toBe("Permissions: Approval required");
+
+      const take = pick("Plan");
+      rerender(<ThreadControls summary={{ ...own, runtime_mode: "plan" }} />);
+      expect(named()).toBe("Permissions: Plan");
+      await take(true);
+      rerender(<ThreadControls summary={own} />);
+      expect(named()).toBe("Permissions: Approval required");
+    });
+
+    it("asks for the mode in force again when a person changes their mind", async () => {
+      render(<ThreadControls summary={summary({ thread_id: "th_back" })} />);
+      const first = pick("Full access");
+      const second = pick("Approval required");
+      expect(mock.actions.setThreadRuntimeMode.mock.calls).toEqual([
+        ["th_back", "full_access"],
+        ["th_back", "approval_required"],
+      ]);
+      expect(pendingMark()).toBeNull();
+      // The older answer says nothing about the newer choice.
+      await first(true);
+      expect(pendingMark()).toBeNull();
+      await second(true);
+    });
   });
 
   it("opens the permission menu from the shortcut event", () => {

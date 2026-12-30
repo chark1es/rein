@@ -5,6 +5,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import type { ProjectActionRun, ProjectConfigView, ThreadSummary } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { ReinRequestError } from "@/lib/client/errors";
+import { ensureNamespaces } from "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
 
 const requests: Array<{ type: string } & Record<string, unknown>> = [];
@@ -140,6 +141,8 @@ import { ProjectActionsMenu } from "./ProjectActionsMenu";
 import { ProjectConfigSettings } from "./ProjectConfigSettings";
 import { ProjectConfigReviewDialog } from "./ReviewDialog";
 import { getProjectConfigState, openReview, resetProjectConfigForTests } from "./store";
+
+await ensureNamespaces(["thread"]);
 
 const summary = {
   thread_id: "thread_1",

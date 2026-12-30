@@ -505,9 +505,9 @@ export function useApprovalPlaceText(
   const host =
     (own ? null : place?.computer) ??
     (hostId ? (hosts[hostId]?.name ?? hostId) : null) ??
-    i18n.t("thread:approval.theHost");
+    i18n.t("threadShell:approval.theHost");
   return {
-    harness: harnessKind ? harnessLabel(harnessKind) : i18n.t("thread:approval.agent"),
+    harness: harnessKind ? harnessLabel(harnessKind) : i18n.t("threadShell:approval.agent"),
     host,
     workspace: own ? (thread?.workspace_path ?? null) : (place?.workspace ?? null),
   };
@@ -531,12 +531,12 @@ export function useApprovalAskerLine(
   if (asker === undefined) return undefined;
   if (computer) {
     return asker
-      ? i18n.t("thread:approval.fromSubagentOn", { name: asker, computer })
-      : i18n.t("thread:approval.fromSubagentUnnamedOn", { computer });
+      ? i18n.t("threadShell:approval.fromSubagentOn", { name: asker, computer })
+      : i18n.t("threadShell:approval.fromSubagentUnnamedOn", { computer });
   }
   return asker
-    ? i18n.t("thread:approval.fromSubagent", { name: asker })
-    : i18n.t("thread:approval.fromSubagentUnnamed");
+    ? i18n.t("threadShell:approval.fromSubagent", { name: asker })
+    : i18n.t("threadShell:approval.fromSubagentUnnamed");
 }
 
 /**

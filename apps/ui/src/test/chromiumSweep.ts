@@ -95,14 +95,27 @@ export async function startSweepApp({ scrollbars = false } = {}): Promise<SweepA
   };
 }
 
-/** Waits until the app has rendered and stopped adding elements matching `selector`. */
+/** The longest `settle` waits, on a busy machine: for the first match, then for quiet. */
+const SETTLE_MS = 15_000;
+
+/**
+ * Waits until the app has rendered at least one element matching `selector` and
+ * stopped adding or removing any. Fails, naming the selector, when none came or
+ * their number never held: what is measured on such a page says nothing. A check
+ * that expects nothing there has no use for this; wait for what the page does show.
+ */
 export async function settle(page: Page, selector: string): Promise<void> {
   await page.waitForSelector(".q-app", { timeout: 30_000 });
-  let last = -1;
-  for (let stable = 0, tries = 0; stable < 2 && tries < 40; tries++) {
+  const until = Date.now() + SETTLE_MS;
+  let last = 0;
+  for (let stable = 0; stable < 2; ) {
+    if (Date.now() > until) {
+      const what = last > 0 ? `still changes (${last} now)` : "is not there";
+      throw new Error(`the page at ${page.url()} never settled: ${selector} ${what}`);
+    }
     await page.waitForTimeout(120);
     const count = await page.evaluate((s) => document.querySelectorAll(s).length, selector);
-    stable = count === last ? stable + 1 : 0;
+    stable = count > 0 && count === last ? stable + 1 : 0;
     last = count;
   }
 }

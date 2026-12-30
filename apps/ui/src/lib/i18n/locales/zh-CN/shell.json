@@ -89,62 +89,11 @@
     "later": "稍后处理",
     "approvalArrived": "共享工具审批：{{machine}} 想运行 {{tool}}",
     "approvalsAway_other": "{{count, number}} 个工具审批待处理",
-    "saveFailed": "无法保存 {{name}}。",
-    "nothingChanged": "这台机器上没有任何更改。",
-    "removeFailed": "无法移除 {{name}}。",
-    "stillConfigured": "该服务器仍处于配置状态。",
-    "turnOnFailed": "无法开启 {{name}}。",
-    "turnOffFailed": "无法关闭 {{name}}。",
-    "switchBack": "开关已恢复原状；守护进程仍保留旧设置。",
-    "importFailed": "无法应用导入。",
-    "resolveFailed": "无法解决 {{name}} 的冲突。",
-    "conflictOpen": "冲突仍未解决。",
-    "shareFailed": "无法共享 {{name}}。",
-    "stillLocal": "该服务器仍仅限本地使用。",
-    "unshareFailed": "无法取消共享 {{name}}。",
-    "stillReachable": "那台机器仍可访问该服务器。",
-    "toolsFailed": "无法列出 {{name}} 的工具。",
-    "stillStarting": "服务器可能仍在启动。",
-    "callFailed": "无法调用 {{tool}}。",
-    "checkServer": "请检查服务器状态和参数。",
     "approvalsFailed": "无法读取共享工具的审批。",
     "answerFailed": "无法答复该审批。",
-    "callBlocked": "该调用仍被阻止。",
-    "syncResolveFailed": "无法解决冲突",
-    "syncConfirmFailed": "无法确认这台电脑"
+    "callBlocked": "该调用仍被阻止。"
   },
   "skills": {
-    "addFailed": "无法添加该技能。",
-    "checkSkillFile": "请确认 SKILL.md 存在且路径可读。",
-    "updateFailed": "无法更新该技能。",
-    "unchanged": "当前版本未改变。",
-    "removeFailed": "无法移除该技能。",
-    "stillRegistered": "它仍在注册表中。",
-    "enableFailed": "无法为 {{harness}} 启用 {{skill}}。",
-    "disableFailed": "无法为 {{harness}} 停用 {{skill}}。",
-    "enableFailedUnnamed": "无法为 {{harness}} 启用该技能。",
-    "disableFailedUnnamed": "无法为 {{harness}} 停用该技能。",
-    "switchBack": "开关已恢复原状。",
-    "scanFailed": "无法扫描 harness 的技能目录。",
-    "checkDirectories": "请确认 harness 目录可读。",
-    "importFailed": "无法导入这些技能。",
-    "rescan": "请重新扫描后重试。",
-    "resolveFailed": "无法解决 {{name}} 的冲突。",
-    "stillOpen": "冲突仍未解决。",
-    "compareFailed": "无法比较这些版本。",
-    "pickVersions": "请选择注册表中仍有的两个版本。",
-    "restoreKept_other": "{{count, number}} 个技能仍在一旁",
-    "restoreKeptBody": "原位置已有同名文件夹。请在“已移到一旁”中恢复或删除它们。",
-    "manageFailed": "无法开启技能管理。",
-    "unmanageFailed": "无法关闭技能管理。",
-    "disabledFailed": {
-      "restore": "无法恢复 {{name}}。",
-      "import": "无法导入 {{name}}。",
-      "delete": "无法删除 {{name}}。"
-    },
-    "turnOnFailed": "无法开启 {{name}}。",
-    "turnOffFailed": "无法关闭 {{name}}。",
-    "duplicateFailed": "无法处理重复的 {{name}}。",
     "folderKept": "{{name}} 在“已移到一旁”中",
     "folderKeptBody": "{{path}} 现在有另一个文件夹，所以 rein 移到一旁的那个无法放回。等那里空出来后再恢复，或者删除它。"
   },
@@ -553,6 +502,7 @@
       "unsupportedVersionUnnamed": "你的电脑运行的 rein 版本此应用无法使用"
     },
     "offlineSince": "自 {{time}} 起",
+    "threadsHidden": "其对话已在此隐藏",
     "savedThreads": "正在显示已保存的对话",
     "savedThreadsAt": "正在显示 {{time}} 的对话",
     "savedFrom": "正在显示 {{time}} 保存的对话",
@@ -609,6 +559,7 @@
       "hostDisabled1": "在 设置 → 主机与设备 中重新启用 {{name}}。",
       "signedOut1": "在此设备上重新登录 rein-connect。你的对话不受影响。",
       "authExpired1": "在 设置 → 主机与设备 中将此设备与 {{name}} 重新配对。",
+      "authExpired2": "在此之前，此设备保存的 {{name}} 的内容会保持隐藏。rein 会自动再次询问 {{name}}，一旦此设备被接受就会全部显示。7 天后，已保存的对话和图片会被删除；你写的内容会保留。",
       "approvalPending1": "在 {{name}} 上显示验证码核对的地方批准此设备。",
       "unsupportedVersion1": "更新 {{name}} 和此设备上的 rein，使两者版本一致。"
     },
@@ -743,6 +694,10 @@
       "description": "{{message}} 你的草稿仍在输入框中。",
       "kept": "{{message}} 它会留在对话中并标记为“未发送”，你可以重试。"
     },
+    "memoryOnly": {
+      "title": "此设备无法保存未发送的回复。",
+      "description": "只有在 rein 保持打开时，它们才会等待连接恢复。"
+    },
     "notSent": {
       "title": "有一条回复未发送。",
       "description": "{{host}} 两分钟内都无法连接。这条回复会留在对话中并标记为“未发送”，你可以重试。",
@@ -871,5 +826,21 @@
     "choose": "选择项目",
     "leftOut_other": "有 {{count, number}} 项分享内容未添加",
     "leftOutBody": "rein 一次最多接收 {{max}} 个图片、文本文件、PDF 或压缩包，每个不超过 {{size}}。"
+  },
+  "hiddenComputer": {
+    "hidden": "在它接受之前，其对话会保持隐藏。",
+    "deleted": "其已保存的对话在 7 天后被删除。",
+    "left": "{{name}} 已不在你的账户中",
+    "leftKept": "你为它写下但未发送的内容最多会在这里保留 30 天。",
+    "leftBody": "{{name}} 从未收到这些内容。请复制你仍需要的部分。它们最多会在这里保留 30 天，直到你丢弃它们，或 {{name}} 回到你的账户。",
+    "unsent_other": "{{count, number}} 条未发送",
+    "title": "未发送到 {{name}}",
+    "body": "{{name}} 从未收到这些内容。请复制你仍需要的部分。它们会留在这里，直到你丢弃它们，或 {{name}} 再次接受此设备。",
+    "empty": "这里已经没有内容了。",
+    "reply": "回复",
+    "draft": "草稿",
+    "edit": "未保存的编辑",
+    "comment": "审阅评论",
+    "discard": "丢弃"
   }
 }

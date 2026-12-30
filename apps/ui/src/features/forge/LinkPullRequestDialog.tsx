@@ -1,3 +1,6 @@
+import "@/styles/pages.css";
+import "@/styles/viewParts.css";
+
 import { GitPullRequestIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -13,6 +16,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { Tip } from "@/components/ui/tooltip";
 import type { ForgePrSummary, ForgeRemote, ThreadSummary } from "@/gen";
 import { useFormDraft } from "@/hooks/use-form-draft";
 import { isImeKey } from "@/lib/softwareKeyboard";
@@ -197,18 +201,19 @@ function LinkForm({
             <ul className="q-pr-picks" aria-label={t("linkDialog.openList")}>
               {candidates.map((pr) => (
                 <li key={pr.number}>
-                  <button
-                    type="button"
-                    className="q-pr-pick"
-                    disabled={busy}
-                    onClick={() => void link(pr.repo, pr.number)}
-                    title={prWebUrl(pr.repo, pr.number)}
-                  >
-                    <GitPullRequestIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                    <span className="q-num">#{pr.number}</span>
-                    <span className="q-pr-pick-title">{pr.title}</span>
-                    <span className="q-faint">{stateLabel(pr.state).label}</span>
-                  </button>
+                  <Tip lazy label={prWebUrl(pr.repo, pr.number)}>
+                    <button
+                      type="button"
+                      className="q-pr-pick"
+                      disabled={busy}
+                      onClick={() => void link(pr.repo, pr.number)}
+                    >
+                      <GitPullRequestIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                      <span className="q-num">#{pr.number}</span>
+                      <span className="q-pr-pick-title">{pr.title}</span>
+                      <span className="q-faint">{stateLabel(pr.state).label}</span>
+                    </button>
+                  </Tip>
                 </li>
               ))}
             </ul>

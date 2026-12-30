@@ -13,6 +13,7 @@ import type {
 } from "@/gen";
 import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
+import { formDrafts } from "@/lib/sideDrafts";
 
 const mock = vi.hoisted(() => ({
   request: vi.fn<(request: ClientRequest) => Promise<ResponseBody>>(),
@@ -28,10 +29,18 @@ vi.mock("../route/usePrRoute", async () => {
 });
 
 import { forgetAccountDrafts } from "../commentDrafts";
-import { parsePatch } from "../store";
+import { ForgeApi, parsePatch } from "../store";
 import { DiffLines } from "./DiffLines";
-import { reloadReviews, useDraftReview } from "./draftReview";
-import { isOnRow, keptLines, prScope, useKeptLines } from "./keptText";
+import { REVIEWS_KEY, reloadReviews, useDraftReview } from "./draftReview";
+import {
+  aboutLine,
+  editDraft,
+  isOnRow,
+  keptLines,
+  lineDraft,
+  prScope,
+  useKeptLines,
+} from "./keptText";
 import { LINE_PAGE } from "./linePages";
 import { ResolveThread } from "./ResolveThread";
 import { ReviewButton } from "./ReviewForm";
@@ -141,13 +150,27 @@ function serve({
 }
 
 const onWritten = vi.fn();
+const api = new ForgeApi((request) => mock.request(request));
 
-function Page({ head = HEAD, text = "Mine" }: { head?: string; text?: string }) {
+function Page({
+  head = HEAD,
+  text = "Mine",
+  may = true,
+  shows = may,
+}: {
+  head?: string;
+  text?: string;
+  /** What the page's rule says when something is sent, and when it is drawn. */
+  may?: boolean;
+  shows?: boolean;
+}) {
   const discussion = usePrDiscussion({
     repo,
     number: 7,
     accountId: "acct_1",
     signal: "",
+    can: () => shows,
+    press: () => (may ? { api } : null),
     onWritten,
   });
   const draft = useDraftReview("acme#7", "acct_1");
@@ -191,6 +214,19 @@ const press = async (name: string | RegExp) =>
   fireEvent.click(await screen.findByRole("button", { name }));
 const type = (name: string, value: string) =>
   fireEvent.change(screen.getByRole("textbox", { name }), { target: { value } });
+
+/** Storage that takes everything but the reviews, until it is restored. */
+const refuseReviews = () => {
+  const setItem = Storage.prototype.setItem;
+  return vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+    this: Storage,
+    key,
+    value,
+  ) {
+    if (key === REVIEWS_KEY) throw new DOMException("full", "QuotaExceededError");
+    setItem.call(this, key, value);
+  });
+};
 
 afterEach(() => {
   cleanup();
@@ -271,6 +307,43 @@ describe("reactions and threads", () => {
   });
 });
 
+describe("while the page may not send a change", () => {
+  it("draws every control of the discussion as off", async () => {
+    serve();
+    render(<Page may={false} />);
+    await screen.findByRole("button", { name: "Edit title" });
+    const off = (name: string) =>
+      expect(screen.getByRole<HTMLButtonElement>("button", { name }).disabled, name).toBe(true);
+    off("Resolve");
+    off("Heart: 2");
+    off("Add a reaction");
+    await press("Edit comment");
+    type("Comment", "Better");
+    off("Save");
+    await press("Change labels");
+    fireEvent.click(await screen.findByRole("checkbox", { name: "docs" }));
+    for (const save of screen.getAllByRole<HTMLButtonElement>("button", { name: "Save" })) {
+      expect(save.disabled).toBe(true);
+    }
+  });
+
+  it("sends nothing though a control was still on, and keeps the words", async () => {
+    serve();
+    render(<Page may={false} shows />);
+    await press("Heart: 2");
+    await waitFor(() => expect(mock.toast).toHaveBeenCalled());
+    await press("Resolve");
+    await press("Edit comment");
+    type("Comment", "Better");
+    await press("Save");
+    expect(await screen.findByText(/nothing was sent/)).toBeTruthy();
+    expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Comment" }).value).toBe(
+      "Better",
+    );
+    expect(sent()).toEqual([]);
+  });
+});
+
 describe("pickers", () => {
   it("sends one change with what was added and removed", async () => {
     serve();
@@ -320,13 +393,14 @@ describe("a review", () => {
     fireEvent.click(dialog.getByRole("radio", { name: "Request changes" }));
     const submit = dialog.getByRole<HTMLButtonElement>("button", { name: "Submit review" });
     expect(submit.disabled).toBe(true);
-    type("Summary", "Rename it");
+    type("Summary", "\n    const a = 1;\n    use(a);\n");
     fireEvent.click(submit);
     await waitFor(() => expect(onWritten).toHaveBeenCalledWith("submit_review"));
     expect(sent()[0]?.write).toEqual({
       type: "submit_review",
       verdict: "request_changes",
-      body: "Rename it",
+      // Indented lines are code: the first one keeps its spaces.
+      body: "    const a = 1;\n    use(a);",
       comments: [{ path: "a.ts", previous_path: null, old_line: null, new_line: 2, body: "Why?" }],
       expected_head: HEAD,
     });
@@ -422,6 +496,60 @@ describe("the keyboard's place", () => {
     expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Title" }));
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Title" }), { key: "Escape" });
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit title" }));
+  });
+
+  it("keeps the editor open and says why when this device cannot store the comment", async () => {
+    serve();
+    render(<Page />);
+    const body = () =>
+      screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Comment on line 2" }).value;
+    const stored = () => window.localStorage.getItem(REVIEWS_KEY);
+    await press("Comment on line 2");
+    type("Comment on line 2", "Why?");
+    const refuse = refuseReviews();
+    await press("Add to review");
+    expect(screen.getByRole("alert").textContent).toMatch(/storage is full or blocked/);
+    expect(body()).toBe("Why?");
+    // It is not drawn as a comment of the review either.
+    expect(screen.queryByText("Draft, not submitted yet")).toBeNull();
+    // Kept for now is an own choice, and the browser asks before it is lost.
+    await press("Keep until reload");
+    expect(screen.queryByRole("textbox", { name: "Comment on line 2" })).toBeNull();
+    expect(screen.getAllByText("Draft, not submitted yet")).toHaveLength(1);
+    expect(stored()).toBeNull();
+    const leave = () => {
+      const event = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect(leave()).toBe(true);
+    refuse.mockRestore();
+    // Asked again, it could be stored: nothing is left to ask about.
+    expect(leave()).toBe(false);
+    expect(stored()).toContain("Why?");
+  });
+
+  it("adds a refused comment once when it is tried again, and leaves a refused change out", async () => {
+    serve();
+    render(<Page />);
+    await press("Comment on line 2");
+    type("Comment on line 2", "Why?");
+    const first = refuseReviews();
+    await press("Add to review");
+    first.mockRestore();
+    await press("Add to review");
+    expect(screen.getAllByText("Draft, not submitted yet")).toHaveLength(1);
+
+    const drafted = screen.getByText("Draft, not submitted yet").parentElement as HTMLElement;
+    fireEvent.click(within(drafted).getByRole("button", { name: "Edit" }));
+    type("Comment", "Because");
+    const second = refuseReviews();
+    await press("Save");
+    expect(screen.getByRole("alert")).toBeTruthy();
+    await press("Cancel");
+    second.mockRestore();
+    expect(screen.getByText("Why?")).toBeTruthy();
+    expect(screen.queryByText("Because")).toBeNull();
   });
 
   it("goes back to the line when its comment is written", async () => {
@@ -527,5 +655,77 @@ describe("words that are not finished", () => {
     expect(keptLines(prScope("acct_1", repo, 7))).toHaveLength(1);
     forgetAccountDrafts("acct_1");
     expect(keptLines(prScope("acct_1", repo, 7))).toEqual([]);
+  });
+
+  it("are left alone by a late answer about older ones", async () => {
+    let refuse: () => void = () => undefined;
+    serve({
+      write: () =>
+        new Promise((_, reject) => {
+          refuse = () => reject(new ReinRequestError(protoError("conflict", "changed")));
+        }),
+    });
+    render(<Page />);
+    await press("Edit comment");
+    type("Comment", "First");
+    await press("Save");
+    // Typed in another window while the answer is on its way.
+    const at = editDraft(prScope("acct_1", repo, 7), "comment:5", "body");
+    act(() => formDrafts.write(at, { text: "Newer", before: "Mine" }));
+    await act(async () => refuse());
+    expect(await screen.findByText("Theirs")).toBeTruthy();
+    expect(formDrafts.read(at)).toEqual({ text: "Newer", before: "Mine" });
+  });
+
+  it("are not brought back by a late answer once the account is removed", async () => {
+    let refuse: () => void = () => undefined;
+    serve({
+      write: () =>
+        new Promise((_, reject) => {
+          refuse = () => reject(new ReinRequestError(protoError("conflict", "changed")));
+        }),
+    });
+    render(<Page />);
+    await press("Edit comment");
+    type("Comment", "First");
+    await press("Save");
+    act(() => forgetAccountDrafts("acct_1"));
+    await act(async () => refuse());
+    expect(formDrafts.list(["pr-edit", "acct_1"])).toEqual([]);
+  });
+
+  it("change a drafted comment only on the line and the commit they were typed on", () => {
+    const comment = {
+      id: "c1",
+      path: "a.ts",
+      previousPath: null,
+      oldLine: null,
+      newLine: 2,
+      line: "added",
+      head: HEAD,
+      body: "Why?",
+    };
+    const place = { path: "a.ts", head: HEAD, oldLine: null, newLine: 2 };
+    const parts = lineDraft(prScope("acct_1", repo, 7), place, "c1");
+    formDrafts.write(parts, { ...aboutLine(place, "added"), text: "Why so?" });
+    const [kept] = keptLines(prScope("acct_1", repo, 7));
+    const draw = (patch: string, head: string) => (
+      <DiffLines
+        file={{ ...file, patch }}
+        rows={parsePatch(patch)}
+        drafted={[comment]}
+        draft={{ add: vi.fn(), edit: vi.fn(), remove: vi.fn() }}
+        scope={prScope("acct_1", repo, 7)}
+        unfinished={kept ? [kept.line] : []}
+        head={head}
+        writable
+      />
+    );
+    const view = render(draw(file.patch ?? "", HEAD));
+    expect(box("Comment").value).toBe("Why so?");
+    // Other code under the same number: neither the comment nor its change is there.
+    view.rerender(draw("@@ -1 +1,2 @@\n keep\n+something else", NEWER));
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.queryByText("Why?")).toBeNull();
   });
 });

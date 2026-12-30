@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dialog";
 import { Radio, RadioGroup } from "@/components/ui/radio-group";
 import type { ForgeDraftReviewVerdict, ForgeFileDiff } from "@/gen";
+import { trimMessage } from "@/lib/messageText";
 import { pushToast } from "@/lib/store/appStore";
 import { ActButton, SwapLabel } from "../SwapLabel";
 import { forgeLabel, shortSha } from "../store";
@@ -45,7 +46,13 @@ export function ReviewButton(props: FormProps) {
     <>
       <ActButton className="q-btn secondary" disabled={held} onClick={() => setOpen(true)}>
         <MessageSquareDiffIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        {count === 0 ? t("discussion.review") : t("discussion.reviewCount", { count })}
+        <SwapLabel
+          labels={[
+            t("discussion.review"),
+            t("discussion.reviewCount", { count: Math.max(count, 1) }),
+          ]}
+          on={count > 0 ? 1 : 0}
+        />
       </ActButton>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent>
@@ -60,6 +67,7 @@ function ReviewForm({
   discussion,
   draft,
   head,
+  held = false,
   files,
   more,
   onOpenFile,
@@ -84,7 +92,7 @@ function ReviewForm({
   const unknown = places.filter((place) => place === "unknown").length;
   const missing = verdict ? missingFrom(verdict, review.summary, review.comments.length) : null;
   const pushed = head !== reviewed;
-  const complete = !pushed && verdict !== null && !missing && moved + unknown === 0;
+  const complete = !held && !pushed && verdict !== null && !missing && moved + unknown === 0;
   const ready = !busy && complete;
 
   const submit = async () => {
@@ -96,7 +104,7 @@ function ReviewForm({
       const { problem } = await discussion.write({
         type: "submit_review",
         verdict,
-        body: review.summary.trim(),
+        body: trimMessage(review.summary),
         comments: review.comments.map(asLineComment),
         expected_head: reviewed,
       });

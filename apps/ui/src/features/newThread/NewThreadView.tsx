@@ -1,3 +1,6 @@
+import "@/styles/conversation.css";
+import "@/styles/viewParts.css";
+
 import {
   ArchiveRestoreIcon,
   AtSignIcon,
@@ -24,13 +27,15 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { CompactPicker } from "@/components/thread/CompactPicker";
-import { composerMessage } from "@/components/thread/composerMessage";
+import { chipsToSend, composerMessage } from "@/components/thread/composerMessage";
 import { PermissionPicker } from "@/components/thread/PermissionPicker";
 import { useComposerBox, useComposerEditor } from "@/components/thread/useComposerEditor";
 import { FileDropOverlay, useFileDrop } from "@/components/thread/useFileDrop";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { SpotTip } from "@/components/ui/tips";
 import { Tip } from "@/components/ui/tooltip";
 import { AttachMenu, offersCamera } from "@/features/attachments/AttachMenu";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
@@ -130,7 +135,8 @@ import { DEFAULT_NEW_THREAD_WORKSPACE, drafts, normalizeWorkspace } from "@/lib/
 import { HARNESS_LABELS } from "@/lib/entities";
 import { projectName } from "@/lib/grouping";
 import { hostEnabled } from "@/lib/host-switch";
-import { shortcutText, titleWithShortcut } from "@/lib/keybindings";
+import { shortcutText } from "@/lib/keybindings";
+import { trimMessage } from "@/lib/messageText";
 import {
   detectedHarnesses,
   HARNESS_DEFAULT_MODEL,
@@ -362,7 +368,7 @@ type EnvMode = "local" | "worktree";
  * offers to start from the local branch instead.
  */
 export function NewThreadView() {
-  const { t } = useTranslation(["dialogs", "common", "composer", "thread", "sidebar"]);
+  const { t } = useTranslation(["dialogs", "common", "composer", "threadShell"]);
   const open = useApp((state) => state.ui.newThreadOpen);
   const onStartScreen = useApp((state) => state.ui.route.kind === "inbox");
   const hosts = useApp((state) => state.hosts);
@@ -1092,6 +1098,11 @@ export function NewThreadView() {
         chat ? null : workspacePath,
       );
     },
+    undo: {
+      key: JSON.stringify(["new", boundHost, workspace]),
+      host: boundHost,
+      computer: preset?.machine ?? getState().focus ?? LOCAL_MACHINE,
+    },
     menusEnabled: !offline && Boolean(boundHost),
     isPhone,
     listId: "new-thread-menu",
@@ -1350,6 +1361,8 @@ export function NewThreadView() {
     if (preparing.current) return;
     preparing.current = true;
     const moves = slotMoves(slotOf(draft));
+    const pressedReferences = readSlot(slotOf(draft)).draft.references;
+    const pressedMark = drafts.slots.mark(slotOf(draft));
     let sent: Awaited<ReturnType<typeof attachments.prepareSubmit>>;
     let worktreeRequest: WorktreeRequest | null = null;
     try {
@@ -1377,7 +1390,12 @@ export function NewThreadView() {
     // The slot's chips as they are now, not as the press rendered them: one
     // added during the check goes with this start (and leaves the draft with
     // it), one removed during it stays out. No chip looks sent without being sent.
-    const sentReferences = [...readSlot(slotOf(draft)).draft.references];
+    // Words typed since the press begin another task, and so does a chip added.
+    const sentReferences = chipsToSend(
+      pressedReferences,
+      readSlot(slotOf(draft)).draft.references,
+      drafts.slots.mark(slotOf(draft)) !== pressedMark,
+    );
     if (!typed.trim() && sent.attachments.length === 0 && sentReferences.length === 0) return;
     const origin = options.fromOrigin ?? fromOrigin;
     const input: PendingDraftStart["input"] = {
@@ -1406,7 +1424,7 @@ export function NewThreadView() {
               isNativeList(catalogs[catalogKey(harness, harness === "acp" ? agentId : null)]),
             ),
       // Chips go along as plain lines after the text (ADR-119).
-      prompt: composerMessage(typed.trim(), sentReferences).trim(),
+      prompt: trimMessage(composerMessage(trimMessage(typed), sentReferences)),
       attachments: sent.attachments,
       runtimeMode,
       reasoningEffort: effortPicked ? reasoningEffort : null,
@@ -1908,7 +1926,6 @@ export function NewThreadView() {
   // names the folder. On a phone it is T3 Code's one-tap toggle (its icon and
   // the mode, no chevron; the name says the mode, the description what a tap
   // does); on a desktop, T3's Local / New worktree menu.
-  const workspaceLabel = worktree ? t("newThread.branch.worktree") : t("newThread.branch.local");
   const workspacePicker =
     !gitProject || pull ? null : isPhone ? (
       // Named by the word it shows, which is its state (WCAG 2.5.3); no
@@ -1936,7 +1953,11 @@ export function NewThreadView() {
           ) : (
             <FolderIcon className="q-icon s14 shrink-0 text-fg-3" strokeWidth={1.5} aria-hidden />
           )}
-          <span className="min-w-0 truncate">{workspaceLabel}</span>
+          <SwapLabel
+            className="min-w-0"
+            labels={[t("newThread.branch.local"), t("newThread.branch.worktree")]}
+            on={worktree}
+          />
         </button>
         <span id={workspaceWhereId} className="sr-only">
           {t("newThread.branch.where")}
@@ -2097,19 +2118,20 @@ export function NewThreadView() {
             <span className="min-w-0 truncate" title={pull.title}>
               {t("newThread.pull.note", { number: pull.number, title: pull.title })}
             </span>
-            <button
-              type="button"
-              className="q-ibtn"
-              aria-label={t("newThread.pull.remove")}
-              title={t("newThread.pull.remove")}
-              disabled={starting}
-              onClick={() => {
-                draftSession().setPull(undefined);
-                setPull(undefined);
-              }}
-            >
-              <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            </button>
+            <Tip lazy label={t("newThread.pull.remove")}>
+              <button
+                type="button"
+                className="q-ibtn"
+                aria-label={t("newThread.pull.remove")}
+                disabled={starting}
+                onClick={() => {
+                  draftSession().setPull(undefined);
+                  setPull(undefined);
+                }}
+              >
+                <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+              </button>
+            </Tip>
           </p>
         ) : null}
         {pullBlock ? (
@@ -2121,20 +2143,21 @@ export function NewThreadView() {
           <p className="q-nt-group">
             <Layers2Icon className="q-icon s14 q-tg-ic" strokeWidth={1.5} aria-hidden />
             <span className="min-w-0 truncate">
-              {t("sidebar:groups.draft", { name: draftGroup.name })}
+              {t("dialogs:groups.draft", { name: draftGroup.name })}
             </span>
-            <button
-              type="button"
-              className="q-ibtn"
-              aria-label={t("sidebar:groups.draftRemove")}
-              title={t("sidebar:groups.draftRemove")}
-              onClick={() => {
-                if (preset) dropDraftGroup(preset);
-                setGroupDropped(preset);
-              }}
-            >
-              <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            </button>
+            <Tip lazy label={t("dialogs:groups.draftRemove")}>
+              <button
+                type="button"
+                className="q-ibtn"
+                aria-label={t("dialogs:groups.draftRemove")}
+                onClick={() => {
+                  if (preset) dropDraftGroup(preset);
+                  setGroupDropped(preset);
+                }}
+              >
+                <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+              </button>
+            </Tip>
           </p>
         ) : skippedGroup ? (
           // Two sentences: it wraps rather than cutting off the reason.
@@ -2145,7 +2168,7 @@ export function NewThreadView() {
               aria-hidden
             />
             <span className="min-w-0">
-              {t("sidebar:groups.draftSkipped", { name: skippedGroup.name })}
+              {t("dialogs:groups.draftSkipped", { name: skippedGroup.name })}
             </span>
           </p>
         ) : null}
@@ -2307,23 +2330,28 @@ export function NewThreadView() {
         <div className="q-comp-r">
           {/* Brings back the newest, like the chord in an empty draft. */}
           {stashes.length > 0 ? (
-            <button
-              type="button"
-              className="q-stash"
-              onClick={toggleStash}
-              disabled={isOccupied({ text: prompt, attachments: attachments.tasks, references })}
-              title={titleWithShortcut(t("composer:stash.restoreTitle"), "composer.stash")}
-              aria-label={t("composer:stash.restoreTitle")}
-            >
-              <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-              {isPhone ? null : (
-                <span className="q-stash-label">
-                  {stashes.length > 1
-                    ? t("composer:stash.stashedCount", { count: stashes.length })
-                    : t("composer:stash.stashed")}
-                </span>
-              )}
-            </button>
+            <Tip lazy side="top" label={t("composer:stash.restoreTitle")} command="composer.stash">
+              <button
+                type="button"
+                className="q-stash"
+                onClick={toggleStash}
+                disabled={isOccupied({ text: prompt, attachments: attachments.tasks, references })}
+                aria-label={t("composer:stash.restoreTitle")}
+              >
+                <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                {isPhone ? null : (
+                  <span className="q-stash-label">
+                    <SwapLabel
+                      labels={[
+                        t("composer:stash.stashed"),
+                        t("composer:stash.stashedCount", { count: Math.max(stashes.length, 2) }),
+                      ]}
+                      on={stashes.length > 1}
+                    />
+                  </span>
+                )}
+              </button>
+            </Tip>
           ) : null}
           {controls}
           <DictationButton
@@ -2336,30 +2364,32 @@ export function NewThreadView() {
             disabled={offline || !boundHost}
             active={open}
           />
-          <button
-            type="button"
-            className={cn("q-send", canStart && "ready")}
-            disabled={!canStart}
-            onClick={() => void submit()}
-            title={disabledReason ?? undefined}
-            aria-label={
-              starting
-                ? t("newThread.starting")
-                : savedStart
-                  ? t("newThread.checkStart")
-                  : t("newThread.start")
-            }
-          >
-            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path
-                d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5"
-                stroke="currentColor"
-                strokeWidth="1.8"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </button>
+          <SpotTip label={disabledReason ?? null}>
+            <button
+              type="button"
+              className={cn("q-send", canStart && "ready")}
+              disabled={!canStart}
+              onClick={() => void submit()}
+              aria-description={disabledReason ?? undefined}
+              aria-label={
+                starting
+                  ? t("newThread.starting")
+                  : savedStart
+                    ? t("newThread.checkStart")
+                    : t("newThread.start")
+              }
+            >
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                <path
+                  d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          </SpotTip>
         </div>
       </div>
       {editor.phoneMenu}
@@ -2396,11 +2426,11 @@ export function NewThreadView() {
           <button
             type="button"
             className="navbtn"
-            aria-label={onStartScreen ? t("thread:header.back") : undefined}
+            aria-label={onStartScreen ? t("threadShell:header.back") : undefined}
             onClick={closeNewThread}
           >
             <ChevronLeftIcon className="q-icon s22 -ms-1" strokeWidth={1.5} aria-hidden />
-            {onStartScreen ? t("thread:header.inbox") : t("newThread.back")}
+            {onStartScreen ? t("threadShell:header.inbox") : t("newThread.back")}
           </button>
           <span className="ttl">{title}</span>
           <span className="q-ph-nav-actions" />

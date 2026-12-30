@@ -15,7 +15,10 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 
 import { closeArrange, openArrange } from "@/features/threads/arrange";
 import { setWorkingSection } from "@/features/threads/settings";
+import { ensureNamespaces } from "@/lib/i18n";
 import { planArrangeMove, ThreadArrangementSheet } from "./ThreadArrangementSheet";
+
+await ensureNamespaces(["dialogs"]);
 
 const ROW = 50;
 

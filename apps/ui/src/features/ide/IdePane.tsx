@@ -1,10 +1,12 @@
+import "@/styles/panels.css";
+import "@/styles/viewParts.css";
+
 import {
   CheckIcon,
   Code2Icon,
   FileCodeIcon,
   GitBranchIcon,
   HandIcon,
-  Loader2Icon,
   SearchIcon,
   TriangleAlertIcon,
   WifiOffIcon,
@@ -16,6 +18,7 @@ import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { type ChipOption, ChipSelect } from "@/components/common/ChipSelect";
 import { EmptyState } from "@/components/common/EmptyState";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { SidebarReveal } from "@/components/shell/Sidebar";
 import { ViewCluster } from "@/components/thread/ThreadHeader";
 import { Button } from "@/components/ui/button";
@@ -37,14 +40,14 @@ import { TerminalPanel } from "@/features/terminal/TerminalPanel";
 import type { FsDiff, FsDiffCommit, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useRootFlag } from "@/hooks/use-root-flag";
-import { glyphForAgentState, glyphForThread } from "@/lib/agent";
+import { glyphForAgentState, glyphForThread } from "@/lib/agentGlyph";
 import { errorWords, toProtoError } from "@/lib/client/errors";
-import { readThreadDraft, writeThreadDraft } from "@/lib/drafts";
+import { drafts, readThreadDraft, writeThreadDraft } from "@/lib/drafts";
 import { machineSeed } from "@/lib/entities";
 import { monogram } from "@/lib/grouping";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { goUp } from "@/lib/platform/goBack";
-import { isTouchPrimary } from "@/lib/softwareKeyboard";
+import { isImeKey, isTouchPrimary } from "@/lib/softwareKeyboard";
 import {
   ensureThread,
   openNewThread,
@@ -56,14 +59,23 @@ import {
   toggleTerminal,
   useApp,
 } from "@/lib/store/appStore";
+import { useWorkOwner } from "@/lib/store/cache/keptWork";
+import type { MachineKey } from "@/lib/store/machines";
 import { latestRealTurn } from "@/lib/store/projection";
 import { activeThread } from "@/lib/thread-selection";
 import { cn } from "@/lib/utils";
 import { CodeEditor, type CursorPosition, type EditorSnapshots } from "./CodeEditor";
 import { DiffView } from "./DiffView";
 import { computeDiff } from "./diff";
+import { otherBranchOf } from "./keptEdits";
 import { languageLabel } from "./language";
-import { deleteReviewComment, type ReviewComment, sendCommentsToDraft } from "./reviewComments";
+import {
+  claimReviewComments,
+  deleteReviewComment,
+  type ReviewComment,
+  sendCommentsToDraft,
+  useKeptReviewComments,
+} from "./reviewComments";
 import { SearchPanel } from "./SearchPanel";
 import {
   baseOptions,
@@ -81,11 +93,17 @@ function workspaceName(path: string): string {
   return path.split("/").filter(Boolean).at(-1) ?? path;
 }
 
-function workspaceFor(thread: ThreadSummary | null, turnId: string | null): WorkspaceOption | null {
+function workspaceFor(
+  thread: ThreadSummary | null,
+  turnId: string | null,
+  computer: MachineKey | null,
+): WorkspaceOption | null {
   if (!thread?.workspace_path) return null;
   return {
+    computer,
     path: thread.workspace_path,
     host: thread.host,
+    branch: thread.branch ?? null,
     threadId: thread.thread_id,
     threadTitle: thread.title,
     turnId,
@@ -156,7 +174,13 @@ export function IdePane() {
   const latestTurn = useApp((state) =>
     threadId ? (latestRealTurn(state.logs[threadId]?.turns)?.id ?? null) : null,
   );
-  const workspace = useMemo(() => workspaceFor(thread, latestTurn), [thread, latestTurn]);
+  // An open thread is always the computer in front's.
+  const computer = useApp((state) => state.focus);
+  const workspace = useMemo(
+    () => workspaceFor(thread, latestTurn, computer),
+    [thread, latestTurn, computer],
+  );
+  const reviewComputer = useKeptReviewComments(computer, useWorkOwner(computer), threadId);
 
   const [panel, setPanel] = useState<"search" | "diff" | null>(null);
   const session = useIdeSession(workspace, panel === "diff");
@@ -236,7 +260,7 @@ export function IdePane() {
   const [cursor, setCursor] = useState<CursorPosition>({ line: 1, column: 1 });
   const [pendingClose, setPendingClose] = useState<IdeTab | null>(null);
   const [closing, setClosing] = useState(false);
-  const [resolving, setResolving] = useState(false);
+  const [resolving, setResolving] = useState<"mine" | "theirs" | null>(null);
   // The question names a tab of the workspace it was asked in.
   // biome-ignore lint/correctness/useExhaustiveDependencies: the workspace is the trigger.
   useEffect(() => setPendingClose(null), [state.workspaceKey]);
@@ -387,26 +411,43 @@ export function IdePane() {
 
   /** Adds every pending comment to the thread's draft; sending stays manual. */
   const sendReviewComments = useCallback(
-    (comments: ReviewComment[]) => {
-      if (!workspace?.threadId || comments.length === 0) return;
-      sendCommentsToDraft({
-        host: workspace.host,
-        threadId: workspace.threadId,
-        comments,
-        read: readThreadDraft,
-        write: writeThreadDraft,
-        remove: deleteReviewComment,
-      });
-      pushToast({
-        title: i18n.t("ide:comments.added", { count: comments.length }),
-        description: i18n.t("ide:comments.addedBody"),
-      });
+    (asked: ReviewComment[]) => {
+      const { host, threadId: target } = workspace ?? {};
+      if (!host || !target || asked.length === 0) return;
+      const send = (comments: ReviewComment[]) => {
+        if (comments.length === 0) {
+          pushToast({
+            title: i18n.t("ide:comments.sentElsewhere"),
+            description: i18n.t("ide:comments.sentElsewhereBody"),
+          });
+          return;
+        }
+        sendCommentsToDraft({
+          host,
+          threadId: target,
+          comments,
+          read: readThreadDraft,
+          write: writeThreadDraft,
+          stored: (_host, _thread, revision) =>
+            drafts.slots.kept({ scope: "thread", host, target }, revision),
+          remove: deleteReviewComment,
+        });
+        pushToast({
+          title: i18n.t("ide:comments.added", { count: comments.length }),
+          description: i18n.t("ide:comments.addedBody"),
+        });
+      };
+      const mine = claimReviewComments(asked);
+      if (Array.isArray(mine)) send(mine);
+      else void mine.then(send);
     },
     [workspace],
   );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      // The Escape that closes an input method's list does not close the pane.
+      if (isImeKey(event)) return;
       const mod = event.metaKey || event.ctrlKey;
       if (mod && event.key.toLowerCase() === "s") {
         event.preventDefault();
@@ -454,6 +495,7 @@ export function IdePane() {
     );
   }
   const external = active ? state.external[active.path] : undefined;
+  const begunOn = active ? otherBranchOf(state.workspaceKey, active.path, workspace.branch) : null;
   const readOnly = offline || !active || active.binary || active.truncated;
   const editor = (() => {
     if (!active) {
@@ -644,7 +686,9 @@ export function IdePane() {
             <Tip label={t("header.backToThread")} command="view.toggle">
               <button type="button" className="q-tchip" onClick={backToThread}>
                 <AgentGlyph glyph={glyph} size={14} />
-                <span className="t">{thread.title}</span>
+                <span className="t" dir="auto">
+                  {thread.title}
+                </span>
                 {thread.needs_attention ? (
                   <span className="s">{t("header.needsApproval")}</span>
                 ) : null}
@@ -673,13 +717,21 @@ export function IdePane() {
         />
 
         <div className="q-ebar">
-          <Tip label={pathCopied ? t("common:copied") : t("workspace.copyPath")}>
+          <Tip
+            lazy
+            label={
+              // The path is cut in a narrow pane.
+              <span className="grid gap-0.5">
+                <span className="q-mono">{shownPath}</span>
+                <span>{pathCopied ? t("common:copied") : t("workspace.copyPath")}</span>
+              </span>
+            }
+          >
             <button
               type="button"
               className="q-mono -mx-1 inline-flex min-w-0 items-center gap-1.5 rounded-sm px-1 text-left transition-colors hover:bg-hover"
               // The bar names what the main area shows: the diff's file while the
               // diff is open (it can outlive its tab), the editor's file otherwise.
-              title={shownPath}
               style={{
                 fontSize: 12,
                 color: "var(--fg)",
@@ -798,6 +850,18 @@ export function IdePane() {
           ) : null}
         </div>
 
+        {begunOn !== null ? (
+          <div
+            role="status"
+            className="flex flex-none items-center gap-2 border-b border-line bg-warn-soft px-4 py-1.5 text-xs text-warn"
+          >
+            <GitBranchIcon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
+            <span className="min-w-0 break-words">
+              {t("file.otherBranch", { from: begunOn, to: workspace.branch })}
+            </span>
+          </div>
+        ) : null}
+
         {external && active ? (
           <div
             style={{
@@ -854,6 +918,7 @@ export function IdePane() {
                 host={workspace.host}
                 harness={workspace.harness}
                 threadId={workspace.threadId}
+                computer={reviewComputer}
                 scopeLabel={state.diff?.label ?? state.diffFiles?.label ?? null}
                 changeTitle={workspace.threadTitle}
                 changeAt={
@@ -1002,8 +1067,7 @@ export function IdePane() {
               {t("save.discard")}
             </Button>
             <Button onClick={() => void saveAndClose()} disabled={closing}>
-              {closing ? <Loader2Icon className="animate-spin" aria-hidden /> : null}
-              {t("save.saveAndClose")}
+              <SwapLabel labels={[t("save.saveAndClose"), t("common:saving")]} on={closing} />
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1053,30 +1117,35 @@ export function IdePane() {
             </Button>
             <Button
               variant="secondary"
-              disabled={resolving}
+              disabled={resolving !== null}
               onClick={() => {
                 const path = state.conflict?.path ?? "";
-                setResolving(true);
+                setResolving("theirs");
                 void session
                   .resolveConflictTakeTheirs()
                   .catch((error) => reloadFailed(path, error))
-                  .finally(() => setResolving(false));
+                  .finally(() => setResolving(null));
               }}
             >
-              {state.conflict?.deleted ? t("conflict.leaveDeleted") : t("conflict.takeTheirs")}
+              <SwapLabel
+                labels={[t("conflict.takeTheirs"), t("conflict.leaveDeleted")]}
+                on={state.conflict?.deleted === true}
+              />
             </Button>
             <Button
-              disabled={resolving}
+              disabled={resolving !== null}
               onClick={() => {
-                setResolving(true);
+                setResolving("mine");
                 void session
                   .resolveConflictKeepMine()
                   .catch(toastError)
-                  .finally(() => setResolving(false));
+                  .finally(() => setResolving(null));
               }}
             >
-              {resolving ? <Loader2Icon className="animate-spin" aria-hidden /> : null}
-              {state.conflict?.deleted ? t("conflict.recreate") : t("conflict.keepMine")}
+              <SwapLabel
+                labels={[t("conflict.keepMine"), t("conflict.recreate"), t("common:saving")]}
+                on={resolving === "mine" ? 2 : state.conflict?.deleted === true}
+              />
             </Button>
           </DialogFooter>
         </DialogContent>

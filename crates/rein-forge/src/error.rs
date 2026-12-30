@@ -8,7 +8,7 @@
 use rein_protocol::ForgeKind;
 
 /// A forge failure.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum ForgeError {
     /// No account or host mapping matches the request.
     #[error("{0}")]

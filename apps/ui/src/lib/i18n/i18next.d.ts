@@ -23,6 +23,7 @@ import type enSidebar from "./locales/en/sidebar.json";
 import type enSsh from "./locales/en/ssh.json";
 import type enSync from "./locales/en/sync.json";
 import type enThread from "./locales/en/thread.json";
+import type enThreadShell from "./locales/en/threadShell.json";
 import type enUsage from "./locales/en/usage.json";
 import type enWelcome from "./locales/en/welcome.json";
 import type enWorkflows from "./locales/en/workflows.json";
@@ -56,6 +57,7 @@ declare module "i18next" {
       ssh: typeof enSsh;
       sync: typeof enSync;
       thread: typeof enThread;
+      threadShell: typeof enThreadShell;
       usage: typeof enUsage;
       welcome: typeof enWelcome;
       workflows: typeof enWorkflows;

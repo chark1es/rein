@@ -3,7 +3,9 @@ import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { LimitStatus, ResumeSchedule, UsageReport, UsageTotals } from "@/gen";
-import { setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
+
+await ensureNamespaces(["thread"]);
 
 const NOW = Date.parse("2026-03-10T12:00:00Z");
 

@@ -1,7 +1,7 @@
-import { LoaderIcon } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { SuggestInput } from "@/components/ui/autocomplete";
 import { Button } from "@/components/ui/button";
 import {
@@ -799,10 +799,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
             {t("common:cancel")}
           </Button>
           <Button disabled={!canSubmit} onClick={() => void submit()}>
-            {spawning ? (
-              <LoaderIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
-            ) : null}
-            {t("delegate.submit")}
+            <SwapLabel labels={[t("delegate.submit"), t("newThread.starting")]} on={spawning} />
           </Button>
         </DialogFooter>
       </DialogContent>

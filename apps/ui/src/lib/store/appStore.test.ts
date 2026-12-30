@@ -66,6 +66,7 @@ import {
   dropThread,
   editQueuedMessage,
   enqueueEventForTests,
+  fixedThreadId,
   flushEvents,
   forkThread,
   getState,
@@ -114,6 +115,7 @@ import {
   syncQueueWithSummary,
   TAIL_TURNS,
   threadArrangeSupported,
+  threadTarget,
   togglePin,
   toggleSettle,
   unarchiveThread,
@@ -121,9 +123,10 @@ import {
   unsettleThread,
   WORKTREE_START_TIMEOUT_MS,
 } from "./appStore";
-import { setHeldReplyStorageForTests } from "./heldReplies";
+import { readAllHeldReplies, setHeldReplyStorageForTests } from "./heldReplies";
 import { mergedRows } from "./machines";
 import { createThreadLog, foldEvents } from "./projection";
+import { refusedSend } from "./refusedSends";
 
 function hostSummary(hostId: string): HostSummary {
   return {
@@ -1213,7 +1216,7 @@ describe("manual placements", () => {
     await unsettleThread("thread_placed");
     unsubscribe();
 
-    expect(seen).toEqual(["thread_placed"]);
+    expect(seen).toEqual([fixedThreadId("thread_placed")]);
   });
 
   it("leaves no placement note when the move fails", async () => {
@@ -1519,7 +1522,7 @@ describe("stored lifecycle (ADR-056)", () => {
     const unsubscribe = onManualPlacement((threadId) => seen.push(threadId));
     await settleThread("thread_placed_v2");
     unsubscribe();
-    expect(seen).toEqual(["thread_placed_v2"]);
+    expect(seen).toEqual([fixedThreadId("thread_placed_v2")]);
   });
 
   it("ignores a refused visit", async () => {
@@ -3055,6 +3058,12 @@ describe("the send outbox (ADR-093)", () => {
     expect(lastToast()?.title).toMatch(/too long to send/);
   });
 
+  it("sends pasted code with the indentation of its first line", async () => {
+    fake.request.mockResolvedValue(accepted);
+    await sendMessage(threadId, "\n    if (a) {\n      b();\n    }\n");
+    expect(sends()[0]?.text).toBe("    if (a) {\n      b();\n    }");
+  });
+
   it("holds a message sent while offline and sends it once on reconnect", async () => {
     setConnection("offline");
     const outcome = await sendMessage(threadId, "written on the train");
@@ -3118,6 +3127,82 @@ describe("the send outbox (ADR-093)", () => {
     expect(pending()).toHaveLength(0);
   });
 
+  describe("a steer whose answer was lost, once its turn is over (ADR-297)", () => {
+    const held = () => readAllHeldReplies().flatMap((thread) => thread.replies);
+    /** The steer leaves, the connection drops before its answer, and its turn ends. */
+    const loseAnswer = async () => {
+      setTurn("turn_1");
+      fake.request.mockImplementationOnce(async () => {
+        setConnection("offline");
+        throw dropped();
+      });
+      const outcome = await sendMessage(threadId, "use the other API", [], {
+        steer: true,
+        observedTurnId: "turn_1",
+      });
+      expect(outcome).toBe("queued");
+      expect(held()).toHaveLength(1);
+      setTurn(null);
+      return `item_client_${sends()[0]?.client_message_id}`;
+    };
+    const setTurn = (turn: string | null) => {
+      const state = getState();
+      const summary = state.threads[threadId];
+      if (!summary) throw new Error("no thread");
+      store.setState({
+        ...state,
+        lastSyncAt: 1,
+        loadingThreads: false,
+        savedData: null,
+        threads: {
+          ...state.threads,
+          [threadId]: { ...summary, active_turn_id: turn } as ThreadSummary,
+        },
+      });
+    };
+    const arrive = (itemId: string) =>
+      store.setState(
+        applyEvent(getState(), {
+          seq: 60,
+          event: {
+            type: "item_completed",
+            thread_id: threadId,
+            turn_id: "turn_1",
+            item: {
+              kind: "message",
+              item_id: itemId,
+              role: "user",
+              text: "use the other API",
+              attachments: [],
+            },
+          },
+        } as EventEnvelope),
+      );
+
+    it("is over with when the transcript shows it before the reconnect is done", async () => {
+      const itemId = await loseAnswer();
+      arrive(itemId);
+      setConnection("online");
+      await settle();
+      expect(pending()).toEqual([]);
+      expect(held()).toEqual([]);
+      expect(sends()).toHaveLength(1);
+    });
+
+    it("is over with when the transcript shows it only later", async () => {
+      const itemId = await loseAnswer();
+      setConnection("online");
+      await settle();
+      expect(pending()[0]).toMatchObject({ unsent: true, uncertain: true });
+      expect(held()).toHaveLength(1);
+
+      arrive(itemId);
+      expect(pending()).toEqual([]);
+      expect(held()).toEqual([]);
+      expect(sends()).toHaveLength(1);
+    });
+  });
+
   it("still reports a real refusal as failed and keeps the draft", async () => {
     fake.request.mockRejectedValueOnce(
       new ReinRequestError(protoError("not_found", "thread outbox_thread does not exist"), null),
@@ -3151,6 +3236,158 @@ describe("the send outbox (ADR-093)", () => {
     const [refused, retried] = sends();
     expect(retried?.client_message_id).not.toBe(refused?.client_message_id);
     expect(pending()[0]).toMatchObject({ unsent: false, sending: false });
+  });
+
+  const refusal = (message: string) => new ReinRequestError(protoError("conflict", message), null);
+  /** Holds the next send's answer until the test gives it. */
+  const holdAnswer = () => {
+    let answer: (value: unknown) => void = () => undefined;
+    let refuse: (error: unknown) => void = () => undefined;
+    fake.request.mockImplementationOnce(
+      () =>
+        new Promise((resolve, reject) => {
+          answer = resolve;
+          refuse = reject;
+        }),
+    );
+    return { answer: (value: unknown) => answer(value), refuse: (error: unknown) => refuse(error) };
+  };
+  const heldReplies = () => readAllHeldReplies().flatMap((thread) => thread.replies);
+
+  it("keeps a refused message in the thread when the box has other words by then", async () => {
+    const wire = holdAnswer();
+    let inBox = true;
+    const outcome = sendMessage(threadId, "first", [], { inBox: () => inBox });
+    await settle();
+    inBox = false;
+    wire.refuse(refusal("the agent is still starting"));
+
+    expect(await outcome).toBe("kept");
+    expect(pending()).toEqual([
+      expect.objectContaining({
+        text: "first",
+        unsent: true,
+        why: "the agent is still starting",
+      }),
+    ]);
+    // It is there after a reload too, once, and nothing sent it again.
+    expect(heldReplies()).toEqual([expect.objectContaining({ text: "first", status: "refused" })]);
+    expect(refusedSend(threadTarget(threadId).key, threadId)).toBeNull();
+    expect(sends()).toHaveLength(1);
+  });
+
+  it("keeps the reason with a refused draft until the thread sends again", async () => {
+    const reason = () => refusedSend(threadTarget(threadId).key, threadId)?.why ?? null;
+    fake.request.mockRejectedValueOnce(refusal("no such model"));
+    const outcome = await sendMessage(threadId, "draft", [], { inBox: () => true });
+    expect(outcome).toBe("failed");
+    expect(pending()).toEqual([]);
+    expect(reason()).toBe("no such model");
+
+    // A side chat or an app that writes to the thread says nothing about the box.
+    fake.request.mockResolvedValue(accepted);
+    await sendMessage(threadId, "from elsewhere");
+    expect(reason()).toBe("no such model");
+    await sendMessage(threadId, "draft", [], { inBox: () => true });
+    expect(reason()).toBeNull();
+  });
+
+  it("says why on a row refused after it was queued, until it is sent again", async () => {
+    setConnection("offline");
+    await sendMessage(threadId, "refused later");
+    fake.request.mockRejectedValueOnce(refusal("the agent is still starting"));
+    setConnection("online");
+    await settle();
+    expect(pending()[0]?.why).toBe("the agent is still starting");
+    fake.request.mockResolvedValue(accepted);
+    retryUnsentMessage(threadId, pending()[0]?.id ?? "");
+    expect(pending()[0]?.why).toBeUndefined();
+    await settle();
+  });
+
+  const showInTranscript = (clientMessageId: string | undefined, text: string, seq: number) =>
+    store.setState(
+      applyEvent(getState(), {
+        seq,
+        event: {
+          type: "item_completed",
+          thread_id: threadId,
+          turn_id: "turn_1",
+          item: {
+            kind: "message",
+            item_id: `item_client_${clientMessageId}`,
+            role: "user",
+            text,
+            attachments: [],
+          },
+        },
+      } as EventEnvelope),
+    );
+
+  it("takes a message in the transcript for sent before its answer comes, once", async () => {
+    const wire = holdAnswer();
+    const outcome = sendMessage(threadId, "same words");
+    await settle();
+    // Another message with the same words says nothing about this one.
+    showInTranscript("someone_else", "same words", 60);
+    await settle();
+    expect(pending()).toHaveLength(1);
+
+    showInTranscript(sends()[0]?.client_message_id, "same words", 61);
+    expect(await outcome).toBe("sent");
+    expect(heldReplies()).toEqual([]);
+
+    // The next one goes at once, and the late error of the first changes nothing.
+    fake.request.mockResolvedValue(accepted);
+    expect(await sendMessage(threadId, "next")).toBe("sent");
+    const toasts = shownToasts().length;
+    wire.refuse(dropped());
+    await settle();
+    expect(sends().map((body) => body.text)).toEqual(["same words", "next"]);
+    expect(pending().map((row) => row.text)).toEqual(["next"]);
+    expect(shownToasts()).toHaveLength(toasts);
+  });
+
+  it("waits for the answer to a steer, whatever the transcript shows", async () => {
+    const wire = holdAnswer();
+    let outcome: string | null = null;
+    void sendMessage(threadId, "steer", [], { steer: true, observedTurnId: "turn_1" }).then(
+      (result) => {
+        outcome = result;
+      },
+    );
+    await settle();
+    showInTranscript(sends()[0]?.client_message_id, "steer", 60);
+    await settle();
+    expect(outcome).toBeNull();
+    wire.answer(accepted);
+    await settle();
+    expect(outcome).toBe("sent");
+  });
+
+  it("asks again for held replies the browser refused to read, and sends each once", async () => {
+    vi.useFakeTimers();
+    const storage = memoryStorage();
+    const getItem = storage.getItem;
+    setHeldReplyStorageForTests(storage);
+    setConnection("offline");
+    await sendMessage(threadId, "A");
+    await sendMessage(threadId, "B");
+    resetOutboxForTests();
+    store.setState({
+      ...getState(),
+      logs: { [threadId]: { ...createThreadLog(), loaded: true } },
+    });
+    storage.getItem = () => {
+      throw new Error("the disk is busy");
+    };
+    restoreHeldReplies();
+    expect(pending()).toEqual([]);
+    storage.getItem = getItem;
+    vi.advanceTimersByTime(500);
+    expect(pending().map((row) => row.text)).toEqual(["A", "B"]);
+    vi.advanceTimersByTime(60_000);
+    expect(pending()).toHaveLength(2);
   });
 
   const fallbackToasts = () =>

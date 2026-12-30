@@ -97,6 +97,9 @@
     "empty": "一致するコマンドはありません。スレッドのタイトル、ホスト名、コマンドで試してください。",
     "searchOlder": "古いメッセージも検索",
     "searchedNewest": "新しいメッセージのみ検索しました",
+    "searching": "メッセージを検索中…",
+    "searchAgain": "メッセージをもう一度検索",
+    "searchFailed": "一部のメッセージを検索できませんでした",
     "groups": {
       "thisThread": "このスレッド",
       "threads": "スレッド",

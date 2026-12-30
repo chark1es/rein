@@ -140,6 +140,7 @@
     "model": "Model",
     "permissions": "Permissions",
     "permissionMode": "Permission mode",
+    "changingTo": "Changing to {{mode}}…",
     "agentManagesMode": "{{mode}} · the agent manages its own mode.",
     "effort": "Reasoning effort",
     "speed": "Speed",
@@ -211,6 +212,7 @@
       "textPlaceholder": "Type a label, then Enter",
       "surface": "Drawing surface for {{name}}",
       "saveFailed": "The drawing couldn't be saved. Try again or cancel.",
+      "unreadable": "This image can’t be opened here, so it can’t be drawn on. Cancel keeps it attached as it is.",
       "tooLarge": "The drawn image would be {{size}}, over the {{limit}} limit, so it wasn't saved. Your marks are still here; Cancel keeps the picture as it was."
     }
   },

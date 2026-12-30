@@ -1,0 +1,181 @@
+{
+  "glyph": {
+    "queued": "キュー待ち",
+    "scheduled": "自動再開を予定",
+    "unreachable": "ホストに到達不能",
+    "thinking": "思考中",
+    "searching": "検索中",
+    "reading": "読み取り中",
+    "editing": "編集中",
+    "runningTool": "ツールを実行中",
+    "runningNamed": "{{tool}} を実行中",
+    "needsApproval": "承認が必要",
+    "limited": "制限中",
+    "limitedNeedsYou": "制限中 · 対応待ち",
+    "failed": "失敗",
+    "done": "完了",
+    "doneUnread": "完了 · 未読",
+    "idle": "待機中",
+    "idlePinned": "待機中 · 固定",
+    "settled": "整理済み",
+    "lastSeenRunning": "最後に確認したときは実行中",
+    "waiting": "待機中"
+  },
+  "header": {
+    "thread": "スレッド",
+    "back": "受信トレイに戻る",
+    "inbox": "受信トレイ"
+  },
+  "pane": {
+    "loading": "スレッドを読み込み中",
+    "drawFailed": "このスレッドを表示できませんでした",
+    "drawFailedBody": "この端末での描画中に問題が発生しました。スレッド自体はホスト上で無事です。",
+    "details": "詳細",
+    "thread": "スレッド",
+    "error": "エラー",
+    "copyDiagnostics": "診断情報をコピー"
+  },
+  "rewind": {
+    "notLoaded": "スレッドはまだ読み込まれていません。",
+    "unsupported": "{{harness}} は自身の履歴からターンを削除できません。",
+    "unsupportedUnnamed": "このエージェントは自身の履歴からターンを削除できません。",
+    "approval": "先に保留中の承認に応答してください。",
+    "delivery": "メッセージがエージェントに届いている可能性があります。先に再送信するか破棄してください。",
+    "queued": "実行待ちのメッセージがあります。先に完了させてください。",
+    "running": "現在のターンが終わるのを待つか、先に停止してください。",
+    "resume": "先に自動再開を取り消してください。"
+  },
+  "tool": {
+    "passed": "{{passed, number}} 件成功",
+    "passedFailed": "{{passed, number}} 件成功 · {{failed, number}} 件失敗",
+    "files_other": "{{count, number}} 件のファイル",
+    "matches_other": "{{count, number}} 件一致"
+  },
+  "approval": {
+    "label": "承認リクエスト",
+    "answered": "回答済み",
+    "noAnswer": "回答なし",
+    "theHost": "ホスト",
+    "agent": "エージェント",
+    "fromSubagent": "サブエージェント「{{name}}」からの確認",
+    "fromSubagentUnnamed": "サブエージェントからの確認",
+    "fromSubagentOn": "{{computer}} のサブエージェント「{{name}}」からの確認",
+    "fromSubagentUnnamedOn": "{{computer}} のサブエージェントからの確認",
+    "wants": {
+      "command": "{{host}} の {{harness}} がコマンドの実行を求めています",
+      "file_change": "{{host}} の {{harness}} がファイルの変更を求めています",
+      "permission": "{{host}} の {{harness}} が権限の使用を求めています",
+      "plan": "{{host}} の {{harness}} がプランを書き終えました。確認してください",
+      "question": "{{host}} の {{harness}} から質問があります",
+      "commandShort": "{{host}} の {{harness}} が実行を求めています"
+    },
+    "more_other": "他 {{count, number}} 件",
+    "now": "今",
+    "reconnect": "承認または拒否するには再接続してください。それまで何も実行されません。",
+    "mayNotHaveSent": "回答が送信されなかった可能性があります。届いていればこのカードは消えます。残っている場合はもう一度回答してください。",
+    "deny": "拒否",
+    "approve": "承認",
+    "approving": "承認中…",
+    "ownAnswer": "または自分の言葉で回答",
+    "typeAnswer": "回答を入力",
+    "answerTo": "回答: {{question}}",
+    "planFeedback": "変更してほしい点(任意)",
+    "skip": "スキップ",
+    "keepPlanning": "計画を続ける",
+    "sendAnswer": "回答を送信",
+    "approvePlan": "プランを承認",
+    "phone": {
+      "details": "詳細",
+      "review": "確認",
+      "runCommandOn": "{{host}} でコマンドを実行",
+      "reviewRequestOn": "{{host}} のリクエストを確認",
+      "folder": "フォルダー",
+      "asked": "リクエスト日時"
+    },
+    "plainForm": "完全なフォームを読み込めませんでした。ここからでも回答できます。"
+  },
+  "attachments": {
+    "cancelled": "ダウンロードはキャンセルされました。",
+    "stalled": "デーモンがファイルの送信を停止しました。"
+  },
+  "panel": {
+    "label": "スレッドパネル",
+    "preview": "プレビュー",
+    "browser": "ブラウザ",
+    "resize": "パネルのサイズを変更"
+  },
+  "subagents": {
+    "state": {
+      "starting": "起動中",
+      "running": "実行中",
+      "awaiting_approval": "承認が必要",
+      "scheduled": "スケジュール済み",
+      "completed": "完了",
+      "failed": "失敗",
+      "cancelled": "キャンセル済み",
+      "budget_exceeded": "予算超過"
+    },
+    "native": {
+      "status": {
+        "label": "状態",
+        "starting": "起動中",
+        "running": "実行中",
+        "waiting": "承認が必要",
+        "scheduled": "スケジュール済み",
+        "completed": "完了",
+        "failed": "失敗",
+        "stopped": "停止済み"
+      }
+    },
+    "remote": {
+      "unreachable": "{{name}} に接続できません"
+    }
+  },
+  "terminal": {
+    "panel": "ターミナルパネル",
+    "back": "スレッドに戻る",
+    "thread": "スレッド",
+    "reachControlsText": "{{shortcut}} でターミナルの操作へ移動",
+    "setControls": "Shift+Tab でターミナルの操作へ移動 · 設定 → ショートカットでショートカットを設定できます"
+  },
+  "wait": {
+    "pullRequest": "#{{number}}",
+    "subagents_other": "サブエージェント {{count, number}} 件",
+    "task": {
+      "command": "バックグラウンドコマンド",
+      "monitor": "モニター",
+      "agent": "バックグラウンドエージェント",
+      "other": "バックグラウンド作業"
+    },
+    "wakeup": "{{time}} に再開",
+    "more": "{{what}} +{{count, number}}",
+    "title": "待機中: {{what}}"
+  },
+  "sideChat": {
+    "askTitle": "サイドで質問する"
+  },
+  "worktreeSetup": {
+    "menu": "セットアップを実行…",
+    "held": "未実行: フォークのコードです",
+    "running": "セットアップを実行しています…",
+    "title": "このフォークのセットアップを実行しますか？",
+    "done": "フォークのセットアップを実行しました",
+    "failed": "セットアップを実行できませんでした"
+  },
+  "projectActions": {
+    "reviewDialog": {
+      "title": "rein.json を確認"
+    }
+  },
+  "attachmentsBlocked": {
+    "uploading": "添付ファイルのアップロードが終わるまでお待ちください。",
+    "failed": "失敗した添付ファイルを再試行するか、削除してください。",
+    "tooMany_other": "1 件のメッセージに添付できるのは {{max}} 件までです。送信前に {{count, number}} 件削除してください。",
+    "removeFailed": "添付できなかったファイルを削除してください。",
+    "checking": "添付ファイルがまだコンピューター上にあるか確認しています…"
+  },
+  "attachmentsLeftOut": {
+    "title_other": "{{count, number}} 件のファイルを添付できませんでした",
+    "description": "1 つのメッセージに添付できるのは {{max}} 件までです。追加するには 1 件削除してください。"
+  }
+}

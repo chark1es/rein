@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapText } from "@/components/common/SwapLabel";
 
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -29,41 +30,41 @@ export function SyncLabsGroup() {
         <div className="lab">
           <div className="t">{t("labs.vaultSync")}</div>
           <div className="s">
-            {unavailable === "signed_out"
-              ? t("labs.vaultSignedOut")
-              : unavailable === "needs_relay"
-                ? t("labs.vaultNeedsRelay")
-                : t("labs.vaultSyncHint")}
-          </div>
-        </div>
-        {unavailable ? null : (
-          <div className="ctl">
-            {on ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() =>
-                  navigate({ kind: "placeholder", surface: "settings", path: settingsPath("sync") })
-                }
-              >
-                {t("labs.vaultOpen")}
-              </Button>
-            ) : null}
-            <Switch
-              checked={on === true}
-              aria-label={t("labs.vaultSync")}
-              disabled={on === null || saving}
-              onCheckedChange={(next) => void setVaultSync(next)}
+            <SwapText
+              texts={[t("labs.vaultSyncHint"), t("labs.vaultSignedOut"), t("labs.vaultNeedsRelay")]}
+              on={unavailable === "signed_out" ? 1 : unavailable === "needs_relay" ? 2 : 0}
             />
           </div>
-        )}
+        </div>
+        {/* There even when it cannot be used: the hint says why. */}
+        <div className="ctl">
+          {on ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() =>
+                navigate({ kind: "placeholder", surface: "settings", path: settingsPath("sync") })
+              }
+            >
+              {t("labs.vaultOpen")}
+            </Button>
+          ) : null}
+          <Switch
+            checked={on === true}
+            aria-label={t("labs.vaultSync")}
+            disabled={on === null || saving}
+            onCheckedChange={(next) => void setVaultSync(next)}
+          />
+        </div>
       </div>
       {error ? (
         <p className="q-danger mt-2 mx-0 mb-0 text-xs" role="alert">
           {error}
         </p>
       ) : null}
-      <p className="q-field-note">{on ? t("labs.vaultOnNote") : t("labs.vaultOffNote")}</p>
+      <p className="q-field-note">
+        <SwapText texts={[t("labs.vaultOffNote"), t("labs.vaultOnNote")]} on={on === true} />
+      </p>
     </div>
   );
 }

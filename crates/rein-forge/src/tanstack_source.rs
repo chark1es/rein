@@ -579,6 +579,7 @@ fn map_pr_summary(repo: &ForgeRepoRef, value: &Value) -> Option<ForgePrSummary> 
     let updated_at = merged_at.unwrap_or(created_at);
     let (merged_at, closed_at) = end_times(state, merged_at, None, updated_at);
     Some(ForgePrSummary {
+        reviews_incomplete: None,
         repo: repo.clone(),
         number,
         title: text(value, "title"),

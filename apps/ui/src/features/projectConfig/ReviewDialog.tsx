@@ -82,7 +82,7 @@ const ICONS: Record<ProjectActionIcon, LucideIcon> = {
 };
 
 function Ignored({ warnings }: { warnings: ProjectConfigWarning[] }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   if (warnings.length === 0) return null;
   return (
     <div>
@@ -100,7 +100,7 @@ function Ignored({ warnings }: { warnings: ProjectConfigWarning[] }) {
 
 /** The file's own commands for making and removing worktrees (ADR-280). */
 function WorktreeCommands({ view }: { view: ProjectConfigView }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const commands = [
     {
       key: "create",
@@ -145,7 +145,7 @@ export function ProjectConfigCommands({ view }: { view: ProjectConfigView }) {
 }
 
 function ActionCommands({ view }: { view: ProjectConfigView }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const actions = view.config?.actions ?? [];
   if (actions.length === 0) return <p className="q-pc-note">{t("projectActions.none")}</p>;
   return (
@@ -195,7 +195,7 @@ function ActionCommands({ view }: { view: ProjectConfigView }) {
  * changes, the daemon refuses it and asks again.
  */
 export function ProjectConfigReviewDialog() {
-  const { t } = useTranslation(["thread", "common"]);
+  const { t } = useTranslation(["thread", "threadShell", "common"]);
   const reviewing = useProjectConfigState((state) => state.reviewing);
   const entry = useProjectConfig(
     reviewing?.host ?? null,
@@ -249,7 +249,7 @@ export function ProjectConfigReviewDialog() {
     >
       <DialogContent size="lg">
         <DialogHeader>
-          <DialogTitle>{t("projectActions.reviewDialog.title")}</DialogTitle>
+          <DialogTitle>{t("threadShell:projectActions.reviewDialog.title")}</DialogTitle>
           <DialogDescription>
             {t("projectActions.reviewDialog.description", { computer: hostName })}
           </DialogDescription>

@@ -1,8 +1,11 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { FsDiff, TurnId } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { forgetTurnDiffs, recallTurnDiff, rememberTurnDiff, turnDiffKey } from "./diffCache";
 import type { ChangesThread } from "./store";
+
+await ensureNamespaces(["thread"]);
 
 const diff = (after: string): FsDiff => ({
   path: "a.ts",

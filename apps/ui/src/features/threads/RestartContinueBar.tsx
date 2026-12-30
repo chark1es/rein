@@ -1,6 +1,7 @@
 import { RotateCcwIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import type { ThreadSummary } from "@/gen";
 import { continueThread, restartContinueSupported, useApp } from "@/lib/store/appStore";
 
@@ -33,7 +34,7 @@ export function RestartContinueBar({ summary }: { summary: ThreadSummary }) {
           disabled={continuing}
           onClick={() => void continueThread(summary.thread_id, interrupted.turn_id)}
         >
-          {continuing ? t("restart.continuing") : t("restart.continue")}
+          <SwapLabel labels={[t("restart.continue"), t("restart.continuing")]} on={continuing} />
         </button>
       </div>
     </div>

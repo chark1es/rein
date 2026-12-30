@@ -14,7 +14,7 @@ import { useThreadSettings } from "@/features/threads/settings";
 import type { HarnessKind, HarnessModel, ThreadSummary } from "@/gen";
 import { harnessLabel, threadHarnessLabel } from "@/lib/entities";
 import { HARNESS_DEFAULT_MODEL, isModelPlaceholder } from "@/lib/models";
-import { setThreadRuntimeMode, useApp } from "@/lib/store/appStore";
+import { useApp } from "@/lib/store/appStore";
 import {
   isDefaultModelChoice,
   modelEffortsOf,
@@ -27,6 +27,7 @@ import {
 
 import { reportedModels } from "./HarnessSwitch";
 import { PermissionPicker } from "./PermissionPicker";
+import { useModeChange } from "./useModeChange";
 import { type ModelPick, useThreadModelChoice } from "./useThreadModelChoice";
 
 /** The built-in harnesses, in the order the picker's rail shows them. */
@@ -149,6 +150,7 @@ export function ThreadControls({
     pickEffort,
     pickFast,
   } = useThreadModelChoice(summary);
+  const { mode, asked: askedMode, ask: askForMode } = useModeChange(summary);
   const switching = choice.key !== providerKey;
   const preview = switching || choice.model !== summary.model ? choice.model : null;
   // A label only: what the session reported running (an agent's own model
@@ -320,7 +322,6 @@ export function ThreadControls({
           }),
     });
   }
-  const mode = summary.runtime_mode ?? "approval_required";
 
   return (
     <div className="q-tctrls">
@@ -383,12 +384,15 @@ export function ThreadControls({
       <PermissionPicker
         modes={modes}
         value={mode}
+        pending={askedMode}
+        // Back to the mode in force is a choice too while another is on its way.
+        allowReselect={askedMode !== null}
         // Quiet unless it differs from the mode new threads start in.
         showLabel={permission === "full" && mode !== threadSettings.defaultPermissionMode}
         hiddenTrigger={permission === "hidden"}
         open={permissionsOpen}
         onOpenChange={setPermissionsOpen}
-        onChange={(next) => void setThreadRuntimeMode(summary.thread_id, next)}
+        onChange={askForMode}
       />
       <ConfirmDialog
         open={shownPending !== null}

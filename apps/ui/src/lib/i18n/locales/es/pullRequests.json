@@ -536,7 +536,8 @@
     "askBody": "Se cierran sin fusionar. Las ramas se conservan y puedes reabrirlos.",
     "askConfirm_one": "Cerrar {{count, number}} pull request",
     "askConfirm_many": "Cerrar {{count, number}} pull requests",
-    "askConfirm_other": "Cerrar {{count, number}} pull requests"
+    "askConfirm_other": "Cerrar {{count, number}} pull requests",
+    "moved": "Ha cambiado desde que se leyó esta lista, así que no se envió nada. Actualiza la lista y vuelve a mirar."
   },
   "viewed": {
     "label": "Visto",
@@ -628,6 +629,8 @@
     "toolsFailed": "No se cargó lo que puedes cambiar aquí.",
     "draft": "Borrador, aún sin enviar",
     "addToReview": "Añadir a la revisión",
+    "notStored": "El almacenamiento de este dispositivo está lleno o bloqueado, así que el comentario no se añadió. Inténtalo de nuevo o consérvalo hasta que cierres o recargues rein.",
+    "keepForNow": "Conservar hasta recargar",
     "commentOnLine": "Comentar en la línea {{line}}",
     "review": "Revisar",
     "reviewCount_one": "Revisar con {{count, number}} comentario",
@@ -676,6 +679,8 @@
     "later": "Su archivo no está cargado.",
     "open": "Abrir el archivo",
     "discard": "Descartar",
-    "unread": "No se pudo leer aquello para lo que se escribió."
+    "unread": "No se pudo leer aquello para lo que se escribió.",
+    "unclaimed": "En este dispositivo se empezó aquí una revisión antes de que rein guardara qué cuenta la escribió.",
+    "claim": "Es de esta cuenta"
   }
 }

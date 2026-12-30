@@ -1,3 +1,6 @@
+import "@/styles/viewParts.css";
+import "@/styles/projectDialogs.css";
+
 import { Radio, RadioGroup } from "@ui-sdk/react/radio";
 import {
   ArrowDownToLineIcon,
@@ -12,6 +15,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { CompactPicker } from "@/components/thread/CompactPicker";
 import { extractDroppedPaths } from "@/components/thread/useFileDrop";
 import { Button } from "@/components/ui/button";
@@ -556,26 +560,25 @@ export function AddProjectDialog() {
   };
 
   const openName = listing?.path.split(/[\\/]/).filter(Boolean).pop();
-  const submitLabel =
+  // Everything the button can say in this view, so Cancel beside it stays put.
+  const submitLabels =
     view === "import"
-      ? importing
-        ? t("addProject.submit.importing")
-        : importSelected > 0
-          ? t("addProject.submit.importCount", { count: importSelected })
-          : t("addProject.submit.import")
-      : busy
-        ? mode === "clone"
-          ? t("addProject.submit.cloning")
-          : mode === "new"
-            ? t("addProject.submit.creating")
-            : t("addProject.submit.adding")
-        : mode === "open"
-          ? openName
-            ? t("addProject.submit.addNamed", { name: openName })
-            : t("addProject.submit.addFolder")
-          : mode === "new"
-            ? t("addProject.submit.create")
-            : t("addProject.submit.clone");
+      ? [
+          t("addProject.submit.import"),
+          t("addProject.submit.importCount", { count: Math.max(importSelected, 1) }),
+          t("addProject.submit.importing"),
+        ]
+      : mode === "clone"
+        ? [t("addProject.submit.clone"), t("addProject.submit.cloning")]
+        : mode === "new"
+          ? [t("addProject.submit.create"), t("addProject.submit.creating")]
+          : [
+              openName
+                ? t("addProject.submit.addNamed", { name: openName })
+                : t("addProject.submit.addFolder"),
+              t("addProject.submit.adding"),
+            ];
+  const submitShown = view === "import" ? (importing ? 2 : importSelected > 0) : busy;
 
   const retry = () => {
     if (watched) forgetClone(watched.clone_id);
@@ -787,10 +790,13 @@ export function AddProjectDialog() {
             <>
               <Button variant="ghost" onClick={closeAddProject}>
                 {/* Closing detaches a running import; its end is a notice. */}
-                {importing ? t("addProject.background") : t("common:cancel")}
+                <SwapLabel
+                  labels={[t("common:cancel"), t("addProject.background")]}
+                  on={importing}
+                />
               </Button>
               <Button onClick={() => void submit()} disabled={!ready}>
-                {submitLabel}
+                <SwapLabel labels={submitLabels} on={submitShown} />
               </Button>
             </>
           )}

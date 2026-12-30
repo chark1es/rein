@@ -22,7 +22,6 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Command;
 
 use rein_protocol::{ForgeKind, ForgeRemote, ForgeRepoRef};
 use serde::Deserialize;
@@ -771,26 +770,9 @@ fn detect_azure_remote(
     })
 }
 
-/// Reads `git remote -v` in `workspace` and detects every forge remote.
-///
-/// `origin` is returned first so the UI's default repository is the one the
-/// user clones from. Duplicate URLs are omitted.
-pub fn detect_repos(workspace: &Path, hosts: &ForgeHosts) -> Result<Vec<ForgeRemote>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(["remote", "-v"])
-        .output()
-        .map_err(|error| ForgeError::Local(format!("run git remote: {error}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(ForgeError::Local(format!(
-            "{} is not a git repository: {}",
-            workspace.display(),
-            stderr.trim()
-        )));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+/// Parses bounded `git remote -v` output, with origin first and duplicate URLs omitted.
+pub fn parse_repos(text: &str, hosts: &ForgeHosts) -> Vec<ForgeRemote> {
+    let mut seen = std::collections::HashSet::new();
     let mut remotes: Vec<ForgeRemote> = Vec::new();
     for line in text.lines() {
         let mut parts = line.split_whitespace();
@@ -801,10 +783,7 @@ pub fn detect_repos(workspace: &Path, hosts: &ForgeHosts) -> Result<Vec<ForgeRem
             continue;
         };
         // `git remote -v` prints both fetch and push; parse each URL once.
-        if remotes
-            .iter()
-            .any(|existing| existing.url == redact_url(url))
-        {
+        if !seen.insert(redact_url(url)) {
             continue;
         }
         if let Some(detected) = detect_remote(remote, url, hosts) {
@@ -812,7 +791,7 @@ pub fn detect_repos(workspace: &Path, hosts: &ForgeHosts) -> Result<Vec<ForgeRem
         }
     }
     remotes.sort_by_key(|item| if item.remote == "origin" { 0 } else { 1 });
-    Ok(remotes)
+    remotes
 }
 
 /// A parsed remote with the host and repository path.

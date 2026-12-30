@@ -1,3 +1,5 @@
+import "@/styles/viewParts.css";
+
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
@@ -13,7 +15,8 @@ import {
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { useProjects } from "@/features/projects/store";
-import { closeSideChatAsk, showSideChat, useSideChatAsk } from "@/features/sideChats/sideChatStore";
+import { showSideChat } from "@/features/sideChats/navigation";
+import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { sideChatStart, sideQuestion } from "@/features/sideChats/sideChats";
 import { RunSetupDialog } from "@/features/worktrees/RunSetup";
 import { useSetupAsked } from "@/features/worktrees/worktreeSetup";
@@ -87,7 +90,7 @@ function useThreadProjects(id: string): Project[] {
  * computer and its next turn runs there. Files stay where they are.
  */
 function MoveThreadForm({ id, thread }: { id: string; thread: ThreadSummary }) {
-  const { t } = useTranslation(["sidebar", "common"]);
+  const { t } = useTranslation(["sidebar", "dialogs", "common"]);
   const projects = useThreadProjects(id);
   const [target, setTarget] = useState<string>("");
   const [busy, setBusy] = useState(false);
@@ -129,16 +132,16 @@ function MoveThreadForm({ id, thread }: { id: string; thread: ThreadSummary }) {
         >
           <DialogHeader>
             <DialogTitle>{t("extras.moveTitle")}</DialogTitle>
-            <DialogDescription>{t("extras.moveDescription")}</DialogDescription>
+            <DialogDescription>{t("dialogs:extras.moveDescription")}</DialogDescription>
           </DialogHeader>
           <DialogBody className="gap-3">
             {choices.length === 0 ? (
-              <p className="q-field-note m-0">{t("extras.noOtherProjects")}</p>
+              <p className="q-field-note m-0">{t("dialogs:extras.noOtherProjects")}</p>
             ) : (
               <ChipSelect<string>
                 block
-                label={t("extras.moveTo")}
-                placeholder={t("extras.pickProject")}
+                label={t("dialogs:extras.moveTo")}
+                placeholder={t("dialogs:extras.pickProject")}
                 value={target}
                 options={choices.map((project) => ({
                   value: project.path,
@@ -149,7 +152,7 @@ function MoveThreadForm({ id, thread }: { id: string; thread: ThreadSummary }) {
               />
             )}
             <p className="q-field-note m-0">
-              {thread.chat ? t("extras.moveChatNote") : t("extras.moveNote")}
+              {thread.chat ? t("dialogs:extras.moveChatNote") : t("dialogs:extras.moveNote")}
             </p>
           </DialogBody>
           <DialogFooter>
@@ -157,7 +160,7 @@ function MoveThreadForm({ id, thread }: { id: string; thread: ThreadSummary }) {
               {t("common:cancel")}
             </Button>
             <Button type="submit" disabled={!target || busy}>
-              {t("extras.move")}
+              {t("dialogs:extras.move")}
             </Button>
           </DialogFooter>
         </form>
@@ -168,7 +171,7 @@ function MoveThreadForm({ id, thread }: { id: string; thread: ThreadSummary }) {
 
 /** **Ask a side question**: starts a side chat on the thread's latest finished turn. */
 function AskSideForm({ id, thread }: { id: string; thread: ThreadSummary }) {
-  const { t } = useTranslation(["thread", "common"]);
+  const { t } = useTranslation(["thread", "threadShell", "common"]);
   const turns = useApp((state) => {
     const { key, threadId } = threadTarget(id, state);
     return sliceFor(key, state)?.logs[threadId]?.turns;
@@ -220,7 +223,7 @@ function AskSideForm({ id, thread }: { id: string; thread: ThreadSummary }) {
           }}
         >
           <DialogHeader>
-            <DialogTitle>{t("sideChat.askTitle")}</DialogTitle>
+            <DialogTitle>{t("threadShell:sideChat.askTitle")}</DialogTitle>
             <DialogDescription>{t("sideChat.lead")}</DialogDescription>
           </DialogHeader>
           <DialogBody className="gap-3">

@@ -56,7 +56,7 @@ export function PhoneBackBar({
 
 /** The same bar on a thread that has no header yet: "‹ Inbox". */
 export function PhoneThreadBar() {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   return (
     <PhoneBackBar
       label={t("header.inbox")}

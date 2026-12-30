@@ -7,11 +7,12 @@ import {
   RotateCwIcon,
   Trash2Icon,
 } from "lucide-react";
-import { createContext, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { SuggestInput } from "@/components/ui/autocomplete";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
@@ -64,15 +65,20 @@ import {
 import {
   createSchedulesStore,
   DESTINATIONS,
+  type DraftPart,
   describeDestination,
+  describeParts,
   describeRun,
   describeSchedule,
   destinationHint,
   draftOf,
+  draftToSave,
   effortKnown,
   emptyDraft,
   filteredText,
+  followTask,
   formatDateTime,
+  formFor,
   frontSchedulesStore,
   localTimezone,
   nextRunText,
@@ -398,7 +404,10 @@ function WebhookPanel({ task }: { task: ScheduleTask | null }) {
             }}
           >
             <RotateCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-            {rotating ? t("schedules.webhook.rotating") : t("schedules.webhook.rotate")}
+            <SwapLabel
+              labels={[t("schedules.webhook.rotate"), t("schedules.webhook.rotating")]}
+              on={rotating}
+            />
           </button>
         </div>
       </div>
@@ -427,26 +436,53 @@ function WebhookPanel({ task }: { task: ScheduleTask | null }) {
   );
 }
 
-/** The editor for a new or existing task. */
+/**
+ * The editor for a new or existing task, for as long as it is open: mounted
+ * again it is another session, also for the same task.
+ */
 function ScheduleEditor({
   task,
   host,
   timezone,
   onClose,
+  onSaved,
 }: {
   task: ScheduleTask | null;
   host: string;
   timezone: string;
   onClose: () => void;
+  /** A save came through; `done` when nothing was written since it was sent. */
+  onSaved: (saved: ScheduleTask, done: boolean) => void;
 }) {
   const schedules = useSchedulesStore();
   const { t } = useTranslation(["settings", "common", "dialogs"]);
-  const [draft, setDraft] = useState<ScheduleDraft>(() =>
-    task ? draftOf(task) : emptyDraft(host, timezone),
+  // The task as the list has it: changed on another device, or beside this form.
+  const live = schedules.useSchedules((state) =>
+    task ? (state.tasks.find((entry) => entry.task_id === task.task_id) ?? task) : null,
   );
+  const [followed, setFollowed] = useState(live);
+  const [form, setForm] = useState(() =>
+    formFor(live ? draftOf(live) : emptyDraft(host, timezone)),
+  );
+  if (live && live !== followed) {
+    setFollowed(live);
+    setForm(followTask(form, draftOf(live)));
+  }
+  const { base, draft } = form;
+  // Counts what the person changed, so a save knows whether it is still all of it.
+  const changes = useRef(0);
+  const patch = (next: Partial<ScheduleDraft>) => {
+    changes.current += 1;
+    setKept(false);
+    setForm((current) => ({ ...current, draft: { ...current.draft, ...next } }));
+  };
   const [errors, setErrors] = useState<ScheduleFormErrors>({});
+  // What was changed here and elsewhere, and the task the person was told that of.
+  const [conflict, setConflict] = useState<{ parts: DraftPart[]; now: ScheduleDraft } | null>(null);
+  /** A save came back while more was being written: the editor stayed open. */
+  const [kept, setKept] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const saving = schedules.useSchedules((state) => state.saving);
-  const saveError = schedules.useSchedules((state) => state.saveError);
   // The section's own computer: its harnesses, agents, models and projects
   // (ADR-159), never the computer in front's.
   const on = useContext(ScheduleComputerContext);
@@ -481,7 +517,10 @@ function ScheduleEditor({
   const firstInstalled = harnesses[0];
   useEffect(() => {
     if (task || harnessInstalled || !firstInstalled) return;
-    setDraft((current) => ({ ...current, harness: firstInstalled, agent_id: null }));
+    setForm((current) => ({
+      ...current,
+      draft: { ...current.draft, harness: firstInstalled, agent_id: null },
+    }));
   }, [task, harnessInstalled, firstInstalled]);
 
   useEffect(() => {
@@ -558,7 +597,7 @@ function ScheduleEditor({
         : undefined;
   // The model a stored task keeps while it keeps its harness and agent.
   const stored =
-    task && task.harness === draft.harness && task.agent_id === agentId ? task.model : null;
+    task && base.harness === draft.harness && base.agent_id === agentId ? base.model : null;
   const {
     model,
     picked: modelPicked,
@@ -566,7 +605,7 @@ function ScheduleEditor({
   } = useModelChoice(
     draft.harness,
     agentId,
-    `${task?.task_id ?? "new"}|${draft.harness}|${agentId ?? ""}`,
+    `${form.agentTaken}|${draft.harness}|${agentId ?? ""}`,
     stored,
     remote === null ? null : (remoteModels?.models ?? []),
   );
@@ -588,7 +627,7 @@ function ScheduleEditor({
     modelEffortsOf(detectedModel(models, model.trim())),
     isDefaultModelChoice(model, models) ? agent?.efforts : undefined,
   );
-  const storedEffort = stored === model ? task?.reasoning_effort : null;
+  const storedEffort = stored === model ? base.reasoning_effort : null;
   const efforts =
     storedEffort && !keptEffort(storedEffort, offeredEfforts)
       ? [storedEffort, ...offeredEfforts]
@@ -600,7 +639,6 @@ function ScheduleEditor({
   const fastOffered =
     draft.fast === true ||
     newThreadFastSupported(draft.harness, draft.host, model, Object.values(threads ?? {}));
-  const patch = (next: Partial<ScheduleDraft>) => setDraft({ ...draft, ...next });
   const save = async () => {
     // What the person picked is saved as it is. An untouched field keeps a
     // stored task's model (the placeholder included); on a new task it saves
@@ -624,16 +662,37 @@ function ScheduleEditor({
     // Choosing a harness that is not installed is refused; a stored task left
     // on its own harness may still be saved (its run reports the missing CLI).
     const harnessChanged =
-      !task || task.harness !== current.harness || task.agent_id !== current.agent_id;
+      !task || base.harness !== current.harness || base.agent_id !== current.agent_id;
     if (!harnessInstalled && harnessChanged) {
       found.harness = t("schedules.validate.harnessNotInstalled");
     }
     setErrors(found);
     if (Object.keys(found).length > 0) return;
+    const sent = changes.current;
+    const told = conflict?.now ?? null;
+    let clash: typeof conflict = null;
+    setConflict(null);
+    setSaveError(null);
+    setKept(false);
     const saved = task
-      ? await schedules.updateSchedule(task.task_id, current)
+      ? await schedules.saveSchedule(task.task_id, (now) => {
+          if (!now) return current;
+          const merged = draftToSave(form, current, draftOf(now), told);
+          if (merged.conflicts.length === 0) return merged.draft;
+          clash = { parts: merged.conflicts, now: draftOf(now) };
+          return null;
+        })
       : await schedules.createSchedule(current);
-    if (saved) onClose();
+    if (!saved) {
+      setConflict(clash);
+      if (!clash) setSaveError(schedules.getSchedulesState().saveError);
+      return;
+    }
+    const done = changes.current === sent;
+    // What was written meanwhile stays, now as a change to what was saved.
+    setForm((latest) => followTask(latest, draftOf(saved), draft));
+    setKept(!done);
+    onSaved(saved, done);
   };
 
   return (
@@ -780,10 +839,15 @@ function ScheduleEditor({
                 const agent = value.slice(4) || (agents[0]?.id ?? null);
                 // The model starts over on the agent's own default (see
                 // `useModelChoice` above).
-                patch({ harness: "acp", agent_id: agent, ...noFast });
+                patch({ harness: "acp", agent_id: agent, model: base.model, ...noFast });
                 return;
               }
-              patch({ harness: value as HarnessKind, agent_id: null, ...noFast });
+              patch({
+                harness: value as HarnessKind,
+                agent_id: null,
+                model: base.model,
+                ...noFast,
+              });
             }}
           />
         </div>
@@ -804,7 +868,10 @@ function ScheduleEditor({
                 : harnessLabel(draft.harness)
             }
             value={model}
-            onChange={pickModel}
+            onChange={(next) => {
+              pickModel(next);
+              patch({ model: next });
+            }}
             ariaLabel={t("sourceControl.model")}
             {...(agentPicksModel ? { placeholder: t("dialogs:newThread.agent.agentPicks") } : {})}
             className="w-80 phone:w-full"
@@ -919,6 +986,10 @@ function ScheduleEditor({
           <span className="note err" role="alert">
             {saveError}
           </span>
+        ) : conflict ? (
+          <span className="note" role="alert">
+            {t("schedules.editor.conflict", { parts: describeParts(conflict.parts) })}
+          </span>
         ) : Object.keys(errors).length > 0 ? (
           <span className="note" role="alert">
             {t("schedules.editor.fixFields")}
@@ -926,6 +997,10 @@ function ScheduleEditor({
         ) : offline ? (
           <span className="note" role="status">
             {t("scope.notReached")}
+          </span>
+        ) : kept ? (
+          <span className="note" role="status">
+            {t("schedules.editor.savedBefore")}
           </span>
         ) : null}
         <button type="button" className="q-btn ghost" onClick={onClose}>
@@ -937,7 +1012,7 @@ function ScheduleEditor({
           disabled={saving || on?.online === false}
           onClick={() => void save()}
         >
-          {saving ? t("common:saving") : t("schedules.editor.save")}
+          <SwapLabel labels={[t("schedules.editor.save"), t("common:saving")]} on={saving} />
         </button>
       </div>
     </section>
@@ -1049,7 +1124,10 @@ function TaskRow({
             aria-label={t("schedules.task.runLabel", { name: task.name })}
             onClick={() => void run()}
           >
-            {running ? t("forges.device.starting") : t("schedules.task.run")}
+            <SwapLabel
+              labels={[t("schedules.task.run"), t("forges.device.starting")]}
+              on={running}
+            />
           </button>
         ) : null}
         {/* The rest folds into a menu, as an access key's row does, so every
@@ -1134,14 +1212,27 @@ function ComputerSchedules({ part }: { part: SettingsComputer }) {
           harnesses,
         }}
       >
-        <ComputerTasks computer={part.computer.key} online={part.computer.online} />
+        <ComputerTasks
+          computer={part.computer.key}
+          online={part.computer.online}
+          waiting={part.computer.waiting === true}
+        />
       </ScheduleComputerContext.Provider>
     </SchedulesStoreContext.Provider>
   );
 }
 
 /** One computer's tasks, their editor and their runs. */
-function ComputerTasks({ computer, online }: { computer: MachineKey; online: boolean }) {
+function ComputerTasks({
+  computer,
+  online,
+  waiting,
+}: {
+  computer: MachineKey;
+  online: boolean;
+  /** Not reached now, but not given up on yet: still loading (ADR-297). */
+  waiting: boolean;
+}) {
   const schedules = useSchedulesStore();
   const { t } = useTranslation(["settings", "common"]);
   const host = useApp((state) => sliceFor(computer, state)?.localHostId ?? null);
@@ -1156,7 +1247,17 @@ function ComputerTasks({ computer, online }: { computer: MachineKey; online: boo
   const runsError = schedules.useSchedules((state) => state.runsError);
   const runs = schedules.useSchedules((state) => state.runs);
 
-  const [editing, setEditing] = useState<ScheduleTask | "new" | null>(null);
+  // Each opening is its own session, so a late save closes only the form it was
+  // sent from. Edit on the task that is open leaves what is written in it.
+  const [editing, setEditing] = useState<{ session: number; task: ScheduleTask | null } | null>(
+    null,
+  );
+  const sessions = useRef(0);
+  const edit = (task: ScheduleTask | null) => {
+    if (editing && editing.task?.task_id === task?.task_id) return;
+    sessions.current += 1;
+    setEditing({ session: sessions.current, task });
+  };
   const [historyFor, setHistoryFor] = useState<ScheduleTaskId | null>(null);
   const [removing, setRemoving] = useState<ScheduleTask | null>(null);
 
@@ -1185,11 +1286,6 @@ function ComputerTasks({ computer, online }: { computer: MachineKey; online: boo
 
   return (
     <>
-      {error ? (
-        <p className="q-muted" role="alert">
-          {error.message}
-        </p>
-      ) : null}
       {saveError ? (
         <p role="alert" style={{ color: "var(--danger)" }}>
           {saveError}
@@ -1198,11 +1294,16 @@ function ComputerTasks({ computer, online }: { computer: MachineKey; online: boo
 
       {editing ? (
         <ScheduleEditor
-          key={editing === "new" ? "new" : editing.task_id}
-          task={editing === "new" ? null : editing}
+          key={editing.session}
+          task={editing.task}
           host={host ?? ""}
           timezone={timezone}
           onClose={() => setEditing(null)}
+          onSaved={(saved, done) =>
+            setEditing((open) =>
+              open?.session !== editing.session ? open : done ? null : { ...open, task: saved },
+            )
+          }
         />
       ) : null}
 
@@ -1215,27 +1316,35 @@ function ComputerTasks({ computer, online }: { computer: MachineKey; online: boo
               type="button"
               className="q-btn secondary"
               disabled={!host}
-              onClick={() => setEditing("new")}
+              onClick={() => edit(null)}
             >
               <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
               {t("schedules.newTask")}
             </button>
           </div>
         </div>
-        {!loaded && online ? (
+        {/* What failed stands where the list would, under a heading that stays. */}
+        {error ? (
+          <p className="q-muted" role="alert">
+            {error.message}
+          </p>
+        ) : null}
+        {!loaded && (online || waiting) ? (
           <LoadingState label={t("common:loading")}>
             <SkeletonFields rows={3} />
           </LoadingState>
         ) : !loaded ? (
           <p className="q-muted">{t("worktrees.offline")}</p>
         ) : tasks.length === 0 ? (
-          <p className="q-muted">{t("schedules.empty")}</p>
+          error ? null : (
+            <p className="q-muted">{t("schedules.empty")}</p>
+          )
         ) : (
           tasks.map((task) => (
             <TaskRow
               key={task.task_id}
               task={task}
-              onEdit={() => setEditing(task)}
+              onEdit={() => edit(task)}
               onHistory={() => openHistory(task.task_id)}
               onDelete={() => setRemoving(task)}
             />

@@ -58,7 +58,7 @@ function useTerminalColors(): ITheme {
  * (ADR-232). The computer in it is the one in front; the thread is a sample.
  */
 export function AppearancePreview() {
-  const { t } = useTranslation(["settings", "thread"]);
+  const { t } = useTranslation(["settings", "threadShell"]);
   const math = useMathRendering();
   const { titlebarTint } = useAppearance();
   const terminal = useTerminalColors();
@@ -74,7 +74,7 @@ export function AppearancePreview() {
       className="q-ap-stage q-settings-plot"
       style={color ? ({ "--mc": MACHINE_COLORS[color] } as CSSProperties) : undefined}
     >
-      <div className="q-ap-label">{t("thread:panel.preview")}</div>
+      <div className="q-ap-label">{t("threadShell:panel.preview")}</div>
       <div className="q-ap" role="img" aria-label={t("appearance.preview.label")}>
         <div className={tinted ? "bar tinted" : "bar"}>
           <span className="ttl">{t("appearance.editor.preview.title")}</span>

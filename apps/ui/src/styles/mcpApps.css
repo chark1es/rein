@@ -13,6 +13,21 @@
   background: transparent;
 }
 
+/* Not drawn until its height is known. It is laid out all the same: an app
+   measures itself, and a frame that is not displayed may be given no frames. */
+.q-mcp-app-stage {
+  position: relative;
+}
+.q-mcp-app-wait {
+  position: absolute;
+  inset: 0;
+  border-radius: 10px;
+}
+.q-mcp-app-frame[data-waiting] {
+  opacity: 0;
+  pointer-events: none;
+}
+
 /* The app asked for a border (`prefersBorder`). */
 .q-mcp-app.bordered .q-mcp-app-frame {
   border: 1px solid var(--line);
@@ -114,6 +129,6 @@
 }
 
 .q-mcp-app-ask .q-btn:disabled {
-  opacity: 0.55;
+  opacity: var(--disabled-opacity);
   cursor: default;
 }

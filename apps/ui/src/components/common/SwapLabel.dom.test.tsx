@@ -2,7 +2,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { SwapLabel } from "./SwapLabel";
+import { SwapLabel, SwapText } from "./SwapLabel";
 
 afterEach(cleanup);
 
@@ -33,5 +33,25 @@ describe("SwapLabel", () => {
   it("takes a label once, whichever states share it", () => {
     render(<SwapLabel labels={["Copy", "Copy", "Copied"]} />);
     expect(document.querySelectorAll(".q-swap-i")).toHaveLength(2);
+  });
+});
+
+describe("SwapText", () => {
+  it("says one of the texts and keeps the others' room, wrapping", () => {
+    const texts = ["A long hint about what it does.", "Sign in first."];
+    const { container, rerender } = render(<SwapText texts={texts} on={0} />);
+    expect(container.textContent).toBe(texts[0]);
+    expect(container.querySelector(".q-swap-lines")).not.toBeNull();
+    rerender(<SwapText texts={texts} on={1} />);
+    expect(container.textContent).toBe("Sign in first.");
+    expect(container.querySelector<HTMLElement>("[data-text]")?.dataset.text).toBe(texts[0]);
+  });
+
+  it("says nothing before it is known which is true, and keeps the room of each", () => {
+    const texts = ["Tools are on.", "No tools are offered to these sessions."];
+    const { container } = render(<SwapText texts={texts} on={null} />);
+    expect(container.textContent).toBe("");
+    const room = [...container.querySelectorAll<HTMLElement>("[data-text]")];
+    expect(room.map((node) => node.dataset.text)).toEqual(texts);
   });
 });

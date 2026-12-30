@@ -118,6 +118,10 @@ One probe runs per agent at a time: the Check control stays busy until the origi
 an edit cannot start a second handshake. A probe never holds the connection: other requests on the
 same socket keep answering while an agent finishes its handshake.
 
+During `session/load`, each update from the requested session starts a fresh
+two-minute wait. Updates from other sessions do not extend it. The whole
+replay has a 30-minute limit.
+
 A `session/resume` or `session/load` reply may name the session without repeating its catalogue. The
 agent already knows the thread's model and mode from the session it is continuing, so rein keeps the
 saved model and sends the prompt rather than rejecting it against an empty list. The mode is the

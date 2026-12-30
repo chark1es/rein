@@ -5,7 +5,6 @@ import type { ThreadSummary } from "@/gen";
 import {
   addReference,
   type ComposerReference,
-  latestReply,
   MAX_REFERENCES,
   mergeReferences,
   parseReferences,
@@ -13,12 +12,11 @@ import {
   referenceMemorySizes,
   referencesKey,
   resetReferenceMemory,
-  serializeMessage,
   subscribeReferences,
-  threadIdFromLink,
   writeReferences,
 } from "@/lib/composerReferences";
 import type { ThreadLog } from "@/lib/store/projection";
+import { latestReply, serializeMessage, threadIdFromLink } from "./referenceText";
 
 const threadRef: ComposerReference = {
   kind: "thread",

@@ -9,12 +9,22 @@
 
 /**
  * The caches' stores: one index row and one list per host, one row per saved
- * log; and, in the images' own database, one row per image and its index.
+ * log; in the images' own database, one row per image and its index; and in the
+ * one for unsaved IDE work, the same for each piece of it (`keptWork.ts`).
  */
-export type CacheStoreName = "hosts" | "lists" | "logs" | "targets" | "images" | "imageIndex";
+export type CacheStoreName =
+  | "hosts"
+  | "lists"
+  | "logs"
+  | "targets"
+  | "images"
+  | "imageIndex"
+  | "work"
+  | "workIndex";
 
 const STORES: readonly CacheStoreName[] = ["hosts", "lists", "logs", "targets"];
 const IMAGE_STORES: readonly CacheStoreName[] = ["images", "imageIndex"];
+const WORK_STORES: readonly CacheStoreName[] = ["work", "workIndex"];
 
 /** A row in any cache store. */
 export type CacheRow = { key: string };
@@ -23,6 +33,11 @@ export type CacheRow = { key: string };
 export type GenerationRow = CacheRow & { id: string };
 /** A row and the store it goes to. */
 export type StoredRow = { store: CacheStoreName; row: CacheRow };
+/** What a transaction writes and deletes. */
+export type CacheChange = {
+  put?: readonly StoredRow[];
+  drop?: readonly { store: CacheStoreName; key: string }[];
+};
 
 export interface CacheBackend {
   get<T extends CacheRow>(store: CacheStoreName, key: string): Promise<T | undefined>;
@@ -30,13 +45,13 @@ export interface CacheBackend {
   put<T extends CacheRow>(store: CacheStoreName, row: T): Promise<void>;
   delete(store: CacheStoreName, key: string): Promise<void>;
   /**
-   * Writes every row in one transaction, only while the generation row at
-   * `key` still has `id` (null: there is none). False, with nothing written,
-   * when another tab emptied the database since.
+   * Reads every row of `index` and carries out what `decide` makes of them, in
+   * one transaction: what it looked at is still so when its writes land,
+   * whatever other tabs do. False, with nothing changed, when it answers null.
    */
-  putWhile(
-    guard: { store: CacheStoreName; key: string; id: string | null },
-    rows: readonly StoredRow[],
+  change(
+    index: CacheStoreName,
+    decide: (rows: readonly CacheRow[]) => CacheChange | null,
   ): Promise<boolean>;
   /** Empties every store and leaves only `row` in `store`, in one transaction. */
   reset(store: CacheStoreName, row: GenerationRow): Promise<void>;
@@ -45,7 +60,7 @@ export interface CacheBackend {
 /** A backend kept in memory: tests, and browsers without IndexedDB. */
 export function memoryBackend(): CacheBackend {
   const stores = new Map<CacheStoreName, Map<string, CacheRow>>(
-    [...STORES, ...IMAGE_STORES].map((name) => [name, new Map()]),
+    [...STORES, ...IMAGE_STORES, ...WORK_STORES].map((name) => [name, new Map()]),
   );
   const rows = (store: CacheStoreName) => stores.get(store) ?? new Map<string, CacheRow>();
   // Rows are copied in and out, as IndexedDB's structured clone does, so a
@@ -64,11 +79,11 @@ export function memoryBackend(): CacheBackend {
     delete: async (store, key) => {
       rows(store).delete(key);
     },
-    putWhile: async (guard, writes) => {
-      const now = rows(guard.store).get(guard.key) as GenerationRow | undefined;
-      if ((now?.id ?? null) !== guard.id) return false;
-      for (const { store, row } of writes) rows(store).set(row.key, copy(row));
-      return true;
+    change: async (index, decide) => {
+      const change = decide([...rows(index).values()].map(copy));
+      for (const { store, row } of change?.put ?? []) rows(store).set(row.key, copy(row));
+      for (const { store, key } of change?.drop ?? []) rows(store).delete(key);
+      return change !== null;
     },
     reset: async (store, row) => {
       for (const each of stores.values()) each.clear();
@@ -90,6 +105,8 @@ function storageError(kind: string): Error {
 export const THREAD_CACHE_DB = "rein-thread-cache";
 /** The one that holds chat images (ADR-297). */
 export const IMAGE_CACHE_DB = "rein-image-cache";
+/** The one that holds unsaved IDE work (ADR-309). */
+export const KEPT_WORK_DB = "rein-kept-work";
 const DB_VERSION = 1;
 
 /** Which database a backend is, and whether it goes on in memory without it. */
@@ -104,6 +121,13 @@ const THREADS: DatabaseOptions = { name: THREAD_CACHE_DB, stores: STORES, memory
 export const IMAGES: DatabaseOptions = {
   name: IMAGE_CACHE_DB,
   stores: IMAGE_STORES,
+  memoryFallback: false,
+};
+
+/** Work in this page's memory is the IDE's own, and says so: never a second, silent copy. */
+export const WORK: DatabaseOptions = {
+  name: KEPT_WORK_DB,
+  stores: WORK_STORES,
   memoryFallback: false,
 };
 
@@ -268,22 +292,23 @@ export function indexedDbBackend(
         (memory) => memory.delete(store, key),
       );
     },
-    putWhile: (guard, writes) =>
+    change: (index, decide) =>
       run(
         async (db) => {
-          let wrote = false;
+          let changed = false;
           await transactAll(db, (objects) => {
-            const current = objects(guard.store).get(guard.key);
-            current.onsuccess = () => {
-              const row = current.result as GenerationRow | undefined;
-              if ((row?.id ?? null) !== guard.id) return;
-              for (const write of writes) objects(write.store).put(write.row);
-              wrote = true;
+            const all = objects(index).getAll();
+            all.onsuccess = () => {
+              const change = decide(all.result as CacheRow[]);
+              if (!change) return;
+              for (const { store, row } of change.put ?? []) objects(store).put(row);
+              for (const { store, key } of change.drop ?? []) objects(store).delete(key);
+              changed = true;
             };
           });
-          return wrote;
+          return changed;
         },
-        (memory) => memory.putWhile(guard, writes),
+        (memory) => memory.change(index, decide),
       ),
     reset: (store, row) =>
       run(

@@ -40,10 +40,19 @@ export type FakeIndexedDb = {
   failWrites(name: string, store: string): void;
   /** Lets writes to `store` in database `name` succeed again. */
   allowWrites(name: string, store: string): void;
+  /** The next write to `name` lands, but the page is told that it failed. */
+  loseNextAnswer(name: string): void;
   /** The rows of one store, or undefined when the database or store is missing. */
   rows(name: string, store: string): Map<unknown, Row> | undefined;
   /** Keeps a connection to `name` open, like another tab; returns its release. */
   holdConnection(name: string): () => void;
+  /**
+   * Closes every connection to `name`, as a browser does on its own: with a
+   * `close` event, or without one, so that only the next transaction tells.
+   */
+  closeByBrowser(name: string, say: boolean): void;
+  /** Tells every connection to `name` that another tab wants to upgrade it. */
+  versionChange(name: string): void;
   /** Connections to `name` opened through the factory and not yet closed. */
   openConnections(name: string): number;
   /** How many `deleteDatabase` calls the factory received. */
@@ -53,10 +62,13 @@ export type FakeIndexedDb = {
 export function fakeIndexedDb(): FakeIndexedDb {
   const databases = new Map<string, FakeDatabase>();
   const failing = new Set<string>();
+  const losing = new Set<string>();
   const held = new Map<string, number>();
   const open = new Map<string, number>();
   /** Per name: a queued delete, and the opens waiting behind it. */
   const queued = new Map<string, Array<() => void>>();
+  /** The connections handed out, by name. */
+  const handed = new Map<string, IDBDatabase[]>();
   let deletes = 0;
 
   const bump = (counts: Map<string, number>, name: string, by: number) =>
@@ -65,6 +77,10 @@ export function fakeIndexedDb(): FakeIndexedDb {
   function connection(name: string, database: FakeDatabase): IDBDatabase {
     let closed = false;
     const transaction = (storeNames: string | string[], mode: IDBTransactionMode) => {
+      if (closed) {
+        // i18n-ignore-next-line: a test fake's own error, never shown to a person
+        throw new DOMException("The database connection is closing.", "InvalidStateError");
+      }
       const pending: Array<() => void> = [];
       const tx = {
         error: null as Error | null,
@@ -109,8 +125,18 @@ export function fakeIndexedDb(): FakeIndexedDb {
         },
       };
       setTimeout(() => {
+        const before = [storeNames].flat().flatMap((name) => {
+          const store = database.stores.get(name);
+          return store ? [{ store, rows: new Map(store.rows) }] : [];
+        });
         for (const step of pending) step();
         if (tx.error) {
+          // All of a transaction or none of it.
+          for (const { store, rows } of before) store.rows = rows;
+          tx.onerror?.();
+        } else if (mode === "readwrite" && losing.delete(name)) {
+          // i18n-ignore-next-line: a test fake's own error, never shown to a person
+          tx.error = new Error("the answer was lost");
           tx.onerror?.();
         } else {
           tx.oncomplete?.();
@@ -118,18 +144,23 @@ export function fakeIndexedDb(): FakeIndexedDb {
       }, 0);
       return tx;
     };
-    return {
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      bump(open, name, -1);
+    };
+    const made = {
+      onclose: null,
+      onversionchange: null,
       objectStoreNames: { contains: (store: string) => database.stores.has(store) },
       createObjectStore: (store: string, options: { keyPath: string }) => {
         database.stores.set(store, { keyPath: options.keyPath, rows: new Map() });
       },
       transaction,
-      close: () => {
-        if (closed) return;
-        closed = true;
-        bump(open, name, -1);
-      },
+      close,
     } as unknown as IDBDatabase;
+    handed.set(name, [...(handed.get(name) ?? []), made]);
+    return made;
   }
 
   function finishOpen(name: string, req: Handlers & { onupgradeneeded: (() => void) | null }) {
@@ -189,6 +220,7 @@ export function fakeIndexedDb(): FakeIndexedDb {
     factory,
     databases,
     failWrites: (name, store) => failing.add(`${name}/${store}`),
+    loseNextAnswer: (name) => void losing.add(name),
     allowWrites: (name, store) => failing.delete(`${name}/${store}`),
     rows: (name, store) => databases.get(name)?.stores.get(store)?.rows,
     holdConnection(name) {
@@ -199,6 +231,17 @@ export function fakeIndexedDb(): FakeIndexedDb {
         released = true;
         release(name);
       };
+    },
+    closeByBrowser(name, say) {
+      for (const database of handed.get(name) ?? []) {
+        database.close();
+        if (say) database.onclose?.(new Event("close"));
+      }
+    },
+    versionChange(name) {
+      for (const database of handed.get(name) ?? []) {
+        database.onversionchange?.(new Event("versionchange") as IDBVersionChangeEvent);
+      }
     },
     openConnections: (name) => open.get(name) ?? 0,
     deleteCalls: () => deletes,

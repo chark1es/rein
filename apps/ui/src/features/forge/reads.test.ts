@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ReinClient } from "@/lib/client/client";
-import { mayAct, type PrNow, type PrReads, type ReadStamp, sameCommit } from "./reads";
+import { mayAct, type PrNow, type PrReads, type ReadStamp, sameCommit, unknownHead } from "./reads";
 
 const client = {} as ReinClient;
 const A = "a".repeat(40);
@@ -31,7 +31,7 @@ const all = (change: PrReads = {}): PrReads => ({
   diff: stamp(),
   checks: stamp({ base: null }),
   comments: stamp({ head: null }),
-  tools: stamp({ head: null }),
+  tools: stamp({ base: null }),
   thread: stamp(),
   folder: stamp(),
   ...change,
@@ -79,6 +79,67 @@ describe("what may be done with what was read", () => {
 
   it("runs checks again only for the commit on screen", () => {
     expect(mayAct("rerun", all({ checks: stamp({ head: B, base: null }) }), now)).toBe(false);
+  });
+
+  it("takes nothing of an earlier round for a new one, though the commit is the same", () => {
+    const later = { ...now, round: 2 };
+    const header = stamp({ round: 2 });
+    for (const [act, part] of [
+      ["decide", "actions"],
+      ["decide", "diff"],
+      ["rerun", "checks"],
+      ["review", "tools"],
+      ["lines", "diff"],
+    ] as const) {
+      const fresh = Object.fromEntries(
+        Object.entries(all()).map(([name, read]) => [name, read && { ...read, round: 2 }]),
+      ) as PrReads;
+      expect(mayAct(act, fresh, later)).toBe(true);
+      expect(mayAct(act, { ...fresh, header, [part]: stamp() }, later)).toBe(false);
+    }
+  });
+
+  it.each([
+    ["the header's own read", { header: stamp({ forgeHead: B }) }],
+    ["pushed checks", { checks: stamp({ head: B, base: null }) }],
+    ["what the account can do", { actions: stamp({ head: B }) }],
+    ["the review tools", { tools: stamp({ head: B, base: null }) }],
+  ])("holds every decision once %s names a newer commit", (_what, change) => {
+    for (const act of [
+      "decide",
+      "review",
+      "rerun",
+      "resolve",
+      "start",
+      "stack",
+      "lines",
+    ] as const) {
+      expect(mayAct(act, all(change), now)).toBe(false);
+    }
+    // Words are not about a commit.
+    expect(mayAct("reply", all(change), now)).toBe(true);
+  });
+
+  it("is not held by a part that is late: the header knew its commit and stood by its own", () => {
+    const header = stamp({ passed: [B] });
+    const late = all({ header, checks: stamp({ head: B, base: null }) });
+    for (const act of ["decide", "review", "stack", "start", "lines"] as const) {
+      expect(mayAct(act, late, now)).toBe(true);
+    }
+    // They are still another commit's checks, and still not news.
+    expect(mayAct("rerun", late, now)).toBe(false);
+    expect(unknownHead(late, now)).toBeNull();
+    // What needs the part itself waits for it.
+    expect(mayAct("review", all({ header, tools: stamp({ head: B }) }), now)).toBe(false);
+
+    const C = "c".repeat(40);
+    const news = all({ header, checks: stamp({ head: C, base: null }) });
+    expect(unknownHead(news, now)).toBe(C);
+    expect(mayAct("decide", news, now)).toBe(false);
+    // The forge's own word is not outlived by anything.
+    expect(mayAct("decide", all({ header: stamp({ forgeHead: B, passed: [B] }) }), now)).toBe(
+      false,
+    );
   });
 
   it("decides nothing in doubt or on the way to other commits, but still takes words", () => {

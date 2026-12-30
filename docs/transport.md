@@ -314,6 +314,10 @@ including older removals or recovery from a sidecar that records only denied
 keys. Neither refusal grants access. Older daemons could send `revoked` for
 temporary loss of access too.
 
+The reason is a hint, not a proof: `Reject` is sent before the channel is encrypted, so anyone on the path
+can fake it. The app hides what it keeps of that computer and deletes nothing for it
+(`keptDataAccess`, ADR-297).
+
 ### Rekey and replay
 
 Each path rekeys after a configurable message or byte budget (`RekeyLimits`,
@@ -1454,7 +1458,8 @@ every re-dial, and a fresh restart dials the current addresses.
   the device key is allowlisted only after a successful handshake.
 - An impostor daemon: the device pins the daemon's X25519 key.
 - Replay of old records: Noise nonces plus session sequence windows.
-- A revoked device: the daemon rejects its static key with `revoked`.
+- A revoked device: the daemon rejects its static key with `revoked`. The device
+  treats that as unproven: it hides the computer's data and keeps it for 7 days.
 - Silent corruption: ChaCha20-Poly1305 authenticates every record and the
   handshake hash binds both static keys.
 

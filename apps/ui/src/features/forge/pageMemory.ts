@@ -18,16 +18,15 @@ import type { Access } from "./route/account";
 import { repoKey } from "./route/choice";
 import type { WorkspaceRemotes } from "./route/useWorkspaceRemotes";
 
-/** Whose memory it is: the computer's key, and its daemon's own host id. Null while not known. */
+/**
+ * Whose memory it is: the key of the computer in front, null for none, and its
+ * daemon's own host id, null until the daemon said it.
+ */
 export type Owner = { machine: string | null; host: string | null };
 
-const NOBODY: Owner = { machine: null, host: null };
-
-/** Whether both can be the same computer: what one of them does not say decides nothing. */
+/** Whether both are the same computer. A host that is not known yet decides nothing. */
 export function sameOwner(a: Owner, b: Owner): boolean {
-  return (["machine", "host"] as const).every(
-    (part) => a[part] === null || b[part] === null || a[part] === b[part],
-  );
+  return a.machine === b.machine && (a.host === null || b.host === null || a.host === b.host);
 }
 
 /** Names one list: the account that reads it, its repository, and which rows. */
@@ -64,6 +63,12 @@ export const MAX_PATCH_CHARS = 3_000_000;
  * and lives in memory only.
  */
 export class PrMemory {
+  /**
+   * Counts how often what was read stopped counting: access was refused, or an
+   * account may do something else. A read from before is not current after it,
+   * on whichever page or layout it was made.
+   */
+  era = 0;
   access: Access | null = null;
   remotes: WorkspaceRemotes = new Map();
   repo: ForgeRepoRef | null = null;
@@ -79,7 +84,8 @@ export class PrMemory {
   readonly ahead = new ReadAhead<ForgePullRequest>();
   private readonly details = new Recent<DetailMemory>(MAX_DETAILS);
 
-  constructor(public owner: Owner) {}
+  /** Null while only a computer that is not in front was read through this client. */
+  constructor(public owner: Owner | null) {}
 
   /**
    * Takes the accounts just read. The ones known before are returned when
@@ -132,6 +138,7 @@ export class PrMemory {
    * goes, whichever read said so, and with it the reads on their way.
    */
   forgetRepo(account: string | null, repo: ForgeRepoRef): void {
+    this.era += 1;
     const mine = JSON.stringify([account, repoKey(repo)]).slice(0, -1);
     this.lists.drop((key) => key.startsWith(`${mine},`));
     this.details.drop((key) => {
@@ -144,6 +151,7 @@ export class PrMemory {
 
   /** Everything an account read: rows, pull requests and reads on their way. */
   forgetRead(): void {
+    this.era += 1;
     this.lists.clear();
     this.details.clear();
     this.ahead.clear();
@@ -156,12 +164,13 @@ let memories = new WeakMap<ReinClient, PrMemory>();
 
 /**
  * What was read through `client`. Another `owner` than before is another
- * computer, or another daemon at the same address: it starts empty.
+ * computer, or another daemon at the same address: it starts empty. Without one
+ * it is asked for the client alone.
  */
-export function prMemory(client: ReinClient, owner: Owner = NOBODY): PrMemory {
+export function prMemory(client: ReinClient, owner: Owner | null = null): PrMemory {
   const known = memories.get(client);
-  if (known && sameOwner(known.owner, owner)) {
-    if (owner.host !== null) known.owner = owner;
+  if (known && (!owner || !known.owner || sameOwner(known.owner, owner))) {
+    if (owner && (!known.owner || owner.host !== null)) known.owner = owner;
     return known;
   }
   const memory = new PrMemory(owner);

@@ -1,3 +1,7 @@
+import "@/styles/pages.css";
+import "@/styles/viewParts.css";
+
+import { EmptyState } from "@/components/common/EmptyState";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { Tip } from "@/components/ui/tooltip";
 import "@/styles/settings.css";
@@ -31,7 +35,8 @@ import type { HarnessKind, HostId, McpServerView } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { HARNESS_LABELS, harnessSeed, machineSeed } from "@/lib/entities";
-import { formatAge, formatClockUnit, formatRelativeTime, i18n } from "@/lib/i18n";
+import { formatAge, i18n } from "@/lib/i18n";
+import { formatClockUnit, formatRelativeTime } from "@/lib/i18n/durations";
 import { setLibrarySelected, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import {
@@ -682,7 +687,7 @@ function Activity({ server }: { server: McpServerView }) {
   );
 }
 
-function EmptyState({
+function NoServers({
   detected,
   onAdd,
   onImport,
@@ -694,11 +699,12 @@ function EmptyState({
   const { t } = useTranslation(["library", "dialogs", "common"]);
   const found = detected?.count ?? 0;
   return (
-    <div className="q-center-empty">
-      <div className="q-empty q-box" style={{ alignItems: "flex-start", padding: 0 }}>
-        <h3>{t("mcp.empty.title")}</h3>
-        <p>{t("mcp.empty.body")}</p>
-        <div className="flex flex-wrap gap-2">
+    <EmptyState
+      fill
+      title={t("mcp.empty.title")}
+      description={t("mcp.empty.body")}
+      action={
+        <>
           <Button onClick={onAdd}>
             <PlusIcon className="q-icon s14" aria-hidden /> {t("dialogs:mcp.server.add")}
           </Button>
@@ -709,9 +715,9 @@ function EmptyState({
               on={found > 0}
             />
           </Button>
-        </div>
-      </div>
-    </div>
+        </>
+      }
+    />
   );
 }
 
@@ -860,7 +866,7 @@ function ComputerMcpServers() {
                 ))}
               </LoadingState>
             ) : servers.length === 0 ? (
-              <EmptyState detected={detected} onAdd={onAdd} onImport={onImport} />
+              <NoServers detected={detected} onAdd={onAdd} onImport={onImport} />
             ) : (
               <>
                 {servers.length > 8 || query ? (

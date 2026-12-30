@@ -3,6 +3,7 @@ import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import {
   Dialog,
   DialogBody,
@@ -387,7 +388,7 @@ function Story({
             else onClose();
           }}
         >
-          {last ? t("common:done") : t("recap.next")}
+          <SwapLabel labels={[t("recap.next"), t("common:done")]} on={last} />
         </button>
       </DialogFooter>
     </>

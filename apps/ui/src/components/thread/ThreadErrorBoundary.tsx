@@ -1,6 +1,7 @@
 import { ChevronLeftIcon, CircleAlertIcon, CopyIcon, RefreshCwIcon } from "lucide-react";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
+import { EmptyState } from "@/components/common/EmptyState";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { goUp } from "@/lib/platform/goBack";
@@ -21,7 +22,7 @@ export function ThreadDrawFailed({
   error: Error;
   onRetry: () => void;
 }) {
-  const { t } = useTranslation(["thread", "common"]);
+  const { t } = useTranslation(["threadShell", "common"]);
   const isPhone = useIsPhone();
   const title = useApp((state) => state.threads[threadId]?.title) ?? t("header.thread");
   const back = () => goUp({ kind: "inbox" });
@@ -37,7 +38,7 @@ export function ThreadDrawFailed({
             <span className="ttl" />
           </div>
           <div className="q-ph-th-title">
-            <div className="q-ph-th-name" title={title}>
+            <div className="q-ph-th-name" dir="auto" title={title}>
               {title}
             </div>
           </div>
@@ -46,21 +47,22 @@ export function ThreadDrawFailed({
         <header className="q-th-head">
           <div className="q-th-titles">
             <div className="q-th-crumb">
-              <h1 className="q-th-name">{title}</h1>
+              <h1 className="q-th-name" dir="auto">
+                {title}
+              </h1>
             </div>
           </div>
         </header>
       )}
-      <div className="q-center-empty">
-        <div className="q-empty w-fit max-w-115" style={{ padding: 0 }} role="alert">
-          <span className="q-danger">
-            <CircleAlertIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-          </span>
-          <h3 style={{ fontSize: 16, lineHeight: "24px", marginTop: 10 }}>
-            {t("pane.drawFailed")}
-          </h3>
-          <p className="m-0">{t("pane.drawFailedBody")}</p>
-          <div className="flex gap-2">
+      <EmptyState
+        fill
+        tone="error"
+        role="alert"
+        icon={CircleAlertIcon}
+        title={t("pane.drawFailed")}
+        description={t("pane.drawFailedBody")}
+        action={
+          <>
             <button type="button" className="q-btn primary" onClick={onRetry}>
               <RefreshCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
               {t("common:retry")}
@@ -70,37 +72,38 @@ export function ThreadDrawFailed({
                 {t("header.back")}
               </button>
             )}
-          </div>
-          {/* The raw failure is for a bug report, not the person: behind the
+          </>
+        }
+      >
+        {/* The raw failure is for a bug report, not the person: behind the
               same disclosure as a thread that failed to load. */}
-          <Collapsible className="self-stretch text-xs text-muted-foreground">
-            <CollapsibleTrigger className="text-xs">{t("pane.details")}</CollapsibleTrigger>
-            <CollapsiblePanel>
-              <dl className="q-kv" style={{ marginTop: 10, textAlign: "left" }}>
-                <dt>{t("pane.thread")}</dt>
-                <dd className="q-num">{threadId}</dd>
-                <dt>{t("pane.error")}</dt>
-                <dd>{error.message}</dd>
-              </dl>
-              <button
-                type="button"
-                className="q-btn ghost"
-                style={{ marginTop: 8, marginLeft: -10 }}
-                onClick={() => {
-                  void navigator.clipboard?.writeText(
-                    [`thread: ${threadId}`, `error: ${error.message}`, error.stack ?? ""]
-                      .join("\n")
-                      .trim(),
-                  );
-                }}
-              >
-                <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                {t("pane.copyDiagnostics")}
-              </button>
-            </CollapsiblePanel>
-          </Collapsible>
-        </div>
-      </div>
+        <Collapsible className="self-stretch text-xs text-muted-foreground">
+          <CollapsibleTrigger className="text-xs">{t("pane.details")}</CollapsibleTrigger>
+          <CollapsiblePanel>
+            <dl className="q-kv" style={{ marginTop: 10, textAlign: "left" }}>
+              <dt>{t("pane.thread")}</dt>
+              <dd className="q-num">{threadId}</dd>
+              <dt>{t("pane.error")}</dt>
+              <dd>{error.message}</dd>
+            </dl>
+            <button
+              type="button"
+              className="q-btn ghost"
+              style={{ marginTop: 8, marginLeft: -10 }}
+              onClick={() => {
+                void navigator.clipboard?.writeText(
+                  [`thread: ${threadId}`, `error: ${error.message}`, error.stack ?? ""]
+                    .join("\n")
+                    .trim(),
+                );
+              }}
+            >
+              <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+              {t("pane.copyDiagnostics")}
+            </button>
+          </CollapsiblePanel>
+        </Collapsible>
+      </EmptyState>
     </main>
   );
 }

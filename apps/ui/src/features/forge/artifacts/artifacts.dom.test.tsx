@@ -16,7 +16,7 @@ import { ForgeApi } from "../store";
 import { PrArtifacts } from "./index";
 import { ARTIFACT_CSP, isolateArtifactPage, loadArtifactPage } from "./page";
 
-await ensureNamespaces(["pullRequests", "preview"]);
+await ensureNamespaces(["pullRequests", "preview", "thread"]);
 // Loaded ahead, so no case waits for the lazy tab's code.
 await import("./ArtifactsTab");
 

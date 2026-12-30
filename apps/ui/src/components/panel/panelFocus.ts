@@ -1,7 +1,7 @@
-import { type RefObject, useLayoutEffect } from "react";
+import { type MouseEvent, type RefObject, useLayoutEffect } from "react";
 
-import { isTouchPrimary } from "@/lib/softwareKeyboard";
-import { getState, requestComposerFocus } from "@/lib/store/appStore";
+import { focusAfterPress, focusThreadBox } from "@/features/composer/autofocus";
+import { getState, togglePanel } from "@/lib/store/appStore";
 
 /**
  * Where the keyboard was before it went into the right panel. Kept outside the
@@ -11,7 +11,7 @@ let cameFrom: HTMLElement | null = null;
 
 /** Puts the focus back once a panel that held it has closed. */
 function giveFocusBack(): void {
-  const { route, layout, previewExpanded } = getState().ui;
+  const { layout, previewExpanded } = getState().ui;
   // The panel only moved: maximized, or gone with a page it does not belong to.
   if (layout.panelOpen || previewExpanded) return;
   const back = cameFrom;
@@ -20,11 +20,8 @@ function giveFocusBack(): void {
   if (document.activeElement !== null && document.activeElement !== document.body) return;
   if (back?.isConnected) back.focus({ preventScroll: true });
   if (document.activeElement !== document.body) return;
-  // The place is gone. In a conversation the message box is the way on; a
-  // finger's focus there would raise the on-screen keyboard.
-  if (route.kind === "thread" && layout.view === "thread" && !isTouchPrimary()) {
-    requestComposerFocus();
-  }
+  // The place is gone. In a conversation the message box is the way on.
+  focusThreadBox();
 }
 
 /**
@@ -47,4 +44,14 @@ export function usePanelFocusReturn(panel: RefObject<HTMLElement | null>): void 
       if (node.contains(document.activeElement)) queueMicrotask(giveFocusBack);
     };
   }, [panel]);
+}
+
+/**
+ * A press on a button that opens and closes the panel. Closed with the
+ * pointer, a press leaves the focus on the button, or in WebKit nowhere: the
+ * message box takes it, as when the thread was opened.
+ */
+export function pressPanelToggle(event: MouseEvent<HTMLElement>): void {
+  togglePanel();
+  if (!getState().ui.layout.panelOpen) focusAfterPress(event.currentTarget);
 }
