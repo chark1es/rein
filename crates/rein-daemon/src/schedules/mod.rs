@@ -681,6 +681,9 @@ impl ScheduleService {
             Err(AdmissionError::Busy(_)) => Err(ScheduleServiceError::Conflict(
                 "A run for this task is already starting.".into(),
             )),
+            Err(AdmissionError::Held) => Err(ScheduleServiceError::Conflict(
+                "Recover the unreadable thread before running this task.".into(),
+            )),
             Err(AdmissionError::Pending) => Err(ScheduleServiceError::Conflict(
                 "The daemon is still saving the previous run. Try again in a moment.".into(),
             )),
@@ -795,7 +798,7 @@ impl ScheduleService {
             }
             // The previous run is still waiting for its journal write. Do not
             // queue another delivery behind it.
-            Err(AdmissionError::Pending) => return WebhookOutcome::Skipped,
+            Err(AdmissionError::Held | AdmissionError::Pending) => return WebhookOutcome::Skipped,
             Err(_) => return WebhookOutcome::NotFound,
         };
         let prompt = match render_prompt(&task.prompt, &request) {
@@ -889,6 +892,17 @@ impl ScheduleService {
         }
     }
 
+    fn held(
+        &self,
+        task: &ScheduleTask,
+        previous: &HashMap<ScheduleTaskId, rein_protocol::ThreadId>,
+    ) -> bool {
+        task.thread_id
+            .iter()
+            .chain(previous.get(&task.task_id))
+            .any(|id| self.inner.manager.quarantined(id))
+    }
+
     /// The next instant any enabled task is due, if there is one.
     ///
     /// A task whose run is waiting for a journal write is left out of the
@@ -903,6 +917,7 @@ impl ScheduleService {
             )
         };
         let starting = lock(&self.inner.starting).clone();
+        let previous = self.inner.started_threads.lock().await.clone();
         let scheduled = self
             .inner
             .tasks
@@ -910,7 +925,7 @@ impl ScheduleService {
             .await
             .values()
             .filter(|task| task.enabled && !task.schedule.is_webhook())
-            .filter(|task| !pending_ids.contains(&task.task_id))
+            .filter(|task| !pending_ids.contains(&task.task_id) && !self.held(task, &previous))
             // A slot whose run is still starting is not due again; the run
             // wakes the runner when it records.
             .filter(|task| {
@@ -1265,6 +1280,11 @@ impl ScheduleService {
                 }
             }
             Trigger::Manual => {}
+        }
+        // A skip would spend a one-shot wake. Leave the original slot
+        // armed while the target or a prior run cannot be inspected.
+        if self.held(&task, &*self.inner.started_threads.lock().await) {
+            return Err(AdmissionError::Held);
         }
         {
             let mut in_flight = lock(&self.inner.in_flight);
@@ -2424,6 +2444,7 @@ enum AdmissionError {
     NotFound,
     Disabled,
     Busy(Blocked),
+    Held,
     NotDue,
     StaleSlot,
     /// The task's previous write has not landed yet: a run waiting for its own

@@ -1884,6 +1884,34 @@ async fn a_waiting_run_brings_its_model_only_when_it_starts() {
 }
 
 #[tokio::test]
+async fn an_unreadable_target_keeps_its_wakeup_slot() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let first = fixture(FakeHarness::new(), clock.clone()).await;
+    let id = a_finished_thread(&first).await;
+    let wake = wakeup_for(&first, &id, 10).await;
+    first.manager.shutdown().await;
+    sqlx::query("UPDATE daemon_threads SET queued_json='{' WHERE thread_id=?")
+        .bind(id.as_str())
+        .execute(first.journal.sql_pool().unwrap())
+        .await
+        .unwrap();
+    let second = fixture_with_journal(
+        FakeHarness::new(),
+        clock.clone(),
+        Some(first.journal.clone()),
+    )
+    .await;
+    clock.advance(chrono::Duration::minutes(15));
+    second.service.run_due_settled().await;
+    assert!(second.service.run_now(&wake.task_id).await.is_err());
+    assert!(second.service.next_due().await.is_none());
+    let tasks = second.service.inner.tasks.lock().await;
+    let saved = &tasks[&wake.task_id];
+    assert_eq!(saved.next_run_at, wake.next_run_at);
+    assert!(!saved.once_consumed);
+}
+
+#[tokio::test]
 async fn running_a_wakeup_by_hand_spends_its_slot() {
     let clock = Arc::new(ManualClock::at(Utc::now()));
     let fixture = fixture(FakeHarness::new(), clock).await;
