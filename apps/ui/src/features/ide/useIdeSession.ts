@@ -45,6 +45,7 @@ import {
   editsAreKept,
   followKeptEdits,
   keepEdits,
+  noteBranch,
   noteOldName,
   tabFromKept,
 } from "./keptEdits";
@@ -72,6 +73,8 @@ export type WorkspaceOption = {
    * computers can have the same one, and the same path on it.
    */
   computer?: MachineKey | null;
+  /** The git branch the folder is on, when that is known. */
+  branch?: string | null;
   threadId: ThreadId | null;
   threadTitle: string | null;
   turnId: TurnId | null;
@@ -2075,6 +2078,10 @@ export function useIdeSession(
 
   // Unsaved edits from before a reload or a restart come back once the
   // connection said whose workspace this is, and are read against their files.
+  const branch = workspace?.branch ?? null;
+  useEffect(() => {
+    if (workspaceKey) noteBranch(workspaceKey, branch);
+  }, [workspaceKey, branch]);
   const owner = useWorkOwner(workspace?.computer ?? null);
   useEffect(() => {
     if (!owner || !workspaceKey || !workspaceHost || !workspacePath) return;
@@ -2089,7 +2096,7 @@ export function useIdeSession(
         const open = tabAt(now, path);
         if (!path || now.conflict?.path === path || (open && isDirty(open)) || !take()) return [];
         mayHaveBeenSent(fileKey(workspaceKey, path), value.content);
-        return tabFromKept(path, value);
+        return tabFromKept(workspaceKey, path, value);
       });
       if (kept.length === 0) return;
       remember(workspaceKey, withKeptTabs(now, kept));

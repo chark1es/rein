@@ -21,6 +21,7 @@
     "pickAnother": "別のファイルを選ぶ",
     "deletedOnDisk": "このファイルはディスク上で削除されました。",
     "changedOnDisk": "編集中に、このファイルがディスク上で変更されました。",
+    "otherBranch": "この編集は {{from}} で始めたものです。フォルダーは現在 {{to}} にあります。",
     "reload": "再読み込み",
     "keepMine": "自分のバージョンを残す",
     "reloadKept": "{{path}} に新しく入力した内容は残しました",

@@ -24,6 +24,7 @@ import { endRefusals, noteAccepted, noteRefusal, REFUSED_KEEP_MS } from "@/lib/s
 import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
 import { reachDaemon } from "@/test/workOwner";
 
+import { otherBranchOf } from "./keptEdits";
 import {
   DIFF_REFRESH_MS,
   type IdeSession,
@@ -2783,6 +2784,7 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
 
   afterEach(() => {
     endRefusals(() => true);
+    delete workspace.branch;
     delete workspace.computer;
     vi.unstubAllGlobals();
   });
@@ -2911,6 +2913,26 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     await settled();
     expect(rows()).toEqual([]);
     expect(tab("a.ts")).toBeUndefined();
+  });
+
+  it("knows the branch an edit was begun on, and says so on another one", async () => {
+    const key = () => latest?.state.workspaceKey ?? null;
+    workspace.branch = "main";
+    await edit("a.ts", "one\n", "mine\n");
+    expect(otherBranchOf(key(), "a.ts", workspace.branch)).toBeNull();
+    workspace.branch = "feature";
+    await reload();
+    expect(tab("a.ts")?.content).toBe("mine\n");
+    expect(otherBranchOf(key(), "a.ts", workspace.branch)).toBe("main");
+    expect([...(idb.rows("rein-kept-work", "work")?.values() ?? [])]).toMatchObject([
+      { more: { branch: "main" } },
+    ]);
+    // Typing on does not make it an edit of this branch, and saving ends it.
+    await act(async () => latest?.setTabContent("a.ts", "mine too\n"));
+    await reload();
+    expect(otherBranchOf(key(), "a.ts", workspace.branch)).toBe("main");
+    await act(async () => expect(await latest?.saveTab("a.ts")).toBe(true));
+    expect(otherBranchOf(key(), "a.ts", workspace.branch)).toBeNull();
   });
 
   it("forgets them at sign-out, and writes none of them back", async () => {

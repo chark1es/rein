@@ -18,7 +18,10 @@ import { createTab, type IdeTab, isDirty, nextDiskRevision } from "./tabs";
  * the old etag, so the daemon refuses it over a changed file and the person is
  * asked. Bringing an edit back never writes anything.
  */
-type KeptEdit = Pick<IdeTab, "content" | "savedContent" | "etag" | "encoding" | "lineEnding">;
+type KeptEdit = Pick<IdeTab, "content" | "savedContent" | "etag" | "encoding" | "lineEnding"> & {
+  /** The branch the folder was on when the edit was begun, when it was known. */
+  branch: string | null;
+};
 
 /** Characters of kept edits with the text they are based on, over all computers. */
 export const MAX_KEPT_EDIT_CHARS = 20_000_000;
@@ -41,10 +44,10 @@ const edits = createKeptWork<KeptEdit>("ide-edit", {
     !secretFiles.has(fileOf(parts)) &&
     !mayHoldSecret([parts.at(-1)], [content]) &&
     !baseIsSecret(savedContent),
-  split: ({ content, savedContent, etag, encoding, lineEnding }, parts) => ({
+  split: ({ content, savedContent, etag, encoding, lineEnding, branch }, parts) => ({
     about: parts.at(-1) ?? "",
     text: content,
-    more: { encoding, lineEnding },
+    more: { encoding, lineEnding, branch },
     origin: etag === UNKNOWN_BASE ? null : { savedContent, etag },
   }),
   join({ text, more, origin }) {
@@ -53,6 +56,7 @@ const edits = createKeptWork<KeptEdit>("ide-edit", {
     return typeof edit.savedContent === "string" &&
       (edit.etag === null || typeof edit.etag === "string") &&
       typeof edit.encoding === "string" &&
+      (edit.branch === null || typeof edit.branch === "string") &&
       LINE_ENDINGS.includes(edit.lineEnding as LineEnding)
       ? (edit as KeptEdit)
       : null;
@@ -80,6 +84,27 @@ function baseIsSecret(text: string): boolean {
 /** A workspace as its edits are stored: its host on the computer, and its path. */
 type Place = { host: string; path: string };
 
+/** The branch each workspace's folder is on, and the one each unsaved edit was begun on. */
+const branches = new Map<string, string>();
+const begunOn = new Map<string, string>();
+const editOf = (key: string, path: string) => `${key}\u0000${path}`;
+
+/** Notes the branch a workspace's folder is on; null while that is not known. */
+export function noteBranch(key: string, branch: string | null): void {
+  if (branch === null) branches.delete(key);
+  else branches.set(key, branch);
+}
+
+/** The branch an unsaved edit was begun on, when that is not `now`, the one the folder is on. */
+export function otherBranchOf(
+  key: string | null,
+  path: string,
+  now: string | null | undefined,
+): string | null {
+  const begun = key === null ? undefined : begunOn.get(editOf(key, path));
+  return begun !== undefined && now && begun !== now ? begun : null;
+}
+
 /** Whose the edits of each workspace on screen or remembered are. */
 const bound = new Map<string, { owner: WorkOwner; place: Place }>();
 
@@ -102,7 +127,9 @@ export function bindEdits(
 }
 
 /** The tab a kept edit comes back as. What its file holds now is not known yet. */
-export function tabFromKept(path: string, edit: KeptEdit): IdeTab {
+export function tabFromKept(key: string, path: string, kept: KeptEdit): IdeTab {
+  const { branch, ...edit } = kept;
+  if (branch !== null) begunOn.set(editOf(key, path), branch);
   return {
     ...createTab(path),
     ...edit,
@@ -122,10 +149,22 @@ function isSameEdit(a: IdeTab, b: IdeTab): boolean {
   );
 }
 
-function keepEdit(owner: WorkOwner, place: Place, tab: IdeTab): void {
+function keepEdit(key: string, owner: WorkOwner, place: Place, tab: IdeTab): void {
   const { content, savedContent, etag, encoding, lineEnding } = tab;
-  const edit = { content, savedContent, etag, encoding, lineEnding };
+  const branch = begunOn.get(editOf(key, tab.path)) ?? null;
+  const edit = { content, savedContent, etag, encoding, lineEnding, branch };
   edits.write(owner, partsOf(place, tab.path), edit);
+}
+
+/** An edit is begun on the branch of that moment, and until it is saved or given up. */
+function noteBegun(key: string, before: readonly IdeTab[], now: readonly IdeTab[]): void {
+  const branch = branches.get(key);
+  const unsaved = new Set(now.filter(isDirty).map((tab) => tab.path));
+  for (const path of unsaved) {
+    const edit = editOf(key, path);
+    if (branch !== undefined && !begunOn.has(edit)) begunOn.set(edit, branch);
+  }
+  for (const { path } of before) if (!unsaved.has(path)) begunOn.delete(editOf(key, path));
 }
 
 /**
@@ -133,8 +172,10 @@ function keepEdit(owner: WorkOwner, place: Place, tab: IdeTab): void {
  * that was saved, reverted or closed is not kept any more.
  */
 export function keepEdits(key: string, before: readonly IdeTab[], now: readonly IdeTab[]): void {
+  if (before === now) return;
+  noteBegun(key, before, now);
   const binding = bound.get(key);
-  if (!binding || before === now) return;
+  if (!binding) return;
   const { owner, place } = binding;
   const left = new Map(before.map((tab) => [tab.path, tab]));
   for (const tab of now) {
@@ -147,7 +188,7 @@ export function keepEdits(key: string, before: readonly IdeTab[], now: readonly 
     }
     // One that came back is stored already, with the day it was last changed.
     const isStored = was ? isSameEdit(was, tab) : edits.holds(owner, partsOf(place, tab.path));
-    if (!isStored) keepEdit(owner, place, tab);
+    if (!isStored) keepEdit(key, owner, place, tab);
   }
   for (const [path, tab] of left) {
     if (isDirty(tab)) edits.remove(owner, partsOf(place, path));
@@ -166,7 +207,7 @@ export function editsAreKept(key: string, tabs: readonly IdeTab[]): boolean {
   const isKept = (tab: IdeTab) => edits.holds(owner, partsOf(place, tab.path));
   // Another window may have removed one it saved or closed.
   const missing = tabs.filter((tab) => !isKept(tab));
-  for (const tab of missing) keepEdit(owner, place, tab);
+  for (const tab of missing) keepEdit(key, owner, place, tab);
   void edits.flush();
   return missing.length === 0;
 }

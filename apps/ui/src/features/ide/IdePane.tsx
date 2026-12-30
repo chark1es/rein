@@ -64,6 +64,7 @@ import { cn } from "@/lib/utils";
 import { CodeEditor, type CursorPosition, type EditorSnapshots } from "./CodeEditor";
 import { DiffView } from "./DiffView";
 import { computeDiff } from "./diff";
+import { otherBranchOf } from "./keptEdits";
 import { languageLabel } from "./language";
 import {
   claimReviewComments,
@@ -99,6 +100,7 @@ function workspaceFor(
     computer,
     path: thread.workspace_path,
     host: thread.host,
+    branch: thread.branch ?? null,
     threadId: thread.thread_id,
     threadTitle: thread.title,
     turnId,
@@ -490,6 +492,7 @@ export function IdePane() {
     );
   }
   const external = active ? state.external[active.path] : undefined;
+  const begunOn = active ? otherBranchOf(state.workspaceKey, active.path, workspace.branch) : null;
   const readOnly = offline || !active || active.binary || active.truncated;
   const editor = (() => {
     if (!active) {
@@ -833,6 +836,18 @@ export function IdePane() {
             </Tip>
           ) : null}
         </div>
+
+        {begunOn !== null ? (
+          <div
+            role="status"
+            className="flex flex-none items-center gap-2 border-b border-line bg-warn-soft px-4 py-1.5 text-xs text-warn"
+          >
+            <GitBranchIcon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
+            <span className="min-w-0 break-words">
+              {t("file.otherBranch", { from: begunOn, to: workspace.branch })}
+            </span>
+          </div>
+        ) : null}
 
         {external && active ? (
           <div

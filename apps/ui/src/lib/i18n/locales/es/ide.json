@@ -21,6 +21,7 @@
     "pickAnother": "Elegir otro archivo",
     "deletedOnDisk": "Este archivo se eliminó en el disco.",
     "changedOnDisk": "Este archivo cambió en el disco mientras lo editabas.",
+    "otherBranch": "Empezaste esta edición en {{from}}. La carpeta está ahora en {{to}}.",
     "reload": "Recargar",
     "keepMine": "Mantener mi versión",
     "reloadKept": "Se conservó tu texto más reciente en {{path}}",
