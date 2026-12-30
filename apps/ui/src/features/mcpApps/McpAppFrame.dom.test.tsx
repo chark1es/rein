@@ -165,6 +165,8 @@ describe("an app's frame", () => {
     await settle();
     const app = container.querySelector("iframe");
     expect(app?.hasAttribute("data-waiting")).toBe(true);
+    // Tab passes an app nobody can see.
+    expect(app?.hasAttribute("inert")).toBe(true);
     expect(container.querySelector(".q-mcp-app-wait")).not.toBeNull();
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 1_600));
@@ -172,6 +174,7 @@ describe("an app's frame", () => {
     // The same frame: hiding it never loads the app twice.
     expect(container.querySelector("iframe")).toBe(app);
     expect(app?.hasAttribute("data-waiting")).toBe(false);
+    expect(app?.hasAttribute("inert")).toBe(false);
     expect(container.querySelector(".q-mcp-app-wait")).toBeNull();
   });
 
