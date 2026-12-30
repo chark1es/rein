@@ -9,7 +9,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 
-import { SECOND_PRESS_MS } from "@/lib/secondPress";
+import { SAME_PLACE_PX, SECOND_PRESS_MS } from "@/lib/secondPress";
 import { pushToast } from "@/lib/store/appStore";
 
 type ButtonProps = {
@@ -34,8 +34,6 @@ type Press = {
 
 /** The last pointer press that did something, whichever component it was in. */
 let lastPress: { on: Node; x: number; y: number; at: number } | null = null;
-/** How far apart the two presses of a double click or a double tap may be, in px. */
-const SAME_PLACE_PX = 24;
 
 /**
  * Whether `press` is the second half of a double click whose first half took its
@@ -121,11 +119,20 @@ function pointerOf(event: Event): number | "some" | null {
  * just now, unless something else is down on the same control, or its pointer
  * went down on another one. The second press of a double click never counts for
  * what took the first one's place.
+ *
+ * `asks`: this component is a request that comes by itself and may take another's
+ * place under the pointer. Nobody has read it in its first moment, so a press that
+ * begins then is not for it.
  */
-export function usePress() {
+export function usePress({ asks = false }: { asks?: boolean } = {}) {
   const { t } = useTranslation("common");
   const pointers = useRef(new Map<number, Press>());
   const keys = useRef(new Map<string, Press>());
+  /** When it was there to be read; events count from the same start. */
+  const shownAt = useRef(Number.NEGATIVE_INFINITY);
+  useEffect(() => {
+    if (asks) shownAt.current = performance.now();
+  }, [asks]);
 
   // On the window, so that a press that ends elsewhere, or that a scroll takes
   // over, is not kept for a later click it has nothing to do with.
@@ -224,7 +231,13 @@ export function usePress() {
     const pointer = ended.find((press) => press.down);
     const now = event?.timeStamp ?? pointer?.down?.at ?? 0;
     const second = pointer !== undefined && isSecondHalf(pointer, now);
-    if (!second && (ended.length > 0 ? ended.every((press) => press.about === about) : fresh)) {
+    const unread =
+      pointer?.down !== undefined && pointer.down.at - shownAt.current < SECOND_PRESS_MS;
+    if (
+      !second &&
+      !unread &&
+      (ended.length > 0 ? ended.every((press) => press.about === about) : fresh)
+    ) {
       if (pointer?.down) lastPress = { ...pointer.down, on: pointer.on, at: now };
       return true;
     }

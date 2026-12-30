@@ -63,7 +63,7 @@ import {
   staleGroupNames,
 } from "@/lib/threadGroups";
 import { moveClosed } from "@/lib/threadMenu";
-import { showUndoNotices, type UndoEntry, undoPress } from "@/lib/threadUndo";
+import { showUndoNotices, type UndoEntry, type UndoPress, undoPress } from "@/lib/threadUndo";
 import { pushToast } from "@/lib/toast";
 import { draftGroupDropped } from "./draftGroupDrop";
 import { openGroupUnpin } from "./groupDialogs";
@@ -350,7 +350,9 @@ function memberMachines(group: MergedGroup, state: AppState = getState()): Machi
  * pending and asked again once it is back (`syncThreadGroups`). A failure
  * raises one notice. Answers whether every online computer took it. The
  * members on online computers read as `next` at once (ADR-296), but for those
- * that `stays` names.
+ * that `stays` names. While one computer is asked, another can be paired in the
+ * next one's place: it has none of these members, and may have the same group. It is
+ * not asked, and what waits stays the first one's.
  */
 async function eachComputer(
   group: MergedGroup,
@@ -369,6 +371,7 @@ async function eachComputer(
   let ok = true;
   const pressedAt = Date.now();
   const front = getState().focus;
+  const targets = new Map(machines.map((key) => [key, keptDataTarget(key)]));
   const membersOn = (key: MachineKey) =>
     group.members.filter((member) => machineOfRow(member.thread_id, front) === key);
   const lines = new Map(
@@ -390,11 +393,12 @@ async function eachComputer(
     async (key, index) => {
       const patch = patches[index] ?? null;
       let answer: Answer = "refused";
-      if (!reachable(key)) {
+      const target = targets.get(key) ?? keptDataTarget(key);
+      if (!reachable(key) || keptDataTarget(key) !== target) {
         endPatch(patch, answer);
         const write = later(key);
         if (write) {
-          remember(write, pressedAt);
+          remember(write, pressedAt, target);
           return;
         }
         ok = false;
@@ -412,11 +416,11 @@ async function eachComputer(
       const write = later(key);
       if (answer === "accepted") {
         // Anything older still waiting for this computer is covered now.
-        if (write) forget(write, pressedAt);
+        if (write) forget(write, pressedAt, target);
         return;
       }
       ok = false;
-      if (write) rememberFailed(write, pressedAt);
+      if (write) rememberFailed(write, pressedAt, target);
     },
   );
   told(failure, problems);
@@ -514,6 +518,16 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
     const listed = sliceIn(key, getState())?.threads[threadId]?.group;
     return listed?.id === group.id && !isSameJoin(listed, before) ? listed.joined_at : null;
   };
+  /** By when, on each computer's clock, the joins before this press had been answered. */
+  const answeredBy = new Map<MachineKey, string>();
+  const byNow = (key: MachineKey): string => {
+    const known = answeredBy.get(key);
+    if (known) return known;
+    const now = clientFor(key)?.toDaemonClock?.(Date.now()) ?? Date.now();
+    const at = new Date(now + CLOCK_SLACK_MS).toISOString();
+    answeredBy.set(key, at);
+    return at;
+  };
   /** The members that turned out to be in the group, by computer. */
   const arrived = new Map<MachineKey, UngroupMember[]>();
   return eachComputer(
@@ -523,11 +537,12 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
     (machine) => {
       const joinedBefore = cutoffs.get(machine);
       const members = [...(arrived.get(machine) ?? [])];
-      // One that was not asked for yet, and whose own row shows that it arrived.
+      // One that was not asked for yet: by its own join where its row says it by now,
+      // else by the time its join was answered. Not in this group, it is left alone.
       for (const member of arriving.get(machine) ?? []) {
-        const at = listedSince(machine, member);
-        if (at === null || members.some((one) => one.threadId === member.threadId)) continue;
-        members.push({ threadId: member.threadId, joinedBefore: at });
+        if (members.some((one) => one.threadId === member.threadId)) continue;
+        const joinedBefore = listedSince(machine, member) ?? byNow(machine);
+        members.push({ threadId: member.threadId, joinedBefore });
       }
       if (!joinedBefore && members.length === 0) return null;
       return {
@@ -540,6 +555,8 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
     },
     async (key) => {
       const client = clientFor(key);
+      // Now, before a request that may take long: nothing that joins later is meant.
+      byNow(key);
       const joinedBefore = cutoffs.get(key);
       if (joinedBefore) {
         await client?.request({
@@ -674,7 +691,7 @@ type PinWrite = Extract<PendingWrite, { kind: "pin" }>;
  * it; one already sent (or on its way) is followed by a pin, sent once that
  * computer has listed the thread still in the group.
  */
-function pendingUnpinUndo(id: string, write: PinWrite, entry: string, press: number): UndoEntry {
+function pendingUnpinUndo(id: string, write: PinWrite, entry: string, press: UndoPress): UndoEntry {
   return {
     action: "unpinned",
     claim: claimThreadUndo("pin", id, press),
@@ -711,7 +728,7 @@ function restoreUndo(id: string, entry: Stored): UndoEntry {
 function intendedPin(row: ThreadSummary, state: AppState): boolean {
   const { key, threadId } = threadTarget(row.thread_id, state);
   if (key === null) return row.pinned;
-  const entry = pending.get(slotOf("pin", key, threadId));
+  const entry = pending.get(slotOf("pin", keptDataTarget(key), threadId));
   return entry?.kind === "pin" ? entry.pin : row.pinned;
 }
 
@@ -722,7 +739,7 @@ function intendedPin(row: ThreadSummary, state: AppState): boolean {
 function opposingPinWrite(row: ThreadSummary, pin: boolean, state: AppState): boolean {
   const { key, threadId } = threadTarget(row.thread_id, state);
   if (key === null) return false;
-  const place = slotOf("pin", key, threadId);
+  const place = slotOf("pin", keptDataTarget(key), threadId);
   return [pending.get(place), busy.get(place)].some(
     (entry) => entry?.kind === "pin" && entry.pin !== pin,
   );
@@ -927,6 +944,8 @@ type UngroupMember = { threadId: ThreadId; joinedBefore: string };
  * sends the cutoff alone, which must then take out nobody.
  */
 const NOBODY_YET = "1970-01-01T00:00:00.000Z";
+/** How far off a computer's clock may be read, by the time its hello took to come. */
+const CLOCK_SLACK_MS = 5_000;
 
 /**
  * `behind`: queued while an earlier write in its slot was on its way, so it
@@ -999,18 +1018,14 @@ export function reloadClosedGroups(): void {
  * pin. By what the computer's data is kept under, so that one paired in another's
  * place never replaces what waits for that other.
  */
-function slot(write: PendingWrite): string {
-  if (write.kind === "pin") return slotOf(write.kind, write.machine, write.threadId);
-  return slotOf(
-    write.kind,
-    write.machine,
-    write.kind === "rename" ? write.group.id : write.groupId,
-  );
+function slot(write: PendingWrite, target: string = keptDataTarget(write.machine)): string {
+  if (write.kind === "pin") return slotOf(write.kind, target, write.threadId);
+  return slotOf(write.kind, target, write.kind === "rename" ? write.group.id : write.groupId);
 }
 
 /** The slot by its parts, for whoever looks for a write without having one. */
-function slotOf(kind: PendingWrite["kind"], machine: MachineKey, about: string): string {
-  return `${kind}:${keptDataTarget(machine)}:${about}`;
+function slotOf(kind: PendingWrite["kind"], target: string, about: string): string {
+  return `${kind}:${target}:${about}`;
 }
 
 /**
@@ -1149,16 +1164,21 @@ function livePending(): Stored[] {
 /**
  * Keeps `write` until its computer answers it; answers its entry's id. `at` is
  * when it was pressed, so writes replace each other in the order of presses,
- * whenever a request turned out to have failed.
+ * whenever a request turned out to have failed. `target` is whose it is, where
+ * another computer may have taken that one's place since.
  */
-function remember(write: PendingWrite, at: number = Date.now()): string {
-  const key = slot(write);
+function remember(
+  write: PendingWrite,
+  at: number = Date.now(),
+  target: string = keptDataTarget(write.machine),
+): string {
+  const key = slot(write, target);
   pendingSerial += 1;
   const entry: Stored = {
     ...write,
     id: `${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}.${pendingSerial}`,
     at,
-    target: keptDataTarget(write.machine),
+    target,
     ...(busy.has(key) ? { behind: true } : {}),
   };
   const previous = pending.get(key);
@@ -1188,10 +1208,14 @@ function replaced(write: PendingWrite, pressedAt: number): boolean {
  * Keeps a write whose request failed, and tries it again after a pause; answers
  * its id, or null when a later press has already replaced it.
  */
-function rememberFailed(write: PendingWrite, pressedAt: number): string | null {
-  const key = slot(write);
+function rememberFailed(
+  write: PendingWrite,
+  pressedAt: number,
+  target: string = keptDataTarget(write.machine),
+): string | null {
+  const key = slot(write, target);
   if ((pending.get(key)?.at ?? 0) > pressedAt || replaced(write, pressedAt)) return null;
-  const id = remember(write, pressedAt);
+  const id = remember(write, pressedAt, target);
   const at = Date.now() + RETRY_MS;
   retryAt.set(`pending:${id}`, at);
   armRetry(at);
@@ -1202,8 +1226,12 @@ function rememberFailed(write: PendingWrite, pressedAt: number): string | null {
  * Drops what waits in `write`'s place once its computer took a write pressed at
  * `pressedAt`, unless what waits was pressed after that.
  */
-function forget(write: PendingWrite, pressedAt: number): void {
-  const key = slot(write);
+function forget(
+  write: PendingWrite,
+  pressedAt: number,
+  target: string = keptDataTarget(write.machine),
+): void {
+  const key = slot(write, target);
   const entry = pending.get(key);
   if (entry && entry.at <= pressedAt) removeEntry(key, entry.id);
 }

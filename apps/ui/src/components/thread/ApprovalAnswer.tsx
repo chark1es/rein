@@ -29,7 +29,7 @@ export function QuestionFields({
   onSend: (optionId: string) => void;
 }) {
   const { t } = useTranslation("threadShell");
-  const press = usePress();
+  const press = usePress({ asks: true });
   const baseId = useId();
   return (
     <div className="q-ask-qs" data-approval-asks="">

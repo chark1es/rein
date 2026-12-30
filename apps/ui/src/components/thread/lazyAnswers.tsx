@@ -98,7 +98,7 @@ export function PlainQuestionFields({
   retry,
 }: QuestionProps & { retry: () => void }) {
   const { t } = useTranslation("threadShell");
-  const press = usePress();
+  const press = usePress({ asks: true });
   return (
     <div className="q-ask-qs" data-approval-asks="">
       <RetryRow retry={retry} />

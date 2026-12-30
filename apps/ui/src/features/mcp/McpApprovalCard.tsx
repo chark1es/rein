@@ -57,7 +57,7 @@ function Card({ approval: first, more }: { approval: McpShareApproval; more: num
   const expiresAt = Date.parse(first.expires_at);
   const expiring = !(expiresAt - now > 0);
 
-  const press = usePress();
+  const press = usePress({ asks: true });
   const about = (what: string) =>
     JSON.stringify([
       [first.approval_id, what],

@@ -414,6 +414,33 @@ describe("thread group writes across computers (ADR-145)", () => {
     ]);
   });
 
+  it("renames nothing on a computer paired in the next one's place while another is asked", async () => {
+    const { setKeptDataTarget } = await import("@/lib/store/refusals");
+    const pairedWith = (key: string) =>
+      setKeptDataTarget((machine) => (machine === "local" ? `paired:${key}` : machine));
+    pairedWith("a");
+    let answer: (value: unknown) => void = () => undefined;
+    fake.overrides.laptop = (body) =>
+      body.type === "rename_thread_group"
+        ? new Promise((resolve) => {
+            answer = resolve;
+          })
+        : undefined;
+    const renaming = groups.renameThreadGroup(group(), "Launch");
+    await settle();
+    expect(sent("laptop", "rename_thread_group")).toHaveLength(1);
+    pairedWith("b");
+    answer({ type: "thread_group_changed", threads: 1 });
+    await renaming;
+    expect(sent("local", "rename_thread_group")).toEqual([]);
+    expect(groups.pendingGroupWrites()).toEqual([]);
+    // It waits for the computer it was meant for.
+    pairedWith("a");
+    expect(groups.pendingGroupWrites()).toMatchObject([
+      { kind: "rename", machine: "local", group: { id: "g1", name: "Launch" } },
+    ]);
+  });
+
   it("takes back a pin that waits for a directly paired computer", async () => {
     const { setKeptDataTarget } = await import("@/lib/store/refusals");
     setKeptDataTarget((machine) => (machine === "local" ? "paired:a" : machine));
@@ -595,6 +622,35 @@ describe("thread group writes across computers (ADR-145)", () => {
         joined_before: T3,
         thread_ids: ["t_new"],
       });
+      expect(groups.pendingGroupWrites()).toEqual([]);
+    });
+
+    it("keeps the one that was joining for the retry, also when nothing got through at all", async () => {
+      const others = fake.overrides.local;
+      let isDown = true;
+      fake.overrides.local = (body) => {
+        if (isDown && body.type === "ungroup_threads") throw new Error("disk full");
+        return others?.(body);
+      };
+      const pressed = Date.now();
+      const joining = groups.setThreadsGroup(["t_new"], beta);
+      const leaving = groups.ungroupThreadGroup(group());
+      await settle();
+      answer({ type: "ack" });
+      expect(await joining).toBe(true);
+      expect(await leaving).toBe(false);
+      // Its row has not come and nobody could ask when it joined: by now, it had.
+      expect(sent("local", "get_thread")).toEqual([]);
+      isDown = false;
+      later(16_000);
+      runSync();
+      await settle();
+      await settle();
+      const last = sent("local", "ungroup_threads").at(-1);
+      expect(last).toMatchObject({ group_id: "g1", thread_ids: ["t_new"] });
+      const by = Date.parse(String(last?.joined_before)) - pressed;
+      expect(by).toBeGreaterThanOrEqual(0);
+      expect(by).toBeLessThan(16_000);
       expect(groups.pendingGroupWrites()).toEqual([]);
     });
 

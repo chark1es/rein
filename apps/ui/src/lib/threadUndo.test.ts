@@ -246,6 +246,39 @@ describe("the notice", () => {
     expect(undoClaimsShortcut()).toBe(true);
   });
 
+  it("undoes the action pressed last, also when a slower one ends after it", async () => {
+    const settled = vi.fn(async () => true);
+    const woken = vi.fn(async () => true);
+    const slow = [beginUndoClaim("settle", "slow_a"), beginUndoClaim("settle", "slow_b")];
+    showUndoNotice({
+      action: "snoozed",
+      claim: beginUndoClaim("snooze", "quick"),
+      undo: woken,
+    });
+    showUndoNotices(slow.map((claim) => ({ action: "settled", claim, undo: settled })));
+    expect(currentUndoNotice()).toEqual({ action: "snoozed", count: 1 });
+    expect(undoLatestThreadAction()).toBe(true);
+    expect(woken).toHaveBeenCalledTimes(1);
+    expect(settled).not.toHaveBeenCalled();
+    // The slower one is next.
+    expect(currentUndoNotice()).toEqual({ action: "settled", count: 2 });
+    expect(undoLatestThreadAction()).toBe(true);
+    expect(settled).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers the slower action once the later one's notice has gone, and nothing twice", () => {
+    const slow = beginUndoClaim("settle", "behind");
+    showUndoNotice({ action: "snoozed", claim: beginUndoClaim("snooze", "first"), undo: vi.fn() });
+    vi.advanceTimersByTime(UNDO_WINDOW_MS - 1_000);
+    showUndoNotice({ action: "settled", claim: slow, undo: vi.fn() });
+    // The one on screen is not prolonged.
+    vi.advanceTimersByTime(1_000);
+    expect(currentUndoNotice()).toEqual({ action: "settled", count: 1 });
+    vi.advanceTimersByTime(UNDO_WINDOW_MS);
+    expect(currentUndoNotice()).toBeNull();
+    expect(shown).toEqual([{ action: "snoozed", count: 1 }, { action: "settled", count: 1 }, null]);
+  });
+
   it("reports only what was actually restored", async () => {
     showUndoNotice({
       action: "settled",
