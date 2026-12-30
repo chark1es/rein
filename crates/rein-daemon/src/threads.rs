@@ -15735,23 +15735,19 @@ impl ThreadManager {
                     .await;
                 return Ok(());
             };
-            let owed = record
-                .owe_history_after_retiring()
-                .then(|| record.meta.clone());
+            // Keep the record until the handoff is durable. A Stop, edit
+            // or shutdown can save a newer row as soon as we let go.
+            let owed = record.owe_history_after_retiring();
+            if owed {
+                self.inner.save_history_handoff(&record).await;
+            }
             (generation, running, dispatch, owed)
         };
-        // Saved before the Stop: whatever ends the session from here on, the
-        // next one starts owing the history, across a daemon restart too.
-        let owed = match owed {
-            Some(meta) => {
-                #[cfg(test)]
-                self.inner.pause_handoff_save().await;
-                self.inner.save_history_handoff(&meta).await;
-                true
-            }
-            None => false,
-        };
-        // The turn may have ended during the save, and settlement may have
+        #[cfg(test)]
+        if owed {
+            self.inner.pause_handoff_save().await;
+        }
+        // The turn may have ended since the save, and settlement may have
         // promoted the next one (held off this session). Only the dispatch
         // captured above is stopped; one that already ended needs no Stop,
         // and the loop below retires its session with the history owed.
@@ -30540,9 +30536,9 @@ impl Inner {
         mut record: record_lock::RecordGuard<'_>,
         generation: u64,
     ) {
-        let owed = record
-            .owe_history_after_retiring()
-            .then(|| record.meta.clone());
+        if record.owe_history_after_retiring() {
+            self.save_history_handoff(&record).await;
+        }
         let retired = record.retire_idle_session(generation);
         if record.force_stopping == Some(generation) {
             record.force_stopping = None;
@@ -30550,9 +30546,6 @@ impl Inner {
         let waiting = record.active.is_some();
         let thread_id = record.meta.thread_id.clone();
         drop(record);
-        if let Some(meta) = owed {
-            self.save_history_handoff(&meta).await;
-        }
         if let Some((session, done)) = retired {
             self.retire_in_background(thread_id, session, done);
         }
@@ -30563,9 +30556,9 @@ impl Inner {
 
     /// Saves a thread's meta after a force stop set its history handoff, so
     /// a daemon restart still owes it, before any turn can clear it again.
-    async fn save_history_handoff(&self, meta: &ThreadMeta) {
-        if let Err(error) = self.journal.upsert_thread(meta).await {
-            tracing::warn!(thread_id = %meta.thread_id, %error, "force stop: could not save the history handoff");
+    async fn save_history_handoff(&self, record: &ThreadRecord) {
+        if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+            tracing::warn!(thread_id = %record.meta.thread_id, %error, "force stop: could not save the history handoff");
         }
     }
 
@@ -30574,16 +30567,23 @@ impl Inner {
     /// is still the live one. A session that ended meanwhile took the
     /// conversation with it, so the next one still owes the history.
     async fn forgive_history(&self, handle: &ThreadHandle, generation: u64) {
-        let meta = {
-            let mut record = handle.lock().await;
-            if !record.meta.handoff_pending || record.live_generation() != Some(generation) {
-                return;
+        let mut record = handle.lock().await;
+        if !record.meta.handoff_pending
+            || record.live_generation() != Some(generation)
+            || record.history_rejected == Some(generation)
+        {
+            return;
+        }
+        match self
+            .journal
+            .clear_handoff_pending(&record.meta.thread_id, record.meta.switch_generation)
+            .await
+        {
+            Ok(true) => record.meta.handoff_pending = false,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(thread_id = %record.meta.thread_id, %error, "force stop: could not take back the history handoff")
             }
-            record.meta.handoff_pending = false;
-            record.meta.clone()
-        };
-        if let Err(error) = self.journal.upsert_thread(&meta).await {
-            tracing::warn!(thread_id = %meta.thread_id, %error, "force stop: could not take back the history handoff");
         }
     }
 
@@ -37566,8 +37566,83 @@ mod tests {
         gate.release();
     }
 
+    #[tokio::test]
+    async fn a_delayed_force_stop_save_preserves_a_newer_stop_edit_or_restart() {
+        for (restart, queued) in [(true, false), (false, false), (false, true)] {
+            let (fake, gate) = FakeHarness::new().with_later_completion_gate();
+            let killer = Arc::new(FakeKiller::default());
+            let (manager, thread, mut events, _workspace) =
+                unresumable_acp_thread(fake, &killer, Duration::from_secs(30)).await;
+            let turn = manager
+                .send_message(&thread, "later".into(), vec![])
+                .await
+                .unwrap()
+                .turn_id;
+            wait_for_running_turn(&mut events).await;
+            let pause = Arc::new(ForkPublishPause::default());
+            *manager.inner.handoff_pause.lock().unwrap() = Some(pause.clone());
+            let force = tokio::spawn({
+                let manager = manager.clone();
+                let thread = thread.clone();
+                async move { manager.force_stop_agent(&thread, None).await }
+            });
+            tokio::time::timeout(Duration::from_secs(5), pause.appended.notified())
+                .await
+                .unwrap();
+            if restart {
+                manager.shutdown().await;
+            } else {
+                if queued {
+                    manager
+                        .send_message(&thread, "waiting".into(), vec![])
+                        .await
+                        .unwrap();
+                }
+                manager.interrupt(&thread).await.unwrap();
+                assert_eq!(
+                    settled_turn(&mut events, &turn).await,
+                    TurnStatus::Interrupted
+                );
+                if !queued {
+                    manager
+                        .rewind_thread(&thread, &user_item_id(&turn), false)
+                        .await
+                        .unwrap();
+                }
+            }
+            let saved = thread_row(&manager, &thread).await;
+            assert!(saved.handoff_pending);
+            if restart {
+                assert_eq!(saved.restart.interrupted.as_ref().unwrap().turn_id, turn);
+            } else if queued {
+                assert!(saved.restart.stopped_at.is_some() && saved.restart.queue_held);
+            } else {
+                assert_eq!(
+                    saved.pending_rewind,
+                    Some(rein_protocol::PendingRewind::Handoff)
+                );
+            }
+            pause.resume.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), force)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let row = thread_row(&manager, &thread).await;
+            assert!(row.handoff_pending);
+            assert_eq!(row.queued.len(), usize::from(queued));
+            assert_eq!(row.restart, saved.restart);
+            assert_eq!(row.pending_rewind, saved.pending_rewind);
+            assert_eq!(row.resume_id, saved.resume_id);
+            gate.release();
+            if !restart {
+                manager.shutdown().await;
+            }
+        }
+    }
+
     /// A force stop picks its turn before it saves the history handoff. If
-    /// that turn ends during the save and the queued one is promoted, the
+    /// that turn ends just after the save and the queued one is promoted, the
     /// Stop never reaches the promoted turn: it runs exactly once, on a fresh
     /// session, with the history (ADR-140).
     #[tokio::test]
@@ -37607,7 +37682,7 @@ mod tests {
             .await
             .expect("the force stop reaches the handoff save");
 
-        // A finishes on its own while the handoff is being saved; settlement
+        // A finishes on its own after the handoff is saved; settlement
         // promotes B, which the force stop holds off the old session.
         injector.emit(HarnessEvent::TurnCompleted {
             status: TurnStatus::Completed,
