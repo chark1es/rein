@@ -23467,7 +23467,8 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   Where storage is blocked for good,
   nobody could review at all, so **Keep until reload** takes the comment anyway, and a browser tab asks before
   it is left. That question now covers everything of a started review that is not stored. A changed comment that
-  waits for storage is a draft of its own once another window has submitted or removed the comment it changed.
+  waits for storage is a draft of its own once another window has submitted or removed the comment it changed. A
+  comment or summary that is discarded while storage refuses goes only as it was then: words another window gave it since stay.
 - **The latest thing opened stays in front.** An image link notes what is open at the press: the view, the
   panel, the preview, the draft, dialogs and menus. If something was opened by the time its image comes, the
   viewer stays closed. What was closed meanwhile does not count.
@@ -23880,7 +23881,7 @@ gives itself. That is made from the host's name. Two computers named alike had o
   as well. Words written after the sign-out are as before, and the computers of the account that left do not count for
   them. A build from before this one noted no sign-out. So for an account the day this device came to it counts too, by
   the account's own list of devices, and with nobody signed in, words from before now are nobody's if this device ever
-  checked a computer for an account.
+  checked a computer for an account. A sign-in that is on its way or failed is no evidence either.
 - **Where a thread's words are is remembered with its computer**, not only with the way in, which another pairing takes
   over. A box that opened before its computer was known keeps its place. It is the first computer's that answers
   there, and no later one's.
