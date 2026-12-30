@@ -52,7 +52,7 @@ notify.workspace = true
 portable-pty.workspace = true
 qrcode.workspace = true
 rand.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
 rustls.workspace = true
 same-file = "1.0.6"
 semver.workspace = true

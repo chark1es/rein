@@ -192,6 +192,7 @@ impl ThreadManager {
                 reason: MoveFailure::Busy,
             }
         };
+        crate::server::check_effect().map_err(|e| ManagerError::Conflict(e.message))?;
         self.write_move(&mut record, Some(attempt), false).await
     }
 
@@ -209,6 +210,7 @@ impl ThreadManager {
                 "This move is no longer waiting.".into(),
             ));
         }
+        crate::server::check_effect().map_err(|e| ManagerError::Conflict(e.message))?;
         self.write_move(&mut record, None, false).await
     }
 

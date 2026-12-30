@@ -46,7 +46,7 @@ impl WorktreeCreator {
         let running = self.pending.running();
         let cancel = running.cancel.clone();
         let submodules = self.submodules();
-        let done = tokio::task::spawn_blocking(move || {
+        let done = tokio::task::spawn_blocking(crate::server::checked_worker(move || {
             // Held to the end even when nobody waits for the answer any more.
             let (folder, _admission) = (folder, admission);
             if target.is_missing() {
@@ -63,7 +63,7 @@ impl WorktreeCreator {
                     && now.as_ref() == Some(&begun)
                     && ownership::identity(&begun.admin) == identity
                 {
-                    return Ok(());
+                    return crate::server::check_effect().map_err(|e| e.message);
                 }
                 Err(
                     "something else took the place of the worktree meanwhile, and was left as it is"
@@ -79,7 +79,7 @@ impl WorktreeCreator {
             git::released(|| run_setup(&project, &path, submodules, &still_there, &cancel))?;
             git::release(&begun.admin)?;
             Ok((true, folder))
-        })
+        }))
         .await
         .map_err(|error| format!("the setup task failed: {error}"))?;
         drop(running);
@@ -99,6 +99,7 @@ fn run_setup(
     still_there: &dyn Fn() -> Result<(), String>,
     cancel: &crate::process_tree::Cancel,
 ) -> Result<(), String> {
+    crate::server::check_effect().map_err(|e| e.message)?;
     git::run_new_worktree_hooks(project, path, cancel, LONG_WRITE)
         .map_err(|error| long_step_error("the project's checkout hook", error))?;
     still_there()?;
@@ -226,6 +227,20 @@ mod tests {
                 &crate::process_tree::Cancel::new(),
             )
         })
+    }
+
+    #[tokio::test]
+    async fn revoked_setup_never_runs_the_checkout_hook() {
+        let repo = repo();
+        let denied = crate::server::Permission::new(|| {
+            Err(rein_protocol::ProtoError::plain(
+                rein_protocol::ProtoErrorCode::Forbidden,
+                "revoked",
+            ))
+        });
+        let result = crate::server::checked_task(Some(denied), async { set_up(repo.path()) }).await;
+        assert_eq!(result.unwrap_err(), "revoked");
+        assert!(!repo.path().join("hook-ran").exists());
     }
 
     /// The hook runs, and the work in the checkout stays: its edits, its new

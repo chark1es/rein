@@ -22,6 +22,7 @@ const IN_FLIGHT: u64 = 2;
 const MAX_WATCHES: usize = 4;
 
 struct Watching {
+    permission: Option<crate::server::Permission>,
     task: JoinHandle<()>,
     drawn: watch::Sender<u64>,
     sent: Arc<AtomicU64>,
@@ -62,12 +63,24 @@ impl Viewers {
             let (drawn, drew) = watch::channel(0);
             let sent = Arc::new(AtomicU64::new(0));
             let run = forward(stream, Arc::clone(tab), drew, Arc::clone(&sent), tx.clone());
-            let task = tokio::spawn(async move {
-                if opened.await.is_ok() {
-                    run.await;
-                }
-            });
-            watches.insert((connection, stream), Watching { task, drawn, sent });
+            let permission = crate::server::current_permission();
+            let task = tokio::spawn(crate::server::while_authorized(
+                permission.clone(),
+                async move {
+                    if opened.await.is_ok() {
+                        run.await;
+                    }
+                },
+            ));
+            watches.insert(
+                (connection, stream),
+                Watching {
+                    permission,
+                    task,
+                    drawn,
+                    sent,
+                },
+            );
             stream
         };
         if reply(stream).announce_stream(tx).await && !tx.is_closed() {
@@ -84,6 +97,14 @@ impl Viewers {
         if let Some(watching) = self.lock().get(&(connection, stream))
             && seq <= watching.sent.load(Ordering::SeqCst)
         {
+            if watching
+                .permission
+                .as_ref()
+                .is_some_and(|grant| grant.check().is_err())
+            {
+                watching.task.abort();
+                return;
+            }
             watching.drawn.send_if_modified(|drawn| {
                 let newer = seq > *drawn;
                 *drawn = seq.max(*drawn);
@@ -138,7 +159,7 @@ async fn forward(
         reason,
     };
     if let Ok(text) = serde_json::to_string(&frame) {
-        let _ = tx.send(Outbound::Text(text)).await;
+        let _ = tx.send(Outbound::Text(text).for_watch()).await;
     }
 }
 
@@ -173,7 +194,11 @@ async fn stills(
             seq: count,
             payload: shot.0.clone(),
         };
-        if tx.send(Outbound::Binary(frame.encode())).await.is_err() {
+        if tx
+            .send(Outbound::Binary(frame.encode()).for_watch())
+            .await
+            .is_err()
+        {
             return;
         }
     }

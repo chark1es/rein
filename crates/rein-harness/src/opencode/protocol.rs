@@ -121,10 +121,14 @@ impl HistoryEnd {
     }
 }
 
+const STATUS_ATTEMPTS: u8 = 3;
+
 /// The normaliser for one OpenCode server event stream.
 #[derive(Debug)]
 pub struct OpenCodeParser {
     pub(super) admission: crate::admission::Admission,
+    /// An inbox read cannot rule out a POST still on its way.
+    pub(super) steer_write: std::sync::Weak<()>,
     session_id: Option<String>,
     model: Option<String>,
     started: bool,
@@ -155,6 +159,7 @@ pub struct OpenCodeParser {
     sending: bool,
     sent: bool,
     status_errors: u8,
+    busy_checks: u8,
     /// The error of a failed step or compaction in this execution. Neither
     /// ends the execution (OpenCode may retry or continue), but a later
     /// `session.execution.failed` without an error of its own reports it.
@@ -262,6 +267,7 @@ impl OpenCodeParser {
             sending: false,
             sent: false,
             status_errors: 0,
+            busy_checks: 0,
             turn_error: None,
             turn_open: false,
             turn_generation: 0,
@@ -275,7 +281,8 @@ impl OpenCodeParser {
             forms: HashMap::new(),
             declined_forms: Vec::new(),
             declining: HashMap::new(),
-            admission: Default::default(),
+            admission: crate::admission::Admission::persistent_inbox(),
+            steer_write: std::sync::Weak::new(),
             pending_limit: None,
             progress: crate::progress::ProgressThrottle::default(),
             windows: HashMap::new(),
@@ -339,6 +346,7 @@ impl OpenCodeParser {
             // before the POST has even reached the server.
             self.require_history =
                 self.recovered && !self.execution_seen && self.messages.is_empty();
+            self.busy_checks = 0;
             self.unconfirmed = Some(value.clone());
             self.ending = true;
             return Vec::new();
@@ -384,6 +392,12 @@ impl OpenCodeParser {
         }
         let receipts = match event_type {
             "session.inbox.delivered" if own_steer => {
+                if self.turn_done && self.admission.holds() {
+                    // The next execution can lose its start and end too.
+                    self.reset_turn();
+                    self.open_turn(event_ms(created));
+                    self.messages.insert(inbox.to_owned());
+                }
                 self.turn_done = false;
                 vec![(inbox.to_owned(), true)]
             }
@@ -488,7 +502,7 @@ impl OpenCodeParser {
         }
         let mut known = false;
         for id in messages.iter().filter_map(|message| message["id"].as_str()) {
-            if self.messages.contains(id) {
+            if self.messages.contains(id) || self.admission.is_pending(id) {
                 return Some(true);
             }
             if self.retired.contains(id) {
@@ -512,11 +526,11 @@ impl OpenCodeParser {
     }
 
     pub(super) fn status_failed(&mut self, probe: &TurnProbe) -> Vec<HarnessEvent> {
-        if !self.checking_end() || self.turn_probe().as_ref() != Some(probe) {
+        if self.turn_probe().as_ref() != Some(probe) {
             return Vec::new();
         }
         self.status_errors += 1;
-        if self.status_errors < 3 {
+        if self.status_errors < STATUS_ATTEMPTS {
             return Vec::new();
         }
         self.apply_end(&json!({
@@ -526,7 +540,7 @@ impl OpenCodeParser {
     }
 
     pub(super) fn checking_end(&self) -> bool {
-        self.unconfirmed.is_some()
+        self.unconfirmed.is_some() || self.status_errors != 0
     }
 
     pub(super) fn confirm_status(&mut self, probe: &TurnProbe, active: bool) -> Vec<HarnessEvent> {
@@ -538,6 +552,7 @@ impl OpenCodeParser {
             // idle check later can recover its real end from history, but
             // can never revive the discarded outcome.
             self.status_errors = 0;
+            self.busy_checks = (self.busy_checks + 1).min(4);
             self.require_history = true;
             self.ending = false;
             return Vec::new();
@@ -697,10 +712,33 @@ impl OpenCodeParser {
         Some(HarnessEvent::TextDelta { text })
     }
 
-    /// Whether the event stream should reconcile with OpenCode: it went idle
-    /// with a started execution and no end seen. Taking it clears it.
-    pub(super) fn take_reconcile_request(&mut self) -> bool {
-        std::mem::take(&mut self.wants_reconcile) || self.checking_end()
+    /// A success can close the parser turn while its completion still
+    /// waits for inbox receipts. Snapshot both the execution and its writes.
+    pub(super) fn held_inbox(&self) -> Option<(u64, Vec<String>)> {
+        (self.turn_done
+            && !self.turn_open
+            && self.admission.holds()
+            && self.steer_write.upgrade().is_none())
+        .then(|| {
+            (
+                self.turn_generation,
+                self.admission.pending_ids().map(str::to_owned).collect(),
+            )
+        })
+    }
+
+    /// A fresh idle needs a prompt read. For a still-running execution
+    /// double the delay between checks, up to sixteen settle intervals.
+    pub(super) fn take_reconcile_request(&mut self) -> Option<u32> {
+        if std::mem::take(&mut self.wants_reconcile) {
+            return Some(1);
+        }
+        if self.turn_done && self.admission.holds() {
+            let delay = 1 << self.busy_checks;
+            self.busy_checks = (self.busy_checks + 1).min(4);
+            return Some(delay);
+        }
+        self.checking_end().then(|| 1 << self.busy_checks)
     }
 
     /// Settles the open turn `probe` from OpenCode's history: the same end
@@ -718,12 +756,23 @@ impl OpenCodeParser {
         let Some(own) = self.session_id.clone() else {
             return Vec::new();
         };
-        let Some(event) = end.event(&own) else {
-            return Vec::new();
-        };
         if self.awaiting_post() {
             return Vec::new();
         }
+        let Some(event) = end.event(&own) else {
+            // An older server can say idle without a result we understand.
+            // Retry within the same budget as a failed status read. On the
+            // final attempt keep the verified reply before reporting failure.
+            self.require_history = true;
+            self.ending = true;
+            let mut events = if self.status_errors + 1 == STATUS_ATTEMPTS {
+                self.recover_before_end(probe, end)
+            } else {
+                Vec::new()
+            };
+            events.extend(self.status_failed(probe));
+            return events;
+        };
         let mut events = self.recover_before_end(probe, end);
         events.extend(self.apply_end(&event));
         self.recovered = true;
@@ -1860,6 +1909,7 @@ impl OpenCodeParser {
         self.retired.extend(self.execution.take());
         self.retired.extend(self.messages.drain());
         self.turn_open = false;
+        self.busy_checks = 0;
         self.may_have_missed_start = false;
         self.reply.clear();
         self.finished_tools.clear();

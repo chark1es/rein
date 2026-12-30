@@ -1,5 +1,31 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn a_stalled_worktree_check_releases_the_start_but_keeps_the_folder_locked() {
+    let folders = Folders::default();
+    let path = Path::new("offline");
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let mut check = std::pin::pin!(inspect_folder(folders.hold(path).await, move || {
+        let _ = started.send(());
+        let _ = wait.recv();
+        Ok(Look::There)
+    }));
+    tokio::select! {
+        started = running => started.unwrap(),
+        _ = &mut check => panic!("inspection did not start"),
+    }
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::select! {
+        biased;
+        result = &mut check => assert!(matches!(result, Err(RestoreError::Failed { error, .. }) if error.contains("timed out"))),
+        _ = tokio::task::yield_now() => panic!("the start still waits for the mount"),
+    }
+    assert!(folders.try_hold(path).is_none());
+    drop(release);
+    let _restored = folders.hold(path).await;
+}
+
 fn run(dir: &Path, args: &[&str]) {
     let output = git::command_in(dir).args(args).output().expect("git");
     assert!(

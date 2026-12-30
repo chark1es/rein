@@ -64,7 +64,7 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
             .state
             .server_browser
             .queue_input(deferred.connection, tab, input);
-        tokio::spawn(async move {
+        crate::server::spawn_checked(async move {
             let done = match queued {
                 Ok(done) => done.await.unwrap_or(Err(Trouble::NoTab)),
                 Err(trouble) => Err(trouble),
@@ -74,7 +74,7 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
         });
         return;
     }
-    tokio::spawn(async move {
+    crate::server::spawn_checked(async move {
         // A watch writes its own answer, ahead of the first still.
         if let ServerBrowserRequest::Watch { tab } = &request {
             let limit = deferred.frame_limit;
