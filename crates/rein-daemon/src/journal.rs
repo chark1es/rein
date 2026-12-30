@@ -3855,11 +3855,15 @@ async fn insert_send_receipt_on(
             .and_then(|(n, _)| n.parse::<usize>().ok())
             .unwrap_or(0);
         let ticket = &receipt.client_message_id;
-        let rows = sqlx::query("SELECT * FROM daemon_pr_watches WHERE thread_id=? AND dispatch=?")
-            .bind(thread_id.as_str())
-            .bind(ticket)
-            .fetch_all(&mut *conn)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT thread_id, account_id, forge, base_url, owner, repo, number,
+                    client_id, family, ceiling, watched_at, told, after_told
+             FROM daemon_pr_watches WHERE thread_id=? AND dispatch=?",
+        )
+        .bind(thread_id.as_str())
+        .bind(ticket)
+        .fetch_all(&mut *conn)
+        .await?;
         if expected == 0 || rows.len() != expected {
             return Err(JournalError::Migration(
                 "The pull request watch changed before delivery.".into(),
