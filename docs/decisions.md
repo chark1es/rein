@@ -14677,7 +14677,8 @@ idle while admitting a follow-up. ACP does not promise concurrent prompt handlin
   a user frame with its own UUID and `priority: "next"`. Slash commands wait for
   their own turn.
 - OpenCode from 2.3.1 uses v2 prompt delivery with `delivery: "steer"` and a message
-  id.
+  id. The initial prompt also carries an id. If the stream misses both runs, match
+  the prompt in history before replaying later deliveries in order.
 - **Receipts come later (Claude Code, OpenCode).** These providers read a steer only at a
   tool or step boundary, or after the turn's result, which can be minutes away (T3's
   `heldResult`, `markSteersAccepted`, `requeueUnreadSteers` and OpenCode v2 `heldEnd`).
@@ -22913,6 +22914,9 @@ starts. A call still blocked after one second gives up its normal slot so
 a healthy folder can proceed. Cap all outstanding calls at sixteen, including
 stalled ones. Wait at most three seconds for a slot and fifteen seconds for
 each operation. Keep handshakes and retry waits outside these limits.
+A start waits for a shared folder's setup or checkout to finish. Only an
+inspection still holding the folder past its own deadline can time out
+another start. The worker keeps the folder until its read finishes.
 
 Pass the thread family to the worker. A worker takes a reference to the
 update permit just before it can launch a child, including for native forks.

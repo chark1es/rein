@@ -58,38 +58,23 @@ async fn a_late_checkout_inspection_waits_for_the_next_start() {
 #[derive(Debug)]
 pub(super) struct FolderBusy;
 
-/// A timed-out inspection can still hold this lock on a stalled mount.
-/// Bound the wait to enter, without cancelling checkout hooks once inside.
-async fn hold_for_start(creator: &WorktreeCreator, path: &Path) -> Result<FolderHold, String> {
-    tokio::time::timeout(Duration::from_secs(15), creator.hold_folder(path))
-        .await
-        .map_err(|_| {
-            format!(
-                "An earlier checkout, setup or folder check is still using {}.",
-                path.display()
-            )
-        })
-}
-
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
-async fn a_retry_stops_waiting_for_a_stalled_folder_check() {
+async fn a_start_waits_for_setup_even_when_it_takes_longer_than_a_folder_check() {
     let dir = tempfile::tempdir().unwrap();
     let creator = WorktreeCreator::new(
         dir.path().to_owned(),
         Arc::new(crate::worktrees::settings::WorktreeSettingsStore::in_memory()),
     );
-    let held = creator.hold_folder(dir.path()).await;
-    let result = tokio::time::timeout(
-        Duration::from_secs(16),
-        hold_for_start(&creator, dir.path()),
-    )
-    .await
-    .expect("the start wait is bounded");
-    assert!(result.unwrap_err().contains("folder check"));
-    assert!(creator.try_hold_folder(dir.path()).is_none());
-    drop(held);
-    assert!(hold_for_start(&creator, dir.path()).await.is_ok());
+    let setup = creator.hold_folder(dir.path()).await;
+    let mut start = std::pin::pin!(creator.hold_for_start(dir.path()));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(45), &mut start)
+            .await
+            .is_err()
+    );
+    drop(setup);
+    assert!(start.await.is_ok());
 }
 
 /// Told that a thread's worktree is being checked out at its path again, and that
@@ -253,7 +238,8 @@ impl ThreadManager {
                 "rein made no worktree for this thread".into(),
             ));
         };
-        let folder = hold_for_start(creator, &target.path)
+        let folder = creator
+            .hold_for_start(&target.path)
             .await
             .map_err(ManagerError::Conflict)?;
         self.inner
@@ -637,7 +623,7 @@ impl Inner {
                 record.meta.parent_thread_id.is_none() && turn.grant().is_none(),
             )
         };
-        let folder = match hold_for_start(creator, &path).await {
+        let folder = match creator.hold_for_start(&path).await {
             Ok(folder) => folder,
             Err(message) => {
                 self.fail_session(
@@ -645,9 +631,7 @@ impl Inner {
                     Some(generation),
                     turn,
                     message,
-                    Some(
-                        "Check that the folder is connected and retry when setup finishes.".into(),
-                    ),
+                    Some("Check that the folder is connected and retry.".into()),
                 )
                 .await;
                 return false;
@@ -934,7 +918,8 @@ impl Inner {
         let person_started = handle.read().await.meta.parent_thread_id.is_none();
         // A folder that is gone comes back first, still without its setup.
         let choice = RestoreChoice::default();
-        let folder = hold_for_start(creator, path)
+        let folder = creator
+            .hold_for_start(path)
             .await
             .map_err(ManagerError::Conflict)?;
         self.bring_worktree_back(creator, folder, handle, path, choice, person_started)
@@ -942,7 +927,8 @@ impl Inner {
             .map_err(|error| refused(error.explain()))?;
         // From the look at the record to the change of it: whoever comes next
         // finds the setup done and recorded, or not done.
-        let folder = hold_for_start(creator, path)
+        let folder = creator
+            .hold_for_start(path)
             .await
             .map_err(ManagerError::Conflict)?;
         let (thread_id, target) = {

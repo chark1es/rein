@@ -21,9 +21,22 @@ async fn a_stalled_worktree_check_releases_the_start_but_keeps_the_folder_locked
         result = &mut check => assert!(matches!(result, Err(RestoreError::Failed { error, .. }) if error.contains("timed out"))),
         _ = tokio::task::yield_now() => panic!("the start still waits for the mount"),
     }
+    let mut retry = std::pin::pin!(folders.for_start(path));
+    tokio::select! {
+        _ = &mut retry => panic!("the retry should give the check time to finish"),
+        _ = tokio::task::yield_now() => {}
+    }
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::select! {
+        biased;
+        result = &mut retry => assert!(result.unwrap_err().contains("folder check")),
+        _ = tokio::task::yield_now() => panic!("the retry still waits for a stalled inspection"),
+    }
     assert!(folders.try_hold(path).is_none());
     drop(release);
-    let _restored = folders.hold(path).await;
+    // Let the real worker exit without racing a paused clock's next timer.
+    drop(folders.hold(path).await);
+    let _restored = folders.for_start(path).await.unwrap();
 }
 
 fn run(dir: &Path, args: &[&str]) {

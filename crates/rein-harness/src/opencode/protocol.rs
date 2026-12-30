@@ -164,6 +164,9 @@ pub struct OpenCodeParser {
     last_seq: Option<u64>,
     turn_seq: Option<u64>,
     execution: Option<String>,
+    // Known before any stream activity. Keep it separate from messages
+    // observed live, which prove that the server has started this prompt.
+    prompt_id: Option<String>,
     messages: HashSet<String>,
     retired: HashSet<String>,
     /// An unidentifiable end must wait for the server to confirm idle.
@@ -273,6 +276,7 @@ impl OpenCodeParser {
             last_seq: None,
             turn_seq: None,
             execution: None,
+            prompt_id: None,
             messages: HashSet::new(),
             retired: HashSet::new(),
             unconfirmed: None,
@@ -518,8 +522,8 @@ impl OpenCodeParser {
             .any(|id| self.retired.contains(id))
     }
 
-    /// A steer can have run after the open execution while both ends were
-    /// lost. Look past just those steers for the execution we actually saw.
+    /// The gap may include steers and unrelated executions. Look back to
+    /// the last retired execution for the prompt we posted or saw live.
     /// A known message outweighs the clock, including after a backwards jump.
     pub(super) fn open_history_end(&self, messages: &[Value], since: i64) -> Option<HistoryEnd> {
         let mut fallback = None;
@@ -532,7 +536,11 @@ impl OpenCodeParser {
             let execution = idle["executionID"].as_str().zip(self.execution.as_deref());
             let mut ids = body.iter().filter_map(|m| m["id"].as_str());
             if execution.map_or_else(
-                || ids.any(|id| self.messages.contains(id)),
+                || {
+                    ids.any(|id| {
+                        self.prompt_id.as_deref() == Some(id) || self.messages.contains(id)
+                    })
+                },
                 |(id, own)| id == own,
             ) {
                 return super::stream::history_end(segment, None);
@@ -540,21 +548,24 @@ impl OpenCodeParser {
             if body.iter().any(|m| self.pending_user(m)) {
                 // Without an execution id the steer may have joined the
                 // open run itself. Prefer its oldest possible delivery.
-                if execution.is_none() {
-                    fallback = Some(segment);
+                if execution.is_none() && self.prompt_id.is_none() {
+                    fallback = super::stream::history_end(segment, None);
                 }
                 continue;
             }
             if index == 0
                 && execution.is_none()
+                && (self.prompt_id.is_none()
+                    || !body
+                        .iter()
+                        .any(|m| m["type"] == "user" && m["id"].is_string()))
                 && (self.messages.is_empty() || !body.iter().any(|m| m["id"].is_string()))
                 && idle["time"]["created"].as_f64() != Some(since as f64)
             {
-                return super::stream::history_end(segment, Some(since));
+                fallback = super::stream::history_end(segment, Some(since));
             }
-            break;
         }
-        super::stream::history_end(fallback?, None)
+        fallback
     }
 
     pub(super) fn awaiting_post(&mut self) -> bool {
@@ -576,7 +587,7 @@ impl OpenCodeParser {
         self.apply_end(&json!({
             "type":"session.execution.failed",
             "data":{"error":{"message":"OpenCode reported an end, but its session status could not be checked. Check the session before sending again."}}
-        }))
+        }), false)
     }
 
     pub(super) fn checking_end(&self) -> bool {
@@ -603,17 +614,17 @@ impl OpenCodeParser {
         let Some(event) = self.unconfirmed.take() else {
             return Vec::new();
         };
-        self.apply_end(&event)
+        self.apply_end(&event, false)
     }
 
-    fn apply_end(&mut self, event: &Value) -> Vec<HarnessEvent> {
+    fn apply_end(&mut self, event: &Value, from_history: bool) -> Vec<HarnessEvent> {
         let mut events: Vec<_> = self.flush_resumed_text().into_iter().collect();
         events.extend(self.on_event(
             event["type"].as_str().unwrap_or_default(),
             &event["data"],
             created_ms(event),
         ));
-        self.admission.observe(Vec::new(), &mut events);
+        self.admission.observe_end(&mut events, from_history);
         events
     }
 
@@ -669,6 +680,7 @@ impl OpenCodeParser {
             self.retired.extend(self.execution.take());
             self.retired.extend(self.messages.drain());
         }
+        self.retired.extend(self.prompt_id.take());
         self.reset_turn();
         self.sent = true;
         self.turn_seq = None;
@@ -676,9 +688,11 @@ impl OpenCodeParser {
         self.open_turn(now_ms)
     }
 
-    pub(super) fn begin_post(&mut self, now_ms: i64) -> u64 {
+    pub(super) fn begin_post(&mut self, now_ms: i64, prompt_id: Option<String>) -> u64 {
         self.sending = true;
-        self.begin_send(now_ms)
+        let generation = self.begin_send(now_ms);
+        self.prompt_id = prompt_id;
+        generation
     }
 
     pub(super) fn posted(&mut self) {
@@ -689,6 +703,7 @@ impl OpenCodeParser {
     pub(super) fn abandon_send(&mut self, generation: u64) {
         if self.turn_open && self.turn_generation == generation && !self.execution_seen {
             self.turn_open = false;
+            self.retired.extend(self.prompt_id.take());
             self.unconfirmed = None;
             self.turn_done = true;
             self.state = AgentState::Idle;
@@ -724,6 +739,30 @@ impl OpenCodeParser {
         true
     }
 
+    /// Pin the current revision of a live end across the history reads.
+    /// A previous ambiguous end may already have changed it since reconnect.
+    pub(super) fn mark_gap_end(
+        &mut self,
+        session: &str,
+        gap: &TurnProbe,
+        value: &Value,
+    ) -> Option<TurnProbe> {
+        if !matches!(
+            value["type"].as_str(),
+            Some(
+                "session.execution.succeeded"
+                    | "session.execution.failed"
+                    | "session.execution.interrupted"
+            )
+        ) || self.stale(value)
+            || self.needs_status(value)
+            || !self.mark_ending(session, gap)
+        {
+            return None;
+        }
+        self.turn_probe()
+    }
+
     /// The open turn, if any.
     pub(super) fn turn_probe(&self) -> Option<TurnProbe> {
         self.turn_open.then_some(TurnProbe {
@@ -757,7 +796,7 @@ impl OpenCodeParser {
         Some(HarnessEvent::TextDelta { text })
     }
 
-    /// A success can close the parser turn while its completion still
+    /// An execution can close the parser turn while its completion still
     /// waits for inbox receipts. Snapshot both the execution and its writes.
     pub(super) fn held_inbox(&self) -> Option<(u64, Vec<String>)> {
         (self.turn_done
@@ -817,7 +856,11 @@ impl OpenCodeParser {
             // A failed execution may fill the page without identifying the
             // steer. Give history time to catch up, then release only the
             // verified completion and leave unproven deliveries uncertain.
-            if events.is_empty() && messages[0]["outcome"] != "succeeded" {
+            if events.is_empty()
+                && messages
+                    .first()
+                    .is_none_or(|end| end["outcome"] != "succeeded")
+            {
                 self.status_errors += 1;
                 if self.status_errors < STATUS_ATTEMPTS {
                     return events;
@@ -879,7 +922,7 @@ impl OpenCodeParser {
             return events;
         };
         let mut events = self.recover_before_end(probe, end);
-        events.extend(self.apply_end(&event));
+        events.extend(self.apply_end(&event, true));
         self.recovered = true;
         events
     }
@@ -2015,6 +2058,7 @@ impl OpenCodeParser {
         self.sent = false;
         self.status_errors = 0;
         self.turn_seq = None;
+        self.retired.extend(self.prompt_id.take());
         self.retired.extend(self.execution.take());
         self.retired.extend(self.messages.drain());
         self.turn_open = false;

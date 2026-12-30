@@ -916,7 +916,8 @@ impl HarnessSession for OpenCodeSession {
         // endpoint (VT-8; there is no `session.summarize`). It runs as an
         // execution of its own and reports like one.
         if crate::compact_command(&input.text).is_some() {
-            let generation = lock(&self.parser).begin_post(chrono::Utc::now().timestamp_millis());
+            let generation =
+                lock(&self.parser).begin_post(chrono::Utc::now().timestamp_millis(), None);
             let result = self.post_compact(&session_id).await;
             lock(&self.parser).posted();
             self.settle_early_stop(&session_id, &result).await;
@@ -933,7 +934,8 @@ impl HarnessSession for OpenCodeSession {
             attachments.extend(self.first_attachments.iter().cloned());
         }
         let (text, files) = prompt_parts(input.text, attachments).await?;
-        let mut body = json!({ "text": text });
+        let id = format!("msg_rein_{}", rein_protocol::QueuedMessageId::new_uuid_v7());
+        let mut body = json!({ "text": text, "id": id });
         if !files.is_empty() {
             body["files"] = Value::Array(files);
         }
@@ -952,7 +954,8 @@ impl HarnessSession for OpenCodeSession {
 
         // The turn opens before the POST: its events can arrive before the
         // reply does, and a reconcile must know since when it runs.
-        let generation = lock(&self.parser).begin_post(chrono::Utc::now().timestamp_millis());
+        let generation =
+            lock(&self.parser).begin_post(chrono::Utc::now().timestamp_millis(), Some(id));
         let result = self.post_prompt(&session_id, &body).await;
         lock(&self.parser).posted();
         self.settle_early_stop(&session_id, &result).await;
@@ -3343,10 +3346,26 @@ mod tests {
 
     #[tokio::test]
     async fn an_accepted_prompt_opens_the_turn() {
-        let (url, _server) = one_request_server().await;
+        let (url, server) = one_request_server().await;
         let mut session = test_session(url);
         session.send(prompt()).await.unwrap();
-        assert!(lock(&session.parser).turn_probe().is_some());
+        let request = server.await.unwrap();
+        let id = request.body["id"].as_str().unwrap();
+        assert!(id.starts_with("msg_"));
+        let parser = lock(&session.parser);
+        let probe = parser.turn_probe().unwrap();
+        // Only the POST id ties this execution to us after a clock rollback.
+        assert!(
+            parser
+                .open_history_end(
+                    &[
+                        json!({"type":"idle","outcome":"succeeded","time":{"created":1}}),
+                        json!({"type":"user","id":id}),
+                    ],
+                    probe.since_ms
+                )
+                .is_some()
+        );
         assert!(!session.first_send);
     }
 

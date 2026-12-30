@@ -78,6 +78,9 @@ pub enum LocalSpeechError {
     /// Something else is using what the request would change.
     #[error("{0}")]
     Busy(String),
+    /// The saved speech choice could not be recovered on startup.
+    #[error("could not read the dictation choice on this computer")]
+    ChoiceRequired,
     /// The model is not downloaded.
     #[error("the speech model is not downloaded on this computer")]
     NotReady,
@@ -114,6 +117,10 @@ impl From<LocalSpeechError> for ProtoError {
                 "Update rein on this computer, or pick another model.",
             ),
             E::Busy(_) => (ProtoErrorCode::Conflict, "Try again when it is done."),
+            E::ChoiceRequired => (
+                ProtoErrorCode::Conflict,
+                "Choose a speech model again in Settings → Voice, then retry the recording.",
+            ),
             E::NotReady => (
                 ProtoErrorCode::NotFound,
                 "Download it in Settings → Voice, or pick another way to transcribe.",
@@ -793,9 +800,7 @@ impl LocalSpeechService {
         let saved = {
             let state = self.lock();
             if state.choice_required {
-                return Err(LocalSpeechError::Local(
-                    "could not read the dictation choice. Choose again in Settings → Voice".into(),
-                ));
+                return Err(LocalSpeechError::ChoiceRequired);
             }
             state.saved.clone()
         };

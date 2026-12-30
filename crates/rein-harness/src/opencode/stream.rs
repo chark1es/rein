@@ -39,7 +39,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::forms::{DeclinedForm, Declining, GLOBAL_OWNER, is_form_id};
 use super::permissions::SessionRules;
-use super::protocol::{HistoryEnd, HistoryPart};
+use super::protocol::{HistoryEnd, HistoryPart, TurnProbe};
 use super::subagents::OpenCodeSubagentTracker;
 use super::{DIAGNOSTIC_CHARS, OpenCodeParser, SseLines, lock, route_line, route_value, truncate};
 use crate::HarnessEvent;
@@ -377,24 +377,27 @@ impl EventStream {
                     && let Ok(value) = serde_json::from_str::<Value>(
                         line.trim().strip_prefix("data:").unwrap_or(&line),
                     )
-                    && matches!(
-                        value["type"].as_str(),
-                        Some(
-                            "session.execution.succeeded"
-                                | "session.execution.failed"
-                                | "session.execution.interrupted"
-                        )
-                    )
                     && let Some(session) = value["data"]["sessionID"].as_str()
-                    && {
+                    && let Some(probe) = {
                         let mut parser = lock(&self.ctx.parser);
-                        !parser.stale(&value)
-                            && !parser.needs_status(&value)
-                            && parser.mark_ending(session, probe)
+                        parser.mark_gap_end(session, probe, &value)
                     }
-                    && let Ok(Some(end)) = self.ctx.history_end(session, Some(probe.since_ms)).await
                 {
-                    let recovered = lock(&self.ctx.parser).recover_before_end(probe, &end);
+                    let saved = tokio::time::timeout(
+                        RECONCILE_TIMEOUT,
+                        self.ctx.turn_history(session, &probe, None),
+                    )
+                    .await;
+                    let recovered = {
+                        let mut parser = lock(&self.ctx.parser);
+                        if parser.turn_probe().as_ref() != Some(&probe) {
+                            continue;
+                        }
+                        match saved {
+                            Ok(Ok(Some(end))) => parser.recover_before_end(&probe, &end),
+                            _ => vec![incomplete_history()],
+                        }
+                    };
                     if !self.send_all(recovered).await {
                         return Followed::Stop;
                     }
@@ -486,37 +489,27 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
     // session still belongs to the newer turn. Recheck until idle or a
     // fresh start. While active it may itself be waiting for an approval
     // lost during the gap, so continue through the normal permission reads.
-    if checking && let Some(probe) = &probe {
-        if active.contains(&own) {
-            lock(&ctx.parser).confirm_status(probe, true);
-        } else {
-            {
-                let mut parser = lock(&ctx.parser);
-                if parser.turn_probe().as_ref() != Some(probe) || !parser.mark_ending(&own, probe) {
-                    return Ok(Vec::new());
-                }
-            }
-            if let Ok(Some(end)) = ctx.history_end(&own, Some(probe.since_ms)).await {
-                return Ok(lock(&ctx.parser).settle_from_history(probe, &end));
-            }
-            return Ok(lock(&ctx.parser).confirm_status(probe, false));
-        }
-    }
-
     let mut turn_end = None;
     if let Some(probe) = &probe {
-        for read in 0..HISTORY_READS {
+        if checking && !active.contains(&own) {
+            let mut parser = lock(&ctx.parser);
+            if parser.turn_probe().as_ref() != Some(probe) || !parser.mark_ending(&own, probe) {
+                return Ok(Vec::new());
+            }
+        }
+        turn_end = ctx.turn_history(&own, probe, Some(&mut active)).await?;
+        if checking {
+            let mut parser = lock(&ctx.parser);
             if active.contains(&own) {
-                break;
-            }
-            if let Some(end) = ctx.history_end(&own, Some(probe.since_ms)).await? {
-                turn_end = Some(end);
-                break;
-            }
-            if read + 1 < HISTORY_READS {
-                // The end may not be saved yet.
-                tokio::time::sleep(ctx.timing.settle).await;
-                active = ctx.active_sessions().await?;
+                parser.confirm_status(probe, true);
+            } else if let Some(end) = &turn_end {
+                return Ok(parser.settle_from_history(probe, end));
+            } else {
+                let mut events = parser.confirm_status(probe, false);
+                if !events.is_empty() {
+                    events.insert(0, incomplete_history());
+                }
+                return Ok(events);
             }
         }
         if turn_end.is_none() && !active.contains(&own) {
@@ -649,6 +642,12 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
         events.extend(settled);
     }
     Ok(events)
+}
+
+fn incomplete_history() -> HarnessEvent {
+    HarnessEvent::Notice {
+        message: "OpenCode finished, but Rein could not read the full reply. Some text or tool results may be missing.".into(),
+    }
 }
 
 /// The reconcile's reads.
@@ -847,15 +846,11 @@ impl StreamContext {
             .ok_or("the message list had no data")?;
         // A newer prompt or reply may already be running without its SSE
         // start. Never attach that execution's receipts to the held end.
-        let Some(index) = messages
+        let complete = messages
             .iter()
             .position(|m| matches!(m["type"].as_str(), Some("idle" | "user" | "assistant")))
-        else {
-            return Ok(Vec::new());
-        };
-        if messages[index]["type"] != "idle" {
-            return Ok(Vec::new());
-        }
+            .filter(|&index| messages[index]["type"] == "idle")
+            .map_or(&[][..], |index| &messages[index..]);
         if self.active_sessions().await?.contains(session) {
             return Ok(Vec::new());
         }
@@ -863,7 +858,40 @@ impl StreamContext {
         if parser.held_inbox().as_ref() != Some(&snapshot) {
             return Ok(Vec::new());
         }
-        Ok(parser.settle_inbox_history(&messages[index..]))
+        // An idle session with no saved end uses the same bounded wait
+        // as an idle page without proof of delivery.
+        Ok(parser.settle_inbox_history(complete))
+    }
+
+    /// A live end can beat its history write. Retry both missing rows and
+    /// failed reads. When idle is our only evidence, recheck it each time.
+    async fn turn_history(
+        &self,
+        session: &str,
+        probe: &TurnProbe,
+        mut active: Option<&mut HashSet<String>>,
+    ) -> Result<Option<HistoryEnd>, String> {
+        for read in 0..HISTORY_READS {
+            if read != 0 {
+                tokio::time::sleep(self.timing.settle).await;
+                if let Some(active) = active.as_deref_mut() {
+                    *active = self.active_sessions().await?;
+                }
+            }
+            if active
+                .as_ref()
+                .is_some_and(|sessions| sessions.contains(session))
+                || lock(&self.parser).turn_probe().as_ref() != Some(probe)
+            {
+                break;
+            }
+            match self.history_end(session, Some(probe.since_ms)).await {
+                Ok(Some(end)) => return Ok(Some(end)),
+                Ok(None) => {}
+                Err(reason) => tracing::warn!(%reason, "could not read OpenCode history"),
+            }
+        }
+        Ok(None)
     }
 
     /// The newest execution end in a session's history, when it is no older
@@ -1286,18 +1314,30 @@ mod tests {
 
     #[tokio::test]
     async fn missed_ends_restore_the_open_reply_then_each_steer_in_order() {
-        for (ids, count) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
+        for (ids, count, live) in [
+            (false, 1, true),
+            (true, 1, true),
+            (false, 2, true),
+            (true, 2, true),
+            (false, 2, false),
+            (true, 2, false),
+        ] {
             let mut parser = OpenCodeParser::new();
             parser.adopt_session(OWN);
-            parser.begin_send(100);
-            parser.push_value(&ev(
-                "session.execution.started",
-                json!({"sessionID":OWN,"executionID":"run0"}),
-            ));
-            parser.push_value(&ev(
-                "session.text.delta",
-                json!({"sessionID":OWN,"assistantMessageID":"a0","delta":"open"}),
-            ));
+            if live {
+                parser.begin_send(100);
+                parser.push_value(&ev(
+                    "session.execution.started",
+                    json!({"sessionID":OWN,"executionID":"run0"}),
+                ));
+                parser.push_value(&ev(
+                    "session.text.delta",
+                    json!({"sessionID":OWN,"assistantMessageID":"a0","delta":"open"}),
+                ));
+            } else {
+                parser.begin_post(100, Some("u0".into()));
+                parser.posted();
+            }
             let mut history = Vec::new();
             for run in (0..=count).rev() {
                 let mut end = idle("succeeded", 200 + run);
@@ -1315,7 +1355,7 @@ mod tests {
                     "content":[{"type":"text","text":reply}]}));
                 history.push(json!({"id":format!("u{run}"),"type":"user"}));
             }
-            let mut expected = vec![" tail".to_string()];
+            let mut expected = vec![if live { " tail" } else { "open tail" }.to_string()];
             for run in 1..=count {
                 parser
                     .admission
@@ -1341,6 +1381,96 @@ mod tests {
             assert_eq!(restored, expected);
             assert_eq!(ended(&events), [TurnStatus::Completed]);
             assert!(is_end(events.last().unwrap()));
+            assert!(lock(&ctx.parser).take_reconcile_request().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_unrelated_execution_does_not_hide_the_open_one() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        parser.push_value(&ev(
+            "session.execution.started",
+            json!({"sessionID":OWN,"executionID":"original"}),
+        ));
+        let ctx = idle_history(
+            parser,
+            vec![
+                json!({"type":"idle","executionID":"other","outcome":"failed"}),
+                json!({"type":"assistant","id":"other-reply"}),
+                json!({"type":"idle","executionID":"original","outcome":"succeeded"}),
+                json!({"type":"assistant","id":"ours","content":[{"type":"text","text":"saved"}]}),
+            ],
+        )
+        .await;
+        let events = reconcile_now(&ctx).await.unwrap();
+        assert_eq!(ended(&events), [TurnStatus::Completed]);
+        assert!(matches!(&events[0], HarnessEvent::TextDelta { text } if text == "saved"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_steer_does_not_hide_a_later_delivery_in_the_same_gap() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        parser.admission.begin("a".into(), "first".into());
+        parser.admission.begin("b".into(), "second".into());
+        parser.push_value(&own("session.execution.succeeded"));
+        let ctx = idle_history(
+            parser,
+            vec![
+                idle("succeeded", 400),
+                json!({"type":"assistant","content":[{"type":"text","text":"last answer"}]}),
+                json!({"type":"user","id":"b"}),
+                json!({"type":"idle","id":"first-end","outcome":"failed","time":{"created":300}}),
+                json!({"type":"user","id":"a"}),
+            ],
+        )
+        .await;
+        let events = reconcile_now(&ctx).await.unwrap();
+        assert!(
+            matches!(events.as_slice(), [
+            HarnessEvent::SteerReceipt { steer_id: first, accepted: true },
+            HarnessEvent::Error { .. },
+            HarnessEvent::SteerReceipt { steer_id: second, accepted: true },
+            HarnessEvent::TextDelta { text },
+            HarnessEvent::TurnCompleted { status: TurnStatus::Completed, .. }
+        ] if first == "first" && second == "second" && text == "last answer"),
+            "{events:?}"
+        );
+        assert!(lock(&ctx.parser).held_inbox().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_empty_idle_inbox_with_an_unfinished_history_page_stops_polling() {
+        for page in [
+            vec![],
+            vec![json!({"type":"user","id":"steer"}), idle("succeeded", 150)],
+        ] {
+            let mut parser = OpenCodeParser::new();
+            parser.adopt_session(OWN);
+            parser.begin_send(100);
+            parser.admission.begin("steer".into(), "tag".into());
+            parser.push_value(&own("session.execution.succeeded"));
+            let ctx = idle_history(parser, page).await;
+            for _ in 0..2 {
+                assert!(reconcile_now(&ctx).await.unwrap().is_empty());
+            }
+            let events = reconcile_now(&ctx).await.unwrap();
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [
+                        HarnessEvent::Notice { .. },
+                        HarnessEvent::TurnCompleted {
+                            status: TurnStatus::Completed,
+                            ..
+                        }
+                    ]
+                ),
+                "{events:?}"
+            );
             assert!(lock(&ctx.parser).take_reconcile_request().is_none());
         }
     }
@@ -1556,6 +1686,8 @@ mod tests {
                 hold: true,
             },
             "/api/session/active" => Reply::Json(200, json!({"data":{"ses_own":{}}})),
+            "/api/session/ses_own/message" if nth == 1 => Reply::Json(503, json!({})),
+            "/api/session/ses_own/message" if nth == 2 => page(vec![]),
             "/api/session/ses_own/message" => page(vec![
                 idle("succeeded", since + 500),
                 json!({"id":"a","type":"assistant","time":{"created":since + 200},
@@ -1578,6 +1710,36 @@ mod tests {
             })
             .collect();
         assert_eq!(text, ["one", "二three"]);
+        assert_eq!(fake.count("/api/session/ses_own/message"), HISTORY_READS);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::Notice { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_history_warns_once_then_releases_the_live_end() {
+        let fake = fake(Arc::new(|path, _| match path {
+            "/api/event" => Reply::Events {
+                events: vec![connected(), own("session.execution.succeeded")],
+                hold: true,
+            },
+            "/api/session/active" => Reply::Json(200, json!({"data":{"ses_own":{}}})),
+            "/api/session/ses_own/message" => Reply::Json(503, json!({})),
+            _ => page(vec![]),
+        }))
+        .await;
+        let mut running = follow(&fake.url, Some(100));
+        let events = collect(&mut running.rx, Duration::from_secs(5), is_end).await;
+        assert_eq!(fake.count("/api/session/ses_own/message"), HISTORY_READS);
+        assert!(
+            matches!(events.as_slice(), [
+            HarnessEvent::Notice { message },
+            HarnessEvent::TurnCompleted { status: TurnStatus::Completed, .. }
+        ] if message.contains("may be missing")),
+            "{events:?}"
+        );
     }
 
     /// The session was handed over before its stream attached, and a turn
@@ -2317,7 +2479,7 @@ mod tests {
         };
         parser.push_value(&end("failed"));
         let old = parser.turn_probe().unwrap();
-        parser.begin_post(100);
+        parser.begin_post(100, None);
         assert!(parser.awaiting_post());
         parser.push_value(&end("interrupted"));
         let first = parser.turn_probe().unwrap();
