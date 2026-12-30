@@ -43,17 +43,16 @@ export type FileMention = {
 };
 
 /**
- * The few shapes compilers, test runners and linters share. Each captures the
- * path, then the line. No rule is made for one tool.
+ * Consume a whole quoted path (even when it turns out not to link) or a
+ * whole bare word. A suffix inside a path with spaces is never a candidate.
  */
-const MENTIONS: readonly RegExp[] = [
-  // src/a.ts:12:5, C:\src\a.rs:12
-  /((?:\b[A-Za-z]:[\\/])?[^\s"'`<>|*:]+):(\d+)(?::\d+)?/g,
-  // src/a.ts(12,5), and app/(shop)/a(1).ts(12,5)
-  /((?:\b[A-Za-z]:[\\/])?[^\s"'`<>|*:]+)\((\d+)(?:,\d+)?\)(?!\w|[.\\/-]\w)/g,
-  // File "src/a.py", line 12
-  /File "([^"]+)", line (\d+)/g,
-];
+export function fileTokens(text: string) {
+  return text.matchAll(/"[^"]*"|'[^']*'|`[^`]*`|[^\s"'`<>|]+/g);
+}
+
+// Search for the *delimiter*, never a greedy path at each possible start.
+const POSITION = /:(\d+)(?::\d+)?|\((\d+)(?:,\d+)?\)(?!\w|[.\\/-]\w)/;
+const AFTER_QUOTE = /:(\d+)(?::\d+)?|\((\d+)(?:,\d+)?\)|, line (\d+)/y;
 
 /**
  * The file a path in the output names, or null for an address and the like. It
@@ -61,7 +60,9 @@ const MENTIONS: readonly RegExp[] = [
  * Markdown link they are not.
  */
 function terminalRef(path: string): LocalRef | null {
-  const ref = parseLocalRef(path.replace(/[#?%]/g, "_"));
+  const plain = path.replace(/[#?%]/g, "_");
+  const bare = /\s/.test(plain) && !/[/:]/.test(plain) && !/^[\\~]/.test(plain);
+  const ref = parseLocalRef(bare ? `./${plain}` : plain);
   return ref && { ...ref, path };
 }
 
@@ -100,7 +101,7 @@ function spacedMentions(text: string, workspace: string): FileMention[] {
   const starts: number[] = [];
   for (let at = line.indexOf(`${root}/`); at >= 0; at = line.indexOf(`${root}/`, at + 1)) {
     // The end of a longer path is another folder.
-    if (!/[\w.~\\/-]/.test(line[at - 1] ?? "")) starts.push(at);
+    if (!/[\w.~"\x27\x60\\/-]/.test(line[at - 1] ?? "")) starts.push(at);
   }
   return starts.flatMap((start, index) => {
     const below = start + root.length;
@@ -117,34 +118,46 @@ function spacedMentions(text: string, workspace: string): FileMention[] {
 export function fileMentions(text: string, workspace = ""): FileMention[] {
   const spaced = spacedMentions(text, workspace);
   const found: FileMention[] = [...spaced];
-  for (const pattern of MENTIONS) {
-    for (const match of text.matchAll(pattern)) {
-      const written = match[1] ?? "";
-      const path = insideBrackets(written);
-      const line = Number.parseInt(match[2] ?? "", 10);
-      // A version, a time or an address with a port.
-      if (!line || /^[\d.]*$/.test(path)) continue;
-      if (!terminalRef(path)) continue;
-      const start = match.index + (written.length - path.length);
-      const length = match[0].length - (written.length - path.length);
-      const within = spaced.find(
-        (each) => start < each.start + each.length && each.start < start + length,
-      );
-      if (within) {
-        // Part of the folder's own name is no file. A later word may be one,
-        // when the text before it was prose.
-        const name = workspace.trim().length + 1;
-        const prose = text.slice(within.start + name).search(/\s/);
-        if (prose >= 0 && start > within.start + name + prose) {
-          within.otherwise = [...(within.otherwise ?? []), { path, line, start, length }];
-        }
-        continue;
-      }
-      if (found.some((each) => start < each.start + each.length && each.start < start + length)) {
-        continue;
-      }
-      found.push({ path, line, start, length });
+  let current = 0;
+  for (const token of fileTokens(text)) {
+    let start = token.index;
+    let end = start + token[0].length;
+    const quoted = /^["'`]/.test(token[0]);
+    const word = quoted ? token[0].slice(1, -1) : token[0];
+    if (/:\/\//.test(word)) continue;
+    AFTER_QUOTE.lastIndex = end;
+    const after = quoted ? AFTER_QUOTE.exec(text) : null;
+    const position = after ?? POSITION.exec(word);
+    if (!position) continue;
+    let path = after ? word : word.slice(0, position.index);
+    if (!quoted && path.includes("*")) continue;
+    if (after) {
+      end += after[0].length;
+      if (after[3] && text.slice(start - 5, start) === "File ") start -= 5;
+    } else if (quoted) {
+      if (position.index + position[0].length !== word.length) continue;
+    } else {
+      const inside = insideBrackets(path);
+      end = start + position.index + position[0].length;
+      start += path.length - inside.length;
+      path = inside;
     }
+    const line = Number(position[1] ?? position[2] ?? position[3]);
+    if (!line || !Number.isSafeInteger(line) || /^[\d.]*$/.test(path) || !terminalRef(path))
+      continue;
+    const mention = { path, line, start, length: end - start };
+    let within = spaced[current];
+    while (within && start >= within.start + within.length) within = spaced[++current];
+    if (within && end > within.start) {
+      // Never link a suffix of the workspace. A separate file after
+      // prose is a fallback if the whole name does not exist.
+      const name = within.start + workspace.trim().length + 1;
+      const prose = text.slice(name, end).search(/\s/);
+      if (prose >= 0 && start > name + prose) {
+        within.otherwise ??= [];
+        within.otherwise.push(mention);
+      }
+    } else found.push(mention);
   }
   return found;
 }

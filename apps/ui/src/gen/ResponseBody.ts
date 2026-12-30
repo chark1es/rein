@@ -607,6 +607,14 @@ mcp_edits?: boolean,
  */
 thread_tail?: boolean, 
 /**
+ * The daemon keeps multi-frame PTY input together (ADR-307).
+ */
+terminal_paste?: boolean, 
+/**
+ * The daemon confirms complete PTY pastes on request (ADR-307).
+ */
+terminal_paste_ack?: boolean, 
+/**
  * The client can request folder badges and Git invalidations separately.
  */
 workspace_updates?: boolean, 

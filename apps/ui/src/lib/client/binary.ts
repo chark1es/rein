@@ -45,6 +45,7 @@ export const BinaryKind = {
    * client answers with an empty one carrying the `seq` it drew (ADR-283).
    */
   BrowserFrame: 11,
+  PtyPasteResult: 12,
 } as const;
 
 export type BinaryKindValue = (typeof BinaryKind)[keyof typeof BinaryKind];
@@ -139,7 +140,7 @@ export function decodeBinaryFrame(input: ArrayBuffer | Uint8Array): BinaryFrame 
   if (bytes[0] !== BINARY_MAGIC[0] || bytes[1] !== BINARY_MAGIC[1]) return null;
   if (bytes[2] !== 1) return null;
   const kind = bytes[3];
-  if (kind === undefined || kind < 1 || kind > 11) return null;
+  if (kind === undefined || kind < 1 || kind > BinaryKind.PtyPasteResult) return null;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const streamId = view.getUint32(4, true);
   const low = view.getUint32(8, true);

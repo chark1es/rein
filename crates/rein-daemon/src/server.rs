@@ -1764,6 +1764,7 @@ struct Connection {
     last_seq: Arc<AtomicU64>,
     device: Option<DeviceInfo>,
     viewer_id: crate::terminal::ViewerId,
+    paste_budget: Arc<Semaphore>,
     tx: mpsc::Sender<Outbound>,
     /// Who opened this session, for the remote audit trail.
     origin: SessionOrigin,
@@ -2357,6 +2358,7 @@ async fn handle_socket<S, E>(
         last_seq,
         device: None,
         viewer_id,
+        paste_budget: Arc::new(Semaphore::new(crate::terminal::session::INPUT_QUEUE_BYTES)),
         tx: tx.clone(),
         origin,
         watches: HashMap::new(),
@@ -3241,6 +3243,8 @@ impl Connection {
                             daemon_now: Some(chrono::Utc::now()),
                             mcp_edits: true,
                             thread_tail: true,
+                            terminal_paste: true,
+                            terminal_paste_ack: true,
                             workspace_updates: true,
                             idempotent_actions: true,
                             subagent_launch: true,
@@ -3730,11 +3734,18 @@ impl Connection {
                     let terminals = Arc::clone(&self.state.terminals);
                     let viewer_id = self.viewer_id;
                     let limit = self.frame_limit();
-                    let viewer = Viewer::for_connection(
+                    let mut viewer = Viewer::for_connection(
                         self.tx.clone(),
                         limit,
                         snapshot_parts.unwrap_or(false),
                     );
+                    let devices = Arc::clone(&self.state.devices);
+                    let origin = self.origin.clone();
+                    viewer.paste_budget = Arc::clone(&self.paste_budget);
+                    viewer.input_allowed = Box::new(move || {
+                        crate::remote::authorize_scope(&devices, &origin, PairScope::Terminal)
+                            .is_ok()
+                    });
                     match tokio::task::spawn_blocking(move || {
                         terminals.attach(
                             &terminal_id,
@@ -4199,6 +4210,20 @@ impl Connection {
         match frame.kind {
             // A viewer typing into a PTY.
             BinaryKind::PtyInput => {
+                // Only a new app requests this result. The response goes to
+                // this connection alone and echoes the exact final flag word.
+                let confirm = frame.seq >> 4 != 0 && matches!(frame.seq & 15, 10 | 12);
+                let result = |ok: bool| {
+                    Outbound::Binary(
+                        BinaryFrame {
+                            kind: BinaryKind::PtyPasteResult,
+                            stream_id: frame.stream_id,
+                            seq: frame.seq,
+                            payload: vec![u8::from(ok)],
+                        }
+                        .encode(),
+                    )
+                };
                 // Stream ids are small sequential integers, so possession of
                 // one proves nothing: the same scope a TerminalAttach needs,
                 // and a viewer this very connection attached, are required.
@@ -4207,6 +4232,9 @@ impl Connection {
                     &self.origin,
                     PairScope::Terminal,
                 ) {
+                    if confirm {
+                        return Some(result(false));
+                    }
                     return Some(Outbound::Text(binary_error_frame(seq, error)));
                 }
                 // `seq` is a flag word for input: bit 0 marks xterm's own
@@ -4217,7 +4245,7 @@ impl Connection {
                 // altogether and wrote the frame as ordinary input, which
                 // still works.
                 let reply = if frame.seq & rein_protocol::PTY_INPUT_REPLY == 0 {
-                    QueryReply::No
+                    QueryReply::input(frame.seq)
                 } else {
                     match rein_protocol::pty_input_reply_position(frame.seq) {
                         Some(position) => QueryReply::At {
@@ -4233,6 +4261,7 @@ impl Connection {
                     &frame.payload,
                     reply,
                 ) {
+                    accepted if confirm => Some(result(accepted.is_ok())),
                     Ok(()) => None,
                     Err(error) => Some(Outbound::Text(binary_error_frame(seq, error.into_proto()))),
                 }
@@ -7673,6 +7702,7 @@ mod tests {
             last_seq: Arc::new(AtomicU64::new(0)),
             device: None,
             viewer_id: state.terminals.next_viewer_id(),
+            paste_budget: Arc::new(Semaphore::new(crate::terminal::session::INPUT_QUEUE_BYTES)),
             tx: tx.clone(),
             origin: SessionOrigin::local(),
             watches: HashMap::new(),
@@ -7836,6 +7866,29 @@ mod tests {
         .await
         .expect("a close frame");
         assert_eq!(closed, stream_id);
+    }
+
+    #[tokio::test]
+    async fn refused_paste_results_name_the_stream_and_paste_only_when_requested() {
+        let (_data, state, _thread) = replay_fixture().await;
+        let (mut connection, _rx) = replay_connection(&state, 8);
+        for seq in [26, 28] {
+            let bytes = BinaryFrame::new(BinaryKind::PtyInput, 99, seq).encode();
+            let Some(Outbound::Binary(reply)) = connection.handle_binary(&bytes) else {
+                panic!("missing paste result")
+            };
+            let frame = BinaryFrame::decode(&reply).unwrap();
+            assert_eq!(frame.kind, BinaryKind::PtyPasteResult);
+            assert_eq!(
+                (frame.stream_id, frame.seq, frame.payload),
+                (99, seq, vec![0])
+            );
+        }
+        let old = BinaryFrame::new(BinaryKind::PtyInput, 99, 22).encode();
+        assert!(matches!(
+            connection.handle_binary(&old),
+            Some(Outbound::Text(_))
+        ));
     }
 
     #[tokio::test]

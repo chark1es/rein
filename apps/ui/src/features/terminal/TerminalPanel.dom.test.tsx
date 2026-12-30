@@ -32,6 +32,8 @@ const fakes = vi.hoisted(() => ({
   failOpen: false,
   /** When set, a session stays opening and reports nothing. */
   silent: false,
+  deferController: false,
+  notices: [] as string[],
   /** Options each `terminal_shells` request was sent with. */
   shellsOptions: [] as Array<{ timeoutMs?: number } | undefined>,
   /** When set, `terminal_shells` answers come from here instead. */
@@ -52,6 +54,11 @@ vi.mock("@/hooks/use-media-query", async (importOriginal) => {
   return { ...actual, useIsPhone: () => fakes.phone };
 });
 
+vi.mock("@/lib/toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/toast")>()),
+  pushToast: (toast: { title: string }) => fakes.notices.push(toast.title),
+}));
+
 vi.mock("./TerminalView", () => ({
   TerminalOpening: () => <p>Opening shell…</p>,
   TerminalOffline: () => <p>The daemon is offline.</p>,
@@ -62,6 +69,7 @@ vi.mock("./TerminalView", () => ({
     // biome-ignore lint/correctness/useExhaustiveDependencies: runs once per mount like a session open
     useEffect(() => {
       fakes.mounts += 1;
+      if (fakes.deferController) return;
       const terminal = props.attachTo ?? `term_new_${fakes.mounts}`;
       const call = (name: string) => (text?: unknown) =>
         void fakes.calls.push([name, typeof text === "string" ? text : terminal]);
@@ -71,8 +79,8 @@ vi.mock("./TerminalView", () => ({
         focus: call("focus"),
         findNext: call("findNext"),
       });
-      props.onTerminal?.(terminal);
       if (fakes.silent) return;
+      props.onTerminal?.(terminal);
       if (fakes.failOpen) {
         props.onPhase?.("error");
         return;
@@ -171,6 +179,8 @@ beforeEach(() => {
   fakes.shells = WINDOWS_SHELLS;
   fakes.failOpen = false;
   fakes.silent = false;
+  fakes.deferController = false;
+  fakes.notices.length = 0;
   fakes.shellsOptions.length = 0;
   fakes.shellsAnswer = null;
   fakes.phone = false;
@@ -264,9 +274,77 @@ describe("a thread's running terminals", () => {
     fakes.terminals = [running("term_7", "/bin/zsh"), running("term_8", "/bin/bash")];
     renderPanel();
     fireEvent.click(await screen.findByRole("button", { name: "Close zsh" }));
-    expect(fakes.requests).toContainEqual({ type: "terminal_close", terminal_id: "term_7" });
+    await screen.findByRole("alertdialog", { name: "End zsh?" });
+    expect(screen.getByText(/on every device/)).toBeTruthy();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" })),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(fakes.requests.some((request) => request.type === "terminal_close")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Close zsh" }));
+    fireEvent.click(await screen.findByRole("button", { name: "End terminal" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(fakes.requests.filter((request) => request.type === "terminal_close")).toEqual([
+      { type: "terminal_close", terminal_id: "term_7" },
+    ]);
     fireEvent.click(screen.getByRole("button", { name: "Close bash" }));
-    expect(fakes.calls).toContainEqual(["close", "term_8"]);
+    fireEvent.click(await screen.findByRole("button", { name: "End terminal" }));
+    expect(fakes.calls.filter(([name]) => name === "close")).toEqual([["close", "term_8"]]);
+  });
+
+  it("keeps the original target when another terminal opens during confirmation", async () => {
+    fakes.terminals = [running("term_8", "/bin/bash")];
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Close bash" }));
+    await screen.findByRole("alertdialog");
+    act(() => showTerminal({ threadId: "thread_1", terminalId: "term_9", label: "Build" }));
+    fireEvent.click(screen.getByRole("button", { name: "End terminal" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(fakes.calls.filter(([name]) => name === "close")).toEqual([["close", "term_8"]]);
+    expect(screen.getByRole("tab", { name: "Build" }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it.each(["opening", "running", "exited", "replaced"])(
+    "accepts a close asked before controller registration when the shell is %s",
+    async (phase) => {
+      fakes.deferController = true;
+      renderPanel();
+      fireEvent.click(await screen.findByRole("button", { name: /^Close cmd/ }));
+      await screen.findByRole("alertdialog");
+      const view = fakes.views.at(-1);
+      const close = vi.fn();
+      act(() => {
+        view?.onController?.({ close });
+        if (phase !== "opening") view?.onTerminal?.("term_first");
+        if (phase === "exited") view?.onPhase?.("exited");
+        if (phase === "replaced") view?.onTerminal?.("term_second");
+      });
+      fireEvent.click(screen.getByRole("button", { name: "End terminal" }));
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+      expect(close).toHaveBeenCalledTimes(phase === "opening" || phase === "running" ? 1 : 0);
+      expect(screen.queryAllByRole("tab")).toHaveLength(phase === "replaced" ? 1 : 0);
+      expect(fakes.notices).toEqual(
+        phase === "replaced" ? ["The terminal changed. Nothing was closed."] : [],
+      );
+    },
+  );
+
+  it("dismisses an exited shell immediately and rechecks a pending close", async () => {
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: /^Close cmd/ }));
+    await screen.findByRole("alertdialog");
+    act(() => fakes.views.at(-1)?.onPhase?.("exited"));
+    fireEvent.click(screen.getByRole("button", { name: "End terminal" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(fakes.calls.filter(([name]) => name === "close")).toEqual([]);
+    expect(screen.queryByRole("tab")).toBeNull();
+    fireEvent.click(screen.getAllByRole("button", { name: "New terminal" })[0] as HTMLElement);
+    await screen.findByRole("tab", { name: /cmd/ });
+    act(() => fakes.views.at(-1)?.onPhase?.("exited"));
+    fireEvent.click(screen.getByRole("button", { name: /^Close cmd/ }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByRole("tab")).toBeNull();
   });
 
   it("join an action's terminal asked for before the panel opened, once", async () => {
@@ -485,6 +563,23 @@ describe("TerminalPanel", () => {
     expect(tab.getAttribute("aria-description")).toMatch(/^Terminal/);
   });
 
+  it("asks before ending an opening shell and keeps the panel close immediate", async () => {
+    fakes.silent = true;
+    fakes.shells = null;
+    const hide = vi.fn();
+    render(<TerminalPanel threadId="thread_1" host="host_1" cwd="/src" onClose={hide} />);
+    await screen.findByRole("tab");
+    fireEvent.click(screen.getByRole("button", { name: "Close terminal panel" }));
+    expect(hide).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Close Terminal" }));
+    await screen.findByRole("alertdialog", { name: "End Terminal?" });
+    expect(fakes.calls.filter(([name]) => name === "close")).toEqual([]);
+    act(() => fakes.views.at(-1)?.onTerminal?.("term_opening"));
+    fireEvent.click(screen.getByRole("button", { name: "End terminal" }));
+    expect(fakes.calls.filter(([name]) => name === "close")).toHaveLength(1);
+  });
+
   it("marks a closed shell on its named tab and clears the live indicator", async () => {
     renderPanel();
     const tab = await screen.findByRole("tab", { name: /cmd/ });
@@ -699,6 +794,8 @@ describe("TerminalPanel", () => {
     );
     await screen.findByRole("tab", { name: /cmd/ });
     fireEvent.click(screen.getByRole("button", { name: /^Close cmd/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "End terminal" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
     expect(screen.queryAllByRole("tab")).toHaveLength(0);
     fireEvent.keyDown(document.body, { key: "F6", code: "F6", ctrlKey: true, shiftKey: true });
     // The column's "+", not the empty state's button.

@@ -22705,6 +22705,54 @@ alone exceed the budget, both sides still count the whole middle as replaced. Th
 fixture covers both limits. The wire format stays the same. With different versions, a
 file list can report a different total from the IDE bar, which counts the displayed diff.
 
+## ADR-307: A shared terminal keeps one paste together and answers a skipped query once
+
+**Status:** accepted. Extends ADR-007, ADR-192, ADR-197 and ADR-206.
+
+### Context
+
+The app breaks a large paste into 32 KiB frames. Two devices can send those frames and keystrokes
+to the same shell. A single writer orders frames, but another device can type between them.
+In the other direction, a snapshot restores the screen and an unfinished control sequence. It
+cannot show a completed question the program is still waiting on.
+
+### Decision
+
+- With `hello.terminal_paste`, a multi-frame paste takes one place in the daemon's input queue.
+  Bit 0 of the PTY input flag word stays clear. The low nibble is 2 for the first part, 4 for a
+  continuation, 6 for the last part and 8 to abort. The higher bits name the paste on this
+  connection. Hold the entire paste against the same 1 MiB input budget. Only the last part
+  turns it into one write. Discard the whole reservation on abort, detach, replacement, refusal
+  of a part or 15 seconds from the first part. Refuse late continuations. The app stops sending
+  after ten seconds. A separate timer releases unfinished bytes even when the PTY is blocked.
+  All unfinished pastes on one connection share a 1 MiB budget. Check the grant and original
+  viewer again at the writer, releasing both locks before the write.
+- With `hello.terminal_paste_ack`, use 10 for a single frame or 12 for the last. The daemon
+  returns `PtyPasteResult` (kind 12) on that stream and sequence, with one byte, 1 for accepted
+  into the queue or 0 for refused. Only this viewer's following typing waits. Drop it on refusal,
+  loss of the viewer or 20 seconds without confirmation. Older daemons receive the previous
+  format, at most one unmarked frame if they cannot assemble parts.
+- Remove control characters except tabs and line breaks before xterm adds brackets. Repeat the
+  check on the assembled bytes in the daemon, keeping only an outer bracket pair. Older apps
+  mark no frames, so the daemon can recognize bracketed pastes but cannot distinguish plain
+  text from keyboard input. A closing marker on a full unmarked frame is ambiguous. Refuse
+  that transfer, including any tail up to a closing marker in a short frame.
+- The existing VT scan remembers up to 256 completed queries and at most 64 KiB of query bytes.
+  It counts answers from the chunk that began the query and takes cursor positions when asked.
+  On a gap the daemon can answer cursor and device requests through the same writer and answer
+  record as raw replies. It puts viewer-specific reads after the restored state, before the
+  unfinished tail. It translates their snapshot ordinals back to the original ones. With an
+  viewer that cannot name its replies, the single-owner rule still applies. Match each reply
+  to one delivered question or palette slot for that viewer, then use the shared answer record
+  to suppress duplicates even after the owner leaves.
+
+### Consequences
+
+A stalled transfer can delay another device's input, including an interrupt, for up to 15 seconds.
+It cannot block resize, output or closing the terminal. As with typing, a complete write can
+still wait for the program to read it. Query history is bounded independently of ordinary output, so
+a long burst of text cannot evict a waiting question. A flood of queries can exhaust that history.
+
 ## ADR-308: Bound conversation import by decoded work and visible history
 
 **Status:** accepted.

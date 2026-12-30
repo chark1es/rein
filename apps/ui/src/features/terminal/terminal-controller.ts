@@ -7,6 +7,7 @@ import { type ILinkProvider, Terminal } from "@xterm/xterm";
 import type { TerminalExit } from "@/gen";
 import {
   AckTracker,
+  BINARY_HEADER_LEN,
   type BinaryFrame,
   BinaryKind,
   decodeBinaryFrame,
@@ -20,6 +21,7 @@ import { ReinRequestError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { pushToast } from "@/lib/toast";
 import { leavesTerminal } from "./focus-controls";
+import { TerminalClipboard } from "./terminal-clipboard";
 import { controlCode, terminalKeyAction, terminalPlatform } from "./terminal-keys";
 import type { TerminalQueryReply } from "./terminal-reply";
 import { registerTerminalQueryHooks, TerminalQueryTracker } from "./terminal-reply";
@@ -101,7 +103,7 @@ export type TerminalControllerOptions = {
 const RESIZE_DEBOUNCE_MS = 120;
 
 /**
- * Largest PTY input frame. A bigger paste goes out as several frames in
+ * Target PTY input frame size. A bigger paste goes out as several frames in
  * order: the paired transport refuses a frame over 512 KiB, and smaller
  * frames let the send window drain between them.
  */
@@ -110,13 +112,21 @@ export const INPUT_CHUNK_BYTES = 32 * 1024;
 /** How long input waits for a full send window before it is given up. */
 const INPUT_BUSY_LIMIT_MS = 10_000;
 const INPUT_RETRY_MS = 50;
-const PASTE_END_RETRY_MS = 250;
+const PASTE_ABORT_RETRY_MS = 250;
+/** The daemon holds the entire paste under its input queue's 1 MiB limit.
+ * Older daemons need one atomic frame, including on a paired connection. */
+const PASTE_BYTES = 1024 * 1024;
+const LEGACY_PASTE_BYTES = 512 * 1024 - BINARY_HEADER_LEN;
 
-const PASTE_START = "\u001b[200~";
-const PASTE_END = "\u001b[201~";
-/** How long the browser's own paste may take to follow the paste chord. */
-const PASTE_EVENT_WAIT_MS = 150;
-const PASTE_END_BYTES = new TextEncoder().encode(PASTE_END);
+// With hello.terminal_paste, bits 1–3 of non-reply input name the part
+// and the remaining high bits identify one paste on this connection.
+const PASTE_BEGIN = 2;
+const PASTE_MORE = 4;
+const PASTE_LAST = 6;
+const PASTE_ABORT = 8;
+const PASTE_SINGLE_ACK = 10;
+const PASTE_LAST_ACK = 12;
+let nextPasteId = 0;
 
 /**
  * Splits UTF-8 bytes into pieces of at most `max` bytes, never inside a
@@ -143,10 +153,14 @@ export function splitUtf8(bytes: Uint8Array, max: number): Uint8Array[] {
 /** Input waiting to be sent, in the order it was typed or pasted. */
 type InputItem = {
   chunks: Uint8Array[];
+  pasted: boolean;
   /** The flag word for the frame (a marked query answer, or 0). */
   seq: number;
-  /** A bracketed paste: cut short, the program must be told it ended. */
-  bracketed: boolean;
+  /** The same bytes as the chunks, for an older daemon on reconnect. */
+  bytes: Uint8Array;
+  /** Nonzero once the daemon has reserved this paste's place (ADR-307). */
+  paste: number;
+  started: number;
   /** Chunks already sent. */
   sent: number;
 };
@@ -214,7 +228,13 @@ export function closeTerminal(
   client: TerminalControllerOptions["client"],
   terminalId: string,
 ): void {
-  void client.request({ type: "terminal_close", terminal_id: terminalId }).catch(() => undefined);
+  void client.request({ type: "terminal_close", terminal_id: terminalId }).catch((error) => {
+    if (!isNotFound(error)) endUnconfirmed();
+  });
+}
+
+function endUnconfirmed(): void {
+  pushToast({ title: i18n.t("thread:terminal.endUnconfirmed"), variant: "error" });
 }
 
 /** Find's highlights: xterm takes only `#rrggbb`. */
@@ -231,6 +251,7 @@ function findColors() {
 }
 
 export class TerminalController {
+  readonly clipboard = new TerminalClipboard((text) => this.paste(text));
   private client: ReinClient | null = null;
   private term: Terminal | null = null;
   private fitAddon: FitAddon | null = null;
@@ -277,8 +298,14 @@ export class TerminalController {
   private input: InputItem[] = [];
   private inputTimer: ReturnType<typeof setTimeout> | null = null;
   private inputBusySince: number | null = null;
-  /** A bracketed paste was cut short: its end marker goes before any input. */
-  private pasteEndOwed = false;
+  /** Release a refused paste before sending another key. */
+  private pasteAbort: number | null = null;
+  private pasting = false;
+  private confirmation: {
+    seq: number;
+    held: InputItem[];
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
   /** Tells a stale re-attach answer from the current one. */
   private attachGeneration = 0;
   /** The attached status to return to when the same connection recovers. */
@@ -364,6 +391,7 @@ export class TerminalController {
       ),
     );
 
+    this.disposers.push(this.clipboard.bind(options.element));
     this.bindInput(term);
     this.bindSelection(term);
     this.bindTouch(term, options.element);
@@ -390,12 +418,11 @@ export class TerminalController {
           cols,
           rows,
         });
-        if (this.disposed) {
-          // The view went away while the terminal was being opened. Nobody
-          // saw or typed in it, so there is nothing to come back to.
-          closeTerminal(options.client, opened.terminal.terminal_id);
-          return;
-        }
+        // The shell is already listed on the daemon. Another device can
+        // have joined it before we even learn its id. Only a confirmed
+        // tab close may end it; otherwise normal idle cleanup applies.
+        if (this.closed) closeTerminal(options.client, opened.terminal.terminal_id);
+        if (this.disposed || this.closed) return;
         this.terminalId = opened.terminal.terminal_id;
         addView(options.client, this.terminalId);
         this.streamId = opened.terminal.stream_id;
@@ -409,6 +436,7 @@ export class TerminalController {
       await this.attach(true);
     } catch (error) {
       this.pending = [];
+      if (this.closed && !this.terminalId) endUnconfirmed();
       if (this.disposed) return;
       this.failed = true;
       this.fail(error);
@@ -430,6 +458,7 @@ export class TerminalController {
    * the identity is the same for every viewer that parsed the starting chunk.
    */
   send(data: string, reply: TerminalQueryReply | null = null): void {
+    if (data === "\x03" && !reply) this.clipboard.cancel();
     if (!this.client || this.streamId === 0) return;
     const seq =
       reply === null
@@ -437,8 +466,7 @@ export class TerminalController {
         : reply.position > 0
           ? ptyInputReplySeq(reply.position, reply.ordinal)
           : PTY_INPUT_REPLY;
-    const bracketed = data.startsWith(PASTE_START) && data.endsWith(PASTE_END);
-    this.enqueueInput(new TextEncoder().encode(data), seq, bracketed);
+    this.enqueueInput(new TextEncoder().encode(data), seq);
   }
 
   /**
@@ -446,15 +474,27 @@ export class TerminalController {
    * the program asked for them, with line endings the program expects.
    */
   paste(text: string): void {
+    // Let xterm add its own bracket pair only after stripping control
+    // characters from the body, including ESC, DEL and C1 CSI.
+    const clean = text.replace(/\p{Cc}/gu, (ch) =>
+      ch === "\n" || ch === "\r" || ch === "\t" ? ch : "",
+    );
+    if (clean !== text) pushToast({ title: i18n.t("thread:terminal.pasteCleaned") });
+    if (!clean) return;
     // xterm silently ignores paste when stdin is disabled.
-    if (this.term?.options.disableStdin) this.notSent(false);
+    if (this.term?.options.disableStdin) this.notSent();
     else if (this.term) {
       // One pasted character is not a key for the armed Ctrl.
       const armed = this.ctrlArmed;
       this.ctrlArmed = false;
-      this.term.paste(text);
-      this.ctrlArmed = armed;
-    } else this.send(text);
+      try {
+        this.pasting = true;
+        this.term.paste(clean);
+      } finally {
+        this.pasting = false;
+        this.ctrlArmed = armed;
+      }
+    } else this.send(clean);
   }
 
   /** Arms or disarms the phone's Ctrl key for the next character typed. */
@@ -482,11 +522,11 @@ export class TerminalController {
   /** Sends raw bytes, such as a legacy mouse report, exactly as given. */
   private sendBytes(bytes: Uint8Array): void {
     if (!this.client || this.streamId === 0) return;
-    this.enqueueInput(bytes, 0, false);
+    this.enqueueInput(bytes, 0);
   }
 
   /** Queues input behind anything still going out, and sends what it can. */
-  private enqueueInput(bytes: Uint8Array, seq: number, bracketed: boolean): void {
+  private enqueueInput(bytes: Uint8Array, seq: number): void {
     if (bytes.length === 0) return;
     if (
       this.status.phase === "reconnecting" ||
@@ -495,16 +535,25 @@ export class TerminalController {
       this.status.phase === "error"
     ) {
       // Nobody is attached to write it: say so rather than lose it quietly.
-      this.notSent(false);
+      this.notSent();
       return;
     }
-    // A new key can wake a waiting end marker immediately.
-    if (this.pasteEndOwed && !this.input.length && this.inputTimer) {
+    if (!seq && bytes.length > (this.client?.terminalPaste ? PASTE_BYTES : LEGACY_PASTE_BYTES)) {
+      this.tooLarge();
+      return;
+    }
+    // A new key can wake a waiting abort immediately.
+    if (this.pasteAbort !== null && !this.input.length && this.inputTimer) {
       clearTimeout(this.inputTimer);
       this.inputTimer = null;
     }
     const chunks = splitUtf8(bytes, INPUT_CHUNK_BYTES);
-    this.input.push({ chunks, seq, bracketed: bracketed && chunks.length > 1, sent: 0 });
+    const item = { bytes, chunks, seq, sent: 0, paste: 0, started: 0, pasted: this.pasting };
+    if (!seq && this.confirmation) {
+      this.confirmation.held.push(item);
+      return;
+    }
+    this.input.push(item);
     this.pumpInput();
   }
 
@@ -512,31 +561,86 @@ export class TerminalController {
   private pumpInput(): void {
     if (this.inputTimer || this.disposed || this.status.phase !== "attached") return;
     const stuck = this.sendQueued();
-    if (stuck && this.pasteEndOwed && !this.input.length) {
-      this.retryInputAfter(PASTE_END_RETRY_MS);
+    if (stuck && this.pasteAbort !== null && !this.input.length) {
+      this.retryInputAfter(PASTE_ABORT_RETRY_MS);
     } else if (stuck === "busy") this.waitForWindow();
     else if (stuck === "failed") this.dropInput();
   }
 
   /** Sends what it can; says why it stopped short, or null when all is out. */
   private sendQueued(): "busy" | "failed" | null {
-    if (this.pasteEndOwed) {
-      const result = this.sendFrame(PASTE_END_BYTES, 0);
+    if (this.pasteAbort !== null) {
+      const result = this.sendFrame(new Uint8Array(), this.pasteAbort);
       if (result !== "sent") return result;
-      this.pasteEndOwed = false;
+      this.pasteAbort = null;
       this.inputBusySince = null;
     }
     for (let item = this.input[0]; item; item = this.input[0]) {
-      const chunk = item.chunks[item.sent];
-      if (chunk) {
-        const result = this.sendFrame(chunk, item.seq);
+      // An older peer cannot discard the prefix on disconnect. Only
+      // hand it a whole paste, or refuse it before sending any bytes.
+      if (!item.sent && !item.seq && !this.client?.terminalPaste) {
+        if (item.bytes.length > LEGACY_PASTE_BYTES) {
+          this.input = [];
+          this.inputBusySince = null;
+          this.tooLarge();
+          return null;
+        }
+        const result = this.sendFrame(item.bytes, 0);
         if (result !== "sent") return result;
         this.inputBusySince = null;
+        this.input.shift();
+        continue;
+      }
+      const chunk = item.chunks[item.sent];
+      if (chunk) {
+        const confirm = this.client?.terminalPasteAck && !item.seq;
+        if (!item.sent && !item.seq && (item.chunks.length > 1 || (confirm && item.pasted))) {
+          item.paste = ++nextPasteId * 16;
+        }
+        let seq = item.seq;
+        if (item.paste) {
+          // A long pause may have expired the daemon's slot. Never send
+          // Enter behind a tail the daemon will refuse.
+          if (item.sent && Date.now() - item.started >= INPUT_BUSY_LIMIT_MS) return "failed";
+          const last = item.sent + 1 === item.chunks.length;
+          if (last && confirm) {
+            seq = item.paste + (item.sent === 0 ? PASTE_SINGLE_ACK : PASTE_LAST_ACK);
+          } else {
+            seq = item.paste + (item.sent === 0 ? PASTE_BEGIN : last ? PASTE_LAST : PASTE_MORE);
+          }
+        }
+        const result = this.sendFrame(chunk, seq);
+        if (result !== "sent") return result;
+        if (item.paste && !item.sent) item.started = Date.now();
+        this.inputBusySince = null;
         item.sent += 1;
+        if (item.paste && confirm && item.sent === item.chunks.length) {
+          this.input.shift();
+          // A query answer is independent of typing. Keep it moving
+          // while this viewer waits for the daemon to accept the paste.
+          const held = this.input.filter((queued) => !queued.seq);
+          this.input = this.input.filter((queued) => queued.seq);
+          const timer = setTimeout(() => this.finishPaste(false), 20_000);
+          this.confirmation = { seq, held, timer };
+          continue;
+        }
       }
       if (item.sent >= item.chunks.length) this.input.shift();
     }
     return null;
+  }
+
+  private finishPaste(accepted: boolean): void {
+    const pending = this.confirmation;
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.confirmation = null;
+    if (!accepted) {
+      pushToast({ title: i18n.t("thread:terminal.pasteUnconfirmed") });
+      return;
+    }
+    this.input.push(...pending.held);
+    this.pumpInput();
   }
 
   private sendFrame(payload: Uint8Array, seq: number): "sent" | "busy" | "failed" {
@@ -575,29 +679,28 @@ export class TerminalController {
     this.inputBusySince = null;
   }
 
-  /**
-   * Gives up on queued input after the connection refused it. A bracketed
-   * paste that was cut short owes the program its end marker, or the
-   * program stays in paste mode and takes everything after as pasted text;
-   * the marker goes first once input can be sent again.
-   */
+  /** Never send the rest of a refused paste or a queued Enter behind it. */
   private dropInput(): void {
     this.cancelInputRetry();
-    const dropped = this.input.splice(0);
-    if (dropped.some((item) => item.bracketed && item.sent > 0)) this.pasteEndOwed = true;
-    this.notSent(dropped.some((item) => item.sent > 0));
-    // Give up on the payload, never on closing paste mode. A paused viewer
-    // restarts its pump on recovery, even if no other key is pressed.
-    if (this.pasteEndOwed && this.status.phase === "attached") {
-      this.retryInputAfter(PASTE_END_RETRY_MS);
+    const first = this.input[0];
+    this.input = [];
+    if (first?.sent && first.paste) this.pasteAbort = first.paste + PASTE_ABORT;
+    this.notSent();
+    if (this.pasteAbort !== null && this.status.phase === "attached") {
+      this.retryInputAfter(PASTE_ABORT_RETRY_MS);
     }
   }
 
-  private notSent(partly: boolean): void {
+  private tooLarge(): void {
     pushToast({
-      title: partly
-        ? i18n.t("thread:terminal.inputPartlySent")
-        : i18n.t("thread:terminal.inputNotSent"),
+      title: i18n.t("thread:terminal.pasteTooLarge"),
+      variant: "error",
+    });
+  }
+
+  private notSent(): void {
+    pushToast({
+      title: i18n.t("thread:terminal.inputNotSent"),
       description: i18n.t("thread:terminal.inputNotSentHint"),
       variant: "error",
     });
@@ -640,14 +743,18 @@ export class TerminalController {
   /** The person closed the terminal: ends it, here and on every other device. */
   close(): void {
     if (this.closed) return;
+    this.clipboard.cancel();
     this.closed = true;
     // One still opening is closed when the daemon answers.
     if (this.client && this.terminalId) closeTerminal(this.client, this.terminalId);
+    else if (this.status.phase !== "opening") endUnconfirmed();
   }
 
   dispose(): void {
     if (this.disposed) return;
+    this.clipboard.cancel();
     this.disposed = true;
+    this.finishPaste(false);
     for (const dispose of this.disposers) dispose();
     this.disposers = [];
     this.resizeObserver?.disconnect();
@@ -730,9 +837,11 @@ export class TerminalController {
           term.clearSelection();
           return false;
         case "paste":
-          // Not prevented: the browser's paste event follows, and xterm's own
-          // listener pastes it once, bracketed when the program asked.
-          if (platform !== "apple") this.awaitPaste(term);
+          // Keep the native event enabled. The clipboard handler passes
+          // its filtered text to xterm once, with the program's brackets.
+          if (platform !== "apple" && term.textarea && navigator.clipboard) {
+            this.clipboard.start(term.element ?? term.textarea, term.textarea);
+          }
           return false;
         case "find":
           event.preventDefault();
@@ -761,31 +870,6 @@ export class TerminalController {
     };
     if (navigator.clipboard) void navigator.clipboard.writeText(text).catch(command);
     else command();
-  }
-
-  /**
-   * Reads the clipboard when no paste event follows the paste chord: some
-   * webviews bind only the platform's first one. Never both, or a pasted
-   * command would run twice.
-   */
-  private awaitPaste(term: Terminal): void {
-    const input = term.textarea;
-    if (!input || !navigator.clipboard) return;
-    const stop = () => {
-      clearTimeout(timer);
-      input.removeEventListener("paste", stop);
-    };
-    const timer = setTimeout(() => {
-      stop();
-      if (this.disposed) return;
-      void navigator.clipboard
-        .readText()
-        .then((text) => {
-          if (text && !this.disposed) this.paste(text);
-        })
-        .catch(() => undefined);
-    }, PASTE_EVENT_WAIT_MS);
-    input.addEventListener("paste", stop);
   }
 
   /**
@@ -858,6 +942,12 @@ export class TerminalController {
       this.client.onBinary((data) => {
         const frame = decodeBinaryFrame(data);
         if (!frame) return;
+        if (frame.kind === BinaryKind.PtyPasteResult) {
+          if (frame.streamId === this.streamId && frame.seq === this.confirmation?.seq) {
+            this.finishPaste(frame.payload.length === 1 && frame.payload[0] === 1);
+          }
+          return;
+        }
         if (!this.tracker) {
           if (this.status.phase !== "exited") this.hold(frame);
           return;
@@ -910,9 +1000,10 @@ export class TerminalController {
     this.setStdin(false);
     this.cancelInputRetry();
     this.input = [];
-    this.pasteEndOwed = false;
+    this.pasteAbort = null;
     this.exit = exit;
     this.writeExitLine(exit);
+    this.finishPaste(false);
     this.emit({
       phase: "exited",
       message: exit.signal
@@ -958,6 +1049,24 @@ export class TerminalController {
       this.scheduleResize();
     });
     if (resizeDisposable) this.track(resizeDisposable);
+
+    // The SDK accepts presses beside the handle, including on a panel.
+    // Read the enclosing split's drag state before its document listener
+    // clears it, then fit after the layout commit, before paint.
+    const finish = (event: PointerEvent) => {
+      if (!event.isPrimary || !this.element?.closest("[data-orientation][data-dragging]")) return;
+      window.requestAnimationFrame(() => {
+        if (this.disposed || !this.element?.clientWidth || !this.element.clientHeight) return;
+        this.fitNow();
+        if (this.resizePending && this.status.phase === "attached") this.sendResize(false);
+      });
+    };
+    window.addEventListener("pointerup", finish, true);
+    window.addEventListener("pointercancel", finish, true);
+    this.disposers.push(() => {
+      window.removeEventListener("pointerup", finish, true);
+      window.removeEventListener("pointercancel", finish, true);
+    });
   }
 
   private fitNow(): void {
@@ -1036,12 +1145,9 @@ export class TerminalController {
         // Both a socket close and an in-place secure resume report degraded
         // then online. Only a session end invalidates the existing viewer.
         this.attachGeneration++;
-        this.clearViewer();
         this.liveStatus = null;
         if (this.status.phase === "attached" || this.status.phase === "opening") this.pauseInput();
-        // The old session may have lost the prefix. Never replay the tail
-        // or the keys behind it (such as Enter) on a new connection.
-        if (this.input[0]?.sent) this.dropInput();
+        this.clearViewer();
       }),
       client.onStatus(({ status }) => {
         if (this.disposed) return;
@@ -1083,6 +1189,12 @@ export class TerminalController {
   }
 
   private clearViewer(): void {
+    this.finishPaste(false);
+    // Even a fresh attach on this connection discards the old viewer's
+    // paste slot. Never send its tail, an abort or a queued Enter to the
+    // replacement. Keep input that has not started sending.
+    if (this.input[0]?.sent) this.dropInput();
+    this.pasteAbort = null;
     this.tracker = null;
     this.pendingAttach = null;
     this.snapshotParts.clear();
@@ -1178,10 +1290,11 @@ export class TerminalController {
 
   /** The terminal ended while this view was away (#18444). */
   private closedWhileAway(): void {
+    this.finishPaste(false);
     this.liveStatus = null;
     this.failed = true;
     this.input = [];
-    this.pasteEndOwed = false;
+    this.pasteAbort = null;
     this.setStdin(false);
     this.emit({
       phase: "closed",
@@ -1191,6 +1304,7 @@ export class TerminalController {
   }
 
   private setStdin(enabled: boolean): void {
+    if (!enabled) this.clipboard.cancel();
     if (this.term) this.term.options.disableStdin = !enabled;
   }
 
