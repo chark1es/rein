@@ -2010,6 +2010,7 @@ fn changing_only_the_ssh_login_refuses_publication() {
         branch: "main".into(),
         push_remote: Some(target.remote),
         push_url: Some(target.url),
+        fetch_url: target.fetch_url.clone(),
         base_repo: None,
     };
     check_target(repo.path(), &pin, "pushed").unwrap();
@@ -2041,6 +2042,7 @@ fn a_private_destination_change_while_the_forge_answers_stops_the_push() {
         branch: "main".into(),
         push_remote: Some("origin".into()),
         push_url: Some(display_remote(&destination.push)),
+        fetch_url: None,
         base_repo: None,
     };
     repo.git(&[
@@ -2764,6 +2766,7 @@ fn a_pinned_target_matches_until_the_branch_or_push_remote_moves() {
         branch: "feature".into(),
         push_remote: Some("origin".into()),
         push_url: None,
+        fetch_url: None,
         base_repo: None,
     };
     check_target(repo.path(), &pinned, "pushed").expect("the workspace matches");
@@ -2779,6 +2782,7 @@ fn a_pinned_target_matches_until_the_branch_or_push_remote_moves() {
         branch: "feature".into(),
         push_remote: Some("work".into()),
         push_url: None,
+        fetch_url: None,
         base_repo: None,
     };
     check_target(repo.path(), &work, "pushed").expect("work is the push remote");
@@ -2911,6 +2915,7 @@ fn a_remote_that_fetches_the_parent_and_pushes_to_a_fork_names_the_fork() {
         branch: "feature".into(),
         push_remote: Some("origin".into()),
         push_url: Some(target.url),
+        fetch_url: target.fetch_url.clone(),
         base_repo: None,
     };
     check_target(repo.path(), &pinned, "pushed").expect("unchanged");
@@ -3103,6 +3108,7 @@ fn a_commit_only_pin_ignores_the_remote() {
         branch: "feature".into(),
         push_remote: None,
         push_url: None,
+        fetch_url: None,
         base_repo: None,
     };
     repo.git(&["remote", "remove", "origin"]);
@@ -3653,6 +3659,7 @@ mod lock_retry_unix {
                 head_commit: Some(made.commit),
                 push_remote: None,
                 push_url: None,
+                fetch_url: None,
                 base_repo: None,
             };
             assert!(matches!(
@@ -3678,6 +3685,7 @@ mod lock_retry_unix {
             head_commit: Some(landed.commit),
             push_remote: None,
             push_url: None,
+            fetch_url: None,
             base_repo: None,
         };
         assert!(matches!(
@@ -5287,6 +5295,7 @@ async fn a_branch_that_shares_its_name_with_a_tag_is_pushed() {
             branch: "rel".into(),
             push_remote: Some("origin".into()),
             push_url: None,
+            fetch_url: None,
             base_repo: None,
         },
         "pushed",
@@ -5390,6 +5399,44 @@ fn a_status_that_fails_after_the_write_does_not_fail_the_write() {
     let target = result.status.push_target.expect("target");
     assert!(target.remote_branch_exists);
     assert_eq!(target.ahead, 0);
+}
+
+#[test]
+fn pull_requires_the_fetch_destination_from_status_even_with_an_explicit_push_url() {
+    let (repo, bare) = repo_with_remote();
+    let push = bare.path().to_str().unwrap();
+    repo.git(&["remote", "set-url", "--push", "origin", push]);
+    let target = push_target_blocking(repo.path(), "main").unwrap();
+    assert!(target.fetch_url.is_none());
+    let mut pin = GitTarget {
+        head_commit: Some(repo.head()),
+        branch: "main".into(),
+        push_remote: Some(target.remote),
+        push_url: Some(target.url),
+        fetch_url: target.fetch_url,
+        base_repo: None,
+    };
+    let other = tempfile::tempdir().unwrap();
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        other.path().to_str().unwrap(),
+    ]);
+    let refused = pull_blocking(repo.path(), Some(&pin)).unwrap_err();
+    assert!(matches!(refused, GitActionError::Conflict(_)), "{refused}");
+    assert!(refused.to_string().contains("older app"));
+    pin.fetch_url = push_target_blocking(repo.path(), "main").unwrap().fetch_url;
+    assert!(pin.fetch_url.is_some());
+    RemotePin::read(repo.path(), "origin")
+        .unwrap()
+        .confirm_pull(Some(&pin))
+        .unwrap();
+    repo.git(&["remote", "set-url", "origin", push]);
+    assert!(matches!(
+        pull_blocking(repo.path(), Some(&pin)),
+        Err(GitActionError::Conflict(_))
+    ));
 }
 
 /// Pull fast-forwards, and leaves everything else to a person.
@@ -5744,6 +5791,7 @@ fn a_pin_refuses_a_moved_tip_or_branch_before_a_commit_push_or_pr() {
         head_commit: Some(String::new()),
         push_remote: Some("origin".into()),
         push_url: None,
+        fetch_url: None,
         base_repo: None,
     };
     assert!(matches!(

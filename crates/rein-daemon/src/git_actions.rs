@@ -1616,7 +1616,7 @@ pub(crate) fn push_target_blocking(workspace: &Path, branch: &str) -> Option<Git
 fn push_target_on(workspace: &Path, branch: &str, remote: String) -> Option<GitPushTarget> {
     validate_branch(branch).ok()?;
     validate_remote(&remote).ok()?;
-    let url = effective_push_url(workspace, &remote)?;
+    let destination = RemotePin::read(workspace, &remote).ok()?;
     let tracking = format!("refs/remotes/{remote}/{branch}");
     let remote_branch_exists = checked_ref(workspace, &tracking).ok()?;
     let (ahead, behind) = if remote_branch_exists {
@@ -1641,7 +1641,8 @@ fn push_target_on(workspace: &Path, branch: &str, remote: String) -> Option<GitP
         });
     Some(GitPushTarget {
         remote,
-        url: display_remote(&url),
+        url: display_remote(&destination.push),
+        fetch_url: destination.split_fetch_url(),
         repo: None,
         branch: branch.to_owned(),
         remote_branch_exists,
@@ -1843,9 +1844,9 @@ fn parse_remotes(value: &str) -> Vec<String> {
 /// A remote's fetch URL as git resolves it (`insteadOf` applied), unredacted.
 fn fetch_url(workspace: &Path, remote: &str) -> Option<String> {
     validate_remote(remote).ok()?;
-    git_opt(workspace, &["remote", "get-url", remote], STATUS_TIMEOUT)
-        .and_then(|value| value.lines().next().map(|line| line.trim().to_owned()))
-        .filter(|value| !value.is_empty())
+    let bytes = git_read(workspace, &["remote", "get-url", remote], STATUS_TIMEOUT).ok()?;
+    let url = std::str::from_utf8(&bytes).ok()?.strip_suffix('\n')?;
+    (!url.is_empty() && !url.chars().any(char::is_control)).then(|| url.to_owned())
 }
 
 /// The fetch URL as configured, before any rewrite: `remote.<name>.url`.
@@ -1901,6 +1902,21 @@ impl RemotePin {
             GitActionError::Conflict("Git could not confirm a single push destination. Check the remote addresses before trying again.".into())
         })?;
         Ok(Self { fetch, push })
+    }
+
+    fn split_fetch_url(&self) -> Option<String> {
+        (self.fetch != self.push).then(|| display_remote(&self.fetch))
+    }
+
+    fn confirm_pull(&self, expect: Option<&GitTarget>) -> Result<(), GitActionError> {
+        self.confirm(expect)?;
+        match expect.and_then(|target| target.fetch_url.as_deref()) {
+            Some(url) if url != display_remote(&self.fetch) => Err(target_changed()),
+            None if self.fetch != self.push => Err(GitActionError::Conflict(
+                "The fetch and push addresses differ. Refresh Git status before pulling. An older app must be updated to confirm the fetch address.".into()
+            )),
+            _ => Ok(()),
+        }
     }
 
     fn confirm(&self, expect: Option<&GitTarget>) -> Result<(), GitActionError> {
@@ -3915,7 +3931,7 @@ fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), Git
     let remote = push_remote(workspace, &branch)?;
     validate_remote(&remote)?;
     let destination = RemotePin::read(workspace, &remote)?;
-    destination.confirm(expect)?;
+    destination.confirm_pull(expect)?;
     let unchanged = || {
         if revert_in_progress(workspace) {
             return Err(GitActionError::Conflict(
