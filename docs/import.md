@@ -73,7 +73,7 @@ cannot resolve a folder.
 Conversations under `~/Downloads` are excluded, including when that folder
 is a symlink or the path has a Windows extended-length prefix. Both project
 and individual imports check the full transcript and skip conversations
-that switch between different checkouts. If a later folder cannot be resolved,
+that switch between different checkouts. If a folder in the history cannot be resolved,
 rein keeps the messages and the last usable folder, then checks that folder
 again before import. A warning means rein could not tell whether the missing
 folder belonged to another checkout. Review the conversation before continuing it.
@@ -114,10 +114,14 @@ indentation and trailing newline included; only the comparison used for dedupe
 is trimmed. A rewound Codex rollout declares a byte prefix of the rollout it
 replaced, and that prefix streams before the rollout's own records, so the
 original request and reply stay in the imported conversation; when the prefix
-is missing the rollout is imported on its own. Offsets for compressed history
-count decoded bytes. A corrupt or truncated compressed stream, including a
-rewind base, stops that import before a thread is created. Both the decoded
-rollout and its inherited history count toward the project byte limit.
+is missing the rollout is imported on its own. Each predecessor must identify the
+expected session in its own header. A mismatch stops the import, even when the
+file name and byte offset look right. If the original working folder is gone,
+rein keeps the messages and warns when a later folder identifies the checkout.
+Offsets for compressed history count decoded bytes. A corrupt or truncated
+compressed stream, including a rewind base, stops that import before a thread
+is created. Both the decoded rollout and its inherited history count toward
+the project byte limit.
 
 For Claude Code, rein recognises a harness element by its content block.
 A command or notification must be complete, so a prompt that

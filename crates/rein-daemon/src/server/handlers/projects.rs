@@ -75,26 +75,55 @@ pub(in crate::server) async fn deferred(
         .await
 }
 
-async fn with_repositories(
-    list: Vec<rein_protocol::Project>,
-    describe: impl FnMut(rein_protocol::Project) -> rein_protocol::Project + Send + 'static,
-) -> Result<Vec<rein_protocol::Project>, ProtoError> {
-    static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    if !list.iter().any(|p| p.git) {
-        return Ok(list);
+const PARALLEL_LOOKUPS: usize = 4;
+
+async fn lookup(path: String) -> Result<Option<String>, ProtoError> {
+    static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PARALLEL_LOOKUPS);
+    crate::server::reads::bounded_read(&LOOKUPS, move || {
+        crate::projects::repo::read_key(std::path::Path::new(&path)).map_err(|error| {
+            ProtoError::plain(rein_protocol::ProtoErrorCode::Internal, error.to_string())
+        })
+    })
+    .await
+}
+
+async fn with_repositories<F>(
+    projects: &crate::projects::ProjectService,
+    mut list: Vec<rein_protocol::Project>,
+    read: impl Fn(String) -> F,
+) -> Result<Vec<rein_protocol::Project>, ProtoError>
+where
+    F: std::future::Future<Output = Result<Option<String>, ProtoError>>,
+{
+    use futures::StreamExt;
+    // A slow first project must not prevent the next one being read.
+    // Keep registry order even when lookups complete out of order.
+    let mut paths = Vec::new();
+    for (index, project) in list.iter_mut().enumerate().filter(|(_, p)| p.git) {
+        project.repo = projects.known_repository(&project.id);
+        paths.push((index, project.path.clone()));
     }
-    let copy = list.clone();
-    let lookup = crate::server::reads::bounded_read(&LOOKUPS, move || {
-        Ok(copy.into_iter().map(describe).collect())
-    });
-    match tokio::time::timeout(std::time::Duration::from_millis(300), lookup).await {
-        Ok(Ok(described)) => Ok(described),
-        Ok(Err(error)) if error.code == rein_protocol::ProtoErrorCode::Forbidden => Err(error),
-        _ => {
-            crate::server::check_effect()?;
-            Ok(list)
+    let mut names = futures::stream::iter(paths)
+        .map(|(index, path)| {
+            let result = read(path);
+            async move { (index, result.await) }
+        })
+        .buffer_unordered(PARALLEL_LOOKUPS);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+    while let Ok(Some((index, result))) = tokio::time::timeout_at(deadline, names.next()).await {
+        match result {
+            Ok(name) => {
+                list[index].repo = name;
+                projects.remember_repository(&list[index]);
+            }
+            Err(error) if error.code == rein_protocol::ProtoErrorCode::Forbidden => {
+                return Err(error);
+            }
+            Err(_) => {}
         }
     }
+    crate::server::check_effect()?;
+    Ok(list)
 }
 
 async fn execute(
@@ -103,10 +132,7 @@ async fn execute(
 ) -> Result<ResponseBody, ProtoError> {
     match request {
         ClientRequest::ListProjects { .. } => {
-            // Remote names are optional. A later list can fill them in
-            // when a disconnected drive comes back.
-            let projects =
-                with_repositories(projects.list().await, crate::projects::repo::described).await?;
+            let projects = with_repositories(&projects, projects.list().await, lookup).await?;
             Ok(ResponseBody::Projects { projects })
         }
         ClientRequest::AddProject {
@@ -213,15 +239,34 @@ mod tests {
             git: true,
             repo: None,
         };
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        let result = with_repositories(vec![project.clone()], move |p| {
-            let _ = wait.recv();
-            p
+        let data = tempfile::tempdir().unwrap();
+        let projects =
+            crate::projects::ProjectService::open(data.path(), project.host.clone()).unwrap();
+        let mut other = project.clone();
+        other.id = "other".into();
+        other.path = "/local".into();
+        let list = vec![project, other];
+        with_repositories(&projects, list.clone(), |path| async move {
+            Ok(Some(format!("host{path}")))
         })
         .await
         .unwrap();
-        drop(release);
-        assert_eq!(result, [project]);
+        let answer = with_repositories(&projects, list.clone(), |path| async move {
+            if path == "/offline" {
+                std::future::pending::<()>().await;
+            }
+            Ok(Some("host/changed".into()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(answer[0].repo.as_deref(), Some("host/offline"));
+        assert_eq!(answer[1].repo.as_deref(), Some("host/changed"));
+        // A successful read without a remote clears the remembered name.
+        let answer = with_repositories(&projects, list, |_| async { Ok(None) })
+            .await
+            .unwrap();
+        assert!(answer.iter().all(|p| p.repo.is_none()));
+        assert_eq!(projects.known_repository("other"), None);
     }
 
     #[tokio::test]

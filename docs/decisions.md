@@ -1797,7 +1797,9 @@ full parse streams one JSONL record at a time and names only the fields it keeps
 so a megabyte-sized attachment or tool result is read past instead of being
 loaded or deciding that the line is malformed. A Codex rollout that was rewound
 declares a byte prefix of the rollout it replaced; the prefix streams before the
-rollout's own records, under the same limits.
+rollout's own records, under the same limits. Each prefix must identify the
+referenced session in the stream being read. A chained rewind names a rollout
+of that session, so the trailing rollout id alone cannot identify the thread.
 
 An imported thread is an ordinary thread whose transcript is journaled as message
 items and whose `ThreadMeta` carries the imported origin. That origin holds only
@@ -3197,13 +3199,16 @@ followed by the final frame when cleanup ends. Failure and stall use the
 same cleanup rules.
 
 **Shutdown.** The daemon cancels all running clones and waits up to two
-seconds for cleanup alongside the rest of shutdown. Background clones
-record their destination and id in `unfinished-clones.json`. Git writes
-`rein.incomplete` in local config before checkout. A matching origin and a
-valid HEAD can precede both the files and the index. A marked checkout
-cannot be opened as a project or reused as a finished clone. Only success
-clears the marker, and registration checks the original directory identity
-again. A retry may reclaim a partial folder only when its marker matches
+seconds for cleanup alongside the rest of shutdown. Background clones and
+clones started through Add Project record their destination and id in
+`unfinished-clones.json`. Git writes `rein.incomplete` in local config
+before checkout. A matching origin and a valid HEAD can precede both
+the files and the index. A marked checkout
+cannot be opened as a project or reused as a finished clone. The same
+applies to a destination recorded by an older daemon without an owner id,
+since those versions wrote no marker. Only success clears the marker,
+and registration checks the original directory identity again. A retry
+may reclaim a partial folder only when its marker matches
 the saved id, it holds only `.git` and no running clone owns it. Other
 files stay in place. Startup drops records for folders known to be gone.
 
@@ -22975,6 +22980,9 @@ Stream metadata and turn boundaries in order. Count message records against
 the 100,000 record allowance and cap all input at one million lines per
 conversation. Keep the existing line, retained text and message limits.
 Charge decoded bytes, including rewind history, to the 4 GiB project budget.
+Check each predecessor's session id and declared base again when reading
+its prefix. If an inherited working folder is gone, keep its messages with
+a warning when the current checkout can be verified.
 
 Use the host's optional `zstd` through the daemon's supervised process tree.
 Pass the open file on stdin and limit the decoder window and lifetime.
@@ -23911,6 +23919,9 @@ still receive complete file and branch answers within the existing result limits
   request fields.
 - Content searches send up to 50 verified matches at once. The first hit starts a one-second
   flush deadline so a stalled walk cannot strand results in an unfinished batch.
+  On Linux x86-64 and ARM64, use `openat2` where available to refuse links during
+  the open. Keep the pre-open path check elsewhere. In both cases verify the root,
+  path and opened file identity again before handing off any matches.
 - Folder browsing gives links and Git badges separate budgets. The worker holds its permit until
   the operating system returns, even if a deadline passes or a client disconnects. Callers can
   retry. An offline drive can still occupy a worker. It cannot create an unlimited backlog.
@@ -23981,16 +23992,20 @@ for the current filter without the cursor. Never append an old page to a new sna
 ### Folder safety and admission
 
 Compare the resolved parents of proposed and reserved folders even before the first chat
-exists. A clone writes its id in local Git configuration. A marked checkout is incomplete
-even if HEAD resolves. Check the directory identity before and after clearing the marker
+exists. A clone writes its id in local Git configuration. A checkout with this marker
+or an older unfinished record without an owner is incomplete even if HEAD resolves.
+Keep the older checkout intact and try another destination.
+Check the directory identity before and after clearing the marker
 and again at registration. Keep the checkout even if registration fails. A failed clone
 may remove its own marked Git metadata and an empty folder it created. Leave
 unmarked older partial clones and any folder with other entries for manual inspection.
 Recheck Files access after waits and before creating, initializing or registering a project.
 
 Registry changes keep their arrival order. Clone cancellation has reserved capacity
-and can pass a waiting project list. If reading remote names takes more than 300 ms,
-return the registered projects and try the optional names again on the next request.
+and can pass a waiting project list. Read up to four remote names concurrently.
+After 300 ms return completed names and use the last known name for each unavailable
+project id. Keep those names in memory only. A successful read with no remote clears
+the previous name.
 
 Simultaneous identical editor reads and directory listings share only the running operation.
 A caller waiting for room has the same 15-second deadline as other reads.

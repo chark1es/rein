@@ -28,8 +28,16 @@ pub fn described(mut project: Project) -> Project {
 /// names that is not its scheme's usual one stays (`host:8443/owner/repo`):
 /// two servers on one name are two forges, and their repositories differ.
 pub fn repo_key(folder: &Path) -> Option<String> {
-    let config = std::fs::read_to_string(common_git_dir(folder)?.join("config")).ok()?;
-    remote_key(&remote_url(&config)?)
+    read_key(folder).ok().flatten()
+}
+
+/// Distinguish an unavailable checkout from a successful read with no remote.
+pub(crate) fn read_key(folder: &Path) -> std::io::Result<Option<String>> {
+    let config = common_git_dir(folder)
+        .and_then(|dir| crate::worktrees::git::read_config(&dir.join("config")))
+        .ok_or_else(|| std::io::Error::other("Git config unavailable"))?;
+    let text = std::str::from_utf8(&config).map_err(std::io::Error::other)?;
+    Ok(remote_url(text).as_deref().and_then(remote_key))
 }
 
 /// A remote URL normalised as [`repo_key`] names it (`host/owner/repo`).

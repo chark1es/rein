@@ -7,12 +7,13 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rein_protocol::{CloneStage, ProtoError, ProtoErrorCode};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 /// git has printed nothing for this long: the clone shows as stalled.
 pub const STALLED_AFTER: Duration = Duration::from_secs(20);
