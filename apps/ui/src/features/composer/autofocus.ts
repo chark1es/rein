@@ -1,9 +1,11 @@
 /**
  * When a message box may take the focus by itself (ADR-295): when a person
  * opens a thread or a side chat, and when they start typing with the focus
- * nowhere. It never takes it from something that uses the keyboard: a field,
- * a terminal, a dialog, a menu, an approval, an embedded page, or a control
- * reached with the keys.
+ * nowhere. The thread's box also takes it from a button that was only clicked,
+ * once the window comes back to it or the press closed the panel (ADR-319).
+ * It never takes it from something that uses the keyboard: a field, a terminal,
+ * a dialog, a menu, an approval, an embedded page, or a control reached with
+ * the keys.
  */
 import { isAltGraph } from "@/lib/keybindings";
 import { OPEN_LAYER } from "@/lib/openLayer";
@@ -37,10 +39,18 @@ if (typeof document !== "undefined") {
   // A click is later than its press: a long press, or a drag that ended here.
   document.addEventListener("click", note(true), quiet);
   document.addEventListener("keydown", note(false), quiet);
+  // The window that comes back focuses the same element again. That is nobody's
+  // doing, and the last key was the one that left (Alt+Tab).
+  let left: Element | null = null;
+  window.addEventListener("blur", () => {
+    left = document.activeElement;
+  });
   document.addEventListener(
     "focusin",
-    () => {
-      person.focusedByPointer = person.pointer;
+    (event) => {
+      const back = event.target === left && event.relatedTarget === null;
+      left = null;
+      if (!back) person.focusedByPointer = person.pointer;
     },
     quiet,
   );
@@ -51,6 +61,11 @@ const WAITS = "[data-approval-answerable]";
 /** Whatever has focus in here is using it. */
 const HOLDS =
   'input, textarea, select, [contenteditable=""], [contenteditable="true"], iframe, webview, .terminal-surface, [role="dialog"], [role="alertdialog"], [role="menu"], .q-ask';
+
+/** Rows picked in the thread list: the keys act on them. */
+const PICKED = ".q-row.picked";
+/** A control that only presses: arrow keys do nothing on it, as they do on a tab or a row. */
+const PRESSES = 'button:not([role]), a[href]:not([role]), [role="button"]';
 
 function nowhere(element: Element | null): boolean {
   return element === null || element === document.body || !element.isConnected;
@@ -121,6 +136,43 @@ export function focusOnOpen(
   return () => cancelAnimationFrame(frame);
 }
 
+/** The box of the thread on screen, and whether that thread waits for an answer. */
+type ThreadBox = { field: () => HTMLTextAreaElement | null; waits: () => boolean };
+let threadBox: ThreadBox | null = null;
+
+/**
+ * Focuses the box of the thread on screen, where opening the thread would have:
+ * not over an approval that waits, a dialog or a menu, nor over a selection.
+ */
+export function focusThreadBox(): void {
+  const box = threadBox?.field();
+  if (!box || !finePointer() || threadBox?.waits()) return;
+  if (document.querySelector(`${OPEN_LAYER}, ${WAITS}, ${PICKED}`)) return;
+  if (window.getSelection()?.isCollapsed === false) return;
+  take(box);
+  if (document.activeElement === box) taken = { field: box, after: person.at, text: box.value };
+}
+
+/** Runs `then` in the next frame, unless the person did something else by then. */
+function nextFrame(then: () => void): number {
+  const cause = person.at;
+  return requestAnimationFrame(() => {
+    if (person.at === cause) then();
+  });
+}
+
+/**
+ * For a press on `button` that closed what had the focus. A click leaves the
+ * button focused, or in WebKit nothing at all, and what is pasted then goes
+ * nowhere. Pressed with the keys, the button keeps the focus.
+ */
+export function focusAfterPress(button: Element): void {
+  nextFrame(() => {
+    const active = document.activeElement;
+    if (nowhere(active) || (active === button && person.focusedByPointer)) focusThreadBox();
+  });
+}
+
 /** Focuses `field` if the focus is nowhere: what held it went away. */
 export function focusIfNowhere(field: HTMLTextAreaElement | null): void {
   if (field && finePointer() && nowhere(document.activeElement)) take(field);
@@ -134,12 +186,16 @@ function writes(event: KeyboardEvent): boolean {
 }
 
 /**
- * Sends what the person types to `field` while nothing else holds focus: the
- * box takes it before the character lands, so the browser writes it there.
- * A button in the thread that a click left focused holds nothing. Returns the
- * undo.
+ * Makes `field` the box of the thread on screen: what the person types while
+ * nothing else holds focus goes there. The box takes it before the character
+ * lands, so the browser writes it there. A button in the thread that a click
+ * left focused holds nothing; nor does any other, once the window comes back.
+ * Returns the undo.
  */
-export function typeInto(field: () => HTMLTextAreaElement | null): () => void {
+export function typeInto(
+  field: () => HTMLTextAreaElement | null,
+  waits: () => boolean = () => false,
+): () => void {
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.defaultPrevented || !writes(event) || !finePointer()) return;
     const box = field();
@@ -152,6 +208,24 @@ export function typeInto(field: () => HTMLTextAreaElement | null): () => void {
     if (document.querySelector(OPEN_LAYER)) return;
     take(box);
   };
+  let frame = 0;
+  const onReturn = () => {
+    cancelAnimationFrame(frame);
+    // A click that brought the window back decides itself where the focus goes.
+    frame = nextFrame(() => {
+      const active = document.activeElement;
+      if (nowhere(active) || holds(active) || !person.focusedByPointer) return;
+      if (active?.matches(PRESSES)) focusThreadBox();
+    });
+  };
+  const mine: ThreadBox = { field, waits };
+  threadBox = mine;
   window.addEventListener("keydown", onKeyDown);
-  return () => window.removeEventListener("keydown", onKeyDown);
+  window.addEventListener("focus", onReturn);
+  return () => {
+    cancelAnimationFrame(frame);
+    if (threadBox === mine) threadBox = null;
+    window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("focus", onReturn);
+  };
 }
