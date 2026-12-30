@@ -20056,6 +20056,14 @@ impl ThreadManager {
         filter: &ThreadFilter,
         project: Option<&str>,
     ) -> Vec<ThreadSummary> {
+        self.list_threads_snapshot(filter, project).await.0
+    }
+
+    pub(crate) async fn list_threads_snapshot(
+        &self,
+        filter: &ThreadFilter,
+        project: Option<&str>,
+    ) -> (Vec<ThreadSummary>, u32) {
         #[cfg(test)]
         if let Some(signal) = self
             .inner
@@ -20066,9 +20074,13 @@ impl ThreadManager {
         {
             signal.notify_one();
         }
+        let damaged;
         let handles: Vec<ThreadHandle> = {
             let threads = self.inner.threads.lock().await;
             let recovered = self.recovered();
+            // A repair publishes the new count under the write side of
+            // this lock. Do not acknowledge it without taking its handle.
+            damaged = self.damaged_count();
             threads
                 .values()
                 .chain(recovered.values())
@@ -20140,7 +20152,7 @@ impl ThreadManager {
                 .cmp(&a.last_activity)
                 .then_with(|| a.thread_id.as_str().cmp(b.thread_id.as_str()))
         });
-        summaries
+        (summaries, damaged)
     }
 
     /// Aggregated usage from the local ledger.
@@ -34616,7 +34628,18 @@ mod tests {
             manager.recovery_list(None).await.unwrap()[0].reason,
             "supervisor"
         );
+        // Hold a record so the list waits after it has taken its
+        // handles. The repair must still cause a later list refresh.
+        let handle = manager.inner.threads.lock().await[id.as_str()].clone();
+        let busy = handle.lock().await;
+        let listing = manager.list_threads_snapshot(&all, None);
+        tokio::pin!(listing);
+        assert!(futures::poll!(&mut listing).is_pending());
         manager.retry_damaged_thread(&id).await.unwrap();
+        drop(busy);
+        let (rows, count) = listing.await;
+        assert!(rows.is_empty());
+        assert_eq!(count, 1);
         assert_eq!(manager.damaged_count(), 0);
         assert!(manager.get_thread(&id, 0).await.is_ok());
         assert_eq!(manager.list_threads(&all).await.len(), 1);
