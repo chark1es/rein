@@ -726,7 +726,9 @@ export function DiffView({
     if (!quote) return;
     setSelection(range);
     // A key is one under its new name too, and any line quoted from it is part of it.
-    const secret = diff !== null && mayHoldSecret([path, diff.old_path], [diff.before, diff.after]);
+    const secret =
+      diff !== null &&
+      mayHoldSecret([path, diff.old_path, activeFile?.old_path], [diff.before, diff.after]);
     setDraft((current) => ({ quote, text: current?.text ?? "", secret }));
     setDraftOpened((count) => count + 1);
   };

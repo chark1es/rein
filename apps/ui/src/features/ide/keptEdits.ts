@@ -220,12 +220,18 @@ export function editsAreKept(key: string, tabs: readonly IdeTab[]): boolean {
   return missing.length === 0;
 }
 
-/** Notes the name a file had before it was renamed: a key is one under any name. */
+/**
+ * Notes the name a file had before it was renamed: a key is one under any name.
+ * An edit of it that is stored already is removed.
+ */
 export function noteOldName(key: string, path: string, oldPath: string | null | undefined): void {
-  const place = bound.get(key)?.place;
-  if (place && oldPath && mayHoldSecret([oldPath], [])) {
-    secretFiles.add(fileOf(partsOf(place, path)));
-  }
+  const binding = bound.get(key);
+  if (!binding || !oldPath || !mayHoldSecret([oldPath], [])) return;
+  const parts = partsOf(binding.place, path);
+  if (secretFiles.has(fileOf(parts))) return;
+  secretFiles.add(fileOf(parts));
+  // What was stored before the name was known goes now, not with the next letter.
+  edits.purge(binding.owner, parts);
 }
 
 let dropTab: (key: string, path: string) => void = () => undefined;
