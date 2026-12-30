@@ -193,6 +193,7 @@ mod tests {
             answer_gate: Arc::default(),
             answering: None,
             thread_watch: Arc::default(),
+            watch_damage: tokio::sync::watch::channel(false).0,
             setup_client: client,
             local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
             browser_connection: 0,

@@ -1122,6 +1122,8 @@ fn queued_row(text: &str, automatic: bool) -> crate::journal::StoredQueuedMessag
     crate::journal::StoredQueuedMessage {
         pr_news: Vec::new(),
         message: QueuedMessage {
+            client_message_id: None,
+            revision: 0,
             message_id: QueuedMessageId::new_uuid_v7(),
             text: text.into(),
             attachments: Vec::new(),

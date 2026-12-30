@@ -912,6 +912,8 @@ pub enum SendMode {
 /// How one send delivers, and the identity of the work it does.
 #[derive(Clone, Debug, Default)]
 struct SendWork {
+    /// The idempotency key of a side chat's first question.
+    side_start: Option<(String, [u8; 32])>,
     pr_news: Vec<crate::pr_links::PrNews>,
     /// Wait behind the running turn, or steer into it.
     mode: SendMode,
@@ -1347,6 +1349,7 @@ struct Inner {
     supervisor_only: std::sync::OnceLock<HashMap<ThreadId, crate::journal::QuarantinedThread>>,
     quarantined: std::sync::OnceLock<HashMap<ThreadId, crate::journal::QuarantinedThread>>,
     recovered: std::sync::RwLock<HashMap<ThreadId, ThreadHandle>>,
+    damaged_count: tokio::sync::watch::Sender<u32>,
     ticker: std::sync::Mutex<Option<JoinHandle<()>>>,
     closed: AtomicBool,
     /// Pre-turn file snapshots for "diff vs agent changes" (IDE mode).
@@ -2489,6 +2492,9 @@ struct ThreadRecord {
 }
 
 struct ActiveTurn {
+    // While launching, the mode in the spec. Codex also fixes its mode
+    // at turn/start, so a later settings change applies to the next prompt.
+    pinned_mode: Option<RuntimeMode>,
     queue_id: Option<QueuedMessageId>,
     turn_id: TurnId,
     /// The assistant message the provider's text is streaming into now.
@@ -2697,6 +2703,9 @@ enum SessionSlot {
     Live {
         generation: u64,
         session: SharedSession,
+        // A switch may already have taken effect while its acknowledgement
+        // is in flight. The configured value stays separate from this bound.
+        access: SessionAccessMode,
         /// The reset this session's typed limit already armed a schedule for.
         ///
         /// Kept on the live slot so a death between turns can carry it into
@@ -2727,7 +2736,45 @@ enum SessionSlot {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SessionAccessMode {
+    mode: RuntimeMode,
+    uncertain: bool,
+}
+
+impl SessionAccessMode {
+    fn confirmed(mode: RuntimeMode) -> Self {
+        Self {
+            mode,
+            uncertain: false,
+        }
+    }
+
+    fn wider(self, next: RuntimeMode) -> RuntimeMode {
+        // Plan and ApprovalRequired share a grant ceiling, but showing
+        // Plan would wrongly imply that the agent cannot leave planning.
+        if self.mode == RuntimeMode::Plan || next.clamped_to(self.mode) != next {
+            next
+        } else {
+            self.mode
+        }
+    }
+}
+
 impl SessionSlot {
+    fn access(&self) -> Option<SessionAccessMode> {
+        match self {
+            Self::Live { access, .. } => Some(*access),
+            _ => None,
+        }
+    }
+
+    fn set_access(&mut self, mode: SessionAccessMode) {
+        if let Self::Live { access, .. } = self {
+            *access = mode;
+        }
+    }
+
     fn live(&self) -> Option<&SharedSession> {
         match self {
             Self::Live { session, .. } => Some(session),
@@ -5363,6 +5410,13 @@ impl ThreadRecord {
                 queued_count: self.visible_queue_len(),
                 queue_revision: self.queue_revision,
                 active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
+                turn_runtime_mode: self.active.as_ref().map(|active| {
+                    let mode = active.pinned_mode
+                        .or_else(|| self.session.access().map(|access| access.mode))
+                        .or_else(|| self.session_settings.as_ref().map(|s| s.runtime_mode))
+                        .unwrap_or(self.meta.runtime_mode);
+                    active.dispatch.ceiling().map_or(mode, |ceiling| mode.clamped_to(ceiling))
+                }),
                 provider_retry: self
                     .active
                     .as_ref()
@@ -5920,6 +5974,7 @@ impl ThreadRecord {
             grant,
         ));
         self.active = Some(ActiveTurn {
+            pinned_mode: None,
             queue_id: None,
             turn_id: turn_id.clone(),
             item_id: item_id.clone(),
@@ -6090,6 +6145,7 @@ impl ThreadRecord {
             Some(position) => {
                 let place = &mut self.meta.queued[position];
                 row.message.message_id.clone_from(&place.message.message_id);
+                row.message.revision = place.message.revision.saturating_add(1);
                 *place = row;
                 place.message.message_id.clone()
             }
@@ -6199,7 +6255,7 @@ impl ThreadRecord {
     /// before anything that follows. `hold` keeps it out of the promotion
     /// the same settlement makes.
     fn restore_goal_control(&mut self, mut control: StoredQueuedMessage, hold: bool) {
-        control.message.delivery_unknown = false;
+        control.set_delivery_unknown(false);
         if hold {
             self.held_promotions
                 .push(control.message.message_id.clone());
@@ -6312,7 +6368,9 @@ impl ThreadRecord {
             return false;
         };
         let mut claim = self.meta.claimed.remove(position);
-        claim.message.message.delivery_unknown |= uncertain;
+        if uncertain {
+            claim.message.set_delivery_unknown(true);
+        }
         self.drop_queued_row(message_id);
         restore_queue_item(self, index, claim.message);
         self.note_queue_change();
@@ -6391,7 +6449,7 @@ impl ThreadRecord {
         // A rewind may have surfaced the same text already.
         self.drop_queued_row(message_id);
         let mut row = claim.message;
-        row.message.delivery_unknown = true;
+        row.set_delivery_unknown(true);
         restore_queue_item(self, claim.index as usize, row);
         self.note_queue_change();
         true
@@ -6521,7 +6579,7 @@ impl ThreadRecord {
             QueuedClaimState::Sending if promoted_from_queue => {
                 let index = (claim.index as usize).min(self.meta.queued.len());
                 let mut message = claim.message;
-                message.message.delivery_unknown = true;
+                message.set_delivery_unknown(true);
                 self.meta.queued.insert(index, message);
                 self.note_queue_change();
                 true
@@ -6574,7 +6632,7 @@ impl ThreadRecord {
                 continue;
             }
             let mut message = claim.message;
-            message.message.delivery_unknown = true;
+            message.set_delivery_unknown(true);
             let index = (claim.index as usize).min(self.meta.queued.len());
             self.meta.queued.insert(index, message);
             changed = true;
@@ -6682,7 +6740,7 @@ impl ThreadRecord {
                         self.restore_goal_control(claim.message, false);
                     } else {
                         let mut message = claim.message;
-                        message.message.delivery_unknown = true;
+                        message.set_delivery_unknown(true);
                         let index = (claim.index as usize).min(self.meta.queued.len());
                         self.meta.queued.insert(index, message);
                     }
@@ -6732,7 +6790,7 @@ impl ThreadRecord {
                 }
                 QueuedClaimState::Sending => {
                     let mut message = claim.message;
-                    message.message.delivery_unknown = true;
+                    message.set_delivery_unknown(true);
                     self.meta.queued.insert(index, message);
                 }
                 QueuedClaimState::Delivered => continue,
@@ -6933,6 +6991,7 @@ impl ThreadRecord {
         let SessionSlot::Live {
             generation: current,
             session,
+            access,
             applied_limit_reset,
             ceiling,
             grant,
@@ -6947,6 +7006,7 @@ impl ThreadRecord {
             self.session = SessionSlot::Live {
                 generation: current,
                 session,
+                access,
                 applied_limit_reset,
                 ceiling,
                 grant,
@@ -7280,7 +7340,10 @@ impl ThreadRecord {
         if let Some(ceiling) = ceiling {
             wanted.runtime_mode = wanted.runtime_mode.clamped_to(ceiling);
         }
-        if started == &wanted {
+        // An unanswered switch can have raised access. Do not reuse it
+        // for a new prompt on the strength of the old settings alone.
+        let uncertain = self.session.access().filter(|access| access.uncertain);
+        if started == &wanted && uncertain.is_none() {
             // The folder it runs in was removed, or is only just back: a fresh
             // session gets the worktree checked out again first, and ends that
             // (ADR-264).
@@ -7292,7 +7355,8 @@ impl ThreadRecord {
             return StaleSession::Current;
         }
         let above_cap = ceiling.is_some_and(|ceiling| {
-            started.runtime_mode.clamped_to(ceiling) != started.runtime_mode
+            let mode = uncertain.map_or(started.runtime_mode, |access| access.mode);
+            mode.clamped_to(ceiling) != mode
         });
         // A session that obeys the project's configuration does not go on in
         // code that turned out to be a stranger's.
@@ -8222,9 +8286,14 @@ impl ThreadManager {
             .unwrap_or_else(|| Arc::new(SystemClock));
 
         let write_gate = Arc::new(record_lock::WriteGate::default());
+        let boot_id = format!("boot_{}", uuid::Uuid::now_v7().simple());
+        journal
+            .begin_boot(&boot_id)
+            .await
+            .map_err(|error| ManagerError::Internal(error.to_string()))?;
         let inner = Arc::new(Inner {
             self_weak: std::sync::OnceLock::new(),
-            boot_id: format!("boot_{}", uuid::Uuid::now_v7().simple()),
+            boot_id,
             journal,
             harnesses,
             attachments,
@@ -8259,6 +8328,7 @@ impl ThreadManager {
             unknown_runs: Default::default(),
             supervisor_only: Default::default(),
             quarantined: Default::default(),
+            damaged_count: tokio::sync::watch::channel(0).0,
             recovered: Default::default(),
             ticker: std::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -9783,6 +9853,7 @@ impl ThreadManager {
             }
         }
         let _ = self.inner.supervisor_only.set(rows);
+        self.publish_damaged_count(&self.recovered());
         let _ = self.inner.unknown_runs.set(runs);
     }
 
@@ -13693,6 +13764,7 @@ impl ThreadManager {
         files_in_use: &mut bool,
     ) -> Result<AcceptedMessage, ManagerError> {
         let SendWork {
+            side_start,
             mut pr_news,
             mode,
             turn_id,
@@ -13708,6 +13780,13 @@ impl ThreadManager {
             goal,
             scheduled,
         } = work;
+        // A watch ticket or schedule launch belongs only to the accepting
+        // append. It is not a client id to publish with a waiting message.
+        let queued_client_id = if automatic {
+            None
+        } else {
+            client_message_id.clone()
+        };
         // The answer this send gives, committed with its accepting append.
         let receipt = |turn_id: &TurnId, queued: Option<&QueuedMessageId>| {
             client_message_id
@@ -13841,6 +13920,8 @@ impl ThreadManager {
                         let claimed = StoredQueuedMessage {
                             pr_news: Vec::new(),
                             message: QueuedMessage {
+                                client_message_id: queued_client_id.clone(),
+                                revision: 0,
                                 message_id: message_id.clone(),
                                 text: text.clone(),
                                 attachments: resolved_attachments.clone(),
@@ -14030,7 +14111,12 @@ impl ThreadManager {
                             drop(record);
                             if starts {
                                 let _ = self
-                                    .start_requeued_steer(handle, thread_id, &id, yields_to_stop)
+                                    .start_requeued_steer(
+                                        handle,
+                                        thread_id,
+                                        QueueTarget::any(&id),
+                                        yields_to_stop,
+                                    )
                                     .await;
                             }
                             return Ok(AcceptedMessage {
@@ -14092,7 +14178,7 @@ impl ThreadManager {
                                     .claimed
                                     .retain(|entry| entry.message.message.message_id != message_id);
                                 let mut message = claim;
-                                message.message.delivery_unknown = true;
+                                message.set_delivery_unknown(true);
                                 let index = (index as usize).min(record.meta.queued.len());
                                 record.meta.queued.insert(index, message);
                                 record.note_queue_change();
@@ -14225,7 +14311,7 @@ impl ThreadManager {
                             .claimed
                             .retain(|entry| entry.message.message.message_id != message_id);
                         let mut message = claim;
-                        message.message.delivery_unknown = true;
+                        message.set_delivery_unknown(true);
                         let index = (index as usize).min(record.meta.queued.len());
                         record.meta.queued.insert(index, message);
                         record.note_queue_change();
@@ -14304,6 +14390,11 @@ impl ThreadManager {
                 "the turn is no longer accepting a steer".into(),
             ));
         }
+        if side_start.is_some() && record.active.is_some() {
+            return Err(ManagerError::Conflict(
+                "This side chat is already in use.".into(),
+            ));
+        }
         if restart_of.is_some() && record.active.is_some() {
             return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
         }
@@ -14335,6 +14426,8 @@ impl ThreadManager {
                 self.inner
                     .release_armed_limit(&mut record, release_pending, &mut domain);
             let mut queued = QueuedMessage {
+                client_message_id: queued_client_id.clone(),
+                revision: 0,
                 message_id: QueuedMessageId::new_uuid_v7(),
                 text,
                 attachments: resolved_attachments,
@@ -14410,7 +14503,7 @@ impl ThreadManager {
             let (_, seq) = emitted?;
             self.inner.cancel_released_limit(thread_id, released).await;
             if let Some(expected) = restart {
-                self.restart_after_queue(&handle, &expected, &queued.message_id, yields_to_stop)
+                self.restart_after_queue(&handle, &expected, &queued, yields_to_stop)
                     .await;
             }
             if release_pending {
@@ -14445,6 +14538,15 @@ impl ThreadManager {
             return Err(ManagerError::NotFound(format!(
                 "thread {thread_id} is closed"
             )));
+        }
+        if side_start.is_some()
+            && (record.active.is_some()
+                || !record.meta.queued.is_empty()
+                || record.meta.start_id.is_some())
+        {
+            return Err(ManagerError::Conflict(
+                "This side chat is already in use.".into(),
+            ));
         }
         if record.active.is_some() && restart_of.is_some() {
             return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
@@ -14518,7 +14620,6 @@ impl ThreadManager {
 
         // The switch gate above may have waited for a watch to change.
         self.inner.check_news(thread_id, &mut text, &mut pr_news)?;
-        self.inner.prune_news(&mut record);
         // A queue older than this message (left by a restart) goes first, so
         // its oldest entry becomes the turn and this one waits behind it. A
         // row that may already have been delivered is the person's decision to
@@ -14546,6 +14647,8 @@ impl ThreadManager {
         {
             let previous_queue = record.meta.queued.clone();
             let previous_state = record.state.clone();
+            let previous_revision = record.queue_revision;
+            self.inner.prune_news(&mut record);
             let waiting = scheduled
                 .as_ref()
                 .and_then(|run| record.waiting_run(&run.task_id))
@@ -14562,6 +14665,15 @@ impl ThreadManager {
                     // The newer fire's authority is the one that applies, and
                     // so is a task's newer prompt (ADR-268).
                     let row = &mut record.meta.queued[position];
+                    if row.message.text != text
+                        || row.message.attachments != resolved_attachments
+                        || row.ceiling != ceiling
+                        || row.grant != grant
+                        || row.scheduled != scheduled
+                    {
+                        row.message.revision = row.message.revision.saturating_add(1);
+                    }
+                    row.pr_news = pr_news;
                     row.message.text = text;
                     row.message.attachments = resolved_attachments;
                     row.ceiling = ceiling;
@@ -14574,6 +14686,8 @@ impl ThreadManager {
                     record.meta.queued.push(StoredQueuedMessage {
                         pr_news,
                         message: QueuedMessage {
+                            client_message_id: queued_client_id.clone(),
+                            revision: 0,
                             message_id: message_id.clone(),
                             text,
                             attachments: resolved_attachments,
@@ -14606,6 +14720,7 @@ impl ThreadManager {
             if emitted.is_err() {
                 record.meta.queued = previous_queue;
                 record.state = previous_state;
+                record.queue_revision = previous_revision;
             }
             let (_, seq) = emitted?;
             return Ok(AcceptedMessage {
@@ -14617,6 +14732,10 @@ impl ThreadManager {
                 steer_pending: false,
             });
         }
+        // Pruning changes the same rows as promotion. Restore their text
+        // and versions together if the accepting append fails.
+        let snapshot = record.start_snapshot();
+        self.inner.prune_news(&mut record);
         if control_waits
             || (!record.meta.restart.queue_held
                 && continuation.is_none()
@@ -14627,8 +14746,9 @@ impl ThreadManager {
                     .first()
                     .is_some_and(|front| !front.message.delivery_unknown))
         {
-            let snapshot = record.start_snapshot();
             let mut queued = QueuedMessage {
+                client_message_id: queued_client_id.clone(),
+                revision: 0,
                 message_id: QueuedMessageId::new_uuid_v7(),
                 text,
                 attachments: resolved_attachments,
@@ -14773,7 +14893,6 @@ impl ThreadManager {
         // No turn is running, and this send starts one. The switch gate is
         // already held from the selection above.
 
-        let snapshot = record.start_snapshot();
         // A goal's prompt starts with its goal, in this same append; the
         // snapshot puts both back if the append is refused (ADR-144).
         if let Some(dispatch) = goal.as_ref() {
@@ -14833,6 +14952,8 @@ impl ThreadManager {
             message: StoredQueuedMessage {
                 pr_news,
                 message: QueuedMessage {
+                    client_message_id: queued_client_id.clone(),
+                    revision: 0,
                     message_id: QueuedMessageId::new_uuid_v7(),
                     text: text.clone(),
                     attachments: resolved_attachments.clone(),
@@ -14889,6 +15010,12 @@ impl ThreadManager {
         // The message and its "no provider has it yet" marker are one commit,
         // so neither can outlive the other. A refused commit puts the turn and
         // everything it staged back, so no phantom active turn outlives it.
+        // A fork alone is not a successful side chat. Store its start id
+        // with the question, so a failed send leaves a reusable empty copy.
+        if let Some((id, print)) = &side_start {
+            record.meta.start_id = Some(id.clone());
+            record.meta.restart.side_question = Some(*print);
+        }
         record.next_receipt = receipt(&turn_id, None);
         let (_, seq) = match self
             .inner
@@ -14897,11 +15024,22 @@ impl ThreadManager {
         {
             Ok(emitted) => emitted,
             Err(error) => {
+                if side_start.is_some() {
+                    record.meta.start_id = None;
+                }
                 record.restore_start(snapshot);
                 record.meta.handoff_pending = previous_handoff;
                 return Err(error);
             }
         };
+
+        if let Some((id, _)) = side_start {
+            self.inner
+                .start_index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id, thread_id.clone());
+        }
 
         // A setting this session could not switch in place (an effort or model
         // it only applies when starting) makes this the turn that must start a
@@ -14941,8 +15079,28 @@ impl ThreadManager {
         message_id: &QueuedMessageId,
         action: QueueAction,
     ) -> Result<QueueUpdate, ManagerError> {
-        self.change_queue(thread_id, message_id, action, false)
+        self.queue_message_at(thread_id, message_id, action, None)
             .await
+    }
+
+    /// Apply the action to the version the caller actually read.
+    pub(crate) async fn queue_message_at(
+        &self,
+        thread_id: &ThreadId,
+        message_id: &QueuedMessageId,
+        action: QueueAction,
+        revision: Option<u32>,
+    ) -> Result<QueueUpdate, ManagerError> {
+        self.change_queue(
+            thread_id,
+            QueueTarget {
+                id: message_id,
+                revision,
+            },
+            action,
+            false,
+        )
+        .await
     }
 
     /// [`Self::queue_message`], for the person or for an agent. An agent's
@@ -14951,7 +15109,7 @@ impl ThreadManager {
     async fn change_queue(
         &self,
         thread_id: &ThreadId,
-        message_id: &QueuedMessageId,
+        target: QueueTarget<'_>,
         action: QueueAction,
         yields_to_stop: bool,
     ) -> Result<QueueUpdate, ManagerError> {
@@ -14961,7 +15119,7 @@ impl ThreadManager {
             QueueAction::Edit { text, attachments } => {
                 if attachments.is_empty() {
                     return self
-                        .edit_queued(&handle, thread_id, message_id, text, Vec::new())
+                        .edit_queued(&handle, thread_id, target, text, Vec::new())
                         .await;
                 }
                 // Held like a send's: the message may start while the files
@@ -14972,7 +15130,7 @@ impl ThreadManager {
                     .resolve_attachments(thread_id, &attachments, Some(&holder))
                     .await?;
                 let edited = self
-                    .edit_queued(&handle, thread_id, message_id, text, resolved)
+                    .edit_queued(&handle, thread_id, target, text, resolved)
                     .await;
                 self.inner.settle_attachments(&holder, edited.is_ok()).await;
                 edited
@@ -14984,7 +15142,7 @@ impl ThreadManager {
                         "thread {thread_id} is closed"
                     )));
                 }
-                let index = queue_position(&record, message_id)?;
+                let index = target.position(&record)?;
                 let previous = record.meta.queued.clone();
                 record.meta.queued.remove(index);
                 record.note_queue_change();
@@ -15004,7 +15162,7 @@ impl ThreadManager {
                         "thread {thread_id} is closed"
                     )));
                 }
-                let index = queue_position(&record, message_id)?;
+                let index = target.position(&record)?;
                 let target = match direction {
                     QueueDirection::Up => index.checked_sub(1),
                     QueueDirection::Down => {
@@ -15029,18 +15187,11 @@ impl ThreadManager {
                 Ok(queue_update(thread_id, &record, seq))
             }
             QueueAction::SendNow { turn_id } => {
-                self.send_queued(
-                    handle,
-                    thread_id,
-                    message_id,
-                    turn_id,
-                    false,
-                    yields_to_stop,
-                )
-                .await
+                self.send_queued(handle, thread_id, target, turn_id, false, yields_to_stop)
+                    .await
             }
             QueueAction::Steer { turn_id } => {
-                self.send_queued(handle, thread_id, message_id, turn_id, true, yields_to_stop)
+                self.send_queued(handle, thread_id, target, turn_id, true, yields_to_stop)
                     .await
             }
         }
@@ -15052,7 +15203,7 @@ impl ThreadManager {
         &self,
         handle: &ThreadHandle,
         thread_id: &ThreadId,
-        message_id: &QueuedMessageId,
+        target: QueueTarget<'_>,
         text: String,
         attachments: Vec<Attachment>,
     ) -> Result<QueueUpdate, ManagerError> {
@@ -15062,11 +15213,16 @@ impl ThreadManager {
                 "thread {thread_id} is closed"
             )));
         }
-        let index = queue_position(&record, message_id)?;
+        let index = target.position(&record)?;
         let previous = record.meta.queued.clone();
         {
-            record.meta.queued[index].pr_news.clear();
-            let item = &mut record.meta.queued[index].message;
+            let row = &mut record.meta.queued[index];
+            let item = &mut row.message;
+            item.revision = item
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| ManagerError::Conflict("this message has too many edits".into()))?;
+            row.pr_news.clear();
             item.text = text;
             item.attachments = attachments;
         }
@@ -15127,43 +15283,30 @@ impl ThreadManager {
         &self,
         handle: ThreadHandle,
         thread_id: &ThreadId,
-        message_id: &QueuedMessageId,
+        target: QueueTarget<'_>,
         turn_id: Option<TurnId>,
         steer_only: bool,
         yields_to_stop: bool,
     ) -> Result<QueueUpdate, ManagerError> {
-        let (index, active, harness, live, ceiling, grant, bound) = {
+        let message_id = target.id;
+        let (active, harness, live, ceiling, grant, bound) = {
             let mut record = handle.lock().await;
             if record.closed {
                 return Err(ManagerError::NotFound(format!(
                     "thread {thread_id} is closed"
                 )));
             }
-            let index = queue_position(&record, message_id)?;
-            let mut row = record.meta.queued[index].clone();
-            if !row.pr_news.is_empty()
-                && self
-                    .inner
-                    .check_news(thread_id, &mut row.message.text, &mut row.pr_news)
-                    .is_err()
+            let index = target.position(&record)?;
+            if let Some(seq) = self
+                .inner
+                .refresh_queued_news(&mut record, index, target)
+                .await?
             {
-                let revision = record.queue_revision;
-                let stale = record.meta.queued.remove(index);
-                record.note_queue_change();
-                let (_, seq) = match self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
-                    Ok(value) => value,
-                    Err(error) => {
-                        record.meta.queued.insert(index, stale);
-                        record.queue_revision = revision;
-                        return Err(error);
-                    }
-                };
                 return Ok(queue_update(thread_id, &record, seq));
             }
             record.check_queue_steer(message_id, yields_to_stop)?;
             let stored = &record.meta.queued[index];
             (
-                index,
                 record.active.as_ref().map(|active| {
                     (
                         active.turn_id.clone(),
@@ -15194,7 +15337,7 @@ impl ThreadManager {
                 ));
             }
             return self
-                .move_queued_to_front(handle, thread_id, message_id, index, yields_to_stop)
+                .move_queued_to_front(handle, thread_id, target, yields_to_stop)
                 .await;
         }
 
@@ -15210,16 +15353,18 @@ impl ThreadManager {
         {
             if session.steer_mode == rein_protocol::SteerMode::Restart {
                 let update = self
-                    .move_queued_to_front(
-                        handle.clone(),
-                        thread_id,
-                        message_id,
-                        index,
-                        yields_to_stop,
-                    )
+                    .move_queued_to_front(handle.clone(), thread_id, target, yields_to_stop)
                     .await?;
-                self.restart_after_queue(&handle, &active_turn_id, message_id, yields_to_stop)
-                    .await;
+                // The move itself can clear a delivery warning. Carry the
+                // resulting version, even if another device edits it next.
+                if let Some(moved) = update
+                    .queued
+                    .iter()
+                    .find(|row| &row.message_id == message_id)
+                {
+                    self.restart_after_queue(&handle, &active_turn_id, moved, yields_to_stop)
+                        .await;
+                }
                 // A Stop in between held the row back; say so.
                 handle
                     .lock()
@@ -15238,16 +15383,9 @@ impl ThreadManager {
             // The row's own grant and the thread's peer binding (ADR-157).
             let grants = SteerGrants::new(grant.clone(), bound);
             let claimed = self
-                .claim_queued_for_steer(
-                    &handle,
-                    message_id,
-                    index,
-                    &active_turn_id,
-                    &grants,
-                    yields_to_stop,
-                )
+                .claim_queued_for_steer(&handle, target, &active_turn_id, &grants, yields_to_stop)
                 .await?;
-            let Some(message) = claimed else {
+            let Some((index, message)) = claimed else {
                 // The turn ended, or its first prompt is not accepted yet,
                 // between the client's look and this claim. Send now moves the
                 // message to the front instead; Steer refuses, because moving
@@ -15259,8 +15397,14 @@ impl ThreadManager {
                     ));
                 }
                 return self
-                    .move_queued_to_front(handle, thread_id, message_id, index, yields_to_stop)
+                    .move_queued_to_front(handle, thread_id, target, yields_to_stop)
                     .await;
+            };
+            // Clearing a warning on a deliberate retry changes the row's
+            // revision. A refused steer can start that exact row again.
+            let target = QueueTarget {
+                id: message_id,
+                revision: Some(message.message.revision),
             };
             // Mark the claim in flight before the `sending` save: from here
             // until the adapter answers, a settlement or a rewind in the window
@@ -15301,7 +15445,7 @@ impl ThreadManager {
                 drop(record);
                 if starts {
                     return self
-                        .start_requeued_steer(handle, thread_id, message_id, yields_to_stop)
+                        .start_requeued_steer(handle, thread_id, target, yields_to_stop)
                         .await;
                 }
                 return Err(ManagerError::Internal(
@@ -15436,7 +15580,7 @@ impl ThreadManager {
                     if starts {
                         drop(record);
                         return self
-                            .start_requeued_steer(handle, thread_id, message_id, yields_to_stop)
+                            .start_requeued_steer(handle, thread_id, target, yields_to_stop)
                             .await;
                     }
                     if let SteerFailure::Rejected(error) = failure {
@@ -15463,7 +15607,7 @@ impl ThreadManager {
                         .claimed
                         .retain(|claim| &claim.message.message.message_id != message_id);
                     let mut row = message;
-                    row.message.delivery_unknown = true;
+                    row.set_delivery_unknown(true);
                     restore_queue_item(&mut record, index, row);
                     record.note_queue_change();
                     if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
@@ -15588,7 +15732,7 @@ impl ThreadManager {
                         .claimed
                         .retain(|claim| &claim.message.message.message_id != message_id);
                     let mut row = message.clone();
-                    row.message.delivery_unknown = true;
+                    row.set_delivery_unknown(true);
                     restore_queue_item(&mut record, index, row);
                     record.note_queue_change();
                     if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
@@ -15628,7 +15772,7 @@ impl ThreadManager {
             });
         }
 
-        self.move_queued_to_front(handle, thread_id, message_id, index, yields_to_stop)
+        self.move_queued_to_front(handle, thread_id, target, yields_to_stop)
             .await
     }
 
@@ -15646,20 +15790,15 @@ impl ThreadManager {
     async fn claim_queued_for_steer(
         &self,
         handle: &ThreadHandle,
-        message_id: &QueuedMessageId,
-        expected_index: usize,
+        target: QueueTarget<'_>,
         turn_id: &TurnId,
         grants: &SteerGrants,
         yields_to_stop: bool,
-    ) -> Result<Option<StoredQueuedMessage>, ManagerError> {
+    ) -> Result<Option<(usize, StoredQueuedMessage)>, ManagerError> {
+        let message_id = target.id;
         let mut record = handle.lock().await;
-        let current = queue_position(&record, message_id)?;
+        let current = target.position(&record)?;
         record.check_queue_steer(message_id, yields_to_stop)?;
-        if current != expected_index {
-            return Err(ManagerError::Conflict(
-                "the queue changed while that message was being sent".into(),
-            ));
-        }
         let accepted = record
             .active
             .as_ref()
@@ -15676,11 +15815,18 @@ impl ThreadManager {
                 Inner::refused_grant_message(Some(refused)).into(),
             ));
         }
-        let thread = record.meta.thread_id.clone();
-        let row = &mut record.meta.queued[current];
-        self.inner
-            .check_news(&thread, &mut row.message.text, &mut row.pr_news)?;
+        if self
+            .inner
+            .refresh_queued_news(&mut record, current, target)
+            .await?
+            .is_some()
+        {
+            return Err(ManagerError::Conflict(
+                "This pull request update is out of date.".into(),
+            ));
+        }
         let mut message = record.meta.queued.remove(current);
+        let original = message.message.delivery_unknown.then(|| message.clone());
         // A person choosing Send now or Steer on a row that may already have
         // been delivered is deliberately trying it again, so it starts a fresh
         // attempt instead of staying marked uncertain. A guest prompt also drops
@@ -15688,7 +15834,7 @@ impl ThreadManager {
         // message of its own, and a client that keys messages by item id would
         // hide it behind the first.
         if message.message.delivery_unknown {
-            message.message.delivery_unknown = false;
+            message.set_delivery_unknown(false);
             message.item_id = None;
         }
         record.meta.claimed.push(QueuedClaim {
@@ -15707,10 +15853,10 @@ impl ThreadManager {
                 .meta
                 .claimed
                 .retain(|claim| &claim.message.message.message_id != message_id);
-            restore_queue_item(&mut record, current, message);
+            restore_queue_item(&mut record, current, original.unwrap_or(message));
             return Err(error);
         }
-        Ok(Some(message))
+        Ok(Some((current, message)))
     }
 
     /// Moves one queued message to the front, starting its turn when none runs.
@@ -15725,10 +15871,10 @@ impl ThreadManager {
         &self,
         handle: ThreadHandle,
         thread_id: &ThreadId,
-        message_id: &QueuedMessageId,
-        index: usize,
+        target: QueueTarget<'_>,
         yields_to_stop: bool,
     ) -> Result<QueueUpdate, ManagerError> {
+        let message_id = target.id;
         let switch_lock = handle.lock().await.switch_lock.clone();
         let _switch = switch_lock.lock().await;
         let record = handle.lock().await;
@@ -15737,14 +15883,9 @@ impl ThreadManager {
                 "thread {thread_id} is closed"
             )));
         }
-        let current = queue_position(&record, message_id)?;
+        let current = target.position(&record)?;
         record.check_queue_steer(message_id, yields_to_stop)?;
-        if current != index {
-            return Err(ManagerError::Conflict(
-                "the queue changed while that message was being sent".into(),
-            ));
-        }
-        self.front_queued_message(&handle, thread_id, index, record, yields_to_stop)
+        self.front_queued_message(&handle, thread_id, current, target, record, yields_to_stop)
             .await
     }
 
@@ -15759,19 +15900,20 @@ impl ThreadManager {
         &self,
         handle: ThreadHandle,
         thread_id: &ThreadId,
-        message_id: &QueuedMessageId,
+        target: QueueTarget<'_>,
         yields_to_stop: bool,
     ) -> Result<QueueUpdate, ManagerError> {
+        let message_id = target.id;
         let switch_lock = handle.lock().await.switch_lock.clone();
         let _switch = switch_lock.lock().await;
         let mut record = handle.lock().await;
-        let index = queue_position(&record, message_id)?;
+        let index = target.position(&record)?;
         if !record.requeued_steer_starts() {
             let (_, seq) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await?;
             return Ok(queue_update(thread_id, &record, seq));
         }
         record.check_queue_steer(message_id, yields_to_stop)?;
-        self.front_queued_message(&handle, thread_id, index, record, yields_to_stop)
+        self.front_queued_message(&handle, thread_id, index, target, record, yields_to_stop)
             .await
     }
 
@@ -15782,12 +15924,17 @@ impl ThreadManager {
         handle: &ThreadHandle,
         thread_id: &ThreadId,
         index: usize,
+        target: QueueTarget<'_>,
         mut record: record_lock::RecordGuard<'_>,
         yields_to_stop: bool,
     ) -> Result<QueueUpdate, ManagerError> {
-        let row = &mut record.meta.queued[index];
-        self.inner
-            .check_news(thread_id, &mut row.message.text, &mut row.pr_news)?;
+        if let Some(seq) = self
+            .inner
+            .refresh_queued_news(&mut record, index, target)
+            .await?
+        {
+            return Ok(queue_update(thread_id, &record, seq));
+        }
         let now = self.now();
         let turn_is_running = record.active.is_some();
         // Starting a turn needs the whole start state to go back on a failed
@@ -15807,7 +15954,7 @@ impl ThreadManager {
         // so it drops the item id the first one named: a client that keys
         // messages by item id would otherwise hide it behind the first.
         if item.message.delivery_unknown {
-            item.message.delivery_unknown = false;
+            item.set_delivery_unknown(false);
             item.item_id = None;
         }
         record.meta.queued.insert(0, item);
@@ -16726,7 +16873,7 @@ impl ThreadManager {
         &self,
         handle: &ThreadHandle,
         expected: &TurnId,
-        message_id: &QueuedMessageId,
+        message: &QueuedMessage,
         yields_to_stop: bool,
     ) {
         {
@@ -16741,8 +16888,15 @@ impl ThreadManager {
                 .as_ref()
                 .is_some_and(|active| &active.turn_id == expected)
             {
+                if !record.meta.queued.iter().any(|entry| {
+                    entry.message.message_id == message.message_id
+                        && entry.message.revision == message.revision
+                }) {
+                    return;
+                }
                 record.restart_steer = Some(agent_delivery::RestartSteer {
-                    message_id: message_id.clone(),
+                    message_id: message.message_id.clone(),
+                    revision: message.revision,
                     yields_to_stop,
                 });
             }
@@ -17352,6 +17506,14 @@ impl ThreadManager {
                 if stopped.is_some() {
                     None // Use the normal withdrawal and card restoration path.
                 } else {
+                    if let Some(mode) = adapter.approval_mode(&target_provider, decision) {
+                        self.inner
+                            .note_access(&target, &session, |old| SessionAccessMode {
+                                mode: old.wider(mode),
+                                ..old
+                            })
+                            .await;
+                    }
                     Some(
                         start_before_cancel(
                             adapter.respond_approval(&target_provider, decision, harness_option),
@@ -18910,7 +19072,25 @@ impl ThreadManager {
                         let applied =
                             active_ceiling.map_or(*mode, |ceiling| mode.clamped_to(ceiling));
                         applied_mode = Some(applied);
-                        session.set_runtime_mode(applied).await
+                        let before = self
+                            .inner
+                            .note_access(&handle, &switched_handle, |old| SessionAccessMode {
+                                mode: old.wider(applied),
+                                uncertain: true,
+                            })
+                            .await;
+                        let result = session.set_runtime_mode(applied).await;
+                        if matches!(
+                            &result,
+                            Err(rein_harness::HarnessError::Unsupported { .. }
+                                | rein_harness::HarnessError::Deferred { .. })
+                        ) && let Some(before) = before
+                        {
+                            self.inner
+                                .note_access(&handle, &switched_handle, |_| before)
+                                .await;
+                        }
+                        result
                     }
                     ThreadSettingsChange::Model(model) => session.set_model(model).await,
                     ThreadSettingsChange::Effort(effort) => {
@@ -18921,6 +19101,21 @@ impl ThreadManager {
                 match result {
                     Ok(()) => {
                         switched = true;
+                        // The prompt claim takes the session lock too. Publish
+                        // the confirmed mode before releasing it, so a Codex
+                        // prompt between here and the settings commit pins
+                        // exactly the policy the adapter sends.
+                        if let Some(mode) = applied_mode {
+                            let mut record = handle.lock().await;
+                            if record.session.is_live(&switched_handle)
+                                && let Some(settings) = record.session_settings.as_mut()
+                            {
+                                settings.runtime_mode = mode;
+                                record
+                                    .session
+                                    .set_access(SessionAccessMode::confirmed(mode));
+                            }
+                        }
                         switched_controls = session.controls();
                         switched_session = Some(switched_handle);
                     }
@@ -22130,6 +22325,34 @@ impl Inner {
         Ok(seq)
     }
 
+    /// Called with the adapter locked. Publish the wider possible access
+    /// before the provider can apply it. A lost answer leaves that bound in
+    /// place until a confirmed switch or a fresh session supersedes it.
+    async fn note_access(
+        &self,
+        handle: &ThreadHandle,
+        session: &SharedSession,
+        update: impl FnOnce(SessionAccessMode) -> SessionAccessMode,
+    ) -> Option<SessionAccessMode> {
+        let mut record = handle.lock().await;
+        if !record.session.is_live(session) {
+            return None;
+        }
+        let previous = record.session.access()?;
+        let access = update(previous);
+        record.session.set_access(access);
+        if previous.mode != access.mode
+            && record
+                .active
+                .as_ref()
+                .is_some_and(|active| active.pinned_mode.is_none())
+            && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
+        {
+            tracing::warn!(%error, "could not announce the running turn's permission mode");
+        }
+        Some(previous)
+    }
+
     /// Applies `domain` to the lifecycle state, appends both logs, broadcasts,
     /// and returns the new summary.
     async fn emit(
@@ -22328,7 +22551,7 @@ impl Inner {
                 // Whose steer it was is not known here, and need not be: a
                 // person's lifted their Stop as the provider took it.
                 if let Err(error) = manager
-                    .start_requeued_steer(task, &thread_id, &message_id, true)
+                    .start_requeued_steer(task, &thread_id, QueueTarget::any(&message_id), true)
                     .await
                 {
                     tracing::warn!(%thread_id, %error, "a declined steer was not started");
@@ -22433,7 +22656,7 @@ impl Inner {
             .claimed
             .retain(|entry| &entry.message.message.message_id != message_id);
         let mut row = message;
-        row.message.delivery_unknown = true;
+        row.set_delivery_unknown(true);
         restore_queue_item(record, claim.index as usize, row);
         record.note_queue_change();
         if let Err(error) = self.emit(record, Vec::new(), Vec::new()).await {
@@ -23192,9 +23415,9 @@ impl Inner {
         thread: &ThreadId,
         text: &mut String,
         parts: &mut Vec<crate::pr_links::PrNews>,
-    ) -> Result<(), ManagerError> {
+    ) -> Result<bool, ManagerError> {
         if parts.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let Some(source) = self.link_facts.get() else {
             return Err(ManagerError::Conflict(
@@ -23209,21 +23432,87 @@ impl Inner {
         };
         if *text != joined(parts) {
             parts.clear();
-            return Ok(());
+            return Ok(false);
         }
-        let current: Vec<_> = parts
-            .iter()
-            .filter(|part| source.current_news(thread, part))
-            .cloned()
-            .collect();
-        if current.is_empty() {
+        let original = parts.len();
+        parts.retain(|part| source.current_news(thread, part));
+        if parts.is_empty() {
             return Err(ManagerError::Conflict(
                 "This pull request update is out of date.".into(),
             ));
         }
-        *parts = current;
+        if original == parts.len() {
+            return Ok(false);
+        }
         *text = joined(parts);
+        Ok(true)
+    }
+
+    /// A watch can shorten a grouped update while a person is looking at it.
+    /// Only a change to the visible text invalidates their copy.
+    fn check_queued_news(
+        &self,
+        thread: &ThreadId,
+        row: &mut StoredQueuedMessage,
+    ) -> Result<(), ManagerError> {
+        if self.check_news(thread, &mut row.message.text, &mut row.pr_news)? {
+            row.message.revision = row.message.revision.saturating_add(1);
+        }
         Ok(())
+    }
+
+    /// Recheck after each wait, under the same lock as the claim or move.
+    /// Commit a shortened row before trying to deliver it. A failed send
+    /// can then only put back the text and revision we just saved. Older
+    /// callers have no version to compare and may send the remaining news.
+    /// Return the queue sequence if the entire notification went away.
+    async fn refresh_queued_news(
+        &self,
+        record: &mut ThreadRecord,
+        index: usize,
+        target: QueueTarget<'_>,
+    ) -> Result<Option<u64>, ManagerError> {
+        let row = &record.meta.queued[index];
+        if row.pr_news.is_empty() {
+            return Ok(None);
+        }
+        let mut updated = row.clone();
+        let removed = match self.check_queued_news(&record.meta.thread_id, &mut updated) {
+            Ok(()) => false,
+            // An unavailable registry is no evidence the watch ended.
+            Err(error) if !updated.pr_news.is_empty() => return Err(error),
+            Err(_) => true,
+        };
+        if !removed && row.pr_news.len() == updated.pr_news.len() {
+            return Ok(None);
+        }
+        let changed = row.message.text != updated.message.text;
+        let previous_revision = record.queue_revision;
+        let old = if removed {
+            record.meta.queued.remove(index)
+        } else {
+            std::mem::replace(&mut record.meta.queued[index], updated)
+        };
+        record.note_queue_change();
+        let (_, seq) = match self.emit(record, Vec::new(), Vec::new()).await {
+            Ok(value) => value,
+            Err(error) => {
+                if removed {
+                    record.meta.queued.insert(index, old);
+                } else {
+                    record.meta.queued[index] = old;
+                }
+                record.queue_revision = previous_revision;
+                return Err(error);
+            }
+        };
+        if target.revision.is_some() && (removed || changed) {
+            return Err(ManagerError::Conflict(format!(
+                "message {} changed. Read the queue again before continuing.",
+                target.id
+            )));
+        }
+        Ok(removed.then_some(seq))
     }
 
     fn prune_news(&self, record: &mut ThreadRecord) {
@@ -23234,9 +23523,7 @@ impl Inner {
                 return true;
             }
             let count = row.pr_news.len();
-            let keep = self
-                .check_news(thread, &mut row.message.text, &mut row.pr_news)
-                .is_ok();
+            let keep = self.check_queued_news(thread, row).is_ok();
             changed |= !keep || count != row.pr_news.len();
             keep
         });
@@ -23744,6 +24031,7 @@ impl Inner {
                     dispatch.set_prompt_item_id(item_id);
                 }
                 record.active = Some(ActiveTurn {
+                    pinned_mode: None,
                     queue_id: None,
                     turn_id: parked.turn_id.clone(),
                     item_id: assistant_item_id(&parked.turn_id),
@@ -23794,6 +24082,8 @@ impl Inner {
             tracing::warn!(thread_id = %row.id, queued = ?row.queued, claimed = ?row.claimed,
                 "saved thread unreadable, holding its work and folders until repair");
         }
+        self.damaged_count
+            .send_replace(u32::try_from(quarantined.len()).unwrap_or(u32::MAX));
         let _ = self.quarantined.set(quarantined);
         if migration_failed
             && migrated.len() > previous_count
@@ -24130,7 +24420,9 @@ impl Inner {
         // nothing.
         let restart_row = record.restart_steer.as_ref().and_then(|steer| {
             record.meta.queued.iter().position(|entry| {
-                entry.message.message_id == steer.message_id && !entry.message.delivery_unknown
+                entry.message.message_id == steer.message_id
+                    && entry.message.revision == steer.revision
+                    && !entry.message.delivery_unknown
             })
         });
         // An agent asked for that restart and the person's Stop landed since:
@@ -25002,6 +25294,9 @@ impl Inner {
                 .filter(|_| native_fork);
             let mut started_settings = ThreadSettings::of(&record.meta);
             started_settings.runtime_mode = runtime_mode;
+            if let Some(active) = &mut record.active {
+                active.pinned_mode = Some(runtime_mode);
+            }
             started_settings.foreign = foreign;
             // Whether the provider conversation carries a level rein named:
             // a fresh one only when it opens with one; a resumed one keeps
@@ -25318,6 +25613,7 @@ impl Inner {
             }
             record.session = SessionSlot::Live {
                 generation,
+                access: SessionAccessMode::confirmed(started_settings.runtime_mode),
                 session: Arc::clone(&session),
                 applied_limit_reset: None,
                 ceiling: turn.ceiling(),
@@ -25433,6 +25729,9 @@ impl Inner {
                 .and_then(|controls| controls.current_model.clone())
                 .or_else(|| Some(started_settings.model.clone()));
             record.session_settings = Some(started_settings);
+            if let Some(active) = &mut record.active {
+                active.pinned_mode = None;
+            }
             if let (Some(agent_id), Some(controls)) =
                 (record.meta.agent_id.clone(), controls.as_ref())
                 && record.meta.harness == HarnessKind::Acp
@@ -27187,6 +27486,10 @@ impl Inner {
                 }
             })
             .filter(|provider| provider.turn_id.is_some() || provider.last_message_id.is_some());
+        if let Some(mode) = guard.take_restored_mode() {
+            self.note_access(&handle, &session, |_| SessionAccessMode::confirmed(mode))
+                .await;
+        }
         drop(guard);
         match sent {
             Ok(()) => {
@@ -27460,6 +27763,12 @@ impl Inner {
         self.apply_history_handoff(&mut record, dispatch, handoff);
         if !dispatch.claim() {
             return DeliveryClaim::Lost;
+        }
+        if record.meta.harness == HarnessKind::Codex {
+            let mode = record.session_settings.as_ref().map(|s| s.runtime_mode);
+            if let Some(active) = &mut record.active {
+                active.pinned_mode = mode;
+            }
         }
         // The session now owns this turn's ceiling and grant. A limit report
         // that names this session belongs to this work, even if the turn has
@@ -31433,6 +31742,8 @@ impl Inner {
                 StoredQueuedMessage {
                     pr_news: Vec::new(),
                     message: QueuedMessage {
+                        client_message_id: None,
+                        revision: 0,
                         message_id: QueuedMessageId::new_uuid_v7(),
                         text: prompt.clone(),
                         attachments: Vec::new(),
@@ -33160,21 +33471,41 @@ fn harness_refs(attachments: &[Attachment]) -> Vec<AttachmentRef> {
         .collect()
 }
 
-/// Where a queued message sits, or the conflict that says it already started.
-fn queue_position(
-    record: &ThreadRecord,
-    message_id: &QueuedMessageId,
-) -> Result<usize, ManagerError> {
-    record
-        .meta
-        .queued
-        .iter()
-        .position(|entry| &entry.message.message_id == message_id)
-        .ok_or_else(|| {
-            ManagerError::Conflict(format!(
-                "message {message_id} is no longer queued; its turn has already started"
-            ))
-        })
+/// Carry the caller's version across attachment resolution, permission
+/// checks and the switch gate. Each effect looks again under its own lock.
+#[derive(Clone, Copy)]
+struct QueueTarget<'a> {
+    id: &'a QueuedMessageId,
+    revision: Option<u32>,
+}
+
+impl<'a> QueueTarget<'a> {
+    fn any(id: &'a QueuedMessageId) -> Self {
+        Self { id, revision: None }
+    }
+
+    fn position(self, record: &ThreadRecord) -> Result<usize, ManagerError> {
+        let id = self.id;
+        let index = record
+            .meta
+            .queued
+            .iter()
+            .position(|row| &row.message.message_id == id)
+            .ok_or_else(|| {
+                ManagerError::Conflict(format!(
+                    "message {id} is no longer queued; its turn has already started"
+                ))
+            })?;
+        if self
+            .revision
+            .is_some_and(|revision| record.meta.queued[index].message.revision != revision)
+        {
+            return Err(ManagerError::Conflict(format!(
+                "message {id} changed. Read the queue again before continuing."
+            )));
+        }
+        Ok(index)
+    }
 }
 
 /// Puts a message that failed to steer back where it was.
@@ -34315,6 +34646,8 @@ mod tests {
         let (harness, sends) = FakeHarness::new().with_send_count();
         let manager = open_test_manager_with_journal(harness, host, journal.clone()).await;
         assert_eq!(manager.damaged_count(), 1);
+        let mut counts = manager.watch_damaged_count();
+        assert_eq!(*counts.borrow_and_update(), 1);
         let list = manager
             .recovery_list(Some(HashMap::from([(id.clone(), 2)])))
             .await
@@ -34334,7 +34667,11 @@ mod tests {
             .unwrap();
         let head = journal.head().await.unwrap();
         let rein_protocol::ResponseBody::DamagedThreadExport {
-            events, note, more, ..
+            events,
+            note,
+            more,
+            omitted_count,
+            ..
         } = manager.export_damaged_thread(&id, 0).await.unwrap()
         else {
             panic!()
@@ -34343,7 +34680,14 @@ mod tests {
             events.iter().map(|event| event.seq).collect::<Vec<_>>(),
             [1, 3]
         );
+        assert_eq!(omitted_count, Some(1));
         assert!(note.contains("[2]"));
+        let rein_protocol::ResponseBody::DamagedThreadExport { omitted_count, .. } =
+            manager.export_damaged_thread(&id, 2).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(omitted_count, Some(0));
         assert!(!more);
         sqlx::query("UPDATE daemon_threads SET queued_json='[]'")
             .execute(pool)
@@ -34370,7 +34714,10 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
+        assert!(!counts.has_changed().unwrap());
         manager.retry_damaged_thread(&id).await.unwrap();
+        assert!(counts.has_changed().unwrap());
+        assert_eq!(*counts.borrow_and_update(), 0);
         assert!(manager.is_recovered_history(&id));
         assert!(manager.thread_meta(&id).await.is_none());
         assert_eq!(
@@ -38032,6 +38379,8 @@ mod tests {
                 .push(crate::journal::StoredQueuedMessage {
                     pr_news: Vec::new(),
                     message: rein_protocol::QueuedMessage {
+                        client_message_id: None,
+                        revision: 0,
                         message_id: rein_protocol::QueuedMessageId::new("qm_uncertain"),
                         text: "maybe delivered".into(),
                         attachments: Vec::new(),
@@ -38063,6 +38412,8 @@ mod tests {
                 message: crate::journal::StoredQueuedMessage {
                     pr_news: Vec::new(),
                     message: rein_protocol::QueuedMessage {
+                        client_message_id: None,
+                        revision: 0,
                         message_id: rein_protocol::QueuedMessageId::new("qm_sending"),
                         text: "in flight".into(),
                         attachments: Vec::new(),
@@ -46213,7 +46564,7 @@ mod tests {
         let mut meta = crash_image.clone();
         for claim in &mut meta.claimed {
             claim.state = QueuedClaimState::Claimed;
-            claim.message.message.delivery_unknown = false;
+            claim.message.set_delivery_unknown(false);
         }
         journal
             .upsert_thread(&meta)
@@ -56659,6 +57010,18 @@ mod tests {
             .expect("queue the steer");
         let message_id = queued.queued_message_id.expect("the queued id");
 
+        // A deliberate retry clears the delivery warning at claim time.
+        // If the turn ends, promotion must use the resulting revision.
+        manager
+            .inner
+            .handle(&created.thread_id)
+            .await
+            .unwrap()
+            .lock()
+            .await
+            .meta
+            .queued[0]
+            .set_delivery_unknown(true);
         // Hold the queued steer after its `sending` write and before the
         // adapter call.
         let pause = Arc::new(QueueReadPause::default());
@@ -56674,7 +57037,12 @@ mod tests {
             let message_id = message_id.clone();
             async move {
                 manager
-                    .queue_message(&thread_id, &message_id, QueueAction::Steer { turn_id })
+                    .queue_message_at(
+                        &thread_id,
+                        &message_id,
+                        QueueAction::Steer { turn_id },
+                        Some(1),
+                    )
                     .await
             }
         });
@@ -56741,6 +57109,8 @@ mod tests {
                 .push(crate::journal::StoredQueuedMessage {
                     pr_news: Vec::new(),
                     message: QueuedMessage {
+                        client_message_id: None,
+                        revision: 0,
                         message_id: message_id.clone(),
                         text: "go left".into(),
                         attachments: Vec::new(),
@@ -57169,8 +57539,7 @@ mod tests {
         manager
             .claim_queued_for_steer(
                 &handle,
-                &message_id,
-                0,
+                QueueTarget::any(&message_id),
                 &created.turn_id,
                 &SteerGrants::default(),
                 false,
@@ -58027,6 +58396,18 @@ mod tests {
             let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
             assert_eq!(queued_texts(&page), ["go left"]);
             assert!(page.queued[0].delivery_unknown && !page.queued[0].steerable);
+            assert!(page.queued[0].revision > 0);
+            assert!(matches!(
+                manager
+                    .queue_message_at(
+                        &created.thread_id,
+                        &page.queued[0].message_id,
+                        QueueAction::SendNow { turn_id: None },
+                        Some(0)
+                    )
+                    .await,
+                Err(ManagerError::Conflict(_))
+            ));
 
             // A new message lifts the Stop hold. Only that message can run.
             let next = manager
@@ -58192,6 +58573,137 @@ mod tests {
         let after = manager.thread_queue(&created.thread_id, 0).await.unwrap();
         assert!(after.revision > before.revision);
         assert!(after.queued[0].steerable);
+    }
+
+    #[tokio::test]
+    async fn a_watch_changes_the_queue_revision_only_when_it_changes_the_text() {
+        const PARTS: [&str; 3] = ["one", "two", "three"];
+        #[derive(Default)]
+        struct Watch(AtomicUsize);
+        #[async_trait::async_trait]
+        impl LinkFactsSource for Watch {
+            fn current_news(&self, _: &ThreadId, part: &crate::pr_links::PrNews) -> bool {
+                PARTS[self.0.load(Ordering::SeqCst)..].contains(&part.text.as_str())
+            }
+            async fn link_facts(&self, _: &ThreadId) -> rein_core::LinkFacts {
+                rein_core::LinkFacts::default()
+            }
+            fn is_watched(&self, _: &ThreadId) -> bool {
+                true
+            }
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let (harness, steers) = FakeHarness::with_events(running_script())
+            .with_kind(HarnessKind::Codex)
+            .with_steer_count();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(
+            harness.with_steer_rejection("turn_nope does not exist"),
+            host.clone(),
+        )
+        .await;
+        let watch = Arc::new(Watch::default());
+        manager.set_link_facts_source(watch.clone());
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.unwrap();
+        let thread = &created.thread_id;
+        wait_until_steerable(&manager, thread).await;
+        let parts = PARTS.iter().enumerate().map(|(index,text)| {
+            serde_json::from_value(serde_json::json!({
+                "key": {"account_id": "owner", "number": index + 1,
+                    "repo": {"forge":"github", "base_url":"https://github.com", "owner":"o", "repo":"r"}},
+                "instance": Utc::now(), "terminal": false, "text": text
+            })).unwrap()
+        }).collect();
+        let id = manager
+            .send_guarded_wake(
+                thread,
+                workflow_turns::WakeKind::PullRequest,
+                PARTS.join("\n\n"),
+                None,
+                None,
+                parts,
+            )
+            .await
+            .unwrap()
+            .queued_message_id
+            .unwrap();
+        let send_now = || QueueAction::SendNow {
+            turn_id: Some(created.turn_id.clone()),
+        };
+        let steer = || QueueAction::Steer {
+            turn_id: Some(created.turn_id.clone()),
+        };
+
+        // The watch changes after the first check but before the actual claim.
+        let pause = Arc::new(QueueReadPause::default());
+        *manager.inner.queue_pause.lock().unwrap() = Some(pause.clone());
+        let (sent, ()) = tokio::join!(
+            manager.queue_message_at(thread, &id, send_now(), Some(0)),
+            async {
+                tokio::time::timeout(Duration::from_secs(5), pause.read.notified())
+                    .await
+                    .unwrap();
+                watch.0.store(1, Ordering::SeqCst);
+                *manager.inner.queue_pause.lock().unwrap() = None;
+                pause.resume.notify_one();
+            }
+        );
+        assert!(matches!(sent, Err(ManagerError::Conflict(_))));
+        assert!(steers.texts().is_empty());
+        let page = manager.thread_queue(thread, 0).await.unwrap();
+        assert_eq!(queued_texts(&page), ["two\n\nthree"]);
+        assert_eq!(page.queued[0].revision, 1);
+        // Rechecking the same news admits the new version. A declined
+        // delivery must restore that same version.
+        let declined = manager
+            .queue_message_at(thread, &id, steer(), Some(1))
+            .await
+            .unwrap();
+        assert!(declined.steer_declined);
+        assert_eq!(declined.queued[0].revision, 1);
+
+        watch.0.store(2, Ordering::SeqCst);
+        manager.fail_next_append("refuse the shorter notification");
+        assert!(
+            manager
+                .queue_message_at(thread, &id, send_now(), Some(1))
+                .await
+                .is_err()
+        );
+        let page = manager.thread_queue(thread, 0).await.unwrap();
+        assert_eq!(queued_texts(&page), ["two\n\nthree"]);
+        assert_eq!(page.queued[0].revision, 1);
+        // A client without versions can deliver the remaining news directly.
+        let declined = manager.queue_message(thread, &id, steer()).await.unwrap();
+        assert!(declined.steer_declined);
+        let stored = manager
+            .inner
+            .journal
+            .list_threads()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(stored.queued[0].message.text, "three");
+        assert_eq!(stored.queued[0].message.revision, 2);
+        watch.0.store(3, Ordering::SeqCst);
+        assert!(matches!(
+            manager
+                .queue_message_at(thread, &id, send_now(), Some(2))
+                .await,
+            Err(ManagerError::Conflict(_))
+        ));
+        assert!(
+            manager
+                .thread_queue(thread, 0)
+                .await
+                .unwrap()
+                .queued
+                .is_empty()
+        );
+        manager.shutdown().await;
     }
 
     #[tokio::test]
@@ -59959,6 +60471,8 @@ mod tests {
             message: StoredQueuedMessage {
                 pr_news: Vec::new(),
                 message: QueuedMessage {
+                    client_message_id: None,
+                    revision: 0,
                     message_id: QueuedMessageId::new_uuid_v7(),
                     text: "accepted already".into(),
                     attachments: Vec::new(),
@@ -60154,6 +60668,8 @@ mod tests {
             message: StoredQueuedMessage {
                 pr_news: Vec::new(),
                 message: QueuedMessage {
+                    client_message_id: None,
+                    revision: 0,
                     message_id: QueuedMessageId::new_uuid_v7(),
                     text: "refused while idle".into(),
                     attachments: Vec::new(),
@@ -60238,6 +60754,8 @@ mod tests {
             message: StoredQueuedMessage {
                 pr_news: Vec::new(),
                 message: QueuedMessage {
+                    client_message_id: None,
+                    revision: 0,
                     message_id: QueuedMessageId::new_uuid_v7(),
                     text: "from an older daemon".into(),
                     attachments: Vec::new(),
@@ -60322,8 +60840,7 @@ mod tests {
         let claimed = manager
             .claim_queued_for_steer(
                 &handle,
-                &message_id,
-                0,
+                QueueTarget::any(&message_id),
                 &created.turn_id,
                 &SteerGrants::default(),
                 false,
@@ -60331,7 +60848,7 @@ mod tests {
             .await
             .expect("claim")
             .expect("the running turn is still taking messages");
-        assert_eq!(claimed.message.text, "claim me");
+        assert_eq!(claimed.1.message.text, "claim me");
         // The daemon stops here, before any steer reached the adapter.
         manager.shutdown().await;
         drop(manager);
@@ -60710,6 +61227,15 @@ mod tests {
     /// message's index, so the claim's copy is the only safe text to send.
     #[tokio::test]
     async fn a_steer_sends_the_text_the_person_saved_not_the_copy_it_read() {
+        steer_during_edit(None).await;
+    }
+
+    #[tokio::test]
+    async fn a_versioned_steer_checks_again_when_it_claims_the_message() {
+        steer_during_edit(Some(0)).await;
+    }
+
+    async fn steer_during_edit(expected_revision: Option<u32>) {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (harness, steers) = FakeHarness::with_events(running_script())
             .with_kind(HarnessKind::Codex)
@@ -60721,6 +61247,13 @@ mod tests {
         request.harness = HarnessKind::Codex;
         let created = manager.create_thread(request).await.expect("create");
         wait_for_running_turn(&mut events).await;
+        // A different row moving away must not invalidate this send.
+        let earlier = manager
+            .send_message(&created.thread_id, "earlier".into(), vec![])
+            .await
+            .unwrap()
+            .queued_message_id
+            .unwrap();
         let queued = manager
             .send_message(&created.thread_id, "original".into(), Vec::new())
             .await
@@ -60740,12 +61273,13 @@ mod tests {
             let turn_id = created.turn_id.clone();
             async move {
                 manager
-                    .queue_message(
+                    .queue_message_at(
                         &thread_id,
                         &message_id,
                         QueueAction::SendNow {
                             turn_id: Some(turn_id),
                         },
+                        expected_revision,
                     )
                     .await
             }
@@ -60754,6 +61288,10 @@ mod tests {
             .await
             .expect("the send never reached its read");
 
+        manager
+            .queue_message(&created.thread_id, &earlier, QueueAction::Remove)
+            .await
+            .unwrap();
         manager
             .queue_message(
                 &created.thread_id,
@@ -60772,7 +61310,23 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         pause.resume.notify_one();
-        sending.await.expect("send task").expect("steer");
+        let result = sending.await.expect("send task");
+        if expected_revision.is_some() {
+            assert!(matches!(result, Err(ManagerError::Conflict(_))));
+            assert!(steers.texts().is_empty());
+            assert_eq!(
+                manager
+                    .thread_queue(&created.thread_id, 0)
+                    .await
+                    .unwrap()
+                    .queued[0]
+                    .text,
+                "edited"
+            );
+            manager.shutdown().await;
+            return;
+        }
+        result.expect("steer");
         steers.wait_for(1).await;
         assert_eq!(
             steers.texts(),
@@ -61447,6 +62001,17 @@ mod tests {
             [("go left", true)],
             "a queued steer without a transcript row vanished"
         );
+        assert!(matches!(
+            manager
+                .queue_message_at(
+                    &created.thread_id,
+                    &message_id,
+                    QueueAction::SendNow { turn_id: None },
+                    Some(0)
+                )
+                .await,
+            Err(ManagerError::Conflict(_))
+        ));
 
         manager.shutdown().await;
         drop(manager);
@@ -61594,7 +62159,14 @@ mod tests {
         let mut ids = Vec::new();
         for text in ["alpha", "beta", "gamma"] {
             let accepted = manager
-                .send_message(&created.thread_id, text.into(), Vec::new())
+                .send_client_message(
+                    &created.thread_id,
+                    text.into(),
+                    Vec::new(),
+                    SendMode::Queue,
+                    None,
+                    text,
+                )
                 .await
                 .expect("queue");
             ids.push(accepted.queued_message_id.expect("queued id"));
@@ -61610,6 +62182,25 @@ mod tests {
             )
             .await
             .expect("edit");
+        let rows = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+        assert_eq!(rows.queued[1].client_message_id.as_deref(), Some("beta"));
+        assert_eq!(rows.queued[1].revision, 1);
+        for action in [
+            QueueAction::Remove,
+            QueueAction::Edit {
+                text: "stale".into(),
+                attachments: vec![],
+            },
+            QueueAction::SendNow { turn_id: None },
+            QueueAction::Steer {
+                turn_id: Some(created.turn_id.clone()),
+            },
+        ] {
+            let result = manager
+                .queue_message_at(&created.thread_id, &ids[1], action, Some(0))
+                .await;
+            assert!(matches!(result, Err(ManagerError::Conflict(_))));
+        }
         manager
             .queue_message(
                 &created.thread_id,
@@ -62508,6 +63099,114 @@ mod tests {
         manager.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn a_lost_acknowledgement_cannot_hide_wider_access() {
+        for kind in [
+            HarnessKind::ClaudeCode,
+            HarnessKind::Opencode,
+            HarnessKind::Acp,
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let mut harness = FakeHarness::with_events(running_script()).with_kind(kind);
+            if kind == HarnessKind::Acp {
+                harness = harness.with_instance("demo");
+            }
+            let (harness, settings) = harness.with_session_settings();
+            let (harness, gate) = harness.with_lost_mode_reply();
+            let host = HostId::new("host_test");
+            let manager = Arc::new(open_test_manager(harness, host.clone()).await);
+            let mut events = manager.subscribe();
+            let mut request = new_thread(host, workspace.path(), "first");
+            request.harness = kind;
+            if kind == HarnessKind::Acp {
+                request.agent_id = Some("demo".into());
+            }
+            let created = manager.create_thread(request).await.unwrap();
+            wait_for_running_turn(&mut events).await;
+            let task = tokio::spawn({
+                let manager = manager.clone();
+                let id = created.thread_id.clone();
+                async move {
+                    manager
+                        .set_thread_runtime_mode(&id, RuntimeMode::FullAccess)
+                        .await
+                }
+            });
+            assert!(
+                wait_until(|| settings.get().iter().any(|s| matches!(
+                    s,
+                    rein_harness::SettingChange::Mode(RuntimeMode::FullAccess)
+                )))
+                .await
+            );
+            let before = manager.thread_summary(&created.thread_id).await.unwrap();
+            assert_eq!(before.turn_runtime_mode, Some(RuntimeMode::FullAccess));
+            gate.release();
+            assert!(task.await.unwrap().is_err());
+            let after = manager.thread_summary(&created.thread_id).await.unwrap();
+            assert_eq!(after.turn_runtime_mode, Some(RuntimeMode::FullAccess));
+            assert_eq!(after.runtime_mode, RuntimeMode::ApprovalRequired);
+            let confirmed = manager
+                .set_thread_runtime_mode(&created.thread_id, RuntimeMode::ApprovalRequired)
+                .await
+                .unwrap();
+            assert_eq!(
+                confirmed.turn_runtime_mode,
+                Some(RuntimeMode::ApprovalRequired)
+            );
+            manager.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn narrowing_access_reports_what_the_running_prompt_still_has() {
+        for (kind, deferred) in [
+            (HarnessKind::Codex, false),
+            (HarnessKind::ClaudeCode, false),
+            (HarnessKind::ClaudeCode, true),
+            (HarnessKind::Acp, true),
+            (HarnessKind::Acp, false),
+            (HarnessKind::Antigravity, false),
+            (HarnessKind::Opencode, false),
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let mut harness = FakeHarness::with_events(running_script()).with_kind(kind);
+            if kind == HarnessKind::Acp {
+                harness = harness.with_instance("demo");
+            }
+            if deferred {
+                harness = harness.with_unswitchable_settings();
+            }
+            let host = HostId::new("host_test");
+            let manager = open_test_manager(harness, host.clone()).await;
+            let mut events = manager.subscribe();
+            let mut request = new_thread(host, workspace.path(), "first");
+            request.harness = kind;
+            request.runtime_mode = RuntimeMode::FullAccess;
+            if kind == HarnessKind::Acp {
+                request.agent_id = Some("demo".into());
+            }
+            let created = manager.create_thread(request).await.unwrap();
+            wait_for_running_turn(&mut events).await;
+            let summary = manager
+                .set_thread_runtime_mode(&created.thread_id, RuntimeMode::ApprovalRequired)
+                .await
+                .unwrap();
+            assert_eq!(summary.runtime_mode, RuntimeMode::ApprovalRequired);
+            let running = if deferred || kind == HarnessKind::Codex {
+                RuntimeMode::FullAccess
+            } else {
+                RuntimeMode::ApprovalRequired
+            };
+            assert_eq!(
+                summary.turn_runtime_mode,
+                Some(running),
+                "{kind:?}, deferred={deferred}"
+            );
+            manager.shutdown().await;
+        }
+    }
+
     /// A mode change during a capped turn belongs to the person's next turn.
     ///
     /// The live session is mid-way through an approval-required turn that an
@@ -62552,6 +63251,10 @@ mod tests {
             .await
             .expect("raise the mode");
         assert_eq!(summary.runtime_mode, RuntimeMode::FullAccess);
+        assert_eq!(
+            summary.turn_runtime_mode,
+            Some(RuntimeMode::ApprovalRequired)
+        );
         assert!(
             !settings.get().iter().any(|change| matches!(
                 change,
@@ -62580,6 +63283,14 @@ mod tests {
         assert_eq!(status, TurnStatus::Completed);
         wait_for_idle(&manager, &created.thread_id).await;
 
+        assert_eq!(
+            manager
+                .thread_summary(&created.thread_id)
+                .await
+                .unwrap()
+                .turn_runtime_mode,
+            None
+        );
         // The person's next turn has no ceiling, so it gets a session that
         // really runs at the mode they chose.
         manager
@@ -65570,6 +66281,8 @@ mod tests {
                 message: StoredQueuedMessage {
                     pr_news: Vec::new(),
                     message: QueuedMessage {
+                        client_message_id: None,
+                        revision: 0,
                         message_id: QueuedMessageId::new_uuid_v7(),
                         text: "claimed".into(),
                         attachments: Vec::new(),
@@ -70062,6 +70775,8 @@ mod tests {
         handle.lock().await.meta.queued.push(StoredQueuedMessage {
             pr_news: Vec::new(),
             message: QueuedMessage {
+                client_message_id: None,
+                revision: 0,
                 message_id: QueuedMessageId::new_uuid_v7(),
                 text: "queued".into(),
                 attachments: Vec::new(),

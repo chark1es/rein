@@ -370,7 +370,7 @@ pub fn split_message(message: &str) -> (String, Option<String>) {
     let message = message.trim_end();
     match message.split_once('\n') {
         Some((title, rest)) => {
-            let rest = rest.trim();
+            let rest = rein_protocol::trim_message(rest);
             (
                 title.trim().to_owned(),
                 (!rest.is_empty()).then(|| rest.to_owned()),
@@ -870,6 +870,10 @@ mod tests {
 
     #[test]
     fn commit_messages_split_into_title_and_body() {
+        assert_eq!(
+            split_message("Fix it\n\n    a\n    b\n"),
+            ("Fix it".into(), Some("    a\n    b".into()))
+        );
         assert_eq!(split_message("Fix it"), ("Fix it".into(), None));
         assert_eq!(
             split_message("Fix it\n\nBecause.\nReally.\n"),

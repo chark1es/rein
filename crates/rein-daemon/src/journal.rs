@@ -670,6 +670,9 @@ pub struct RestartRecord {
     /// The person opted this thread out of continuing on its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub opt_out: bool,
+    /// The side question, source and optional turn behind this start id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_question: Option<[u8; 32]>,
 }
 
 /// A turn a restart cut short (ADR-117).
@@ -935,6 +938,17 @@ pub struct StoredQueuedMessage {
     /// every other message, name none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled: Option<ScheduledRun>,
+}
+
+impl StoredQueuedMessage {
+    /// Trying a possibly delivered row again needs a decision made after
+    /// seeing its warning, even when the words have not changed.
+    pub(crate) fn set_delivery_unknown(&mut self, unknown: bool) {
+        if self.message.delivery_unknown != unknown {
+            self.message.delivery_unknown = unknown;
+            self.message.revision = self.message.revision.saturating_add(1);
+        }
+    }
 }
 
 /// One run of a scheduled task that continues a thread (ADR-268).
@@ -2073,6 +2087,16 @@ pub trait Journal: Send + Sync {
             .collect())
     }
 
+    /// Close the previous run at the head actually present at startup.
+    async fn begin_boot(&self, _id: &str) -> Result<(), JournalError> {
+        Ok(())
+    }
+
+    /// The last cursor a previous run can still vouch for in this file.
+    async fn boot_end(&self, _id: &str) -> Result<Option<u64>, JournalError> {
+        Ok(None)
+    }
+
     /// A random id fixed when this journal was created (ADR-094).
     ///
     /// Sequence numbers only mean something within one journal; a client
@@ -3171,6 +3195,38 @@ impl SqliteJournal {
         .bind(format!("jrn_{}", uuid::Uuid::now_v7().simple()))
         .execute(&self.pool)
         .await?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS daemon_boots (
+                boot_id TEXT PRIMARY KEY,
+                through_seq INTEGER
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // A restored copy can be opened by an older daemon first. Its
+        // inserts omit the marker and invalidate the open boot atomically,
+        // before an upgrade can mistake its new head for the old boot's.
+        // The constant 1 takes no payload bytes in SQLite. Existing rows
+        // need neither a backfill nor a scan.
+        self.ensure_columns("daemon_wire_events", &[("boot_tracked", "INTEGER")])
+            .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS daemon_open_boot ON daemon_boots(through_seq) WHERE through_seq IS NULL")
+            .execute(&self.pool).await?;
+        // A database created before this guard existed (or recovered
+        // without triggers) cannot vouch for the open run either.
+        sqlx::query(
+            "DELETE FROM daemon_boots WHERE through_seq IS NULL AND NOT EXISTS
+             (SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='daemon_untracked_writer')",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TRIGGER IF NOT EXISTS daemon_untracked_writer AFTER INSERT ON daemon_wire_events
+             WHEN NEW.boot_tracked IS NOT 1
+             BEGIN DELETE FROM daemon_boots WHERE through_seq IS NULL; END",
+        ).execute(&self.pool).await?;
 
         self.ensure_headers().await?;
 
@@ -4414,7 +4470,7 @@ async fn append_wire_on(
     for event in wire {
         let event_json = stored_event_json(event)?;
         let result = sqlx::query(
-            "INSERT INTO daemon_wire_events (thread_id, event_json, recorded_at) VALUES (?, ?, ?)",
+            "INSERT INTO daemon_wire_events (thread_id, event_json, recorded_at, boot_tracked) VALUES (?, ?, ?, 1)",
         )
         .bind(thread_id.as_str())
         .bind(event_json)
@@ -5708,6 +5764,30 @@ impl Journal for SqliteJournal {
             });
         }
         Ok(events)
+    }
+
+    async fn begin_boot(&self, id: &str) -> Result<(), JournalError> {
+        // A backup contains one open run. Its last provable event is the
+        // head in that copy, even if the original kept appending afterwards.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE daemon_boots SET through_seq = (SELECT COALESCE(MAX(seq),0) FROM daemon_wire_events) WHERE through_seq IS NULL")
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO daemon_boots (boot_id) VALUES (?)")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn boot_end(&self, id: &str) -> Result<Option<u64>, JournalError> {
+        let end: Option<i64> = sqlx::query_scalar(
+            "SELECT through_seq FROM daemon_boots WHERE boot_id = ? AND through_seq IS NOT NULL",
+        )
+        .bind(id)
+        .fetch_optional(&self.reader)
+        .await?;
+        Ok(end.map(|seq| seq as u64))
     }
 
     async fn journal_id(&self) -> Result<Option<String>, JournalError> {
@@ -8386,6 +8466,7 @@ mod tests {
             queued_count: 0,
             queue_revision: 0,
             active_turn_id: None,
+            turn_runtime_mode: None,
             provider_retry: None,
             steer: false,
             turn_controls: None,
@@ -9915,6 +9996,82 @@ mod tests {
         // Back to the old metadata: the row must be rewritten.
         journal.append(&old, &[], &[]).await.unwrap();
         assert_eq!(journal.list_threads().await.unwrap()[0].title, old.title);
+    }
+
+    #[tokio::test]
+    async fn a_restored_boot_only_vouches_for_the_events_in_the_copy() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        journal.begin_boot("before").await.unwrap();
+        journal
+            .append(
+                &meta("thread"),
+                &[],
+                &vec![summary_for("thread", "original"); 100],
+            )
+            .await
+            .unwrap();
+        // This is the backup's head. The original went on to issue 120.
+        journal.begin_boot("restored").await.unwrap();
+        for count in [20, 5] {
+            journal
+                .append(
+                    &meta("thread"),
+                    &[],
+                    &vec![summary_for("thread", "different"); count],
+                )
+                .await
+                .unwrap();
+            assert!(journal.head().await.unwrap() >= 120);
+            assert_eq!(journal.boot_end("before").await.unwrap(), Some(100));
+        }
+        journal.begin_boot("normal").await.unwrap();
+        assert_eq!(journal.boot_end("restored").await.unwrap(), Some(125));
+        assert_eq!(journal.boot_end("before").await.unwrap(), Some(100));
+        assert_eq!(journal.boot_end("unknown").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_older_writer_after_a_restore_cannot_extend_the_previous_boot() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        journal.begin_boot("original").await.unwrap();
+        journal
+            .append(
+                &meta("thread"),
+                &[],
+                &vec![summary_for("thread", "original"); 100],
+            )
+            .await
+            .unwrap();
+        // An older daemon opens this backup first. Its INSERT doesn't
+        // know about boot tracking and reuses the original's numbers.
+        sqlx::query(
+            "INSERT INTO daemon_wire_events(thread_id,event_json,recorded_at)
+                     SELECT thread_id,event_json,recorded_at FROM daemon_wire_events LIMIT 25",
+        )
+        .execute(&journal.pool)
+        .await
+        .unwrap();
+        assert_eq!(journal.head().await.unwrap(), 125);
+        journal.begin_boot("upgrade").await.unwrap();
+        assert_eq!(journal.boot_end("original").await.unwrap(), None);
+        journal.begin_boot("next").await.unwrap();
+        assert_eq!(journal.boot_end("upgrade").await.unwrap(), Some(125));
+    }
+
+    #[tokio::test]
+    async fn a_copy_without_writer_tracking_cannot_certify_the_last_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite");
+        let journal = SqliteJournal::connect(&path).await.unwrap();
+        journal.begin_boot("unverified").await.unwrap();
+        sqlx::query("DROP TRIGGER daemon_untracked_writer")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        drop(journal);
+        let upgraded = SqliteJournal::connect(&path).await.unwrap();
+        upgraded.begin_boot("tracked").await.unwrap();
+        assert_eq!(upgraded.boot_end("unverified").await.unwrap(), None);
     }
 
     #[tokio::test]

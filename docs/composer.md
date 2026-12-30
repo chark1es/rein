@@ -274,6 +274,27 @@ The picker chords open the composer's controls: model `⌘⌥M`, reasoning effor
 
 ## Follow-ups, the queue and the outbox
 
+With `turn_runtime_modes` in the hello, a summary names the running turn's `turn_runtime_mode`.
+The thread's `runtime_mode` can already be the choice for the next turn. With
+`queue_message_revisions`, a queued row includes its sender's `client_message_id` when supplied.
+Send its `revision` as `expected_revision` beside `action` in `QueueMessage`. On `conflict`, keep
+the person's words and show the changed queue before asking again.
+
+The running turn keeps its own permission ceiling, including on **Continue**. While the daemon
+is starting a process it reports the mode it asked for. Once running, a switch can take effect
+before the answer arrives. During that wait, and after an unclear failure, the wider possible
+access is shown. An explicit refusal or deferral leaves the previous mode. Once the turn ends
+the running mode disappears.
+
+| Agent | What the running mode describes |
+|---|---|
+| Claude Code | A confirmed live switch applies now. Approving a plan can take a Plan session to Approval required. A later prompt restores Plan only after Claude confirms it. An agent entering Plan by itself can still leave it, so the wider thread permission stays visible. |
+| Codex | The policy sent with the prompt. A change before the prompt is claimed can affect it. A later change applies to the next prompt. |
+| OpenCode | The parent and its running subagents. A narrower choice waits for their acknowledgement. |
+| ACP, including Antigravity over ACP | A mode the live agent can change follows its acknowledgement. A startup-only choice waits for the next session. |
+| Antigravity stream JSON | The launch mode for this process. |
+| Pi | Full access. Pi refuses other modes. |
+
 Settings → Chat chooses **Queue** (the default) or **Steer** while the agent works.
 Cmd/Ctrl+Enter uses the other action. Add Shift when Enter inserts a new line.
 

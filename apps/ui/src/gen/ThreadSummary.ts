@@ -304,6 +304,10 @@ queue_revision: number,
  */
 active_turn_id?: TurnId, 
 /**
+ * Permission mode of the running turn, capped by its ceiling. An unclear switch reports the wider possibility.
+ */
+turn_runtime_mode?: RuntimeMode, 
+/**
  * The running turn's provider is retrying a failed request (ADR-201).
  * Absent when it is not, and on older daemons.
  */

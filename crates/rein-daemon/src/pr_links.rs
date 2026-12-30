@@ -8556,6 +8556,10 @@ pub(crate) mod tests {
         assert_eq!(page.queued.len(), 2, "{:?}", page.queued);
         assert_eq!(page.queued[0].text, "typed");
         assert!(page.queued[1].text.contains("Checks failed"));
+        assert!(
+            page.queued[1].client_message_id.is_none(),
+            "the receipt stays private"
+        );
         assert!(!sink.is_busy(&thread_id).await, "nothing started");
         let queued = &page.queued[1].message_id;
         service.unwatch(&thread_id, &repo(), 7).await.unwrap();

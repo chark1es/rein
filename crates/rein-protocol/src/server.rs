@@ -30,6 +30,11 @@ fn editable_by_default() -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ServerFrame {
+    /// The number of saved threads still awaiting recovery on this computer.
+    DamagedThreadCountChanged {
+        /// Includes only threads still held for repair.
+        count: u32,
+    },
     /// This computer's Labs switch changed (ADR-176).
     ThreadMovesChanged {
         /// Whether new moves are allowed.
@@ -512,6 +517,30 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         client_message_ids: bool,
+        /// Whether damaged thread exports count omitted events and Subscribe can watch the damaged thread count.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        thread_recovery_counts: bool,
+        /// Whether Subscribe checks since_boot_id against the journal at each restart.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        resume_boot_ids: bool,
+        /// Whether StartSideChat joins retries by start_id.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        side_chat_start_ids: bool,
+        /// Whether Linear and Jira can check the destination of a new issue.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        issue_create_expectations: bool,
+        /// Whether queue actions check the revision of a message and rows carry client ids.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        queue_message_revisions: bool,
+        /// Whether summaries report the permission mode of the running turn.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        turn_runtime_modes: bool,
         /// How another rein can update this machine, and whether this
         /// connection may ask (ADR-095). An older daemon omits it: it cannot
         /// be updated from elsewhere.
@@ -868,6 +897,10 @@ pub enum ResponseBody {
     },
     /// One page of readable events.
     DamagedThreadExport {
+        /// Unreadable events omitted from this page, excluding any deferred to the next page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        omitted_count: Option<u32>,
         /// Readable events in transcript order.
         events: Vec<SeqEvent>,
         /// Resume after this sequence.

@@ -52,4 +52,8 @@ linked_pull_requests: boolean,
  * New issues can be filed. A daemon older than the field cannot file
  * one, which is what its absence reads as.
  */
-create: boolean, };
+create: boolean, 
+/**
+ * Creation can check the account and destination the person saw.
+ */
+expected_destination?: boolean, };

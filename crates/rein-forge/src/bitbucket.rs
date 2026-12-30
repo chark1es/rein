@@ -796,7 +796,8 @@ impl Forge for BitbucketClient {
                     .await?;
                 if !body.trim().is_empty() {
                     return Ok(comment_notice(
-                        self.create_comment(repo, number, body.trim()).await,
+                        self.create_comment(repo, number, rein_protocol::trim_message(body))
+                            .await,
                     ));
                 }
             }

@@ -591,6 +591,11 @@ project's own repository, its Linear team and its Jira project, and the same own
 every other write applies. The button needs the tracker's `create` capability,
 which an older daemon does not send. The draft stays when the tracker refuses it.
 
+When the hello reports `issue_create_expectations` and the tracker reports `expected_destination`,
+a new issue can include `expected` with the selected `account_id` and `team_id` for Linear or
+`jira_project_id` for Jira. A change gives `conflict` before the tracker receives the request.
+Review text keeps the indentation of the first line of a pasted block.
+
 | Tracker | How it is filed |
 |---|---|
 | GitHub | `POST /repos/{owner}/{repo}/issues`. Without push access GitHub files the issue and drops its labels and assignees, so rein names what was left out. |

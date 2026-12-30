@@ -369,6 +369,7 @@ export type * from "./LinearIssueSummary";
 export type * from "./LinearProjectTeam";
 export type * from "./LinearStateType";
 export type * from "./LinearTeam";
+export type * from "./LinearTeamChoice";
 export type * from "./LinkedIssueState";
 export type * from "./LoadAgent";
 export type * from "./LoadEpisodes";

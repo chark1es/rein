@@ -160,7 +160,7 @@ pub use common::{
     ThreadOrderKey, ThreadPullRequestBrief, ThreadSearchHit, ThreadSearchHitKind, ThreadSection,
     ThreadSummary, ThreadTab, ThreadWait, ToolCall, ToolCallStatus, ToolStats, Topic, TurnControls,
     TurnStatus, Usage, WaitTaskKind, WorktreeRequest, context_fill_percent, default_snooze_presets,
-    queue_page,
+    queue_page, trim_message,
 };
 pub use compaction::{
     CHECKPOINT_SCHEMA, Checkpoint, CheckpointError, CheckpointFile, CheckpointFileRole,

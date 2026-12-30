@@ -138,6 +138,8 @@ impl ThreadManager {
                 StoredQueuedMessage {
                     pr_news: Vec::new(),
                     message: QueuedMessage {
+                        client_message_id: None,
+                        revision: 0,
                         message_id: QueuedMessageId::new_uuid_v7(),
                         text,
                         attachments: Vec::new(),
@@ -534,6 +536,8 @@ impl Inner {
             record.meta.queued.push(StoredQueuedMessage {
                 pr_news: Vec::new(),
                 message: QueuedMessage {
+                    client_message_id: None,
+                    revision: 0,
                     message_id: QueuedMessageId::new_uuid_v7(),
                     text: prompt,
                     attachments: Vec::new(),

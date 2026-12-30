@@ -651,6 +651,8 @@ async fn the_person_manages_memories_over_the_protocol() {
     client.enable().await;
     client
         .request(ClientRequest::Subscribe {
+            watch_damaged_threads: None,
+            since_boot_id: None,
             topics: vec![rein_protocol::Topic::Memory],
             since_seq: None,
             accepts_snapshot: false,

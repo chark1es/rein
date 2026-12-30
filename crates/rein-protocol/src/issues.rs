@@ -327,6 +327,10 @@ pub struct ForgeIssueCapabilities {
     /// one, which is what its absence reads as.
     #[serde(default)]
     pub create: bool,
+    /// Creation can check the account and destination the person saw.
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub expected_destination: bool,
 }
 
 /// A connected Linear account. The API key never crosses this contract.
@@ -351,6 +355,15 @@ pub struct LinearTeam {
     pub key: String,
     /// Display name.
     pub name: String,
+}
+
+/// The destination shown when composing a Linear issue.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct LinearTeamChoice {
+    /// Linear connection.
+    pub account_id: String,
+    /// Linear team id.
+    pub team_id: String,
 }
 
 /// A project's chosen Linear team.

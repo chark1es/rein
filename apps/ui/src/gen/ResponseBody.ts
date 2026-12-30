@@ -354,6 +354,30 @@ journal_id?: string,
  */
 client_message_ids?: boolean, 
 /**
+ * Whether damaged thread exports count omitted events and Subscribe can watch the damaged thread count.
+ */
+thread_recovery_counts?: boolean, 
+/**
+ * Whether Subscribe checks since_boot_id against the journal at each restart.
+ */
+resume_boot_ids?: boolean, 
+/**
+ * Whether StartSideChat joins retries by start_id.
+ */
+side_chat_start_ids?: boolean, 
+/**
+ * Whether Linear and Jira can check the destination of a new issue.
+ */
+issue_create_expectations?: boolean, 
+/**
+ * Whether queue actions check the revision of a message and rows carry client ids.
+ */
+queue_message_revisions?: boolean, 
+/**
+ * Whether summaries report the permission mode of the running turn.
+ */
+turn_runtime_modes?: boolean, 
+/**
  * How another rein can update this machine, and whether this
  * connection may ask (ADR-095). An older daemon omits it: it cannot
  * be updated from elsewhere.
@@ -700,6 +724,10 @@ damaged_thread_count?: number, } | { "type": "damaged_threads",
  * Threads awaiting recovery.
  */
 threads: Array<DamagedThread>, } | { "type": "damaged_thread_export", 
+/**
+ * Unreadable events omitted from this page, excluding any deferred to the next page.
+ */
+omitted_count?: number, 
 /**
  * Readable events in transcript order.
  */

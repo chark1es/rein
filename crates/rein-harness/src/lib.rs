@@ -1342,6 +1342,17 @@ pub trait HarnessSession: Send {
         ProviderTurn::default()
     }
 
+    /// Permission mode that approving this specific request can enable
+    /// before the write returns, for example when Claude leaves Plan.
+    fn approval_mode(&self, _id: &str, _decision: ApprovalDecision) -> Option<RuntimeMode> {
+        None
+    }
+
+    /// A mode the adapter confirmed restoring inside its last prompt write.
+    fn take_restored_mode(&mut self) -> Option<RuntimeMode> {
+        None
+    }
+
     /// Answers an approval request raised by the harness.
     ///
     /// `option_id` is the selected [`ApprovalOption`] when the hand is a

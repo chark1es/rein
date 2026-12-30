@@ -710,6 +710,8 @@ async fn a_value_streamed_in_pieces_never_leaves_the_daemon() {
             serde_json::to_string(&ClientFrame {
                 id: 99,
                 body: ClientRequest::Subscribe {
+                    watch_damaged_threads: None,
+                    since_boot_id: None,
                     topics: vec![rein_protocol::Topic::All],
                     since_seq: Some(0),
                     accepts_snapshot: false,
@@ -829,6 +831,8 @@ async fn a_value_in_tool_arguments_never_leaves_the_daemon_whatever_its_key() {
             serde_json::to_string(&ClientFrame {
                 id: 99,
                 body: ClientRequest::Subscribe {
+                    watch_damaged_threads: None,
+                    since_boot_id: None,
                     topics: vec![rein_protocol::Topic::All],
                     since_seq: Some(0),
                     accepts_snapshot: false,

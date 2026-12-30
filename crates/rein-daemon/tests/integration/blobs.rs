@@ -292,6 +292,7 @@ impl Client {
                 | ServerFrame::DevicesEnabled { .. }
                 | ServerFrame::DevicePanel { .. }
                 | ServerFrame::ThreadGroupsChanged { .. }
+                | ServerFrame::DamagedThreadCountChanged { .. }
                 | ServerFrame::ThreadMovesChanged { .. }
                 | ServerFrame::Watermark { .. } => {}
             }

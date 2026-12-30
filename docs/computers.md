@@ -70,6 +70,11 @@ under its name. Two things can be done with each:
 rein also tries again by itself each time it starts. It never deletes such a conversation, and does not offer
 to. Only this computer's own app and devices with full access to it see the line. Guests never do.
 
+With `thread_recovery_counts` in the hello, each page gives its own
+`omitted_count`. A subscription to threads with `watch_damaged_threads: true` receives
+`damaged_thread_count_changed` with the current count, then the new count when any device
+successfully retries a repair. Zero means no threads are still waiting for repair.
+
 Agents the daemon runs get your login shell's `PATH`, language, certificate bundle
 (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, …) and `SSH_AUTH_SOCK`, read once from `$SHELL` when the
 app starts, even when rein was opened from the Dock, Finder or a launcher. The shell's `PATH`

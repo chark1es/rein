@@ -138,6 +138,7 @@ pub(super) async fn handle(
             })
         }
         ClientRequest::JiraCreateIssue {
+            expected,
             project_id,
             issue,
             issue_type,
@@ -145,7 +146,13 @@ pub(super) async fn handle(
             check_project(conn, &project_id).await?;
             let projects = conn.state.projects.list().await;
             let created = jira
-                .create_issue(&projects, &project_id, &issue, issue_type.as_deref())
+                .create_issue(
+                    &projects,
+                    &project_id,
+                    &issue,
+                    issue_type.as_deref(),
+                    expected.as_ref(),
+                )
                 .await
                 .map_err(into_proto)?;
             conn.audit(
