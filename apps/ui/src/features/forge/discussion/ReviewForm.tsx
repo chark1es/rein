@@ -91,6 +91,7 @@ function ReviewForm({
     if (!ready || !verdict) return;
     setBusy(true);
     setError(null);
+    const sent = review;
     try {
       const { problem } = await discussion.write({
         type: "submit_review",
@@ -99,7 +100,8 @@ function ReviewForm({
         comments: review.comments.map(asLineComment),
         expected_head: reviewed,
       });
-      draft.clear();
+      // Also with a `problem`: that is about the verdict, and the words are there.
+      draft.submitted(sent);
       onClose();
       pushToast(
         problem

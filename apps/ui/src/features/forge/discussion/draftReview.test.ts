@@ -7,6 +7,7 @@ import type { ForgeFileDiff } from "@/gen";
 import {
   asLineComment,
   type DraftComment,
+  forgetReviews,
   missingFrom,
   parseReviews,
   placeOf,
@@ -59,8 +60,35 @@ describe("a started review", () => {
     expect(result.current.review.comments).toEqual([]);
 
     rerender({ key: "a#1" });
-    act(() => result.current.clear());
+    act(() => result.current.submitted(result.current.review));
     expect(window.localStorage.getItem(REVIEWS_KEY)).toBe("{}");
+  });
+
+  it("keeps what was written after it was sent", () => {
+    const { result } = renderHook(() => useDraftReview("a#1", "acct_1"));
+    act(() => result.current.add(comment));
+    act(() => result.current.setSummary("First"));
+    const sent = result.current.review;
+    act(() => result.current.add({ ...comment, body: "Later" }));
+    act(() => result.current.edit(sent.comments[0]?.id ?? "", "Changed since"));
+    act(() => result.current.setSummary("Second"));
+    act(() => result.current.submitted(sent));
+    expect(result.current.review.comments.map(({ body }) => body)).toEqual([
+      "Changed since",
+      "Later",
+    ]);
+    expect(result.current.review.summary).toBe("Second");
+    act(() => result.current.submitted(result.current.review));
+    expect(result.current.review.comments).toEqual([]);
+  });
+
+  it("goes with the account that started it", () => {
+    const { result } = renderHook(() => useDraftReview("a#1", "acct_1"));
+    act(() => result.current.add(comment));
+    act(() => forgetReviews("acct_2"));
+    expect(result.current.review.comments).toHaveLength(1);
+    act(() => forgetReviews("acct_1"));
+    expect(result.current.review.comments).toEqual([]);
   });
 
   it("drops what storage holds in another shape", () => {
