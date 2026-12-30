@@ -23651,7 +23651,8 @@ deletes reads it again and decides.
   up (ADR-325). The runs which that one went on from count as well. So an ordinary restart or update sends again what
   was on its way. It is settled before anything goes on after a hello. A journal that is behind, a gap that was
   skipped, a resume that is not answered in time, no cursor (such as after a reload without a saved one) and an older
-  daemon that does not look the cursor up confirm nothing. A reply then stays as May have been delivered, unless the
+  daemon that does not look the cursor up confirm nothing. Nor does a start that an older build saved without a run:
+  it is only looked for. Before the first hello nothing is decided. A reply then stays as May have been delivered, unless the
   thread shows it by then, and a start looks for its thread in the list and else says that nobody knows. An action
   that the daemon remembers in memory only (ADR-210) goes to the very run alone. A daemon that does not name its run
   counts as another one when it is behind the cursor or does not answer the subscribe in time, and one that names no

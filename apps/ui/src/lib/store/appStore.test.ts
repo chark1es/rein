@@ -1160,6 +1160,37 @@ describe("idempotent starts (ADR-062)", () => {
       expect(getState().threads.th_listed).toBeDefined();
     });
 
+    it.each([
+      ["the run that got it", "run_1", 1],
+      ["another run", "run_2", 0],
+    ])(
+      "settles a saved one only once the first hello says that %s is there",
+      async (_, run, copies) => {
+        setConnection("offline");
+        fake.client.history = "";
+        fake.request.mockImplementation(async () => created("th_early", "start-early"));
+        const started = startThread({ ...input, startId: "start-early", sentTo: "run_1" });
+        // However long that takes, nothing is given up.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(creates()).toEqual([]);
+        expect(getState().pendingCreates).toMatchObject([{ startId: "start-early" }]);
+        fake.client.history = run;
+        setConnection("online");
+        expect(await started).toMatchObject({ ok: copies === 1 });
+        expect(creates()).toHaveLength(copies);
+      },
+    );
+
+    it("only looks for one that an older build saved, which names no run", async () => {
+      const saved = { ...input, startId: "start-older-build", sentTo: "" };
+      const { summary } = created("th_older_build", "start-older-build");
+      store.setState({ ...getState(), threads: { th_older_build: summary } });
+      expect(await startThread(saved)).toEqual({ ok: true });
+      store.setState({ ...getState(), threads: {} });
+      expect(await startThread(saved)).toMatchObject({ ok: false });
+      expect(creates()).toEqual([]);
+    });
+
     it("sends one that was saved with its draft only to the run that got it", async () => {
       const saved = { ...input, startId: "start-saved" };
       expect(await startThread({ ...saved, sentTo: "run_0" })).toMatchObject({ ok: false });

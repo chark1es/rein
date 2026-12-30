@@ -10452,7 +10452,8 @@ export type CreateThreadInput = {
   fixedWorkspace?: boolean;
   /**
    * It was sent before, to this run of the daemon (`ReinClient.history`): a start
-   * saved with its draft. Only one that goes on from there is sent it again.
+   * saved with its draft. Only one that goes on from there is sent it again. Empty
+   * where nobody noted the run: it is only looked for.
    */
   sentTo?: string;
   /**
@@ -10913,6 +10914,10 @@ async function runStart(
       waitsForItsComputer();
       if (await untilStartCanResend(key, tempId, false, isItsComputer)) return done();
       continue;
+    }
+    // Nobody has answered yet, so nobody can say which run it is: the first hello does.
+    if (sentTo !== null && app.history === "") {
+      if (await untilStartCanResend(key, tempId, true)) return done();
     }
     if (isForgotten()) return lookForIt(lastError);
     try {
