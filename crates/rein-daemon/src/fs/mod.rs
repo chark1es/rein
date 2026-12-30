@@ -30,6 +30,7 @@ pub mod line_count;
 pub mod paths;
 pub mod search;
 pub mod snapshots;
+pub(crate) mod startup;
 pub mod text;
 pub mod trash;
 pub mod watcher;
@@ -134,43 +135,6 @@ impl PendingBadges {
 /// [`git::STATUS_TIMEOUT`]) and serves the listings that arrived before it began.
 pub const LIST_STATUS_WAIT: Duration = Duration::from_secs(3);
 
-/// One startup budget for the whole set. A blocked mount holds at most one
-/// of eight blocking jobs. A late result has no authority to register a root.
-pub(crate) async fn startup_paths<T: Send + 'static>(
-    paths: impl IntoIterator<Item = String>,
-    wait: Duration,
-    probe: impl Fn(&Path) -> T + Send + Sync + 'static,
-) -> Vec<(String, T)> {
-    use futures::StreamExt as _;
-    let paths: std::collections::BTreeSet<_> = paths.into_iter().collect();
-    let total = paths.len();
-    let probe = Arc::new(probe);
-    let mut results = Vec::with_capacity(total);
-    let mut jobs = futures::stream::iter(paths)
-        .map(move |path| {
-            let probe = probe.clone();
-            tokio::task::spawn_blocking(move || {
-                let info = probe(Path::new(&path));
-                (path, info)
-            })
-        })
-        .buffer_unordered(8);
-    let collect = async {
-        while let Some(result) = jobs.next().await {
-            if let Ok(value) = result {
-                results.push(value);
-            }
-        }
-    };
-    if tokio::time::timeout(wait, collect).await.is_err() {
-        tracing::warn!(
-            remaining = total - results.len(),
-            "workspace checks exceeded the startup budget"
-        );
-    }
-    results
-}
-
 impl FsService {
     /// Opens the service under the daemon data directory.
     pub fn new(data_dir: impl Into<PathBuf>) -> Result<Self, FsError> {
@@ -225,28 +189,6 @@ impl FsService {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !roots.iter().any(|root| root.canonical == canonical) {
             roots.push(Root { canonical });
-        }
-    }
-
-    pub(crate) async fn restore_roots(&self, mut paths: Vec<String>) {
-        if let Ok(configured) = std::env::var("REIN_WORKSPACE_ROOTS") {
-            paths.extend(
-                configured
-                    .split(':')
-                    .map(str::trim)
-                    .filter(|entry| !entry.is_empty())
-                    .map(str::to_owned),
-            );
-        }
-        for (workspace, root) in
-            startup_paths(paths, Duration::from_secs(3), Self::check_root).await
-        {
-            match root {
-                Ok(canonical) => self.register_root(canonical),
-                Err(error) => {
-                    tracing::warn!(workspace,%error,"skipping unauthorised thread workspace")
-                }
-            }
         }
     }
 
@@ -1872,27 +1814,6 @@ fn first_symlink(root: &Path, rel: &str) -> Result<Option<String>, FsError> {
 
 #[cfg(test)]
 mod tests {
-    #[tokio::test]
-    async fn a_slow_mount_does_not_block_healthy_startup_paths() {
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        let wait = std::sync::Mutex::new(wait);
-        let result = super::startup_paths(
-            ["offline".to_owned(), "ready".to_owned()],
-            std::time::Duration::from_millis(200),
-            move |path| {
-                if path == std::path::Path::new("offline") {
-                    let _ = wait
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(std::time::Duration::from_secs(3));
-                }
-            },
-        )
-        .await;
-        let _ = release.send(());
-        assert_eq!(result, vec![("ready".to_owned(), ())]);
-    }
-
     use super::*;
 
     #[tokio::test]
