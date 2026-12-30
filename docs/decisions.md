@@ -15170,7 +15170,10 @@ down was gone, and nothing read them back:
    parser as the live `session.execution.*` it stands for, so steer admission (ADR-183) and limit
    handling are the same. If the turn streamed no text, the reply saved after the turn's start comes
    first. Permissions are routed as `permission.asked`, so a subagent's names it. A subagent no
-   longer running is finished from its own `idle`. Shapes were checked against OpenCode 2.6.4's
+   longer running is finished from its own `idle`. Each session reads independently, so an
+   unreadable subagent history cannot discard the parent’s ending. Cancelling a pending steer
+   during a gap preserves the missing start of the next block until a full copy or the block’s end.
+   Shapes were checked against OpenCode 2.6.4's
    OpenAPI document, and t3code reads the same endpoints from 2.0.
 4. **Never guess an end.** A turn settles only from an `idle` newer than the turn's start: the
    prompt's send time, or the `session.execution.started` time. An idle session with no such end is

@@ -891,8 +891,8 @@ impl OpenCodeParser {
         if delivered.is_some() || self.reply.last().is_some_and(|block| block.ended) {
             events.extend(self.flush_resumed_text());
         }
-        self.may_have_missed_start = false;
         if let Some(inbox) = delivered {
+            self.may_have_missed_start = false;
             // An idle read begun before delivery can only describe the
             // previous execution. Look up this delivery instead.
             self.end_revision = self.end_revision.wrapping_add(1);
