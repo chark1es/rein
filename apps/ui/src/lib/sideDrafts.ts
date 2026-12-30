@@ -191,8 +191,10 @@ export type ApprovalDraft = {
   answers: QuestionAnswer[];
   /** What to change in a plan. */
   feedback: string;
-  /** Skipped or approved here without these words: they are not handed back. */
+  /** Answered here without these words: only `back` is handed back. */
   left?: boolean;
+  /** A question's typed words that its answer left out (Skip, a suggestion). */
+  back?: string;
 };
 
 /** By host, thread and approval. */
@@ -212,6 +214,7 @@ export const approvalDrafts = createSideDrafts<ApprovalDraft>(
           answers: draft.answers,
           feedback: draft.feedback,
           ...(draft.left === true ? { left: true } : {}),
+          ...(typeof draft.back === "string" ? { back: draft.back } : {}),
         }
       : null;
   },

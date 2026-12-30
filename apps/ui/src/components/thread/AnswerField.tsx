@@ -77,7 +77,7 @@ export function AnswerField({
           event.stopPropagation();
           return;
         }
-        if (event.key !== "Enter" || event.shiftKey || isImeKey(event)) return;
+        if (event.key !== "Enter" || event.shiftKey || event.altKey || isImeKey(event)) return;
         if (!mod && (multiline || isSoftwareKeyboardEnter(event))) return;
         event.preventDefault();
         if (!disabled) onSend();

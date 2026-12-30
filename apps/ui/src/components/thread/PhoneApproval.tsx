@@ -66,7 +66,7 @@ export function PhoneApprovalSheet({
     // A second tap or Enter while the sheet slides away answers nothing.
     if (!open) return;
     const sent = respondApproval(thread.thread_id, approval.approvalId, decision, optionId);
-    if (optionId === undefined) draft.leave(sent);
+    draft.leave(sent, optionId);
     setOpen(false);
   };
   const isQuestion = approval.approvalKind === "question";

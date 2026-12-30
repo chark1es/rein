@@ -70,11 +70,13 @@ export type QuestionDraft = {
   feedback: string;
   setFeedback: (text: string) => void;
   /**
-   * The card is answered without what was typed (Skip, Approve plan). An
+   * The card is answered with `optionId`, or without one (Skip, Approve plan).
+   * A question's typed words that the answer leaves out go to the message box
+   * once it is answered (ADR-310); a plan's feedback goes with the plan. An
    * answer that did not go, or may not have, leaves nothing behind: the words
-   * are handed back like any others.
+   * stay on the card.
    */
-  leave: (answer: Promise<boolean>) => void;
+  leave: (answer: Promise<boolean>, optionId?: string) => void;
 };
 
 const NO_ANSWER: QuestionAnswer = { picked: [], text: "" };
@@ -87,6 +89,32 @@ function answerOf(question: ApprovalQuestion, answer: QuestionAnswer): string | 
     return all.length > 0 ? all : null;
   }
   return answer.picked[0] ?? (text || null);
+}
+
+/** The words typed for `questions` that the answer `optionId` does not carry. */
+export function wordsLeftOut(
+  questions: readonly ApprovalQuestion[],
+  structured: boolean,
+  answers: readonly QuestionAnswer[],
+  optionId: string | undefined,
+): string {
+  let sent: Record<string, unknown> = {};
+  if (structured && optionId !== undefined) {
+    try {
+      sent = (JSON.parse(optionId) as Record<string, unknown> | null) ?? {};
+    } catch {
+      // Not an answer this card made: nothing typed is in it.
+    }
+  }
+  return questions
+    .map((question, index) => {
+      const text = (answers[index] ?? NO_ANSWER).text.trim();
+      const answer = structured ? sent[question.id] : optionId;
+      // Typed words are always the last of several answers.
+      return text === (Array.isArray(answer) ? answer.at(-1) : answer) ? "" : text;
+    })
+    .filter(Boolean)
+    .join("\n");
 }
 
 /**
@@ -104,7 +132,7 @@ export function useQuestionDraft(approval: ApprovalItem, threadId: string): Ques
       () => approvalDrafts.read(key),
       () => null,
     ) ?? EMPTY;
-  const save = (next: Omit<ApprovalDraft, "left">) => {
+  const save = (next: Pick<ApprovalDraft, "answers" | "feedback">) => {
     const empty =
       next.feedback === "" &&
       next.answers.every((answer) => answer.text === "" && answer.picked.length === 0);
@@ -172,10 +200,16 @@ export function useQuestionDraft(approval: ApprovalItem, threadId: string): Ques
     feedback: saved.feedback,
     setFeedback: (feedback) =>
       save({ answers: (approvalDrafts.read(key) ?? EMPTY).answers, feedback }),
-    leave: (answer) => {
+    leave: (answer, option) => {
       const current = approvalDrafts.read(key);
       if (!current) return;
-      approvalDrafts.write(key, { ...current, left: true });
+      const back =
+        approval.approvalKind === "question"
+          ? wordsLeftOut(questions, structured, current.answers, option)
+          : "";
+      // Everything typed goes with the answer.
+      if (option !== undefined && !back) return;
+      approvalDrafts.write(key, { ...current, left: true, ...(back ? { back } : {}) });
       void answer.then((taken) => {
         const now = taken ? null : approvalDrafts.read(key);
         if (now?.left) approvalDrafts.write(key, { answers: now.answers, feedback: now.feedback });
@@ -195,7 +229,8 @@ function typedWords(draft: ApprovalDraft): string {
 /**
  * Forgets what was typed for `threadId`'s approvals once they are answered,
  * here or on another device. One that ended with nobody answering it (its turn
- * stopped, ADR-196) hands its words to `onWords` instead, as T3 Code does.
+ * stopped, ADR-196) hands its words to `onWords` instead, as T3 Code does, and
+ * one answered here without them hands over what it left out (ADR-310).
  */
 export function useTypedAnswersBack(
   host: string,
@@ -211,8 +246,8 @@ export function useTypedAnswersBack(
       const state = approvals[approvalId];
       if (state?.status !== "resolved") continue;
       approvalDrafts.write([host, threadId, approvalId], null);
-      const words = typedWords(value);
-      if (state.withdrawn && !value.left && words) latest.current(words);
+      const words = value.left ? value.back : state.withdrawn ? typedWords(value) : "";
+      if (words) latest.current(words);
     }
   }, [approvals, host, threadId]);
 }

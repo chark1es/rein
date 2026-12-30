@@ -218,12 +218,32 @@ describe("an answer not sent yet (ADR-260)", () => {
     }
   });
 
-  it("is not handed back after Skip", () => {
+  it("goes to the message box once a Skip is answered", () => {
     seed(question);
     render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
     fireEvent.change(field(), { target: { value: "dark green" } });
     fireEvent.click(screen.getByRole("button", { name: "Skip" }));
-    expect(approvalDrafts.read([thread.host, thread.thread_id, "d1"])?.left).toBe(true);
+    expect(approvalDrafts.read([thread.host, thread.thread_id, "d1"])).toMatchObject({
+      left: true,
+      back: "dark green",
+    });
+  });
+
+  it("keeps only the words its answer left out", () => {
+    seed(question);
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    const second = screen.getByRole("textbox", { name: "Answer to: And the border?" });
+    fireEvent.change(field(), { target: { value: "dark green" } });
+    fireEvent.change(second, { target: { value: "none" } });
+    fireEvent.click(screen.getAllByRole("button", { name: /^Blue/ })[0] as HTMLElement);
+    fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+    expect(respondApproval).toHaveBeenLastCalledWith(
+      thread.thread_id,
+      "d1",
+      "approve",
+      JSON.stringify({ "Which color do you prefer?": "Blue", second: "none" }),
+    );
+    expect(approvalDrafts.read([thread.host, thread.thread_id, "d1"])?.back).toBe("dark green");
   });
 
   it("is handed back after a Skip that did not go, also with the card gone", async () => {
@@ -323,6 +343,16 @@ describe.each(["card", "phone sheet"])("typed words for a one-tap question, on t
     write("dark green");
     fireEvent.click(screen.getByRole("button", { name: /^Blue/ }));
     answered("Blue");
+    // They were not sent: the message box gets them once this is answered.
+    expect(approvalDrafts.read([thread.host, thread.thread_id, "w1"])?.back).toBe("dark green");
+  });
+
+  it("hands back nothing that was sent", () => {
+    show();
+    write("dark green");
+    fireEvent.click(send() as HTMLElement);
+    answered("dark green");
+    expect(approvalDrafts.read([thread.host, thread.thread_id, "w1"])?.left).toBeUndefined();
   });
 
   it("sends on a hardware Enter; Shift+Enter adds a line", () => {

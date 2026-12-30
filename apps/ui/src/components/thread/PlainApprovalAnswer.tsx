@@ -37,7 +37,7 @@ export function PlainApprovalAnswer({
   const draft = useQuestionDraft(approval, thread.thread_id);
   const answer = (decision: "approve" | "deny", optionId?: string) => {
     const sent = respondApproval(thread.thread_id, approval.approvalId, decision, optionId);
-    if (optionId === undefined) draft.leave(sent);
+    draft.leave(sent, optionId);
     onDone();
   };
   const isQuestion = approval.approvalKind === "question";
