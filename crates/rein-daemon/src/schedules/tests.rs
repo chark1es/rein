@@ -1959,6 +1959,9 @@ async fn an_unreadable_target_keeps_its_wakeup_slot() {
     second.service.run_due_settled().await;
     assert!(second.service.run_now(&wake.task_id).await.is_err());
     assert!(second.service.next_due().await.is_none());
+    let held = second.service.list().await.remove(0).last_run.unwrap();
+    assert!(held.detail.unwrap().contains("repair"));
+    assert!(second.service.runs(&wake.task_id).await.unwrap().is_empty());
     let tasks = second.service.inner.tasks.lock().await;
     let saved = &tasks[&wake.task_id];
     assert_eq!(saved.next_run_at, wake.next_run_at);
@@ -5040,6 +5043,55 @@ async fn a_queued_manual_dispatch_is_recorded_but_never_enqueued_twice_on_reopen
 }
 
 #[tokio::test]
+async fn an_unwound_launch_is_reconciled_in_place_on_either_side_of_acceptance() {
+    for accepted in [false, true] {
+        let f = fixture(
+            FakeHarness::new(),
+            Arc::new(ManualClock::at("2026-10-24T12:00:00Z".parse().unwrap())),
+        )
+        .await;
+        let task = f
+            .service
+            .create(draft(
+                &f.workspace_path,
+                once_at_half_past_two(),
+                ScheduleDestination::NewThread,
+            ))
+            .await
+            .unwrap();
+        f.clock.advance(chrono::Duration::minutes(12 * 60 + 31));
+        let (admitted, reservation) = f
+            .service
+            .admit(&task.task_id, Trigger::Scheduled, task.next_run_at)
+            .await
+            .unwrap();
+        if accepted {
+            f.service
+                .start_thread(&admitted, admitted.prompt.clone(), &reservation.launch)
+                .await
+                .unwrap();
+        }
+        let failure = tokio::spawn(async move {
+            let _reservation = reservation;
+            panic!("interrupted launch");
+        })
+        .await
+        .unwrap_err();
+        assert!(failure.is_panic());
+        assert!(!f.service.starting_run());
+        assert!(f.service.next_due().await.is_none());
+        f.clock.advance(backoff_for(1));
+        f.service.run_due_settled().await;
+        f.service.run_due_settled().await;
+        let history = f.service.runs(&task.task_id).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].outcome, ScheduleRunOutcome::Started);
+        assert_eq!(history[0].scheduled_for, task.next_run_at);
+        assert_eq!(f.manager.list_threads(&Default::default()).await.len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn an_accepted_launch_with_a_damaged_receipt_cannot_be_repeated() {
     let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
     let task = f
@@ -5055,6 +5107,12 @@ async fn an_accepted_launch_with_a_damaged_receipt_cannot_be_repeated() {
     f.service.fail_next_commit();
     f.service.run_due_settled().await;
     let pool = f.journal.sql_pool().unwrap();
+    let receipt: String =
+        sqlx::query_scalar("SELECT launch_receipt FROM daemon_schedules WHERE task_id=?")
+            .bind(task.task_id.as_str())
+            .fetch_one(pool)
+            .await
+            .unwrap();
     assert_eq!(
         sqlx::query(
             "UPDATE daemon_schedules SET launch_receipt=NULL WHERE launch_state='accepted'"
@@ -5070,6 +5128,22 @@ async fn an_accepted_launch_with_a_damaged_receipt_cannot_be_repeated() {
     assert!(restarted.run_now(&task.task_id).await.is_err());
     restarted.run_due_settled().await;
     assert_eq!(f.manager.list_threads(&Default::default()).await.len(), 1);
+    let shown = restarted.list().await.remove(0).last_run.unwrap();
+    assert!(shown.detail.unwrap().contains("receipt"));
+    assert!(restarted.runs(&task.task_id).await.unwrap().is_empty());
+    sqlx::query("UPDATE daemon_schedules SET launch_receipt=? WHERE task_id=?")
+        .bind(receipt)
+        .bind(task.task_id.as_str())
+        .execute(pool)
+        .await
+        .unwrap();
+    f.clock.advance(backoff_for(1));
+    restarted.run_due_settled().await;
+    let history = restarted.runs(&task.task_id).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].outcome, ScheduleRunOutcome::Started);
+    assert_eq!(f.manager.list_threads(&Default::default()).await.len(), 1);
+    assert!(restarted.next_due().await.is_some());
 }
 
 #[tokio::test]

@@ -168,14 +168,16 @@ pub(super) async fn recover(
     };
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let mut rows = HashMap::new();
-    for row in sqlx::query(
+    let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
         "SELECT task_id, launch, launch_state, launch_json, launch_receipt, previous_thread_id,
-        next_run_at, tuning_json
-        FROM daemon_schedules",
-    )
-    .fetch_all(&mut *tx)
-    .await?
-    {
+        next_run_at, tuning_json FROM daemon_schedules",
+    );
+    if let [task] = tasks {
+        query
+            .push(" WHERE task_id=")
+            .push_bind(task.task_id.as_str().to_owned());
+    }
+    for row in query.build().fetch_all(&mut *tx).await? {
         rows.insert(row.try_get::<String, _>("task_id")?, row);
     }
     for task in tasks {
