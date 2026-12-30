@@ -762,12 +762,7 @@ impl DaemonBuilder {
             FsService::new(&self.config.data_dir)
                 .map_err(|error| anyhow::anyhow!("open filesystem service: {error}"))?,
         );
-        fs.allow_configured_roots();
-        for workspace in manager.workspace_paths().await {
-            if let Err(error) = fs.allow_root(&workspace) {
-                tracing::warn!(workspace, %error, "skipping unauthorised thread workspace");
-            }
-        }
+        fs.restore_roots(manager.workspace_paths().await).await;
         manager.set_snapshot_store(fs.snapshots());
         // Turn snapshots past the retention are removed a few minutes after
         // start and once a day (ADR-123).

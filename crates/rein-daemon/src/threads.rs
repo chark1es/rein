@@ -32925,31 +32925,18 @@ pub(crate) fn expand_home(path: &str) -> String {
     }
 }
 
-/// How many workspaces startup probes at once.
-const RESTORE_PROBES: usize = 8;
-
-/// Each distinct workspace's branch and whether it is a linked worktree, for
-/// restoring threads: one probe per workspace however many threads share it,
-/// on blocking threads, [`RESTORE_PROBES`] at a time. The git files answer
-/// most; git (bounded by its deadline) answers the rest.
+/// A missing or late answer cannot confer linked-worktree privileges.
 async fn probe_workspaces(
     workspaces: impl Iterator<Item = String>,
 ) -> HashMap<String, (Option<String>, bool)> {
-    use futures::StreamExt as _;
-    let unique: std::collections::BTreeSet<String> = workspaces.collect();
-    futures::stream::iter(unique)
-        .map(|workspace| async move {
-            let probed = workspace.clone();
-            let facts = tokio::task::spawn_blocking(move || {
-                crate::fs::git::branch_and_linked(std::path::Path::new(&probed))
-            })
-            .await
-            .unwrap_or_default();
-            (workspace, facts)
-        })
-        .buffer_unordered(RESTORE_PROBES)
-        .collect()
-        .await
+    crate::fs::startup_paths(
+        workspaces,
+        Duration::from_secs(3),
+        crate::fs::git::branch_and_linked,
+    )
+    .await
+    .into_iter()
+    .collect()
 }
 
 #[cfg(test)]
