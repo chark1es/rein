@@ -2822,6 +2822,91 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
     });
   });
 
+  it("ends a read the computer came back from an older backup under, and reads from the start (ADR-297)", async () => {
+    store.focusMachine(LAPTOP);
+    store.openThread("t_2");
+    await settle();
+    const laptop = clientNamed("laptop");
+    const reads = () => laptop.requests.filter((body) => body.type === "get_thread");
+    const journal = { journalId: "j_laptop", daemonBootId: "boot_l1" };
+    for (const listener of laptop.handlers.event) {
+      listener({
+        seq: 50,
+        event: { type: "turn_started", thread_id: "t_2", turn_id: "u_lost" },
+      } as unknown as EventEnvelope);
+    }
+    await settle();
+    expect(store.getState().logs.t_2?.nextSeq).toBeGreaterThan(20);
+
+    // The catch-up after a drop is under way when the restored daemon answers.
+    const request = laptop.request as (body: unknown) => unknown;
+    let late: (value: unknown) => void = () => undefined;
+    laptop.request = ((body: { type: string }) => {
+      if (body.type !== "get_thread") return request(body);
+      laptop.request = request;
+      laptop.requests.push(body as never);
+      return new Promise((resolve) => {
+        late = resolve;
+      });
+    }) as never;
+    void store.loadThread("t_2", store.getState().logs.t_2?.nextSeq);
+    expect(store.getState().logs.t_2?.loading).toBe(true);
+    laptop.requests.length = 0;
+
+    fake.heads.laptop = 20;
+    connect(
+      "laptop",
+      { ...journal, reconnected: true, snapshotRequired: true, daemonBootId: "boot_l2" },
+      "host_laptop",
+      "m_laptop",
+    );
+    await settle();
+    expect(reads()).toEqual([expect.objectContaining({ thread_id: "t_2", since_seq: 0 })]);
+    const whole = store.getState().logs.t_2;
+    expect(whole).toMatchObject({ loading: false, loaded: true, turns: [], nextSeq: 0 });
+
+    // What the ended read still answers changes nothing.
+    late({
+      type: "thread",
+      summary: thread("t_2", "host_laptop", "Late"),
+      events: [],
+      next_seq: 51,
+      more: false,
+    });
+    await settle();
+    expect(store.getState().logs.t_2).toBe(whole);
+  });
+
+  it("puts the list of a computer opened while it was read on its rows", async () => {
+    const laptop = clientNamed("laptop");
+    const request = laptop.request as (body: unknown) => unknown;
+    let answer: (value: unknown) => void = () => undefined;
+    laptop.request = ((body: { type: string }) => {
+      if (body.type !== "list_threads") return request(body);
+      laptop.request = request;
+      return new Promise((resolve) => {
+        answer = resolve;
+      });
+    }) as never;
+    connect(
+      "laptop",
+      { reconnected: true, journalId: "j_laptop", daemonBootId: "boot_l9" },
+      "host_laptop",
+      "m_laptop",
+    );
+    await settle();
+    // Between its hello and its list, the person opens it.
+    expect(store.focusMachine(LAPTOP)).toBe(true);
+    answer({
+      type: "threads",
+      threads: [thread("t_new", "host_laptop", "Made meanwhile")],
+      head_seq: 900,
+    });
+    await settle();
+    expect(Object.keys(store.getState().threads)).toEqual(["t_new"]);
+    expect(store.getState()).toMatchObject({ loadingThreads: false, savedData: null });
+  });
+
   it("reads a background computer restored from an older backup again whole (ADR-297)", async () => {
     store.openThread(scopedThreadId(LAPTOP, "t_2"));
     await settle();

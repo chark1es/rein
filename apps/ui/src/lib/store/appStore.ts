@@ -3378,16 +3378,28 @@ function refreshQueues(key: MachineKey | null): void {
  * older backup answers, whose journal ends below this device's cursor. Neither
  * a cursor nor what is above it means anything then, so each stops taking
  * events and is read again whole. The rows' sequences go too ({@link
- * mergeThreadList} would keep a row the restored daemon never had).
+ * mergeThreadList} would keep a row the restored daemon never had). A read of
+ * `app` still under way is over: its answer is not used ({@link loadThread}).
  */
-function outdatedLogs(logs: Record<ThreadId, ThreadLog>): Record<ThreadId, ThreadLog> {
+function outdatedLogs(
+  app: ReinClient,
+  logs: Record<ThreadId, ThreadLog>,
+): Record<ThreadId, ThreadLog> {
+  readsOutdated.set(app, (readsOutdated.get(app) ?? 0) + 1);
   return Object.fromEntries(
-    Object.entries(logs).map(([threadId, log]) => [
-      threadId,
-      log.loaded && !log.loading ? { ...log, cached: true, truncated: true } : log,
-    ]),
+    Object.entries(logs).map(([threadId, log]) => {
+      const { held: _held, heldOverflow: _overflow, ...rest } = log;
+      const settled = log.loading ? { ...rest, loading: false } : log;
+      return [
+        threadId,
+        log.loaded ? { ...settled, cached: true, truncated: true } : { ...settled, nextSeq: 0 },
+      ];
+    }),
   );
 }
+
+/** How often each connection's daemon came back without the events between. */
+const readsOutdated = new WeakMap<ReinClient, number>();
 
 /** What a hello says about the daemon, as connection fields. */
 function readyFields(
@@ -3604,7 +3616,7 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
     // the daemon skipped: it catches up when it is in front again. Marked
     // before the replay is folded, so its cursor stays where it was.
     logs: info.snapshotRequired
-      ? outdatedLogs(slice.logs)
+      ? outdatedLogs(app, slice.logs)
       : Object.fromEntries(
           Object.entries(slice.logs).map(([threadId, log]) => [
             threadId,
@@ -3662,7 +3674,8 @@ export function retryThreadList(key: MachineKey | null): void {
 /** Reads a background computer's thread list into its copy. */
 async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
   const forBoot = background.get(key)?.ready?.daemonBootId ?? null;
-  const epoch = savedThreadsEpoch(saveScopeOf(key));
+  const scope = saveScopeOf(key);
+  const epoch = savedThreadsEpoch(scope);
   patchBackground(app, (slice) =>
     slice.threadsError ? { threadsError: null, loadingThreads: true } : null,
   );
@@ -3675,10 +3688,19 @@ async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
         filter: defaultListThreadsFilter(),
       }));
     if (response.type !== "threads") return;
-    applyBackgroundList(app, response, forBoot, epoch);
+    // Opened meanwhile: the list is still the one this computer waits for.
+    if (app === client) applyFrontList(response, scope.hostKey, forBoot);
+    else applyBackgroundList(app, response, forBoot, epoch);
   } catch (error) {
-    patchBackground(app, () => ({ loadingThreads: false, threadsError: toProtoError(error) }));
+    listFailed(app, error);
   }
+}
+
+/** Says on whichever copy the computer has now that its list could not be read. */
+function listFailed(app: ReinClient, error: unknown): void {
+  const failed = { loadingThreads: false, threadsError: toProtoError(error) };
+  if (app === client) setState({ ...getState(), ...failed });
+  else patchBackground(app, () => failed);
 }
 
 /**
@@ -4846,7 +4868,7 @@ function adoptLiveHost(info: ReadyInfo): void {
   liveBootId = info.daemonBootId;
   if (info.snapshotRequired) {
     const state = getState();
-    setState({ ...state, logs: outdatedLogs(state.logs), threadSeqs: {} });
+    setState({ ...state, logs: outdatedLogs(getClient(), state.logs), threadSeqs: {} });
   }
   // A daemon reached by address had no trusted identity at boot; now that
   // its hello named its journal, its saved list can stand in until its own
@@ -5178,7 +5200,6 @@ async function keepThreadList(): Promise<void> {
 export async function loadThreads(): Promise<void> {
   // The identity this list is asked of; it counts as that host's own list only
   // if the same connection and host are still current when it arrives.
-  const forClient = client;
   const forHost = liveHostKey;
   const forBoot = liveBootId;
   const state = getState();
@@ -5201,56 +5222,55 @@ export async function loadThreads(): Promise<void> {
       applyBackgroundList(target, response, forBoot);
       return;
     }
-    // Events that arrived before the list are folded first: one at or below
-    // its head would otherwise land after it and put an older row back.
-    flushEvents();
-    const current = getState();
-    // Rows from events after the daemon read the list stay, and unchanged
-    // rows keep their objects (ADR-204).
-    const threads = mergeThreadList(
-      current.threads,
-      current.threadSeqs,
-      response.threads,
-      response.head_seq,
-      current.pendingCreates.map((pending) => pending.tempId),
-    );
-    setState({
-      ...current,
-      threads,
-      loadingThreads: false,
-      threadsError: null,
-      lastSyncAt: Date.now(),
-      // The daemon's own list replaces the saved one.
-      savedData: null,
-    });
-    if (forClient === client && forHost === liveHostKey) {
-      listedHostKey = forHost;
-      // Read from the daemon run now live; otherwise the next resume reads
-      // the list again.
-      listedBootId = forBoot === liveBootId ? forBoot : null;
-      viewHostKey = forHost;
-    }
-    // Every thread that still has queued messages reads them now: waiting for
-    // an unrelated event would leave the rows as they were, or none, for as
-    // long as a rate-limit pause lasts.
-    refreshQueues(getState().focus);
+    applyFrontList(response, forHost, forBoot);
   } catch (error) {
-    if (target !== client) {
-      if (target) {
-        patchBackground(target, () => ({
-          loadingThreads: false,
-          threadsError: toProtoError(error),
-        }));
-      }
-      return;
-    }
-    const current = getState();
-    setState({
-      ...current,
-      loadingThreads: false,
-      threadsError: toProtoError(error),
-    });
+    if (target) listFailed(target, error);
+    else setState({ ...getState(), loadingThreads: false, threadsError: toProtoError(error) });
   }
+}
+
+/**
+ * Puts a list the computer in front answered on screen. `forHost` and
+ * `forBoot` are the host and the daemon run it was asked of.
+ */
+function applyFrontList(
+  response: Extract<ResponseOf<"list_threads">, { type: "threads" }>,
+  forHost: string | null,
+  forBoot: string | null,
+): void {
+  // Events that arrived before the list are folded first: one at or below
+  // its head would otherwise land after it and put an older row back.
+  flushEvents();
+  const current = getState();
+  // Rows from events after the daemon read the list stay, and unchanged
+  // rows keep their objects (ADR-204).
+  const threads = mergeThreadList(
+    current.threads,
+    current.threadSeqs,
+    response.threads,
+    response.head_seq,
+    current.pendingCreates.map((pending) => pending.tempId),
+  );
+  setState({
+    ...current,
+    threads,
+    loadingThreads: false,
+    threadsError: null,
+    lastSyncAt: Date.now(),
+    // The daemon's own list replaces the saved one.
+    savedData: null,
+  });
+  if (forHost === liveHostKey) {
+    listedHostKey = forHost;
+    // Read from the daemon run now live; otherwise the next resume reads
+    // the list again.
+    listedBootId = forBoot === liveBootId ? forBoot : null;
+    viewHostKey = forHost;
+  }
+  // Every thread that still has queued messages reads them now: waiting for
+  // an unrelated event would leave the rows as they were, or none, for as
+  // long as a rate-limit pause lasts.
+  refreshQueues(getState().focus);
 }
 
 /** A log without its load bookkeeping and the marks of a copy that is not live. */
@@ -5295,6 +5315,7 @@ export async function loadThread(
   // only in the view it started for (ADR-094).
   const app = getClient();
   const generation = viewGeneration;
+  const outdated = readsOutdated.get(app);
   // A load that builds the log from nothing replaces its older side too: an
   // older page read for the log it replaces is not used (ADR-229).
   if (options.fresh === true || sinceSeq === 0) bumpTailEpoch(threadId);
@@ -5304,12 +5325,14 @@ export async function loadThread(
     threadErrors: omitKey(state.threadErrors, threadId),
   });
   /**
-   * Whether the answer still belongs here. A dropped view takes nothing; a
-   * replaced client (same identity) leaves the log to catch up again from
+   * Whether the answer still belongs here. A dropped view takes nothing, and
+   * neither does a log the daemon came back without events for: this read was
+   * ended there, and another may run by now ({@link outdatedLogs}). A replaced
+   * client (same identity) leaves the log to catch up again from
    * its own cursor rather than take an answer from a retired socket.
    */
   const stillCurrent = (): boolean => {
-    if (generation !== viewGeneration) return false;
+    if (generation !== viewGeneration || readsOutdated.get(app) !== outdated) return false;
     if (app === client) return true;
     const current = getState();
     const log = current.logs[threadId];
