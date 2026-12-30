@@ -56,7 +56,7 @@ export const GUARDS: { readonly [K in ClientRequest["type"]]?: readonly Guard[] 
   set_hidden_usage_models: [guard("seen_rows", (hello) => hello.usage_model_merges === true)],
   generate_git_commit_message: [pinned("expect")],
   generate_pull_request_text: [pinned("expect")],
-  git_commit: [pinned("expect")],
+  git_commit: [pinned("expect"), pinned("whole")],
   git_push: [pinned("expect")],
   git_pull: [pinned("expect")],
   git_create_branch: [pinned("expect")],

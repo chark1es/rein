@@ -24,12 +24,14 @@ fn git_commit_without_optional_fields_keeps_its_defaults() {
             message,
             include_unstaged,
             paths,
+            whole,
             expect,
         } => {
             assert_eq!(thread_id.as_str(), "th_1");
             assert_eq!(message, "Fix it");
             assert!(!include_unstaged);
             assert_eq!(paths, None);
+            assert_eq!(whole, None);
             assert_eq!(expect, None, "an older client pins nothing");
         }
         other => panic!("unexpected request: {other:?}"),

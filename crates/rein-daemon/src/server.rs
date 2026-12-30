@@ -9769,6 +9769,7 @@ mod tests {
             message: "done".into(),
             include_unstaged: false,
             paths: None,
+            whole: None,
             expect: None,
         };
         let push = ClientRequest::GitPush {

@@ -64,6 +64,7 @@ export type ChainDeps = {
     expect: GitTarget,
     /** The files to commit; absent commits them all. */
     paths?: string[],
+    whole?: string[],
   ): Promise<GitCommitResult>;
   push(threadId: string, setUpstream: boolean, expect: GitTarget): Promise<GitPushResult>;
   /** `baseRemote` is the remote whose copy of `base` is compared (a fork's main project). */
@@ -114,6 +115,8 @@ export type ChainInput = {
   includeUnstaged?: boolean;
   /** The files the person chose for `message`; absent commits them all. */
   paths?: string[];
+  /** Chosen files the panel said would be taken whole. */
+  whole?: string[];
 };
 
 /** Steps that finished before the chain ended. */
@@ -295,7 +298,14 @@ export async function runGitChain(
     onPhase("committing");
     try {
       done.commit = input.paths
-        ? await deps.commit(input.threadId, message, includeUnstaged, target, input.paths)
+        ? await deps.commit(
+            input.threadId,
+            message,
+            includeUnstaged,
+            target,
+            input.paths,
+            input.whole,
+          )
         : await deps.commit(input.threadId, message, includeUnstaged, target);
     } catch (cause) {
       return failed("commit", cause, target);

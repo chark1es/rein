@@ -426,6 +426,51 @@ fn a_path_limited_commit_leaves_other_staged_paths_alone() {
 }
 
 #[test]
+fn a_staged_selection_refuses_unseen_edits_before_adding_anything() {
+    let repo = Repo::new();
+    repo.write("a.txt", "staged a\n");
+    repo.write("b.txt", "staged b\n");
+    repo.git(&["add", "a.txt", "b.txt"]);
+    let head = repo.head();
+    let index = repo.git(&["write-tree"]);
+    repo.write("a.txt", "newer a\n");
+    repo.write("b.txt", "newer b\n");
+
+    let paths = ["a.txt".to_owned(), "b.txt".to_owned()];
+    // The panel chose only a, or named both and warned only about b.
+    for (chosen, whole) in [(&paths[..1], &paths[..0]), (&paths[..], &paths[1..])] {
+        let error = commit_pinned(
+            repo.path(),
+            "Only what I saw",
+            false,
+            Some(chosen),
+            Some(whole),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(error, GitActionError::Conflict(_)), "{error}");
+        assert!(error.to_string().contains("a.txt"), "{error}");
+        assert_eq!(repo.head(), head);
+        assert_eq!(repo.git(&["write-tree"]), index);
+    }
+
+    // Once warned, the person can take a whole, keeping b staged as it was.
+    commit_pinned(
+        repo.path(),
+        "All of a",
+        false,
+        Some(&paths[..1]),
+        Some(&paths[..1]),
+        None,
+        None,
+    )
+    .expect("confirmed whole file");
+    assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "newer a");
+    assert_eq!(repo.git(&["show", ":b.txt"]), "staged b");
+}
+
+#[test]
 fn a_path_limited_commit_ignores_a_change_staged_elsewhere() {
     let repo = Repo::new();
     repo.write("b.txt", "b staged\n");
@@ -3699,6 +3744,7 @@ exec git "$@"
                 true,
                 None,
                 None,
+                None,
                 Some(scratch.path()),
             )
         })
@@ -4631,6 +4677,7 @@ fn staged_only_rejection_offers_the_empty_blob_a_hook_replaced_with_intent_to_ad
         false,
         None,
         None,
+        None,
         Some(backups.path()),
     )
     .unwrap_err();
@@ -4662,6 +4709,7 @@ fn a_rejected_commit_that_resets_head_keeps_the_original_partial_staging() {
             include_unstaged,
             None,
             None,
+            None,
             Some(backups.path()),
         )
         .unwrap_err();
@@ -4689,6 +4737,7 @@ fn recovery_for_an_unborn_branch_compares_with_the_empty_tree() {
         repo.path(),
         "First",
         false,
+        None,
         None,
         None,
         Some(backups.path()),
@@ -4738,6 +4787,7 @@ fn a_filtered_rejected_commit_keeps_the_original_partial_staging_for_inspection(
         repo.path(),
         "Rejected",
         true,
+        None,
         None,
         None,
         Some(backups.path()),
@@ -5991,7 +6041,7 @@ fn a_pin_refuses_a_moved_tip_or_branch_before_a_commit_push_or_pr() {
     repo.git(&["commit", "--allow-empty", "-m", "other"]);
     repo.write("a.txt", "change");
     assert!(matches!(
-        commit_pinned(repo.path(), "wrong", true, None, Some(&pin), None),
+        commit_pinned(repo.path(), "wrong", true, None, None, Some(&pin), None),
         Err(GitActionError::Conflict(_))
     ));
     assert!(repo.git(&["diff", "--cached", "--name-only"]).is_empty());

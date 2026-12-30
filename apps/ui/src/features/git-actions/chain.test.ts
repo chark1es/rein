@@ -480,13 +480,16 @@ describe("runGitChain", () => {
       action: "commit",
       status: STATUS,
       message: "x",
-      paths: ["a.ts"],
+      includeUnstaged: false,
+      paths: ["a.ts", "b.ts"],
+      whole: ["a.ts"],
     });
     expect(commit).toHaveBeenCalledWith(
       "th_1",
       "x",
-      true,
+      false,
       { branch: "feature/widget", push_remote: null, push_url: null },
+      ["a.ts", "b.ts"],
       ["a.ts"],
     );
   });

@@ -111,6 +111,7 @@ describe("GitActionsDialog", () => {
     renderActions();
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("detached HEAD");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Generate" }).disabled).toBe(true);
   });
 
   it("Generate fills the message only and never commits", async () => {
@@ -193,7 +194,7 @@ describe("GitActionsDialog", () => {
       target: { value: "  Add the widget  " },
     });
     fireEvent.click(primary);
-    expect(run).toHaveBeenCalledWith("Add the widget", true, null);
+    expect(run).toHaveBeenCalledWith("Add the widget", true, null, []);
     expect(request.mock.calls.some(([body]) => body.type === "git_commit")).toBe(false);
   });
 
@@ -853,7 +854,15 @@ describe("what the panel sends is what it shows", () => {
       expect(box("Staged", "private.env").checked).toBe(false);
       fireEvent.click(button("Commit"));
       await waitFor(() => expect(sent("git_commit")).toHaveLength(1));
-      expect(sent("git_commit")[0].paths).toEqual(["src/widget.ts"]);
+      expect(sent("git_commit")[0]).toMatchObject({ paths: ["src/widget.ts"], whole: [] });
+    });
+
+    it("protects every staged path when the excluded file is now only unstaged", async () => {
+      await without({ staged: list("src/widget.ts"), unstaged: list("private.env") });
+      await waitFor(() => expect(box("Unstaged", "private.env").disabled).toBe(true));
+      fireEvent.click(button("Commit & push"));
+      await waitFor(() => expect(sent("git_commit")).toHaveLength(1));
+      expect(sent("git_commit")[0]).toMatchObject({ paths: ["src/widget.ts"], whole: [] });
     });
 
     it("holds the commit and Generate where it cannot, and goes back to the staged files", async () => {

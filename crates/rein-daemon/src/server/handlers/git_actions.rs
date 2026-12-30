@@ -232,6 +232,7 @@ async fn run(
             message,
             include_unstaged,
             paths,
+            whole,
             expect,
         } => {
             let result = git_actions::commit(
@@ -240,6 +241,7 @@ async fn run(
                 message,
                 include_unstaged,
                 paths,
+                whole,
                 expect,
                 Some(naming(state)),
                 state.worktrees.staging_backups(),
