@@ -739,6 +739,30 @@ impl OpenCodeParser {
         true
     }
 
+    /// Pin the current revision of a live end across the history reads.
+    /// A previous ambiguous end may already have changed it since reconnect.
+    pub(super) fn mark_gap_end(
+        &mut self,
+        session: &str,
+        gap: &TurnProbe,
+        value: &Value,
+    ) -> Option<TurnProbe> {
+        if !matches!(
+            value["type"].as_str(),
+            Some(
+                "session.execution.succeeded"
+                    | "session.execution.failed"
+                    | "session.execution.interrupted"
+            )
+        ) || self.stale(value)
+            || self.needs_status(value)
+            || !self.mark_ending(session, gap)
+        {
+            return None;
+        }
+        self.turn_probe()
+    }
+
     /// The open turn, if any.
     pub(super) fn turn_probe(&self) -> Option<TurnProbe> {
         self.turn_open.then_some(TurnProbe {
