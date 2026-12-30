@@ -32,8 +32,15 @@ const fake = vi.hoisted(() => {
   };
   // The rein-connect machine in use, as `features/remote/active` reads it.
   const active: { current: { machineId: string } | null } = { current: null };
-  return { response, request, ready, client, active };
+  /** How much the person has typed, as `lib/personInput` counts it in a browser. */
+  const typed = { count: 0 };
+  return { response, request, ready, client, active, typed };
 });
+
+vi.mock("@/lib/personInput", () => ({
+  pressCount: () => fake.typed.count,
+  typedCount: () => fake.typed.count,
+}));
 
 vi.mock("@/lib/client/config", () => ({
   createClientFromEnv: () => fake.client,
@@ -717,7 +724,7 @@ describe("forkThread", () => {
     navigate({ kind: "thread", threadId: "thread_source" });
     const release = holdFork();
     const forking = forkThread("thread_source", "turn_1");
-    window.dispatchEvent(new Event("input"));
+    fake.typed.count += 1;
     release();
     expect(await forking).toBe(true);
     expect(getState().ui.route).toEqual({ kind: "thread", threadId: "thread_source" });
