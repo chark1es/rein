@@ -37,6 +37,7 @@ import type { IssueScope } from "./IssueScope";
 import type { JiraCommentVisibility } from "./JiraCommentVisibility";
 import type { JiraProjectChoice } from "./JiraProjectChoice";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
+import type { LinearTeamChoice } from "./LinearTeamChoice";
 import type { LocalServersRequest } from "./LocalServersRequest";
 import type { LocalSpeechRequest } from "./LocalSpeechRequest";
 import type { MachineAppearance } from "./MachineAppearance";
@@ -2192,6 +2193,10 @@ repo: ForgeRepoRef,
  */
 issue: NewIssue, } | { "type": "linear_create_issue", 
 /**
+ * Refuse creation if this destination has changed.
+ */
+expected?: LinearTeamChoice, 
+/**
  * rein project id.
  */
 project_id: string, 
@@ -2339,6 +2344,10 @@ issue_id: string,
  * Continuation for the next comment page.
  */
 comments_after: string | null, } | { "type": "jira_create_issue", 
+/**
+ * Refuse creation if this destination has changed.
+ */
+expected?: JiraProjectChoice, 
 /**
  * rein project id.
  */

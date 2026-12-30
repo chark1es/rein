@@ -354,6 +354,10 @@ journal_id?: string,
  */
 client_message_ids?: boolean, 
 /**
+ * Whether Linear and Jira can check the destination of a new issue.
+ */
+issue_create_expectations?: boolean, 
+/**
  * Whether queue actions check the revision of a message and rows carry client ids.
  */
 queue_message_revisions?: boolean, 

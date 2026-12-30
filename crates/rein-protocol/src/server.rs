@@ -512,6 +512,10 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         client_message_ids: bool,
+        /// Whether Linear and Jira can check the destination of a new issue.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        issue_create_expectations: bool,
         /// Whether queue actions check the revision of a message and rows carry client ids.
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]

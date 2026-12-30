@@ -886,7 +886,11 @@ pub(super) async fn handle(
                 })
                 .map_err(ForgeServiceError::into_proto)
         }
-        ClientRequest::LinearCreateIssue { project_id, issue } => {
+        ClientRequest::LinearCreateIssue {
+            project_id,
+            issue,
+            expected,
+        } => {
             if !project_is_known(&conn.state, &project_id).await {
                 return Err(ProtoError::new(
                     rein_protocol::ProtoErrorCode::NotFound,
@@ -894,7 +898,11 @@ pub(super) async fn handle(
                     "Refresh the project list and choose another project",
                 ));
             }
-            let result = conn.state.linear.create_issue(&project_id, &issue).await;
+            let result = conn
+                .state
+                .linear
+                .create_issue(&project_id, &issue, expected.as_ref())
+                .await;
             if let Ok(created) = &result {
                 conn.audit(
                     "linear.issue_created",

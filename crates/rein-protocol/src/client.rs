@@ -2340,6 +2340,10 @@ pub enum ClientRequest {
     /// File a new issue in the Linear team a project chose. Answered with
     /// [`crate::ResponseBody::LinearIssue`].
     LinearCreateIssue {
+        /// Refuse creation if this destination has changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected: Option<crate::issues::LinearTeamChoice>,
         /// rein project id.
         project_id: String,
         /// The issue.
@@ -2489,6 +2493,10 @@ pub enum ClientRequest {
     /// File a new issue in a project's Jira project. Answered with
     /// [`crate::ResponseBody::JiraIssue`].
     JiraCreateIssue {
+        /// Refuse creation if this destination has changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected: Option<crate::jira::JiraProjectChoice>,
         /// rein project id.
         project_id: String,
         /// The issue.
@@ -4606,6 +4614,7 @@ mod tests {
             ),
             (
                 ClientRequest::LinearCreateIssue {
+                    expected: None,
                     project_id: "proj_1".into(),
                     issue: crate::issues::NewIssue::default(),
                 },

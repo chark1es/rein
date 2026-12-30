@@ -197,7 +197,16 @@ impl Desk<'_> {
     ) -> Result<JiraIssue, ToolError> {
         let filed = self
             .jira()?
-            .create_issue(&self.projects, &bound.binding.project_id, issue, issue_type)
+            .create_issue(
+                &self.projects,
+                &bound.binding.project_id,
+                issue,
+                issue_type,
+                Some(&rein_protocol::jira::JiraProjectChoice {
+                    account_id: bound.binding.account_id.clone(),
+                    jira_project_id: bound.binding.project.id.clone(),
+                }),
+            )
             .await
             .map_err(tracker_error)?;
         tracing::info!(

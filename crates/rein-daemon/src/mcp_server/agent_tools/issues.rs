@@ -1378,7 +1378,14 @@ impl Desk<'_> {
                 self.check_team(&team.account_id, &team.team_id)?;
                 let issue = self
                     .linear
-                    .create_issue(&team.project_id, &wanted)
+                    .create_issue(
+                        &team.project_id,
+                        &wanted,
+                        Some(&rein_protocol::issues::LinearTeamChoice {
+                            account_id: team.account_id.clone(),
+                            team_id: team.team_id.clone(),
+                        }),
+                    )
                     .await
                     .map_err(tracker_error)?;
                 tracing::info!(
