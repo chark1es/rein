@@ -3316,6 +3316,14 @@ generous wait, not a bound on how long a start can take. Correctness comes
 from the start id, so a start that outlives the wait is asked again safely. Against a
 daemon below `thread_lifecycle` 5 the client sends no id and never resends.
 
+A start id only means something to the daemon it was sent to. At a plain address
+another computer can answer later, so a start keeps whose it is from the moment
+Start is pressed (ADR-323), and that is asked right before every copy is written,
+the client's own resend after a dropped connection included. If another computer
+answers, nothing is sent, a notice says so, and the start waits for the first one.
+A daemon that names no journal cannot be recognised after a reconnect, so a start
+there waits until its thread arrives by itself.
+
 ## ADR-063: The daemon reports installed shells; the terminal picks one
 
 **Status:** Accepted
@@ -7990,6 +7998,8 @@ or after at least 10 s there, is a strike: the phone falls back to the previous 
 staged bundle is now also applied on its own at a safe return to the app (`otaSafeApply.ts`: away
 at least 5 min, no upload, no typed text in focus, no sign-in browser, picker, link or
 notification tap with the return); that apply passes `automatic`, which respects the cooldown.
+A touch, a key, a link or hiding the app cancels it until the moment it is applied, also while
+the shell is still asked what is staged, and all conditions are checked once more after that.
 
 **Problem.** An interface fix for the phone waited for App Store and Play review, even though the
 interface is the same web bundle the desktop and hosted web app run. The phone app is Tauri v2,
@@ -23328,8 +23338,11 @@ connection or the press it came from, never from what is selected now. Every lat
 its own transaction.** What was read before a wait only says what to look for: the transaction that writes or
 deletes reads it again and decides.
 
-- **A connection says which computer it is.** Its threads are saved under the computer it dials and the journal its
-  hello named. The record of the computer in use, which all tabs share, only says where a new tab starts.
+- **A connection says which computer it is.** Its threads, images and unsaved edits are saved under the journal its
+  hello named and the owner of that computer (ADR-323). Two computers restored from one disk name the same journal.
+  They share nothing, and removing one leaves the other's. What a released version saved, by the journal alone, goes
+  to its computer at the first start if no other one was reached under that journal. If two were, it can hold threads
+  of both. It is shown for neither and deleted, as both computers still have their threads. The record of the computer in use, which all tabs share, only says where a new tab starts.
 - **The account's list of computers counts for the account that was asked.** The question notes the generation of
   each database, and pruning compares it inside its own transaction.
 - **A switched-off computer is disconnected, and its threads and unsent work stay.** Only Remove on this device
@@ -23372,7 +23385,7 @@ means listed under **n unsent** there. "A month" is 30 days unchanged.
 | Kind | Whose | Hidden by | Deleted by |
 | --- | --- | --- | --- |
 | Saved threads and lists (`rein-thread-cache`) | pinned identity and journal | a refusal | sign-out, Remove, replacing the pairing, leaving the account, 7 days of refusal, a month unused, the size limit |
-| Chat images (`rein-image-cache`) | journal | as their threads | with their threads, the size limit |
+| Chat images (`rein-image-cache`) | pinned identity and journal | as their threads | with their threads, the size limit |
 | Unsaved edits, review comments (`rein-kept-work`) | pinned identity and journal | a refusal, leaving; the words are offered | save, close or send; sign-out, Remove, replacing the pairing, a month. What came from the computer goes with its threads |
 | Computers reached and files kept out, in that database | pinned identity; a print of the file's key | never shown | sign-out, a month; a computer with Remove |
 | Claims of replies, and that one is over, in that database | the reply's id | never shown | a month, and not before the reply |
@@ -23528,12 +23541,14 @@ gives itself. That is made from the host's name. Two computers named alike had o
   chips, stash and start. Once every copy is written, a record names the old entries that are over with
   (`rein.kept.over.*`), and only then they go. If the app dies before the record, the box has nothing but copies, and
   the next opening does it again. After it, the next start removes what is left. Without room for all, all stays.
-- **A box only takes over what is certainly its own.** A thread says so by its id. For the next thread in a folder,
+- **A box only takes over what is certainly its own.** A thread says so by its id, for words written since the last
+  sign-out here. For the next thread in a folder,
   only one computer that this device knows may have the name: connected, on the account, or known from before. Until
   the account has listed its computers, nobody can say, and the box opens empty. The next time it opens, it looks again.
   If two connected computers have a thread, as a restored copy has the same ids, its old words are not certain either.
 - **After a sign-out, old words from before it can be another person's.** They are neither offered nor taken over for a
-  computer of an account, also not for one of the same name in the next account. A pairing, and a computer that this
+  computer of an account, also not for one of the same name in the next account, nor for a thread that a restored
+  computer there has too. The notice of a computer that refuses this device leaves them out as well. A pairing, and a computer that this
   one added or is, belong to the device, whoever is signed in. Words written after the sign-out are as before, and the
   computers of the account that left do not count for them.
 - **A file only leaves for the computer its draft is for.** That is asked right where it is sent, as another computer
