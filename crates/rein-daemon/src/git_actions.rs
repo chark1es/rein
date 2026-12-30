@@ -18,6 +18,7 @@
 //!   has no side effects and cannot block or slow the open;
 //! - a push is never forced.
 
+use crate::process_tree::Cancel;
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
@@ -107,17 +108,15 @@ impl CommitBudget {
         ))
     }
 }
-/// Deadline for a push, including slow remotes.
-const PUSH_TIMEOUT: Duration = Duration::from_secs(180);
-/// The whole budget for opening a pull request: the remote lookup, the push
-/// and the forge request. The dialog waits 240 s for the answer, so a request
-/// that follows this budget always reports before the client gives up.
-pub const OPEN_PR_BUDGET: Duration = Duration::from_secs(220);
-/// The pre-pull-request lookup may take at most this much of that budget.
+/// A remote can have a local pre-push hook as long as a commit's.
+const PUSH_TIMEOUT: Duration = crate::process_tree::LONG_WRITE_CEILING;
 const PR_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
-/// Time reserved for the forge request inside the budget, so a slow push
-/// cannot leave the forge call with nothing.
-const PR_FORGE_RESERVE: Duration = Duration::from_secs(30);
+/// Opening a PR retains its own bounded forge wait even after a long hook.
+pub(crate) const PR_FORGE_RESERVE: Duration = Duration::from_secs(220);
+/// Lookup, one real push, and the forge request (ADR-311).
+pub const OPEN_PR_BUDGET: Duration = PR_LOOKUP_TIMEOUT
+    .saturating_add(PUSH_TIMEOUT)
+    .saturating_add(PR_FORGE_RESERVE);
 /// Deadline for the reads that build model input.
 const INPUT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest commit message the daemon accepts.
@@ -151,6 +150,7 @@ const EMPTY_FILE: &str = "NUL";
 #[derive(Clone, Copy, Debug)]
 pub struct Deadline {
     at: Instant,
+    legacy: bool,
 }
 
 impl Deadline {
@@ -158,6 +158,21 @@ impl Deadline {
     pub fn after(budget: Duration) -> Self {
         Self {
             at: Instant::now() + budget,
+            legacy: false,
+        }
+    }
+
+    /// Older dialogs wait 200 seconds for a push, 240 for a PR.
+    pub(crate) fn for_client(long_push: bool, pr: bool) -> Self {
+        let budget = match (long_push, pr) {
+            (false, false) => Duration::from_secs(180),
+            (false, true) => Duration::from_secs(220),
+            (true, false) => PUSH_TIMEOUT,
+            (true, true) => OPEN_PR_BUDGET,
+        };
+        Self {
+            legacy: !long_push,
+            ..Self::after(budget)
         }
     }
 
@@ -175,6 +190,10 @@ impl Deadline {
 /// What a pre-pull-request push may use: the budget left after the lookup cap
 /// and the forge reserve, and never what would eat the forge's own time.
 fn pr_push_budget(deadline: &Deadline) -> Duration {
+    if deadline.legacy {
+        return Duration::from_secs(160)
+            .min(deadline.remaining().saturating_sub(Duration::from_secs(30)));
+    }
     let cap = OPEN_PR_BUDGET
         .saturating_sub(PR_LOOKUP_TIMEOUT)
         .saturating_sub(PR_FORGE_RESERVE);
@@ -338,7 +357,10 @@ pub async fn workspace(
         .await
         .map_err(|error| GitActionError::Local(error.to_string()))?;
     let path = PathBuf::from(meta.workspace_path);
-    if !path.is_dir() {
+    if !tokio::fs::metadata(&path)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
         return Err(GitActionError::Local(format!(
             "the thread workspace {} is not a directory on this host",
             path.display()
@@ -353,7 +375,7 @@ pub async fn status(
     thread_id: &ThreadId,
 ) -> Result<GitThreadStatus, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
-    blocking(move || status_blocking(&workspace)).await
+    reads::read(true, move || passive_status(&workspace)).await
 }
 
 /// What naming a status's push target needs: the forge host table, and
@@ -406,7 +428,7 @@ async fn status_for(
         .await
         .map(|summary| summary.title)
         .unwrap_or_default();
-    blocking(move || {
+    reads::read(true, move || {
         status.suggested_branch = suggest_branch(&workspace, &status, &prefix, &title);
         Ok(status)
     })
@@ -540,18 +562,21 @@ pub async fn create_branch(
     let branch = name.clone();
     blocking(move || {
         let _writer = Writer::claim(&dir)?;
-        if let Some(expect) = &expect {
-            check_target(&dir, expect, "changed")?;
-        }
-        create_branch_blocking(&dir, &branch)
+        create_branch_blocking(&dir, &branch, expect.as_ref())
     })
     .await?;
     status_for(manager, thread_id, workspace, naming)
         .await
         .map_err(|error| {
             error.with_note(&format!(
-                "The branch {name} was created and is checked out; its status could not be read."
+                "The branch {name} was created; check the current checkout before continuing."
             ))
+        })
+        .and_then(|status| {
+            if status.branch.as_deref() != Some(name.as_str()) {
+                return Err(target_changed());
+            }
+            Ok(status)
         })
 }
 
@@ -586,9 +611,9 @@ async fn status_coalesced(
             let workspace = workspace.clone();
             let naming = naming.clone();
             async move {
-                blocking(move || {
+                reads::read(true, move || {
                     with_read_memo(|| {
-                        let mut status = status_blocking(&workspace)?;
+                        let mut status = passive_status(&workspace)?;
                         name_repo(&workspace, &mut status, Some(&naming));
                         Ok(status)
                     })
@@ -603,6 +628,7 @@ async fn status_coalesced(
 ///
 /// With `expect`, nothing is staged or committed unless the workspace still
 /// matches it (see [`check_target`]).
+#[allow(clippy::too_many_arguments)]
 pub async fn commit(
     manager: &Arc<ThreadManager>,
     thread_id: &ThreadId,
@@ -611,6 +637,7 @@ pub async fn commit(
     paths: Option<Vec<String>>,
     expect: Option<GitTarget>,
     naming: Option<RepoNaming>,
+    backups: PathBuf,
 ) -> Result<GitCommitResult, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
     blocking(move || {
@@ -620,6 +647,7 @@ pub async fn commit(
             include_unstaged,
             paths.as_deref(),
             expect.as_ref(),
+            Some(&backups),
         )?;
         name_repo(&workspace, &mut result.status, naming.as_ref());
         Ok(result)
@@ -644,10 +672,12 @@ pub async fn push(
     set_upstream: bool,
     expect: Option<GitTarget>,
     naming: Option<RepoNaming>,
+    long_push: bool,
 ) -> Result<GitPushResult, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
-    blocking(move || {
-        let mut result = push_pinned(&workspace, set_upstream, expect.as_ref())?;
+    let deadline = Deadline::for_client(long_push, false);
+    publishing(move |cancel| {
+        let mut result = push_until(&workspace, set_upstream, expect.as_ref(), cancel, deadline)?;
         name_repo(&workspace, &mut result.status, naming.as_ref());
         Ok(result)
     })
@@ -668,6 +698,17 @@ pub(crate) fn check_target(
     done: &str,
 ) -> Result<(), GitActionError> {
     let target = commit_target(workspace, &CommitBudget::start())?;
+    check_captured(workspace, &target, expect, done)
+}
+
+// Check the exact snapshot used for the write. Reading HEAD again here
+// would let a switch away and back validate a different snapshot.
+fn check_captured(
+    workspace: &Path,
+    target: &CommitTarget,
+    expect: &GitTarget,
+    done: &str,
+) -> Result<(), GitActionError> {
     let current = target.branch.as_deref().and_then(git::branch_of_ref);
     if let Some(head) = &expect.head_commit
         && (target.head.as_deref().unwrap_or_default() != head
@@ -716,7 +757,10 @@ pub async fn commit_input(
     paths: Option<Vec<String>>,
 ) -> Result<CommitInput, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
-    blocking(move || commit_input_blocking(&workspace, include_unstaged, paths.as_deref())).await
+    reads::read(false, move || {
+        commit_input_blocking(&workspace, include_unstaged, paths.as_deref())
+    })
+    .await
 }
 
 /// A plain commit message naming what the commit would record, for when no
@@ -728,7 +772,7 @@ pub async fn fallback_commit_message(
     paths: Option<Vec<String>>,
 ) -> Result<Option<String>, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
-    blocking(move || {
+    reads::read(false, move || {
         let changes = commit_changes_blocking(&workspace, include_unstaged, paths.as_deref())?;
         Ok(fallback::commit_message(&changes))
     })
@@ -765,9 +809,10 @@ fn commit_changes_blocking(
         args.extend([
             worktree_diff_command(read_index.as_ref(), "diff-index"),
             base.as_str(),
+            "--ignore-submodules=dirty",
         ]);
     } else {
-        args.extend(["diff", "--cached"]);
+        args.extend(["diff", "--cached", "--ignore-submodules=none"]);
     }
     // Plumbing prints `--raw` records, so a stat-only change can be dropped
     // the way porcelain drops it ([`git::content_changes`]).
@@ -777,9 +822,7 @@ fn commit_changes_blocking(
         "--name-status"
     };
     args.extend([format, "-z", "--no-renames", "--relative"]);
-    if let Some(index) = &read_index {
-        args.extend(index.worktree_args());
-    }
+    args.push("--submodule=short");
     // `diff` has no pathspec file: a selection too long for one command line
     // is read in batches, merged back into git's own order with each file
     // once (a folder in one batch and a file under it in another both match
@@ -855,8 +898,10 @@ pub async fn pull_request_input(
     base_remote: Option<String>,
 ) -> Result<PullRequestInput, GitActionError> {
     let workspace = workspace(manager, thread_id).await?;
-    blocking(move || pull_request_input_with(&workspace, base.as_deref(), base_remote.as_deref()))
-        .await
+    reads::read(false, move || {
+        pull_request_input_with(&workspace, base.as_deref(), base_remote.as_deref())
+    })
+    .await
 }
 
 /// Pushes a branch before a pull request when the remote needs it.
@@ -885,7 +930,10 @@ pub async fn push_for_pull_request_until(
     let workspace = workspace.to_path_buf();
     let remote = remote.to_owned();
     let branch = branch.to_owned();
-    blocking(move || push_for_pull_request_blocking(&workspace, &remote, &branch, deadline)).await
+    publishing(move |cancel| {
+        push_for_pull_request_blocking(&workspace, &remote, &branch, deadline, cancel)
+    })
+    .await
 }
 
 /// The commit `HEAD` names in `workspace`, or `None` when git cannot say.
@@ -894,7 +942,7 @@ pub async fn push_for_pull_request_until(
 /// an existing PR reuses it only when that PR's head is this commit.
 pub async fn head_commit(workspace: &Path) -> Option<String> {
     let workspace = workspace.to_path_buf();
-    blocking(move || {
+    reads::read(false, move || {
         git_text(
             &workspace,
             &["rev-parse", "--verify", "HEAD"],
@@ -904,6 +952,37 @@ pub async fn head_commit(workspace: &Path) -> Option<String> {
     .await
     .ok()
     .filter(|sha| !sha.is_empty())
+}
+
+/// Dropping the caller or revoking its permission also stops a running
+/// hook. The worker keeps the checkout writer until the process actually exits.
+async fn publishing<T: Send + 'static>(
+    work: impl FnOnce(&Cancel) -> Result<T, GitActionError> + Send + 'static,
+) -> Result<T, GitActionError> {
+    struct Running(Cancel);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let running = Running(Cancel::new());
+    let cancel = running.0.clone();
+    let job = blocking(move || work(&cancel));
+    tokio::pin!(job);
+    if crate::server::current_permission().is_none() {
+        return job.await;
+    }
+    loop {
+        tokio::select! {
+            result = &mut job => return result,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                if crate::server::check_effect().is_err() {
+                    running.0.cancel();
+                    return job.await;
+                }
+            }
+        }
+    }
 }
 
 /// Runs one blocking git action on the blocking pool.
@@ -1102,7 +1181,7 @@ fn git_write_input(
     recheck: impl FnMut() -> Result<(), GitActionError>,
     budget: &CommitBudget,
 ) -> Result<String, GitActionError> {
-    let output = git_write_output(workspace, args, input, retry_on, recheck, budget)?;
+    let output = git_write_output(workspace, args, input, retry_on, recheck, budget, None)?;
     git::into_text(output).map_err(GitActionError::Git)
 }
 
@@ -1115,6 +1194,7 @@ fn git_write_output(
     retry_on: impl Fn(&git::RawOutput) -> Option<git::HeldLock>,
     mut recheck: impl FnMut() -> Result<(), GitActionError>,
     budget: &CommitBudget,
+    reflog: Option<&str>,
 ) -> Result<git::RawOutput, GitActionError> {
     let mut retry = git::LockRetry::new(budget.left()?);
     let output = loop {
@@ -1122,6 +1202,11 @@ fn git_write_output(
         // budget, and a write is never started past it.
         let limit = budget.left()?.min(retry.remaining());
         let mut command = git::command_in(workspace);
+        if let Some(action) = reflog {
+            command
+                .env("GIT_REFLOG_ACTION", action)
+                .args(["-c", "core.logAllRefUpdates=true"]);
+        }
         command.args(args);
         crate::server::check_effect().map_err(|e| GitActionError::Conflict(e.message))?;
         let output = git::run_long_write_with_input(
@@ -1250,12 +1335,7 @@ fn ensure_commit_target(
     budget: &CommitBudget,
     action: &str,
 ) -> Result<(), GitActionError> {
-    if let Some(operation) = operation_in_progress(workspace, budget.read()?) {
-        return Err(GitActionError::Conflict(format!(
-            "a {} started while rein waited; finish or abort it, then {action} again",
-            operation.label()
-        )));
-    }
+    operation_guard(workspace, action, budget)?;
     if commit_target(workspace, budget)? != *target {
         return Err(target_changed());
     }
@@ -1327,6 +1407,24 @@ pub(crate) fn default_branch(workspace: &Path) -> Option<String> {
 
 /// The status of one workspace, blocking.
 pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitActionError> {
+    read_status(workspace, false)
+}
+
+fn passive_status(workspace: &Path) -> Result<GitThreadStatus, GitActionError> {
+    let lock = match reads::wait_for_index(workspace) {
+        Ok(()) => None,
+        Err(GitActionError::Locked { path, .. }) => Some(path),
+        Err(other) => return Err(other),
+    };
+    let mut status = read_status(workspace, true)?;
+    if lock.is_some() {
+        status.index_lock = lock;
+        status.can_pull = false;
+    }
+    Ok(status)
+}
+
+fn read_status(workspace: &Path, passive: bool) -> Result<GitThreadStatus, GitActionError> {
     if !workspace.is_dir() {
         return Err(GitActionError::Local(format!(
             "workspace {} is not a directory",
@@ -1358,7 +1456,14 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
                 git::GIT_PROGRAM.with(|p| *p.borrow_mut() = program);
                 let staged = git_bytes(
                     workspace,
-                    &["diff", "--cached", "--relative", "--name-status", "-z"],
+                    &[
+                        "diff",
+                        "--cached",
+                        "--ignore-submodules=none",
+                        "--relative",
+                        "--name-status",
+                        "-z",
+                    ],
                     STATUS_TIMEOUT,
                 )?;
                 let staged_renames = name_status_renames(&staged);
@@ -1366,14 +1471,18 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
                 // Plumbing through a refreshed private index: porcelain `git diff` saves
                 // its stat refresh under `index.lock` even with optional locks off, and
                 // an agent's `git add` or `commit` then fails on that lock (ADR-207).
-                // Plumbing ignores the `diff.renames` and `diff.ignoreSubmodules` that
-                // porcelain applies by itself, so they are passed along.
-                let read_index = git::refreshed_index(workspace, STATUS_TIMEOUT);
+                // Show changed submodule pointers even under ignore=all.
+                // Files inside a nested checkout are not part of this commit.
+                let read_index = if passive {
+                    git::private_index(workspace, STATUS_TIMEOUT)
+                } else {
+                    git::refreshed_index(workspace, STATUS_TIMEOUT)
+                };
                 let unstaged = match &read_index {
                     Some(index) => {
                         let mut args = vec!["diff-files", "--relative", "--raw", "-z"];
                         args.extend(index.rename_args());
-                        args.extend(index.worktree_args());
+                        args.push("--ignore-submodules=dirty");
                         let raw = git::run_bytes_with_index(
                             workspace,
                             index.path(),
@@ -1388,7 +1497,15 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
                     }
                     None => name_status_paths(git_bytes(
                         workspace,
-                        &["diff", "--relative", "--name-status", "-z"],
+                        &[
+                            "-c",
+                            "diff.autoRefreshIndex=false",
+                            "diff",
+                            "--ignore-submodules=dirty",
+                            "--relative",
+                            "--name-status",
+                            "-z",
+                        ],
                         STATUS_TIMEOUT,
                     )?),
                 };
@@ -1439,6 +1556,7 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
             .join()
             .map_err(|_| GitActionError::Local("worktree read stopped".into()))??;
         Ok::<_, GitActionError>(GitThreadStatus {
+            index_lock: None,
             head_commit: Some(start.head.clone().unwrap_or_default()),
             branch,
             upstream,
@@ -1774,6 +1892,16 @@ impl RemotePin {
         Ok(Self { fetch, push })
     }
 
+    fn confirm(&self, expect: Option<&GitTarget>) -> Result<(), GitActionError> {
+        if expect
+            .and_then(|target| target.push_url.as_ref())
+            .is_some_and(|url| *url != display_remote(&self.push))
+        {
+            return Err(target_changed());
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_push(&self, workspace: &Path, remote: &str) -> Result<(), GitActionError> {
         refuse_mirror(workspace, remote)?;
         self.verify(workspace, remote)
@@ -1921,7 +2049,7 @@ pub(crate) fn commit_blocking(
     include_unstaged: bool,
     paths: Option<&[String]>,
 ) -> Result<GitCommitResult, GitActionError> {
-    commit_pinned(workspace, message, include_unstaged, paths, None)
+    commit_pinned(workspace, message, include_unstaged, paths, None, None)
 }
 
 fn commit_pinned(
@@ -1930,13 +2058,14 @@ fn commit_pinned(
     include_unstaged: bool,
     paths: Option<&[String]>,
     expect: Option<&GitTarget>,
+    backups: Option<&Path>,
 ) -> Result<GitCommitResult, GitActionError> {
     let message = validate_message(message)?;
     let _writer = Writer::claim(workspace)?;
     let budget = CommitBudget::start();
     let target = commit_target(workspace, &budget)?;
     if let Some(expect) = expect {
-        check_target(workspace, expect, "committed")?;
+        check_captured(workspace, &target, expect, "committed")?;
     }
     let status = status_blocking(workspace)?;
     // A rebase leaves a detached HEAD too; naming the operation is the useful
@@ -1972,7 +2101,13 @@ fn commit_pinned(
     let stages = include_unstaged || paths.is_some();
     if stages {
         refuse_conflict_markers(workspace, paths.as_deref(), &budget)?;
-        backup = git::IndexBackup::take(workspace, budget.read()?);
+        backup = Some(
+            git::IndexBackup::take(workspace, budget.read()?).ok_or_else(|| {
+                GitActionError::Local(
+                    "Could not preserve the original index. Nothing was staged.".into(),
+                )
+            })?,
+        );
     }
     let plan = CommitPlan {
         workspace,
@@ -1985,26 +2120,50 @@ fn commit_pinned(
         expect,
         budget: &budget,
     };
-    if let Err(error) = stage_and_commit(&plan, &mut backup) {
+    let action = format!("rein commit {}", uuid::Uuid::now_v7().simple());
+    if let Err(error) = stage_and_commit(&plan, &mut backup, &action) {
         if !stages {
             return Err(error);
         }
-        return Err(undo_staging(workspace, &target, backup.as_ref(), error));
+        return Err(undo_staging(
+            workspace,
+            &target,
+            backup.as_ref(),
+            error,
+            backups,
+        ));
     }
 
     // The commit landed. Nothing below may report it as failed: a retry would
     // find nothing to commit, and a chain would not push it.
     let read = |args: &[&str]| git_opt(workspace, args, STATUS_TIMEOUT);
-    // A post-commit hook can add a second commit before git exits. Report
-    // the child of the confirmed tip so a chained push refuses that move.
+    // A hook can amend our commit, leaving a different tree with the
+    // same parent. Name this transaction in Git's own reflog. A hook's
+    // child git may inherit the action, so take its oldest occurrence,
+    // refusing an ambiguous run that extends outside the window.
     let landed = || {
         let branch = target.branch.as_deref()?;
-        let history = read(&["rev-list", "--first-parent", "--parents", "-32", branch])?;
-        history.lines().find_map(|line| {
-            let mut fields = line.split_whitespace();
-            let oid = fields.next()?;
-            (fields.next() == target.head.as_deref()).then(|| oid.to_owned())
-        })
+        let log = read(&[
+            "reflog",
+            "show",
+            "--no-show-signature",
+            "--format=%H%x00%gs",
+            "-65",
+            branch,
+        ])?;
+        let prefix = format!("{action}:");
+        let (position, oid) = log
+            .lines()
+            .enumerate()
+            .filter_map(|(pos, line)| {
+                let (oid, subject) = line.split_once('\0')?;
+                subject.starts_with(&prefix).then_some((pos, oid))
+            })
+            .last()?;
+        (position < 64
+            && matches!(oid.len(), 40 | 64)
+            && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| oid.to_owned())
     };
     let commit = landed().or_else(landed).unwrap_or_else(|| {
         tracing::warn!("a commit landed, but its id could not be read");
@@ -2091,11 +2250,16 @@ fn undo_staging(
     target: &CommitTarget,
     backup: Option<&git::IndexBackup>,
     error: GitActionError,
+    backups: Option<&Path>,
 ) -> GitActionError {
     let Some(backup) = backup else {
         return error.with_note(
             "Files rein staged for this commit may still be staged, because the staging before it could not be kept.",
         );
+    };
+    let recover = |failure: GitActionError| match backups.and_then(|root| backup.recovery(root)) {
+        Some(note) => failure.with_note(&note),
+        None => failure,
     };
     // The commit's own budget may be what ran out.
     let budget = CommitBudget {
@@ -2103,19 +2267,22 @@ fn undo_staging(
         deadline: Instant::now() + STATUS_TIMEOUT,
     };
     if !commit_target(workspace, &budget).is_ok_and(|now| now == *target) {
-        return match backup.still_staged(workspace, STATUS_TIMEOUT) {
+        return recover(match backup.still_staged(workspace, STATUS_TIMEOUT) {
             // The commit landed after all, or what moved the branch took them.
-            Some(false) => error,
+            Some(false) => return error,
             Some(true) => error.with_note(
                 "The files rein staged for this commit are still staged, because the branch or its last commit may have changed meanwhile.",
             ),
             None => error.with_note(MAYBE_STAGED),
-        };
+        });
     }
-    match backup.restore(workspace, STATUS_TIMEOUT) {
-        git::Restore::Restored => error,
+    let unchanged = || commit_target(workspace, &budget).is_ok_and(|now| now == *target);
+    let left = budget.deadline.saturating_duration_since(Instant::now());
+    recover(match backup.restore(workspace, left, unchanged) {
+        git::Restore::Partial => error.with_note("Other changes are still staged. Review the index before retrying."),
+        git::Restore::Restored => return error,
         git::Restore::Changed => error.with_note(
-            "The files rein staged for this commit are still staged, because something else (a hook, say) changed what is staged as well.",
+            "Changes are still staged. A filter or another writer may have changed the index. Review it before trying again.",
         ),
         git::Restore::Locked => error.with_note(
             "The files rein staged for this commit are still staged, because another git process holds the index lock.",
@@ -2124,7 +2291,7 @@ fn undo_staging(
         git::Restore::Failed => {
             error.with_note("The files rein staged for this commit are still staged.")
         }
-    }
+    })
 }
 
 /// Stages what `plan` names and commits it. `backup` learns what rein staged,
@@ -2132,6 +2299,7 @@ fn undo_staging(
 fn stage_and_commit(
     plan: &CommitPlan<'_>,
     backup: &mut Option<git::IndexBackup>,
+    action: &str,
 ) -> Result<(), GitActionError> {
     let &CommitPlan {
         workspace,
@@ -2196,22 +2364,25 @@ fn stage_and_commit(
             }
         };
         for (run, input) in &runs {
-            if let Some(backup) = backup.as_mut() {
-                backup.before_add();
-            }
-            check()?;
+            let mut prepare = || {
+                check()?;
+                crate::server::check_effect().map_err(|e| GitActionError::Conflict(e.message))?;
+                if let Some(backup) = backup.as_mut() {
+                    backup.prepare_add(workspace, run, input.as_deref(), budget.read()?);
+                }
+                check()?;
+                if backup.as_ref().is_some_and(|backup| !backup.unchanged()) {
+                    return Err(GitActionError::Conflict("The index changed during staging preparation. Review the new staged changes before trying again.".into()));
+                }
+                Ok(())
+            };
+            prepare()?;
             git_write_input(
                 workspace,
                 run,
                 input.as_deref(),
                 git::failed_on_lock,
-                || {
-                    check()?;
-                    if let Some(backup) = backup.as_mut() {
-                        backup.before_add();
-                    }
-                    Ok(())
-                },
+                prepare,
                 budget,
             )?;
             if let Some(backup) = backup.as_mut() {
@@ -2221,7 +2392,16 @@ fn stage_and_commit(
     }
 
     let prefix = if paths.is_none() {
-        git_opt(workspace, &["rev-parse", "--show-prefix"], budget.read()?).unwrap_or_default()
+        let bytes =
+            git::run_bytes_with_timeout(workspace, ["rev-parse", "--show-prefix"], budget.read()?)
+                .map_err(|e| budget.read_error(e))?;
+        let prefix = bytes
+            .strip_suffix(b"\n")
+            .and_then(|raw| std::str::from_utf8(raw).ok())
+            .ok_or_else(|| {
+                GitActionError::Git("Git could not confirm the workspace prefix.".into())
+            })?;
+        prefix.to_owned()
     } else {
         String::new()
     };
@@ -2272,6 +2452,9 @@ fn stage_and_commit(
     // The message is always the value of `-m`, and `--` ends the option list.
     // `--only` records these paths and leaves other staged work staged.
     let mut args = vec!["--literal-pathspecs", "commit"];
+    if strips_user_lines(workspace, message, budget)? {
+        args.push("--cleanup=whitespace");
+    }
     let mut input = None;
     // On a git too old to read paths from its input, a selection too long for
     // one command line is committed as the whole index: the route was only
@@ -2330,8 +2513,9 @@ fn stage_and_commit(
         None => Ok(()),
     };
     only_chosen()?;
+    recheck()?;
     check()?;
-    if let Err(error) = git_write_input(
+    if let Err(error) = git_write_output(
         workspace,
         &args,
         input.as_deref(),
@@ -2342,7 +2526,10 @@ fn stage_and_commit(
             check()
         },
         budget,
-    ) {
+        Some(action),
+    )
+    .and_then(|out| git::into_text(out).map_err(GitActionError::Git))
+    {
         let GitActionError::Git(message) = error else {
             return Err(error);
         };
@@ -2435,6 +2622,7 @@ fn would_commit(
         |output| git::died_on_index_lock(output, index),
         recheck,
         budget,
+        None,
     )?;
     // Exit 1 says that there is nothing to commit.
     if !matches!(output.0.code(), Some(0 | 1)) {
@@ -2772,14 +2960,22 @@ fn staged_snapshot(
 
     // Without rename detection each raw record is metadata NUL path NUL.
     // Check the very same snapshot for staged paths outside a subfolder.
-    if !prefix.is_empty() {
-        for path in staged.split(|byte| *byte == 0).skip(1).step_by(2) {
-            if !path.starts_with(prefix.as_bytes()) {
-                return Err(GitActionError::InvalidRequest(format!(
-                    "the index has staged changes outside this workspace ({}); commit or unstage them there first",
-                    String::from_utf8_lossy(path)
-                )));
-            }
+    for path in staged.split(|byte| *byte == 0).skip(1).step_by(2) {
+        if std::str::from_utf8(path).is_err() {
+            let folder = path
+                .iter()
+                .rposition(|b| *b == b'/')
+                .map(|slash| String::from_utf8_lossy(&path[..slash]).into_owned())
+                .unwrap_or_else(|| "the repository root".to_owned());
+            return Err(GitActionError::InvalidRequest(format!(
+                "a staged file in {folder} has a name that is not UTF-8 and cannot be shown. Rename it or commit it with Git first."
+            )));
+        }
+        if !path.starts_with(prefix.as_bytes()) {
+            return Err(GitActionError::InvalidRequest(format!(
+                "the index has staged changes outside this workspace ({}); commit or unstage them there first",
+                String::from_utf8_lossy(path)
+            )));
         }
     }
     Ok(staged)
@@ -3076,6 +3272,15 @@ fn push_command_args(branch: &str, remote: &str) -> Vec<String> {
 /// Check the operation markers without a file scan. Unlike a best-effort
 /// status label, an unreadable marker must stop the action.
 fn network_guard(workspace: &Path, action: &str) -> Result<(), GitActionError> {
+    reads::wait_for_index(workspace)?;
+    operation_guard(workspace, action, &CommitBudget::start())
+}
+
+fn operation_guard(
+    workspace: &Path,
+    action: &str,
+    budget: &CommitBudget,
+) -> Result<(), GitActionError> {
     let mut args = vec!["rev-parse", "--is-inside-work-tree"];
     for name in [
         "rebase-merge",
@@ -3087,7 +3292,7 @@ fn network_guard(workspace: &Path, action: &str) -> Result<(), GitActionError> {
     ] {
         args.extend(["--git-path", name]);
     }
-    let raw = git_bytes(workspace, &args, STATUS_TIMEOUT)?;
+    let raw = git_bytes(workspace, &args, budget.read()?)?;
     let invalid = || GitActionError::Git("could not verify git operation state".into());
     let text = std::str::from_utf8(&raw).map_err(|_| invalid())?;
     let mut lines = text.lines();
@@ -3121,7 +3326,7 @@ fn network_guard(workspace: &Path, action: &str) -> Result<(), GitActionError> {
                 || !git_bytes(
                     workspace,
                     &["ls-files", "-u", "-z", "--", ":/"],
-                    STATUS_TIMEOUT,
+                    budget.read()?,
                 )?
                 .is_empty() =>
         {
@@ -3140,19 +3345,36 @@ pub(crate) fn push_blocking(
     workspace: &Path,
     set_upstream: bool,
 ) -> Result<GitPushResult, GitActionError> {
-    push_pinned(workspace, set_upstream, None)
+    push_pinned(workspace, set_upstream, None, &Cancel::new())
 }
 
+#[cfg(test)]
 fn push_pinned(
     workspace: &Path,
     set_upstream: bool,
     expect: Option<&GitTarget>,
+    cancel: &Cancel,
+) -> Result<GitPushResult, GitActionError> {
+    push_until(
+        workspace,
+        set_upstream,
+        expect,
+        cancel,
+        Deadline::for_client(true, false),
+    )
+}
+fn push_until(
+    workspace: &Path,
+    set_upstream: bool,
+    expect: Option<&GitTarget>,
+    cancel: &Cancel,
+    deadline: Deadline,
 ) -> Result<GitPushResult, GitActionError> {
     let _writer = Writer::claim(workspace)?;
     let budget = CommitBudget::start();
     let target = commit_target(workspace, &budget)?;
     if let Some(expect) = expect {
-        check_target(workspace, expect, "pushed")?;
+        check_captured(workspace, &target, expect, "pushed")?;
     }
     network_guard(workspace, "pushing")?;
     let branch = target
@@ -3168,6 +3390,7 @@ fn push_pinned(
     let remote = push_remote(workspace, &branch)?;
     validate_remote(&remote)?;
     let destination = RemotePin::read(workspace, &remote)?;
+    destination.confirm(expect)?;
     if !set_upstream && !checked_ref(workspace, &format!("refs/remotes/{remote}/{branch}"))? {
         return Err(GitActionError::InvalidRequest(format!(
             "branch {branch} has no upstream branch on {remote}; push with set_upstream to create {remote}/{branch}"
@@ -3190,7 +3413,7 @@ fn push_pinned(
     let head = target.head.as_deref().ok_or_else(target_changed)?;
     let publish = Publish::prepare(workspace, &remote, &destination, &branch, head)?;
     ensure_commit_target(workspace, &target, &budget, "push")?;
-    publish.run(PUSH_TIMEOUT)?;
+    publish.run(deadline.step(PUSH_TIMEOUT), cancel)?;
     let tracking_failed =
         set_upstream && !track_after_push(workspace, &branch, &remote, &destination);
     let remote_branch = format!("{remote}/{branch}");
@@ -3273,7 +3496,18 @@ fn push_result(output: Result<git::RawOutput, String>) -> Result<(), GitActionEr
     }
     match combined(output) {
         (true, _stdout, _stderr) => Ok(()),
-        (false, _stdout, stderr) if git::transfer_dropped(&stderr) => {
+        (false, _stdout, stderr)
+            if git::transfer_dropped(&stderr)
+                || stderr.lines().any(|line| {
+                    matches!(
+                        line.trim(),
+                        "fatal: the remote end hung up unexpectedly"
+                            | "fatal: remote end hung up unexpectedly"
+                            | "remote end hung up unexpectedly"
+                            | "the remote end hung up unexpectedly"
+                    )
+                }) =>
+        {
             Err(GitActionError::Git(format!(
                 "the connection broke off during the push, so it may or may not have reached the remote; check the remote branch before pushing again: {}",
                 tail(&rein_forge::redact(&redact_url_credentials(&stderr)))
@@ -3625,7 +3859,7 @@ fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), Git
     let budget = CommitBudget::start();
     let target = commit_target(workspace, &budget)?;
     if let Some(expect) = expect {
-        check_target(workspace, expect, "pulled")?;
+        check_captured(workspace, &target, expect, "pulled")?;
     }
     network_guard(workspace, "pulling")?;
     let branch = target
@@ -3641,6 +3875,7 @@ fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), Git
     let remote = push_remote(workspace, &branch)?;
     validate_remote(&remote)?;
     let destination = RemotePin::read(workspace, &remote)?;
+    destination.confirm(expect)?;
     let unchanged = || {
         if revert_in_progress(workspace) {
             return Err(GitActionError::Conflict(
@@ -3656,6 +3891,7 @@ fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), Git
         destination.verify(workspace, &remote)?;
         ensure_commit_target(workspace, &target, &budget, "pull")
     };
+    unchanged()?;
     fetch_branches(workspace, &remote, &[&branch]).map_err(|error| {
         let error = rein_forge::redact(&redact_url_credentials(&error));
         let detail = tail(&error);
@@ -3736,64 +3972,72 @@ fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), Git
 ///
 /// `checkout -b` without a start point moves only `HEAD`: hunks chosen with
 /// `git add -p`, untracked files and an unborn branch all come along.
-fn create_branch_blocking(workspace: &Path, name: &str) -> Result<(), GitActionError> {
-    let name = name.trim();
+fn create_branch_blocking(
+    workspace: &Path,
+    name: &str,
+    expect: Option<&GitTarget>,
+) -> Result<(), GitActionError> {
     validate_new_branch(workspace, name)?;
+    let budget = CommitBudget::start();
+    let source = commit_target(workspace, &budget)?;
+    if let Some(pin) = expect {
+        check_captured(workspace, &source, pin, "changed")?;
+    }
     let status = status_blocking(workspace)?;
     refuse_in_progress(workspace, &status, "creating a branch")?;
-    let Some(from) = status.branch else {
+    if status.branch.is_none() {
         return Err(GitActionError::Conflict(
             "the workspace has a detached HEAD; check out a branch first".into(),
         ));
+    }
+    let recheck = || {
+        if checked_ref(workspace, &format!("refs/heads/{name}"))? {
+            return Err(GitActionError::InvalidRequest(format!(
+                "a branch named {name} already exists; choose another name"
+            )));
+        }
+        if let Some(target) = &status.push_target
+            && checked_ref(workspace, &format!("refs/remotes/{}/{name}", target.remote))?
+        {
+            return Err(GitActionError::InvalidRequest(format!(
+                "{} already has a branch named {name}; choose another name",
+                target.remote
+            )));
+        }
+        if let Some(pin) = expect {
+            check_target(workspace, pin, "changed")?;
+        }
+        ensure_commit_target(workspace, &source, &budget, "creating a branch")
     };
-    if checked_ref(workspace, &format!("refs/heads/{name}"))? {
-        return Err(GitActionError::InvalidRequest(format!(
-            "a branch named {name} already exists; choose another name"
-        )));
-    }
-    if let Some(target) = &status.push_target
-        && checked_ref(workspace, &format!("refs/remotes/{}/{name}", target.remote))?
-    {
-        return Err(GitActionError::InvalidRequest(format!(
-            "{} already has a branch named {name}; choose another name",
-            target.remote
-        )));
-    }
-    let budget = CommitBudget::start();
     let index = git::run_path_with_timeout(
         workspace,
         ["rev-parse", "--path-format=absolute", "--git-path", "index"],
         budget.read()?,
     )
     .map_err(GitActionError::Git)?;
-    let switched = git_write_input(
+    recheck()?;
+    let switched = git_write_output(
         workspace,
         &["checkout", "--quiet", "--no-track", "-b", name],
         None,
         |output| git::died_on_index_lock(output, &index),
-        || {
-            if current_branch(workspace).as_deref() != Some(from.as_str()) {
-                return Err(GitActionError::Conflict(
-                    "another git process changed the branch while rein waited for it; check the workspace, then try again".into(),
-                ));
-            }
-            Ok(())
-        },
+        recheck,
         &budget,
-    );
-    match switched {
-        Ok(_) => Ok(()),
-        // A post-checkout hook that fails sets git's exit status after the
-        // branch was made and checked out.
-        Err(error) if current_branch(workspace).as_deref() == Some(name) => {
+        None,
+    )?;
+    let active = current_branch(workspace).as_deref() == Some(name);
+    match git::into_text(switched) {
+        Ok(_) if active => Ok(()),
+        Ok(_) => Err(target_changed()),
+        // A post-checkout hook can fail after Git created and switched.
+        Err(error) if active => {
             tracing::warn!(%error, "a branch was created, but git reported a failure after it");
             Ok(())
         }
-        Err(GitActionError::Git(message)) => Err(GitActionError::Git(format!(
+        Err(message) => Err(GitActionError::Git(format!(
             "git could not create {name}: {}",
             tail(&message)
         ))),
-        Err(error) => Err(error),
     }
 }
 
@@ -4046,8 +4290,10 @@ fn push_for_pull_request_blocking(
     remote: &str,
     branch: &str,
     deadline: Deadline,
+    cancel: &Cancel,
 ) -> Result<bool, GitActionError> {
-    push_pr_checked(workspace, remote, branch, deadline, None, None).map(|(changed, _, _)| changed)
+    push_pr_checked(workspace, remote, branch, deadline, None, None, cancel)
+        .map(|(changed, _, _)| changed)
 }
 
 pub(crate) async fn push_pr(
@@ -4061,9 +4307,17 @@ pub(crate) async fn push_pr(
     let remote = remote.to_owned();
     let branch = branch.to_owned();
     let (expect, pin) = expect.map(|(target, pin)| (target.clone(), pin)).unzip();
-    blocking(move || {
-        push_pr_checked(&workspace, &remote, &branch, deadline, expect.as_ref(), pin)
-            .map(|(_, head, writer)| (head, writer))
+    publishing(move |cancel| {
+        push_pr_checked(
+            &workspace,
+            &remote,
+            &branch,
+            deadline,
+            expect.as_ref(),
+            pin,
+            cancel,
+        )
+        .map(|(_, head, writer)| (head, writer))
     })
     .await
 }
@@ -4075,6 +4329,7 @@ fn push_pr_checked(
     deadline: Deadline,
     expect: Option<&GitTarget>,
     pin: Option<RemotePin>,
+    cancel: &Cancel,
 ) -> Result<(bool, String, Writer), GitActionError> {
     validate_branch(branch)?;
     validate_remote(remote)?;
@@ -4087,6 +4342,10 @@ fn push_pr_checked(
     };
     let budget = CommitBudget::start();
     let initial = commit_target(workspace, &budget)?;
+    if let Some(pin) = expect {
+        check_captured(workspace, &initial, pin, "pushed or opened")?;
+        destination.confirm(expect)?;
+    }
     let head = initial.head.clone().ok_or_else(target_changed)?;
     let unchanged = || {
         if let Some(expect) = expect {
@@ -4127,12 +4386,39 @@ fn push_pr_checked(
     let set_upstream = should_set_upstream(workspace, branch, remote, true)?;
     let publish = Publish::prepare(workspace, remote, &destination, branch, &head)?;
     unchanged()?;
-    publish.run(pr_push_budget(&deadline))?;
+    publish.run(pr_push_budget(&deadline), cancel)?;
     if set_upstream {
         track_after_push(workspace, branch, remote, &destination);
     }
     unchanged()?;
     Ok((true, head, writer))
+}
+
+// Ask the installed Git to interpret its own commentChar/commentString
+// precedence. Whitespace cleanup and blank-line folding cannot change the
+// number of nonblank lines, so only a removed comment needs an override.
+fn strips_user_lines(
+    workspace: &Path,
+    message: &str,
+    budget: &CommitBudget,
+) -> Result<bool, GitActionError> {
+    let cleanup = optional_answer(
+        workspace,
+        &["config", "--get", "commit.cleanup"],
+        budget.read()?,
+    )
+    .map_err(|_| GitActionError::Git("Could not read commit cleanup settings.".into()))?;
+    if cleanup.as_deref() != Some("strip") {
+        return Ok(false);
+    }
+    let mut command = git::command(workspace);
+    command.args(["stripspace", "--strip-comments"]);
+    let output =
+        git::run_raw_command_with_input(&mut command, Some(message.as_bytes()), budget.read()?)
+            .map_err(|e| budget.read_error(e))?;
+    let stripped = git::into_text(output).map_err(GitActionError::Git)?;
+    let lines = |text: &str| text.lines().filter(|line| !line.trim().is_empty()).count();
+    Ok(lines(&stripped) < lines(message))
 }
 
 /// Validates one commit message.
@@ -4506,13 +4792,16 @@ fn validate_paths(workspace: &Path, paths: &[String]) -> Result<Vec<String>, Git
 
 /// One path: relative, inside the workspace, never option- or magic-shaped.
 fn validate_path(workspace: &Path, path: &str) -> Result<String, GitActionError> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
+    if path.is_empty() {
         return Err(GitActionError::InvalidRequest(
             "a path cannot be empty".into(),
         ));
     }
-    if path.trim() != path {
+    #[cfg(not(unix))]
+    if path
+        .split(['/', '\\'])
+        .any(|part| part.trim() != part || part.ends_with('.'))
+    {
         return Err(GitActionError::InvalidRequest(format!(
             "path {path:?} has leading or trailing whitespace"
         )));
@@ -4643,9 +4932,10 @@ fn commit_input_blocking(
         args.extend([
             worktree_diff_command(read_index.as_ref(), "diff-index"),
             base.as_str(),
+            "--ignore-submodules=dirty",
         ]);
     } else {
-        args.extend(["diff", "--cached"]);
+        args.extend(["diff", "--cached", "--ignore-submodules=none"]);
     }
     args.extend([
         "--no-color",
@@ -4654,9 +4944,7 @@ fn commit_input_blocking(
         "--no-renames",
         "--relative",
     ]);
-    if let Some(index) = &read_index {
-        args.extend(index.worktree_args());
-    }
+    args.push("--submodule=short");
     // Plan from the per-file line counts first: a staged lockfile rewrite,
     // SQL dump or minified bundle is named, never read into memory only to
     // be cut to the first 12k characters.
@@ -4859,6 +5147,8 @@ fn pull_request_input_with(
         &[
             "diff",
             "--stat",
+            "--ignore-submodules=none",
+            "--submodule=short",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
@@ -5054,6 +5344,7 @@ fn tail(value: &str) -> String {
 
 mod fallback;
 mod publish;
+pub(crate) mod reads;
 use publish::Publish;
 
 #[cfg(test)]

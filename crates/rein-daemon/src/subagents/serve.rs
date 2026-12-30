@@ -2344,14 +2344,17 @@ mod tests {
             jitter_ms: 0,
             ..rein_protocol::AutoResumePolicy::default()
         });
-        // As the daemon starts: the ledger is read before the supervisor
-        // restores its records, and the ticker runs after.
+        // Holds precede ledger resync, cards follow it.
+        let recovery = SubagentManager::read_recovery(&threads, data)
+            .await
+            .unwrap();
         threads.resync_meter_state().await;
-        let manager = SubagentManager::open(
+        let manager = SubagentManager::open_prepared(
             Arc::clone(&threads),
             catalog,
             data.to_path_buf(),
             super::super::SubagentOptions::default(),
+            recovery,
         )
         .await
         .expect("subagents");
@@ -2502,6 +2505,16 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let reset_at = chrono::Utc::now() + chrono::Duration::seconds(3);
         let (manager, id, child) = parked_peer_child(data.path(), home.path(), reset_at).await;
+        let ledger = sqlx::SqlitePool::connect(data.path().join("meter.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+        let removed = sqlx::query("DELETE FROM meter_schedules WHERE thread_id=?")
+            .bind(child.as_str())
+            .execute(&ledger)
+            .await
+            .unwrap();
+        assert_eq!(removed.rows_affected(), 1);
+        ledger.close().await;
         manager.inner.threads.shutdown().await;
         drop(manager);
         let pool = sqlx::SqlitePool::connect(data.path().join("subagents.db").to_str().unwrap())
@@ -2523,10 +2536,14 @@ mod tests {
         let wait = (reset_at - chrono::Utc::now()).to_std().unwrap_or_default()
             + Duration::from_millis(800);
         tokio::time::sleep(wait).await;
-        assert!(matches!(
-            manager.inner.threads.resume_now(&child).await,
-            Ok(None)
-        ));
+        assert!(
+            manager
+                .inner
+                .threads
+                .protected_snapshot_ids()
+                .contains(&child)
+        );
+        assert!(manager.inner.threads.resume_now(&child).await.is_err());
         assert_eq!(sends.get(), 0);
         manager.inner.threads.shutdown().await;
     }

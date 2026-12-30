@@ -810,6 +810,80 @@ fn commit_input_for_named_paths_includes_edits_that_were_not_staged() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn edge_spaces_name_distinct_files_through_status_and_commit() {
+    let repo = Repo::new();
+    let names = [" leading.txt", "leading.txt", "leading.txt "];
+    for name in names {
+        repo.write(name, "content\n");
+    }
+    for (i, name) in names.iter().enumerate() {
+        let status = status_blocking(repo.path()).unwrap();
+        assert_eq!(status.untracked.paths, names[i..]);
+        commit_blocking(
+            repo.path(),
+            "space",
+            true,
+            Some(&[status.untracked.paths[0].clone()]),
+        )
+        .unwrap();
+        let actual = repo.try_git(&[
+            "diff-tree",
+            "--no-commit-id",
+            "-r",
+            "--name-only",
+            "-z",
+            "HEAD",
+        ]);
+        assert_eq!(actual.stdout, format!("{name}\0").as_bytes());
+        assert!(
+            repo.try_git(&["diff", "--cached", "--name-only", "-z"])
+                .stdout
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn strip_cleanup_never_discards_an_entered_message_line() {
+    let repo = Repo::new();
+    repo.git(&["config", "commit.cleanup", "strip"]);
+    let mut cases = vec![
+        (None, "#123"),
+        (None, "#123 fix\n\nBody"),
+        (None, "Title\n\n#456"),
+        (Some(":"), ":bug: fix"),
+        (Some("auto"), "#789"),
+    ];
+    if git_version(repo.path()) >= Some((2, 45, 0)) {
+        cases.push((Some(";;"), ";; custom"));
+    }
+    for (i, (prefix, message)) in cases.into_iter().enumerate() {
+        if let Some(prefix) = prefix {
+            let key = if prefix == ";;" {
+                "core.commentString"
+            } else {
+                "core.commentChar"
+            };
+            repo.git(&["config", key, prefix]);
+        }
+        repo.write("a.txt", &format!("version {i}\n"));
+        let paths = ["a.txt".to_owned()];
+        commit_blocking(
+            repo.path(),
+            message,
+            true,
+            (i % 2 == 1).then_some(paths.as_slice()),
+        )
+        .unwrap();
+        assert_eq!(repo.git(&["log", "-1", "--format=%B"]), message);
+        assert!(!strips_user_lines(repo.path(), "plain", &CommitBudget::start()).unwrap());
+    }
+    repo.git(&["config", "commit.cleanup", "verbatim"]);
+    assert!(!strips_user_lines(repo.path(), "#123", &CommitBudget::start()).unwrap());
+}
+
 #[test]
 fn paths_outside_the_workspace_and_option_shaped_names_are_refused() {
     let repo = Repo::new();
@@ -821,6 +895,7 @@ fn paths_outside_the_workspace_and_option_shaped_names_are_refused() {
         "-p",
         ":(top)a.txt",
         "a\0b",
+        #[cfg(not(unix))]
         " a.txt",
     ] {
         let error = commit_blocking(repo.path(), "message", true, Some(&[path.to_owned()]))
@@ -1209,7 +1284,8 @@ async fn a_first_push_from_a_branch_cut_from_origin_main_re_points_its_upstream(
             repo.path(),
             "origin",
             "second",
-            Deadline::after(OPEN_PR_BUDGET)
+            Deadline::after(OPEN_PR_BUDGET),
+            &Cancel::new(),
         )
         .expect("push")
     );
@@ -1840,21 +1916,53 @@ async fn the_lookup_does_not_stop_at_an_up_to_date_decoy() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_running_pre_push_hook_is_cancellable_and_a_push_is_never_replayed() {
+    let (repo, bare) = repo_with_remote();
+    write_hook(
+        repo.path(),
+        "pre-push",
+        "#!/bin/sh\necho started >> hook.log\nsleep 60\n",
+    );
+    let cancel = Cancel::new();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| push_pinned(repo.path(), true, None, &cancel));
+        let until = Instant::now() + Duration::from_secs(15);
+        while !repo.path().join("hook.log").exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cancel.cancel();
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("may have landed"), "{error}");
+    });
+    assert_eq!(repo.read("hook.log"), "started\n");
+    assert!(!ref_exists(bare.path(), "refs/heads/main"));
+}
+
 /// The lookup, the push and the forge request share one budget that is
 /// shorter than the dialog waits, and no step can outlive it.
 #[test]
 fn the_open_pull_request_budget_fits_inside_the_client_wait() {
-    let deadline = Deadline::after(OPEN_PR_BUDGET);
+    assert!(Deadline::for_client(false, false).remaining() <= Duration::from_secs(180));
+    let legacy = Deadline::for_client(false, true);
+    assert!(legacy.remaining() <= Duration::from_secs(220));
+    assert_eq!(pr_push_budget(&legacy), Duration::from_secs(160));
+    assert!(Deadline::for_client(true, false).remaining() > Duration::from_secs(1700));
+    let deadline = Deadline::for_client(true, true);
     assert!(deadline.remaining() <= OPEN_PR_BUDGET);
     assert_eq!(deadline.step(PR_LOOKUP_TIMEOUT), PR_LOOKUP_TIMEOUT);
-    assert_eq!(pr_push_budget(&deadline), Duration::from_secs(160));
+    assert_eq!(
+        pr_push_budget(&deadline),
+        crate::process_tree::LONG_WRITE_CEILING
+    );
     assert_eq!(
         PR_LOOKUP_TIMEOUT + pr_push_budget(&deadline) + PR_FORGE_RESERVE,
         OPEN_PR_BUDGET,
         "lookup, push and forge request fill one budget"
     );
     assert!(
-        OPEN_PR_BUDGET < Duration::from_secs(240),
+        OPEN_PR_BUDGET < Duration::from_secs(36 * 60),
         "the daemon answers before the dialog stops waiting"
     );
 
@@ -1901,7 +2009,7 @@ fn changing_only_the_ssh_login_refuses_publication() {
     };
     check_target(repo.path(), &pin, "pushed").unwrap();
     repo.git(&["remote", "set-url", "origin", "ssh://bob@host/~/repo"]);
-    let error = push_pinned(repo.path(), true, Some(&pin)).unwrap_err();
+    let error = push_pinned(repo.path(), true, Some(&pin), &Cancel::new()).unwrap_err();
     assert!(matches!(error, GitActionError::Conflict(_)), "{error}");
     assert!(error.to_string().contains("bob@host"));
     pin.push_url = Some("https://untrusted-token@host/~/repo".into());
@@ -1944,6 +2052,7 @@ fn a_private_destination_change_while_the_forge_answers_stops_the_push() {
         Deadline::after(OPEN_PR_BUDGET),
         Some(&target),
         Some(destination),
+        &Cancel::new(),
     ) else {
         panic!("the full address changed")
     };
@@ -2321,7 +2430,7 @@ async fn neither_the_probe_nor_a_pr_push_publishes_submodules() {
     let before = bare_head(super_remote.path(), "main");
     let error = Publish::prepare(repo.path(), "origin", &pin, "main", &head)
         .unwrap()
-        .run(PUSH_TIMEOUT)
+        .run(PUSH_TIMEOUT, &Cancel::new())
         .unwrap_err();
     assert!(
         error.to_string().contains("push covers only the parent"),
@@ -2384,13 +2493,13 @@ fn a_prepared_push_rechecks_the_address_and_sends_the_confirmed_oid_to_git_and_t
     ]);
     repo.git(&["commit", "--allow-empty", "-m", "not confirmed"]);
     assert!(matches!(
-        publish.run(PUSH_TIMEOUT),
+        publish.run(PUSH_TIMEOUT, &Cancel::new()),
         Err(GitActionError::Conflict(_))
     ));
     repo.git(&["remote", "set-url", "origin", "alias:"]);
     Publish::prepare(repo.path(), "origin", &pin, "main", &head)
         .unwrap()
-        .run(PUSH_TIMEOUT)
+        .run(PUSH_TIMEOUT, &Cancel::new())
         .unwrap();
     assert_eq!(bare_head(bare.path(), "main"), head);
     assert_eq!(repo.git(&["rev-parse", "refs/remotes/origin/main"]), head);
@@ -2445,7 +2554,7 @@ async fn a_second_push_address_stops_the_push_before_either_destination_changes(
         Err(GitActionError::Conflict(_))
     ));
     assert!(matches!(
-        push_pinned(repo.path(), true, None),
+        push_pinned(repo.path(), true, None, &Cancel::new()),
         Err(GitActionError::Conflict(_))
     ));
     assert_eq!(bare_head(first.path(), "main"), before);
@@ -2463,6 +2572,7 @@ fn a_fetch_redirect_or_a_second_writer_invalidates_an_open_pr() {
         Deadline::after(OPEN_PR_BUDGET),
         None,
         None,
+        &Cancel::new(),
     )
     .unwrap();
     assert!(Writer::claim(repo.path()).is_err());
@@ -2990,6 +3100,36 @@ fn a_commit_only_pin_ignores_the_remote() {
     check_target(repo.path(), &pinned, "committed").expect("a commit needs no remote");
 }
 
+#[test]
+fn a_persistent_linked_index_lock_leaves_status_visible_and_read_only() {
+    let repo = Repo::new();
+    let trees = tempfile::tempdir().unwrap();
+    let linked = trees.path().join("linked");
+    repo.git(&["worktree", "add", "-b", "linked", linked.to_str().unwrap()]);
+    let nested = linked.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let index = git::index_path(&nested, STATUS_TIMEOUT).unwrap();
+    assert_ne!(index, repo.path().join(".git/index"));
+    let lock = index.with_file_name("index.lock");
+    std::fs::write(&lock, "held").unwrap();
+    std::fs::write(nested.join("notes"), "still visible").unwrap();
+    let before = std::fs::read(&index).unwrap();
+    let status = passive_status(&nested).unwrap();
+    assert_eq!(status.branch.as_deref(), Some("linked"));
+    assert_eq!(status.untracked.paths, ["notes"]);
+    assert_eq!(status.index_lock.as_deref(), lock.to_str());
+    assert!(!status.can_pull);
+    assert_eq!(std::fs::read(&index).unwrap(), before);
+    assert!(matches!(
+        network_guard(&nested, "pushing"),
+        Err(GitActionError::Locked { .. })
+    ));
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), "held");
+    std::fs::remove_file(lock).unwrap();
+    assert_eq!(passive_status(&nested).unwrap().index_lock, None);
+    assert_eq!(std::fs::read(index).unwrap(), before);
+}
+
 /// A burst of status requests for one workspace shares its reads, and each
 /// answer started after its request arrived (ADR-125).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3323,6 +3463,135 @@ mod lock_retry_unix {
     }
 
     #[test]
+    fn unreadable_workspace_prefix_never_permits_a_whole_index_commit() {
+        let repo = Repo::new();
+        repo.write("a.txt", "at root\n");
+        repo.git(&["add", "a.txt"]);
+        std::fs::create_dir(repo.path().join("sub")).unwrap();
+        let head = repo.head();
+        let scratch = tempfile::tempdir().unwrap();
+        let fake = scratch.path().join("git");
+        executable(
+            &fake,
+            "#!/bin/sh\ncase \" $* \" in *' --show-prefix '*) exit 128;; esac\nexec git \"$@\"\n",
+        );
+        let error = with_git(fake, || {
+            commit_blocking(&repo.path().join("sub"), "Rejected", false, None)
+        })
+        .unwrap_err();
+        assert!(matches!(error, GitActionError::Git(_)));
+        assert_eq!(repo.head(), head);
+        assert_eq!(repo.git(&["show", ":a.txt"]), "at root");
+    }
+
+    #[test]
+    fn an_external_switch_during_new_branch_validation_prevents_the_checkout() {
+        let repo = Repo::new();
+        repo.git(&["branch", "other"]);
+        let fake_dir = tempfile::tempdir().unwrap();
+        let fake = fake_dir.path().join("git");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\ncase \" $* \" in *' --quiet refs/heads/new '*) git -C '{}' symbolic-ref HEAD refs/heads/other;; esac\nexec git \"$@\"\n",
+                repo.path().display()
+            ),
+        );
+        let error =
+            with_git(fake, || create_branch_blocking(repo.path(), "new", None)).unwrap_err();
+        assert!(matches!(error, GitActionError::Conflict(_)));
+        assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/other");
+        assert!(!ref_exists(repo.path(), "refs/heads/new"));
+    }
+
+    #[test]
+    fn a_first_attempt_refuses_extra_staging_after_the_snapshot() {
+        let repo = Repo::new();
+        repo.write("a.txt", "approved\n");
+        repo.git(&["add", "a.txt"]);
+        repo.write("b.txt", "late\n");
+        let head = repo.head();
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("git");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\ngit \"$@\" || exit $?\ncase \" $* \" in *' --no-abbrev --no-renames --no-relative '*) git -C '{}' add b.txt;; esac\n",
+                repo.path().display()
+            ),
+        );
+        let error = with_git(fake, || {
+            commit_blocking(repo.path(), "Approved", false, None)
+        })
+        .unwrap_err();
+        assert!(matches!(error, GitActionError::Conflict(_)), "{error}");
+        assert_eq!(repo.head(), head);
+        assert_eq!(repo.git(&["show", ":b.txt"]), "late");
+    }
+
+    #[test]
+    fn a_whole_index_commit_refuses_a_name_the_dialog_cannot_show() {
+        use std::os::unix::ffi::OsStrExt;
+        for include in [true, false] {
+            let repo = Repo::new();
+            let head = repo.head();
+            std::fs::create_dir(repo.path().join("hidden")).unwrap();
+            let bad = std::ffi::OsStr::from_bytes(b"hidden/bad\xff");
+            std::fs::write(repo.path().join(bad), "unseen").unwrap();
+            if !include {
+                repo.git(&["add", "hidden"]);
+            }
+            let error = commit_blocking(repo.path(), "Everything", include, None).unwrap_err();
+            assert!(
+                error.to_string().contains("UTF-8") && error.to_string().contains("hidden"),
+                "{error}"
+            );
+            assert_eq!(repo.head(), head);
+        }
+    }
+
+    #[test]
+    fn a_concurrent_partial_add_during_preview_stops_the_real_add() {
+        let repo = Repo::new();
+        repo.write("a.txt", "all\n");
+        install_hook(&repo, "pre-commit", "exit 1");
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("git");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\ngit \"$@\" || exit $?\ncase \" $* \" in *' add '*) if test -n \"$GIT_INDEX_FILE\"; then unset GIT_INDEX_FILE; cd '{}' || exit 1; echo partial > a.txt; git add a.txt; echo all > a.txt; fi;; esac\n",
+                repo.path().display()
+            ),
+        );
+        let error = with_git(fake, || {
+            commit_blocking(repo.path(), "Rejected", true, None)
+        })
+        .unwrap_err();
+        assert!(matches!(error, GitActionError::Conflict(_)), "{error}");
+        assert_eq!(repo.git(&["show", ":a.txt"]), "partial");
+        assert_eq!(repo.read("a.txt"), "all\n");
+    }
+
+    #[test]
+    fn commits_without_rejecting_hooks_only_add_once() {
+        let repo = Repo::new();
+        repo.write("a.txt", "change");
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("git");
+        let calls = tmp.path().join("calls");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\ncase \" $* \" in *' add '*) echo add >> '{}';; esac\nexec git \"$@\"\n",
+                calls.display()
+            ),
+        );
+        with_git(fake, || commit_blocking(repo.path(), "Once", true, None)).unwrap();
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), "add\n");
+    }
+
+    #[test]
     fn a_switch_after_staging_stops_the_initial_commit_without_a_lock_retry() {
         let repo = Repo::new();
         repo.git(&["branch", "other"]);
@@ -3333,7 +3602,7 @@ mod lock_retry_unix {
         executable(
             &fake,
             &format!(
-                "#!/bin/sh\ngit \"$@\" || exit $?\ncase \" $* \" in *' add '*) git -C '{}' symbolic-ref HEAD refs/heads/other;; esac\n",
+                "#!/bin/sh\ngit \"$@\" || exit $?\n[ -n \"$GIT_INDEX_FILE\" ] && exit 0\ncase \" $* \" in *' add '*) git -C '{}' symbolic-ref HEAD refs/heads/other;; esac\n",
                 repo.path().display()
             ),
         );
@@ -3345,6 +3614,44 @@ mod lock_retry_unix {
         assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/other");
         assert_eq!(repo.head(), tip);
         assert_eq!(repo.git(&["show", ":a.txt"]), "change");
+    }
+
+    #[test]
+    fn an_amend_by_a_post_commit_hook_cannot_become_the_pin() {
+        for enabled in ["true", "false"] {
+            let (repo, bare) = repo_with_remote();
+            repo.git(&["config", "core.logAllRefUpdates", enabled]);
+            let parent = repo.head();
+            install_hook(
+                &repo,
+                "post-commit",
+                "echo more > b.txt; git add b.txt; git -c core.hooksPath=/dev/null commit --amend --no-edit -q",
+            );
+            repo.write("a.txt", "intended");
+            let made = commit_blocking(repo.path(), "Confirmed", true, None).unwrap();
+            assert_ne!(made.commit, repo.head());
+            assert_eq!(
+                repo.git(&["rev-parse", &format!("{}^", made.commit)]),
+                parent
+            );
+            assert_eq!(
+                repo.git(&["show", &format!("{}:b.txt", made.commit)]),
+                "two"
+            );
+            assert_eq!(repo.git(&["show", "HEAD:b.txt"]), "more");
+            let pin = GitTarget {
+                branch: "main".into(),
+                head_commit: Some(made.commit),
+                push_remote: None,
+                push_url: None,
+                base_repo: None,
+            };
+            assert!(matches!(
+                push_pinned(repo.path(), true, Some(&pin), &Cancel::new()),
+                Err(GitActionError::Conflict(_))
+            ));
+            assert!(!ref_exists(bare.path(), "refs/heads/main"));
+        }
     }
 
     #[test]
@@ -3365,7 +3672,7 @@ mod lock_retry_unix {
             base_repo: None,
         };
         assert!(matches!(
-            push_pinned(repo.path(), true, Some(&pin)),
+            push_pinned(repo.path(), true, Some(&pin), &Cancel::new()),
             Err(GitActionError::Conflict(_))
         ));
     }
@@ -3415,7 +3722,7 @@ mod lock_retry_unix {
             &format!(
                 "#!/bin/sh\ncase \" $* \" in *' --git-path '*|*' symbolic-ref '*)\n\
                  if [ -e '{released}' ] && [ ! -e '{slowed}' ]; then : > '{slowed}'; sleep 10; fi;;\n\
-                 esac\ngit \"$@\"\nrc=$?\ncase \" $* \" in *' add '*) echo add >> '{adds}'\n\
+                 esac\ngit \"$@\"\nrc=$?\n[ -n \"$GIT_INDEX_FILE\" ] && exit $rc\ncase \" $* \" in *' add '*) echo add >> '{adds}'\n\
                  if [ $rc -ne 0 ] && [ ! -e '{released}' ]; then : > '{released}'; rm -f '{lock}'; fi;;\n\
                  esac\nexit $rc\n",
                 released = released.display(),
@@ -3468,6 +3775,23 @@ mod lock_retry_unix {
             "error: RPC failed; curl 28 Operation too slow. Less than 1000 bytes/sec transferred the last 30 seconds",
         );
         let error = with_git(fake, || push(dir.path())).expect_err("dropped");
+        assert_eq!(calls(dir.path()).len(), 1);
+        assert!(
+            error.to_string().contains("may or may not have reached"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_ssh_hangup_alone_leaves_one_unconfirmed_push() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_git(
+            dir.path(),
+            100,
+            128,
+            "fatal: the remote end hung up unexpectedly",
+        );
+        let error = with_git(fake, || push(dir.path())).unwrap_err();
         assert_eq!(calls(dir.path()).len(), 1);
         assert!(
             error.to_string().contains("may or may not have reached"),
@@ -3783,13 +4107,10 @@ fn add_moved_gitlink(repo: &Repo) {
     nested_git(&["commit", "-qam", "two"]);
 }
 
-/// Porcelain `git diff` applies `diff.renames` (on by default) and
-/// `diff.ignoreSubmodules` by itself; plumbing does not. A moved file staged
-/// with `add -N` is one rename, as porcelain shows it, and a submodule the
-/// config ignores is left out of the status, the commit's change list and
-/// the commit input.
+/// A moved file remains one rename. A pointer a commit would include
+/// must remain visible even if porcelain hides the whole submodule.
 #[test]
-fn working_tree_reads_follow_the_rename_and_submodule_config() {
+fn working_tree_reads_follow_renames_and_always_show_moved_gitlinks() {
     let repo = Repo::new();
     let body: String = (0..20).map(|n| format!("line {n}\n")).collect();
     repo.write("long.txt", &body);
@@ -3805,7 +4126,13 @@ fn working_tree_reads_follow_the_rename_and_submodule_config() {
     let default = unstaged();
     assert_eq!(
         default,
-        porcelain(&["diff", "--relative", "--name-status", "-z"])
+        porcelain(&[
+            "diff",
+            "--ignore-submodules=dirty",
+            "--relative",
+            "--name-status",
+            "-z"
+        ])
     );
     assert_eq!(default, ["moved.txt", "nested"]);
 
@@ -3813,9 +4140,15 @@ fn working_tree_reads_follow_the_rename_and_submodule_config() {
     let ignored = unstaged();
     assert_eq!(
         ignored,
-        porcelain(&["diff", "--relative", "--name-status", "-z"])
+        porcelain(&[
+            "diff",
+            "--ignore-submodules=dirty",
+            "--relative",
+            "--name-status",
+            "-z"
+        ])
     );
-    assert_eq!(ignored, ["moved.txt"]);
+    assert_eq!(ignored, ["moved.txt", "nested"]);
     let changes: Vec<String> = commit_changes_blocking(repo.path(), true, None)
         .expect("changes")
         .into_iter()
@@ -3826,24 +4159,31 @@ fn working_tree_reads_follow_the_rename_and_submodule_config() {
         porcelain(&[
             "diff",
             "HEAD",
+            "--ignore-submodules=dirty",
             "--name-status",
             "-z",
             "--no-renames",
             "--relative"
         ])
     );
-    assert!(!changes.contains(&"nested".to_owned()), "{changes:?}");
+    assert!(changes.contains(&"nested".to_owned()), "{changes:?}");
     let input = commit_input_blocking(repo.path(), true, None).expect("input");
-    assert!(!input.diff.contains("nested"), "{}", input.diff);
-    assert!(!input.diff.contains("Subproject"), "{}", input.diff);
+    assert!(input.diff.contains("nested"), "{}", input.diff);
+    assert!(input.diff.contains("Subproject"), "{}", input.diff);
 
     repo.git(&["config", "diff.renames", "false"]);
     let unpaired = unstaged();
     assert_eq!(
         unpaired,
-        porcelain(&["diff", "--relative", "--name-status", "-z"])
+        porcelain(&[
+            "diff",
+            "--ignore-submodules=dirty",
+            "--relative",
+            "--name-status",
+            "-z"
+        ])
     );
-    assert_eq!(unpaired, ["long.txt", "moved.txt"]);
+    assert_eq!(unpaired, ["long.txt", "moved.txt", "nested"]);
 }
 
 /// A status with nothing but the working tree: `git status --porcelain`.
@@ -4018,21 +4358,163 @@ fn staging_that_lands_before_reins_own_is_kept() {
     };
 
     backup.before_add();
+    backup.preview_add(repo.path(), &["add", "-A"], None, limit);
     repo.git(&["add", "-A"]);
     backup.staged();
     assert_ne!(porcelain(&repo), before);
-    assert_eq!(backup.restore(repo.path(), limit), git::Restore::Restored);
+    assert_eq!(
+        backup.restore(repo.path(), limit, || true),
+        git::Restore::Restored
+    );
     assert_eq!(porcelain(&repo), before);
 
     // Between two of rein's runs it can no longer be told apart.
     let mut backup = git::IndexBackup::take(repo.path(), limit).expect("backup");
     backup.before_add();
+    backup.preview_add(repo.path(), &["add", "a.txt"], None, limit);
     repo.git(&["add", "a.txt"]);
     backup.staged();
     repo.write("later.txt", "staged meanwhile\n");
     repo.git(&["add", "later.txt"]);
     backup.before_add();
-    assert_eq!(backup.restore(repo.path(), limit), git::Restore::Changed);
+    assert_eq!(
+        backup.restore(repo.path(), limit, || true),
+        git::Restore::Changed
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hook_replacing_a_staged_empty_file_with_intent_to_add_keeps_its_intent() {
+    let repo = Repo::new();
+    repo.write("new", "");
+    install_hook(
+        &repo,
+        "pre-commit",
+        "git rm -q --cached new && git add -N new; exit 1",
+    );
+    commit_blocking(repo.path(), "Rejected", true, None).unwrap_err();
+    assert_eq!(repo.git(&["ls-files", "new"]), "new");
+    assert_eq!(
+        repo.git(&[
+            "diff",
+            "--cached",
+            "--ita-invisible-in-index",
+            "--name-only"
+        ]),
+        ""
+    );
+    assert_eq!(repo.git(&["diff", "--name-only"]), "new");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_filtered_rejected_commit_keeps_the_original_partial_staging_for_inspection() {
+    let repo = Repo::new();
+    let backups = tempfile::tempdir().unwrap();
+    repo.write("a.txt", "partial\n");
+    repo.git(&["add", "a.txt"]);
+    repo.write("a.txt", "whole\n");
+    repo.write(".gitattributes", "*.large filter=count\n");
+    repo.git(&["config", "filter.count.clean", "cat"]);
+    repo.write("new.large", "payload\n");
+    install_hook(&repo, "pre-commit", "exit 1");
+    let error = commit_pinned(
+        repo.path(),
+        "Rejected",
+        true,
+        None,
+        None,
+        Some(backups.path()),
+    )
+    .unwrap_err();
+    let message = error.to_string();
+    let file = message
+        .split_once("GIT_INDEX_FILE='")
+        .unwrap()
+        .1
+        .split_once("' git diff --cached")
+        .unwrap()
+        .0;
+    let original = Command::new("git")
+        .current_dir(repo.path())
+        .env("GIT_INDEX_FILE", file)
+        .args(["show", ":a.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(original.stdout, b"partial\n");
+    assert_eq!(repo.git(&["show", ":a.txt"]), "whole");
+}
+
+#[cfg(unix)]
+#[test]
+fn predicting_an_add_never_repeats_a_clean_filter() {
+    let repo = Repo::new();
+    repo.write(".gitattributes", "*.large filter=count\n");
+    repo.git(&[
+        "config",
+        "filter.count.clean",
+        "echo hit >> .git/count; cat",
+    ]);
+    repo.write("new.large", "only once\n");
+    let limit = Duration::from_secs(10);
+    let mut backup = git::IndexBackup::take(repo.path(), limit).unwrap();
+    let args = ["add", "-A", "--", "."];
+    backup.before_add();
+    backup.preview_add(repo.path(), &args, None, limit);
+    assert!(!repo.path().join(".git/count").exists());
+    repo.git(&args);
+    backup.staged();
+    assert_eq!(
+        backup.restore(repo.path(), limit, || true),
+        git::Restore::Changed
+    );
+    assert_eq!(repo.read(".git/count"), "hit\n");
+    assert_eq!(repo.git(&["show", ":new.large"]), "only once");
+}
+
+#[cfg(unix)]
+#[test]
+fn rejected_commit_restores_only_explained_staging() {
+    // A was partially staged by the person, then fully staged by rein.
+    // The two hooks can amend that path or stage other paths.
+    for (during_add, before_commit, a, b, c) in [
+        ("", "", "partial", "two", false),
+        ("b.txt", "", "partial", "post", false),
+        ("b.txt", "c.txt", "partial", "post", true),
+        ("a.txt", "c.txt", "post", "two", true),
+        ("b.txt", "a.txt", "pre", "post", false),
+        ("b.txt", "b.txt", "partial", "pre", false),
+    ] {
+        let repo = Repo::new();
+        repo.write("a.txt", "partial\n");
+        repo.git(&["add", "a.txt"]);
+        repo.write("a.txt", "all\n");
+        if !during_add.is_empty() {
+            install_hook(
+                &repo,
+                "post-index-change",
+                &format!(
+                    "if mkdir .git/once 2>/dev/null; then echo post > {during_add}; git add {during_add}; fi"
+                ),
+            );
+        }
+        let change = if before_commit.is_empty() {
+            String::new()
+        } else {
+            format!("echo pre > {before_commit}; git add {before_commit};")
+        };
+        install_hook(
+            &repo,
+            "pre-commit",
+            &format!("{change} echo refused >&2; exit 1"),
+        );
+        let error = commit_blocking(repo.path(), "Rejected", true, None).unwrap_err();
+        assert!(error.to_string().contains("refused"), "{error}");
+        assert_eq!(repo.git(&["show", ":a.txt"]), a);
+        assert_eq!(repo.git(&["show", ":b.txt"]), b);
+        assert_eq!(repo.try_git(&["show", ":c.txt"]).status.success(), c);
+    }
 }
 
 /// What a hook staged itself is not rein's to undo.
@@ -4041,8 +4523,9 @@ fn staging_that_lands_before_reins_own_is_kept() {
 fn a_rejected_commit_keeps_what_the_hook_staged() {
     let repo = Repo::new();
     repo.write("a.txt", "changed\n");
-    repo.write("generated.txt", "by the hook\n");
+    repo.write("generated.txt", "untracked\n");
     repo.git(&["add", "a.txt"]);
+    repo.write("a.txt", "newer work\n");
     install_hook(
         &repo,
         "pre-commit",
@@ -4051,7 +4534,56 @@ fn a_rejected_commit_keeps_what_the_hook_staged() {
     let error = commit_blocking(repo.path(), "Rejected", true, None).expect_err("rejected");
     assert!(error.to_string().contains("are still staged"), "{error}");
     assert_eq!(repo.git(&["show", ":b.txt"]), "two\nmore");
-    assert!(porcelain(&repo).contains("A  generated.txt"));
+    assert_eq!(repo.git(&["show", ":a.txt"]), "changed");
+    assert!(porcelain(&repo).contains("?? generated.txt"));
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("a.txt")).unwrap(),
+        "newer work\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_preserves_newer_staging_on_the_same_path_and_restores_a_deleted_sibling() {
+    let repo = Repo::new();
+    std::fs::create_dir(repo.path().join("nested")).unwrap();
+    repo.write("nested/a", "base\n");
+    repo.write("nested/gone", "base\n");
+    repo.git(&["add", "nested"]);
+    repo.git(&["commit", "-m", "nested"]);
+    repo.write("nested/gone", "partial\n");
+    repo.git(&["add", "nested/gone"]);
+    std::fs::remove_file(repo.path().join("nested/gone")).unwrap();
+    repo.write("nested/a", "ours\n");
+    install_hook(
+        &repo,
+        "pre-commit",
+        "echo hook > nested/a; git add nested/a; exit 1",
+    );
+    commit_blocking(&repo.path().join("nested"), "Rejected", true, None).unwrap_err();
+    assert_eq!(repo.git(&["show", ":nested/a"]), "hook");
+    assert_eq!(repo.git(&["show", ":nested/gone"]), "partial");
+    assert!(!repo.path().join("nested/gone").exists());
+}
+
+#[test]
+fn rollback_rechecks_the_checkout_after_taking_the_lock() {
+    let repo = Repo::new();
+    let limit = Duration::from_secs(30);
+    let mut backup = git::IndexBackup::take(repo.path(), limit).unwrap();
+    repo.write("a.txt", "staged\n");
+    backup.before_add();
+    backup.preview_add(repo.path(), &["add", "a.txt"], None, limit);
+    repo.git(&["add", "a.txt"]);
+    backup.staged();
+    assert_eq!(
+        backup.restore(repo.path(), limit, || {
+            assert!(repo.path().join(".git/index.lock").exists());
+            false
+        }),
+        git::Restore::Changed
+    );
+    assert_eq!(repo.git(&["show", ":a.txt"]), "staged");
 }
 
 /// The branch moved while a hook ran, so the index is left alone, and the
@@ -4565,6 +5097,26 @@ fn an_ignored_submodule_still_counts_as_staged() {
     add_moved_gitlink(&repo);
     repo.git(&["config", "diff.ignoreSubmodules", "all"]);
     repo.git(&["add", "nested"]);
+    repo.git(&["config", "diff.submodule", "log"]);
+    repo.write("nested/n.txt", "nested edit only\n");
+    let status = status_blocking(repo.path()).unwrap();
+    assert_eq!(status.staged.paths, ["nested"]);
+    assert_eq!(status.unstaged.count, 0);
+    let draft = commit_input_blocking(repo.path(), false, None).unwrap();
+    assert!(draft.diff.contains("Subproject commit"), "{}", draft.diff);
+    repo.write("a.txt", "also staged\n");
+    repo.git(&["add", "a.txt"]);
+    let draft = commit_input_blocking(repo.path(), false, None).unwrap();
+    assert!(draft.diff.contains("Subproject commit") && draft.diff.contains("also staged"));
+    let limited = commit_input_blocking(repo.path(), false, Some(&["a.txt".into()])).unwrap();
+    assert!(!limited.diff.contains("nested"));
+    repo.git(&[
+        "restore",
+        "--source=HEAD",
+        "--staged",
+        "--worktree",
+        "a.txt",
+    ]);
     let head = repo.head();
     repo.write("new.txt", "selected\n");
     let mut selection = vec!["new.txt".to_owned()];
@@ -4973,7 +5525,7 @@ fn a_new_branch_keeps_partial_staging_and_untracked_files() {
     let before = porcelain(&repo);
     let head = repo.head();
 
-    create_branch_blocking(repo.path(), "rein/widget").expect("create");
+    create_branch_blocking(repo.path(), "rein/widget", None).expect("create");
     let status = status_blocking(repo.path()).expect("status");
     assert_eq!(status.branch.as_deref(), Some("rein/widget"));
     assert_eq!(status.upstream, None, "it tracks nothing yet");
@@ -4987,11 +5539,11 @@ fn a_new_branch_keeps_partial_staging_and_untracked_files() {
         ("@{-1}", "not a valid branch name"),
         ("", "not a valid branch name"),
     ] {
-        let error = create_branch_blocking(repo.path(), name).expect_err(name);
+        let error = create_branch_blocking(repo.path(), name, None).expect_err(name);
         assert!(error.to_string().contains(why), "{name}: {error}");
     }
     repo.git(&["update-ref", "refs/remotes/origin/theirs", "HEAD"]);
-    let error = create_branch_blocking(repo.path(), "theirs").expect_err("on the remote");
+    let error = create_branch_blocking(repo.path(), "theirs", None).expect_err("on the remote");
     assert!(error.to_string().contains("origin already has"), "{error}");
 }
 
@@ -5002,9 +5554,25 @@ fn a_new_branch_in_a_repository_without_commits_moves_head() {
     repo.git(&["init", "-b", "main"]);
     repo.write("a.txt", "one\n");
     repo.git(&["add", "a.txt"]);
-    create_branch_blocking(repo.path(), "first").expect("create");
+    create_branch_blocking(repo.path(), "first", None).expect("create");
     assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/first");
     assert_eq!(porcelain(&repo), "A  a.txt\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_post_checkout_hook_cannot_redirect_a_publish_chain() {
+    let repo = Repo::new();
+    install_hook(
+        &repo,
+        "post-checkout",
+        "git symbolic-ref HEAD refs/heads/main",
+    );
+    assert!(matches!(
+        create_branch_blocking(repo.path(), "made", None),
+        Err(GitActionError::Conflict(_))
+    ));
+    assert!(ref_exists(repo.path(), "refs/heads/made"));
 }
 
 /// A post-checkout hook that fails does so after git switched.
@@ -5013,7 +5581,7 @@ fn a_new_branch_in_a_repository_without_commits_moves_head() {
 fn a_failing_post_checkout_hook_does_not_hide_the_new_branch() {
     let repo = Repo::new();
     install_hook(&repo, "post-checkout", "exit 3");
-    create_branch_blocking(repo.path(), "made").expect("the branch was made");
+    create_branch_blocking(repo.path(), "made", None).expect("the branch was made");
     assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/made");
 }
 
@@ -5053,6 +5621,19 @@ fn a_pin_refuses_a_moved_tip_or_branch_before_a_commit_push_or_pr() {
     pin.head_commit = status_blocking(repo.path()).unwrap().head_commit;
     assert_eq!(pin.head_commit.as_deref(), Some(repo.head().as_str()));
     repo.git(&["switch", "-c", "same-tip"]);
+    let other = commit_target(repo.path(), &CommitBudget::start()).unwrap();
+    repo.git(&["switch", "main"]);
+    check_target(repo.path(), &pin, "pushed").unwrap();
+    assert!(check_captured(repo.path(), &other, &pin, "pushed").is_err());
+    let mut wrong_address = pin.clone();
+    wrong_address.push_url = Some("https://example.invalid/replaced.git".into());
+    assert!(
+        RemotePin::read(repo.path(), "origin")
+            .unwrap()
+            .confirm(Some(&wrong_address))
+            .is_err()
+    );
+    repo.git(&["switch", "same-tip"]);
     assert!(matches!(
         push_pr_checked(
             repo.path(),
@@ -5061,6 +5642,7 @@ fn a_pin_refuses_a_moved_tip_or_branch_before_a_commit_push_or_pr() {
             Deadline::after(OPEN_PR_BUDGET),
             Some(&pin),
             Some(RemotePin::read(repo.path(), "origin").unwrap()),
+            &Cancel::new(),
         ),
         Err(GitActionError::Conflict(_))
     ));
@@ -5068,12 +5650,12 @@ fn a_pin_refuses_a_moved_tip_or_branch_before_a_commit_push_or_pr() {
     repo.git(&["commit", "--allow-empty", "-m", "other"]);
     repo.write("a.txt", "change");
     assert!(matches!(
-        commit_pinned(repo.path(), "wrong", true, None, Some(&pin)),
+        commit_pinned(repo.path(), "wrong", true, None, Some(&pin), None),
         Err(GitActionError::Conflict(_))
     ));
     assert!(repo.git(&["diff", "--cached", "--name-only"]).is_empty());
     assert!(matches!(
-        push_pinned(repo.path(), true, Some(&pin)),
+        push_pinned(repo.path(), true, Some(&pin), &Cancel::new()),
         Err(GitActionError::Conflict(_))
     ));
     assert!(repo.git(&["ls-remote", "origin"]).is_empty());

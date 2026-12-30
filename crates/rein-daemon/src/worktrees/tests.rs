@@ -2935,6 +2935,14 @@ fn a_failed_registration_snapshot_keeps_a_missing_stored_row() {
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert!(!entries[0].exists);
 
+    list_input.stored = vec![stored(&plain.path().join("unmounted"))];
+    let (entries, gone) = compute(&list_input, false);
+    assert!(
+        gone.is_empty(),
+        "an unavailable mount cannot retire the access history"
+    );
+    assert_eq!(entries.len(), 1);
+
     // A successful snapshot in a real repository that does not name the path
     // is proof of absence, so the row can go.
     list_input.stored = vec![stored(&fixture.repo)];

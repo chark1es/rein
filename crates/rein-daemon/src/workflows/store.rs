@@ -1731,12 +1731,13 @@ impl Store {
     /// stays while its parent is active, which may still have to read its
     /// result.
     pub async fn prune(&self, workflow: &str, keep: u32) -> Result<()> {
+        const FINISHED: &str = "('succeeded','stopped','failed','cancelled')";
         sqlx::query(&format!(
             "DELETE FROM workflow_runs WHERE run_id IN (
-                SELECT run_id FROM workflow_runs WHERE workflow = ? AND status NOT IN {ACTIVE}
+                SELECT run_id FROM workflow_runs WHERE workflow = ? AND status IN {FINISHED}
                 ORDER BY created_at DESC, run_id DESC LIMIT -1 OFFSET ?)
              AND (parent_run_id IS NULL OR parent_run_id NOT IN (
-                SELECT run_id FROM workflow_runs WHERE status IN {ACTIVE}))"
+                SELECT run_id FROM workflow_runs WHERE status NOT IN {FINISHED}))"
         ))
         .bind(workflow)
         .bind(i64::from(keep))
@@ -2148,6 +2149,27 @@ mod tests {
             .unwrap();
         assert!(store.asks().await.unwrap().is_empty());
         assert!(store.runs(None, 1).await.unwrap()[0].current_step.is_none());
+    }
+
+    #[tokio::test]
+    async fn retention_keeps_a_status_this_version_cannot_read() {
+        let store = Store::in_memory().await.unwrap();
+        store
+            .insert_run(&run("future", WorkflowRunStatus::Succeeded, 1))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE workflow_runs SET status='future'")
+            .execute(&store.writer)
+            .await
+            .unwrap();
+        store.prune("w", 0).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM workflow_runs")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap(),
+            1
+        );
     }
 
     #[tokio::test]

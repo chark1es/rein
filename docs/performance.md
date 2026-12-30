@@ -286,7 +286,12 @@ otherwise load it lazily (see below).
   does not fit the log is ignored, and the log is replayed. After a crash, the turn that was running
   is read from the end of its thread, once. Startup reads lifecycle snapshots and their tails
   in groups of 64. A thread whose recovery data cannot be decoded stays offline until repair
-  (ADR-302). The supervisor saves changed children in batches and retries failed writes.
+  (ADR-302). An interrupted lifecycle upgrade remembers the threads it migrated. Thread and project
+  folders share a three-second startup check. Late answers are revisited after ten seconds,
+  a minute, then every five minutes while the folder still belongs to the configuration,
+  a thread or a project. Each path has at most one outstanding check. A delayed Git answer
+  updates the thread summary. The supervisor saves changed
+  children in batches and retries failed writes.
 - **Storage and file work stay bounded (ADR-209).** Every SQLite store shares one set of settings
   (`rein_core::wal_store_options`): write-ahead log, no disk wait per commit, the log cut back to
   128 MB after a checkpoint, and `checkpoint_fullfsync` so a checkpoint really reaches a Mac's

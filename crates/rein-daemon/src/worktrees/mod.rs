@@ -26,6 +26,7 @@ pub(crate) mod git;
 pub(crate) mod ownership;
 mod remove_command;
 pub mod settings;
+pub(crate) mod staging;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -449,6 +450,10 @@ pub(crate) async fn sweep_unfinished_creates(threads: &ThreadManager, data_dir: 
 }
 
 impl WorktreeTracker {
+    pub(crate) fn staging_backups(&self) -> PathBuf {
+        self.inner.data_dir.join("git-staging")
+    }
+
     /// Opens the tracker over `<data_dir>/worktrees.db`.
     ///
     /// Call [`Self::start`] once the daemon is ready.
@@ -549,6 +554,8 @@ impl WorktreeTracker {
         if slot.is_some() {
             return;
         }
+        let root = self.staging_backups();
+        tokio::task::spawn_blocking(move || staging::sweep(&root));
         let weak = Arc::downgrade(&self.inner);
         let handle = tokio::spawn(async move {
             let Some(inner) = weak.upgrade() else {
@@ -1906,12 +1913,11 @@ pub(crate) fn compute_listing(
         // replaced the checkout, say) into some other path.
         let path = PathBuf::from(&stored.path);
         // A row of a subagent's worktree is derived live, unless the subagent
-        // never started, and a row whose repository itself is gone can never be
-        // cleared through git: forget both (the store only; nothing on disk is
-        // touched).
+        // never started. An inaccessible repository may be an unmounted
+        // volume. Only a successful registration listing can forget its row.
         let derived = path.starts_with(&input.subagents_root)
             && (stored.origin != WorktreeOrigin::Subagent || index.contains_key(&path));
-        if derived || !Path::new(&stored.repo).is_dir() {
+        if derived {
             gone.push(stored.path.clone());
             continue;
         }

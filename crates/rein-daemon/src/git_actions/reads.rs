@@ -1,0 +1,114 @@
+//! Shared limits apply after identical reads have joined, before any
+//! subprocess deadline starts. Passive work leaves room for the open dialog.
+use super::{GitActionError, blocking};
+use std::path::Path;
+use std::time::Duration;
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+struct Limits {
+    passive: Semaphore,
+    total: Semaphore,
+}
+
+static LIMITS: Limits = Limits {
+    passive: Semaphore::const_new(4),
+    total: Semaphore::const_new(8),
+};
+
+impl Limits {
+    async fn wrap<T: Send + 'static>(
+        &'static self,
+        passive: bool,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> impl FnOnce() -> T + Send + 'static {
+        let permits = self.acquire(passive).await;
+        move || {
+            let _permits = permits;
+            work()
+        }
+    }
+    async fn acquire(&self, passive: bool) -> (Option<SemaphorePermit<'_>>, SemaphorePermit<'_>) {
+        let background = if passive {
+            Some(self.passive.acquire().await.expect("static semaphore"))
+        } else {
+            None
+        };
+        (
+            background,
+            self.total.acquire().await.expect("static semaphore"),
+        )
+    }
+}
+
+/// Move both permits into the blocking closure. Dropping the caller does
+/// not free a slot occupied by a still-running Git command.
+pub(crate) async fn admitted<T: Send + 'static>(
+    passive: bool,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> impl FnOnce() -> T + Send + 'static {
+    LIMITS.wrap(passive, work).await
+}
+
+pub(super) async fn read<T: Send + 'static>(
+    passive: bool,
+    work: impl FnOnce() -> Result<T, GitActionError> + Send + 'static,
+) -> Result<T, GitActionError> {
+    blocking(admitted(passive, work).await).await
+}
+
+/// A lock can belong to a different checkout than the repository's main
+/// index. Resolve it through Git before starting filters on the private copy.
+pub(super) fn wait_for_index(workspace: &Path) -> Result<(), GitActionError> {
+    let Some(index) = super::git::index_path(workspace, super::STATUS_TIMEOUT) else {
+        return Ok(());
+    };
+    let lock = index.with_file_name("index.lock");
+    for delay in [25, 50, 100, 200, 400, 800, 0] {
+        match lock.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => {
+                return Err(GitActionError::Local(
+                    "Could not check whether Git is updating its index.".into(),
+                ));
+            }
+            Ok(_) if delay > 0 => std::thread::sleep(Duration::from_millis(delay)),
+            Ok(_) => break,
+        }
+    }
+    Err(GitActionError::Locked {
+        path: lock.display().to_string(),
+        ref_changed: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn passive_reads_leave_capacity_and_a_running_worker_holds_it_after_cancellation() {
+        static TEST: Limits = Limits {
+            passive: Semaphore::const_new(1),
+            total: Semaphore::const_new(2),
+        };
+        let limits = &TEST;
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let worker = limits
+            .wrap(true, move || {
+                let _ = entered.send(());
+                let _ = hold.recv_timeout(Duration::from_secs(5));
+            })
+            .await;
+        let task = tokio::task::spawn_blocking(worker);
+        started.await.unwrap();
+        task.abort();
+        let interactive = limits.acquire(false).await;
+        assert!(limits.total.try_acquire().is_err());
+        drop(interactive);
+        assert!(limits.passive.try_acquire().is_err());
+        release.send(()).unwrap();
+        task.await.unwrap();
+        assert_eq!(limits.total.available_permits(), 2);
+    }
+}

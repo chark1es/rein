@@ -8075,6 +8075,25 @@ impl ThreadManager {
         options: ThreadManagerOptions,
         attachments: Option<Arc<dyn AttachmentResolver>>,
     ) -> Result<Self, ManagerError> {
+        Self::open_checked(
+            &mut Default::default(),
+            journal,
+            harnesses,
+            local_host,
+            options,
+            attachments,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_checked(
+        startup: &mut crate::fs::startup::StartupPaths,
+        journal: Arc<dyn Journal>,
+        harnesses: Arc<dyn crate::harnesses::HarnessCatalog>,
+        local_host: HostId,
+        options: ThreadManagerOptions,
+        attachments: Option<Arc<dyn AttachmentResolver>>,
+    ) -> Result<Self, ManagerError> {
         let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
         let clock = options
             .clock
@@ -8258,7 +8277,7 @@ impl ThreadManager {
         let _ = inner.self_weak.set(Arc::downgrade(&inner));
         let manager = Self { inner };
 
-        manager.inner.restore().await?;
+        manager.inner.restore(startup).await?;
         Ok(manager)
     }
 
@@ -9711,6 +9730,14 @@ impl ThreadManager {
             .get()
             .into_iter()
             .flat_map(|held| held.keys().cloned())
+            .chain(
+                self.inner
+                    .unknown_runs
+                    .get()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(_, child)| child.clone()),
+            )
             .collect()
     }
 
@@ -19327,6 +19354,7 @@ impl ThreadManager {
             threads.values().cloned().collect()
         };
         let mut paths = Vec::new();
+        let mut seen = HashSet::new();
         for handle in handles {
             let record = handle.read().await;
             let workspace = record.meta.workspace_path.clone();
@@ -19334,12 +19362,50 @@ impl ThreadManager {
             // too: nothing may sweep them as an unfinished create (ADR-278).
             let checkouts = self.folder_checkouts(&record.meta.thread_id);
             for path in std::iter::once(workspace).chain(checkouts) {
-                if !path.is_empty() && !paths.contains(&path) {
+                if !path.is_empty() && seen.insert(path.clone()) {
                     paths.push(path);
                 }
             }
         }
         paths
+    }
+
+    /// Fill only the missing startup hints. A checkout restored or changed
+    /// while the probe was running keeps its own newer branch information.
+    pub(crate) async fn publish_workspace_facts(
+        &self,
+        facts: &HashMap<String, (Option<String>, bool)>,
+    ) {
+        if facts.is_empty() {
+            return;
+        }
+        let handles: Vec<_> = self.inner.threads.lock().await.values().cloned().collect();
+        for handle in handles {
+            if !facts.contains_key(&handle.read().await.meta.workspace_path) {
+                continue;
+            }
+            let mut record = handle.lock().await;
+            let Some((branch, linked)) = facts.get(&record.meta.workspace_path) else {
+                continue;
+            };
+            if record.closed
+                || self.is_closing()
+                || self.quarantined(&record.meta.thread_id)
+                || record.linked_worktree
+            {
+                continue;
+            }
+            if !*linked && (record.branch.is_some() || branch.is_none()) {
+                continue;
+            }
+            if record.branch.is_none() {
+                record.branch = branch.clone();
+            }
+            record.linked_worktree = *linked;
+            if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
+                tracing::warn!(%error,"could not publish delayed workspace details");
+            }
+        }
     }
 
     /// Searches message text and linked pull requests of the top-level
@@ -20482,6 +20548,11 @@ impl Inner {
         let mut recheck_failed = false;
         for handle in handles {
             let mut record = handle.lock().await;
+            if self.supervisor_held(&record.meta.thread_id) {
+                // Even an absent ledger row cannot release a parked prompt
+                // when the supervisor could not establish its owner.
+                continue;
+            }
             let key = record.meta.thread_id.as_str().to_owned();
             let before = record.signature(&self.options.settings, self.now());
             let restored_parked = std::mem::take(&mut record.restored_parked);
@@ -22686,7 +22757,10 @@ impl Inner {
         self.learned_context_window(record.meta.harness, &run?.model)
     }
 
-    async fn restore(self: &Arc<Self>) -> Result<(), ManagerError> {
+    async fn restore(
+        self: &Arc<Self>,
+        startup: &mut crate::fs::startup::StartupPaths,
+    ) -> Result<(), ManagerError> {
         let mut damaged = Vec::new();
         let metas = self
             .journal
@@ -22720,6 +22794,13 @@ impl Inner {
         } else {
             None
         };
+        let mut migrated = match (migration_anchor, self.journal.sql_pool()) {
+            (Some(anchor), Some(pool)) => crate::journal::upkeep::migrated_threads(pool, anchor)
+                .await
+                .map_err(|error| ManagerError::Internal(error.to_string()))?,
+            _ => HashSet::new(),
+        };
+        let previous_count = migrated.len();
         let mut migration_failed = !damaged.is_empty();
         let mut quarantined = HashMap::new();
         for held in damaged {
@@ -22733,8 +22814,14 @@ impl Inner {
         }
         // Every thread's branch and checkout kind, read once per workspace
         // and off the async workers (ADR-125).
-        let workspace_facts =
-            probe_workspaces(metas.iter().map(|meta| meta.workspace_path.clone())).await;
+        if let Some(folders) = &startup.folders {
+            for meta in &metas {
+                startup.roots.extend(folders.checkouts(&meta.thread_id));
+            }
+        }
+        let workspace_facts = startup
+            .probe(metas.iter().map(|meta| meta.workspace_path.clone()))
+            .await;
         // Every harness compaction the old daemon left running, found for
         // all threads in one indexed read (ADR-245): a record is open only
         // in the daemon that saw it start, so each one is closed below,
@@ -22756,10 +22843,14 @@ impl Inner {
         let mut states = HashMap::new();
         let mut native = None;
         if let Some(reader) = self.journal.recovery_reader() {
-            if !migrate {
-                states = crate::journal::upkeep::restore_states(reader, &metas)
-                    .await
-                    .map_err(|error| ManagerError::Internal(error.to_string()))?;
+            if !migrate || !migrated.is_empty() {
+                states = crate::journal::upkeep::restore_states(
+                    reader,
+                    &metas,
+                    migrate.then_some(&migrated),
+                )
+                .await
+                .map_err(|error| ManagerError::Internal(error.to_string()))?;
             }
             native = Some(
                 crate::journal::upkeep::native_threads(reader)
@@ -22780,7 +22871,9 @@ impl Inner {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(start_id, meta.thread_id.clone());
             }
-            let state = if let Some(anchor) = migration_anchor {
+            let state = if let Some(anchor) =
+                migration_anchor.filter(|_| !migrated.contains(&meta.thread_id))
+            {
                 let mut domain = match self.journal.read_domain(&meta.thread_id).await {
                     Ok(domain) => domain,
                     Err(error) if error.is_damaged_row() => {
@@ -22799,7 +22892,10 @@ impl Inner {
                 );
                 if !events.is_empty() {
                     match self.journal.append(&meta, &events, &[]).await {
-                        Ok(_) => domain.extend(events),
+                        Ok(_) => {
+                            domain.extend(events);
+                            migrated.insert(meta.thread_id.clone());
+                        }
                         Err(error) => {
                             // The thread keeps its replayed state and the
                             // migration runs again at the next start.
@@ -22807,6 +22903,8 @@ impl Inner {
                             tracing::error!(%error, thread = %meta.thread_id, "could not migrate a thread's lifecycle");
                         }
                     }
+                } else {
+                    migrated.insert(meta.thread_id.clone());
                 }
                 apply_all(ThreadState::new(meta.created_at), &domain)
             } else if let Some(state) = states.remove(&meta.thread_id) {
@@ -23181,6 +23279,14 @@ impl Inner {
                 "saved thread unreadable, holding its work and folders until repair");
         }
         let _ = self.quarantined.set(quarantined);
+        if migration_failed
+            && migrated.len() > previous_count
+            && let (Some(anchor), Some(pool)) = (migration_anchor, self.journal.sql_pool())
+            && let Err(error) =
+                crate::journal::upkeep::save_migrated_threads(pool, anchor, &migrated).await
+        {
+            tracing::warn!(%error,"could not save lifecycle migration progress");
+        }
         if migrate && !migration_failed {
             self.journal
                 .mark_migration_applied(crate::thread_lifecycle::LIFECYCLE_V2)
@@ -32912,37 +33018,8 @@ pub(crate) fn expand_home(path: &str) -> String {
     }
 }
 
-/// How many workspaces startup probes at once.
-const RESTORE_PROBES: usize = 8;
-
-/// Each distinct workspace's branch and whether it is a linked worktree, for
-/// restoring threads: one probe per workspace however many threads share it,
-/// on blocking threads, [`RESTORE_PROBES`] at a time. The git files answer
-/// most; git (bounded by its deadline) answers the rest.
-async fn probe_workspaces(
-    workspaces: impl Iterator<Item = String>,
-) -> HashMap<String, (Option<String>, bool)> {
-    use futures::StreamExt as _;
-    let unique: std::collections::BTreeSet<String> = workspaces.collect();
-    futures::stream::iter(unique)
-        .map(|workspace| async move {
-            let probed = workspace.clone();
-            let facts = tokio::task::spawn_blocking(move || {
-                crate::fs::git::branch_and_linked(std::path::Path::new(&probed))
-            })
-            .await
-            .unwrap_or_default();
-            (workspace, facts)
-        })
-        .buffer_unordered(RESTORE_PROBES)
-        .collect()
-        .await
-}
-
 #[cfg(test)]
 mod restore_probe_tests {
-    use super::probe_workspaces;
-
     fn git(dir: &std::path::Path, args: &[&str]) {
         let status = std::process::Command::new("git")
             .arg("-C")
@@ -32988,7 +33065,9 @@ mod restore_probe_tests {
             .map(|n| checkouts[n % 5].to_string_lossy().into_owned())
             .collect();
         let before = crate::worktrees::git::spawns_under(root.path());
-        let facts = probe_workspaces(workspaces.into_iter()).await;
+        let facts = crate::fs::startup::StartupPaths::default()
+            .probe(workspaces.into_iter())
+            .await;
         let spawned = crate::worktrees::git::spawns_under(root.path()) - before;
         assert_eq!(facts.len(), 5);
         assert_eq!(
@@ -33751,6 +33830,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_delayed_workspace_check_republishes_the_branch_and_checkout_kind() {
+        let host = HostId::new("host_test");
+        let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        let id = ThreadId::new("late");
+        let mut meta = ThreadMeta::for_tests(
+            id.clone(),
+            host.clone(),
+            HarnessKind::ClaudeCode,
+            Utc::now(),
+        );
+        meta.workspace_path = "/missing/mount".to_owned();
+        journal.upsert_thread(&meta).await.unwrap();
+        let manager = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+        let mut events = manager.subscribe();
+        manager
+            .publish_workspace_facts(&HashMap::from([(
+                meta.workspace_path,
+                (Some("back".into()), true),
+            )]))
+            .await;
+        assert!(
+            matches!(events.try_recv().unwrap().event,Event::ThreadUpserted(summary) if summary.branch.as_deref()==Some("back"))
+        );
+        assert!(
+            manager
+                .inner
+                .handle(&id)
+                .await
+                .unwrap()
+                .read()
+                .await
+                .linked_worktree
+        );
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn damaged_recovery_rows_keep_their_ids_and_bytes_until_repaired() {
         let host = HostId::new("host_test");
         let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
@@ -33806,6 +33922,22 @@ mod tests {
                 .thread_summary(&ThreadId::new("healthy"))
                 .await
                 .is_some()
+        );
+        let anchor = journal
+            .migration_started(crate::thread_lifecycle::LIFECYCLE_V2, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::journal::upkeep::migrated_threads(pool, anchor)
+                .await
+                .unwrap(),
+            HashSet::from([ThreadId::new("healthy")])
+        );
+        assert!(
+            !journal
+                .migration_applied(crate::thread_lifecycle::LIFECYCLE_V2)
+                .await
+                .unwrap()
         );
         let workspace = tempfile::tempdir().unwrap();
         manager

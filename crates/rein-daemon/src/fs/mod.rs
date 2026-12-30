@@ -26,10 +26,12 @@ mod find;
 pub mod git;
 pub mod git_diff;
 mod guard;
+pub(crate) mod heads;
 pub mod line_count;
 pub mod paths;
 pub mod search;
 pub mod snapshots;
+pub(crate) mod startup;
 pub mod text;
 pub mod trash;
 pub mod watcher;
@@ -90,6 +92,7 @@ pub struct FsService {
     trash: trash::TrashStore,
     audit_lock: Mutex<()>,
     search_seq: AtomicU64,
+    heads: heads::Heads,
     pub(crate) git_changes: tokio::sync::broadcast::Sender<(u64, String)>,
     /// One `git status` per repository at a time for folder listings, shared
     /// by every listing it covers (ADR-125). Exact: a listing never gets
@@ -149,6 +152,7 @@ impl FsService {
             trash,
             audit_lock: Mutex::new(()),
             search_seq: AtomicU64::new(0),
+            heads: Default::default(),
             git_changes: tokio::sync::broadcast::channel(64).0,
             statuses: Arc::new(Coalescer::new(Duration::ZERO, 64)),
             files: Arc::default(),
@@ -163,8 +167,13 @@ impl FsService {
     /// [`FsService::workspace`], which canonicalises their input and compares it
     /// against this list.
     pub fn allow_root(&self, path: impl AsRef<Path>) -> Result<PathBuf, FsError> {
+        let canonical = Self::check_root(path.as_ref())?;
+        self.register_root(canonical.clone());
+        Ok(canonical)
+    }
+
+    fn check_root(path: &Path) -> Result<PathBuf, FsError> {
         let canonical = path
-            .as_ref()
             .canonicalize()
             .map_err(|error| FsError::NotFound(format!("workspace root: {error}")))?;
         if !canonical.is_dir() {
@@ -173,16 +182,17 @@ impl FsService {
                 canonical.display()
             )));
         }
+        Ok(canonical)
+    }
+
+    fn register_root(&self, canonical: PathBuf) {
         let mut roots = self
             .roots
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !roots.iter().any(|root| root.canonical == canonical) {
-            roots.push(Root {
-                canonical: canonical.clone(),
-            });
+            roots.push(Root { canonical });
         }
-        Ok(canonical)
     }
 
     /// Authorises every root named in `REIN_WORKSPACE_ROOTS` (`:`-separated).
@@ -275,9 +285,14 @@ impl FsService {
                     move || {
                         let root = key.clone();
                         async move {
-                            tokio::task::spawn_blocking(move || Arc::new(git::status_map(&root)))
-                                .await
-                                .unwrap_or_default()
+                            tokio::task::spawn_blocking(
+                                crate::git_actions::reads::admitted(true, move || {
+                                    Arc::new(git::status_map(&root))
+                                })
+                                .await,
+                            )
+                            .await
+                            .unwrap_or_default()
                         }
                     },
                 )
