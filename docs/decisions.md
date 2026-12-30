@@ -23992,3 +23992,58 @@ These checks are optional and advertised in the hello. Older peers keep their ex
 Clients have to keep each cursor with the boot that issued it. Changing that id on receipt of a new
 hello would bless exactly the history that needs checking. A restored backup taken at 100 still
 refuses the old boot's 120 after different work has reached 125. A normal restart can replay the gap.
+
+## ADR-325: The app acts on what was on screen, and believes what the daemon says of it
+
+**Status:** accepted. Extends ADR-094, ADR-112, ADR-302, ADR-313, ADR-322 and ADR-324.
+
+### Context
+
+ADR-313, ADR-314 and ADR-324 gave the daemon optional checks and facts that the app did not use yet. It guessed
+the permission of a running turn, matched some messages by their words, sent queue actions without saying
+what they were about, and could follow on from a cursor whose history a backup had replaced.
+
+### Decision
+
+**A field goes only to a daemon whose hello, on this very connection, offers it.** Everything else stays as it is with
+an older one. An answer is compared beside its effect, and a conflict is never repeated by itself.
+
+#### Threads, queue and reconnecting
+
+- **The turn's own mode is shown where the summary says it.** `turnModes.ts` guesses only without it. After a skipped
+  gap nothing is called unknown then: the list on its way says the mode, and "Maybe" for a moment would be a
+  change nobody made. If an older daemon takes its place, the turn may still have the last mode that was said.
+- **A queue action names the revision of the row that was pressed.** On a conflict the queue is read again. Only when
+  that row has another revision is it called changed. An edit keeps its words and notes the revision that is
+  on screen by then, so the next Save replaces what the person could see. The revision is kept with an unsaved
+  edit on this device. After a save that was overtaken by more typing, the edit goes on from the row that
+  holds exactly what was saved.
+- **A waiting message is one's own by `client_message_id` alone.** Words decide only with a daemon that names none.
+  A reply whose answer was lost is settled by its queue row, as it is by its transcript row.
+- **A side question has one id until the daemon answers it,** by computer, thread and words, together with the turn it
+  was first asked at. A refusal or an answer ends it. It is held in memory: after a reload the side chat that was
+  started is in the tab, and the question is in the form.
+- **A cursor keeps the run that issued it,** in the client and in the device's saved list, until another run has answered a
+  subscribe. A hello never changes it. The first subscribe goes out with the hello, so it cannot carry
+  the run. The app asks a second time when the hello names another run, and drops the first replay unread. That
+  costs one round trip and one more replay of the gap after a restart, and nothing on any other reconnect. Sending
+  the field unasked would save it, but a field that is only sometimes understood is what this record avoids.
+- **After a skipped gap the end of the conversation on screen is asked for ahead of the list.** What is on screen
+  stays until its replacement is whole, takes no event, and nothing follows on from it.
+- **Transcripts saved on the device go only when the journal ends before the cursor.** A gap that was too long to replay
+  gives the same answer as a history that was replaced and grew past the cursor, and a night of work
+  is such a gap. Deleting then would take the offline copies away every other morning. A saved transcript is never
+  followed on from: it is labelled as a saved copy and read whole when it is opened.
+- **The count of unreadable conversations is watched by a second subscribe,** after the handshake and from this client's
+  own cursor. From the live edge, the daemon would skip an event that it had not forwarded yet. When the
+  number falls, the thread list is read, since no event brings a repaired conversation. A list asked for
+  before a count does not undo it.
+- **An answer to a question from before a restart notes what it carries before it goes.** The thread can say that the
+  question is over ahead of the reply, and the words must not come back to the composer then. Once taken, the card
+  cannot be pressed again.
+
+### Consequences
+
+- For a moment after a restart, the daemon sends the gap twice.
+- Offline, a transcript saved before a backup was put back can show turns that the computer no longer has.
+- A side question whose answer was lost right before a reload can be asked twice.

@@ -764,6 +764,11 @@
     "addedToDraft": {
       "title": "Añadido al borrador del hilo",
       "description": "Se envía cuando pulses Enviar en el compositor."
+    },
+    "queueChanged": {
+      "title": "Este mensaje se cambió en otro sitio.",
+      "edit": "Tu edición sigue en el cuadro. Mira el mensaje en el hilo y guarda otra vez para reemplazarlo.",
+      "other": "Míralo de nuevo y pulsa otra vez si todavía quieres hacerlo."
     }
   },
   "homeWidget": {

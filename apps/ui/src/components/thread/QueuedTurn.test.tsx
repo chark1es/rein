@@ -106,6 +106,7 @@ function renderQueued(
     ...message,
     message_id: `qm_${index}`,
     text: `message ${index}`,
+    revision: index,
     steerable: options.steerable ?? true,
     delivery_unknown: options.deliveryUnknown ?? false,
   }));
@@ -155,9 +156,9 @@ describe("QueuedTurn", () => {
       screen.getByText("May have been delivered; sending again adds a second copy"),
     ).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Send again" }));
-    expect(mock.sendQueuedNow).toHaveBeenCalledWith("th_one", "qm_0");
+    expect(mock.sendQueuedNow).toHaveBeenCalledWith("th_one", "qm_0", 0);
     fireEvent.click(screen.getByRole("button", { name: "Discard" }));
-    expect(mock.removeQueuedMessage).toHaveBeenCalledWith("th_one", "qm_0");
+    expect(mock.removeQueuedMessage).toHaveBeenCalledWith("th_one", "qm_0", 0);
   });
 
   it("never sends or removes the message that moved up under the finger", () => {
@@ -190,6 +191,7 @@ describe("QueuedTurn", () => {
     ["other files", { attachments: [{ id: "b" }] as never }, {}],
     ["the files in another order", { attachments: [{ id: "c" }, { id: "a" }] as never }, {}],
     ["words that may have arrived", { delivery_unknown: true }, {}],
+    ["words changed and changed back", { revision: 2 }, {}],
     ["another turn", {}, { active_turn_id: "turn_2" }],
     ["no turn", {}, { active_turn_id: null, agent_state: "idle" } as never],
     ["a turn it waits for now", { steerable: false }, {}],
@@ -219,7 +221,7 @@ describe("QueuedTurn", () => {
   it("offers Send now, Edit and Remove", () => {
     renderQueued();
     fireEvent.click(screen.getByRole("button", { name: "Send now" }));
-    expect(mock.sendQueuedNow).toHaveBeenCalledWith("th_one", "qm_0");
+    expect(mock.sendQueuedNow).toHaveBeenCalledWith("th_one", "qm_0", 0);
 
     const heard: CustomEvent[] = [];
     const listener = (event: Event) => heard.push(event as CustomEvent);
@@ -229,15 +231,15 @@ describe("QueuedTurn", () => {
     expect(heard[0]?.detail).toMatchObject({ threadId: "th_one", message: { message_id: "qm_0" } });
 
     fireEvent.click(screen.getByRole("button", { name: "Remove" }));
-    expect(mock.removeQueuedMessage).toHaveBeenCalledWith("th_one", "qm_0");
+    expect(mock.removeQueuedMessage).toHaveBeenCalledWith("th_one", "qm_0", 0);
   });
 
   it("reorders and disables the edges", () => {
     renderQueued({ index: 1, total: 3 });
     fireEvent.click(screen.getByRole("button", { name: "Move up" }));
-    expect(mock.moveQueuedMessage).toHaveBeenCalledWith("th_one", "qm_1", "up");
+    expect(mock.moveQueuedMessage).toHaveBeenCalledWith("th_one", "qm_1", "up", 1);
     fireEvent.click(screen.getByRole("button", { name: "Move down" }));
-    expect(mock.moveQueuedMessage).toHaveBeenLastCalledWith("th_one", "qm_1", "down");
+    expect(mock.moveQueuedMessage).toHaveBeenLastCalledWith("th_one", "qm_1", "down", 1);
 
     cleanup();
     renderQueued({ index: 0, total: 2 });

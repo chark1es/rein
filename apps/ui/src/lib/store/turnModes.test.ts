@@ -79,6 +79,52 @@ describe("the mode a running turn may still have", () => {
     },
   );
 
+  describe("where the daemon says it", () => {
+    const says = (
+      runtime_mode: RuntimeMode,
+      turn_runtime_mode: RuntimeMode | undefined,
+      turn: string | null = "turn_1",
+    ) =>
+      ({
+        ...summary("codex", runtime_mode, turn),
+        ...(turn_runtime_mode ? { turn_runtime_mode } : {}),
+      }) as ThreadSummary;
+
+    it("is the daemon's word, also for an app that never saw the change", () => {
+      noteTurnMode("t", says("approval_required", "full_access"), working);
+      expect(heldTurnMode("t")).toBe("full_access");
+      // A stricter turn under a looser choice, which no guess would claim.
+      noteTurnMode("t", says("full_access", "approval_required"), working);
+      expect(heldTurnMode("t")).toBe("approval_required");
+      // Taken up: the thread's choice alone did not change.
+      noteTurnMode("t", says("full_access", "full_access"), working);
+      expect(heldTurnMode("t")).toBeNull();
+    });
+
+    it("goes with its turn, and is not the next one's", () => {
+      noteTurnMode("t", says("approval_required", "full_access"), working);
+      noteTurnMode("t", says("approval_required", "approval_required", "turn_2"));
+      expect(heldTurnMode("t")).toBeNull();
+      noteTurnMode("t", says("approval_required", "full_access", "turn_3"));
+      noteTurnMode("t", says("approval_required", undefined, null));
+      expect(heldTurnMode("t")).toBeNull();
+    });
+
+    it("needs no guess after a gap, unless a daemon that says none answers", () => {
+      noteTurnMode("t", says("approval_required", "approval_required"), working);
+      noteTurnGap(null, { t: working });
+      expect(turnModeUnknown("t")).toBe(false);
+      noteTurnMode("t", says("approval_required", undefined), working);
+      expect(turnModeUnknown("t")).toBe(true);
+    });
+
+    it("leaves the last one said when an older daemon takes over", () => {
+      noteTurnMode("t", says("approval_required", "full_access"), working);
+      noteTurnMode("t", says("approval_required", undefined), working);
+      expect(heldTurnMode("t")).toBe("full_access");
+    });
+  });
+
   it("is noticed on every computer, also of a thread that is not open", () => {
     const listeners = new Set<() => void>();
     let state = {

@@ -984,7 +984,8 @@ export function sentOnce(body: ClientRequest): boolean {
  * Requests that are safe to send a second time: the reads `repeatable.ts`
  * names, a thread start that carries a start id (the daemon runs one start id
  * once, ADR-062), a message that carries a client message id when the daemon
- * deduplicates them (`hello.client_message_ids`, ADR-093), and, only to a
+ * deduplicates them (`hello.client_message_ids`, ADR-093), a side question under its
+ * start id when the daemon joins repeats (`hello.side_chat_start_ids`), and, only to a
  * daemon that reports `hello.idempotent_actions`, the thread actions, a Stop
  * that names the turn it meant and an approval answer, each sent wrapped in
  * `once` (ADR-210). An older daemon would apply a second copy on top of a
@@ -995,9 +996,11 @@ export function isIdempotent(
   body: ClientRequest,
   clientMessageIds: boolean,
   idempotentActions = false,
+  sideChatStartIds = false,
 ): boolean {
   if (body.type === "create_thread") return body.start_id !== undefined;
   if (body.type === "send_message") return clientMessageIds && body.client_message_id !== undefined;
+  if (body.type === "start_side_chat") return sideChatStartIds && body.start_id !== undefined;
   // A Stop that names no turn could stop the next one, or end a wait.
   if (body.type === "interrupt") return idempotentActions && body.turn_id !== undefined;
   if (ONCE_ACTIONS.has(body.type)) return idempotentActions;
@@ -1262,6 +1265,9 @@ export class ReinClient {
   private readonly availableListeners = new Set<(version: string | null) => void>();
   private readonly threadGroupsListeners = new Set<(enabled: boolean) => void>();
   private readonly threadMovesListeners = new Set<(enabled: boolean) => void>();
+  private readonly damagedThreadsListeners = new Set<(count: number) => void>();
+  /** A count of unreadable threads that came before its hello's ready was sent. */
+  private heldDamaged: number | undefined;
   /** This computer's Labs → Devices switch; `null` from a daemon without devices (ADR-153). */
   private devicesNow: boolean | null = null;
   private readonly devicesListeners = new Set<(enabled: boolean | null) => void>();
@@ -1313,6 +1319,17 @@ export class ReinClient {
    * frames that arrive live after the reply.
    */
   private ackSeq = 0;
+  /**
+   * The daemon run (`hello.daemon_boot_id`) that issued the two cursors above, once
+   * its subscribe was answered; null when none is known. A new hello never changes it:
+   * the daemon that comes back has to say itself whether it still has what that run
+   * wrote (ADR-325).
+   */
+  private cursorBootId: string | null = null;
+  /** This socket's subscribe was accepted: the cursors above are this daemon run's. */
+  private subscribeAccepted = false;
+  /** That answer's journal ends before the cursor asked from: what was read above it is gone. */
+  private historyReplaced = false;
   /** Events between socket open and the subscribe reply, sorted on flush. */
   private replaying = false;
   private replayBuffer: EventEnvelope[] = [];
@@ -1584,6 +1601,9 @@ export class ReinClient {
   /** Whether a webhook task keeps its filters (`hello.schedule_filters`, ADR-268). */
   private scheduleFiltersSupported = false;
   private restartQuestionsSupported = false;
+  private queueRevisionsSupported = false;
+  private sideChatStartIdsSupported = false;
+  private damagedCountsSupported = false;
   private scheduleRevisionSupported = false;
   private projectOverrideFieldsSupported = false;
   /** Whether the daemon answers the MCP editor's `create`/`update` (`hello.mcp_edits`). */
@@ -1667,9 +1687,16 @@ export class ReinClient {
     );
   }
 
-  /** The journal position this client has caught up to, for saving with its threads. */
-  cursor(): { journalId: string | null; seq: number } {
-    return { journalId: this.journalId, seq: Math.max(this.lastSeq, this.ackSeq) };
+  /**
+   * The journal position this client has caught up to, for saving with its threads,
+   * and the daemon run that issued it.
+   */
+  cursor(): { journalId: string | null; seq: number; bootId?: string } {
+    return {
+      journalId: this.journalId,
+      seq: Math.max(this.lastSeq, this.ackSeq),
+      ...(this.cursorBootId === null ? {} : { bootId: this.cursorBootId }),
+    };
   }
 
   start(): void {
@@ -1895,6 +1922,16 @@ export class ReinClient {
   }
 
   /**
+   * Another number of threads this connection's computer cannot read, also after a
+   * repair on another device (`hello.thread_recovery_counts`, ADR-325). A count that
+   * came before the ready of its hello is in that ready.
+   */
+  onDamagedThreadsChanged(listener: (count: number) => void): () => void {
+    this.damagedThreadsListeners.add(listener);
+    return () => this.damagedThreadsListeners.delete(listener);
+  }
+
+  /**
    * This connection's computer changed its colour after its hello
    * (ADR-150). An older daemon never sends it.
    */
@@ -2110,6 +2147,19 @@ export class ReinClient {
 
   get restartQuestions(): boolean {
     return this.restartQuestionsSupported;
+  }
+
+  /**
+   * Whether the daemon last reached compares the version of a queued message that an
+   * action names, and says which send a row came from (ADR-325).
+   */
+  get queueRevisions(): boolean {
+    return this.queueRevisionsSupported;
+  }
+
+  /** Whether a side question asked again under its id is asked once (ADR-325). */
+  get sideChatStartIds(): boolean {
+    return this.sideChatStartIdsSupported;
   }
 
   get scheduleRevision(): boolean {
@@ -2421,7 +2471,12 @@ export class ReinClient {
     // bare to an older daemon could land twice.
     const actionId = sentOnce(body) && this.idempotentActionsSupported ? newActionId() : undefined;
     const resendable = () =>
-      isIdempotent(body, this.clientMessageIdsSupported, this.idempotentActionsSupported) &&
+      isIdempotent(
+        body,
+        this.clientMessageIdsSupported,
+        this.idempotentActionsSupported,
+        this.sideChatStartIdsSupported,
+      ) &&
       (!sentOnce(body) || actionId !== undefined);
     // The drop that cut off a copy already written. Whatever goes wrong after
     // it (a reconnect that never finishes, a socket that closes again before
@@ -2612,7 +2667,8 @@ export class ReinClient {
     ) {
       frame.body = { ...frame.body, long_push: true };
     }
-    if (body.type === "subscribe") {
+    // The one for the count of unreadable threads closes no replay ({@link watchDamagedThreads}).
+    if (body.type === "subscribe" && !("watch_damaged_threads" in body)) {
       // Remember the request so a late answer (after the request's own
       // timeout) can still close the replay at the boundary it names.
       const subscribe = body as Extract<ClientRequest, { type: "subscribe" }>;
@@ -2790,6 +2846,26 @@ export class ReinClient {
     }
   }
 
+  /**
+   * Asks for the count of unreadable threads and its changes. A hello has to offer it
+   * first, and the subscribe went out with the hello, so this is a second one, after
+   * the handshake and with nobody waiting for it. It names this client's own cursor: a
+   * live-edge subscribe on a connection that already streams would let the daemon skip
+   * an event it has not forwarded yet, and one sent twice is dropped by its sequence.
+   */
+  private watchDamagedThreads(): void {
+    const topics = this.options.topics ?? ["all"];
+    if (!this.damagedCountsSupported || !topics.some((it) => it === "all" || it === "threads"))
+      return;
+    // Without an answer the count comes with the next hello and list, as before.
+    void this.request({
+      type: "subscribe",
+      topics,
+      since_seq: Math.max(this.lastSeq, this.ackSeq),
+      watch_damaged_threads: true,
+    }).catch(() => undefined);
+  }
+
   private async performHello(): Promise<void> {
     // The socket this hello runs on. It can close, or another hello can take
     // over, during any wait below; from then on this one changes nothing.
@@ -2815,6 +2891,7 @@ export class ReinClient {
       // verifies `journal_id` and `thread_watch` so a stale/changed journal can
       // never flush wrong-journal events to listeners (ADR-094, ADR-178).
       this.skippedReplay = false;
+      this.subscribeAccepted = false;
       this.holdingSubscribeFinish = false;
       this.deferredSubscribeResult = null;
       let pipelinedSubscribe: {
@@ -2822,6 +2899,7 @@ export class ReinClient {
         followedThreads: string[] | null;
         sinceSeq: number | null;
         seedJournalId: string | null;
+        bootId: string | null;
       } | null = null;
 
       const existingCursor = Math.max(this.lastSeq, this.ackSeq);
@@ -2860,6 +2938,7 @@ export class ReinClient {
           followedThreads,
           sinceSeq,
           seedJournalId,
+          bootId: existingCursor > 0 ? this.cursorBootId : (settledSeed?.bootId ?? null),
         };
       }
 
@@ -2885,6 +2964,7 @@ export class ReinClient {
       this.holdingAvailable = true;
       this.heldAvailable = undefined;
       this.heldAppearance = undefined;
+      this.heldDamaged = undefined;
       this.accountLimitsSupported = hello.account_limits ?? false;
       this.usagePricesSupported = hello.usage_prices ?? false;
       this.usageHiddenModelsSupported = hello.usage_hidden_models ?? false;
@@ -2930,6 +3010,10 @@ export class ReinClient {
       this.journalSpaceSupported = hello.journal_space ?? false;
       this.scheduleFiltersSupported = hello.schedule_filters ?? false;
       this.restartQuestionsSupported = hello.restart_questions ?? false;
+      this.queueRevisionsSupported = hello.queue_message_revisions ?? false;
+      this.sideChatStartIdsSupported = hello.side_chat_start_ids ?? false;
+      this.damagedCountsSupported =
+        (hello.thread_recovery ?? false) && (hello.thread_recovery_counts ?? false);
       this.scheduleRevisionSupported = hello.schedule_revision ?? false;
       this.projectOverrideFieldsSupported = hello.project_override_fields ?? false;
       this.pingSupported = hello.ping ?? false;
@@ -2952,6 +3036,7 @@ export class ReinClient {
       if (journalId !== null && this.journalId !== null && journalId !== this.journalId) {
         this.lastSeq = 0;
         this.ackSeq = 0;
+        this.cursorBootId = null;
         journalChanged = true;
         this.snapshotPending = true;
       }
@@ -2977,10 +3062,18 @@ export class ReinClient {
         pipelinedSubscribe === null ||
         pipelinedSubscribe.seedJournalId === null ||
         (journalId !== null && pipelinedSubscribe.seedJournalId === journalId);
+      // The daemon was started again since the cursor was issued, perhaps on a
+      // restored backup whose journal grew past it with other turns. Only the daemon
+      // can tell, from the run the cursor names (ADR-325), and whether it reads that
+      // is said by its hello, so the subscribe sent with the hello could not ask. It
+      // is asked again; a restart that kept its history still replays only the gap.
+      const cursorNeedsBoot = (bootId: string | null) =>
+        hello.resume_boot_ids === true && bootId !== null && bootId !== this.daemonBootIdNow;
       const pipelinedMatches =
         pipelinedSubscribe !== null &&
         !journalChanged &&
         seedJournalMatches &&
+        !(pipelinedSubscribe.sinceSeq !== null && cursorNeedsBoot(pipelinedSubscribe.bootId)) &&
         JSON.stringify(pipelinedSubscribe.followedThreads) === JSON.stringify(desiredFollowed);
 
       // Events have no subscription id. Keep the old replay quarantined
@@ -3052,6 +3145,7 @@ export class ReinClient {
             if (saved && saved.journalId === journalId && saved.seq > 0) {
               this.lastSeq = saved.seq;
               this.ackSeq = saved.seq;
+              this.cursorBootId = saved.bootId ?? null;
               resumeFrom = saved.seq;
             }
           }
@@ -3065,6 +3159,9 @@ export class ReinClient {
               type: "subscribe",
               topics: this.options.topics ?? ["all"],
               since_seq: resumeFrom > 0 ? resumeFrom : null,
+              ...(resumeFrom > 0 && hello.resume_boot_ids && this.cursorBootId !== null
+                ? { since_boot_id: this.cursorBootId }
+                : {}),
               accepts_snapshot: true,
               ...(followedThreads ? { thread_ids: followedThreads } : {}),
             },
@@ -3132,6 +3229,8 @@ export class ReinClient {
 
       const snapshotPending = this.snapshotPending;
       this.snapshotPending = false;
+      const historyReplaced = this.historyReplaced;
+      this.historyReplaced = false;
       const reconnected = this.readySent;
       this.readySent = true;
       const ready: ReadyInfo = {
@@ -3144,7 +3243,9 @@ export class ReinClient {
         continueAfterRestart: hello.continue_after_restart ?? null,
         threadGroups: hello.thread_groups ?? null,
         threadMoves: hello.thread_moves ?? null,
-        damagedThreads: hello.thread_recovery ? (hello.damaged_thread_count ?? 0) : null,
+        damagedThreads: hello.thread_recovery
+          ? (this.heldDamaged ?? hello.damaged_thread_count ?? 0)
+          : null,
         // Unknown until the daemon measured two days, and from an older one.
         alwaysOn: hello.always_on ?? null,
         computerName: hello.computer_name ?? null,
@@ -3159,6 +3260,7 @@ export class ReinClient {
         daemonMachineId: hello.daemon_machine_id ?? null,
         journalId,
         snapshotRequired: snapshotPending,
+        ...(snapshotPending && historyReplaced ? { historyReplaced } : {}),
         resumedFrom: snapshotPending ? null : resumedFrom,
         followedThreads,
         daemonBootId: hello.daemon_boot_id ?? null,
@@ -3169,7 +3271,10 @@ export class ReinClient {
       this.holdingAvailable = false;
       this.heldAvailable = undefined;
       this.heldAppearance = undefined;
+      this.heldDamaged = undefined;
       emit([...this.readyListeners], ready);
+      // One still unanswered closes its own replay first (`applySubscribeResult`).
+      if (live() && this.subscribeAccepted) this.watchDamagedThreads();
     } catch (error) {
       const proto = error instanceof ReinRequestError ? error.proto : null;
       // The daemon's refusal still counts when the socket closed right behind
@@ -3467,6 +3572,12 @@ export class ReinClient {
       return;
     }
 
+    if (frame.kind === "damaged_thread_count_changed") {
+      if (this.holdingAvailable) this.heldDamaged = frame.count;
+      else emit([...this.damagedThreadsListeners], frame.count);
+      return;
+    }
+
     // This computer's colour changed after its hello (ADR-150); a
     // reconnect's hello says it again, so nothing is replayed.
     if (frame.kind === "machine_appearance") {
@@ -3655,6 +3766,11 @@ export class ReinClient {
   private applySubscribeResult(result: Extract<ServerFrame, { kind: "response" }>["result"]): void {
     if ("Ok" in result) {
       const answer = result.Ok;
+      if (answer.type === "subscribed" || answer.type === "ack") {
+        // From here on the cursors move with what this run of the daemon sends.
+        this.cursorBootId = this.daemonBootIdNow;
+        this.subscribeAccepted = true;
+      }
       if (answer.type === "subscribed") {
         const head = answer.replay_through ?? 0;
         // A head below the cursor asked from means this journal never
@@ -3671,8 +3787,11 @@ export class ReinClient {
           this.subscribeSince = null;
           this.skippedReplay = true;
           this.snapshotPending = true;
+          if (behind) this.historyReplaced = true;
         }
         this.finishSubscribe(answer.replay_through ?? null, true);
+        // It came after the handshake stopped waiting for it.
+        if (this.sessionLive) this.watchDamagedThreads();
       } else if (answer.type === "ack") {
         // An older daemon acknowledges the subscribe without naming a
         // boundary. A live-edge subscribe (`since_seq: null`) replayed

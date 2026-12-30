@@ -3245,7 +3245,49 @@ function defaultListThreadsFilter() {
  * `subscribe` (ADR-178), consumed by `loadThreads` / `listBackground` on
  * `ready` (or discarded on a warm resume that keeps its existing list).
  */
-const prefetchedLists = new WeakMap<ReinClient, Promise<ResponseOf<"list_threads">>>();
+const prefetchedLists = new WeakMap<ReinClient, Promise<ListAnswer>>();
+
+/** A thread list, and how many counts of unreadable threads were heard when it was asked for. */
+type ListAnswer = { response: ResponseOf<"list_threads">; heard: number };
+
+/** How often each connection said by itself how many threads it cannot read (ADR-325). */
+const damagedHeard = new WeakMap<ReinClient, number>();
+
+async function askThreadList(
+  app: ReinClient,
+  options?: { pipelineAfterHello: true },
+): Promise<ListAnswer> {
+  const heard = damagedHeard.get(app) ?? 0;
+  const body = { type: "list_threads", filter: defaultListThreadsFilter() } as const;
+  return { response: await (options ? app.request(body, options) : app.request(body)), heard };
+}
+
+/** The count in a list answer, or `held` where the computer said a newer one since. */
+function damagedIn(
+  app: ReinClient | null,
+  { response, heard }: ListAnswer,
+  held: number | null,
+): number | null {
+  if (app && (damagedHeard.get(app) ?? 0) !== heard) return held;
+  return response.type === "threads" ? (response.damaged_thread_count ?? null) : held;
+}
+
+/**
+ * Another number of threads a computer cannot read, also after a repair on another
+ * device (ADR-325). One that can be read again is in the list from then on, and no
+ * event says so (ADR-302): the list is read.
+ */
+function noteDamagedCount(app: ReinClient, count: number): void {
+  if (refusesNow(app)) return;
+  const key = app === client ? getState().focus : clientKeys.get(app);
+  if (key === undefined) return;
+  damagedHeard.set(app, (damagedHeard.get(app) ?? 0) + 1);
+  const held = sliceFor(key)?.damagedThreads ?? null;
+  if (held === count) return;
+  if (app === client) setState({ ...getState(), damagedThreads: count });
+  else patchBackground(app, () => ({ damagedThreads: count }));
+  if (held !== null && count < held) void retryThreadList(key);
+}
 
 function shouldPrefetchList(app: ReinClient): boolean {
   if (app === client) {
@@ -3272,13 +3314,7 @@ function wireClient(app: ReinClient): void {
   // skip prefetching.
   app.onHelloSent?.(() => {
     if (!shouldPrefetchList(app)) return;
-    const promise = app.request(
-      {
-        type: "list_threads",
-        filter: defaultListThreadsFilter(),
-      },
-      { pipelineAfterHello: true },
-    );
+    const promise = askThreadList(app, { pipelineAfterHello: true });
     void promise.catch(() => undefined);
     prefetchedLists.set(app, promise);
   });
@@ -3367,6 +3403,7 @@ function wireClient(app: ReinClient): void {
       setState({ ...state, threadMoves: enabled });
     }
   });
+  app.onDamagedThreadsChanged?.((count) => noteDamagedCount(app, count));
   // Another device changed this computer's colour (ADR-150).
   app.onMachineAppearance((appearance) => noteMachineColor(app, appearance.color));
 
@@ -3460,17 +3497,23 @@ function wireClient(app: ReinClient): void {
     resetThreadUndo();
     syncThreadWatch();
     if (keepList) prefetchedLists.delete(app);
+    // Nothing of what was read before counts any more: the end of the conversation on
+    // screen is asked for ahead of the list, which can be long (ADR-325).
+    const route = getState().ui.route;
+    if (info.snapshotRequired && route.kind === "thread" && getState().logs[route.threadId]?.loaded)
+      void loadThread(route.threadId, 0, { fresh: true });
     void (keepList ? keepThreadList() : loadThreads()).then(() => {
       // Another computer came to the front meanwhile: this one's logs are
       // caught up when it is back.
       if (app !== client) return;
       const current = getState();
       const catchUp = (threadId: ThreadId, log: ThreadLog) => {
-        // The daemon skipped the gap: no log on screen can follow on from its
-        // own cursor, so each is rebuilt whole (ADR-094).
-        if (info.snapshotRequired && log.loaded) void loadThread(threadId, 0, { fresh: true });
-        // A log that is not live catches up from a confirmed cursor, or whole.
-        else if (log.cached) void catchUpLog(threadId, log);
+        // A log that is not live catches up from a confirmed cursor, or whole. When the
+        // daemon skipped the gap, no log can follow on from its own cursor, so each is
+        // marked to be rebuilt (`outdatedLogs`, ADR-094).
+        if (log.cached) void catchUpLog(threadId, log);
+        // One that is live was read since then.
+        else if (info.snapshotRequired) return;
         // It has the whole gap already, and is still live.
         else if (unbroken.has(threadId) && isLiveLog(log)) return;
         // A live log asks for the gap since its last event on this journal.
@@ -3756,6 +3799,7 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
   const scope = { target: cacheTargetFor(key), hostKey };
   entry.savedPass = passForSaves(key, scope.target, hostKey);
   if (entry.saved.refused) entry.saved = newSavedMarks();
+  if (info.historyReplaced) dropSavedLogs(key, hostKey, entry.savedPass);
   noteWorkOf(key, scope.target, hostKey);
   if (!keepList) {
     entry.listed = false;
@@ -3842,15 +3886,11 @@ async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
   try {
     const prefetched = prefetchedLists.get(app);
     if (prefetched) prefetchedLists.delete(app);
-    const response = await (prefetched ??
-      app.request({
-        type: "list_threads",
-        filter: defaultListThreadsFilter(),
-      }));
-    if (response.type !== "threads" || refusesNow(app)) return;
+    const answer = await (prefetched ?? askThreadList(app));
+    if (refusesNow(app)) return;
     // Opened meanwhile: the list is still the one this computer waits for.
-    if (app === client) applyFrontList(response, scope.hostKey, forBoot);
-    else applyBackgroundList(app, response, forBoot);
+    if (app === client) applyFrontList(answer, scope.hostKey, forBoot);
+    else applyBackgroundList(app, answer, forBoot);
   } catch (error) {
     listFailed(app, error);
   }
@@ -3868,11 +3908,8 @@ function listFailed(app: ReinClient, error: unknown): void {
  * computer kept in the background. `forBoot` is the daemon run it was asked
  * of. Returns whether it was applied.
  */
-function applyBackgroundList(
-  app: ReinClient,
-  response: ResponseOf<"list_threads">,
-  forBoot: string | null,
-): boolean {
+function applyBackgroundList(app: ReinClient, answer: ListAnswer, forBoot: string | null): boolean {
+  const { response } = answer;
   if (response.type !== "threads") return false;
   const key = clientKeys.get(app);
   const entry = key === undefined ? undefined : background.get(key);
@@ -3892,7 +3929,7 @@ function applyBackgroundList(
       response.head_seq,
       slice.pendingCreates.map((pending) => pending.tempId),
     ),
-    damagedThreads: response.damaged_thread_count ?? null,
+    damagedThreads: damagedIn(app, answer, slice.damagedThreads),
     loadingThreads: false,
     threadsError: null,
     lastSyncAt: Date.now(),
@@ -3984,7 +4021,12 @@ async function showSavedBackground(key: MachineKey, app: ReinClient): Promise<Cu
   }
   if (savedReads === 0) showSavedLists();
   else if (saved) savedShowTimer ??= setTimeout(showSavedLists, SAVED_LISTS_WAIT_MS);
-  return saved?.journalId ? { journalId: saved.journalId, seq: saved.cursor } : null;
+  return saved ? seedOf(saved) : null;
+}
+
+/** The cursor a saved list goes on from, with the daemon run that issued it. */
+function seedOf({ journalId, cursor, bootId }: SavedHost): CursorSeed | null {
+  return journalId ? { journalId, seq: cursor, ...(bootId ? { bootId } : {}) } : null;
 }
 
 /** Puts a computer's saved list on its own copy, or in front if it came there meanwhile. */
@@ -4918,7 +4960,8 @@ type SavedMarks = {
   threads: Record<ThreadId, ThreadSummary> | null;
   /** The rest of the saved list, beside the threads. */
   listParts: readonly unknown[];
-  cursor: number;
+  /** The cursor and the daemon run that issued it. */
+  cursor: string | null;
   /**
    * The log last written per thread. Only threads whose log is still in
    * memory are named: a dropped log is forgotten here too, so this never keeps
@@ -4936,7 +4979,7 @@ type SavedMarks = {
 };
 
 function newSavedMarks(): SavedMarks {
-  return { threads: null, listParts: [], cursor: -1, logs: new Map(), logAt: new Map() };
+  return { threads: null, listParts: [], cursor: null, logs: new Map(), logAt: new Map() };
 }
 
 /** The marks of the computer in front; each one behind it keeps its own. */
@@ -5085,9 +5128,7 @@ async function showSavedThreads(
   } catch {
     return null;
   }
-  return saved && showSavedInFront(app, target, saved) && saved.journalId
-    ? { journalId: saved.journalId, seq: saved.cursor }
-    : null;
+  return saved && showSavedInFront(app, target, saved) ? seedOf(saved) : null;
 }
 
 /**
@@ -5260,6 +5301,19 @@ function adoptLiveHost(info: ReadyInfo): void {
   }
   livePass = passForSaves(key, liveTarget, hostKey);
   if (frontSaved.refused) frontSaved = newSavedMarks();
+  if (info.historyReplaced) dropSavedLogs(key, hostKey, livePass);
+}
+
+/**
+ * The computer went back to a backup from before what this device last read of it: the
+ * transcripts kept here can hold turns it no longer has. They are read again as they
+ * are opened. A gap that was only too long to replay drops none (ADR-325).
+ */
+function dropSavedLogs(key: MachineKey | null, hostKey: string | null, pass: Pass | null): void {
+  if (hostKey === null || pass === null) return;
+  void cacheFor(key)
+    ?.dropLogs(hostKey, pass)
+    .catch(() => undefined);
 }
 
 /** Leave to save `key`'s threads, from this hello on; null when none are saved. */
@@ -5454,7 +5508,7 @@ type SavedView = {
   machineId: string | null;
   /** From its hello: a forget since then, in any tab, stops the write. */
   pass: Pass;
-  cursor: { journalId: string | null; seq: number };
+  cursor: ReturnType<ReinClient["cursor"]>;
   slice: MachineSlice;
   /** Threads read ahead and never opened. */
   warm: readonly ThreadId[];
@@ -5494,13 +5548,15 @@ async function writeSaved(
     state.threads !== marks.threads ||
     listParts.length !== marks.listParts.length ||
     listParts.some((part, index) => part !== marks.listParts[index]);
-  if (!listChanged && cursor.seq !== marks.cursor) {
-    marks.cursor = cursor.seq;
-    writes.push(cache.saveCursor(hostKey, cursor.seq, pass));
+  // A cursor is only good with the run that issued it: the two are written together.
+  const at = `${cursor.seq} ${cursor.bootId ?? ""}`;
+  if (!listChanged && at !== marks.cursor) {
+    marks.cursor = at;
+    writes.push(cache.saveCursor(hostKey, cursor.seq, pass, cursor.bootId));
   } else if (listChanged) {
     marks.threads = state.threads;
     marks.listParts = listParts;
-    marks.cursor = cursor.seq;
+    marks.cursor = at;
     writes.push(
       cache.saveHost(
         target,
@@ -5509,6 +5565,7 @@ async function writeSaved(
           journalId: cursor.journalId,
           machineId,
           cursor: cursor.seq,
+          bootId: cursor.bootId,
           threads: Object.values(state.threads).filter(
             (summary) => !pendingIds.has(summary.thread_id),
           ),
@@ -5650,20 +5707,16 @@ export async function loadThreads(): Promise<void> {
     target = getClient();
     const prefetched = prefetchedLists.get(target);
     if (prefetched) prefetchedLists.delete(target);
-    const response = await (prefetched ??
-      target.request({
-        type: "list_threads",
-        filter: defaultListThreadsFilter(),
-      }));
-    if (response.type !== "threads" || refusesNow(target)) return;
+    const answer = await (prefetched ?? askThreadList(target));
+    if (refusesNow(target)) return;
     // The connection in front changed during the read: the list is the
     // computer it was asked of, never the one in front now. A computer moved
     // to the back takes it into its own copy; one replaced or removed drops it.
     if (target !== client) {
-      applyBackgroundList(target, response, forBoot);
+      applyBackgroundList(target, answer, forBoot);
       return;
     }
-    applyFrontList(response, forHost, forBoot);
+    applyFrontList(answer, forHost, forBoot);
   } catch (error) {
     if (target) listFailed(target, error);
     else setState({ ...getState(), loadingThreads: false, threadsError: toProtoError(error) });
@@ -5674,11 +5727,9 @@ export async function loadThreads(): Promise<void> {
  * Puts a list the computer in front answered on screen. `forHost` and
  * `forBoot` are the host and the daemon run it was asked of.
  */
-function applyFrontList(
-  response: Extract<ResponseOf<"list_threads">, { type: "threads" }>,
-  forHost: string | null,
-  forBoot: string | null,
-): void {
+function applyFrontList(answer: ListAnswer, forHost: string | null, forBoot: string | null): void {
+  const { response } = answer;
+  if (response.type !== "threads") return;
   // Events that arrived before the list are folded first: one at or below
   // its head would otherwise land after it and put an older row back.
   flushEvents();
@@ -5695,7 +5746,7 @@ function applyFrontList(
   setState({
     ...current,
     threads,
-    damagedThreads: response.damaged_thread_count ?? null,
+    damagedThreads: damagedIn(client, answer, current.damagedThreads),
     loadingThreads: false,
     threadsError: null,
     lastSyncAt: Date.now(),
@@ -7752,15 +7803,19 @@ export async function continueThread(threadId: ThreadId, turnId: string): Promis
   });
 }
 
-/** A new user message, never an answer into the lost provider session. */
+/**
+ * A new user message, never an answer into the lost provider session. `unclear` when
+ * no reply came: the thread shows whether it was taken, and a second try cannot be
+ * taken as well.
+ */
 export async function answerInterruptedQuestion(
   threadId: ThreadId,
   turnId: string,
   approvalId: string,
   answers: Array<[string[], string]>,
-): Promise<boolean> {
-  if (!threadTarget(threadId).client?.restartQuestions) return false;
-  return runThreadAction(threadId, "continue", {
+): Promise<Answer> {
+  if (!threadTarget(threadId).client?.restartQuestions) return "refused";
+  return askThread(threadId, "continue", {
     type: "answer_interrupted_question",
     thread_id: threadId,
     turn_id: turnId,
@@ -8489,6 +8544,11 @@ export type SendOptions = {
    * sent (ADR-315). Without it the caller keeps the words itself.
    */
   inBox?: () => boolean;
+  /**
+   * Told the id the computer's queue will name this message by, where it does
+   * (ADR-325), so its row is recognised without comparing words.
+   */
+  queuedAs?: (clientMessageId: string) => void;
 };
 
 /**
@@ -8791,6 +8851,12 @@ function release(entry: OutboxEntry): void {
   entry.held = false;
 }
 
+/** Whether the thread's queue has the message: its row names the send it came from (ADR-325). */
+function isQueued(entry: OutboxEntry): boolean {
+  const rows = sliceFor(entry.machine)?.queues[entry.threadId]?.queued;
+  return rows?.some((row) => row.client_message_id === entry.clientMessageId) ?? false;
+}
+
 /**
  * Whether the transcript already holds a message whose answer was lost, or is
  * still on its way: its item carries the id it was sent with (`clientItemId`).
@@ -8815,8 +8881,8 @@ function settleDelivered(entry: OutboxEntry): void {
 const searched = new WeakMap<OutboxEntry, ThreadLog>();
 
 /**
- * Settles messages once their transcript shows them, by an event or when the
- * thread is read. One kept as maybe delivered must not come back as "May have
+ * Settles messages once their transcript or their queue shows them, by an event or
+ * when the thread is read. One kept as maybe delivered must not come back as "May have
  * been delivered" (ADR-297), and one whose answer is slower than its row must
  * not hold back the next send (ADR-315).
  */
@@ -8824,6 +8890,10 @@ function settleArrived(): void {
   if (unsent.size === 0 && !outbox.some((entry) => entry.maybeSent || entry.arrived)) return;
   for (const entry of [...outbox, ...unsent.values()]) {
     if (!entry.maybeSent && !entry.arrived) continue;
+    if (isQueued(entry)) {
+      settleDelivered(entry);
+      continue;
+    }
     const log = sliceFor(entry.machine)?.logs[entry.threadId];
     if (!log || searched.get(entry) === log) continue;
     // Its item takes the row away, so while a reply streams nothing is searched.
@@ -9399,6 +9469,7 @@ export async function sendMessage(
   const localId = clientItemId(clientMessageId);
   const at = new Date().toISOString();
   const online = connectionOnline(machine);
+  if (outboxClient(machine)?.queueRevisions) options.queuedAs?.(clientMessageId);
   patchMachine(machine, (current) => {
     const log = current.logs[threadId] ?? createThreadLog();
     return {
@@ -9817,21 +9888,29 @@ export function resetOutboxForTests(): void {
  * a newer summary (or after another client's change): it names the revision it
  * came from, and anything older than what this client already holds is ignored
  * rather than putting back a message whose turn has started.
+ *
+ * `revision` is the version of the message that was on screen. A computer that
+ * compares it (ADR-325) refuses the action on a message somebody changed since. The
+ * queue is read again then, nothing is asked a second time, and the message is
+ * returned as it is now: the person looks at it and presses again.
  */
 async function runQueueAction(
   threadId: ThreadId,
   messageId: string,
   action: QueueAction,
   verb: "edit" | "remove" | "move" | "send" | "steer",
-): Promise<boolean> {
+  revision: number | undefined,
+): Promise<boolean | QueuedMessage> {
   // The thread's own computer (ADR-115): asked there, and its rows kept there.
   const { key, threadId: own, client: app } = threadTarget(threadId);
+  const expected = app?.queueRevisions ? revision : undefined;
   try {
     if (!app) throw new Error(i18n.t("shell:errors.notConnected.message"));
     const response = await app.request({
       type: "queue_message",
       thread_id: own,
       message_id: messageId,
+      ...(expected === undefined ? {} : { expected_revision: expected }),
       action,
     });
     if (response.type === "queue_updated") {
@@ -9859,6 +9938,20 @@ async function runQueueAction(
     return true;
   } catch (error) {
     const proto = toProtoError(error);
+    if (expected !== undefined && proto.code === "conflict") {
+      await loadThreadQueue(idOn(key, own));
+      const now = sliceFor(key)?.queues[own]?.queued.find((row) => row.message_id === messageId);
+      if (now && now.revision !== expected) {
+        pushToast({
+          variant: "info",
+          title: i18n.t("shell:composerToasts.queueChanged.title"),
+          description: i18n.t(
+            `shell:composerToasts.queueChanged.${verb === "edit" ? "edit" : "other"}`,
+          ),
+        });
+        return now;
+      }
+    }
     const unclear = proto.code === "delivery_unclear";
     pushToast(
       unclear
@@ -9896,7 +9989,13 @@ function applyQueue(
     if (revision < (slice.threads[threadId]?.queue_revision ?? 0)) return null;
     const log = slice.logs[threadId];
     const ids = new Set(queued.map((row) => row.message_id));
-    const pending = log?.pending.filter((row) => !row.queuedId || !ids.has(row.queuedId));
+    // A send whose answer said nothing certain is found by the id it was sent with.
+    const sent = new Set(
+      queued.flatMap((row) => (row.client_message_id ? [clientItemId(row.client_message_id)] : [])),
+    );
+    const pending = log?.pending.filter(
+      (row) => !(row.queuedId && ids.has(row.queuedId)) && !sent.has(row.id),
+    );
     return {
       queues: { ...slice.queues, [threadId]: { queued, total, revision } },
       ...(log && pending && pending.length !== log.pending.length
@@ -9926,6 +10025,9 @@ export async function loadThreadQueue(threadId: ThreadId): Promise<void> {
   const { key, threadId: own, client: app } = threadTarget(threadId);
   if (!app) return;
   threadId = own;
+  // The queue's revisions start over with a new run of the daemon, so pages of two
+  // runs are never joined; a reconnect reads the queue by itself.
+  const boot = sliceFor(key)?.daemonBootId;
   let offset = 0;
   let rows: QueuedMessage[] = [];
   let revision: number | null = null;
@@ -9939,6 +10041,7 @@ export async function loadThreadQueue(threadId: ThreadId): Promise<void> {
         offset,
       });
       if (response.type !== "thread_queue" || refusesNow(app)) return;
+      if (sliceFor(key)?.daemonBootId !== boot) return;
       page = response;
     } catch {
       // The next summary with a newer revision retries this; a toast for a
@@ -10006,50 +10109,63 @@ export function syncQueueWithSummary(
   void loadThreadQueue(idOn(key, id));
 }
 
+/**
+ * Saves an edit. True once saved; the message as it is now when somebody else changed
+ * it since `revision`, which the edit was begun from; false for any other refusal.
+ */
 export function editQueuedMessage(
   threadId: ThreadId,
   messageId: string,
   text: string,
   attachments: Attachment[],
-): Promise<boolean> {
+  revision?: number,
+): Promise<boolean | QueuedMessage> {
   return runQueueAction(
     threadId,
     messageId,
     { type: "edit", text, attachments: attachments.map((attachment) => attachment.id) },
     "edit",
+    revision,
   );
 }
 
-export function removeQueuedMessage(threadId: ThreadId, messageId: string): Promise<boolean> {
-  return runQueueAction(threadId, messageId, { type: "remove" }, "remove");
+export async function removeQueuedMessage(
+  threadId: ThreadId,
+  messageId: string,
+  revision?: number,
+): Promise<boolean> {
+  const action = { type: "remove" } as const;
+  return (await runQueueAction(threadId, messageId, action, "remove", revision)) === true;
 }
 
-export function moveQueuedMessage(
+export async function moveQueuedMessage(
   threadId: ThreadId,
   messageId: string,
   direction: "up" | "down",
+  revision?: number,
 ): Promise<boolean> {
-  return runQueueAction(threadId, messageId, { type: "move", direction }, "move");
+  const action = { type: "move", direction } as const;
+  return (await runQueueAction(threadId, messageId, action, "move", revision)) === true;
 }
 
 /** Sends a queued message now: steer it in, or move it to the front. */
-export function sendQueuedNow(threadId: ThreadId, messageId: string): Promise<boolean> {
-  return runQueueAction(
-    threadId,
-    messageId,
-    { type: "send_now", turn_id: observedTurn(threadId) },
-    "send",
-  );
+export async function sendQueuedNow(
+  threadId: ThreadId,
+  messageId: string,
+  revision?: number,
+): Promise<boolean> {
+  const action = { type: "send_now", turn_id: observedTurn(threadId) } as const;
+  return (await runQueueAction(threadId, messageId, action, "send", revision)) === true;
 }
 
 /** Steers one queued message, refusing rather than queuing it again. */
-export function steerQueuedMessage(threadId: ThreadId, messageId: string): Promise<boolean> {
-  return runQueueAction(
-    threadId,
-    messageId,
-    { type: "steer", turn_id: observedTurn(threadId) },
-    "steer",
-  );
+export async function steerQueuedMessage(
+  threadId: ThreadId,
+  messageId: string,
+  revision?: number,
+): Promise<boolean> {
+  const action = { type: "steer", turn_id: observedTurn(threadId) } as const;
+  return (await runQueueAction(threadId, messageId, action, "steer", revision)) === true;
 }
 
 /**
@@ -10083,7 +10199,7 @@ export function steerOldestQueued(threadId: ThreadId): boolean {
     return false;
   const oldest = slice?.queues[own]?.queued[0];
   if (!oldest?.steerable) return false;
-  void steerQueuedMessage(threadId, oldest.message_id);
+  void steerQueuedMessage(threadId, oldest.message_id, oldest.revision);
   return true;
 }
 

@@ -711,6 +711,14 @@ A backup can keep the journal id but replace later events (ADR-324). On `snapsho
 discard cached thread lists, logs and sequence floors for that journal and load the visible tail
 first. A client that sends a divergent boot cursor without accepting snapshots gets `conflict`.
 
+The app's first subscribe goes out with the hello, before it knows whether the daemon reads
+`since_boot_id`, so that one never carries it (ADR-325). When the hello names the run that issued the
+cursor, the answer stands. When it names another run and `resume_boot_ids`, what the first one
+replayed is dropped unread and a second subscribe names the old run. An ordinary restart then costs one
+more round trip, and still replays only the gap. `watch_damaged_threads` goes in a subscribe of its
+own after the handshake, from the client's cursor. A live-edge subscribe there would raise the
+connection's cursor past events that the daemon has not forwarded yet.
+
 The client names exactly the threads whose logs it holds in memory. Every subscribe carries that
 set as `thread_ids`, so the replay of a gap is filtered like the live stream: the replay leaves
 out other threads' transcript detail, and the `snapshot_required` check counts only the rows the

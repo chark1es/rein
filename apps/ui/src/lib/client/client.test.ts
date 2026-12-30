@@ -3137,6 +3137,10 @@ describe("ReinClient", () => {
       expect(isIdempotent(action, false, false)).toBe(false);
       expect(isIdempotent(action, false, true)).toBe(true);
     }
+    const question = { type: "start_side_chat", thread_id: "t1", question: "why?" } as const;
+    expect(isIdempotent({ ...question, start_id: "q1" }, false, true, false)).toBe(false);
+    expect(isIdempotent({ ...question, start_id: "q1" }, false, false, true)).toBe(true);
+    expect(isIdempotent(question, false, true, true)).toBe(false);
     // A Stop that names no turn could stop the next one.
     expect(isIdempotent(unnamedStop, false, true)).toBe(false);
     // A permission change is never resent: its outcome stays unknown.

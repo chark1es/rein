@@ -281,8 +281,16 @@ export const approvalDrafts = createSideDrafts<ApprovalDraft>(
   () => 0,
 );
 
-/** A queued message's edit that was not saved: the message, and both texts. */
-export type QueuedEdit = { messageId: string; originalText: string; text: string };
+/**
+ * A queued message's edit that was not saved: the message, both texts, and the version
+ * of the message it was begun from (none in one an older build kept).
+ */
+export type QueuedEdit = {
+  messageId: string;
+  originalText: string;
+  text: string;
+  revision?: number;
+};
 
 /** By host and thread: one queued message is open for editing at a time. */
 export const queuedEdits = createSideDrafts<QueuedEdit>(
@@ -292,7 +300,12 @@ export const queuedEdits = createSideDrafts<QueuedEdit>(
     return typeof edit?.messageId === "string" &&
       typeof edit.originalText === "string" &&
       typeof edit.text === "string"
-      ? { messageId: edit.messageId, originalText: edit.originalText, text: edit.text }
+      ? {
+          messageId: edit.messageId,
+          originalText: edit.originalText,
+          text: edit.text,
+          ...(typeof edit.revision === "number" ? { revision: edit.revision } : {}),
+        }
       : null;
   },
   Date.now,

@@ -71,7 +71,9 @@ folder and permissions. The thread keeps working meanwhile.
 
 With `side_chat_start_ids` in the hello, give each `StartSideChat` a fresh `start_id` and reuse it
 if the answer is lost. Retrying returns the side chat that took that question. A second question,
-even with the same words, needs a new id.
+even with the same words, needs a new id. The app does so until the computer answers: **Ask** pressed
+again after a lost answer is the same question, from the turn it was first asked at. It forgets
+the id with a reload.
 
 - **Start one:** send `/btw <question>` or `/side <question>` from the thread's composer, choose
   **Ask a side question…** in the `/` menu, the thread menu or the palette. Asked from another

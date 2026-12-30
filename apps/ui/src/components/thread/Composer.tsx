@@ -129,7 +129,7 @@ import {
   useStashes,
 } from "@/lib/promptStash";
 import { showComposer } from "@/lib/shownComposers";
-import { queuedEdits } from "@/lib/sideDrafts";
+import { type QueuedEdit, queuedEdits } from "@/lib/sideDrafts";
 import {
   consumeComposerRestore,
   editQueuedMessage,
@@ -193,6 +193,20 @@ export function hasSendable(input: {
 
 /** An empty queue: one list, so it keeps its identity between renders. */
 const NO_ROWS: QueuedMessage[] = [];
+
+/**
+ * The version an edit of `message` replaces: the one it was begun from. For an edit
+ * kept by an older build, which noted none, the text says whether it is still that one.
+ */
+function editBase(
+  kept: QueuedEdit | null,
+  message: QueuedMessage,
+): { revision: number | undefined; isChanged?: true } {
+  if (kept?.revision !== undefined) return { revision: kept.revision };
+  const { revision } = message;
+  const isChanged = kept !== null && revision !== undefined && message.text !== kept.originalText;
+  return { revision, ...(isChanged ? { isChanged } : {}) };
+}
 
 /** The tallest the box grows: 132 px on a desktop, four lines on a phone. */
 function boxCap(element: HTMLTextAreaElement, phone: boolean): number {
@@ -268,6 +282,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     messageId: string;
     /** The message's text when the edit began, to tell changed text apart. */
     originalText: string;
+    /** The version of the message this edit replaces, as it was on screen (ADR-325). */
+    revision: number | undefined;
+    /** Somebody changed it since the edit began: the next Save replaces their words. */
+    isChanged?: true;
   } | null>(null);
   const editing = openEdit?.threadId === summary.thread_id ? openEdit : null;
   /**
@@ -939,7 +957,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           [summary.host, summary.thread_id],
           value === editing.originalText
             ? null
-            : { messageId: editing.messageId, originalText: editing.originalText, text: value },
+            : {
+                messageId: editing.messageId,
+                originalText: editing.originalText,
+                text: value,
+                ...(editing.revision === undefined ? {} : { revision: editing.revision }),
+              },
         );
       }
     },
@@ -1254,8 +1277,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       const draft = readThreadDraftEntry(...draftPlace);
       return draft.revision === submitted || draft.text === typed;
     };
+    const named: { id?: string } = {};
     const outcome = await sendMessage(ownThread, value, submission.attachments, {
       inBox,
+      queuedAs: (id) => {
+        named.id = id;
+      },
       steer,
       ...(steer ? { observedTurnId } : {}),
     });
@@ -1280,6 +1307,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           return file ? [{ key, id: file.id }] : [];
         }),
         earlierRows,
+        ...(named.id === undefined ? {} : { clientMessageId: named.id }),
       });
       return;
     }
@@ -1337,6 +1365,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       threadId: summary.thread_id,
       messageId: message.message_id,
       originalText: own?.originalText ?? message.text,
+      ...editBase(own, message),
     });
     // The box holds the queued message now; a recall that was open closes.
     box.show(shown);
@@ -1391,6 +1420,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     [editing, text, summary.host, summary.thread_id, showDraftAfterEdit],
   );
 
+  /** Points the open edit, and its kept copy, at the version it replaces from now on. */
+  const rebaseEdit = (next: NonNullable<typeof openEdit>) => {
+    setEditing(next);
+    const key = [summary.host, summary.thread_id];
+    const kept = queuedEdits.read(key);
+    if (kept?.messageId === next.messageId && next.revision !== undefined) {
+      queuedEdits.write(key, { ...kept, revision: next.revision });
+    }
+  };
+
   const saveEdit = async () => {
     // Both Saves (the edit bar's and Send's slot) come here; an emptied
     // text-only message is never saved (see `hasSendable`).
@@ -1409,15 +1448,21 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const saving = { messageId: submitted.messageId, text, displaced: false };
     savingEdit.current = saving;
     // `.finally`, not try/finally, which the React Compiler cannot compile.
-    const ok = await editQueuedMessage(
+    const answer = await editQueuedMessage(
       summary.thread_id,
       submitted.messageId,
       text,
       message.attachments,
+      submitted.revision,
     ).finally(saved);
     if (savingEdit.current === saving) savingEdit.current = null;
-    if (!ok) {
+    if (answer !== true) {
       if (saving.displaced) keepEditAside(text);
+      // Changed by somebody else meanwhile. Its new words are in the thread; the edit
+      // stays as it is, and only another press replaces what is there now.
+      else if (answer !== false && editingRef.current === submitted) {
+        rebaseEdit({ ...submitted, revision: answer.revision, isChanged: true });
+      }
       return;
     }
     // Saved even if the person moved to another thread meanwhile: there is
@@ -1433,7 +1478,17 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // The acknowledgement names the text it submitted. If the person typed
     // again while it was in flight, that newer text stays in the open editor;
     // closing it here would silently discard what they just wrote.
-    if (editRevision.current !== submittedRevision) return;
+    if (editRevision.current !== submittedRevision) {
+      // It goes on from what was just saved, unless that was changed again already.
+      const row = sliceFor(ownMachine)?.queues[summary.thread_id]?.queued.find(
+        (item) => item.message_id === submitted.messageId,
+      );
+      if (row?.text.trim() === text.trim() && row.revision !== submitted.revision) {
+        const { isChanged: _over, ...rest } = submitted;
+        rebaseEdit({ ...rest, revision: row.revision });
+      }
+      return;
+    }
     endEdit(true);
     requestAnimationFrame(autosize);
   };
@@ -1485,6 +1540,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       threadId: summary.thread_id,
       messageId: left.messageId,
       originalText: left.originalText,
+      ...editBase(left, row),
     });
     showText(left.text);
     setUi({ queuedEdit: { threadId: summary.thread_id, messageId: left.messageId } });
@@ -1756,7 +1812,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const about = (what: string) =>
     JSON.stringify([
       [what, trayKey, running, restart, summary.active_turn_id, goalTitle],
-      [editing?.messageId, box.draft],
+      [editing?.messageId, editing?.revision, box.draft],
       [editedMessage?.text, editedMessage?.attachments, editedMessage?.delivery_unknown],
       attachments.tasks.map((task) => task.key),
       references.map(referenceKey),
@@ -1823,7 +1879,15 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
 
   const editBar = editing ? (
     <div className="q-edit-bar">
-      <span className="t">{running && !canSteer ? t("edit.titleNoSteer") : t("edit.title")}</span>
+      <span className="t">
+        {t(
+          editing.isChanged
+            ? "edit.titleChanged"
+            : running && !canSteer
+              ? "edit.titleNoSteer"
+              : "edit.title",
+        )}
+      </span>
       <span className="grow" />
       <button type="button" className="q-btn ghost" onClick={cancelEdit}>
         <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />

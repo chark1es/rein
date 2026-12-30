@@ -11,6 +11,7 @@ type Handlers = {
   groups: Array<(enabled: boolean) => void>;
   appearance: Array<(appearance: { color: string | null }) => void>;
   hostLoad: Array<(load: HostLoad) => void>;
+  damaged: Array<(count: number) => void>;
 };
 
 type Body = { type: string; [key: string]: unknown };
@@ -37,6 +38,7 @@ const fake = vi.hoisted(() => {
       groups: [],
       appearance: [],
       hostLoad: [],
+      damaged: [],
     };
     const requests: Body[] = [];
     const client = {
@@ -72,6 +74,10 @@ const fake = vi.hoisted(() => {
       },
       onThreadGroupsChanged: (listener: (enabled: boolean) => void) => {
         handlers.groups.push(listener);
+        return () => undefined;
+      },
+      onDamagedThreadsChanged: (listener: (count: number) => void) => {
+        handlers.damaged.push(listener);
         return () => undefined;
       },
       onMachineAppearance: (listener: (appearance: { color: string | null }) => void) => {
@@ -634,6 +640,38 @@ describe("every computer at once (ADR-115)", () => {
     delete fake.damaged.local;
     await store.retryThreadList("local");
     expect(numbers()).toEqual([null, 0]);
+    delete fake.damaged.laptop;
+  });
+
+  it("hears by itself of a conversation repaired on another device (ADR-325)", async () => {
+    const laptop = clientNamed("laptop");
+    const count = () => store.getState().elsewhere[LAPTOP]?.damagedThreads;
+    const lists = () => laptop.requests.filter((body) => body.type === "list_threads").length;
+    for (const listener of laptop.handlers.ready) {
+      listener({ ...ready("host_laptop", "m_laptop", false), damagedThreads: 2 });
+    }
+    await settle();
+    const says = (value: number) => {
+      for (const listener of laptop.handlers.damaged) listener(value);
+    };
+    says(2);
+    // A list asked for before the count changed says the old one.
+    fake.damaged.laptop = 2;
+    const asked = lists();
+    const slow = store.retryThreadList(LAPTOP);
+    fake.damaged.laptop = 1;
+    says(1);
+    expect(count()).toBe(1);
+    await slow;
+    expect(count()).toBe(1);
+    // No event brings the conversation that can be read again: the list does.
+    expect(lists()).toBe(asked + 2);
+    await settle();
+    // One more that cannot be read takes no list.
+    const after = lists();
+    says(3);
+    expect(count()).toBe(3);
+    expect(lists()).toBe(after);
     delete fake.damaged.laptop;
   });
 
