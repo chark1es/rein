@@ -200,21 +200,23 @@ pull request…*, *Writing pull request…*, *Opening pull request…*):
    described under *Pull request*. It is linked to the thread, and the toast
    has a **View** action.
 
-**The chain is pinned.** It is decided from one status, and every write in it
-(`GitCommit`, `GitPush`, `ForgeOpenPr`) carries that status's branch and, when
-the chain pushes, its push target's remote and push URL as `expect` (the open
-also carries the repository it opens on, see *Forks*); a
-commit-only chain pins only the branch, so a remote it never uses cannot stop
-it. The daemon refuses the write before it changes anything when the
-workspace no longer matches: another branch is checked out (an agent or a
-terminal switched it while the message was being written), a push would now go
-to a different remote, or the remote now pushes to a different URL. With a pin,
-`ForgeOpenPr` opens only on the repository the pinned remote's push URL names
-(or, for a fork, the main project the pin names) and refuses any other, so one
-click can never publish the branch to two repositories or move its upstream. A confirmation or a dialog that continues a
-chain carries the same status and pin; it never re-decides from a newer one. The refusal names what moved
-("the workspace is now on main, not feature, so nothing was committed"). The
-panel's own buttons send no `expect`: they act on whatever is checked out.
+**The chain is pinned.** Each step carries the branch and latest commit
+shown when you confirmed it. A push or pull request also carries the remote
+and push URL. The pull request names its destination repository (see *Forks*).
+A commit-only chain ignores remote changes. When a commit succeeds, the next
+step expects that exact commit, even if a hook created another one after it.
+
+The daemon reserves the checkout for one Git action at a time and checks
+the pin before staging, committing or pushing, including after looking up a
+fork's parent. A changed branch or tip returns a conflict. If Git cannot
+read the configuration used to decide where to push, the action stops.
+If the checkout changed after staging, review the index before trying again.
+
+A status with `head_commit` supports this check. An empty value means the
+branch has no commits yet. Older apps can still send a pin without the
+commit id. The daemon checks the branch and any named remote and URL, then
+guards against changes during the action. A request without a pin starts
+from the checkout as the daemon finds it.
 
 The chain stops at the first step that fails. The toast names the step
 (*Commit failed*, *Push failed*, *Could not open the pull request*), quotes

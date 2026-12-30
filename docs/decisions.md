@@ -22048,9 +22048,10 @@ Older history pages and independent pull request sections had the same effect.
 Admit work after the handshake, host and scope checks. A connection accepts
 up to 32 of these jobs, with separate 32 MiB budgets for requests and queued
 replies. At most three diff readers per connection can use Git at once.
-Ordinary file reads and changes run in arrival order because aliases and
-renames can refer to the same file. Older pages have a separate ordered queue
-and keep the requested cursor and the transport's paging and compression rules.
+File reads may overlap but cannot cross a write. Aliases and renames can
+refer to the same file. Git and search wait for earlier saves. Older pages
+have a separate ordered queue with event and byte limits on every connection.
+Each page carries the cursor for continuing where it left off.
 
 Disconnect and engine replacement cancel outstanding reads. A save that was
 already accepted finishes in order and remains subject to authorization and

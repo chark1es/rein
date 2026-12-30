@@ -58,13 +58,16 @@ otherwise load it lazily (see below).
 ## How the app stays fast
 
 - **Stop and terminal input can pass slow reads.** The daemon handles file
-  operations, folder browsing, forge reads and older history pages outside the
-  connection's command loop. It keeps file reads and saves in order. A folder
-  can appear before Git reports which entries changed (ADR-301).
+  operations, folder browsing, forge reads, MCP tool discovery and older
+  history pages outside the connection's command loop. Git actions and
+  workspace searches wait for earlier saves. Older history arrives in pages
+  even on the same computer. A folder can appear before Git reports which
+  entries changed (ADR-301).
 - **Independent reads can overlap.** Git reads the index and working tree
   alongside branch information. A commit diff reads both blobs from one
   bounded stream and checks missing paths against the pinned tree. GitHub
-  checks run against one head commit. MCP discovery starts up to four servers
+  checks run against one head commit. A later GitHub read can share pending
+  requests, but it refreshes completed reviews. MCP discovery starts up to four servers
   at once and assigns tool names in registry order.
 - **Daily cleanup takes one preliminary inventory.** It compares project
   folders, schedules and all thread checkouts with the candidate worktrees.
