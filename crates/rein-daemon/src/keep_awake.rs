@@ -57,24 +57,41 @@ impl Power {
 
 #[cfg(target_os = "linux")]
 async fn mains_power() -> bool {
-    tokio::task::spawn_blocking(|| {
-        let Ok(supplies) = std::fs::read_dir("/sys/class/power_supply") else {
-            return false;
+    tokio::task::spawn_blocking(|| linux_mains(std::path::Path::new("/sys/class/power_supply")))
+        .await
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_mains(root: &std::path::Path) -> bool {
+    let Ok(supplies) = std::fs::read_dir(root) else {
+        return false;
+    };
+    // A desktop may expose an empty directory or just a peripheral.
+    // An unreadable entry could still be the computer's battery.
+    let mut battery_free = true;
+    for entry in supplies {
+        let Ok(supply) = entry else {
+            battery_free = false;
+            continue;
         };
-        for supply in supplies.flatten() {
-            let path = supply.path();
-            if std::fs::read_to_string(path.join("type"))
-                .is_ok_and(|kind| matches!(kind.trim(), "Mains" | "USB" | "USB_C" | "USB_PD"))
-                && std::fs::read_to_string(path.join("online"))
-                    .is_ok_and(|online| online.trim() == "1")
-            {
-                return true;
-            }
+        let path = supply.path();
+        if std::fs::read_to_string(path.join("scope")).is_ok_and(|s| s.trim() == "Device") {
+            continue;
         }
-        false
-    })
-    .await
-    .unwrap_or(false)
+        let Ok(kind) = std::fs::read_to_string(path.join("type")) else {
+            battery_free = false;
+            continue;
+        };
+        if kind.trim() == "Battery" {
+            battery_free = false;
+        } else if matches!(kind.trim(), "Mains" | "USB" | "USB_C" | "USB_PD")
+            && std::fs::read_to_string(path.join("online")).is_ok_and(|s| s.trim() == "1")
+        {
+            return true;
+        }
+    }
+    battery_free
 }
 
 #[cfg(target_os = "macos")]
@@ -382,6 +399,28 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_desktop_without_a_system_battery_uses_mains() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(linux_mains(root));
+        let battery = root.join("BAT0");
+        assert!(!linux_mains(&battery));
+        std::fs::create_dir(&battery).unwrap();
+        assert!(!linux_mains(root));
+        std::fs::write(battery.join("type"), "Battery\n").unwrap();
+        std::fs::write(battery.join("scope"), "Device\n").unwrap();
+        assert!(linux_mains(root));
+        std::fs::write(battery.join("scope"), "System\n").unwrap();
+        assert!(!linux_mains(root));
+        let charger = root.join("AC");
+        std::fs::create_dir(&charger).unwrap();
+        std::fs::write(charger.join("type"), "Mains\n").unwrap();
+        std::fs::write(charger.join("online"), "1\n").unwrap();
+        assert!(linux_mains(root));
+    }
 
     /// A daemon and a system the test switches.
     #[derive(Default)]
