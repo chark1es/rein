@@ -200,7 +200,11 @@ function loadBundle(locale: Locale, namespace: Namespace): Promise<void> {
  * lazily loaded screen renders with its translations ready on frame one.
  */
 export async function ensureNamespaces(namespaces: readonly Namespace[]): Promise<void> {
-  if (namespaces.length === 0) return;
+  await Promise.all(namespaceLoads(namespaces));
+}
+
+/** The same, one by one: each file can fail by itself. */
+export function namespaceLoads(namespaces: readonly Namespace[]): Promise<void>[] {
   const locale = activeLocale();
   const tasks: Promise<void>[] = [];
   for (const namespace of namespaces) {
@@ -208,7 +212,7 @@ export async function ensureNamespaces(namespaces: readonly Namespace[]): Promis
     tasks.push(loadBundle(DEFAULT_LOCALE, namespace));
     if (locale !== DEFAULT_LOCALE) tasks.push(loadBundle(locale, namespace));
   }
-  await Promise.all(tasks);
+  return tasks;
 }
 
 /**

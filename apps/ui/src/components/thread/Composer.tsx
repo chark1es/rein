@@ -117,6 +117,7 @@ import { harnessLabel } from "@/lib/entities";
 import { formatList, useActiveLocale } from "@/lib/i18n";
 import { chordFromEvent, matchCommand } from "@/lib/keybindings";
 import { openPhonePanel } from "@/lib/phonePanels";
+import { addBusyCheck } from "@/lib/platform/otaSafeApply";
 import {
   isOccupied,
   keepStash,
@@ -483,6 +484,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     [draftRefsKey],
   );
 
+  // A recalled prompt is only in the box: it is not the stored draft.
+  const { history: recall } = box;
+  useEffect(() => addBusyCheck(() => recall.current.index >= 0), [recall]);
   const editor = useComposerEditor({
     box,
     onTextChange: (value) => {
