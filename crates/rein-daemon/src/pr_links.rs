@@ -266,6 +266,8 @@ impl From<JournalError> for PrLinkError {
 /// A forge read the watch needs.
 #[derive(Debug, Clone)]
 pub enum PrSourceError {
+    /// Without every review the watch cannot safely advance any trigger.
+    IncompleteReviews,
     /// The account's quota is exhausted; the watch pauses and resumes later.
     RateLimited {
         /// Seconds the forge asked the caller to wait, when it said.
@@ -282,6 +284,9 @@ pub enum PrSourceError {
 impl PrSourceError {
     fn message(&self) -> String {
         match self {
+            Self::IncompleteReviews => {
+                "The pull request reviews could not all be read. The watch will try again.".into()
+            }
             Self::RateLimited { .. } => "the forge rate limit paused the watch".into(),
             Self::Transient(message) | Self::Permanent(message) => message.clone(),
         }
@@ -499,6 +504,9 @@ pub enum WakeError {
 /// What the watch needs from the thread manager.
 #[async_trait]
 pub trait PrWakeSink: Send + Sync {
+    /// A row for the person. This must never start an agent turn.
+    async fn watch_notice(&self, _thread: &ThreadId, _message: String) {}
+
     /// The thread's title, or `None` when it does not exist.
     async fn thread_title(&self, thread_id: &ThreadId) -> Option<String>;
 
@@ -621,6 +629,18 @@ impl ThreadWakeSink {
 
 #[async_trait]
 impl PrWakeSink for ThreadWakeSink {
+    async fn watch_notice(&self, thread: &ThreadId, message: String) {
+        let notice = Event::Error {
+            thread_id: Some(thread.clone()),
+            message,
+            hint: Some("Check the pull request on the forge while the watch retries.".into()),
+            retryable: false,
+        };
+        if let Err(error) = self.manager.append_wire_only(thread, vec![notice]).await {
+            tracing::warn!(%error, "could not append PR watch notice");
+        }
+    }
+
     fn records_receipts(&self) -> bool {
         true
     }
@@ -2069,6 +2089,7 @@ impl PrLinkService {
                         }
                         watched.outages = 0;
                         watched.retry_at = None;
+                        watch.seen.review_gap = false;
                         watch.generation = next_generation.fetch_add(1, Ordering::Relaxed);
                         // A merged or closed PR will never change in a way the
                         // watch reports: it ends now rather than being polled
@@ -2315,9 +2336,7 @@ impl PrLinkService {
             }));
         }
         if pr.summary.reviews_incomplete == Some(true) {
-            return Err(PrSourceError::Transient(
-                "The pull request reviews could not all be read. The watch will try again.".into(),
-            ));
+            return Err(PrSourceError::IncompleteReviews);
         }
         let head = pr.summary.head_sha.as_deref();
         let comments = match self.source.list_comments(account_id, repo, number).await {
@@ -2610,6 +2629,32 @@ impl PrLinkService {
         let snapshot = match read {
             Ok(snapshot) => snapshot,
             Err(PrSourceError::RateLimited { .. }) => return Vec::new(),
+            Err(error @ PrSourceError::IncompleteReviews) => {
+                self.record_outage(key, &error.message());
+                for thread in self.drop_inactive(key, generations).await {
+                    let notify = self
+                        .lock_watches()
+                        .prs
+                        .get_mut(key)
+                        .and_then(|pr| pr.watchers.get_mut(thread.as_str()))
+                        .is_some_and(|watch| {
+                            if generations.get(thread.as_str()) != Some(&watch.generation)
+                                || watch.seen.review_gap
+                            {
+                                return false;
+                            }
+                            watch.seen.review_gap = true;
+                            true
+                        });
+                    if notify {
+                        self.sink.watch_notice(&thread, format!(
+                            "The watch on {}#{} cannot read all reviews. It will miss changes, including failed checks, until it can read them again.",
+                            key.repo.full_name(), key.number
+                        )).await;
+                    }
+                }
+                return Vec::new();
+            }
             Err(PrSourceError::Transient(message)) => {
                 self.record_outage(key, &message);
                 return Vec::new();
@@ -3249,6 +3294,7 @@ impl ThreadWatch {
             .map(|read| (read.summary.head_sha.clone(), read.memory.reminders()))
             .or_else(|| self.seen.reminders.clone());
         Seen {
+            review_gap: self.seen.review_gap,
             account_created: self.account_created,
             latest_head: self.latest_head.clone(),
             latest_ci: self.latest_ci.clone(),
@@ -3376,6 +3422,9 @@ impl ThreadWatch {
 /// was not delivered puts all of it back.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Seen {
+    /// One notice per interruption, even across a restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    review_gap: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reminders: Option<(Option<String>, WatchMemory)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3416,6 +3465,7 @@ impl Seen {
     /// what its memory holds.
     fn knowing(snapshot: PrSnapshot) -> Self {
         Self {
+            review_gap: false,
             account_created: None,
             reminders: None,
             latest_ci: None,
@@ -3543,6 +3593,7 @@ impl WatchedPr {
                 );
                 continue;
             }
+            watch.seen.review_gap = false;
             watch.note_ci(&snapshot);
             watch.failed_reads = 0;
             // The last wake is still on its way. Should it fail, the next
@@ -3655,6 +3706,7 @@ impl WatchedPr {
             let previous = std::mem::replace(
                 &mut watch.seen,
                 Seen {
+                    review_gap: false,
                     account_created: None,
                     reminders: None,
                     latest_ci: None,
@@ -4956,6 +5008,7 @@ pub(crate) mod tests {
 
     #[derive(Default)]
     struct MockSink {
+        notices: Mutex<Vec<String>>,
         damaged: Mutex<HashSet<ThreadId>>,
         active: Mutex<HashSet<String>>,
         titles: Mutex<HashMap<String, String>>,
@@ -5075,6 +5128,10 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl PrWakeSink for MockSink {
+        async fn watch_notice(&self, _thread: &ThreadId, message: String) {
+            self.notices.lock().unwrap().push(message);
+        }
+
         fn quarantined(&self, id: &ThreadId) -> bool {
             self.damaged.lock().unwrap().contains(id)
         }
@@ -6451,6 +6508,12 @@ pub(crate) mod tests {
             );
         });
         service.poll_once().await;
+        service.poll_once().await;
+        {
+            let notices = sink.notices.lock().unwrap();
+            assert_eq!(notices.len(), 1);
+            assert!(notices[0].contains("failed checks"));
+        }
         assert!(sink.wakes().is_empty());
         source.set(|state| state.pr.summary.reviews_incomplete = None);
         service.clear_pause(&repo(), 7);
