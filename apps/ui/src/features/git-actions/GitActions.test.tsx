@@ -1080,6 +1080,19 @@ describe("only what the person saw goes out", () => {
     expect(commit.expect.head_commit).toBe(LATER);
   });
 
+  it("commits no file that appeared while the button was held down", async () => {
+    const workspace = pinning({ ...DIRTY, head_commit: SEEN });
+    renderButton();
+    const button = await screen.findByRole("button", { name: "Commit, push & PR" });
+    fireEvent.pointerDown(button);
+    // The same action, commit and place: only one file more.
+    workspace.untracked = { count: 2, paths: ["src/new.ts", "secrets.txt"], truncated: false };
+    await changed();
+    fireEvent.click(button, { detail: 1 });
+    expect(writes()).toEqual([]);
+    expect(pushToast).toHaveBeenCalledTimes(1);
+  });
+
   it("reads at once when the daemon says something changed, and drops the read before it", async () => {
     pinning({ ...DIRTY, head_commit: SEEN });
     renderButton();

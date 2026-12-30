@@ -46,6 +46,7 @@ import {
 } from "@/features/git-actions/chain";
 import {
   type CommitSelection,
+  changesKey,
   commitSelection,
   type ForgeContext,
   lacksDestination,
@@ -565,7 +566,7 @@ export function GitActionsDialog({
     message,
     includeUnstaged,
     paths,
-    status && [status.staged, status.unstaged, status.untracked],
+    changesKey(status),
   ]);
   const place = status ? placeText(t, status) : null;
   const runChain = () => {
