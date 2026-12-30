@@ -23,6 +23,11 @@ export class Recent<V> {
     this.entries.delete(key);
   }
 
+  /** Drops every entry whose key `gone` names. */
+  drop(gone: (key: string) => boolean): void {
+    for (const key of [...this.entries.keys()]) if (gone(key)) this.entries.delete(key);
+  }
+
   clear(): void {
     this.entries.clear();
   }

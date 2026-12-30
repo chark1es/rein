@@ -24,6 +24,7 @@
   "accountsFailed": "Forge accounts did not load",
   "listFailed": "The pull requests did not load",
   "notReadAgain": "This could not be read again, so it may be out of date.",
+  "notReadYet": "This page is still being read, so nothing was sent. Try again in a moment.",
   "empty": {
     "open": "No pull requests",
     "review": "No reviews waiting",

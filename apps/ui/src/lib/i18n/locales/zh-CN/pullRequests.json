@@ -24,6 +24,7 @@
   "accountsFailed": "平台账户未能加载",
   "listFailed": "拉取请求未能加载",
   "notReadAgain": "无法重新读取，内容可能已过时。",
+  "notReadYet": "此页面仍在读取，因此未发送任何内容。请稍后重试。",
   "empty": {
     "open": "没有拉取请求",
     "review": "没有等待评审的拉取请求",

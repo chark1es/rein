@@ -117,11 +117,22 @@ describe("filters and saved views", () => {
   });
 });
 
-function List({ rows, account = "acct_1" }: { rows: ForgePrSummary[]; account?: string | null }) {
+const always = () => () => true;
+
+function List({
+  rows,
+  account = "acct_1",
+  guard = always,
+}: {
+  rows: ForgePrSummary[];
+  account?: string | null;
+  guard?: () => () => boolean;
+}) {
   const [shown, setShown] = useState(rows);
   const actions = useRowActions({
     rows: shown,
     accountId: account,
+    guard,
     onChanged: (changed: ForgePrSummary, state: ForgePrState) =>
       setShown((current) =>
         current.map((row) => (row.number === changed.number ? { ...row, state } : row)),
@@ -216,6 +227,24 @@ describe("closing from the list", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: /^Close/ }));
     await waitFor(() => expect(closed()).toEqual([1]));
     expect(mock.request.mock.calls[0]?.[0]).toMatchObject({ account_id: "acct_1" });
+  });
+
+  it("asks again before each close, and stops once the rows are not this account's to act on", async () => {
+    let still = true;
+    serve();
+    const answer = mock.request.getMockImplementation();
+    mock.request.mockImplementation(async (request) => {
+      still = false;
+      if (!answer) throw new Error("not served");
+      return answer(request);
+    });
+    render(<List rows={[pr(1), pr(2)]} guard={() => () => still} />);
+    fireEvent.keyDown(handle(1), { key: "ArrowDown", shiftKey: true });
+    fireEvent.click(handle(1));
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close 2 pull requests" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("nothing was sent");
+    expect(closed()).toEqual([1]);
   });
 
   it("offers nothing without an account that can act", () => {

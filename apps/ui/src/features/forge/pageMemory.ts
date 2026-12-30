@@ -10,10 +10,12 @@ import type {
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
+import { draftPlace } from "./commentDrafts";
 import type { PrList, PrRefine } from "./list/listView";
 import { ReadAhead } from "./readAhead";
 import { Recent } from "./recent";
 import type { Access } from "./route/account";
+import { repoKey } from "./route/choice";
 import type { WorkspaceRemotes } from "./route/useWorkspaceRemotes";
 
 /** Whose memory it is: the computer's key, and its daemon's own host id. Null while not known. */
@@ -26,6 +28,11 @@ export function sameOwner(a: Owner, b: Owner): boolean {
   return (["machine", "host"] as const).every(
     (part) => a[part] === null || b[part] === null || a[part] === b[part],
   );
+}
+
+/** Names one list: the account that reads it, its repository, and which rows. */
+export function listKey(account: string | null, repo: string, rows: readonly unknown[]): string {
+  return JSON.stringify([account, repo, ...rows]);
 }
 
 /** The loaded pages of one list. */
@@ -118,6 +125,21 @@ export class PrMemory {
   forgetDetail(place: string): void {
     this.details.delete(place);
     this.ahead.forget(place);
+  }
+
+  /**
+   * The forge refused `account` in `repo` (see `repoKey`): what it read there
+   * goes, whichever read said so, and with it the reads on their way.
+   */
+  forgetRepo(account: string | null, repo: ForgeRepoRef): void {
+    const mine = JSON.stringify([account, repoKey(repo)]).slice(0, -1);
+    this.lists.drop((key) => key.startsWith(`${mine},`));
+    this.details.drop((key) => {
+      const [, ...at] = JSON.parse(key) as unknown[];
+      const here = draftPlace(account ?? "", "pull", repo, 0).slice(0, -1);
+      return here.every((part, index) => part === at[index]);
+    });
+    this.ahead.clear();
   }
 
   /** Everything an account read: rows, pull requests and reads on their way. */

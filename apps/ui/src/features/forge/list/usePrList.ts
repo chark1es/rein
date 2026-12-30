@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { ForgePrFilter, ForgePrSummary, ForgeRepoRef } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
-import { mayNotRead, type PrMemory } from "../pageMemory";
+import { listKey, mayNotRead, type PrMemory } from "../pageMemory";
+import { type ReadSource, sameSource } from "../reads";
 import { prKey } from "../review/fingerprint";
 import { repoKey } from "../route/choice";
 import type { PrRoute } from "../route/usePrRoute";
@@ -14,11 +15,11 @@ type Rows = {
   prs: ForgePrSummary[];
   pages: number;
   hasMore: boolean;
-  /** Read for this visit. Rows that were not carry no action (ADR-298). */
-  fresh: boolean;
+  /** What they were read with; null from memory. Those carry no action (ADR-298). */
+  read: ReadSource | null;
 };
 
-const none = (of: string): Rows => ({ of, prs: [], pages: 0, hasMore: false, fresh: false });
+const none = (of: string): Rows => ({ of, prs: [], pages: 0, hasMore: false, read: null });
 
 function filterFor(list: PrList, branch: string | null): ForgePrFilter {
   switch (list) {
@@ -55,6 +56,9 @@ export function usePrList({
   active,
   session,
   round,
+  refusals,
+  source: live,
+  onRefused,
   interrupted,
 }: {
   /** What was read through the route's computer; null while it is not connected. */
@@ -70,23 +74,29 @@ export function usePrList({
   session: number;
   /** Bumped to read again. */
   round: number;
+  /** How often access was refused on this page, by whichever read. */
+  refusals: number;
+  /** What a read that starts now is made with. */
+  source: () => ReadSource;
+  /** The forge refused the account here: nothing it read may stay, anywhere. */
+  onRefused: () => void;
   /** Whether the connection cut a failed read off, so it is read again by itself. */
   interrupted: () => boolean;
 }) {
   const { status, id: accountId } = route.account;
   const { access, api, away } = route;
   const name = repo ? repoKey(repo) : "";
-  const source = JSON.stringify([route.machine ?? "", name, status, accountId ?? ""]);
-  const key = JSON.stringify([source, list, branch]);
+  const source = listKey(accountId, name, [route.machine, status]);
+  const key = listKey(accountId, name, [route.machine, status, list, branch]);
   const recall = (): Rows | null => {
     const known = status === "ready" ? memory?.lists.get(key) : undefined;
-    return known ? { of: key, ...known, fresh: false } : null;
+    return known ? { of: key, ...known, read: null } : null;
   };
 
   const [rows, setRows] = useState<Rows>(() => recall() ?? none(key));
   const [pending, setPending] = useState<"list" | "more" | null>(repo ? "list" : null);
   const [error, setError] = useState<{ message: string; more: boolean } | null>(null);
-  const [at, setAt] = useState({ key, source, access, memory });
+  const [at, setAt] = useState({ key, source, access, memory, refusals });
   if (
     at.key !== key ||
     at.access !== access ||
@@ -94,21 +104,25 @@ export function usePrList({
     (memory !== null && at.memory !== memory)
   ) {
     const same = at.source === source && at.access === access && memory === at.memory;
-    setAt({ key, source, access, memory: memory ?? at.memory });
-    setRows(recall() ?? (same ? { ...rows, fresh: false } : none(key)));
+    setAt({ key, source, access, memory: memory ?? at.memory, refusals });
+    setRows(recall() ?? (same ? { ...rows, read: null } : none(key)));
     setError(null);
     setPending(repo ? "list" : null);
+  } else if (at.refusals !== refusals) {
+    // The error of the read that was refused stays, if it was the list's.
+    setAt({ ...at, refusals });
+    setRows(none(key));
   }
 
   /** Counts the reads, so one that was replaced lands nowhere. */
   const read = useRef(0);
   const shown = useLatest(rows);
-  const asked = useLatest({ repo, memory });
+  const asked = useLatest({ repo, live, onRefused });
 
   useEffect(() => {
     void round;
     void access;
-    const { repo: target, memory: store } = asked.current;
+    const { repo: target } = asked.current;
     if (!target) {
       setPending(null);
       return;
@@ -124,7 +138,8 @@ export function usePrList({
     }
     read.current += 1;
     const own = read.current;
-    const replaced = () => own !== read.current;
+    const from = asked.current.live();
+    const replaced = () => own !== read.current || from.era !== asked.current.live().era;
     const depth = shown.current.of === key ? Math.max(1, shown.current.pages) : 1;
     setPending("list");
     void (async () => {
@@ -139,7 +154,7 @@ export function usePrList({
           prs = withPage(prs, page.prs);
           hasMore = page.hasMore;
         }
-        setRows({ of: key, prs, pages, hasMore, fresh: true });
+        setRows({ of: key, prs, pages, hasMore, read: from });
         setError(null);
         setPending(null);
       } catch (cause) {
@@ -148,11 +163,11 @@ export function usePrList({
         // then rows stay as they are, and a page without any says what is wrong.
         if (!away && interrupted() && shown.current.prs.length > 0) return;
         const gone = mayNotRead(cause);
-        if (gone) store?.lists.delete(key);
         // Rows of another filter only stood in while this one was read.
         if (gone || shown.current.of !== key) setRows(none(key));
         setError({ message: cause instanceof Error ? cause.message : String(cause), more: false });
         setPending(null);
+        if (gone) asked.current.onRefused();
       }
     })();
     return () => {
@@ -174,22 +189,28 @@ export function usePrList({
     interrupted,
   ]);
 
+  // Rows count for the client and the account that read them, and for no other.
+  const now = live();
+  const fresh = rows.read !== null && sameSource(rows.read, now);
   useEffect(() => {
-    if (rows.fresh) memory?.keepList(rows.of, rows);
-  }, [rows, memory]);
+    if (fresh) memory?.keepList(rows.of, rows);
+  }, [rows, memory, fresh]);
 
   const change = useCallback((next: (prs: ForgePrSummary[]) => ForgePrSummary[]) => {
     setRows((current) => ({ ...current, prs: next(current.prs) }));
   }, []);
 
   const loadMore = async () => {
-    if (!repo || pending !== null || !rows.fresh || !rows.hasMore) return;
+    if (!repo || pending !== null || !fresh || !rows.hasMore) return;
     read.current += 1;
     const own = read.current;
+    const from = live();
+    const replaced = () =>
+      own !== read.current || shown.current.of !== key || from.era !== asked.current.live().era;
     setPending("more");
     try {
       const page = await api().listPrs(repo, filterFor(list, branch), rows.pages + 1, accountId);
-      if (own !== read.current || shown.current.of !== key) return;
+      if (replaced()) return;
       setRows((current) => ({
         ...current,
         prs: withPage(current.prs, page.prs),
@@ -198,8 +219,11 @@ export function usePrList({
       }));
       setError(null);
     } catch (cause) {
-      if (own !== read.current || shown.current.of !== key) return;
-      setError({ message: cause instanceof Error ? cause.message : String(cause), more: true });
+      if (replaced()) return;
+      const gone = mayNotRead(cause);
+      if (gone) setRows(none(key));
+      setError({ message: cause instanceof Error ? cause.message : String(cause), more: !gone });
+      if (gone) asked.current.onRefused();
     }
     setPending(null);
   };
@@ -207,7 +231,15 @@ export function usePrList({
   return {
     rows: rows.prs,
     hasMore: rows.hasMore,
-    fresh: rows.fresh,
+    fresh,
+    /**
+     * For an action on these rows: says, whenever it is asked, whether they are
+     * still what this page's account may act on.
+     */
+    guard: () => {
+      const { read: from } = rows;
+      return () => from !== null && sameSource(from, asked.current.live());
+    },
     /** `list` while the rows are read (again), `more` while a page is added. */
     pending,
     error,

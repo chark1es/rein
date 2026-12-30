@@ -1,15 +1,15 @@
 /**
- * How long a read started ahead still counts as the page's own first read. A
- * pointer can rest on a row for minutes before the press.
+ * How long a read started ahead still counts as the page's own first read: a
+ * press that ends beside its row opens nothing, and another one may come later.
  */
 export const AHEAD_MS = 10_000;
 /** Reads kept for a press that may still come. */
 const AHEAD_MAX = 5;
 
 /**
- * Reads what somebody is about to open, one at a time: a pointer that passes
- * over a list must not spend a forge's request limit. While one is on its way
- * only the last one asked for waits.
+ * Reads what somebody is about to open, one at a time, so presses that open
+ * nothing do not spend a forge's request limit. While one is on its way only
+ * the last one asked for waits.
  */
 export class ReadAhead<T> {
   private readonly kept = new Map<string, { at: number; read: Promise<T> }>();

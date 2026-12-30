@@ -187,7 +187,16 @@ const mock = vi.hoisted(() => {
       };
     }),
   };
-  return { state, client, defaultRequest, checksPayload, storeListeners: new Set<() => void>() };
+  return {
+    state,
+    client,
+    /** The client the app has now; a sign-in or a pairing puts another in its place. */
+    inUse: { client },
+    defaultRequest,
+    checksPayload,
+    storeListeners: new Set<() => void>(),
+    clientListeners: new Set<() => void>(),
+  };
 });
 
 vi.mock("@/lib/store/appStore", async () => ({
@@ -199,10 +208,13 @@ vi.mock("@/lib/store/appStore", async () => ({
     return (selector: (state: unknown) => unknown) =>
       useSyncExternalStore(subscribe, () => selector(mock.state));
   }),
-  getClient: () => mock.client,
+  getClient: () => mock.inUse.client,
   getState: () => mock.state,
   clientFor: () => null,
-  onClientChange: () => () => undefined,
+  onClientChange: (listener: () => void) => {
+    mock.clientListeners.add(listener);
+    return () => mock.clientListeners.delete(listener);
+  },
   limitThreadReads: () => mock.state.slow,
   connectedMachines: () => ["local"],
   resolvedTheme: () => "light",
@@ -217,13 +229,13 @@ vi.mock("./store", async (load) => {
   return { ...real, parsePatch: vi.fn(real.parsePatch) };
 });
 
+import type { ReinClient } from "@/lib/client/client";
 import { openNewThread, openThread, pushToast } from "@/lib/store/appStore";
 import { pauseBeforeConfirming } from "@/test/twoStep";
 import { forgetAccountDrafts } from "./commentDrafts";
-import { ROW_HOVER_MS } from "./list/useRowIntent";
 import { PullRequestsPage } from "./PullRequestsPage";
-import { resetPrMemory } from "./pageMemory";
-import { beginPrWrite, endPrWrite, resetPrWrites } from "./prWrites";
+import { prMemory, resetPrMemory } from "./pageMemory";
+import { beginPrWrite, endPrWrite, prPlace, resetPrWrites } from "./prWrites";
 import { reloadGuides } from "./review/guideStore";
 import { ACCOUNTS_KEY, accountChoiceKey, parseAccountChoices } from "./route/account";
 import { PR_ACTION_TIMEOUT_MS, parsePatch } from "./store";
@@ -247,6 +259,7 @@ afterEach(() => {
   mock.state.ui.selectedThreadId = null;
   mock.state.ui.route = { kind: "inbox" };
   mock.state.slow = false;
+  mock.inUse.client = mock.client;
   resetPrMemory();
   for (const id of ["acct_1", "acct_2", "acct_3"]) forgetAccountDrafts(id);
   resetPrWrites();
@@ -2290,26 +2303,20 @@ describe("what stays on screen", () => {
     expect(requestsOfType("forge_detect_repo")).toBe(5);
   });
 
-  it("reads a pull request once when the pointer rested on its row before the press", async () => {
+  it("starts the read with the press, and never for a pointer that only rests", async () => {
     render(<PullRequestsPage />);
     await screen.findByRole("button", { name: /Fix the widget/ });
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    try {
-      fireEvent.pointerEnter(row(), { pointerType: "mouse" });
-      fireEvent.pointerLeave(row(), { pointerType: "mouse" });
-      await act(async () => vi.advanceTimersByTime(ROW_HOVER_MS * 2));
-      expect(requestsOfType("forge_get_pr")).toBe(0);
-      mock.state.slow = true;
-      fireEvent.pointerEnter(row(), { pointerType: "mouse" });
-      await act(async () => vi.advanceTimersByTime(ROW_HOVER_MS));
-      expect(requestsOfType("forge_get_pr")).toBe(0);
-      mock.state.slow = false;
-      fireEvent.pointerEnter(row(), { pointerType: "mouse" });
-      await act(async () => vi.advanceTimersByTime(ROW_HOVER_MS));
-      expect(requestsOfType("forge_get_pr")).toBe(1);
-    } finally {
-      vi.useRealTimers();
-    }
+    // Reading one makes the computer watch it, so looking at a list must not.
+    fireEvent.pointerEnter(row(), { pointerType: "mouse" });
+    fireEvent.pointerMove(row(), { pointerType: "mouse" });
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 200)));
+    expect(requestsOfType("forge_get_pr")).toBe(0);
+    mock.state.slow = true;
+    fireEvent.pointerDown(row(), { pointerType: "mouse", button: 0 });
+    expect(requestsOfType("forge_get_pr")).toBe(0);
+    mock.state.slow = false;
+    fireEvent.pointerDown(row(), { pointerType: "mouse", button: 0 });
+    expect(requestsOfType("forge_get_pr")).toBe(1);
     fireEvent.click(row());
     await screen.findByText(/1 commit ·/);
     expect(requestsOfType("forge_get_pr")).toBe(1);
@@ -2353,5 +2360,263 @@ describe("what stays on screen", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "Viewed: a.ts" }));
     expect(screen.queryByText("added to a.ts")).toBeNull();
     expect(parsePatch).not.toHaveBeenCalled();
+  });
+});
+
+describe("acting only on what was read", () => {
+  const yes = { available: true, block: null };
+  const none = { available: false, block: "not_applicable" as const };
+  const offer = (head_sha = "abc123"): ResponseBody => ({
+    type: "forge_pr_actions",
+    actions: {
+      repo,
+      number: 7,
+      head_sha,
+      head_repo: null,
+      merge_methods: ["squash"],
+      merge: yes,
+      approve: yes,
+      request_changes: yes,
+      close: yes,
+      reopen: none,
+      mark_ready: none,
+      resolve_threads: yes,
+      start: yes,
+    },
+  });
+  const diffOf = (text: string): ResponseBody => ({
+    type: "forge_diff",
+    diff: {
+      repo,
+      number: 7,
+      files: [
+        {
+          path: "a.ts",
+          previous_path: null,
+          status: "modified",
+          additions: 1,
+          deletions: 0,
+          patch: `@@ -1 +1,2 @@\n keep\n+${text}`,
+          binary: false,
+          truncated: false,
+        },
+      ],
+      page: 1,
+      per_page: 30,
+      has_more: false,
+    },
+  });
+  const conversation: ForgeReviewThread = {
+    thread_id: "PRRT_1",
+    path: "a.ts",
+    line: 2,
+    side: "right",
+    resolved: false,
+    outdated: false,
+    comments: [],
+  };
+  /** The forge as it is now; a test changes it, or holds one answer back. */
+  let forge: {
+    head: string;
+    base: string;
+    checksHead: string;
+    diff: () => Promise<ResponseBody>;
+    fail: ClientRequest["type"] | null;
+    held: Partial<Record<ClientRequest["type"], Promise<void>>>;
+  };
+  const hold = (type: ClientRequest["type"]) => {
+    let go: () => void = () => {};
+    forge.held[type] = new Promise<void>((resolve) => {
+      go = resolve;
+    });
+    return () =>
+      act(async () => {
+        delete forge.held[type];
+        go();
+      });
+  };
+
+  beforeEach(() => {
+    forge = {
+      head: "abc123",
+      base: "main",
+      checksHead: "abc123",
+      diff: async () => diffOf("first"),
+      fail: null,
+      held: {},
+    };
+    mock.client.prActions = true;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      await forge.held[request.type];
+      if (forge.fail === request.type) throw new Error(`${request.type} failed`);
+      const body = await mock.defaultRequest(request);
+      switch (request.type) {
+        case "forge_pr_actions":
+          return offer(forge.head);
+        case "forge_get_pr_diff":
+          return forge.diff();
+        case "forge_list_checks": {
+          const checks = mock.checksPayload(request.repo);
+          return {
+            type: "forge_checks",
+            checks: {
+              ...checks,
+              head_sha: forge.checksHead,
+              state: "failing",
+              failed: 1,
+              rerun: { supported: true, reason: null },
+            },
+          };
+        }
+        default:
+          if (body.type === "forge_pr") {
+            Object.assign(body.pr.summary, { head_sha: forge.head, base_branch: forge.base });
+          }
+          if (body.type === "forge_comments") body.page.threads = [conversation];
+          return body;
+      }
+    });
+  });
+
+  const button = (name: string) => screen.getByRole<HTMLButtonElement>("button", { name });
+  const usable = (name: string) => waitFor(() => expect(button(name).disabled).toBe(false));
+  const settle = () => act(async () => undefined);
+  const tab = (name: RegExp) => fireEvent.click(screen.getByRole("tab", { name }));
+  const reconnect = () =>
+    act(async () => {
+      for (const listener of [...mock.state.readyListeners]) listener({ reconnected: true });
+    });
+
+  it("approves a commit only over its own diff, however the header came to name it", async () => {
+    forge.fail = "forge_get_pr";
+    render(<PullRequestsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
+    await screen.findByText("This pull request did not load");
+    await waitFor(() => expect(requestsOfType("forge_get_pr_diff")).toBe(1));
+    await settle();
+
+    // Somebody pushes, and the header is read by itself.
+    forge.fail = null;
+    forge.head = "def456";
+    forge.checksHead = "def456";
+    const go = hold("forge_get_pr_diff");
+    forge.diff = async () => diffOf("second");
+    await reconnect();
+    await screen.findByText(/1 commit ·/);
+    await waitFor(() => expect(requestsOfType("forge_get_pr_diff")).toBe(2));
+    await screen.findByRole("button", { name: "Approve" });
+    await settle();
+    expect(button("Approve").disabled).toBe(true);
+    expect(button("Squash and merge").disabled).toBe(true);
+
+    await go();
+    await usable("Approve");
+    fireEvent.click(button("Approve"));
+    await waitFor(() => expect(sent("forge_act_on_pr")).toMatchObject([{ head_sha: "def456" }]));
+  });
+
+  it("does not take a remembered diff onto another base, not even when its read fails", async () => {
+    await openPr();
+    tab(/Files/);
+    await screen.findByText("first");
+    cleanup();
+
+    forge.base = "next";
+    const go = hold("forge_get_pr_diff");
+    await openPr();
+    await screen.findByRole("button", { name: "Approve" });
+    await settle();
+    expect(button("Approve").disabled).toBe(true);
+    tab(/Files/);
+    expect(screen.getByText("first")).toBeTruthy();
+
+    forge.fail = "forge_get_pr_diff";
+    await go();
+    expect(await screen.findByText("The diff did not load")).toBeTruthy();
+    expect(screen.queryByText("first")).toBeNull();
+  });
+
+  it("keeps nothing of the old client for a new one, and sends nothing by a shortcut", async () => {
+    await openPr();
+    const box = await screen.findByLabelText<HTMLTextAreaElement>("Comment on #7");
+    fireEvent.change(box, { target: { value: "Half a thought" } });
+    await usable("Comment");
+
+    const go = hold("forge_get_pr");
+    const next = { ...mock.client };
+    await act(async () => {
+      mock.inUse.client = next;
+      for (const listener of [...mock.clientListeners, ...mock.storeListeners]) listener();
+    });
+    const place = prPlace(null, "acct_1", repo, 7);
+    expect(prMemory(next as unknown as ReinClient).detail(place)).toBeNull();
+    // The page and its words stay; nothing goes out until it was read again.
+    expect(screen.getByLabelText("Comment on #7")).toBe(box);
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    await settle();
+    expect(requestsOfType("forge_comment")).toBe(0);
+    expect(box.value).toBe("Half a thought");
+
+    await go();
+    await usable("Comment");
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(requestsOfType("forge_comment")).toBe(1));
+  });
+
+  it("neither replies to remembered threads nor re-runs remembered checks", async () => {
+    await openPr();
+    fireEvent.click(await screen.findByRole("button", { name: "Reply" }));
+    fireEvent.change(screen.getByLabelText("Reply to a.ts"), { target: { value: "Yes" } });
+    await usable("Send reply");
+    await usable("Re-run failed");
+    cleanup();
+
+    const comments = hold("forge_list_pr_comments");
+    const checks = hold("forge_list_checks");
+    await openPr();
+    await settle();
+    expect(button("Send reply").disabled).toBe(true);
+    expect(button("Re-run failed").disabled).toBe(true);
+    await comments();
+    await usable("Send reply");
+    expect(button("Re-run failed").disabled).toBe(true);
+    await checks();
+    await usable("Re-run failed");
+  });
+
+  it("re-runs no checks of another commit", async () => {
+    forge.checksHead = "9999999";
+    await openPr();
+    await screen.findByRole("button", { name: "Re-run failed" });
+    await settle();
+    expect(button("Re-run failed").disabled).toBe(true);
+  });
+
+  it("forgets the repository when access is refused while loading more", async () => {
+    const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    let refuse = false;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      const body = await served(request);
+      if (request.type !== "forge_list_prs" || body.type !== "forge_prs") return body;
+      if (refuse) throw new ReinRequestError(protoError("forbidden", "no access"));
+      return { ...body, has_more: true };
+    });
+    await openPr();
+    fireEvent.click(button("Pull requests"));
+    await usable("Load more");
+    const place = prPlace(null, "acct_1", repo, 7);
+    const memory = prMemory(mock.client as unknown as ReinClient);
+    expect(memory.detail(place)).not.toBeNull();
+
+    refuse = true;
+    fireEvent.click(button("Load more"));
+    expect(await screen.findByText("no access")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Fix the widget/ })).toBeNull();
+    expect(memory.detail(place)).toBeNull();
+    cleanup();
+    hold("forge_list_prs");
+    render(<PullRequestsPage />);
+    await settle();
+    expect(screen.queryByRole("button", { name: /Fix the widget/ })).toBeNull();
   });
 });

@@ -2,14 +2,14 @@ import { type PointerEvent, useCallback, useEffect, useRef } from "react";
 
 import { useLatest } from "@/hooks/use-latest";
 
-/** How long a mouse rests on a row, and a finger stays on it, as in the thread list. */
-export const ROW_HOVER_MS = 120;
+/** How long a finger stays on a row before it is a press and not the start of a scroll. */
 export const ROW_PRESS_MS = 50;
 
 /**
- * Says which row the person is about to open: a mouse that rests on it, or a
- * finger or pen that stays down. A scroll takes the pointer away first, so
- * passing over a list says nothing. One pointer, so one timer for all rows.
+ * Says which row is being pressed, before the click that opens it: at once for a
+ * mouse, and for a finger or pen that stays down. A pointer that only rests on a
+ * row says nothing, because reading a pull request makes the computer watch its
+ * checks for half an hour.
  */
 export function useRowIntent<T>(onIntent: (row: T) => void, onLeave: () => void) {
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -19,23 +19,22 @@ export function useRowIntent<T>(onIntent: (row: T) => void, onLeave: () => void)
     timer.current = null;
   }, []);
   useEffect(() => clear, [clear]);
-  const after = (ms: number, row: T) => {
-    clear();
-    timer.current = setTimeout(() => {
-      timer.current = null;
-      latest.current.onIntent(row);
-    }, ms);
-  };
   const leave = () => {
     clear();
     latest.current.onLeave();
   };
   return (row: T) => ({
-    onPointerEnter: (event: PointerEvent) => {
-      if (event.pointerType === "mouse") after(ROW_HOVER_MS, row);
-    },
     onPointerDown: (event: PointerEvent) => {
-      if (event.pointerType !== "mouse" && event.button === 0) after(ROW_PRESS_MS, row);
+      if (event.button !== 0) return;
+      clear();
+      if (event.pointerType === "mouse") {
+        onIntent(row);
+        return;
+      }
+      timer.current = setTimeout(() => {
+        timer.current = null;
+        latest.current.onIntent(row);
+      }, ROW_PRESS_MS);
     },
     onPointerLeave: leave,
     onPointerCancel: leave,

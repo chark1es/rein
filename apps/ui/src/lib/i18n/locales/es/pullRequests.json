@@ -24,6 +24,7 @@
   "accountsFailed": "No se cargaron las cuentas de forja",
   "listFailed": "No se cargaron los pull requests",
   "notReadAgain": "No se pudo volver a leer, así que puede estar desactualizado.",
+  "notReadYet": "Esta página aún se está leyendo, así que no se envió nada. Inténtalo de nuevo en un momento.",
   "empty": {
     "open": "No hay pull requests",
     "review": "No hay revisiones pendientes",

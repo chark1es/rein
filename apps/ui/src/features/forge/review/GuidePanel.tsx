@@ -62,6 +62,7 @@ export function GuidePanel({
   revision,
   files,
   viewed,
+  held = false,
   thread,
   onJump,
 }: {
@@ -73,6 +74,8 @@ export function GuidePanel({
   /** The changed files loaded so far. */
   files: ForgeFileDiff[];
   viewed: ViewedFiles;
+  /** The files on screen are not the pull request's as it is now: none is marked. */
+  held?: boolean;
   thread: AgentOf | null;
   onJump: (path: string) => void;
 }) {
@@ -140,6 +143,7 @@ export function GuidePanel({
         {file ? (
           <Checkbox
             checked={viewed.state(file) === "viewed"}
+            disabled={held}
             aria-label={t("viewed.mark", { path })}
             onCheckedChange={(checked) => viewed.set(file, checked === true)}
           />

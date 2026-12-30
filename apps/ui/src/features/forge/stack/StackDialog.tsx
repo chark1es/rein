@@ -39,6 +39,7 @@ export function StackDialog({
   stack,
   number,
   accountId,
+  allow = () => true,
   onOpenChange,
   onSettled,
 }: {
@@ -47,6 +48,8 @@ export function StackDialog({
   stack: ForgePrStack;
   number: number;
   accountId: string | null;
+  /** Whether the page has read what this changes; asked again when it is sent. */
+  allow?: () => boolean;
   onOpenChange: (open: boolean) => void;
   /** The change ended, well or not, so what the page shows may be old. */
   onSettled: () => void;
@@ -119,6 +122,10 @@ export function StackDialog({
   const ready = !merging || (rules !== null && method !== null && blocked === null);
 
   const run = async () => {
+    if (!allow()) {
+      setError(t("notReadYet"));
+      return;
+    }
     setBusy(true);
     setError(null);
     try {

@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 
 import type { ForgeRemote, ForgeRepoRef } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
+import type { ReinClient } from "@/lib/client/client";
+import { getClient } from "@/lib/store/appStore";
 import { eachLimited, REMOTE_READS } from "../eachLimited";
 import { frontApi } from "./request";
 
@@ -39,11 +41,15 @@ export function useWorkspaceRemotes({
   onFirst: (repo: ForgeRepoRef) => void;
 }): {
   remotes: WorkspaceRemotes;
+  /** Through which client each workspace answered on this visit; the others are remembered. */
+  readBy: ReadonlyMap<string, ReinClient>;
   /** Every workspace was read once, so "none" is an answer and not a guess. */
   settled: boolean;
 } {
   const [remotes, setRemotes] = useState(known);
+  const [readBy, setReadBy] = useState<ReadonlyMap<string, ReinClient>>(() => new Map());
   const [settled, setSettled] = useState(false);
+  const answeredBy = useRef(new Map<string, ReinClient>());
   const answered = useRef({ round: "", found: new Map<string, ForgeRemote[]>() });
   const latest = useLatest({ open, onFirst, remotes });
 
@@ -62,6 +68,7 @@ export function useWorkspaceRemotes({
     let chosen = false;
     const show = () => {
       const before = latest.current.remotes;
+      setReadBy(new Map(answeredBy.current));
       setRemotes(
         new Map(
           paths.flatMap((path) => {
@@ -91,8 +98,10 @@ export function useWorkspaceRemotes({
       REMOTE_READS,
       async (path) => {
         let answer: ForgeRemote[];
+        const client = getClient();
         try {
           answer = await frontApi().detectRepo(path);
+          answeredBy.current.set(path, client);
         } catch {
           if (stopped) return;
           if (interrupted()) {
@@ -117,5 +126,5 @@ export function useWorkspaceRemotes({
     };
   }, [ready, workspaces, round, interrupted]);
 
-  return { remotes, settled };
+  return { remotes, readBy, settled };
 }

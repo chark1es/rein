@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ForgeAccount, ForgeFileDiff, ForgePullRequest } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
-import { type DetailMemory, MAX_DETAILS, MAX_PATCH_CHARS, prMemory } from "./pageMemory";
+import { type DetailMemory, listKey, MAX_DETAILS, MAX_PATCH_CHARS, prMemory } from "./pageMemory";
+import { prPlace } from "./prWrites";
 import { AHEAD_MS, ReadAhead } from "./readAhead";
+import { repoKey } from "./route/choice";
 
 const client = () => ({}) as ReinClient;
 const account = (scopes: string[]) => ({ account_id: "a", scopes }) as unknown as ForgeAccount;
@@ -39,6 +41,37 @@ describe("what the page remembers", () => {
     memory.keepAccess({ accounts: [account([])], capabilities: [] });
     expect(memory.lists.get("k")).toBeUndefined();
     expect(memory.detail("p")).toBeNull();
+  });
+
+  it("forgets one account's repository, and only that", () => {
+    const memory = prMemory(client());
+    const repo = (name: string) =>
+      ({ forge: "github", base_url: "https://github.com", owner: "acme", repo: name }) as const;
+    const list = (account: string, name: string) => listKey(account, repoKey(repo(name)), ["open"]);
+    const all: [string, string][] = [
+      ["a", "widget"],
+      ["b", "widget"],
+      ["a", "gadget"],
+      // Another repository whose name starts the same.
+      ["a", "widget-two"],
+    ];
+    for (const [account, name] of all) {
+      memory.keepList(list(account, name), { prs: [], pages: 1, hasMore: false });
+      memory.keepDetail(prPlace(null, account, repo(name), 7), detail());
+    }
+    memory.forgetRepo("a", repo("widget"));
+    expect(all.map(([a, n]) => memory.lists.get(list(a, n)) !== undefined)).toEqual([
+      false,
+      true,
+      true,
+      true,
+    ]);
+    expect(all.map(([a, n]) => memory.detail(prPlace(null, a, repo(n), 7)) !== null)).toEqual([
+      false,
+      true,
+      true,
+      true,
+    ]);
   });
 
   it("keeps a bounded number of pull requests, and of patches", () => {

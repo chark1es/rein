@@ -85,13 +85,7 @@ import {
   PrActionsPanel,
   ReviewButtons,
 } from "@/features/forge/PrActions";
-import {
-  type DiffMemory,
-  mayNotRead,
-  type PrMemory,
-  type PrTab,
-  prMemory,
-} from "@/features/forge/pageMemory";
+import { mayNotRead, type PrMemory, type PrTab, prMemory } from "@/features/forge/pageMemory";
 import { type PrThread, usePrThreads } from "@/features/forge/prThreads";
 import {
   beginPrWrite,
@@ -101,6 +95,20 @@ import {
   usePrOutcomes,
   usePrWrites,
 } from "@/features/forge/prWrites";
+import {
+  type Code,
+  mayAct,
+  NOTHING,
+  type Part,
+  type PrAct,
+  type PrReads,
+  type ReadSource,
+  type ReadStamp,
+  remembered,
+  sameCode,
+  sameCommit,
+  sameSource,
+} from "@/features/forge/reads";
 import { prKey, prRevision } from "@/features/forge/review/fingerprint";
 import { GuideBar, GuidePanel } from "@/features/forge/review/GuidePanel";
 import { PrFile } from "@/features/forge/review/PrFile";
@@ -155,7 +163,6 @@ import type {
   ForgeChecks,
   ForgeComment,
   ForgeCommentPage,
-  ForgeCommits,
   ForgeDiffPage,
   ForgeFileDiff,
   ForgePrAction,
@@ -181,6 +188,7 @@ import { formatAge, formatList, formatNumber, formatRelativeTime } from "@/lib/i
 import { useBackLayer } from "@/lib/platform/backStack";
 import { formDrafts } from "@/lib/sideDrafts";
 import {
+  clientFor,
   getClient,
   getState,
   limitThreadReads,
@@ -253,20 +261,25 @@ const CHECKING_RETRIES = 8;
 
 /**
  * The folder a thread on this repository starts in: a project that is a
- * checkout of it, else where the latest thread in it works.
+ * checkout of it, else where the latest thread in it works. `from` is that
+ * thread's workspace, whose remotes said so.
  */
 function startFolder(
   repo: ForgeRepoRef,
   projects: readonly Project[],
   threads: readonly PrThread[],
-): { host: string; workspace: string } | null {
+): { host: string; workspace: string; from: string | null } | null {
   const host = URL.canParse(repo.base_url) ? new URL(repo.base_url).host : "";
   const name = `${host}/${repo.owner}/${repo.repo}`.toLowerCase();
   const project = projects.find((item) => item.git && item.repo?.toLowerCase() === name);
-  if (project) return { host: project.host, workspace: project.path };
+  if (project) return { host: project.host, workspace: project.path, from: null };
   const thread = threads[0];
   return thread
-    ? { host: thread.host, workspace: thread.project_path ?? thread.workspace_path }
+    ? {
+        host: thread.host,
+        workspace: thread.project_path ?? thread.workspace_path,
+        from: thread.workspace_path,
+      }
     : null;
 }
 
@@ -643,6 +656,8 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
   // choice of account to the daemon: another one could match by the time it
   // answers.
   const [access, setAccess] = useState<Access | null>(memory.access);
+  /** The client that said so on this visit; until then the accounts are remembered. */
+  const [accessBy, setAccessBy] = useState<ReinClient | null>(null);
   const [loadingAccounts, setLoadingAccounts] = useState(true);
   const [accountsError, setAccountsError] = useState<string | null>(null);
   const [repo, setRepo] = useState<ForgeRepoRef | null>(() => repoFromQuery() ?? memory.repo);
@@ -687,11 +702,13 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
     if (session === 0) return;
     let cancelled = false;
     setLoadingAccounts(true);
+    const asked = getClient();
     frontApi()
       .accounts()
       .then((result) => {
         if (cancelled) return;
         setAccess(memory.keepAccess(result));
+        setAccessBy(asked);
         setAccountsError(null);
         setLoadingAccounts(false);
       })
@@ -715,7 +732,11 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
 
   // Each workspace's remotes say which threads work in the chosen repository,
   // and choose the first one unless the URL or the last visit named it.
-  const { remotes: workspaceRepos, settled } = useWorkspaceRemotes({
+  const {
+    remotes: workspaceRepos,
+    readBy,
+    settled,
+  } = useWorkspaceRemotes({
     ready: canRead && session > 0,
     workspaces: workspaceKey,
     open: openWorkspace,
@@ -782,6 +803,20 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
   const onDetail =
     opened !== null && repo !== null && (accountStatus === "reading" || accountStatus === "ready");
   const store = route.client ? prMemory(route.client) : null;
+  // Grows with each refusal. What was asked for before one, or read before it,
+  // is not current after it, whichever read was refused.
+  const era = useRef(0);
+  const [refusals, setRefusals] = useState(0);
+  const readsWith = useLatest(() => ({
+    client: route.machine === null ? getClient() : clientFor(route.machine),
+    account: accountId,
+    era: era.current,
+  }));
+  const onRefused = useLatest(() => {
+    if (repo) store?.forgetRepo(accountId, repo);
+    era.current += 1;
+    setRefusals(era.current);
+  });
   const list = usePrList({
     memory: store,
     route,
@@ -791,6 +826,9 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
     active: !onDetail,
     session,
     round: reloadNonce,
+    refusals,
+    source: () => ({ ...readsWith.current(), subject: repo ? repoKey(repo) : "" }),
+    onRefused: () => onRefused.current(),
     interrupted,
   });
   const listLoading = list.pending !== null;
@@ -879,6 +917,7 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
     rows: visiblePrs,
     accountId: canAct && list.fresh ? accountId : null,
     openApi: route.api,
+    guard: list.guard,
     onChanged: (changed, state) => {
       store?.forgetDetail(placeOf(changed));
       list.change((prs) =>
@@ -890,8 +929,8 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
       );
     },
   });
-  // The press that opens a row is seen coming: its pull request is read from
-  // then on, unless the link has no room for a guess.
+  // The press comes before the click that opens a row: its pull request is read
+  // from then on, unless the link has no room for a guess.
   const intent = useRowIntent<ForgePrSummary>(
     (pr) => {
       const connected = route.client?.getSnapshot();
@@ -1003,6 +1042,10 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
             threads={branchThreads}
             defaultBranch={defaultBranch}
             accounts={accountsForRepo(access?.accounts ?? [], repo)}
+            mayOpen={(workspace) => {
+              const now = getClient();
+              return accessBy === now && readBy.get(workspace) === now;
+            }}
             onOpened={(pr, shown) => {
               // The list may be another repository's by now, and the person may
               // be reading something else.
@@ -1211,6 +1254,10 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
             tab={opened.tab}
             ready={accountStatus === "ready" && session > 0}
             memory={store}
+            readBy={readBy}
+            readsWith={readsWith}
+            refusals={refusals}
+            onRefused={onRefused}
             seen={seen}
             route={route}
             threads={threads}
@@ -1258,6 +1305,7 @@ function OpenPrButton({
   threads,
   defaultBranch,
   accounts,
+  mayOpen,
   onOpened,
 }: {
   repo: ForgeRepoRef;
@@ -1266,6 +1314,8 @@ function OpenPrButton({
   defaultBranch: string | null;
   /** The accounts for `repo` on the computer in front, which opens it. */
   accounts: ForgeAccount[];
+  /** Whether the accounts and this workspace's remotes were read on this visit. */
+  mayOpen: (workspace: string) => boolean;
   /** `shown`: the dialog it was opened from is still there. */
   onOpened: (pr: ForgePullRequest, shown: boolean) => void;
 }) {
@@ -1285,9 +1335,11 @@ function OpenPrButton({
     },
     [],
   );
-  const ready =
-    head !== null &&
-    threads.some((item) => item.thread_id === head.threadId && item.branch === head.branch);
+  const from = threads.find(
+    (item) => item.thread_id === head?.threadId && item.branch === head.branch,
+  );
+  const ready = from !== undefined;
+  const allowed = useLatest(() => from !== undefined && mayOpen(from.workspace_path));
   const written = useFormDraft(openPrDraft(repo, head));
   const title = written.typed.title ?? head?.title ?? "";
   const body = written.typed.body ?? "";
@@ -1326,7 +1378,7 @@ function OpenPrButton({
   };
 
   const submit = async () => {
-    if (!head || !ready) return;
+    if (!head || !allowed.current()) return;
     const dialog = shown.current;
     const sent = written.read();
     setBusy(true);
@@ -1372,7 +1424,7 @@ function OpenPrButton({
       <button
         type="button"
         className="q-btn secondary"
-        disabled={refused !== null}
+        disabled={refused !== null || !first || !mayOpen(first.workspace_path)}
         title={refused ?? undefined}
         onClick={start}
       >
@@ -1440,7 +1492,13 @@ function OpenPrButton({
           <ActButton
             className={buttonVariants()}
             busy={busy}
-            disabled={blocked !== null || title.trim() === "" || base.trim() === ""}
+            disabled={
+              blocked !== null ||
+              !from ||
+              !mayOpen(from.workspace_path) ||
+              title.trim() === "" ||
+              base.trim() === ""
+            }
             onClick={() => void submit()}
           >
             <SwapLabel on={busy ? 1 : 0} labels={[t("open.submit"), t("open.submitting")]} />
@@ -1545,6 +1603,21 @@ function sameFiles(before: ForgeFileDiff[], next: ForgeFileDiff[]): ForgeFileDif
   });
 }
 
+/** What a change to the discussion acts on. */
+function writeAct(write: ForgePrWrite): PrAct {
+  switch (write.type) {
+    case "submit_review":
+      return "review";
+    case "edit_comment":
+    case "resolve_thread":
+      return "discuss";
+    case "react":
+      return write.subject.type === "pull_request" ? "edit" : "discuss";
+    default:
+      return "edit";
+  }
+}
+
 const NO_FILES: ForgeFileDiff[] = [];
 const NO_COMMENTS: DraftComment[] = [];
 const NO_LABELS: ForgePullRequest["labels"] = [];
@@ -1562,6 +1635,10 @@ function PrDetail({
   tab,
   ready,
   memory,
+  readBy,
+  readsWith,
+  refusals,
+  onRefused,
   seen,
   route,
   threads,
@@ -1581,6 +1658,14 @@ function PrDetail({
   ready: boolean;
   /** What was read through the route's computer. */
   memory: PrMemory | null;
+  /** Through which client each thread workspace's remotes were read on this visit. */
+  readBy: ReadonlyMap<string, ReinClient>;
+  /** The client, account and era a read or an action has at this moment. */
+  readsWith: RefObject<() => Omit<ReadSource, "subject">>;
+  /** How often access was refused on this page, by whichever read. */
+  refusals: number;
+  /** The forge refused the account here: nothing it read may stay, anywhere. */
+  onRefused: RefObject<() => void>;
   /** Gets the pull request as it is shown, for the list's row. */
   seen: RefObject<ForgePrSummary | null>;
   route: PrRoute;
@@ -1602,19 +1687,21 @@ function PrDetail({
   const place = prPlace(route.machine ?? machine, accountId, repo, number);
   const [kept] = useState(() => memory?.detail(place) ?? null);
   const store = useLatest(memory);
-  const [pr, setPr] = useState<ForgePullRequest | null>(kept?.pr ?? null);
-  /** It was read since the page opened. What it shows before that offers nothing. */
-  const [fresh, setFresh] = useState(false);
+  // Every part comes with what it was read with; what an earlier visit left has
+  // nothing. Whether something may be done is asked of those alone (`reads.ts`).
+  const [header, setHeader] = useState(() => remembered(kept?.pr));
+  const pr = header.value;
   /** The first read was refused: what was known before is not shown either. */
   const [refused, setRefused] = useState(false);
-  const [comments, setComments] = useState<ForgeCommentPage | null>(kept?.comments ?? null);
-  const [checks, setChecks] = useState<ForgeChecks | null>(kept?.checks ?? null);
-  const [commits, setCommits] = useState<ForgeCommits | null>(kept?.commits ?? null);
-  const [diff, setDiff] = useState<(DiffMemory & { round: number }) | null>(
-    kept?.diff ? { ...kept.diff, round: 0 } : null,
-  );
-  const diffFiles = diff?.files ?? NO_FILES;
-  const diffPage = diff?.page ?? null;
+  const [talk, setTalk] = useState(() => remembered(kept?.comments));
+  const comments = talk.value;
+  const [run, setRun] = useState(() => remembered(kept?.checks));
+  const checks = run.value;
+  const [history, setHistory] = useState(() => remembered(kept?.commits));
+  const commits = history.value;
+  const [change, setChange] = useState(() => remembered(kept?.diff));
+  const diffFiles = change.value?.files ?? NO_FILES;
+  const diffPage = change.value?.page ?? null;
   const [diffLoading, setDiffLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   /** Why the last read of the pull request failed; what is shown is from before. */
@@ -1640,14 +1727,10 @@ function PrDetail({
   const [checksNonce, setChecksNonce] = useState(0);
   const [commitsNonce, setCommitsNonce] = useState(0);
   const [diffNonce, setDiffNonce] = useState(0);
-  // Each time the page asks for the commits the pull request has now. Changed
-  // files of an earlier round stay on screen until the new ones are there, but
-  // nothing may be decided over them meanwhile (ADR-266).
+  // Which time the page asks for the commits the pull request has now. The
+  // earlier files stay on screen until the new ones are there.
   const [round, setRound] = useState(1);
   const askedRound = useLatest(round);
-  /** The round the pull request, and what can be done with it, were read in. */
-  const [prRound, setPrRound] = useState(0);
-  const [actionsRound, setActionsRound] = useState(0);
   const [replyOpen, setReplyOpen] = useState<Record<string, boolean>>({});
   /** This pull request is on screen: a late answer opens nothing over another page. */
   const onScreen = useRef(false);
@@ -1662,9 +1745,11 @@ function PrDetail({
       onScreen.current = false;
     };
   }, []);
-  const [linkedThreads, setLinkedThreads] = useState<PrLinkedThread[] | null>(null);
+  const [links, setLinks] = useState<{ list: PrLinkedThread[]; by: ReinClient } | null>(null);
+  const linkedThreads = links?.list ?? null;
   const [chosenThreadId, setChosenThreadId] = useState<string | null>(null);
-  const [actions, setActions] = useState<ForgePrActions | null>(null);
+  const [offer, setOffer] = useState<Part<ForgePrActions>>(NOTHING);
+  const actions = offer.value;
   const [actionsError, setActionsError] = useState<string | null>(null);
   /** rein has no such actions for this forge, whatever the daemon can do elsewhere. */
   const [actionless, setActionless] = useState(false);
@@ -1713,6 +1798,26 @@ function PrDetail({
   const handBusy = handoff !== null;
   const commentDraft = drafts.read();
   const caps = capabilities.find((entry) => entry.forge === repo.forge)?.capabilities ?? null;
+  const subject = prKey(repo, number);
+  /** What a read or an action has at this moment, whatever the page last drew. */
+  const live = useCallback(
+    (): ReadSource => ({ ...readsWith.current(), subject }),
+    [readsWith, subject],
+  );
+  /** Whether an answer still belongs here: neither the client nor the right to read it changed. */
+  const lands = useCallback(
+    (from: ReadSource) => {
+      const now = live();
+      return (
+        from.era === now.era &&
+        (from.client === null || now.client === null || from.client === now.client)
+      );
+    },
+    [live],
+  );
+  const source: ReadSource = { client: route.client, account: accountId, subject, era: refusals };
+  /** It was read on this visit. What it shows before that offers nothing. */
+  const fresh = header.read !== null && sameSource(header.read, source);
   /** The newest that is known: the row can be ahead of an earlier visit, or behind it. */
   const summary: ForgePrSummary | null = fresh
     ? (pr?.summary ?? null)
@@ -1747,14 +1852,50 @@ function PrDetail({
     );
   }, [agentThreads, chosenThreadId, linkedThreads, repoThreads, defaultBranch, headBranch]);
 
-  const shownPr = useLatest(fresh ? pr : null);
+  const shown = useLatest(fresh ? header : null);
+  // The commit and base the page knows of. A diff does not say what it is of, so
+  // one counts for a commit only when that commit was known as it was asked for
+  // and is still the one afterwards. The row's own is known from the start; without
+  // it, and for each later round, the pull request answers first.
+  const code: (Code & { forgeHead?: string | null }) | null = fresh
+    ? header.read && header.read.round === round
+      ? header.read
+      : null
+    : header.read === null && round === 1 && summary?.head_sha
+      ? { head: summary.head_sha, base: summary.base_branch, baseSha: null }
+      : null;
+  const codeNow = useLatest(code);
+  const codeKey = code && JSON.stringify([code.head, code.base, code.baseSha]);
+  const offerKey = code && JSON.stringify([code.head, code.base]);
+  const stamp = useCallback(
+    (of: Code | null = null): ReadStamp => ({
+      ...live(),
+      round: askedRound.current,
+      head: of?.head ?? null,
+      base: of?.base ?? null,
+      baseSha: of?.baseSha ?? null,
+    }),
+    [live],
+  );
+  const refusedHere = useRef(false);
+  /** This read, or the list's, was refused: nothing here stays. */
+  const drop = useCallback(() => {
+    setHeader(NOTHING);
+    setTalk(NOTHING);
+    setRun(NOTHING);
+    setChange(NOTHING);
+    setOffer(NOTHING);
+    setHistory(NOTHING);
+    setLinks(null);
+    setRefused(true);
+  }, []);
   useEffect(() => {
     if (!ready) return;
     let cancelled = false;
     detailRead.current += 1;
     const read = detailRead.current;
-    const current = () => !cancelled && read === detailRead.current;
-    const asked = askedRound.current;
+    const from = stamp();
+    const current = () => !cancelled && read === detailRead.current && lands(from);
     setLoading(true);
     // What a read replaces stays on screen until it answers, an error too. Every
     // tab owns its own request, so one failed request (a diff, a comment page)
@@ -1764,16 +1905,20 @@ function PrDetail({
     (ahead ?? api().getPr(repo, number, accountId))
       .then((detail) => {
         if (!current()) return;
-        const shown = takeHead.current ? undefined : shownPr.current?.summary.head_sha;
-        // The same commit as before: the files on screen are its files.
-        const before = kept?.pr.summary.head_sha ?? null;
-        if (before !== null && before === detail.summary.head_sha) {
-          setDiff((files) => (files?.round === 0 ? { ...files, round: 1 } : files));
-        }
+        const { head_sha: forgeHead, base_branch: base } = detail.summary;
+        const pinned = takeHead.current ? undefined : shown.current?.value?.summary.head_sha;
         takeHead.current = false;
-        setPr(shown === undefined ? detail : atHead(detail, shown));
-        if (shown === undefined) setPrRound(asked);
-        setFresh(true);
+        const value = pinned === undefined ? detail : atHead(detail, pinned);
+        setHeader({
+          value,
+          read: {
+            ...from,
+            head: value.summary.head_sha,
+            base,
+            baseSha: detail.base_sha,
+            forgeHead,
+          },
+        });
         setRefused(false);
         setError(null);
         setInDoubt(false);
@@ -1781,22 +1926,32 @@ function PrDetail({
       })
       .catch((cause: unknown) => {
         if (!current()) return;
-        if (mayNotRead(cause) && !shownPr.current) {
-          store.current?.forgetDetail(place);
-          setRefused(true);
-          setPr(null);
-          setComments(null);
-          setChecks(null);
-          setCommits(null);
-          setDiff(null);
-        }
         setError(errorMessage(cause));
         setLoading(false);
+        if (mayNotRead(cause)) {
+          // Not even what was read a moment ago stays, here or in memory.
+          drop();
+          refusedHere.current = true;
+          onRefused.current();
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [api, repo, number, accountId, detailNonce, ready, place, kept]);
+  }, [api, repo, number, accountId, detailNonce, ready, place, stamp, lands, drop, onRefused]);
+  const [refusalsSeen] = useState(() => ({ count: refusals }));
+  const readAll = useLatest(() => retryPage());
+  useEffect(() => {
+    if (refusalsSeen.count === refusals) return;
+    refusalsSeen.count = refusals;
+    if (refusedHere.current) {
+      refusedHere.current = false;
+      return;
+    }
+    // The list behind the page was refused: this read says for itself whether it is.
+    drop();
+    readAll.current();
+  }, [refusals, refusalsSeen, drop]);
 
   // Linked threads are their own read: a forge failure there must not hide the
   // PR header, and the reverse lookup can lag without the page looking broken.
@@ -1804,13 +1959,14 @@ function PrDetail({
     void detailNonce;
     if (!ready) return;
     let cancelled = false;
+    const by = getClient();
     frontApi()
       .prThreads(repo, number)
-      .then((links) => {
-        if (!cancelled) setLinkedThreads(links);
+      .then((list) => {
+        if (!cancelled) setLinks({ list, by });
       })
       .catch(() => {
-        if (!cancelled) setLinkedThreads([]);
+        if (!cancelled) setLinks({ list: [], by });
       });
     return () => {
       cancelled = true;
@@ -1821,61 +1977,95 @@ function PrDetail({
     void commentsNonce;
     if (!ready) return;
     let cancelled = false;
+    const from = stamp();
     setCommentsLoading(true);
     api()
       .comments(repo, number, accountId)
       .then((page) => {
-        if (cancelled) return;
-        setComments(page);
+        if (cancelled || !lands(from)) return;
+        setTalk({ value: page, read: from });
         setCommentsError(null);
         setCommentsLoading(false);
       })
       .catch((cause: unknown) => {
-        if (cancelled) return;
+        if (cancelled || !lands(from)) return;
+        // Refused for this part alone, by a token without the scope for it.
+        if (mayNotRead(cause)) setTalk(NOTHING);
         setCommentsError(errorMessage(cause));
         setCommentsLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [api, repo, number, accountId, commentsNonce, ready]);
+  }, [api, repo, number, accountId, commentsNonce, ready, stamp, lands]);
 
   useEffect(() => {
     void checksNonce;
     if (!ready) return;
     let cancelled = false;
     const generation = checksGeneration.current;
+    const from = stamp();
+    const current = () => !cancelled && generation === checksGeneration.current && lands(from);
     setChecksLoading(true);
     api()
       .checks(repo, number, accountId)
       .then((result) => {
-        if (cancelled || generation !== checksGeneration.current) return;
-        setChecks(result);
+        if (!current()) return;
+        setRun({ value: result, read: { ...from, head: result.head_sha } });
         setChecksError(null);
         setChecksLoading(false);
       })
       .catch((cause: unknown) => {
-        if (cancelled || generation !== checksGeneration.current) return;
+        if (!current()) return;
+        if (mayNotRead(cause)) setRun(NOTHING);
         setChecksError(errorMessage(cause));
         setChecksLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [api, repo, number, accountId, checksNonce, ready]);
+  }, [api, repo, number, accountId, checksNonce, ready, stamp, lands]);
+
+  // Checks of another commit than the header's say nothing about it.
+  const otherChecks =
+    fresh &&
+    run.read !== null &&
+    header.read !== null &&
+    sameCommit(header.read.head, header.read.forgeHead ?? null) &&
+    !sameCommit(run.read.head, header.read.head);
+  useEffect(() => {
+    if (otherChecks) setChecksNonce((value) => value + 1);
+  }, [otherChecks]);
 
   /** Counts the reads of the changed files, so a page asked for before a refresh is dropped. */
   const diffRead = useRef(0);
-  const shownDiff = useLatest(diff);
+  const shownDiff = useLatest(change);
+  /** What the changed files were last asked for. */
+  const diffAsked = useRef<{ nonce: number; of: ReadStamp } | null>(null);
   useEffect(() => {
-    void diffNonce;
-    if (!ready) return;
+    void codeKey;
+    const of = codeNow.current;
+    if (!ready || !of) return;
+    // While the page shows an earlier commit than the forge has, a diff read now
+    // would be the newer one's. The person asks for that with "Show them".
+    if (of.forgeHead && of.head && !sameCommit(of.forgeHead, of.head)) return;
+    const from = stamp(of);
+    const asked = diffAsked.current;
+    if (
+      asked &&
+      asked.nonce === diffNonce &&
+      asked.of.round === from.round &&
+      sameSource(asked.of, from) &&
+      sameCode(asked.of, from)
+    ) {
+      return;
+    }
+    diffAsked.current = { nonce: diffNonce, of: from };
     diffRead.current += 1;
     const read = diffRead.current;
-    const current = () => read === diffRead.current;
-    const asked = askedRound.current;
+    const current = () => read === diffRead.current && lands(from);
     // As many pages as are on screen, so a refresh leaves nobody at the top.
-    const depth = shownDiff.current?.page.page ?? 1;
+    const depth = shownDiff.current.value?.page.page ?? 1;
     setDiffReading(true);
     setDiffLoading(false);
     void (async () => {
@@ -1894,60 +2084,73 @@ function PrDetail({
           files = last ? mergeDiffPages(files, next) : next.files;
           last = next;
         } while (last.has_more && last.page < depth);
-        const shown = { page: last, files, round: asked };
-        setDiff((before) => ({ ...shown, files: sameFiles(before?.files ?? NO_FILES, files) }));
+        const page = last;
+        setChange((before) => ({
+          value: { page, files: sameFiles(before.value?.files ?? NO_FILES, files) },
+          read: from,
+        }));
         setDiffError(null);
       } catch (cause) {
         if (!current()) return;
-        // Files of a commit the page has moved on from say nothing about this one.
-        setDiff((before) => (before && before.round < askedRound.current ? null : before));
+        // Files stay only while they are known to be this commit's: from another
+        // one, another base or an earlier visit they would pass for it.
+        const { read: had } = shownDiff.current;
+        if (mayNotRead(cause) || !had || !sameSource(had, from) || !sameCode(had, from)) {
+          setChange(NOTHING);
+        }
         setDiffError(errorMessage(cause));
       }
       setDiffReading(false);
     })();
-    return () => {
-      if (current()) diffRead.current += 1;
-    };
-  }, [api, repo, number, accountId, diffNonce, ready]);
+  }, [api, repo, number, accountId, diffNonce, ready, codeKey, stamp, lands]);
+  useEffect(
+    () => () => {
+      diffRead.current += 1;
+      diffAsked.current = null;
+    },
+    [],
+  );
 
   useEffect(() => {
     void commitsNonce;
     if (!ready) return;
     let cancelled = false;
+    const from = stamp();
     setCommitsLoading(true);
     api()
       .commits(repo, number, accountId)
       .then((commitList) => {
-        if (cancelled) return;
-        setCommits(commitList);
+        if (cancelled || !lands(from)) return;
+        setHistory({ value: commitList, read: from });
         setCommitsError(null);
         setCommitsLoading(false);
       })
       .catch((cause: unknown) => {
-        if (cancelled) return;
+        if (cancelled || !lands(from)) return;
+        if (mayNotRead(cause)) setHistory(NOTHING);
         setCommitsError(errorMessage(cause));
         setCommitsLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [api, repo, number, accountId, commitsNonce, ready]);
+  }, [api, repo, number, accountId, commitsNonce, ready, stamp, lands]);
 
   // What the account can do depends on the head, the checks and the rules, so
   // it is read again after anything that may change it.
   useEffect(() => {
     void actionsNonce;
     void detailNonce;
-    if (!canAct || !ready) return;
+    void offerKey;
+    if (!canAct || !ready || !codeNow.current) return;
     let cancelled = false;
-    const asked = askedRound.current;
+    const from = stamp(codeNow.current);
     let retry: ReturnType<typeof setTimeout> | undefined;
     api()
       .prActions(repo, number, accountId)
       .then((result) => {
-        if (cancelled) return;
-        setActions(result);
-        setActionsRound(asked);
+        if (cancelled || !lands(from)) return;
+        setOffer({ value: result, read: { ...from, head: result.head_sha, baseSha: null } });
         setActionless(false);
         setActionsError(null);
         // GitHub works mergeability out only once someone asks.
@@ -1967,7 +2170,19 @@ function PrDetail({
       cancelled = true;
       clearTimeout(retry);
     };
-  }, [api, repo, number, accountId, canAct, actionsNonce, detailNonce, ready]);
+  }, [
+    api,
+    repo,
+    number,
+    accountId,
+    canAct,
+    actionsNonce,
+    detailNonce,
+    ready,
+    offerKey,
+    stamp,
+    lands,
+  ]);
 
   // Live checks: the daemon broadcasts a transient update when a watched PR's
   // checks change, so the side column never needs to poll. A real update is
@@ -1982,9 +2197,10 @@ function PrDetail({
     // Order account-specific reads by the notification that started them.
     // Only a successful update should invalidate the initial load.
     let latestRead = 0;
-    const show = (next: ForgeChecks) => {
+    const show = (next: ForgeChecks, from: ReadStamp) => {
+      if (!lands(from)) return;
       checksGeneration.current += 1;
-      setChecks(next);
+      setRun({ value: next, read: { ...from, head: next.head_sha } });
       setChecksError(null);
       setChecksLoading(false);
     };
@@ -1999,14 +2215,15 @@ function PrDetail({
       // A merge the checks held back may be possible now.
       setActionsNonce((value) => value + 1);
       if (ownUpdates) {
-        show(event.checks);
+        show(event.checks, stamp());
         return;
       }
       const read = ++latestRead;
+      const from = stamp();
       api()
         .checks(repo, number, accountId)
         .then((next) => {
-          if (!closed && read === latestRead) show(next);
+          if (!closed && read === latestRead) show(next, from);
         })
         .catch(() => {
           // What is on screen stays; its own request reports a failure.
@@ -2016,7 +2233,7 @@ function PrDetail({
       closed = true;
       stop?.();
     };
-  }, [route.client, api, repo, number, accountId, ownUpdates]);
+  }, [route.client, api, repo, number, accountId, ownUpdates, stamp, lands]);
 
   /** Reads what did not load, for a connection that is back. */
   const readMissing = useLatest(() => {
@@ -2042,32 +2259,50 @@ function PrDetail({
   // Another client for the same computer (a sign-in, a pairing) says so with
   // its first handshake, not with a reconnect: everything is read again, at the
   // commit there is now, and nothing the old one read is acted on.
-  const readBy = useRef(route.client);
-  const readAll = useLatest(() => retryPage());
+  const readFrom = useRef(route.client);
   useEffect(() => {
-    if (!route.client || readBy.current === route.client) return;
-    const replaced = readBy.current !== null;
-    readBy.current = route.client;
-    if (!replaced) return;
-    setFresh(false);
-    readAll.current();
+    if (!route.client || readFrom.current === route.client) return;
+    const replaced = readFrom.current !== null;
+    readFrom.current = route.client;
+    if (replaced) readAll.current();
   }, [route.client]);
 
-  // What another visit starts with. A state nobody could confirm is not kept.
+  // What another visit starts with: what this client and account read, and
+  // nothing else. A state nobody could confirm is not kept.
+  const agrees = change.read && header.read && sameCode(change.read, header.read);
   useEffect(() => {
-    if (!fresh || !pr) return;
+    const read = header.read;
+    const by = live();
+    if (!pr || !read || !sameSource(read, by) || route.client !== by.client) return;
     seen.current = pr.summary;
-    if (inDoubt) memory?.forgetDetail(place);
-    else {
-      memory?.keepDetail(place, {
-        pr,
-        comments: posted(comments),
-        checks,
-        commits,
-        diff: diff && diff.round >= round ? { page: diff.page, files: diff.files } : null,
-      });
+    if (inDoubt) {
+      memory?.forgetDetail(place);
+      return;
     }
-  }, [fresh, pr, inDoubt, comments, checks, commits, diff, round, memory, place, seen]);
+    const mine = <T,>(part: Part<T>) =>
+      part.read && sameSource(part.read, read) ? part.value : null;
+    memory?.keepDetail(place, {
+      pr,
+      comments: posted(mine(talk)),
+      checks: mine(run),
+      commits: mine(history),
+      diff: agrees ? mine(change) : null,
+    });
+  }, [
+    header,
+    pr,
+    inDoubt,
+    talk,
+    run,
+    history,
+    change,
+    agrees,
+    memory,
+    place,
+    seen,
+    live,
+    route.client,
+  ]);
   /** Ends an action. What was read before it says nothing about the pull request now. */
   const endAct = (outcome: PrOutcome) => {
     store.current?.forgetDetail(place);
@@ -2078,29 +2313,41 @@ function PrDetail({
   // be the one the write was sent from.
   const commentsReading = useLatest(commentsLoading);
   const [talkVersion, setTalkVersion] = useState(0);
-  usePrOutcomes(place, ({ pr: after, comments: change, read = [], doubt }, slot) => {
-    const shown = shownPr.current;
-    if (after && shown) {
+  /** Changes the conversation on screen; what it was read with stays. */
+  const sayHere = (edit: (page: ForgeCommentPage) => ForgeCommentPage) =>
+    setTalk((now) => (now.value ? { ...now, value: edit(now.value) } : now));
+  usePrOutcomes(place, ({ pr: after, comments: edit, read = [], doubt }, slot) => {
+    const now = shown.current;
+    if (after && now?.value && now.read?.round === askedRound.current) {
       detailRead.current += 1;
-      setPr(atHead(after, shown.summary.head_sha));
+      const { head_sha: head } = now.value.summary;
+      setHeader({
+        value: atHead(after, head),
+        read: {
+          ...now.read,
+          base: after.summary.base_branch,
+          baseSha: after.base_sha,
+          forgeHead: after.summary.head_sha,
+        },
+      });
       setError(null);
       setInDoubt(false);
       setLoading(false);
       // What could be done with an open one says nothing about a closed one.
-      if (after.summary.state !== shown.summary.state) setActions(null);
+      if (after.summary.state !== now.value.summary.state) setOffer(NOTHING);
     } else if (after || read.includes("pr")) {
       setDetailNonce((value) => value + 1);
     }
     if (doubt) setInDoubt(true);
-    if (change) setComments((current) => (current ? change(current) : current));
+    if (edit) sayHere(edit);
     // A list asked for before the write may arrive without it.
-    if (read.includes("comments") || (change && commentsReading.current)) {
+    if (read.includes("comments") || (edit && commentsReading.current)) {
       setCommentsNonce((value) => value + 1);
     }
     // Several requests at the forge, and a comment changes nothing in them.
     if (slot === "act") setActionsNonce((value) => value + 1);
     // What was posted here can be edited once the discussion is read again.
-    else if (change) setTalkVersion((value) => value + 1);
+    else if (edit) setTalkVersion((value) => value + 1);
   });
 
   /** Everything again, at the head the forge has now: the person asked. */
@@ -2131,7 +2378,7 @@ function PrDetail({
   }, []);
   const onHeadMoved = useCallback(
     (ours: boolean) => {
-      const theirs = !ours && shownPr.current?.summary.state !== "merged";
+      const theirs = !ours && shown.current?.value?.summary.state !== "merged";
       // Someone else's commits wait for Show them. A daemon without the side
       // column's actions has no such button, so the page says it and shows them.
       if (theirs && panel) {
@@ -2164,6 +2411,8 @@ function PrDetail({
     number,
     accountId: discussionAccount,
     signal: `${pr?.summary.head_sha ?? ""} ${pr?.summary.state ?? ""} ${commentsNonce} ${talkVersion}`,
+    stamp,
+    allow: (write) => may(writeAct(write)),
     onWritten: onDiscussionWritten,
   });
   const draftReview = useDraftReview(prKey(repo, number));
@@ -2172,8 +2421,9 @@ function PrDetail({
    * when the head has moved; the next read of the actions then says so.
    */
   const act = async (action: ForgePrAction) => {
-    const seenHead = offered && !settling ? pr?.summary.head_sha : null;
-    if (!seenHead || !beginPrWrite(place, "act", actingName(action))) return;
+    const seenHead = pr?.summary.head_sha;
+    if (!seenHead || !may(action.type === "resolve_thread" ? "resolve" : "decide")) return;
+    if (!beginPrWrite(place, "act", actingName(action))) return;
     const words = action.type === "review" ? action.body : "";
     const settle = words === "" ? undefined : drafts.send(words);
     // Only these can leave the pull request merged, closed or open.
@@ -2239,10 +2489,11 @@ function PrDetail({
   };
 
   const startOnPr = () => {
-    const seenHead = offered && !settling ? pr?.summary.head_sha : null;
-    if (!pr || !seenHead || !startIn) return;
+    const seenHead = pr?.summary.head_sha;
+    if (!pr || !seenHead || !startIn || !may("start")) return;
     openNewThread({
-      ...startIn,
+      host: startIn.host,
+      workspace: startIn.workspace,
       carry: {
         text: t("start.prompt"),
         pull: {
@@ -2258,12 +2509,13 @@ function PrDetail({
   };
 
   const rerunFailed = async () => {
-    if (!beginPrWrite(place, "rerun")) return;
+    if (!may("rerun") || !beginPrWrite(place, "rerun")) return;
     const generation = checksGeneration.current;
+    const from = stamp();
     try {
       const result = await api().rerunChecks(repo, number, accountId);
-      if (generation !== checksGeneration.current) return;
-      setChecks(result);
+      if (generation !== checksGeneration.current || !lands(from)) return;
+      setRun({ value: result, read: { ...from, head: result.head_sha } });
       pushToast({ title: t("toast.rerunStarted"), variant: "success" });
     } catch (cause) {
       if (generation !== checksGeneration.current) return;
@@ -2277,15 +2529,27 @@ function PrDetail({
     }
   };
 
+  /** The forge has other commits than the page shows, so a page of the diff would be theirs. */
+  const behind = () => {
+    const { header: at, actions: may } = asIs.current.reads;
+    return [at?.forgeHead, may?.head].some((head) => !!head && !sameCommit(head, at?.head ?? null));
+  };
   const loadMoreDiff = async () => {
-    if (!diffPage?.has_more || diffLoading || diffReading) return;
+    if (!diffPage?.has_more || diffLoading || diffReading || behind()) return;
     const read = diffRead.current;
+    const of = change.read;
     setDiffLoading(true);
     try {
       const next = await api().getDiff(repo, number, diffPage.page + 1, null, accountId);
-      if (read !== diffRead.current) return;
-      setDiff((before) =>
-        before ? { ...before, page: next, files: mergeDiffPages(before.files, next) } : before,
+      if (read !== diffRead.current || (of && !lands(of))) return;
+      if (behind()) {
+        setDiffLoading(false);
+        return;
+      }
+      setChange((before) =>
+        before.value
+          ? { ...before, value: { page: next, files: mergeDiffPages(before.value.files, next) } }
+          : before,
       );
     } catch (cause) {
       if (read !== diffRead.current) return;
@@ -2308,10 +2572,48 @@ function PrDetail({
     }
     return byPath;
   }, [draftReview.review.comments]);
+  // ---- What may be done now. One question, asked of what was really read ----
+  const frontNow = links?.by ?? null;
+  const linked = linkedThreads?.some((link) => link.thread_id === agentThread?.thread_id) ?? false;
+  const boundBy = linked ? frontNow : (readBy.get(agentThread?.workspace_path ?? "") ?? null);
+  const by = (client: ReinClient | null): ReadStamp => ({
+    ...source,
+    client,
+    round,
+    head: null,
+    base: null,
+    baseSha: null,
+  });
+  const reads: PrReads = {
+    header: header.read,
+    ...(offer.value ? { actions: offer.read } : {}),
+    ...(change.value ? { diff: change.read } : {}),
+    ...(run.value ? { checks: run.read } : {}),
+    ...(talk.value ? { comments: talk.read } : {}),
+    ...(discussion.tools ? { tools: discussion.read } : {}),
+    ...(agentThread ? { thread: by(boundBy) } : {}),
+    // A project comes from the computer's own live list; a thread's folder is
+    // one whose remotes were read.
+    ...(startIn
+      ? { folder: by(startIn.from === null ? getClient() : (readBy.get(startIn.from) ?? null)) }
+      : {}),
+  };
+  /** For drawing: the page as it is on screen. */
+  const can = (what: PrAct) =>
+    mayAct(what, reads, { ...source, front: getClient(), round, doubt: inDoubt });
+  /** For sending: the same question, about this very moment. */
+  const asIs = useLatest({ reads, round, inDoubt });
+  const may = (what: PrAct) =>
+    mayAct(what, asIs.current.reads, {
+      ...live(),
+      front: getClient(),
+      round: asIs.current.round,
+      doubt: asIs.current.inDoubt,
+    });
   const revision = pr ? prRevision(pr.summary) : "";
   const viewed = useViewedFiles(prKey(repo, number), revision);
   const jumpToFile = useDiffJump({
-    active: tab === "files" && (diffError === null || diff !== null),
+    active: tab === "files" && (diffError === null || change.value !== null),
     page: diffPage?.page ?? 0,
     hasMore: diffPage?.has_more ?? false,
     loading: diffReading || diffLoading,
@@ -2326,7 +2628,7 @@ function PrDetail({
   const submitReply = async (thread: ForgeReviewThread) => {
     const id = thread.thread_id;
     const body = drafts.read(id).trim();
-    if (!body || !beginPrWrite(place, `reply:${id}`)) return;
+    if (!body || !may("reply") || !beginPrWrite(place, `reply:${id}`)) return;
     const temporaryId = `tmp_${Date.now()}`;
     const inThread =
       (change: (items: ForgeReviewThread["comments"]) => ForgeReviewThread["comments"]) =>
@@ -2336,7 +2638,7 @@ function PrDetail({
           item.thread_id === id ? { ...item, comments: change(item.comments) } : item,
         ),
       });
-    const shown = inThread((items) => [
+    const added = inThread((items) => [
       ...items,
       {
         comment_id: temporaryId,
@@ -2352,7 +2654,7 @@ function PrDetail({
         in_reply_to: thread.comments.at(-1)?.comment_id ?? null,
       },
     ]);
-    setComments((current) => (current ? shown(current) : current));
+    sayHere(added);
     const settle = drafts.send(body, id);
     let outcome: PrOutcome = {};
     try {
@@ -2387,7 +2689,8 @@ function PrDetail({
 
   const submitComment = async () => {
     const body = commentDraft.trim();
-    if (!body || !comments || acting !== null || !beginPrWrite(place, "comment")) return;
+    if (!body || acting !== null || !may("comment")) return;
+    if (!beginPrWrite(place, "comment")) return;
     const temporaryId = `tmp_${Date.now()}`;
     const optimistic: ForgeComment = {
       comment_id: temporaryId,
@@ -2397,7 +2700,7 @@ function PrDetail({
       updated_at: null,
       web_url: null,
     };
-    setComments({ ...comments, comments: appendComment(comments.comments, optimistic) });
+    sayHere((page) => ({ ...page, comments: appendComment(page.comments, optimistic) }));
     const settle = drafts.send(body);
     let outcome: PrOutcome = {};
     try {
@@ -2435,6 +2738,7 @@ function PrDetail({
       });
       return;
     }
+    if (!may(thread ? "handConversation" : "hand")) return;
     if (!beginPrWrite(place, "hand", thread?.thread_id ?? "general")) return;
     try {
       const result = await frontApi().handToAgent(
@@ -2475,15 +2779,19 @@ function PrDetail({
     : summary && stateLabel(summary.state);
   // What an earlier visit read of these is not what holds now.
   const mergeable = inDoubt || !fresh || !pr ? null : mergeableLabel(pr.mergeable);
-  const talk = comments
+  const talkCount = comments
     ? comments.comments.length + comments.threads.filter((thread) => !thread.resolved).length
     : null;
-  // The files on screen are of the commit before, until the new ones are there.
-  const oldFiles = diff !== null && diff.round < round;
-  /** The page is on its way to other commits, so nothing on it can be decided on. */
-  const settling = prRound < round || oldFiles || (actions !== null && actionsRound < round);
-  const moved = fresh && !settling && actions !== null && actions.head_sha !== pr?.summary.head_sha;
-  // Nothing is offered for commits the page does not show, or did not read itself.
+  /** The person was told of newer commits, and the page shows the ones before. */
+  const moved =
+    fresh &&
+    offer.read !== null &&
+    header.read?.round === round &&
+    offer.read.round === round &&
+    sameSource(offer.read, source) &&
+    !sameCommit(offer.read.head, header.read.head);
+  // What the account may do with the state on screen. Whether it can be done
+  // now is `can`'s to say: the buttons stay, and wait.
   const offered = panel && fresh && !moved && !inDoubt ? actions : null;
   const reasonWords = { forge: forgeLabel(repo.forge), base: summary?.base_branch ?? "" };
   const resolveBlock = offered ? blockReason(offered.resolve_threads.block, reasonWords) : null;
@@ -2492,6 +2800,9 @@ function PrDetail({
       handoffNeeds ??
       (startIn ? null : t("start.needsProject")))
     : null;
+  const deciding = can("decide");
+  /** The lines on screen are of the commit in the header. */
+  const lines = can("lines");
   /** Nothing but its row is known, and the read failed. */
   const failed = !pr && error !== null;
   /** The discussion's own tools know this conversation, and say so per thread. */
@@ -2608,6 +2919,7 @@ function PrDetail({
           <StackMenu
             summary={pr.summary}
             accountId={account.account_id}
+            allow={() => may("stack")}
             onOpenPr={onOpenPr}
             onChanged={() => refreshInPlace(true)}
           />
@@ -2618,8 +2930,8 @@ function PrDetail({
             accountId={account.account_id}
             signal={`${pr.summary.updated_at} ${pr.summary.state} ${checks?.state ?? ""}`}
             {...(panel ? { elsewhere: PANEL_ACTIONS } : {})}
-            held={acting !== null || inDoubt || oldFiles}
-            begin={(action) => beginPrWrite(place, "act", action)}
+            held={acting !== null || !can("lifecycle")}
+            begin={(action) => may("lifecycle") && beginPrWrite(place, "act", action)}
             end={(action, cause) =>
               endAct({
                 read: ["pr"],
@@ -2690,7 +3002,7 @@ function PrDetail({
               <TabsList aria-label={t("tabs.label")} className="-mb-px gap-5 overflow-x-auto">
                 <TabsTab value="conversation">
                   {t("tabs.conversation")}
-                  <Count value={talk} />
+                  <Count value={talkCount} />
                 </TabsTab>
                 <TabsTab value="guide">{t("tabs.guide")}</TabsTab>
                 <TabsTab value="commits">
@@ -2860,7 +3172,9 @@ function PrDetail({
                               <ActButton
                                 className="q-btn primary"
                                 busy={writes.has(`reply:${thread.thread_id}`)}
-                                disabled={!fresh || drafts.read(thread.thread_id).trim() === ""}
+                                disabled={
+                                  !can("reply") || drafts.read(thread.thread_id).trim() === ""
+                                }
                                 onClick={() => void submitReply(thread)}
                               >
                                 <SwapLabel
@@ -2911,7 +3225,9 @@ function PrDetail({
                               className="q-btn secondary"
                               busy={acting === `thread:${thread.thread_id}`}
                               disabled={
-                                settling || acting !== null || !offered.resolve_threads.available
+                                !can("resolve") ||
+                                acting !== null ||
+                                !offered.resolve_threads.available
                               }
                               aria-describedby={resolveBlock ? resolveWhy : undefined}
                               onClick={() =>
@@ -2931,7 +3247,7 @@ function PrDetail({
                           <ActButton
                             className="q-btn secondary"
                             busy={handoff === thread.thread_id}
-                            disabled={!fresh || handBusy || !agentThread || handoffNeeds !== null}
+                            disabled={!can("handConversation") || handBusy || handoffNeeds !== null}
                             title={
                               handoffNeeds ??
                               (agentThread
@@ -2965,7 +3281,7 @@ function PrDetail({
                       </p>
                     ) : null}
                     {/* Nothing is sent from what an earlier visit read. */}
-                    {prRound === 0 ? null : (
+                    {header.read === null ? null : (
                       <div className="mt-4">
                         <div className="q-composer">
                           <textarea
@@ -2998,7 +3314,7 @@ function PrDetail({
                               <ReviewButtons
                                 actions={offered}
                                 acting={acting}
-                                disabled={commentBusy || settling}
+                                disabled={commentBusy || !deciding}
                                 body={commentDraft.trim()}
                                 why={reviewWhy}
                                 onAct={(action) => void act(action)}
@@ -3007,7 +3323,9 @@ function PrDetail({
                             <ActButton
                               className="q-btn primary"
                               busy={commentBusy}
-                              disabled={!fresh || commentDraft.trim() === "" || acting !== null}
+                              disabled={
+                                !can("comment") || commentDraft.trim() === "" || acting !== null
+                              }
                               onClick={() => void submitComment()}
                             >
                               <MessageSquareTextIcon className="q-icon s14" aria-hidden />
@@ -3049,6 +3367,7 @@ function PrDetail({
                   revision={revision}
                   files={diffFiles}
                   viewed={viewed}
+                  held={!lines}
                   thread={agentThread}
                   onJump={openFile}
                 />
@@ -3175,7 +3494,7 @@ function PrDetail({
                     <ChecksActions
                       checks={checks}
                       busy={rerunBusy}
-                      held={!fresh}
+                      held={!can("rerun")}
                       onRerun={rerunFailed}
                       showLog={false}
                     />
@@ -3204,15 +3523,15 @@ function PrDetail({
             ) : null}
 
             {tab === "files" ? (
-              <div aria-busy={(diff !== null && diffReading) || undefined}>
-                {!diff && diffError ? (
+              <div aria-busy={(change.value !== null && diffReading) || undefined}>
+                {!change.value && diffError ? (
                   <TabError
                     title={t("files.failed")}
                     message={diffError}
                     busy={diffReading}
                     onRetry={() => setDiffNonce((value) => value + 1)}
                   />
-                ) : !diff ? (
+                ) : !change.value ? (
                   <TabLoading kind="files" label={t("files.loading")} />
                 ) : (
                   <>
@@ -3245,7 +3564,7 @@ function PrDetail({
                         discussion={discussion}
                         draft={draftReview}
                         head={reviewHead}
-                        held={settling}
+                        held={!can("review")}
                         files={diffFiles}
                         more={diffPage?.has_more ?? false}
                         onOpenFile={openFile}
@@ -3257,7 +3576,7 @@ function PrDetail({
                         file={file}
                         state={viewed.state(file)}
                         folded={viewed.folded(file)}
-                        held={!fresh || oldFiles}
+                        held={!lines}
                         onSet={viewed.set}
                         onOpen={viewed.setOpen}
                         drafted={draftsByPath.get(file.path) ?? NO_COMMENTS}
@@ -3306,9 +3625,9 @@ function PrDetail({
                   <PrActionsPanel
                     pr={summary}
                     actions={fresh ? actions : null}
-                    checks={checks}
+                    checks={run.read && !otherChecks ? checks : null}
                     error={actionsError}
-                    settling={settling}
+                    settling={!deciding}
                     moved={moved}
                     doubt={inDoubt ? (loading ? "reading" : "failed") : null}
                     acting={acting}
@@ -3382,7 +3701,7 @@ function PrDetail({
                 <ChecksActions
                   checks={checks}
                   busy={rerunBusy}
-                  held={!fresh}
+                  held={!can("rerun")}
                   onRerun={rerunFailed}
                 />
               ) : null}
@@ -3442,7 +3761,7 @@ function PrDetail({
                   discussion={discussion}
                   draft={draftReview}
                   head={reviewHead}
-                  held={settling}
+                  held={!can("review")}
                   files={diffFiles}
                   more={diffPage?.has_more ?? false}
                   onOpenFile={openFile}
@@ -3500,7 +3819,7 @@ function PrDetail({
                 <ActButton
                   className="q-btn ghost"
                   busy={handoff === "general"}
-                  disabled={!fresh || handBusy || !agentThread || handoffNeeds !== null}
+                  disabled={!can("hand") || handBusy || handoffNeeds !== null}
                   onClick={() => void handToAgent(null)}
                 >
                   <HandIcon className="q-icon s14" aria-hidden />
@@ -3521,7 +3840,7 @@ function PrDetail({
                     <button
                       type="button"
                       className="q-btn ghost"
-                      disabled={settling || startBlock !== null}
+                      disabled={!can("start") || startBlock !== null}
                       onClick={startOnPr}
                     >
                       <FolderGit2Icon className="q-icon s14" strokeWidth={1.5} aria-hidden />
