@@ -61,6 +61,7 @@ import { currentUndoNotice, resetThreadUndo, undoLatestThreadAction } from "@/li
 import { lastToast } from "@/test/toasts";
 import {
   archiveThread,
+  dropThread,
   getState,
   interruptThread,
   openNewThread,
@@ -240,6 +241,15 @@ describe("a thread action shows nothing early", () => {
     waiting()[0]?.answer();
     await done;
     expect(currentUndoNotice()).toEqual({ action: "settled", count: 1 });
+  });
+
+  it("when it is dropped on Settled while it waits for an approval", async () => {
+    seed([row("a", { agent_state: "awaiting_approval" })]);
+    const done = dropThread("a", { kind: "settle" }, "settled");
+    expect(kinds()).toEqual(["settle_thread"]);
+    expect(section("active")).toEqual(["a"]);
+    waiting()[0]?.refuse();
+    expect(await done).toBe(false);
   });
 
   it("while its computer is not online", () => {

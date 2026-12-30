@@ -5,11 +5,12 @@
  *
  * They follow the drafts' rules (`drafts.ts`): kept on this device per host
  * and thread, written soon after typing and when the page is hidden, dropped
- * after 30 days, and held in memory when storage refuses them. Each entry is
+ * after 30 days (never while their computer refuses this device), and held in memory when storage refuses them. Each entry is
  * its own key, so two windows on different threads never erase each other's.
  */
 import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } from "./drafts";
 import { freeSpareBytes } from "./spareBytes";
+import { hostRefused } from "./store/refusals";
 
 /** Entries kept per store; the oldest go first. */
 const MAX_ENTRIES = 100;
@@ -63,6 +64,15 @@ export function createSideDrafts<T>(
     }
   }
 
+  /** The host an entry is about: the first part of its key. */
+  function hostOf(key: string): string {
+    try {
+      return decodeURIComponent(key.slice(prefix.length).split(".")[0] ?? "");
+    } catch {
+      return "";
+    }
+  }
+
   function removeStored(key: string): void {
     try {
       browserStorage()?.removeItem(key);
@@ -81,7 +91,8 @@ export function createSideDrafts<T>(
       for (const key of keys) {
         if (!key?.startsWith(prefix)) continue;
         const entry = parseEntry(storage.getItem(key));
-        if (entry && now() - entry.updatedAt <= DRAFT_MAX_AGE_MS) entries.set(key, entry);
+        if (entry && (now() - entry.updatedAt <= DRAFT_MAX_AGE_MS || hostRefused(hostOf(key))))
+          entries.set(key, entry);
         else removeStored(key);
       }
     } catch {

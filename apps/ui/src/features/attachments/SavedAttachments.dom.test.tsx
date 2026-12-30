@@ -6,6 +6,8 @@ import type { Attachment, AttachmentId } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const fetched = vi.hoisted(() => [] as string[]);
+/** What was looked for on this device, which asks the computer nothing. */
+const lookedUp = vi.hoisted(() => [] as (string | null)[]);
 
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector({ connection: { status: "online" } }),
@@ -18,6 +20,10 @@ vi.mock("./use-blob", () => ({
     fetched.push(id);
     return { url: null, loading: true, error: null };
   },
+  useDeviceImage: (id: string | null) => {
+    lookedUp.push(id);
+    return null;
+  },
 }));
 
 import { MessageAttachments } from "./MessageAttachments";
@@ -27,6 +33,7 @@ await ensureNamespaces(["composer"]);
 afterEach(() => {
   cleanup();
   fetched.length = 0;
+  lookedUp.length = 0;
 });
 
 /** An attachment as the saved copy keeps it: no content id (ADR-094). */
@@ -49,6 +56,8 @@ describe("attachments shown from the saved copy", () => {
     );
 
     expect(fetched).toEqual([]);
+    // Saved by an older version: no address to look for either.
+    expect(new Set(lookedUp)).toEqual(new Set([null]));
     expect(screen.queryAllByRole("button")).toEqual([]);
     expect(screen.getAllByText(/Not saved offline/)).toHaveLength(4);
     // Same names and no ids still give each row its own key.

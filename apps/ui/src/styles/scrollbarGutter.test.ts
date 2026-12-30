@@ -7,10 +7,10 @@ import { describe, expect, it } from "vitest";
  * scrollers below keep the bar's room at all times (`scrollbar-gutter`), and
  * what sits beside them gives the same room back through `--bar-room`.
  */
-const css = readFileSync(new URL("./quiet.css", import.meta.url), "utf8").replace(
-  /\/\*[\s\S]*?\*\//g,
-  "",
-);
+const css = ["./quiet.css", "./projectDialogs.css"]
+  .map((sheet) => readFileSync(new URL(sheet, import.meta.url), "utf8"))
+  .join("\n")
+  .replace(/\/\*[\s\S]*?\*\//g, "");
 
 /** The declarations of the first rule whose selector is exactly `selector`. */
 function rule(selector: string): string {

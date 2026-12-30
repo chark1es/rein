@@ -5,7 +5,7 @@ import type { ForgeRepoRef } from "@/gen";
 import { formDrafts } from "@/lib/sideDrafts";
 import { commentDraftsIn, dropCommentDraft, onCommentDrafts } from "../commentDrafts";
 import { SwapLabel } from "../SwapLabel";
-import { type DraftComment, onReviews, reviewsIn } from "./draftReview";
+import { type DraftComment, onReviews, reviewsIn, unclaimedReviews } from "./draftReview";
 import { type KeptLine, keptEdits, keptLines, prScope } from "./keptText";
 import "./discussion.css";
 
@@ -113,11 +113,27 @@ export function KeptTexts({
   const items = keptIn(account, repo, number)
     .map((item) => ({ item, at: placeOf?.(item) ?? null }))
     .filter(({ at }) => at !== "here");
-  if (items.length === 0) return null;
+  const unclaimed = account === null ? [] : unclaimedReviews(repo, number);
+  if (items.length === 0 && unclaimed.length === 0) return null;
   return (
     <section className="q-dsc-kept" aria-label={t("kept.title")}>
       <h3>{t("kept.title")}</h3>
       {placeOf ? null : <p className="q-muted">{t("kept.refused")}</p>}
+      {unclaimed.length > 0 && account !== null ? (
+        // Its words stay out of sight until somebody says whose they are.
+        <p>
+          {t("kept.unclaimed")}{" "}
+          <button
+            type="button"
+            className="q-link"
+            onClick={() => {
+              for (const { claim } of unclaimed) claim(account);
+            }}
+          >
+            {t("kept.claim")}
+          </button>
+        </p>
+      ) : null}
       <ul>
         {items.map(({ item, at }) => {
           const spot =

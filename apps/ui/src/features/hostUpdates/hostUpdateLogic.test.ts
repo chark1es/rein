@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { SelfUpdate } from "@/gen";
 
 import {
+  aboutToAnswer,
   collectUpdateTargets,
   compareVersions,
   type FleetMachine,
@@ -359,5 +360,22 @@ describe("the line of versions", () => {
     );
     expect(stops).toEqual([]);
     expect(unheard.map((entry) => entry.name)).toEqual(["quiet"]);
+  });
+});
+
+describe("aboutToAnswer", () => {
+  const entry = (machineId: string, reason: "loading" | "offline") => ({
+    machineId,
+    name: machineId,
+    reason,
+  });
+
+  it("holds back a machine from before it is asked until it has answered", () => {
+    const skipped = [entry("orion", "loading"), entry("mars", "offline")];
+    // The first draw: the page asks right after it. An offline one is never asked.
+    expect([...aboutToAnswer(skipped, {}, {})]).toEqual(["orion"]);
+    expect([...aboutToAnswer(skipped, { orion: true }, { orion: {} })]).toEqual(["orion"]);
+    // Asked, and it said nothing: that is worth its row.
+    expect([...aboutToAnswer(skipped, {}, { orion: {} })]).toEqual([]);
   });
 });

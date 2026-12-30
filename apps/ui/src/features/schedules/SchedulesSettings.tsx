@@ -1134,14 +1134,27 @@ function ComputerSchedules({ part }: { part: SettingsComputer }) {
           harnesses,
         }}
       >
-        <ComputerTasks computer={part.computer.key} online={part.computer.online} />
+        <ComputerTasks
+          computer={part.computer.key}
+          online={part.computer.online}
+          waiting={part.computer.waiting === true}
+        />
       </ScheduleComputerContext.Provider>
     </SchedulesStoreContext.Provider>
   );
 }
 
 /** One computer's tasks, their editor and their runs. */
-function ComputerTasks({ computer, online }: { computer: MachineKey; online: boolean }) {
+function ComputerTasks({
+  computer,
+  online,
+  waiting,
+}: {
+  computer: MachineKey;
+  online: boolean;
+  /** Not reached now, but not given up on yet: still loading (ADR-297). */
+  waiting: boolean;
+}) {
   const schedules = useSchedulesStore();
   const { t } = useTranslation(["settings", "common"]);
   const host = useApp((state) => sliceFor(computer, state)?.localHostId ?? null);
@@ -1185,11 +1198,6 @@ function ComputerTasks({ computer, online }: { computer: MachineKey; online: boo
 
   return (
     <>
-      {error ? (
-        <p className="q-muted" role="alert">
-          {error.message}
-        </p>
-      ) : null}
       {saveError ? (
         <p role="alert" style={{ color: "var(--danger)" }}>
           {saveError}
@@ -1222,14 +1230,22 @@ function ComputerTasks({ computer, online }: { computer: MachineKey; online: boo
             </button>
           </div>
         </div>
-        {!loaded && online ? (
+        {/* What failed stands where the list would, under a heading that stays. */}
+        {error ? (
+          <p className="q-muted" role="alert">
+            {error.message}
+          </p>
+        ) : null}
+        {!loaded && (online || waiting) ? (
           <LoadingState label={t("common:loading")}>
             <SkeletonFields rows={3} />
           </LoadingState>
         ) : !loaded ? (
           <p className="q-muted">{t("worktrees.offline")}</p>
         ) : tasks.length === 0 ? (
-          <p className="q-muted">{t("schedules.empty")}</p>
+          error ? null : (
+            <p className="q-muted">{t("schedules.empty")}</p>
+          )
         ) : (
           tasks.map((task) => (
             <TaskRow

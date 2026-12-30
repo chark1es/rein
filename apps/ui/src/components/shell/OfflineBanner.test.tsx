@@ -314,7 +314,7 @@ describe("connection banner (ADR-092)", () => {
       lastClose: { code: 4401, reason: "bad token" },
     });
     const { rerender } = render(<OfflineBanner beside="threads" />);
-    expect(text()).toBe("atlas no longer accepts this device");
+    expect(text()).toBe("atlas no longer accepts this device · its threads are hidden here");
     expect(screen.getByRole("button", { name: "Open settings" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Details" })).toBeTruthy();
     // The sidebar's generic notice stands down for it: one place only.

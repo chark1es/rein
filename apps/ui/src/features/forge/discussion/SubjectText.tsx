@@ -13,7 +13,7 @@ import { cn } from "@/lib/utils";
 import { ActButton, SwapLabel } from "../SwapLabel";
 import { useReturnFocus } from "../useReturnFocus";
 import { editDraft } from "./keptText";
-import { errorText, isConflict, type PrDiscussion } from "./usePrDiscussion";
+import { EditedMeanwhile, errorText, type PrDiscussion, type WriteKind } from "./usePrDiscussion";
 import "./discussion.css";
 
 const EMOJI: Record<ForgeReaction, string> = {
@@ -47,8 +47,8 @@ function TextEditor({
   text,
   line = false,
   mayBeEmpty = false,
+  held,
   save,
-  latest,
   onClose,
 }: {
   /** Where the typed text is kept until it is saved or cancelled. */
@@ -60,8 +60,9 @@ function TextEditor({
   /** One line, for a title. */
   line?: boolean;
   mayBeEmpty?: boolean;
+  /** It may not be saved now; typing goes on. */
+  held: boolean;
   save: (edit: ForgeTextEdit) => Promise<unknown>;
-  latest: () => Promise<string | null>;
   onClose: () => void;
 }) {
   const { t } = useTranslation(["pullRequests", "common"]);
@@ -82,7 +83,7 @@ function TextEditor({
   const [busy, setBusy] = useState(false);
   const errorId = useId();
   const filled = mayBeEmpty || draft.trim() !== "";
-  const ready = !busy && filled;
+  const ready = !busy && !held && filled;
 
   const submit = async () => {
     if (!ready) return;
@@ -98,10 +99,11 @@ function TextEditor({
       kept.clear(sent);
       onClose();
     } catch (cause) {
-      const now = isConflict(cause) ? await latest() : null;
-      if (now !== null && now !== before) {
-        kept.type({ text: draft, before: now });
-        setTheirs(now);
+      if (cause instanceof EditedMeanwhile && cause.theirs !== before) {
+        // Only what the edit is made from changes, and only while the words are
+        // the ones that were sent. Newer ones, or none any more, are left alone.
+        if (kept.read() === sent) kept.type({ before: cause.theirs });
+        setTheirs(cause.theirs);
         setError(t("discussion.changedMeanwhile"));
       } else {
         setError(errorText(cause));
@@ -166,7 +168,7 @@ function TextEditor({
         <ActButton
           className="q-btn primary"
           busy={busy}
-          disabled={!filled}
+          disabled={held || !filled}
           onClick={() => void submit()}
         >
           <SwapLabel
@@ -238,7 +240,9 @@ function Reactions({ discussion, subject }: { discussion: PrDiscussion; subject:
             total: formatNumber(count),
           })}
           busy={busy === reaction}
-          disabled={!tools.can_react || busy !== null}
+          disabled={
+            !tools.can_react || busy !== null || !discussion.can({ type: "react", subject })
+          }
           onClick={() => void toggle(reaction)}
         >
           <span aria-hidden>{EMOJI[reaction]}</span>
@@ -250,7 +254,7 @@ function Reactions({ discussion, subject }: { discussion: PrDiscussion; subject:
           <MenuTrigger
             className="q-ibtn"
             aria-label={t("discussion.addReaction")}
-            disabled={busy !== null}
+            disabled={busy !== null || !discussion.can({ type: "react", subject })}
           >
             <SmilePlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           </MenuTrigger>
@@ -294,6 +298,7 @@ export function SubjectText({
     subject.type === "pull_request" ? subject.type : `${subject.type}:${subject.comment_id}`,
     "body",
   );
+  const edits: WriteKind = pullRequest ? { type: "edit" } : { type: "edit_comment", subject };
   const editing = useKeptEdit(parts, text) || pressed;
   const opener = useReturnFocus(editing);
   const tools = discussion.subject(subject);
@@ -310,8 +315,8 @@ export function SubjectText({
         label={t(pullRequest ? "discussion.description" : "discussion.commentText")}
         text={text}
         mayBeEmpty={pullRequest}
+        held={!discussion.can(edits)}
         save={(edit) => discussion.write(change(edit))}
-        latest={() => discussion.latest(subject, "body")}
         onClose={() => setEditing(false)}
       />
     );
@@ -364,8 +369,8 @@ export function SubjectTitle({
         label={t("discussion.title")}
         text={title}
         line
+        held={!discussion.can({ type: "edit" })}
         save={(edit) => discussion.write({ type: "edit", title: edit, body: null })}
-        latest={() => discussion.latest(PULL_REQUEST, "title")}
         onClose={() => setEditing(false)}
       />
     );

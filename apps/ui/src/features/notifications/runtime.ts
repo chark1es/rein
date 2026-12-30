@@ -10,7 +10,7 @@
 
 import { getRemoteState, type RemoteState, remoteStore } from "@/features/remote/remoteStore";
 import { currentConnectClient } from "@/features/remote/session";
-import { openThreadOrSideChat, visibleSideChat } from "@/features/sideChats/sideChatStore";
+import { openThreadOrSideChat, visibleSideChat } from "@/features/sideChats/navigation";
 import type { ConnectDevice, Event, MachineSummary, ThreadId, ThreadSummary, TurnId } from "@/gen";
 import type { ConnectionStatus, EventEnvelope } from "@/lib/client/types";
 import {

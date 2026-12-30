@@ -1,4 +1,5 @@
 import type { ReinClient } from "@/lib/client/client";
+import type { ForgeApi } from "./store";
 
 /**
  * What a pull request's page has really read, and what may be done with it
@@ -83,7 +84,7 @@ export type PrPart =
 export type PrReads = Partial<Record<PrPart, ReadStamp | null>>;
 
 /** Parts that say something about one commit, so they have to be about the header's. */
-const OF_CODE: ReadonlySet<PrPart> = new Set(["actions", "diff", "checks"]);
+const OF_CODE: ReadonlySet<PrPart> = new Set(["actions", "diff", "checks", "tools"]);
 /** Parts the computer in front answers for, whatever the page is routed through. */
 const OF_FRONT: ReadonlySet<PrPart> = new Set(["thread", "folder"]);
 
@@ -120,6 +121,13 @@ const RULES = {
 } as const satisfies Record<string, Rule>;
 
 export type PrAct = keyof typeof RULES;
+export const PR_ACTS = Object.keys(RULES) as PrAct[];
+
+/**
+ * What was captured when the person pressed. A write goes through its `api`,
+ * which holds on to one client, and its answer counts only for its `from`.
+ */
+export type Press = { api: ForgeApi; from: ReadStamp };
 
 /** The page as it is now: what every stamp is held against. */
 export type PrNow = ReadSource & {
@@ -129,21 +137,38 @@ export type PrNow = ReadSource & {
   doubt: boolean;
 };
 
+/** Whether some part of the page, the header's own read included, names another commit than it. */
+export function isBehind(reads: PrReads, now: ReadSource): boolean {
+  const { header } = reads;
+  if (!header?.head) return false;
+  const others = [
+    header.forgeHead,
+    ...[...OF_CODE].map((part) => {
+      const read = reads[part];
+      return read && sameSource(read, now) ? read.head : null;
+    }),
+  ];
+  return others.some((head) => !!head && !sameCommit(head, header.head));
+}
+
 /**
  * Whether `act` may be done now: every part it needs was read through this
- * client, with this account, for this pull request, and the ones about a commit
- * are about the header's.
+ * client, with this account, for this pull request. One that decides over a
+ * commit also needs those parts to be of the header's commit and from the same
+ * round, and no part of the page to name another commit: that is a push nobody
+ * has looked at.
  */
 export function mayAct(act: PrAct, reads: PrReads, now: PrNow): boolean {
   const rule: Rule = RULES[act];
   const { header } = reads;
   if (!header || !sameSource(header, now)) return false;
-  if (rule.code && (now.doubt || header.round !== now.round)) return false;
+  if (rule.code && (now.doubt || header.round !== now.round || isBehind(reads, now))) return false;
   const agrees = (part: PrPart): boolean => {
     const read = reads[part];
     if (!read) return false;
     if (OF_FRONT.has(part)) return read.client !== null && read.client === now.front;
-    return sameSource(read, now) && (!OF_CODE.has(part) || sameCode(read, header));
+    if (!sameSource(read, now)) return false;
+    return !rule.code || !OF_CODE.has(part) || (read.round === now.round && sameCode(read, header));
   };
   return (
     rule.read.every(agrees) &&

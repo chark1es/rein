@@ -233,12 +233,13 @@ export function usePrList({
     hasMore: rows.hasMore,
     fresh,
     /**
-     * For an action on these rows: says, whenever it is asked, whether they are
-     * still what this page's account may act on.
+     * For an action on these rows: captures what it goes through now, and gives
+     * that out for as long as the rows are what this page's account may act on.
      */
     guard: () => {
       const { read: from } = rows;
-      return () => from !== null && sameSource(from, asked.current.live());
+      const at = { api: api() };
+      return () => (from !== null && sameSource(from, asked.current.live()) ? at : null);
     },
     /** `list` while the rows are read (again), `more` while a page is added. */
     pending,

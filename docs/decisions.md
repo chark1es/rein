@@ -4056,6 +4056,9 @@ commits…", "Checking providers…"). The owner asked for skeletons and a clean
   in the hosts menu), and the reasons in a disabled button's tooltip ("Detecting
   harnesses…", "Reading git status…"), which explain the button rather than stand in for
   content.
+- **A settings group whose rows are known waits as itself** (ADR-299): its real words from the start, and
+  only the values cleared, since bars of a guessed height moved what stood under them. The rest of this
+  record holds for it: `aria-busy`, no loading sentence, and the same hidden status beside it.
 - **A placeholder only stands in for what is not known yet.** A value already chosen or a list
   already on screen stays visible, disabled while it refreshes (the IDE's base-branch and
   commit chips keep their choice through a reload; a chosen commit with no list is named by
@@ -10936,7 +10939,7 @@ expose this computer to the host).
 
 ## ADR-143: Suggested next prompt comes from the harness's own cached request
 
-**Status:** Accepted
+**Status:** Accepted. Amended by ADR-295 (one line of ghost text, and a pill that floats)
 
 T3 Code shows a predicted next message in the empty composer after a Claude or Codex turn, taken
 with Tab or Right Arrow and dismissed with Escape. People asked for the same in rein.
@@ -13679,6 +13682,7 @@ keep the desktop banner and loading toast.
 
 **Status:** Accepted (2026-12-16). Amends ADR-122 (the phone pass) for the thread composer.
 Amended by ADR-180 (Stop in Send's place on every screen; the header has no Stop).
+Amended by ADR-295 (an offered suggestion no longer expands the row).
 
 **Problem.** "Make the text bar (when texting in a thread) look and function similar to T3 Code."
 The phone's thread composer was a row of loose buttons (attach, microphone, enhance) beside a
@@ -22102,6 +22106,13 @@ header, which the code never did.
   the live line in it. The receipt has a slot of one line whether or not it says anything. Heights
   that belong to the same place in time are the same number in the stylesheet, and a Chromium test
   compares positions.
+- **A suggested prompt takes no room.** It comes by itself a moment after a reply (ADR-143), and on a
+  phone it made the composer 72 px taller. It now stays on the box's one line, with an ellipsis, on a
+  phone and a desktop: this amends ADR-143 (two lines of ghost text, the pill on its own line) and
+  ADR-165 (a suggestion laid out as the words it would become). The phone's **Use suggestion** floats
+  over the last 36 px of the thread, which are empty at its end; under a card or beside a stashed
+  prompt, which has a row already, it stays in the dock. A long suggestion is read in full once it is
+  taken, which sends nothing, or in the box's title on a desktop.
 - **The virtualizer writes positions itself, as `top`.** `directDomUpdates` moves the rows below a
   growing one in the resize observer's own frame. Its default is a 3D transform, which gives each row
   a compositor layer and its text greyscale edges on Windows and Linux, so rein uses `position`.
@@ -22208,19 +22219,39 @@ state and back, and at launch showed one computer out of several.
   if they pass the rules again: not removed here, not last seen switched off, and vouched for by the account or
   still on the list of compared codes with that key. The next complete read decides, and one without the
   account's devices (which carry the keys) decides nothing. A computer already in front goes too when the answer
-  withdraws its trust: this device is no longer linked, or the key it publishes was never compared. One that
-  refuses this device loses its rows, saved threads, images and launch entry, in front or behind. Saved copies of
-  every computer are kept current, and forgetting one computer never stops the saves of another.
+  withdraws its trust: this device is no longer linked, or the key it publishes was never compared. An answer
+  asked for before a pairing was claimed judges nothing and is asked for again. Saved copies of every computer
+  are kept current, and forgetting one computer never stops the saves of another.
+- **A refusal hides, it never deletes.** A refusal is sent before the connection is encrypted, so anyone on the
+  way can fake "device was revoked", and daemons also send it for a loss of access that passes. Any refusal
+  ("revoked", "not paired", a refused hello) takes the computer's threads, images and kept work off the screen at
+  once, stops their use and says why. `keptDataAccess(computer)` (`lib/store/refusals.ts`) is the one place that
+  decides what may be done with anything kept per computer: `use`, `hide` or `delete`. "Handshake failed", `Busy`
+  and any reason this engine does not know are failed connections: tried again, with no other meaning.
+- **What deletes is authenticated, or the person's.** That is the account's own answer over TLS that the
+  computer or this device is gone, a sign-out, and Remove here. The third way is time: 7 days from the first
+  refusal without one connection the computer accepts. One such connection ends the record, and what was hidden
+  is back by itself. rein asks a computer that refuses again, after 30 s at first and at most every 10 minutes
+  while the app is in view, and when the app or the network comes back. One added over SSH waits for Pair again.
+- **Undelivered words outlive both.** Held replies, drafts and typed answers for such a computer are never
+  deleted by a refusal or the 7 days, and do not expire meanwhile. Replies and drafts can be copied or discarded
+  from the notice after the thread list. A held reply older than a week is never sent by itself: it comes back as
+  Not sent, and is dropped after 30 days, as a draft is.
 - **An app put away does not dial.** On Android a drop is left alone until the app is back, unless a reply, a
   start or an upload waits for that computer.
 - **A late tick means the device slept.** The transport compares the wall clock with the time each tick was
   due, on a page in view, and runs the resume path (ADR-113) on every platform.
 - **Chat images are kept beside the saved threads.** They have a database of their own, because an older
   build cannot open a thread database with a newer version, and could then neither show nor delete it.
-  Orphans an older build leaves are dropped at the next start. A sign-out empties that database in one
-  transaction that also names a new generation, and every write checks it, so a tab left open cannot put
-  anything back. Saved threads check a mark in `localStorage` the same way. A saved message keeps an image's
-  address apart from its id, to look on this device only: nothing that asks a computer reads it.
+  Orphans an older build leaves are dropped at the next start. A saved message keeps an image's address apart
+  from its id, to look on this device only: nothing that asks a computer reads it.
+- **Signing out wins over every write.** It empties each database in one transaction that also names a new
+  generation, and every write checks that generation inside its own transaction, so neither a tab left open nor
+  a write already under way puts anything back. A mark in `localStorage` tells the other tabs, which then keep
+  no thread, image or resume ticket until they are loaded again. This device lists the computers it keeps a
+  ticket for, because a keychain cannot be listed and a switched-off computer is in no other list.
+- **A computer restored from a backup is read from the start.** Its journal ends below what this device has
+  read, so reads under way end, and no cursor or row from before counts.
 
 ### Consequences
 
@@ -22259,8 +22290,15 @@ the loaded pages and the scroll position. Turning a phone started the page again
   the diff, checks, comments, discussion tools and the thread or folder a hand-over goes to each carry the client,
   account, pull request, refusal count, round, head and base they were read with. What is remembered, or comes from a
   row, has no stamp. `mayAct` has a rule per action that names the parts it needs, and compares their stamps with the
-  page's and with the header's. A button asks it when it is drawn, and the function that sends asks it again with the
-  client of that moment, so a shortcut or a dialog that was already open gets no further than the button.
+  page's and with the header's. An action that decides over a commit also needs its parts to be from the same round, and
+  no part, and nothing the forge's list or an event has said since, to name another head.
+- **What was captured at the press is what is sent.** A button asks the rule when it is drawn, and `press` asks it again
+  when it is sent. `press` is the only way to a write: it hands out an API that holds on to one client, with the stamp of
+  that moment, and the answer counts only where that stamp still does. The Issues page has the same
+  (`features/issues/press.ts`), and so have the rows of the list, which ask again once they know the full commit. An open
+  question is taken back when its action is held. `everyAction.test.ts` lists every request that changes something and
+  fails for one that is not on the list, or goes round the press. Viewed marks and drafted line comments change only this
+  device, so they are asked about when they are drawn and not again.
 - **A diff counts only for a commit that was known when it was asked for.** The answer does not name one. The page asks
   with the row's commit and base at once, and again if the pull request then names another commit or base. Files of
   another commit or base stay on screen meanwhile, so the page does not jump, but nothing is decided over them. If
@@ -22278,7 +22316,10 @@ the loaded pages and the scroll position. Turning a phone started the page again
   **Text you have not sent**. A refusal shows that list without paths. An entry goes when its text entered the review,
   when the forge confirmed it or already has it, when the person discards it, or with the account. A submitted review
   clears the comments and the summary it sent, and leaves what was written since. Replies stay in the comment store of
-  ADR-260, which has the same rules and also follows words on their way.
+  ADR-260, which has the same rules and also follows words on their way. Only newer words of the person replace older
+  ones: a late refusal or a late lookup does not, and it does not bring back what went with an account.
+- **A drafted review belongs to the account that wrote it.** Reviews started before this change do not say whose they
+  are. They are kept, and the page asks before it shows one: the person says that it is from this account, or leaves it.
 - **The list stays mounted under the pull request.** It is not read while hidden. When the pull request closes, it reads
   as many pages as it had and replaces them at once.
 - **The open pull request or issue is kept for a change of layout only.** The page remembers it while the route is still
@@ -22293,7 +22334,9 @@ the loaded pages and the scroll position. Turning a phone started the page again
   team in the request.
 - Unfinished text follows the side drafts' limits (ADR-260): 30 days, and the newest 100 form drafts. Someone who leaves
   more than 100 forms unfinished loses the oldest.
-- Reviews started before this change do not say whose they are, so removing an account leaves them on the device.
+- Removing an account also removes the older reviews at its forge when they can only be its own: no other account at
+  that address, and no second computer known on this device. Otherwise they stay until somebody says whose they are.
+- A push that an event or the list reports holds Merge, reviews and re-runs until the page has read the new commit.
 - A refresh to newer commits holds Merge and Approve until the diff has arrived, where before they were offered as soon
   as the pull request had been read.
 - Issues are not read ahead: the row fills the pane's header, and the read starts with the press.
@@ -22333,6 +22376,12 @@ about to press.
   measures it into `--scrollbar`, and the column's own gutters shrink by as much. Without that the stream
   would no longer line up with the composer in a narrow window.
 - **A dialog is held by its top edge,** at the command palette's place. `AlertDialog` stays centred.
+- **A settings page waits as itself.** A generic skeleton is never quite the height of what it stands for.
+  So rows every computer has are drawn with a new computer's values and held (`HeldGroup`): words clear,
+  controls as bars, out of reach of the pointer, the keyboard and a screen reader. A sentence that changes
+  takes the room of its longest form (`SwapText`), also while it is unknown which form is true, so the
+  room is right in every language, at every width and with a larger font. What only some computers have stands last, or is there
+  from the start and off. A read that failed says so with another try; it never leaves a skeleton up.
 - **A lazy screen loads from state, not by suspending.** React keeps a Suspense fallback on screen for at
   least 300 ms, so a screen whose code came at once still stood on its skeleton.
 - **One watcher keeps the keyboard's place** (`keepFocus`) instead of over 300 call sites. It acts only on a

@@ -214,6 +214,8 @@ export type RemoteTransportConfig = {
   machineId: string;
   /** Storage key for the resume ticket, so machines do not share tickets. */
   sessionKey?: string;
+  /** Asked right before a ticket is kept under `sessionKey`; false keeps none. */
+  keepTicket?: (() => boolean) | null;
   /**
    * The machine's latest candidate paths. Read on every re-dial, so an
    * address the daemon republished (a new DHCP lease, Wi-Fi to Ethernet)
@@ -2084,7 +2086,15 @@ export class SecureTransport implements Transport {
     const code = closeCodeFor(reason, this.established, this.resumeAttempted, hasPendingPairing());
     // `finishClose` frees the wasm object; defer so the current wasm callback
     // has returned its borrow.
-    queueMicrotask(() => this.finishClose(code, reason, false, this.closeFailure() ?? undefined));
+    queueMicrotask(() =>
+      this.finishClose(
+        code,
+        reason,
+        false,
+        // Trouble on a path does not explain a revocation away.
+        code === 4403 ? undefined : (this.closeFailure() ?? undefined),
+      ),
+    );
   }
 
   /** Tears down this attempt quietly and starts a new logical session. */
@@ -2175,6 +2185,7 @@ export class SecureTransport implements Transport {
   }
 
   private persistSession(session: StoredSession): void {
+    if (this.options.remote?.keepTicket?.() === false) return;
     void writeJson(this.sessionKey, session);
   }
 }
@@ -2203,13 +2214,6 @@ function dedupePaths(paths: readonly PathConfig[]): PathConfig[] {
 }
 
 /**
- * Maps an engine close reason to a WebSocket close code.
- *
- * `ReinClient` treats 4401 and 4403 as fatal, so a stale resume token or a
- * stale one-time PSK must not immediately become fatal while a fresh session
- * can still be attempted.
- */
-/**
  * The close for a session whose every path was lost. `detail` is the engine's
  * own text, shown as sent; without one the client words the failure itself
  * from the kind, so it follows the language.
@@ -2224,6 +2228,18 @@ export function noSecurePathClose(detail: string | null | undefined): {
   };
 }
 
+/**
+ * Maps an engine close reason to a WebSocket close code.
+ *
+ * `ReinClient` treats 4401 and 4403 as fatal, so a stale resume token or a
+ * stale one-time PSK must not immediately become fatal while a fresh session
+ * can still be attempted. Neither deletes anything: a refusal comes before
+ * the encryption, so it proves nothing (`keptDataAccess`).
+ *
+ * "handshake failed" is a failed connection, tried again: the daemon also
+ * answers it when several opens of one device are pending at once. So is every
+ * reason this engine does not know, such as a newer daemon's `Busy`.
+ */
 function closeCodeFor(
   reason: string,
   established: boolean,
@@ -2233,7 +2249,7 @@ function closeCodeFor(
   const text = reason.toLowerCase();
   if (text.includes("revoked")) return 4403;
   if (text.includes("unsupported")) return 4402;
-  if (text.includes("not paired") || text.includes("handshake failed")) {
+  if (text.includes("not paired")) {
     return established || (!resumeAttempted && !pendingPairing) ? 4401 : 1011;
   }
   if (text.includes("already in use")) return 1011;

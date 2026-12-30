@@ -15,12 +15,12 @@ import {
 import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import type { ForgeIssueCapabilities, ForgeRepoRef, JiraIssueType } from "@/gen";
 import { formatList } from "@/lib/i18n";
-import { getClient, pushToast } from "@/lib/store/appStore";
+import { pushToast } from "@/lib/store/appStore";
 
-import { JiraApi, jiraIssueRow } from "./jira";
+import { jiraIssueRow } from "./jira";
+import { type IssuePress, issueApis } from "./press";
 import {
   forgeIssueRow,
-  type IssueApi,
   type IssueRow,
   issueError,
   linearIssueRow,
@@ -38,8 +38,6 @@ export type IssueTarget = {
   current: boolean;
 } & ({ kind: "forge"; repo: ForgeRepoRef } | { kind: "linear" | "jira"; projectId: string });
 
-const defaultJira = () => new JiraApi((request) => getClient().request(request));
-
 /**
  * Files an issue on the tracker. The draft stays when the tracker refuses it,
  * and while the dialog is closed, so nothing typed is lost to a mistake.
@@ -48,22 +46,21 @@ export function NewIssueDialog({
   open,
   onOpenChange,
   targets,
-  api,
-  jira = defaultJira,
+  press,
   recheck,
   onCreated,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   targets: IssueTarget[];
-  api: () => IssueApi;
-  jira?: () => JiraApi;
+  /** Asked when the issue is sent: what it goes through, or null while it may not be. */
+  press: () => IssuePress | null;
   /**
    * Reads where the target's project files issues once more. Linear and Jira are
    * asked for a project, and the computer picks its team as it is by then, so a
    * mapping changed elsewhere would file the issue where nobody chose.
    */
-  recheck: (target: IssueTarget) => Promise<boolean>;
+  recheck: (target: IssueTarget, go: IssuePress) => Promise<boolean>;
   onCreated: (row: IssueRow, capabilities: ForgeIssueCapabilities) => void;
 }) {
   const { t } = useTranslation(["issues", "common"]);
@@ -111,12 +108,11 @@ export function NewIssueDialog({
     shownTypes[0];
   const ready = target?.current === true && title.trim() !== "" && !busy;
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `jira` is a factory; only another project has other types
   useEffect(() => {
     if (jiraProject === null) return;
     let cancelled = false;
-    jira()
-      .issueTypes(jiraProject)
+    issueApis()
+      .jira.issueTypes(jiraProject)
       .then((list) => {
         if (!cancelled) setTypes({ project: jiraProject, list });
       })
@@ -130,6 +126,12 @@ export function NewIssueDialog({
 
   const submit = async () => {
     if (!target || !ready) return;
+    // From here on it is this computer's, whichever is in front when it answers.
+    const go = press();
+    if (!go) {
+      setError(t("detail.notReadYet"));
+      return;
+    }
     setBusy(true);
     setError(null);
     const issue = {
@@ -139,13 +141,13 @@ export function NewIssueDialog({
       assignees: nameList(assignees),
     };
     try {
-      if (!(await recheck(target))) {
+      if (!(await recheck(target, go))) {
         setError(t("create.targetChanged"));
         return;
       }
       let row: IssueRow;
       if (target.kind === "forge") {
-        const created = await api().createForgeIssue(target.accountId, target.repo, issue);
+        const created = await go.issues.createForgeIssue(target.accountId, target.repo, issue);
         row = forgeIssueRow(target.accountId, created.summary);
         // GitHub files the issue but drops what the account may not set.
         const dropped = namesLeftOut(issue, row);
@@ -157,10 +159,10 @@ export function NewIssueDialog({
           });
         }
       } else if (target.kind === "jira") {
-        const created = await jira().create(target.projectId, issue, issueType?.id ?? null);
+        const created = await go.jira.create(target.projectId, issue, issueType?.id ?? null);
         row = jiraIssueRow(target.accountId, created.summary);
       } else {
-        const created = await api().createLinearIssue(target.projectId, issue);
+        const created = await go.issues.createLinearIssue(target.projectId, issue);
         row = linearIssueRow(target.accountId, created.summary);
       }
       setTitle("");

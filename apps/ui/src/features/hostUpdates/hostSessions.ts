@@ -15,6 +15,7 @@ import {
   remoteUsesFixtures,
 } from "@/features/remote/remoteStore";
 import { mintRelayUrlFor, relaySockets } from "@/features/remote/session";
+import { keepTicketFor } from "@/features/remote/sessionTickets";
 import { machineAdmitted } from "@/features/remote/switchGate";
 import type {
   ClientRequest,
@@ -177,6 +178,7 @@ export const liveSessions: HostSessionOpener = {
             machineId: remote.machineId,
             paths: pathsFor(remote),
             sessionKey: sideSessionKey(remote.machineId, purpose),
+            keepTicket: () => keepTicketFor(remote.machineId),
           },
           admit: () => machineAdmitted(remote.machineId),
           relaySockets,

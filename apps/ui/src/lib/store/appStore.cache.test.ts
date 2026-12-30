@@ -843,10 +843,37 @@ describe("saving a live view", () => {
     expect(await cache.loadTarget("machine:m_1")).toBeNull();
   });
 
-  it("forgets a daemon that refused this device", async () => {
+  it("hides what is saved of a daemon that refuses this device, and deletes nothing (ADR-297)", async () => {
     const cache = await savedCache();
     const app = await boot(cache);
     expect(app.getState().savedData).not.toBeNull();
+    const { clientProto } = await import("@/lib/client/errors");
+    const stopped = {
+      status: "offline",
+      attempt: 0,
+      transport: "mock",
+      lastConnectedAt: null,
+      lastEventAt: null,
+      latencyMs: null,
+    };
+    // Switched off for the account says nothing about this device.
+    fake.handlers.status?.({ ...stopped, error: clientProto("forbidden", "relayHostDisabled") });
+    await flush();
+    expect(app.getState().savedData).not.toBeNull();
+
+    fake.handlers.status?.({ ...stopped, error: clientProto("unauthorized", "unauthorized") });
+    await flush();
+    expect(app.getState().savedData).toBeNull();
+    expect(app.getState().threads).toEqual({});
+    expect(await cache.loadTarget("machine:m_1")).not.toBeNull();
+    expect(await cache.loadHost("journal:jrn_a")).not.toBeNull();
+  });
+
+  it("keeps a daemon that revoked this device hidden at the next start, until it accepts it", async () => {
+    const cache = await savedCache();
+    let app = await boot(cache);
+    expect(app.getState().savedData).not.toBeNull();
+    const { clientProto } = await import("@/lib/client/errors");
     fake.handlers.status?.({
       status: "offline",
       attempt: 0,
@@ -854,13 +881,30 @@ describe("saving a live view", () => {
       lastConnectedAt: null,
       lastEventAt: null,
       latencyMs: null,
-      error: { code: "unauthorized", message: "revoked", hint: null },
+      error: clientProto("forbidden", "forbidden"),
     });
     await flush();
+    expect(app.getState().threads).toEqual({});
+
+    vi.resetModules();
+    // What the last run left in storage, which these tests do not have.
+    const { noteRefusal } = await import("./refusals");
+    noteRefusal("machine:m_1", { name: "atlas", host: null });
+    app = await boot(cache);
     expect(app.getState().savedData).toBeNull();
     expect(app.getState().threads).toEqual({});
-    expect(await cache.loadTarget("machine:m_1")).toBeNull();
-    expect(await cache.loadHost("journal:jrn_a")).toBeNull();
+    // Its cursor is not used either.
+    expect(await fake.seeds.at(-1)).toBeNull();
+    expect(await cache.loadTarget("machine:m_1")).not.toBeNull();
+
+    // Accepted: the saved list stands in while the live one is on its way.
+    fake.answers.set("list_threads", () => new Promise(() => undefined));
+    connect(ready());
+    await flush();
+    expect(Object.values(app.getState().threads).map((thread) => thread.title)).toEqual([
+      "Saved one",
+      "Saved two",
+    ]);
   });
 });
 

@@ -12,8 +12,9 @@ import { useLatest } from "@/hooks/use-latest";
 import { ReinRequestError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { hasNoActions } from "../actions/plan";
-import type { ReadStamp } from "../reads";
+import type { PrAct, Press, ReadStamp } from "../reads";
 import { usePrApi } from "../route/usePrRoute";
+import type { ForgeApi } from "../store";
 import { prScope } from "./keptText";
 
 export type PrDiscussion = {
@@ -28,14 +29,49 @@ export type PrDiscussion = {
   reload: () => void;
   /** The tools of one comment or of the pull request itself. */
   subject: (subject: ForgePrSubject) => ForgePrSubjectTools | null;
-  /** Sends one change once. A refusal or a lost answer is thrown. */
+  /**
+   * Sends one change once. A refusal or a lost answer is thrown, and for an edit
+   * of a text somebody else changed, {@link EditedMeanwhile} with that text.
+   */
   write: (write: ForgePrWrite) => Promise<ForgePrWritten>;
-  /** A subject's text on the forge now, or null when it cannot be read. */
-  latest: (subject: ForgePrSubject, field: "title" | "body") => Promise<string | null>;
+  /** Whether such a change may be sent now, for drawing its control. */
+  can: (write: WriteKind) => boolean;
 };
 
+/** A change to the discussion, as far as the rule for it goes. */
+export type WriteKind = {
+  type: ForgePrWrite["type"];
+  subject?: ForgePrSubject;
+};
+
+/** Which rule (`reads.ts`) a change to the discussion falls under. */
+export function actOfWrite({ type, subject }: WriteKind): PrAct {
+  switch (type) {
+    case "submit_review":
+      return "review";
+    case "edit_comment":
+    case "resolve_thread":
+      return "discuss";
+    case "react":
+      return subject?.type === "pull_request" ? "edit" : "discuss";
+    case "edit":
+    case "set_labels":
+    case "set_reviewers":
+      return "edit";
+  }
+}
+
+/** An edit was refused, because the forge has other words by now: `theirs`. */
+export class EditedMeanwhile extends Error {
+  constructor(
+    readonly theirs: string,
+    cause: unknown,
+  ) {
+    super(errorText(cause), { cause });
+  }
+}
+
 const NO_STAMP = () => null;
-const ALWAYS = () => true;
 
 const keyOf = (subject: ForgePrSubject) =>
   subject.type === "pull_request" ? subject.type : `${subject.type}:${subject.comment_id}`;
@@ -47,6 +83,33 @@ export function errorText(cause: unknown): string {
 /** The forge has something else by now than the page showed. */
 export function isConflict(cause: unknown): boolean {
   return cause instanceof ReinRequestError && cause.proto.code === "conflict";
+}
+
+/** What the forge has now for the text `change` edits, or null when it cannot be read. */
+async function textNow(
+  api: ForgeApi,
+  repo: ForgeRepoRef,
+  number: number,
+  accountId: string | null,
+  change: ForgePrWrite,
+): Promise<string | null> {
+  try {
+    if (change.type === "edit") {
+      const pr = await api.getPr(repo, number, accountId);
+      return change.title ? pr.summary.title : pr.body;
+    }
+    if (change.type !== "edit_comment") return null;
+    const { subject } = change;
+    if (subject.type === "pull_request") return null;
+    const page = await api.comments(repo, number, accountId);
+    const comments =
+      subject.type === "comment"
+        ? page.comments
+        : page.threads.flatMap((thread) => thread.comments);
+    return comments.find((item) => item.comment_id === subject.comment_id)?.body ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -62,7 +125,8 @@ export function usePrDiscussion({
   account = accountId,
   signal,
   stamp = NO_STAMP,
-  allow = ALWAYS,
+  press,
+  can,
   onWritten,
 }: {
   repo: ForgeRepoRef;
@@ -74,15 +138,17 @@ export function usePrDiscussion({
   signal: string;
   /** What a read that starts now is made with. */
   stamp?: () => ReadStamp | null;
-  /** Asked when a change is sent: whether the page has read what it is about. */
-  allow?: (write: ForgePrWrite) => boolean;
+  /** Asked when a change is sent: what it goes through, or null while it may not be done. */
+  press: (act: PrAct) => Pick<Press, "api"> | null;
+  /** The same question for drawing a control. */
+  can: (act: PrAct) => boolean;
   /** A change was made; the page should read what it changed. */
   onWritten: (type: ForgePrWrite["type"]) => void;
 }): PrDiscussion {
   const api = usePrApi();
   const [tools, setTools] = useState<ForgePrReviewTools | null>(null);
   const [read, setRead] = useState<ReadStamp | null>(null);
-  const page = useLatest({ stamp, allow });
+  const page = useLatest({ stamp, press });
   const [error, setError] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
 
@@ -101,7 +167,8 @@ export function usePrDiscussion({
       .then((next) => {
         if (cancelled) return;
         setTools(next);
-        setRead(from);
+        // They are about the commit they name, so a push takes the review back.
+        setRead(from && { ...from, head: next.head_sha });
         setError(null);
       })
       .catch((cause: unknown) => {
@@ -126,41 +193,34 @@ export function usePrDiscussion({
   );
   const write = useCallback(
     async (change: ForgePrWrite) => {
-      if (!page.current.allow(change)) throw new Error(i18n.t("pullRequests:notReadYet"));
+      const go = page.current.press(actOfWrite(change));
+      if (!go) throw new Error(i18n.t("pullRequests:notReadYet"));
       try {
-        const written = await api().writePr(repo, number, accountId, change);
+        const written = await go.api.writePr(repo, number, accountId, change);
         onWritten(change.type);
         return written;
+      } catch (cause) {
+        // Asked of the same computer and account that refused it.
+        const theirs = isConflict(cause)
+          ? await textNow(go.api, repo, number, accountId, change)
+          : null;
+        throw theirs === null ? cause : new EditedMeanwhile(theirs, cause);
       } finally {
         // After a refusal too: something changed, or is not allowed any more.
         reload();
       }
     },
-    [api, repo, number, accountId, onWritten, reload],
+    [repo, number, accountId, onWritten, reload],
   );
-  const latest = useCallback(
-    async (wanted: ForgePrSubject, field: "title" | "body") => {
-      try {
-        if (wanted.type === "pull_request") {
-          const pr = await api().getPr(repo, number, accountId);
-          return field === "title" ? pr.summary.title : pr.body;
-        }
-        const page = await api().comments(repo, number, accountId);
-        const comments =
-          wanted.type === "comment"
-            ? page.comments
-            : page.threads.flatMap((thread) => thread.comments);
-        return comments.find((item) => item.comment_id === wanted.comment_id)?.body ?? null;
-      } catch {
-        return null;
-      }
-    },
-    [api, repo, number, accountId],
-  );
-
   const scope = useMemo(() => prScope(account, repo, number), [account, repo, number]);
-  return useMemo(
-    () => ({ scope, tools, read, error, reload, subject, write, latest }),
-    [scope, tools, read, error, reload, subject, write, latest],
-  );
+  return {
+    scope,
+    tools,
+    read,
+    error,
+    reload,
+    subject,
+    write,
+    can: (kind) => can(actOfWrite(kind)),
+  };
 }

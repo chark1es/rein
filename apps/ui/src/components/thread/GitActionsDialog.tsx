@@ -1,3 +1,5 @@
+import "@/styles/projectDialogs.css";
+
 import {
   ArrowDownIcon,
   ArrowUpIcon,

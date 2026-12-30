@@ -2570,6 +2570,31 @@ describe("filing an issue", () => {
     await waitFor(() => expect(requestsOfType("linear_create_issue")).toHaveLength(1));
   });
 
+  it("files with the computer that checked the team, whichever is in front by then", async () => {
+    resetTracker({ ...ENG_TEAM, repos: {} });
+    const dialog = await openLinear();
+    await waitFor(() => expect(create(dialog).disabled).toBe(false));
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "linear_project_teams") await answered;
+      return mock.defaultRequest(request);
+    });
+    fireEvent.click(create(dialog));
+    const other = vi.fn(mock.defaultRequest);
+    act(() => {
+      mock.inUse.client = { ...mock.client, request: other };
+      for (const listener of [...mock.changed]) listener();
+    });
+    await act(async () => answer());
+    await waitFor(() => expect(requestsOfType("linear_create_issue")).toHaveLength(1));
+    expect(other.mock.calls.some(([request]) => request.type === "linear_create_issue")).toBe(
+      false,
+    );
+  });
+
   it("asks again when the team changed while the dialog was open", async () => {
     resetTracker({ ...ENG_TEAM, repos: {} });
     const dialog = await openLinear();
@@ -2697,6 +2722,32 @@ describe("Jira on the issues page", () => {
     expect(await screen.findByText("GitHub · alice")).toBeTruthy();
     expect(screen.queryByText("unknown request")).toBeNull();
     expect(screen.queryByText(/^Jira/)).toBeNull();
+  });
+});
+
+describe("a change that is no longer about what is on screen", () => {
+  it("is not sent once another computer is in front", async () => {
+    mock.state.linked = false;
+    await openIssue();
+    const other = vi.fn(mock.defaultRequest);
+    // The page has not drawn that yet: its buttons are still on.
+    mock.inUse.client = { ...mock.client, request: other };
+    vi.mocked(pushToast).mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Close issue" }));
+    fireEvent.click(screen.getByRole("button", { name: /Link/ }));
+    fireEvent.change(screen.getByLabelText("New comment"), { target: { value: "Here" } });
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    fireEvent.change(screen.getByLabelText("Issue title"), { target: { value: "Another" } });
+    fireEvent.blur(screen.getByLabelText("Issue title"));
+    await waitFor(() => expect(pushToast).toHaveBeenCalledTimes(4));
+    for (const request of [mock.request, other]) {
+      const types = request.mock.calls.map(([body]) => (body as ClientRequest).type);
+      for (const write of ["forge_update_issue", "link_issue", "forge_comment_issue"]) {
+        expect(types).not.toContain(write);
+      }
+    }
+    // The words are still there.
+    expect(screen.getByLabelText<HTMLTextAreaElement>("New comment").value).toBe("Here");
   });
 });
 

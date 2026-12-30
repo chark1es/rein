@@ -60,6 +60,7 @@ function ReviewForm({
   discussion,
   draft,
   head,
+  held = false,
   files,
   more,
   onOpenFile,
@@ -84,7 +85,7 @@ function ReviewForm({
   const unknown = places.filter((place) => place === "unknown").length;
   const missing = verdict ? missingFrom(verdict, review.summary, review.comments.length) : null;
   const pushed = head !== reviewed;
-  const complete = !pushed && verdict !== null && !missing && moved + unknown === 0;
+  const complete = !held && !pushed && verdict !== null && !missing && moved + unknown === 0;
   const ready = !busy && complete;
 
   const submit = async () => {

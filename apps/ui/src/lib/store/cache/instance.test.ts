@@ -1,7 +1,9 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { endRefusals, keptDataAccess, noteRefusal, REFUSED_KEEP_MS } from "../refusals";
 import { memoryBackend } from "./backend";
 import {
+  forgetLongRefused,
   forgetRemovedMachines,
   forgetSavedTarget,
   forgetSavedThreads,
@@ -63,6 +65,58 @@ describe("forgetSavedTarget", () => {
     expect(savedThreadsEpoch(other)).toBe(kept);
     await forgetSavedThreads();
     expect(savedThreadsEpoch(other)).not.toBe(kept);
+  });
+});
+
+describe("a computer that refuses this device (ADR-297)", () => {
+  const about = { name: "atlas", host: null };
+  const longAgo = () => Date.now() - REFUSED_KEEP_MS;
+  beforeEach(async () => {
+    await cache.saveHost("machine:m_1", { ...host, hostKey: "journal:jrn_a" });
+    await cache.saveHost("machine:m_2", { ...host, hostKey: "journal:jrn_b" });
+  });
+  afterEach(() => endRefusals(() => true));
+
+  it("keeps its saved threads until it was refused for 7 days", async () => {
+    noteRefusal("machine:m_1", about, longAgo() + 60_000);
+    await forgetLongRefused();
+    expect(await cache.loadTarget("machine:m_1")).not.toBeNull();
+
+    endRefusals(() => true);
+    noteRefusal("machine:m_1", about, longAgo());
+    const scope = { target: "machine:m_1", hostKey: "journal:jrn_a" };
+    const before = savedThreadsEpoch(scope);
+    await forgetLongRefused();
+    expect(await cache.loadTarget("machine:m_1")).toBeNull();
+    expect(await cache.loadHost("journal:jrn_a")).toBeNull();
+    expect(savedThreadsEpoch(scope)).not.toBe(before);
+    expect(await cache.loadTarget("machine:m_2")).not.toBeNull();
+    // It still refuses: nothing of it may be shown or kept.
+    expect(keptDataAccess("machine:m_1")).toBe("delete");
+  });
+
+  it("keeps threads that another way in still reaches", async () => {
+    await cache.saveHost("paired:key_a", { ...host, hostKey: "journal:jrn_a" });
+    noteRefusal("machine:m_1", about, longAgo());
+    await forgetLongRefused();
+    expect(await cache.loadTarget("machine:m_1")).toBeNull();
+    expect((await cache.loadTarget("paired:key_a"))?.hostKey).toBe("journal:jrn_a");
+  });
+
+  it("deletes at once on the account's own answer, Remove or a sign-out, which end the record", async () => {
+    noteRefusal("machine:m_1", about);
+    noteRefusal("machine:m_2", about);
+    forgetRemovedMachines(["m_2"]);
+    expect(await cache.loadTarget("machine:m_1")).toBeNull();
+    expect(keptDataAccess("machine:m_1")).toBe("use");
+    expect(keptDataAccess("machine:m_2")).toBe("hide");
+    await forgetSavedTarget("machine:m_2");
+    expect(await cache.loadTarget("machine:m_2")).toBeNull();
+    expect(keptDataAccess("machine:m_2")).toBe("use");
+
+    noteRefusal("machine:m_3", about);
+    await forgetSavedThreads();
+    expect(keptDataAccess("machine:m_3")).toBe("use");
   });
 });
 

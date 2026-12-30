@@ -510,7 +510,8 @@
     "closed_other": "已关闭 {{count, number}} 个拉取请求。",
     "askTitle_other": "关闭 {{count, number}} 个拉取请求？",
     "askBody": "它们会直接关闭而不合并。分支会保留，你可以重新打开它们。",
-    "askConfirm_other": "关闭 {{count, number}} 个拉取请求"
+    "askConfirm_other": "关闭 {{count, number}} 个拉取请求",
+    "moved": "自读取此列表后它已更改，因此未发送任何内容。请刷新列表后重新查看。"
   },
   "viewed": {
     "label": "已查看",
@@ -636,6 +637,8 @@
     "later": "其文件尚未加载。",
     "open": "打开文件",
     "discard": "丢弃",
-    "unread": "无法读取它所针对的内容。"
+    "unread": "无法读取它所针对的内容。",
+    "unclaimed": "在 rein 开始记录由哪个账户编写之前，此设备上已在这里开始了一次评审。",
+    "claim": "它属于此账户"
   }
 }

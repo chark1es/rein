@@ -126,11 +126,44 @@ afterEach(() => {
   mock.pushToast.mockClear();
 });
 
+describe("Accounts while they are read", () => {
+  const answer = mock.client.request.getMockImplementation() as (
+    request: ClientRequest,
+  ) => Promise<ResponseBody>;
+  /** The account list alone answers like this, until the test ends. */
+  const accountsAnswer = (reply: () => Promise<ResponseBody>) =>
+    mock.client.request.mockImplementation((request) =>
+      request.type === "forge_list_accounts" ? reply() : answer(request),
+    );
+  afterEach(() => {
+    mock.client.request.mockImplementation(answer);
+  });
+
+  it("shows what stands under the table only once its length is known, and keeps it on refresh", async () => {
+    render(<ForgeSettings />);
+    expect(screen.queryByRole("button", { name: /Add account/ })).toBeNull();
+    const add = await screen.findByRole("button", { name: /Add account/ });
+    // A refresh that never answers changes nothing on the page.
+    accountsAnswer(() => new Promise(() => undefined));
+    const before = document.querySelector("table")?.outerHTML;
+    fireEvent.click(screen.getByRole("button", { name: /^Refresh/ }));
+    expect(document.querySelector("table")?.outerHTML).toBe(before);
+    expect(add.isConnected).toBe(true);
+  });
+
+  it("offers the forms after a failed read too, with what went wrong", async () => {
+    accountsAnswer(() => Promise.reject(new Error("the vault is locked")));
+    render(<ForgeSettings />);
+    expect(await screen.findByText("the vault is locked")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Add account/ })).toBeTruthy();
+  });
+});
+
 describe("Bitbucket token validation repository", () => {
   it("defaults to the first detected remote and can pick the second", async () => {
     render(<ForgeSettings />);
 
-    expect(screen.getByRole("combobox", { name: "Forge: GitHub" })).toBeTruthy();
+    expect(await screen.findByRole("combobox", { name: "Forge: GitHub" })).toBeTruthy();
     openChip(screen.getByRole("combobox", { name: "Forge: GitHub" }));
     fireEvent.click(await screen.findByRole("option", { name: /Bitbucket Cloud/ }));
 
