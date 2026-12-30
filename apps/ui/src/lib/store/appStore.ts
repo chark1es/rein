@@ -4044,8 +4044,9 @@ export function releaseMachine(key: MachineKey): void {
     leaveThreadOf(key);
     return;
   }
-  // Nothing else is connected: the configuration decides, as before.
-  clearActiveRemote();
+  // Nothing else is connected: the configuration decides, as before. It stays
+  // as it is when it names another computer, which another tab uses.
+  if (readActiveRemote()?.machineId === machineIdOf(key)) clearActiveRemote();
   const { [key]: _gone, ...machines } = getState().machines;
   setState({ ...getState(), machines });
   restartConnection();

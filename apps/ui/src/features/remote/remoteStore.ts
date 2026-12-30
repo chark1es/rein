@@ -1550,8 +1550,8 @@ function patchHostSwitch(machineId: string, hostId: string, enabled: boolean): v
 
 /**
  * Leaves the active machine when its main host is switched off, from here or
- * from another device. This is the same clean disconnect as Disconnect, and it
- * also keeps a saved choice from reconnecting to it on the next start.
+ * from another device. It only disconnects, which also keeps a saved choice
+ * from reconnecting to it on the next start; nothing is forgotten.
  *
  * Only a switch Connect confirmed counts. While this device's own change to
  * the main host is still in flight the session stays, so a refused change
@@ -1573,7 +1573,13 @@ function leaveMachine(machineId: string, name: string): void {
   if (mockFixtures) {
     patch({ activeMachineId: null });
   } else {
-    forgetMachine();
+    // Off is not removed: this tab lets go of it, and everything kept of it
+    // stays, for when it is switched on again.
+    releaseMachine(machineKeyFor(machineId));
+    if (readActiveRemote()?.machineId === machineId) clearActiveRemote();
+    if (getRemoteState().activeMachineId === machineId) {
+      patch({ active: null, activeMachineId: null });
+    }
   }
   pushToast({
     variant: "info",
@@ -2683,8 +2689,10 @@ export async function activateMachine(machineId: string): Promise<boolean> {
  * computer comes to the front. It stays on the account and on every other
  * device; Settings → Hosts offers to add it back.
  */
-export function forgetMachine(): void {
-  const machineId = readActiveRemote()?.machineId;
+export function forgetMachine(
+  /** The one the person was shown: another tab may use another one. */
+  machineId = getRemoteState().activeMachineId ?? readActiveRemote()?.machineId,
+): void {
   if (!machineId) {
     clearActiveRemote();
     patch({ active: null, activeMachineId: null });

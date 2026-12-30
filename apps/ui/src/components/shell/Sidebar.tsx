@@ -542,7 +542,7 @@ function HostsMenuContent({
         </MenuItem>
       ) : null}
       {stored ? (
-        <MenuItem icon={<WifiOffIcon />} onSelect={() => forgetMachine()}>
+        <MenuItem icon={<WifiOffIcon />} onSelect={() => forgetMachine(stored.machineId)}>
           {t("hosts.removeHere", { name: stored.machineName })}
         </MenuItem>
       ) : null}
