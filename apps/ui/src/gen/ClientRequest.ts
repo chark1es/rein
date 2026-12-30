@@ -649,6 +649,10 @@ thread_id: ThreadId, } | { "type": "get_thread_lifecycle_settings" } | { "type":
  */
 settings: ThreadLifecycleSettings, } | { "type": "get_journal_space" } | { "type": "reclaim_journal_space" } | { "type": "subscribe", 
 /**
+ * The daemon_boot_id that issued since_seq. A replaced history requires a fresh snapshot.
+ */
+since_boot_id?: string, 
+/**
  * Topics to subscribe to.
  */
 topics: Array<Topic>, 

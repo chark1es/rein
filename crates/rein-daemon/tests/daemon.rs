@@ -1362,6 +1362,7 @@ async fn a_host_switch_pushes_the_new_host_list_to_connected_clients() {
     client.hello().await;
     client
         .request(ClientRequest::Subscribe {
+            since_boot_id: None,
             topics: vec![Topic::Hosts],
             since_seq: None,
             accepts_snapshot: false,
@@ -1437,6 +1438,7 @@ async fn a_renamed_computer_is_named_so_on_every_client_and_after_a_restart() {
     );
     watcher
         .request(ClientRequest::Subscribe {
+            since_boot_id: None,
             topics: vec![Topic::Hosts],
             since_seq: None,
             accepts_snapshot: false,
@@ -1660,6 +1662,7 @@ async fn subscribe_answers_with_the_journal_head_it_served() {
     client.hello().await;
     let first = client
         .request(ClientRequest::Subscribe {
+            since_boot_id: None,
             topics: vec![Topic::All],
             since_seq: None,
             accepts_snapshot: false,
@@ -1692,6 +1695,7 @@ async fn subscribe_answers_with_the_journal_head_it_served() {
     resumed.hello().await;
     let replay = resumed
         .request(ClientRequest::Subscribe {
+            since_boot_id: None,
             topics: vec![Topic::All],
             since_seq: Some(last_seq),
             accepts_snapshot: false,
@@ -1725,6 +1729,7 @@ async fn an_idle_resume_costs_one_small_answer() {
     client.wait_for_tab(ThreadTab::Done).await;
     let ResponseBody::Subscribed { replay_through, .. } = client
         .request(ClientRequest::Subscribe {
+            since_boot_id: None,
             topics: vec![Topic::All],
             since_seq: None,
             accepts_snapshot: true,
@@ -1741,6 +1746,7 @@ async fn an_idle_resume_costs_one_small_answer() {
     resumed.hello().await;
     let id = resumed
         .send(ClientRequest::Subscribe {
+            since_boot_id: None,
             topics: vec![Topic::All],
             since_seq: Some(replay_through),
             accepts_snapshot: true,
@@ -2325,6 +2331,7 @@ async fn subscribe_without_threads_suppresses_thread_events() {
     client.hello().await;
     client
         .request(ClientRequest::Subscribe {
+            since_boot_id: None,
             topics: vec![Topic::Usage],
             since_seq: None,
             accepts_snapshot: false,
@@ -6169,6 +6176,7 @@ async fn a_fixture_coding_agent_writes_the_generated_thread_title() {
     client.hello().await;
     client
         .request(ClientRequest::Subscribe {
+            since_boot_id: None,
             topics: vec![Topic::All],
             since_seq: None,
             accepts_snapshot: false,

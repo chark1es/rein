@@ -2049,6 +2049,16 @@ pub trait Journal: Send + Sync {
             .collect())
     }
 
+    /// Close the previous run at the head actually present at startup.
+    async fn begin_boot(&self, _id: &str) -> Result<(), JournalError> {
+        Ok(())
+    }
+
+    /// The last cursor a previous run can still vouch for in this file.
+    async fn boot_end(&self, _id: &str) -> Result<Option<u64>, JournalError> {
+        Ok(None)
+    }
+
     /// A random id fixed when this journal was created (ADR-094).
     ///
     /// Sequence numbers only mean something within one journal; a client
@@ -3127,6 +3137,15 @@ impl SqliteJournal {
             "INSERT OR IGNORE INTO daemon_journal_meta (key, value) VALUES ('journal_id', ?)",
         )
         .bind(format!("jrn_{}", uuid::Uuid::now_v7().simple()))
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS daemon_boots (
+                boot_id TEXT PRIMARY KEY,
+                through_seq INTEGER
+            )",
+        )
         .execute(&self.pool)
         .await?;
 
@@ -5531,6 +5550,30 @@ impl Journal for SqliteJournal {
             });
         }
         Ok(events)
+    }
+
+    async fn begin_boot(&self, id: &str) -> Result<(), JournalError> {
+        // A backup contains one open run. Its last provable event is the
+        // head in that copy, even if the original kept appending afterwards.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE daemon_boots SET through_seq = (SELECT COALESCE(MAX(seq),0) FROM daemon_wire_events) WHERE through_seq IS NULL")
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO daemon_boots (boot_id) VALUES (?)")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn boot_end(&self, id: &str) -> Result<Option<u64>, JournalError> {
+        let end: Option<i64> = sqlx::query_scalar(
+            "SELECT through_seq FROM daemon_boots WHERE boot_id = ? AND through_seq IS NOT NULL",
+        )
+        .bind(id)
+        .fetch_optional(&self.reader)
+        .await?;
+        Ok(end.map(|seq| seq as u64))
     }
 
     async fn journal_id(&self) -> Result<Option<String>, JournalError> {
@@ -9496,6 +9539,38 @@ mod tests {
         // Back to the old metadata: the row must be rewritten.
         journal.append(&old, &[], &[]).await.unwrap();
         assert_eq!(journal.list_threads().await.unwrap()[0].title, old.title);
+    }
+
+    #[tokio::test]
+    async fn a_restored_boot_only_vouches_for_the_events_in_the_copy() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        journal.begin_boot("before").await.unwrap();
+        journal
+            .append(
+                &meta("thread"),
+                &[],
+                &vec![summary_for("thread", "original"); 100],
+            )
+            .await
+            .unwrap();
+        // This is the backup's head. The original went on to issue 120.
+        journal.begin_boot("restored").await.unwrap();
+        for count in [20, 5] {
+            journal
+                .append(
+                    &meta("thread"),
+                    &[],
+                    &vec![summary_for("thread", "different"); count],
+                )
+                .await
+                .unwrap();
+            assert!(journal.head().await.unwrap() >= 120);
+            assert_eq!(journal.boot_end("before").await.unwrap(), Some(100));
+        }
+        journal.begin_boot("normal").await.unwrap();
+        assert_eq!(journal.boot_end("restored").await.unwrap(), Some(125));
+        assert_eq!(journal.boot_end("before").await.unwrap(), Some(100));
+        assert_eq!(journal.boot_end("unknown").await.unwrap(), None);
     }
 
     #[tokio::test]

@@ -354,6 +354,10 @@ journal_id?: string,
  */
 client_message_ids?: boolean, 
 /**
+ * Whether Subscribe checks since_boot_id against the journal at each restart.
+ */
+resume_boot_ids?: boolean, 
+/**
  * Whether StartSideChat joins retries by start_id.
  */
 side_chat_start_ids?: boolean, 

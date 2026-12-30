@@ -512,6 +512,10 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         client_message_ids: bool,
+        /// Whether Subscribe checks since_boot_id against the journal at each restart.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        resume_boot_ids: bool,
         /// Whether StartSideChat joins retries by start_id.
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]

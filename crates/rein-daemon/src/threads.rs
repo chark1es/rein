@@ -8095,9 +8095,14 @@ impl ThreadManager {
             .unwrap_or_else(|| Arc::new(SystemClock));
 
         let write_gate = Arc::new(record_lock::WriteGate::default());
+        let boot_id = format!("boot_{}", uuid::Uuid::now_v7().simple());
+        journal
+            .begin_boot(&boot_id)
+            .await
+            .map_err(|error| ManagerError::Internal(error.to_string()))?;
         let inner = Arc::new(Inner {
             self_weak: std::sync::OnceLock::new(),
-            boot_id: format!("boot_{}", uuid::Uuid::now_v7().simple()),
+            boot_id,
             journal,
             harnesses,
             attachments,

@@ -3186,6 +3186,7 @@ impl Connection {
                                 ),
                             ),
                             client_message_ids: true,
+                            resume_boot_ids: true,
                             side_chat_start_ids: true,
                             issue_create_expectations: true,
                             queue_message_revisions: true,
@@ -3707,6 +3708,7 @@ impl Connection {
                 .map(|_| ResponseBody::Ack)
                 .map_err(crate::threads::ManagerError::into_proto),
                 ClientRequest::Subscribe {
+                    since_boot_id,
                     topics,
                     since_seq,
                     accepts_snapshot,
@@ -3721,7 +3723,8 @@ impl Connection {
                     if let Some(thread_ids) = thread_ids {
                         self.thread_watch.set(thread_ids);
                     }
-                    self.subscribe(since_seq, accepts_snapshot).await
+                    self.subscribe(since_seq, accepts_snapshot, since_boot_id.as_deref())
+                        .await
                 }
                 ClientRequest::WatchThreads { thread_ids } => {
                     self.thread_watch.set(thread_ids);
@@ -4424,9 +4427,15 @@ impl Connection {
         &self,
         since_seq: Option<u64>,
         accepts_snapshot: bool,
+        since_boot_id: Option<&str>,
     ) -> Result<ResponseBody, ProtoError> {
-        self.subscribe_within(since_seq, accepts_snapshot, ReplayLimits::DEFAULT)
-            .await
+        self.subscribe_within(
+            since_seq,
+            accepts_snapshot,
+            ReplayLimits::DEFAULT,
+            since_boot_id,
+        )
+        .await
     }
 
     /// [`Connection::subscribe`] with explicit replay caps.
@@ -4435,8 +4444,29 @@ impl Connection {
         since_seq: Option<u64>,
         accepts_snapshot: bool,
         limits: ReplayLimits,
+        since_boot_id: Option<&str>,
     ) -> Result<ResponseBody, ProtoError> {
         let manager = &self.state.manager;
+        // Previous boots' boundaries are immutable. Read before taking the
+        // append lane, and never let a regrown head validate a replaced gap.
+        let replaced = match (since_seq, since_boot_id) {
+            (Some(seq), Some(boot)) if boot != manager.boot_id() => manager
+                .subscription_journal()
+                .boot_end(boot)
+                .await
+                .map_err(|error| {
+                    crate::threads::ManagerError::Internal(error.to_string()).into_proto()
+                })?
+                .is_none_or(|end| seq > end),
+            _ => false,
+        };
+        if replaced && !accepts_snapshot {
+            return Err(ProtoError::new(
+                ProtoErrorCode::Conflict,
+                "The saved history no longer matches this computer",
+                "Reload the thread list and open threads",
+            ));
+        }
         // Queue behind a replay on this connection before reserving a
         // reader. Never wait for either while excluding appends.
         let gate = if since_seq.is_some() {
@@ -4492,7 +4522,7 @@ impl Connection {
             });
 
         let mut snapshot_required = false;
-        if since > head {
+        if replaced || since > head {
             // A cursor past the head belongs to another journal (or one that
             // was wiped): there is nothing to replay, and the client must not
             // keep a cursor this journal never issued.
@@ -7361,6 +7391,7 @@ mod tests {
             socket.send(
                 2,
                 ClientRequest::Subscribe {
+                    since_boot_id: None,
                     topics: vec![Topic::All],
                     since_seq: None,
                     accepts_snapshot: false,
@@ -7391,6 +7422,7 @@ mod tests {
         socket.send(
             2,
             ClientRequest::Subscribe {
+                since_boot_id: None,
                 topics: vec![Topic::All],
                 since_seq: None,
                 accepts_snapshot: false,
@@ -7419,6 +7451,7 @@ mod tests {
         socket.send(
             2,
             ClientRequest::Subscribe {
+                since_boot_id: None,
                 topics: vec![Topic::All],
                 since_seq: None,
                 accepts_snapshot: false,
@@ -8118,7 +8151,7 @@ mod tests {
     ) -> (ResponseBody, Vec<u64>) {
         let mut replay = tokio::spawn(async move {
             connection
-                .subscribe_within(since, accepts_snapshot, limits)
+                .subscribe_within(since, accepts_snapshot, limits, None)
                 .await
         });
         let mut seqs = Vec::new();
@@ -8198,7 +8231,11 @@ mod tests {
         };
         let mut replay = tokio::spawn({
             let connection = Arc::clone(&connection);
-            async move { connection.subscribe_within(Some(0), true, limits).await }
+            async move {
+                connection
+                    .subscribe_within(Some(0), true, limits, None)
+                    .await
+            }
         });
         within("the replay fixing its head", pause.head_fixed.notified()).await;
         pause.resume.notify_one();
@@ -9814,6 +9851,7 @@ mod tests {
             serde_json::to_string(&ClientFrame {
                 id,
                 body: ClientRequest::Subscribe {
+                    since_boot_id: None,
                     topics: vec![Topic::All],
                     since_seq: None,
                     accepts_snapshot: true,
@@ -9962,6 +10000,16 @@ mod tests {
         let (_data, state, _thread_id) = replay_fixture().await;
         let head = state.manager.journal_head().await.expect("head");
 
+        // Equal sequence numbers do not prove continuity after a restore.
+        for (boot, reload) in [
+            (Some("missing"), true),
+            (Some(state.manager.boot_id()), false),
+            (None, false),
+        ] {
+            let (connection, _rx) = replay_connection(&state, 8);
+            let answer = connection.subscribe(Some(head), true, boot).await.unwrap();
+            assert_eq!(boundary(&answer).1, reload);
+        }
         // A cursor from another (or a wiped) journal.
         let (connection, mut rx) = replay_connection(&state, 8);
         let (answer, seqs) =
@@ -10047,8 +10095,8 @@ mod tests {
         }
         let (live, _live_rx) = replay_connection(&state, 256);
         let (replay, _replay_rx) = replay_connection(&state, 256);
-        let mut live = std::pin::pin!(live.subscribe(None, true));
-        let mut replay = std::pin::pin!(replay.subscribe(Some(0), true));
+        let mut live = std::pin::pin!(live.subscribe(None, true, None));
+        let mut replay = std::pin::pin!(replay.subscribe(Some(0), true, None));
         assert!(futures::poll!(&mut live).is_pending());
         assert!(futures::poll!(&mut replay).is_pending());
         let seq = within(
@@ -10089,7 +10137,7 @@ mod tests {
             let connection = Arc::clone(&connection);
             async move {
                 connection
-                    .subscribe_within(Some(0), true, limits)
+                    .subscribe_within(Some(0), true, limits, None)
                     .await
                     .expect("subscribe")
             }
@@ -10200,7 +10248,7 @@ mod tests {
         };
         let subscribe = tokio::spawn({
             let connection = Arc::clone(&connection);
-            async move { connection.subscribe_within(None, true, limits).await }
+            async move { connection.subscribe_within(None, true, limits, None).await }
         });
         // The head is read; the connection is not live yet.
         within(

@@ -763,6 +763,10 @@ pub enum ClientRequest {
     ReclaimJournalSpace,
     /// Subscribe to event topics after `Hello`.
     Subscribe {
+        /// The daemon_boot_id that issued since_seq. A replaced history requires a fresh snapshot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        since_boot_id: Option<String>,
         /// Topics to subscribe to.
         topics: Vec<Topic>,
         /// Replay daemon-global events after this sequence before going live.
@@ -4136,6 +4140,7 @@ mod tests {
             other => panic!("unexpected request: {other:?}"),
         }
         let newer = ClientRequest::Subscribe {
+            since_boot_id: None,
             topics: vec![crate::Topic::All],
             since_seq: Some(4),
             accepts_snapshot: true,
@@ -4146,6 +4151,7 @@ mod tests {
         // A client that names no set writes exactly what an older one wrote.
         assert!(value.get("thread_ids").is_none());
         let following = ClientRequest::Subscribe {
+            since_boot_id: None,
             topics: vec![crate::Topic::All],
             since_seq: Some(4),
             accepts_snapshot: true,

@@ -424,6 +424,7 @@ async fn run_bootstrap(client: &mut Client, boot_changed: bool) {
         .send(encode_frame(
             2,
             ClientRequest::Subscribe {
+                since_boot_id: None,
                 topics: vec![Topic::All],
                 since_seq: None,
                 accepts_snapshot: true,
@@ -650,6 +651,7 @@ async fn t1_browser_query_hs_connect_timing() {
                                     encode_frame(
                                         2,
                                         ClientRequest::Subscribe {
+                                            since_boot_id: None,
                                             topics: vec![Topic::All],
                                             since_seq: None,
                                             accepts_snapshot: true,
@@ -687,6 +689,7 @@ async fn t1_browser_query_hs_connect_timing() {
                                                     encode_frame(
                                                         2,
                                                         ClientRequest::Subscribe {
+                                                            since_boot_id: None,
                                                             topics: vec![Topic::All],
                                                             since_seq: None,
                                                             accepts_snapshot: true,
@@ -1622,6 +1625,7 @@ async fn ws_hello_subscribe_list(port: u16, token: &str) {
         ClientFrame {
             id: 2,
             body: ClientRequest::Subscribe {
+                since_boot_id: None,
                 topics: vec![Topic::All],
                 since_seq: None,
                 accepts_snapshot: true,

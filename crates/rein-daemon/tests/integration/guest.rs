@@ -259,6 +259,7 @@ impl Client {
         assert!(matches!(response, ResponseBody::Hello { .. }));
         client
             .request(ClientRequest::Subscribe {
+                since_boot_id: None,
                 topics: vec![Topic::All],
                 since_seq: None,
                 accepts_snapshot: false,

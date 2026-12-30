@@ -1673,6 +1673,7 @@ async fn owner_ui(daemon: &TestDaemon) -> Client {
     owner.hello().await;
     owner
         .request(ClientRequest::Subscribe {
+            since_boot_id: None,
             topics: vec![Topic::Mcp],
             since_seq: None,
             accepts_snapshot: false,
