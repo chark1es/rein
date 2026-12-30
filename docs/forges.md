@@ -720,6 +720,14 @@ requests with open and unlink, and names each issue by its scope
 
 ## Checks, logs, re-run and commits
 
+On open GitHub PRs, rein checks whether GitHub has a status rollup on
+the proposed merge. It compares the merge's parents with the base and head
+first. When there is a rollup, both check runs and commit statuses come from
+that merge. Without one they come from the head. Closed PRs use the head.
+A partial answer or a changed pairing interrupts the read. The app still
+identifies the PR by its actual head. Before each re-run rein verifies that the
+head, base and commit running CI still match the ones used to find the suite.
+
 Each `ForgeCheck` carries `details_url` (the page that shows the log; the UI's
 "View log" is a link, never a fetch) and `required`:
 
@@ -727,10 +735,7 @@ Each `ForgeCheck` carries `details_url` (the page that shows the log; the UI's
   (`.../protection/required_status_checks`) or a ruleset
   (`/rules/branches/{branch}`) names it. If neither can be read with the token
   the field is `null`. Rulesets are read in full (100 rules a page, following
-  `Link: next` for up to ten pages; more is an error). These pages, like the
-  workflow runs below, are always fetched fresh, never revalidated: GitHub's
-  `304` carries no `Link` header, so a cached first page would read as the
-  last one. Only a 403 or 404 on
+  `Link: next` for up to ten pages; more is an error). On a `304`, rein follows the cached page’s own link to the next page. Only a 403 or 404 on
   the first page of a source means "no access"; any other failure reading
   either source fails the check list, so a required check cannot disappear
   during an outage.
@@ -797,8 +802,8 @@ failure fails the check list: a one-poll outage that brought a dropped
 cancellation back would otherwise look like a new failure to a watch each time
 it happened. Required checks and runs of other events are never dropped.
 
-A re-run with an expected head picks its check suites or pipeline from that
-commit and is refused when the PR has moved on, also when the push lands while
+A re-run with an expected head picks the check suites or pipeline for that
+head and is refused when the PR has moved on, also when the push lands while
 the runs are being read. On GitLab the pipeline must have run on that commit or,
 for merged results, on a merge of it.
 
@@ -1541,6 +1546,31 @@ The pull request's title, check names and comments stand in “ ” quotes that 
 cannot close, and the message ends by saying that people on the pull request
 wrote them, not the user.
 
+When several PRs change together, the agent gets one message per thread
+and grant, including its permission ceiling. The first result waits up to
+200 ms for the others. A queued update still belongs to that watch and
+commit. Stopping or replacing a watch, changing the linked account or
+observing a push retires the affected update. A queued final notice can
+still run after the watch ends on its own. Editing a queued message makes
+it yours and keeps it out of this automatic cleanup.
+
+A merge or close needs only the PR detail. If comments temporarily fail
+on an open PR, rein continues checking CI and keeps the last known remarks.
+The next complete page is compared with them. With no earlier page it
+becomes the first baseline.
+
+When GitHub names no required checks, queued workflows can delay the pass
+even before a job appears. A run already represented by a running job
+counts once. Replaced runs and approvals do not count as builds. If rein
+cannot read Actions, it cannot confirm that all advisory checks passed.
+Branch rules that name required checks still decide the pass on their own.
+
+The thread badge takes the state of the first successful watch read.
+If a watch starts during an outage or a rate limit, a checks read from
+the last two minutes can establish that CI was pending on that account
+and PR. The first successful poll can then report a failure or the end of
+the PR on that same head. Without that evidence old failures stay quiet.
+
 The answer to `watch_pull_request` says how the checks stand at the start,
 because that is the baseline and will not be reported: "already passed", which
 ones failed, how many run, what awaits approval, whether the branch is behind, or that the PR is already merged and is not watched.
@@ -1548,8 +1578,8 @@ ones failed, how many run, what awaits approval, whether the branch is behind, o
 Each event is reported once per watch. Watching again repeats nothing and drops
 nothing: what the tool's answer says (checks, conflicts, merged or closed) counts
 as told, while a review or comment the agent has not heard still arrives when its
-turn ends. Watching again from the linked-items panel tells the agent nothing, so
-all its news stays. Only unwatching first starts from zero. Every watcher keeps its own snapshot and
+turn ends. Watching again from the linked-items panel keeps held news.
+A message already in the queue belongs to the earlier watch. Only unwatching first starts from zero. Every watcher keeps its own snapshot and
 seen-failure state: a second thread watching the same PR, or a thread watching
 again, never replaces another watcher's baseline, so it can neither hide a
 change that watcher has not heard nor repeat one it has. A new watch starts
@@ -1578,8 +1608,9 @@ end it with a message that says why. An outage never ends a watch: while the
 forge cannot be reached or answers with a server error, reads are spaced out to
 about ten minutes, and the first good one reports what changed. A tenth comment-only wake that cannot be delivered is retried like a
 terminal one rather than dropped. A rate limit only pauses the watch until the
-forge's `retry-after` (or two minutes when it does not say); it is not a failed
-read.
+forge's `retry-after` or the reset of an exhausted quota. When GitHub
+throttles with quota left, its primary reset does not apply. Without a retry
+time rein waits two minutes, doubling up to ten minutes on repeated limits.
 
 The PR, its checks and the extra signals are separate requests that each name
 the head commit they saw. When a push lands between them, the watch reads all of

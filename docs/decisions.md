@@ -23478,3 +23478,43 @@ it or takes it over like any other.
   threads start in, and the last project drafted in, follow the same rule.
 - **Which folders are closed in the sidebar, and their own order, still go by host name and path.** That is how the
   list looks, not words, and a name shared by two computers only folds a folder on both.
+
+## ADR-312: Pull request watches follow the checked commit through delivery
+
+**Status** Accepted. Extends ADR-056, ADR-262, ADR-301 and ADR-302.
+
+### Context
+
+GitHub can test the proposed merge while reporting different checks for the
+head. A workflow can also wait for a runner before there is a job to list.
+Meanwhile a thread can stop watching, change accounts or receive a push
+while a message waits behind the person's work.
+
+### Decision
+
+Use GitHub's checked test merge when its parents match the PR and it has a
+rollup. Keep the head as the PR identity. Recheck the pairing before each
+suite request. A watch also uses its existing Actions read to count unfinished
+runs without jobs. Only the advisory pass needs that evidence. A missing
+activity page preserves the watcher's comment history. Terminal detail
+suffices on its own. A recent pending observation can bridge an unread start
+only for the same account, PR and head.
+
+Combine ready messages for one thread under the same grant family, client and
+ceiling. Wait at most 200 ms for other reads. Keep the individual watch
+generations through acknowledgement and rollback. Store each part of a queued
+message with its PR, watch start time, head and finality. Check these under
+the thread lock before delivery. A queued final message leaves a receipt in
+the watch journal until the queue releases it. Receipts never poll.
+A person's edit removes the automatic guards.
+
+With Keep Awake enabled, a fresh observation of queued or running CI on a
+watched PR counts as work for two polling intervals. Completion and unwatch
+release it sooner. This extends ADR-262 and leaves its one-minute grace intact.
+
+### Consequences
+
+A token without Actions access can miss an advisory pass. An unread test
+merge prevents a confident check result. A laptop may run longer on battery
+during CI. No client protocol changes are required. Older queue rows lack
+watch identity and retain their previous delivery behaviour.
