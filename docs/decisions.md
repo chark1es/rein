@@ -23101,15 +23101,22 @@ its own transaction.**
   database for unsaved work, written in one transaction, so one window has it. It outlives a crash and stays after
   the answer, as another window can still hold the reply. If a claim cannot be stored within five seconds, the
   reply is Not sent. A press that sends at once needs none if its stored copy could be marked as on its way. Newer
-  daemons answer a repeat with the first answer, so nothing changes for them.
+  daemons answer a repeat with the first answer and need no claim. An earlier one still counts there, since such a
+  daemon does not know what it took before its update.
+- **Right before a send, the reply's stored copy is looked at once more.** If another window discarded it or got
+  its answer, it is not sent and not stored again.
 - **The demo has storage of its own**, under a prefix for keys and a suffix for databases. A page decides at its
   start which session it is. Leaving removes the demo's storage. A real session that an older build's demo had
-  written over is put back first.
-- **What was dropped stays dropped.** Dropping what came from a computer leaves a mark. A write that waited reads
-  it in its own transaction and stores the person's words alone, until a hello names that computer again.
+  written over is put back first, and its copy goes only once all of it is there.
+- **What was dropped stays dropped.** Each accepted hello is stored before anything is kept for that computer, so
+  every window can mark it as dropped, also one that never reached it. A write reads that in its own transaction,
+  and stores the person's words alone if the computer is marked or not there at all. The next accepted hello clears
+  it, on a page that stayed open as well. What is noted of a computer that never comes back goes after a month.
 - **Every kind of unsent words is offered**, also with no computer connected. That includes the replies, drafts
   and answers for a direct pairing that another one replaced.
-- **An edit whose file proves to be a secret one is removed at that moment**, whichever window wrote it.
+- **An edit whose file proves to be a secret one is removed at that moment**, whichever window wrote it. The same
+  transaction stores that it must stay out, for the windows that do not know the file's old name. Only a print of
+  the entry's key is stored, which names no file.
 
 ### What is kept, whose it is, what hides it, what deletes it
 
@@ -23121,14 +23128,14 @@ means listed under **n unsent** there. "A month" is 30 days unchanged.
 | Saved threads and lists (`rein-thread-cache`) | pinned identity and journal | a refusal | sign-out, Remove, replacing the pairing, leaving the account, 7 days of refusal, a month unused, the size limit |
 | Chat images (`rein-image-cache`) | journal | as their threads | with their threads, the size limit |
 | Unsaved edits, review comments (`rein-kept-work`) | pinned identity and journal | a refusal, leaving; the words are offered | save, close or send; sign-out, Remove, replacing the pairing, a month. What came from the computer goes with its threads |
-| Marks and claims in that database | pinned identity; the reply's id | never shown | sign-out; a mark with the next hello, a claim after a month |
+| Computers reached, files kept out and claims in that database | pinned identity; a print of the file's key; the reply's id | never shown | sign-out, a month; a computer with Remove |
 | Waiting and unsent replies (`heldReplies`) | computer, pinned identity, journal | out of reach; offered | the daemon's answer, Discard, a month (not during a refusal) |
 | Drafts, their files and chips (`draft.v2`, `attachments`, `composer-refs`) | host name, then thread or folder | out of reach; the text is offered | sending, clearing, a month (not during a refusal). Sign-out drops the files' bytes |
 | Stashed prompts (`prompt-stash`) | host name, then thread or folder | out of reach; offered | bringing one back, Discard |
 | Answers and queued edits (`approval-draft`, `queued-edit`) | host name and thread | out of reach; offered | the answer or save, Discard, a month (not during a refusal) |
 | Forms about a thread (`form-draft`) | host name and thread; a new name, the thread alone | out of reach; offered, but for a new name | sending, Discard, a month (not during a refusal) |
 | A start without an answer (`pendingStart`) | host name and folder | its draft closed | the answer; when read after a day |
-| Group changes that wait (`threadGroups.pending`) | computer and pinned identity | another pairing | the computer's answer, a month |
+| Group changes that wait (`threadGroups.pending`) | computer and pinned identity | another pairing; an older build's for a pairing, always | the computer's answer, a month |
 | Forge comments, started reviews (`forge-comment`, `forge-sent`, `pr-reviews`, `form-draft`) | forge account | another account | posting, Discard, removing the account, a month (reviews: the newest 50) |
 | Review guides (`pr-guides`) | computer and forge account | another computer or account | the newest 20 are kept |
 | Computers of the account (`remote.computers`, `.active`, `.tickets`, `machines.removed`) | account | signed out | sign-out, Remove |
@@ -23144,7 +23151,8 @@ means listed under **n unsent** there. "A month" is 30 days unchanged.
 
 The pass over the table found three more:
 
-- **Recent searches had no owner.** The next account was offered the last one's. Signing out clears them now.
+- **Recent searches had no owner.** The next account was offered the last one's. Signing out clears them now, and
+  they are stored with the sign-out they came after, so a window left open across one neither reads nor adds any.
 - **Waiting group changes named a pairing only as `local`.** They carry its pinned identity now.
 - **Drafts and their neighbours are kept by the host's name, and a name is no identity.** Two computers can share
   one. Drafts of an existing thread are safe, as its id is unique. The draft or stash of a new thread in a folder
