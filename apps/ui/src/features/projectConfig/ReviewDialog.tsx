@@ -204,12 +204,14 @@ export function ProjectConfigReviewDialog() {
     null,
     reviewing?.client ?? null,
   );
-  // Settings names the computer it approves through; a thread's review is the
-  // computer in front's, whose host table names it.
+  // Settings names the computer it approves through; a thread's review is that of the
+  // computer in front as it opened, whose host table named it then.
   const frontHostName = useApp((state) =>
     reviewing ? (state.hosts[reviewing.host]?.name ?? reviewing.host) : "",
   );
-  const hostName = reviewing?.computer ?? frontHostName;
+  const [named, setNamed] = useState({ reviewing, name: frontHostName });
+  if (named.reviewing !== reviewing) setNamed({ reviewing, name: frontHostName });
+  const hostName = reviewing?.computer ?? named.name;
   const [busy, setBusy] = useState(false);
   const open = reviewing !== null;
 
@@ -242,14 +244,14 @@ export function ProjectConfigReviewDialog() {
   const approve = async () => {
     if (!view || !reviewing) return;
     setBusy(true);
-    const approved = await approveProjectConfig(view, reviewing?.client);
+    const approved = await approveProjectConfig(view, reviewing.client);
     setBusy(false);
     if (!approved) return;
     closeReview();
     const fresh =
       getProjectConfigState().entries[configKey(view.host, view.path, reviewing.client)]?.view;
     if (runAfter && reviewing.threadId && fresh) {
-      void runProjectAction(reviewing.threadId, fresh, runAfter);
+      void runProjectAction(reviewing.threadId, fresh, runAfter, reviewing.client);
     }
   };
 
@@ -326,7 +328,7 @@ export function ProjectConfigReviewDialog() {
               variant="secondary"
               disabled={busy}
               {...press.button(about("revoke"), {
-                onClick: () => void revokeProjectConfig(view).then(closeReview),
+                onClick: () => void revokeProjectConfig(view, reviewing?.client).then(closeReview),
               })}
             >
               {t("projectActions.reviewDialog.revoke")}

@@ -140,6 +140,7 @@ vi.mock("../projects/store", () => ({
 
 import { emitProjectActionFrame, setFrameFront } from "@/lib/client/frames";
 import { openThread } from "@/lib/store/appStore";
+import { setKeptDataTarget } from "@/lib/store/refusals";
 import { hasQueuedTerminal, resetTerminalAttachesForTests } from "../terminal/attachQueue";
 import { resetNoticesForTests, showRunOutput } from "./notices";
 import { loadThreadRuns, runProjectAction } from "./ProjectActionsItems";
@@ -608,6 +609,80 @@ describe("project actions", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
     await waitFor(() => expect(orionSent).toContain("set_project_config_trust"));
     expect(requests.some((request) => request.type === "set_project_config_trust")).toBe(false);
+  });
+
+  describe("a review of another computer than the one in front", () => {
+    /** Its answers are its own: nothing of them goes to the client in front. */
+    function nova(trust: "trusted" | "untrusted") {
+      const sent: Array<{ type: string } & Record<string, unknown>> = [];
+      let theirs: ProjectConfigView = { ...file(), trust };
+      const other = {
+        projectConfig: true,
+        request: async (body: { type: string } & Record<string, unknown>) => {
+          sent.push(body);
+          if (body.type === "set_project_config_trust") {
+            theirs = { ...theirs, trust: body.hash === null ? "untrusted" : "trusted" };
+          }
+          if (body.type === "run_project_action") {
+            const run = { run_id: "run_nova", action: "Test", started_at: "2026-01-01T00:00:00Z" };
+            return { type: "project_action_run", run };
+          }
+          return { type: "project_config", view: theirs };
+        },
+      } as unknown as ReinClient;
+      return { other, sent, types: () => sent.map(({ type }) => type) };
+    }
+
+    it("withdraws the approval there", async () => {
+      const { other, sent, types } = nova("trusted");
+      render(<ProjectConfigReviewDialog />);
+      act(() => openReview({ host: "host_1", path: "/work", client: other, computer: "nova" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Withdraw approval" }));
+      await waitFor(() => expect(types()).toContain("set_project_config_trust"));
+      expect(sent.at(-1)).toMatchObject({ path: "/work", hash: null });
+      expect(requests).toEqual([]);
+    });
+
+    it("runs there what was approved there", async () => {
+      const { other, types } = nova("untrusted");
+      render(<ProjectConfigReviewDialog />);
+      const file = { host: "host_1", path: "/work", client: other, computer: "nova" };
+      act(() => openReview({ ...file, runAfter: "Test" }, "thread_1"));
+      fireEvent.click(await screen.findByRole("button", { name: "Approve and run Test" }));
+      await waitFor(() => expect(types()).toContain("run_project_action"));
+      expect(requests).toEqual([]);
+      // Its thread is not the one on screen here.
+      expect(hasQueuedTerminal("thread_1")).toBe(false);
+    });
+  });
+
+  it("asks whose a run is before what words it wait for, not after", async () => {
+    setFrameFront(null);
+    let pin = "paired:old";
+    setKeptDataTarget(() => pin);
+    try {
+      const run = {
+        run_id: "run_late",
+        host: "host_1",
+        thread_id: "thread_1",
+        action: "Setup",
+        command: "make",
+        trigger: "worktree_create",
+        cwd: "/work",
+        started_at: "2026-01-01T00:00:00Z",
+        exit: { status: 1, signal: null, at: "2026-01-01T00:01:00Z" },
+      } as ProjectActionRun;
+      await import("@/features/threads/ThreadExtrasDialogs");
+      act(() => emitProjectActionFrame(client, { run }));
+      // Another pairing takes its place while the notice loads.
+      pin = "paired:new";
+      await act(() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
+      expect(toasts).toEqual([]);
+      act(() => emitProjectActionFrame(client, { run: { ...run, run_id: "run_after" } }));
+      await waitFor(() => expect(toasts).toHaveLength(1));
+    } finally {
+      setKeptDataTarget((key) => key);
+    }
   });
 
   it("keeps a scope refusal's own words instead of asking to approve again", async () => {

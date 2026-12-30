@@ -10,6 +10,10 @@ import type {
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { onProjectActionFrame } from "@/lib/client/frames";
+import { ensureNamespaces } from "@/lib/i18n";
+import { clientMachineKey, getClient } from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
+import { pageOwner } from "@/lib/store/pageOwner";
 
 export type ConfigEntry = {
   view: ProjectConfigView | null;
@@ -29,11 +33,24 @@ export type Reviewing = {
   computer?: string;
 };
 
+/**
+ * The computer a run is on: how it is reached, and which one that was. Hosts, folders
+ * and threads can be named alike on two.
+ */
+export type Place = { machine: MachineKey; owner: string };
+
+/** Where `client` leads now, or null for a connection that is nobody's any more. */
+export function placeOf(client: ReinClient): Place | null {
+  const machine = clientMachineKey(client);
+  return machine === null ? null : { machine, owner: pageOwner(machine) };
+}
+
 type State = {
   entries: Record<string, ConfigEntry>;
   runs: Record<string, ProjectActionRun & { client: ReinClient }>;
   defaults: { value: ProjectConfigDefaults; client: ReinClient } | null;
-  reviewing: (Reviewing & { threadId: string | null }) | null;
+  /** Everything asked from the review goes to `client`, whichever computer is in front by then. */
+  reviewing: (Reviewing & { client: ReinClient; threadId: string | null }) | null;
 };
 
 let state: State = { entries: {}, runs: {}, defaults: null, reviewing: null };
@@ -63,7 +80,7 @@ export function getProjectConfigState(): State {
 
 /** Opens the review of `path`'s file; `runAfter` runs that action once approved. */
 export function openReview(review: Reviewing, threadId: string | null = null): void {
-  set({ reviewing: { ...review, threadId } });
+  set({ reviewing: { ...review, client: review.client ?? getClient(), threadId } });
 }
 
 export function closeReview(): void {
@@ -133,7 +150,10 @@ export function runFailed(run: ProjectActionRun): boolean {
  * chunk with the menu's rows, so startup holds only what records a run.
  */
 const loadNotices = () =>
-  import("@/features/threads/ThreadExtrasDialogs").then((module) => module.noticeProjectActionRun);
+  Promise.all([
+    import("@/features/threads/ThreadExtrasDialogs"),
+    ensureNamespaces(["thread"]),
+  ]).then(([module]) => module.noticeProjectActionRun);
 const loadRunPreview = () =>
   import("@/features/threads/ThreadExtrasDialogs").then((module) => module.openRunPreview);
 
@@ -154,8 +174,11 @@ onProjectActionFrame((event, source) => {
   }
   if (run.trigger === "manual" || !runFailed(run)) return;
   if (before && runFailed(before)) return;
+  // Whose it is, before the wait: another computer can have its key after it.
+  const on = placeOf(source as ReinClient);
+  if (on === null) return;
   void loadNotices()
-    .then((notice) => notice(run, source as ReinClient))
+    .then((notice) => notice(run, on))
     .catch(() => undefined);
 });
 

@@ -28,6 +28,7 @@ import type {
   ProjectConfigView,
   ThreadSummary,
 } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { getClient } from "@/lib/store/appStore";
 import { failureTitle, showRunOutput } from "./notices";
@@ -78,18 +79,20 @@ export async function loadThreadRuns(host: string, threadId: string): Promise<vo
 /**
  * Runs `action` from the file `view` shows, in a new terminal in the thread's
  * workspace, and shows that terminal. An unapproved file opens the review
- * first and runs the action once it is approved.
+ * first and runs the action once it is approved. All of it is on the computer that
+ * `client` leads to, whichever is in front by then.
  */
 export async function runProjectAction(
   threadId: string,
   view: ProjectConfigView,
   action: ProjectAction,
+  client: ReinClient = getClient(),
 ): Promise<void> {
+  const file = { host: view.host, path: view.path, client };
   if (view.trust !== "trusted" || !view.hash) {
-    openReview({ host: view.host, path: view.path, runAfter: action.name }, threadId);
+    openReview({ ...file, runAfter: action.name }, threadId);
     return;
   }
-  const client = getClient();
   try {
     const reply = await client.request({
       type: "run_project_action",
@@ -102,7 +105,8 @@ export async function runProjectAction(
       rows: 30,
     });
     putRun(reply.run, client);
-    showRunOutput(reply.run);
+    // Nobody is taken back to a computer they left meanwhile.
+    if (client === getClient()) showRunOutput(reply.run);
     openRunPreview(reply.run, client);
   } catch (error) {
     const proto = toProtoError(error);
@@ -110,11 +114,11 @@ export async function runProjectAction(
     // and show the review only when that is what happened. A refusal for
     // anything else (a pairing without terminal access) keeps its own words.
     if (proto.code === "conflict" || proto.code === "forbidden") {
-      await loadProjectConfig(view.host, view.path);
+      await loadProjectConfig(view.host, view.path, client);
       const fresh = getProjectConfigState().entries[configKey(view.host, view.path, client)];
       const now = fresh?.client === client ? fresh.view : null;
       if (now && (now.hash !== view.hash || now.trust !== view.trust)) {
-        openReview({ host: view.host, path: view.path, runAfter: action.name }, threadId);
+        openReview({ ...file, runAfter: action.name }, threadId);
         return;
       }
     }
