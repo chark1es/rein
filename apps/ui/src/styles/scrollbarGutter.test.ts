@@ -28,7 +28,7 @@ describe("scrollbar gutters", () => {
     },
   );
 
-  it.each([".q-side-list", ".q-git-paths"])("%s keeps the bar's room", (selector) => {
+  it.each([".q-side-list", ".q-git-changes"])("%s keeps the bar's room", (selector) => {
     expect(rule(selector)).toMatch(/scrollbar-gutter:\s*stable;/);
   });
 

@@ -6,7 +6,12 @@
   gap: 8px;
   max-width: 880px;
   margin: 0 auto 6px;
-  padding: 0 10px;
+  /* On the header's edges at every width, whatever room a scrollbar takes. */
+  padding-inline: clamp(
+    max(0px, calc(10px - var(--bar-room))),
+    calc(10px + (100% - 880px) / 2),
+    10px
+  );
 }
 .q-pr-tools > .q-input {
   flex: 1 1 180px;

@@ -318,7 +318,7 @@ export function DraftProjectPicker({
         side="bottom"
         align="center"
         sideOffset={4}
-        className="flex w-72 flex-col overflow-hidden p-0"
+        className="flex w-72 flex-col overflow-hidden p-0 [scrollbar-gutter:auto]"
         data-draft-project-picker=""
       >
         <PopoverTitle className="sr-only">{t("newThread.chooser.title")}</PopoverTitle>

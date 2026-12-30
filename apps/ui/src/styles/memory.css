@@ -627,6 +627,7 @@
 .q-mem-pop {
   width: 360px;
   padding: 12px 12px 10px;
+  padding-inline-end: max(0px, calc(12px - var(--bar-room)));
 }
 .q-mem-pop-note {
   margin: 4px 0 0;
@@ -835,6 +836,7 @@
   margin: 0;
   padding: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   list-style: none;
 }
 .q-mem-move label {

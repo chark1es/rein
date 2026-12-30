@@ -155,6 +155,7 @@
   list-style: none;
   max-height: 248px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   overscroll-behavior: contain;
   border-top: 1px solid var(--line);
   border-bottom: 1px solid var(--line);

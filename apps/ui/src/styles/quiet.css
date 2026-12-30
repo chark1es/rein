@@ -564,6 +564,7 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   flex-direction: column;
   max-height: 280px;
   overflow: auto;
+  scrollbar-gutter: stable;
   border-top: 1px solid var(--line);
   padding-top: 4px;
   margin: 0;
@@ -1172,10 +1173,18 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   background: var(--fill);
   color: var(--fg);
 }
+/* The bar's room is kept, bar or no bar, so nothing in it slides or wraps anew
+   when its content passes the fold. */
 .q-scroll {
   overflow: auto;
+  scrollbar-gutter: stable;
   min-height: 0;
   flex: 1;
+}
+/* A centred column (the pull request list): the room on both sides, so it stays
+   under its header. */
+.q-scroll-mid {
+  scrollbar-gutter: stable both-edges;
 }
 .q-main {
   flex: 1;
@@ -1190,6 +1199,16 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-pr-rows {
   max-width: 880px;
   margin: 0 auto;
+}
+/* Where the column fills the pane, its padding gives the bar's room back. */
+@media (min-width: 640px) {
+  .q-scroll-mid > .q-pr-rows {
+    padding-inline: clamp(
+      max(0px, calc(6px - var(--bar-room))),
+      calc(6px + (100% - 880px) / 2),
+      6px
+    );
+  }
 }
 
 /* Thread rows */
@@ -2328,6 +2347,7 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   width: 248px;
   flex: none;
   overflow: auto;
+  scrollbar-gutter: stable;
   border-right: 1px solid var(--line);
   background: var(--bg);
 }
@@ -2886,6 +2906,7 @@ textarea.q-ask-q-in {
 .q-comp-menu-list {
   max-height: 264px;
   overflow: auto;
+  scrollbar-gutter: stable;
   overscroll-behavior: contain;
 }
 /* Over an on-screen keyboard: short enough to fit. */
@@ -3584,6 +3605,7 @@ textarea.q-ask-q-in {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   scrollbar-width: thin;
   scrollbar-color: var(--scroll-thumb) transparent;
 }
@@ -4672,9 +4694,9 @@ textarea.q-ask-q-in {
   font-size: 13px;
   position: relative;
 }
+/* One weight throughout: a bolder name is wider, and moves the tabs after it. */
 .q-etab[aria-selected="true"] {
   color: var(--fg);
-  font-weight: 500;
 }
 /* The dot sits centred in the close control's slot (2px gap + half of the
    18px ×, plus half of the 6px dot), so the tab keeps its width when the ×
@@ -6128,6 +6150,7 @@ textarea.q-ask-q-in {
 .q-ph-body {
   flex: 1;
   overflow: auto;
+  scrollbar-gutter: stable;
   min-height: 0;
   /* Contain absolutely placed descendants; see .q-page. */
   position: relative;
@@ -7353,6 +7376,7 @@ html.q-scanning #root {
   min-height: 0;
   overflow: auto;
   padding: 16px 20px 24px;
+  padding-inline-end: max(0px, calc(20px - var(--bar-room)));
 }
 .q-pv-body {
   flex: 1;
@@ -9852,6 +9876,7 @@ button.q-upd-notes {
   flex-direction: column;
   gap: 10px;
   padding: 14px 16px;
+  padding-inline-end: max(0px, calc(16px - var(--bar-room)));
 }
 .q-side-ask-note {
   margin: 0;
@@ -9864,6 +9889,7 @@ button.q-upd-notes {
 }
 .q-side-chat {
   padding: 12px 16px;
+  padding-inline-end: max(0px, calc(16px - var(--bar-room)));
 }
 .q-side-turn {
   display: flex;
@@ -10306,6 +10332,7 @@ button.q-upd-notes {
   flex-direction: column;
   max-height: 240px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 .q-tg-pick-row {
   display: flex;

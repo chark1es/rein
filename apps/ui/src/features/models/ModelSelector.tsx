@@ -389,7 +389,7 @@ export function ModelSelector({
         align={align}
         ref={sheetSurfaceRef}
         className={cn(
-          "flex w-[38rem] flex-col overflow-hidden p-0 whitespace-normal",
+          "flex w-[38rem] flex-col overflow-hidden p-0 [scrollbar-gutter:auto] whitespace-normal",
           sheetSurface,
           // Override the SDK’s inline containment so a header swipe can scroll its snap viewport.
           "data-[driver=scroll-snap]:overscroll-auto! data-[presentation=sheet]:px-0 data-[presentation=sheet]:pt-0",

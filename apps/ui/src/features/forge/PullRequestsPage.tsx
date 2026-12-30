@@ -565,25 +565,78 @@ function CheckIcon({ status }: { status: string }) {
   return <CircleDashedIcon className="q-icon s14 q-faint" strokeWidth={1.5} aria-hidden />;
 }
 
-/** The list before anything is known of it, in the frame it will have. */
-function PrSkeleton() {
+/** Which pull requests the list shows. */
+function ListFilter({
+  lists,
+  value,
+  onChange,
+}: {
+  lists: readonly PrList[];
+  value: PrList;
+  onChange?: (list: PrList) => void;
+}) {
+  const { t } = useTranslation("pullRequests");
+  return (
+    <SegmentedControl
+      className="max-[760px]:order-last max-[760px]:basis-full max-[760px]:overflow-x-auto max-[760px]:[scrollbar-width:none] max-[760px]:[&>[data-slot=segmented-control-item]]:flex-1"
+      aria-label={t("filters.label")}
+      value={value}
+      onValueChange={(next) => {
+        if (next) onChange?.(next as PrList);
+      }}
+    >
+      {lists.map((key) => (
+        <SegmentedControlItem key={key} value={key}>
+          {t(`filters.${key}`)}
+        </SegmentedControlItem>
+      ))}
+    </SegmentedControl>
+  );
+}
+
+const outOfReach = () => undefined;
+
+/**
+ * The list before anything is known of it. What does not depend on an answer is
+ * the real thing, out of reach: the filters take a line of their own up to
+ * 760 px, and the rows below stay where they first stood.
+ */
+function PrSkeleton({ list, refine }: { list: PrList; refine: PrRefine }) {
   const { t } = useTranslation("pullRequests");
   const isPhone = useIsPhone();
+  // "This branch" is offered once a thread with a branch is known.
+  const shown = FILTERS.includes(list) ? list : "open";
   return (
     <main className="q-main" aria-label={t("title")}>
       {isPhone ? <PhoneLargeTitle title={t("title")} /> : null}
       <header className="q-page-head q-pr-list-head">
         {isPhone ? null : <h1>{t("title")}</h1>}
         <Skeleton width={96} height={9} className="q-skel-wait" />
+        <span className="grow" />
+        <div className="contents" inert aria-hidden>
+          <ListFilter lists={FILTERS} value={shown} />
+          <button type="button" className="q-btn secondary" disabled>
+            <GitPullRequestIcon className="q-icon s14" aria-hidden /> {t("open.button")}
+          </button>
+          {isPhone ? null : (
+            <button type="button" className="q-ibtn" aria-label={t("refresh")}>
+              <RefreshCwIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+            </button>
+          )}
+        </div>
       </header>
-      <div className="q-scroll">
-        <LoadingState label={t("loading")}>
-          <div className="q-pr-tools">
-            <Skeleton shape="block" height={28} style={{ flex: 1 }} />
-          </div>
-          <div className="q-rows q-pr-rows">
-            <PrRowsSkeleton rows={5} />
-          </div>
+      <div className="q-scroll q-scroll-mid">
+        <div className="contents" inert aria-hidden>
+          <PrListTools
+            list={shown}
+            lists={FILTERS}
+            refine={refine}
+            onRefine={outOfReach}
+            onApply={outOfReach}
+          />
+        </div>
+        <LoadingState className="q-rows q-pr-rows" label={t("loading")}>
+          <PrRowsSkeleton rows={5} />
         </LoadingState>
       </div>
     </main>
@@ -975,12 +1028,12 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
       </main>
     );
   }
-  if (loadingAccounts && !access) return <PrSkeleton />;
-  if (!canRead && route.reading) return <PrSkeleton />;
+  if (loadingAccounts && !access) return <PrSkeleton list={filter} refine={refine} />;
+  if (!canRead && route.reading) return <PrSkeleton list={filter} refine={refine} />;
   if (!canRead) return <EmptyForge onSettings={openSettings} />;
 
   if (!repo) {
-    if (!settled) return <PrSkeleton />;
+    if (!settled) return <PrSkeleton list={filter} refine={refine} />;
     return (
       <main className="q-main" aria-label={t("title")}>
         <header className="q-page-head">
@@ -1036,20 +1089,7 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
           <RoutePicker route={route} repo={repo} />
           <AccountPicker route={route} repo={repo} />
           <span className="grow" />
-          <SegmentedControl
-            className="max-[760px]:order-last max-[760px]:basis-full max-[760px]:overflow-x-auto max-[760px]:[scrollbar-width:none] max-[760px]:[&>[data-slot=segmented-control-item]]:flex-1"
-            aria-label={t("filters.label")}
-            value={filter}
-            onValueChange={(value) => {
-              if (value) setFilter(value as PrList);
-            }}
-          >
-            {filters.map((key) => (
-              <SegmentedControlItem key={key} value={key}>
-                {t(`filters.${key}`)}
-              </SegmentedControlItem>
-            ))}
-          </SegmentedControl>
+          <ListFilter lists={filters} value={filter} onChange={setFilter} />
           <OpenPrButton
             key={repoKey(repo)}
             repo={repo}
@@ -1089,7 +1129,7 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
         </header>
         <div
           ref={scroller}
-          className="q-scroll"
+          className="q-scroll q-scroll-mid"
           onScroll={(event) => {
             if (event.currentTarget.clientHeight === 0) return;
             place.current = { list: list.key, top: event.currentTarget.scrollTop };
