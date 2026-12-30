@@ -1012,6 +1012,8 @@ const FIRST_RETRY_MS = 25;
  * handshake backs off instead of reconnecting every 250 ms.
  */
 const STABLE_CONNECTION_MS = 30_000;
+/** How many runs of a daemon before the present one are remembered (`goesOnFrom`). */
+const EARLIER_RUNS = 32;
 /** No frame for this long and the client asks the daemon something cheap. */
 const IDLE_PROBE_MS = 10_000;
 /** No frame at all for this long and the socket is treated as dead. */
@@ -2518,7 +2520,6 @@ export class ReinClient {
           actionId === undefined
             ? body
             : ({ type: "once", action_id: actionId, request: body } as ClientRequest);
-        if (written === null) writtenTo = this.history;
         return (await this.dispatch(wire as typeof body, {
           timeoutMs: Math.max(1, deadline - Date.now()),
           allowedMs: timeoutMs,
@@ -2537,6 +2538,7 @@ export class ReinClient {
           resendable() &&
           deadline - Date.now() > 0
         ) {
+          if (written === null) writtenTo = this.history;
           written ??= error;
           try {
             await this.untilHandshaken(Math.max(1, deadline - Date.now()));
@@ -2551,7 +2553,9 @@ export class ReinClient {
           // The copy may have landed before, so another one could run it twice. A daemon
           // that was started again forgot which actions it ran, and may stand on a
           // restored backup, without the ids of messages and starts.
-          if (!this.goesOnFrom(writtenTo) && !isRepeatableRead(body)) throw written;
+          const isKnown =
+            actionId === undefined ? this.goesOnFrom(writtenTo) : this.history === writtenTo;
+          if (!isKnown && !isRepeatableRead(body)) throw written;
           continue;
         }
         throw error;
@@ -2574,17 +2578,22 @@ export class ReinClient {
    * {@link goesOnFrom} says yes to it.
    */
   history = "";
+  /** The runs that the last confirmed one goes on from, by {@link nameOf}. */
+  private readonly goesOn = new Map<string, readonly string[]>();
 
   private nameOf(bootId: string | null): string {
     return `${bootId ?? ""}:${this.lostMark}`;
   }
 
   /**
-   * Only the same run can vouch for an unanswered send. A restored backup
-   * can contain every event through our cursor and still predate the send.
+   * Whether the run that answers has what was sent to `run`, so an id it took is known: it
+   * is that run, or it confirmed as it resumed that its journal holds everything up to
+   * the cursor which that one issued (ADR-325). Another one may stand on a restored
+   * backup. A backup from the cursor on, but before what was sent, is not told apart.
    */
   goesOnFrom(run: string | undefined): boolean {
-    return this.history !== "" && run === this.history;
+    if (run === undefined) return false;
+    return run === this.history || this.goesOn.get(this.history)?.includes(run) === true;
   }
 
   /** The number of the computer that said `hello`. */
@@ -3105,8 +3114,8 @@ export class ReinClient {
       this.longPushSupported = hello.long_push ?? false;
       this.idempotentActionsSupported = hello.idempotent_actions ?? false;
       this.daemonBootIdNow = hello.daemon_boot_id ?? null;
-      // A journal name survives a restart, including a restore from backup.
-      if (!hello.daemon_boot_id) this.lostMark = newActionId();
+      // An older one names neither its run nor its journal: it can be another each time.
+      if (!hello.daemon_boot_id && !hello.journal_id) this.lostMark = newActionId();
 
       this.everReady = true;
       // Sequence numbers only mean something inside one journal. A daemon
@@ -3272,6 +3281,8 @@ export class ReinClient {
         // already fired. Rebuild now if this resume is still unconfirmed.
         if (live() && this.subscribeSince !== null) {
           this.snapshotPending = true;
+          // Nor did one whose run says nothing confirm that it goes on from there.
+          if (this.daemonBootIdNow === null) this.lostMark = newActionId();
         }
       }
       // The subscribe also ends when its socket closes. Then there is no
@@ -3857,6 +3868,7 @@ export class ReinClient {
   private applySubscribeResult(result: Extract<ServerFrame, { kind: "response" }>["result"]): void {
     if ("Ok" in result) {
       const answer = result.Ok;
+      const issuedBy = this.cursorBootId;
       if (answer.type === "subscribed" || answer.type === "ack") {
         // From here on the cursors move with what this run of the daemon sends.
         this.cursorBootId = this.daemonBootIdNow;
@@ -3883,6 +3895,19 @@ export class ReinClient {
             this.lostMark = newActionId();
             if (this.handshaken) this.history = this.nameOf(this.daemonBootIdNow);
           }
+        } else if (
+          this.subscribeSince !== null &&
+          issuedBy !== null &&
+          issuedBy !== this.daemonBootIdNow &&
+          // Only such a daemon looks up which run issued the cursor.
+          this.lastHello.resume_boot_ids === true &&
+          // What waited for a later answer was given up already.
+          !this.handshaken
+        ) {
+          const before = this.nameOf(issuedBy);
+          const runs = [before, ...(this.goesOn.get(before) ?? [])].slice(0, EARLIER_RUNS);
+          this.goesOn.clear();
+          this.goesOn.set(this.nameOf(this.daemonBootIdNow), runs);
         }
         this.finishSubscribe(answer.replay_through ?? null, true);
         // It came after the handshake stopped waiting for it.

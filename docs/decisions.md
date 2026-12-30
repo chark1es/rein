@@ -23739,14 +23739,22 @@ deletes reads it again and decides.
   unknown outcome, any other was not sent. What another computer is, one rule says (`reached.ts`): another
   rein-connect machine or another journal, and without journals another host id. A restart, an update, a sign-in and
   another host name change nothing. Work of more than one request passes the computer it began with to each (`client.computer`).
-- **What may have arrived goes again automatically only to the same daemon run.**
-  A backup can contain every event through a cursor and still predate the send. Use the
-  cursor to resume reads (ADR-325). Use the run named by `ReinClient.history` when the
-  request was written to decide whether a keyed write can go again, including waiting
-  replies and starts kept across reloads. A daemon without a run ID gets a new identity
-  per connection. After a restart look for the thread or reply by ID. If it cannot be
-  confirmed, keep the words and report the uncertain outcome. A reply that never left
-  the device can still go automatically.
+- **What may have arrived goes again only to a daemon that still has it.** That is the run it went to, or one that is
+  confirmed to go on from it. Another run can stand on a restored backup, or on a copied disk, without the id.
+  `ReinClient.history` names the run. A request with an id, a waiting reply (also one of an earlier page) and a start
+  (also one saved with its draft) keep the name their first copy went to, and `goesOnFrom` decides about the next one.
+  A run is confirmed when it resumed from a cursor that the earlier one issued, in the same journal, and looked that
+  up (ADR-325). The runs which that one went on from count as well. So an ordinary restart or update sends again what
+  was on its way. It is settled before anything goes on after a hello. A journal that is behind, a gap that was
+  skipped, a resume that is not answered in time, no cursor (such as after a reload without a saved one) and an older
+  daemon that does not look the cursor up confirm nothing. Nor does a start that an older build saved without a run:
+  it is only looked for. Before the first hello nothing is decided. A reply then stays as May have been delivered, unless the
+  thread shows it by then, and a start looks for its thread in the list and else says that nobody knows. An action
+  that the daemon remembers in memory only (ADR-210) goes to the very run alone. A daemon that does not name its run
+  counts as another one when it is behind the cursor or does not answer the subscribe in time, and one that names no
+  journal either, with every connection.
+  Accepted: a backup taken when this device had read everything up to its cursor, and before the message came, goes on
+  from there as well. Restored while the answer is still outstanding, it is sent the message a second time.
 - **A connection says which computer it is.** Its threads, images and unsaved edits are saved under the journal its
   hello named and the owner of that computer (ADR-323). Two computers restored from one disk name the same journal.
   They share nothing, and removing one leaves the other's. What a released version saved, by the journal alone, goes
