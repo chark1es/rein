@@ -869,6 +869,23 @@ describe("two accounts on one host", () => {
     expect(accountsNamed()).toEqual(["acct_2"]);
   });
 
+  it("keeps the rows when the account in use is picked again", async () => {
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    const trigger = await picker("alice");
+    fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: "mouse" });
+    fireEvent.click(trigger);
+    const [current] = await screen.findAllByRole("option");
+    await act(async () => {
+      fireEvent.click(current as HTMLElement);
+    });
+    // It was a pick, which is kept as any other.
+    expect(parseAccountChoices(window.localStorage.getItem(ACCOUNTS_KEY))).toEqual({
+      [choiceKey]: "acct_1",
+    });
+    expect(screen.getByRole("button", { name: /Fix the widget/ })).toBeTruthy();
+  });
+
   it("asks for no pull requests before the accounts are known", async () => {
     let answer: () => void = () => {};
     const serve = mock.client.request.getMockImplementation() ?? mock.defaultRequest;

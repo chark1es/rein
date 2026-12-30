@@ -332,7 +332,8 @@ export async function leaveReplacedPairing(target: string): Promise<void> {
  * records stay, so nothing of them is shown or kept until one is accepted.
  */
 export async function forgetLongRefused(): Promise<void> {
-  if (expiredTargets().length === 0) return;
+  // What is stored is the next session's once another tab signed this device out.
+  if (signedOutElsewhere() || expiredTargets().length === 0) return;
   // Asked again as each runs: another tab may just have been accepted.
   const origins = dropWorkOrigins((target) => targetExpired(target));
   await savedThreads()

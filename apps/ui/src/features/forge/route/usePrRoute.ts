@@ -185,6 +185,7 @@ export function usePrRoute(
   const routed = away ? (read[machine] ?? (online ? undefined : "failed")) : frontAccess;
   const target = away ? machine : front;
   const frontAccount = accountOn(front, frontAccess);
+  const account = away ? accountOn(target, routed) : frontAccount;
   return {
     machine,
     front,
@@ -195,12 +196,13 @@ export function usePrRoute(
     client,
     api,
     access: routed === undefined || routed === "failed" ? NO_ACCESS : routed,
-    account: away ? accountOn(target, routed) : frontAccount,
+    account,
     frontAccount,
     chooseAccount: (accountId) => {
       if (!repo) return;
-      // What the account before saw is not the next one's to show.
-      if (client) prMemory(client).forgetRead();
+      // What the account before saw is not the next one's to show. The one in use picked
+      // again stays, and nothing would read its rows anew.
+      if (client && accountId !== account.account?.account_id) prMemory(client).forgetRead();
       chooseAccount(target, repo, accountId);
     },
     computers,
