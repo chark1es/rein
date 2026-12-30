@@ -317,6 +317,8 @@
     "connectionLost": "La conexión se cortó antes de que el host la transcribiera. Tu grabación se conserva; pulsa el micrófono para enviarla de nuevo.",
     "kept": "Tu grabación se conserva durante 10 minutos; pulsa el micrófono para enviarla de nuevo.",
     "sendAgain": "Enviar la grabación de nuevo",
+    "keptConflict": "La grabación se conserva durante 10 minutos. El micrófono la vuelve a enviar. El botón de la papelera la descarta e inicia otra grabación.",
+    "recordAgain": "Descartar y volver a grabar",
     "notCleaned": "Se añadió sin limpiar",
     "notCleanedOffline": "La conexión se cortó antes de que respondiera el modelo de limpieza.",
     "muted": "El micrófono está silenciado. Actívalo en el dispositivo o en los ajustes del sistema e inténtalo de nuevo.",
