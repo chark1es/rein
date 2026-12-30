@@ -2792,12 +2792,20 @@ function PrDetail({
           : before,
       );
     } catch (cause) {
-      if (read !== diffRead.current) return;
-      pushToast({
-        title: t("toast.diffMoreFailed"),
-        description: errorMessage(cause),
-        variant: "error",
-      });
+      const gone = mayNotRead(cause);
+      if (gone) store.current?.forgetDiff(place);
+      if (read !== diffRead.current || (of && !lands(of))) return;
+      if (gone) {
+        // As when the first page is refused: the pages before it do not stay either.
+        setChange(NOTHING);
+        setDiffError(errorMessage(cause));
+      } else {
+        pushToast({
+          title: t("toast.diffMoreFailed"),
+          description: errorMessage(cause),
+          variant: "error",
+        });
+      }
     }
     setDiffLoading(false);
   };

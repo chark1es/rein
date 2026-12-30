@@ -22288,7 +22288,7 @@ the loaded pages and the scroll position. Turning a phone started the page again
   account, or the list or a pull request is answered with `unauthorized`, `forbidden` or `not_found`. A refusal
   clears everything of that repository and account, whichever of the two reads it was, and what was asked for before
   it lands nowhere. A refused comment, check, commit or diff read clears that part only: a token can lack the scope
-  for one of them.
+  for one of them. A refused later page counts as a refused first one, in both pages: what was read before it goes too.
 - **Every part has a stamp, and one function decides** (`features/forge/reads.ts`). The header, the account's actions,
   the diff, checks, comments, discussion tools and the thread or folder a hand-over goes to each carry the client,
   account, pull request, refusal count, round, head and base they were read with. What is remembered, or comes from a
@@ -23086,7 +23086,8 @@ page one.
   then. A draft hides the thread under it from thread commands. What counts as open is decided once,
   in `hooks/approvalShortcut.ts`, and `runCommand` asks for every caller, the browser pane included.
 - **A refresh is as deep as what it replaces.** Lists and comments are read again to the page they had,
-  a page on its way included. A page asked for before the refresh is not added to it. The last file
+  a page on its way included. A page asked for before the refresh is not added to it, also when the new list is
+  shorter: it may hold an issue that left. The last file
   matches stay, out of reach, until the new search has its first.
 - **All pages of a read come from the client the first came from.** An account, a repository and a cursor
   mean nothing to another computer, and one can be in front before the page has drawn it. The reading

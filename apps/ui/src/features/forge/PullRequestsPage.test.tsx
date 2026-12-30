@@ -2880,6 +2880,31 @@ describe("acting only on what was read", () => {
     await usable("Approve");
   });
 
+  it("takes the files away, here and in memory, when more of them are refused", async () => {
+    const page = await forge.diff();
+    if (page.type !== "forge_diff") throw new Error(page.type);
+    page.diff.has_more = true;
+    forge.diff = async () => page;
+    await openPr();
+    tab(/Files/);
+    await screen.findByText("first");
+    const memory = prMemory(mock.client as unknown as ReinClient);
+    const place = prPlace(null, "acct_1", repo, 7);
+    await waitFor(() => expect(memory.detail(place)?.diff?.files).toHaveLength(1));
+
+    forge.diff = async () => {
+      throw new ReinRequestError(protoError("forbidden", "no access to the files"));
+    };
+    vi.mocked(pushToast).mockClear();
+    await usable("Load more files");
+    fireEvent.click(button("Load more files"));
+    expect(await screen.findByText(/no access to the files/)).toBeTruthy();
+    expect(screen.queryByText("first")).toBeNull();
+    expect(memory.detail(place)?.diff ?? null).toBeNull();
+    // It is said in their place, with a Retry, and not over it as well.
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
   it("holds a merge until every review was read, says why, and reads them again", async () => {
     let partial = true;
     const answer = mock.client.request.getMockImplementation() ?? mock.defaultRequest;

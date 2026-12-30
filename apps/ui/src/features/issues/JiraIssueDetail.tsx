@@ -264,18 +264,27 @@ export function JiraIssueDetail({
 
   const loadMore = () =>
     run(() =>
-      pages.more(
-        () => reader.read(row.accountId, row.id, issue.comments_next_cursor),
-        (result) =>
-          setIssue((current) =>
-            current
-              ? {
-                  ...withComments(current, result.issue.comments),
-                  comments_next_cursor: result.issue.comments_next_cursor,
-                }
-              : current,
-          ),
-      ),
+      pages
+        .more(
+          () => reader.read(row.accountId, row.id, issue.comments_next_cursor),
+          (result) =>
+            setIssue((current) =>
+              current
+                ? {
+                    ...withComments(current, result.issue.comments),
+                    comments_next_cursor: result.issue.comments_next_cursor,
+                  }
+                : current,
+            ),
+        )
+        .catch((cause: unknown) => {
+          if (!mayNotRead(cause)) throw cause;
+          // As when the issue itself is refused: nothing read before stays.
+          memory?.details.delete(detailKey);
+          setIssue(null);
+          setAnswers(false);
+          setError(issueError(cause));
+        }),
     );
 
   const audienceMissing = needsAudience && visibility === null;

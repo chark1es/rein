@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { protoError, ReinRequestError } from "@/lib/client/errors";
 
 import { CommentPages, joined } from "./commentPages";
 
@@ -39,6 +40,18 @@ describe("the comment pages of an issue", () => {
     land({ comments: [{ id: "c2" }], next: "3" });
     await late;
     expect(taken).toEqual([]);
+  });
+
+  it("keep nothing once a later page is refused, as access is gone for all of them", async () => {
+    const pages = new CommentPages();
+    const from = tracker(3);
+    await pages.reread(from.first(), from.read);
+    await pages.more(
+      () => from.read("1"),
+      () => undefined,
+    );
+    const refused = () => Promise.reject(new ReinRequestError(protoError("forbidden", "no")));
+    await expect(pages.reread(from.first(), refused)).rejects.toThrow("no");
   });
 
   it("go no deeper for a page that failed, and keep the ones before a failure", async () => {

@@ -54,6 +54,8 @@ export type Group = TrackerGroup & {
   capabilities: ForgeIssueCapabilities;
   /** The listing generation this group's rows came from. */
   generation: number;
+  /** The one read that put these rows here: a page asked for before it is not added to them. */
+  listing: number;
 };
 
 /** The generation of groups from an earlier visit: no listing of this one has it. */
