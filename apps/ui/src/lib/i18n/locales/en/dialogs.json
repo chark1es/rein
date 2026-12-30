@@ -213,7 +213,15 @@
     "noneChosen": "Choose at least one file to commit.",
     "unchosen": "These files cannot be committed without {{path}}: a new file, or a folder, has taken an old file's place there. Check every file, or turn off Include unstaged changes and check every staged file.",
     "takesWhole_one": "{{count, number}} chosen file is partly staged. A commit of chosen files takes all its changes.",
-    "takesWhole_other": "{{count, number}} chosen files are partly staged. A commit of chosen files takes all their changes."
+    "takesWhole_other": "{{count, number}} chosen files are partly staged. A commit of chosen files takes all their changes.",
+    "pushedUnread": "What changed since then could not be read yet; rein asks again.",
+    "unread": "Pushed. This is from before the push: the status after it could not be read yet.",
+    "lookAgain": "Look again",
+    "moved": {
+      "branch": "This workspace is on another branch now than the one shown here. Look again before you go on.",
+      "commit": "This branch has another latest commit now than the one shown here. Look again before you go on.",
+      "remote": "A push would go somewhere else now than shown here. Look again before you go on."
+    }
   },
   "pullRequest": {
     "title": "Create pull request",
@@ -257,16 +265,17 @@
       "createPr": "Create PR into {{repo}}"
     },
     "phase": {
-      "generating_message": "Writing commit message…",
+      "generating_message": "Writing message…",
       "committing": "Committing…",
       "pushing": "Pushing…",
       "pulling": "Pulling…",
       "creating_branch": "Creating branch…",
-      "generating_pr": "Writing pull request…",
-      "opening_pr": "Opening pull request…",
-      "checking_pr": "Checking for an open pull request…"
+      "generating_pr": "Writing PR…",
+      "opening_pr": "Opening PR…",
+      "checking_pr": "Checking PR…"
     },
     "hint": {
+      "approval": "Answer the approval first.",
       "loading": "Reading git status…",
       "unavailable": "Git status is unavailable.",
       "unavailableBecause": "Git status is unavailable: {{error}}",
@@ -278,7 +287,8 @@
       "noCommits": "No commits to push yet.",
       "upToDate": "Up to date: nothing to commit or push.",
       "ambiguousRemote": "Several remotes and none is origin. Set this branch's upstream first, and the push will use it.",
-      "forgeLoading": "Checking the forge…"
+      "forgeLoading": "Checking the forge…",
+      "unread": "Pushed. The status after it could not be read yet; rein asks again."
     },
     "menu": {
       "commit": "Commit…",
@@ -307,7 +317,8 @@
       "noCommits": "No commits for a pull request yet.",
       "noCommitsAhead": "No commits ahead of {{base}} yet.",
       "ambiguousRemote": "Several remotes and none is origin; set this branch's upstream first.",
-      "forgeElsewhere": "This branch pushes to {{remote}}, which is not a supported forge remote."
+      "forgeElsewhere": "This branch pushes to {{remote}}, which is not a supported forge remote.",
+      "unread": "The status after the push could not be read yet."
     },
     "failed": {
       "commit": "Commit failed",
@@ -342,6 +353,12 @@
       "details": "“{{thread}}” needs a pull request title to go on.",
       "untitled": "New thread",
       "open": "Open thread"
+    },
+    "refused": {
+      "branch": "This workspace is on {{now}} now, not on {{before}}, so rein stopped.",
+      "detached": "This workspace has no branch checked out now, not {{before}}, so rein stopped.",
+      "commit": "{{branch}} has another latest commit now than when you looked, so rein stopped.",
+      "remote": "A push from {{branch}} would go somewhere else now than when you looked, so rein stopped."
     }
   },
   "guest": {
@@ -761,5 +778,71 @@
       "copyFallback": "A copy, because links don't work on this computer (on Windows they need Developer Mode)",
       "notOnThisComputer": "Not installed on this computer"
     }
+  },
+  "groups": {
+    "unpinConfirm": {
+      "title": "Unpin “{{name}}”?",
+      "body": "Every pinned thread in this group moves out of Pinned, on each computer that has one."
+    },
+    "dialog": {
+      "moveTitle": "Move to group",
+      "description": "A group keeps threads with a shared goal together, across projects and computers.",
+      "search": "Group name",
+      "placeholder": "Find a group or name a new one",
+      "create": "Create group “{{name}}”",
+      "createShort": "Create group",
+      "none": "No groups yet. Type a name to create one.",
+      "noMatch": "No group is called that. Create it below.",
+      "add": "Add",
+      "move": "Move"
+    },
+    "renameDialog": {
+      "description": "The new name shows on every computer with a thread in this group.",
+      "name": "Name",
+      "save": "Rename"
+    },
+    "draft": "Joins {{name}}",
+    "draftRemove": "Start it outside the group",
+    "draftSkipped": "Starts outside {{name}}. This computer has thread groups off."
+  },
+  "customSnooze": {
+    "title": "Custom snooze",
+    "description": "Choose when this thread comes back to your list.",
+    "mode": "Snooze by",
+    "dateMode": "Date and time",
+    "durationMode": "Duration",
+    "date": "Date",
+    "time": "Time",
+    "amount": "Snooze for",
+    "unit": "Unit",
+    "units": {
+      "minutes": "Minutes",
+      "hours": "Hours",
+      "days": "Days"
+    },
+    "invalidDate": "Choose a date and time in the future that exists in your time zone.",
+    "invalidDuration": "Enter a duration greater than zero.",
+    "wakes": "Comes back {{when}}",
+    "editOptions": "Edit snooze options"
+  },
+  "arrange": {
+    "title": "Arrange threads",
+    "hint": "Drag a handle to reorder, pin or settle. Each drop saves.",
+    "handle": "Move “{{title}}”",
+    "handleHint": "Drag, or use the actions to move it.",
+    "emptyPinned": "Drop a thread here to pin it",
+    "emptyActive": "No active threads",
+    "settledDrop": "Drop here to settle",
+    "timeOrdered": "Active is ordered by when threads came back while the Working section is on, so only moves between sections apply.",
+    "done": "Done"
+  },
+  "extras": {
+    "moveDescription": "The conversation moves to another project on this computer. Its next turn runs in that project's folder.",
+    "noOtherProjects": "This computer has no other project yet. Add one from the project picker.",
+    "moveTo": "Project",
+    "pickProject": "Choose a project",
+    "moveNote": "Files stay where they are, including a worktree the thread made. The next turn starts a fresh session there with the conversation so far.",
+    "moveChatNote": "The chat's folder stays where it is. To keep working in it as a project, choose Turn into project instead.",
+    "move": "Move"
   }
 }

@@ -6,6 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import type { ThreadGroupRef, ThreadSummary } from "@/gen";
 import { getState, sliceOf, store } from "@/lib/store/appStore";
 import { scopedThreadId } from "@/lib/store/machines";
+import { shownThread } from "@/lib/store/pendingPatches";
 import { installPopupStubs } from "@/test/popups";
 
 const calls = vi.hoisted(() => ({ setThreadsGroup: vi.fn(async () => true) }));
@@ -135,7 +136,9 @@ function renderList(
     elsewhere,
     threadGroups: on,
     threadLifecycle: options.lifecycle ?? 3,
-    dropOverlay: null,
+    // A drop shows itself only while its computer can take it (ADR-296).
+    connection: { ...getState().connection, status: "online" },
+    pendingPatches: {},
     threads: Object.fromEntries(rows.map((row) => [row.thread_id, row])),
     ui: { ...getState().ui, query: "" },
   });
@@ -429,7 +432,13 @@ describe("dragging threads into and out of a group (ADR-145)", () => {
     // the thread and keeps it in its group, as the cue says.
     if (!getThreadSettings().openSections.settled) toggleSection("settled");
     renderList([
-      ...ROWS,
+      // Nothing waits for the person: the daemon refuses to settle a thread
+      // that does, so such a drop shows nothing before the answer (ADR-296).
+      ...ROWS.map((row) =>
+        row.thread_id === "r1"
+          ? { ...row, agent_state: "done" as const, needs_attention: false }
+          : row,
+      ),
       thread("done", {
         title: "Done thread",
         settled_override: "settled",
@@ -456,7 +465,7 @@ describe("dragging threads into and out of a group (ADR-145)", () => {
     expect(row("r1")?.textContent).toContain("Settle");
     expect(row("r1")?.textContent).not.toContain("Remove from group");
     release(above);
-    expect(getState().dropOverlay?.threads.r1?.settled_override).toBe("settled");
+    expect(shownThread(getState(), "r1")?.settled_override).toBe("settled");
     expect(calls.setThreadsGroup).not.toHaveBeenCalled();
   });
 

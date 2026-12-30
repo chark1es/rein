@@ -23,6 +23,7 @@ import { type PointerEvent, useCallback, useEffect, useMemo, useRef, useState } 
 import { useTranslation } from "react-i18next";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import {
   Menu,
   MenuContent,
@@ -40,6 +41,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { Tip } from "@/components/ui/tooltip";
 import type { HostLoad, LoadAgent, LoadLevel } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
 import { useNow } from "@/hooks/use-now";
@@ -267,14 +269,15 @@ function AgentList({ target, named }: { target: LoadTarget; named: boolean }) {
                   : formatSize(agent.memory_bytes);
               return (
                 <li key={key} className="q-load-agent">
-                  <button
-                    type="button"
-                    className="q-load-agent-title"
-                    title={title}
-                    onClick={() => openThread(rowId)}
-                  >
-                    {title}
-                  </button>
+                  <Tip lazy silent label={title}>
+                    <button
+                      type="button"
+                      className="q-load-agent-title"
+                      onClick={() => openThread(rowId)}
+                    >
+                      {title}
+                    </button>
+                  </Tip>
                   <span className="q-load-agent-amount q-num">{amount}</span>
                   <button
                     type="button"
@@ -283,11 +286,10 @@ function AgentList({ target, named }: { target: LoadTarget; named: boolean }) {
                     aria-label={t("load.stopLabel", { title })}
                     onClick={() => setConfirm({ agent, title })}
                   >
-                    {done
-                      ? t("load.stopped")
-                      : stopping === key
-                        ? t("load.stopping")
-                        : t("load.stop")}
+                    <SwapLabel
+                      labels={[t("load.stop"), t("load.stopping"), t("load.stopped")]}
+                      on={done ? 2 : stopping === key}
+                    />
                   </button>
                 </li>
               );

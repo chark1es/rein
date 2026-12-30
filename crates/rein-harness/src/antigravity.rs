@@ -157,23 +157,21 @@ impl AntigravityHarness {
     /// fallback the same way, only later and with less detail.
     async fn acp_session(
         &self,
-        client: AcpClient,
+        client: &AcpClient,
         install: &HarnessInstall,
         spec: &SessionSpec,
     ) -> Result<AcpStart, HarnessError> {
         let policy = antigravity_policy();
-        match crate::acp::handshake(&client, &policy).await {
+        match crate::acp::handshake(client, &policy).await {
             Ok(()) => {}
             Err(HandshakeError::Unavailable(error, said)) => {
-                client.kill();
                 return Ok(AcpStart::Unavailable(error, said));
             }
             Err(HandshakeError::Failed(error)) => {
-                client.kill();
                 return Err(error);
             }
         }
-        match crate::acp::session_start(&client, spec, policy, &spec.workspace).await {
+        match crate::acp::session_start(client, spec, policy, &spec.workspace).await {
             Ok(mut session) => {
                 session.enable_prompt_steering(&install.version);
                 // agy ends a turn that died upstream with a plain `end_turn`;
@@ -187,10 +185,7 @@ impl AntigravityHarness {
                 }
                 Ok(AcpStart::Started(Box::new(session)))
             }
-            Err(error) => {
-                client.kill();
-                Err(error)
-            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -383,25 +378,19 @@ impl Harness for AntigravityHarness {
             }
         };
         let program = self.program(&install);
-        if !spec.workspace.is_dir() {
-            return Err(HarnessError::Spawn {
-                harness: self.kind(),
-                message: format!(
-                    "workspace {} is not a directory on this host",
-                    spec.workspace.display()
-                ),
-            });
-        }
+        crate::agent_process::check_workspace(self.kind(), &spec.workspace).await?;
 
         let transport = transport_preference(&spec);
         let mut notice = None;
         if transport != TransportPreference::StreamJson {
             // A spawn failure is returned: stream-json runs the same binary.
-            let client =
-                AcpClient::spawn(acp_config(&program, &spec.workspace, &spec.env_overrides))
-                    .map_err(|error| map_acp_error(error, HarnessKind::Antigravity))?;
-            match self.acp_session(client, &install, &spec).await? {
-                AcpStart::Started(session) => return Ok(session.into_session()),
+            let config = acp_config(&program, &spec.workspace, &spec.env_overrides);
+            let client = crate::acp_agent::StartingClient::launch(config, self.kind()).await?;
+            match self.acp_session(client.client(), &install, &spec).await? {
+                AcpStart::Started(session) => {
+                    client.handed_over();
+                    return Ok(session.into_session());
+                }
                 AcpStart::Unavailable(error, _) if transport == TransportPreference::Acp => {
                     return Err(error);
                 }
@@ -417,7 +406,10 @@ impl Harness for AntigravityHarness {
         }
 
         let mode = stream_mode(&spec);
-        let mut session = stream::spawn(&program, &spec, &mode)?;
+        let mut session = crate::agent_process::on_worker(self.kind(), move || {
+            stream::spawn(&program, &spec, &mode)
+        })
+        .await??;
         if let Some(notice) = notice {
             session.announce_fallback(notice);
         }

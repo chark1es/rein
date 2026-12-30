@@ -42,6 +42,7 @@ impl Inner {
             native_orphans: Vec::new(),
             ended_crons: None,
             stopped_since_turn: false,
+            retrying_stop: false,
             dropped_approvals: Vec::new(),
             withdrawn_answers: VecDeque::new(),
             closed_tools: HashSet::new(),
@@ -134,6 +135,11 @@ impl ThreadManager {
             .recovered
             .read()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A validated history has no live workspace until the next startup.
+    pub(crate) fn is_recovered_history(&self, id: &ThreadId) -> bool {
+        self.recovered().contains_key(id)
     }
 
     pub(crate) fn damaged_count(&self) -> u32 {

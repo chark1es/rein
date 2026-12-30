@@ -101,6 +101,13 @@ mod github {
 
     async fn server(repository: Value, extra: Value) -> (MockServer, GitHubClient, ForgeRepoRef) {
         let server = MockServer::start().await;
+        mount(
+            &server,
+            "GET",
+            &format!("{API}/pulls/42/reviews"),
+            ok(json!([])),
+        )
+        .await;
         let repository = merged_with(
             json!({
                 "isArchived": false,

@@ -116,7 +116,7 @@ impl Inner {
         next.agent_fingerprint = None;
         next.handoff_pending = true;
         next.context = None;
-        next.provider_turns.remove(turn.turn_id.as_str());
+        next.provider_turns = crate::journal::ProviderTurns::Remove(vec![turn.turn_id.clone()]);
         if let Some(imported) = &mut next.imported {
             imported.native_resume = false;
         }
@@ -133,6 +133,7 @@ impl Inner {
             tracing::warn!(%error, "could not save the context handoff");
             return Ok(false);
         }
+        next.provider_turns = Default::default();
         record.meta = next;
         turn.recovered.store(true, Ordering::SeqCst);
         turn.handoff_applied.store(false, Ordering::SeqCst);

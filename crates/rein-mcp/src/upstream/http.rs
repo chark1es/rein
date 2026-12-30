@@ -851,10 +851,20 @@ pub struct LegacySseUpstream {
     /// Set when the event stream ends or the connection is shut down: no
     /// answer can arrive any more.
     closed: Arc<AtomicBool>,
-    reader: Mutex<Option<JoinHandle<()>>>,
+    reader: Mutex<Option<SseReader>>,
     server_info: std::sync::OnceLock<Option<String>>,
     capabilities: std::sync::OnceLock<ServerCapabilities>,
     instructions: std::sync::OnceLock<Option<String>>,
+}
+
+// Own the stream from the moment it starts, including both halves of
+// the handshake. Dropping a JoinHandle alone would detach its task.
+struct SseReader(JoinHandle<()>);
+
+impl Drop for SseReader {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl LegacySseUpstream {
@@ -968,9 +978,7 @@ impl Upstream for LegacySseUpstream {
 
     async fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        if let Some(reader) = self.reader.lock().await.take() {
-            reader.abort();
-        }
+        drop(self.reader.lock().await.take());
         let mut pending = self.pending.lock().await;
         for (_, sender) in pending.drain() {
             let _ = sender.send(Err(UpstreamError::Transport(
@@ -1011,7 +1019,7 @@ pub async fn connect_legacy_sse(
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
     let closed = Arc::new(AtomicBool::new(false));
     let (endpoint_tx, endpoint_rx) = oneshot::channel();
-    let reader = tokio::spawn(read_sse_stream(
+    let reader = SseReader(tokio::spawn(read_sse_stream(
         response,
         Arc::clone(&pending),
         Arc::clone(&closed),
@@ -1019,7 +1027,7 @@ pub async fn connect_legacy_sse(
         name.to_owned(),
         events,
         endpoint_tx,
-    ));
+    )));
     let post_url = tokio::time::timeout(limits.request_timeout, endpoint_rx)
         .await
         .map_err(|_| UpstreamError::Timeout)?
@@ -1929,6 +1937,45 @@ mod tests {
         .expect("the fixture never answers MCP");
         assert!(error.to_string().contains("418"), "{error}");
         assert_eq!(*seen.lock().unwrap(), vec![secret]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dropping_a_legacy_handshake_ends_its_reader() {
+        let app = axum::Router::new().route(
+            "/sse",
+            axum::routing::get(|| async {
+                let chunks =
+                    futures::stream::once(async { Ok::<_, std::io::Error>(": waiting\n\n") })
+                        .chain(futures::stream::pending());
+                (
+                    [(CONTENT_TYPE, "text/event-stream")],
+                    axum::body::Body::from_stream(chunks),
+                )
+            }),
+        );
+        let (address, server) = recording_server(app).await;
+        let (events, mut rx) = broadcast::channel(4);
+        let limits = UpstreamLimits {
+            request_timeout: Duration::from_millis(500),
+            ..Default::default()
+        };
+        let error = connect_legacy_sse(
+            "slow",
+            &format!("http://{address}/sse"),
+            &BTreeMap::new(),
+            None,
+            &limits,
+            events,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(error, UpstreamError::Timeout));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv()).await,
+            Ok(Err(broadcast::error::RecvError::Closed))
+        ));
         server.abort();
     }
 

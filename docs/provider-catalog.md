@@ -106,6 +106,7 @@ needs **Pi 0.99 or later**; an older one is refused with a message to update it.
   defaults. `default` leaves the choice to Pi.
 - **Resume.** Pi saves its own sessions, and rein continues a thread's with `--session-id`. If Pi no
   longer has it in that folder, the message continues on a fresh session with the thread's history.
+  rein checks Pi's session ID when a turn ends so a switch made by an extension survives a restart.
   rein chooses the session, so `--session`, `--continue`, `--resume` and `--fork` are refused in the
   agent's arguments. With `--no-session` every restart is a fresh session.
 - **Stop** clears what is queued in Pi and aborts the run; the process stays. A message sent during a turn

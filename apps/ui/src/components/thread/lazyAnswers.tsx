@@ -3,6 +3,7 @@ import { type ComponentProps, Suspense } from "react";
 import { useTranslation } from "react-i18next";
 
 import { approvalPromptText } from "@/features/subagents/subagentStore";
+import { ensureNamespaces } from "@/lib/i18n";
 import type { ApprovalItem } from "@/lib/store/projection";
 
 import { AnswerField } from "./AnswerField";
@@ -21,10 +22,18 @@ export { PlanFeedback } from "./PlanFeedback";
  * question, and a plan to its text, each with Retry.
  */
 
-const questionFields = lazyChunk(() =>
-  import("./ApprovalAnswer").then((module) => module?.QuestionFields),
-);
-const planBody = lazyChunk(() => import("./ApprovalAnswer").then((module) => module?.PlanBody));
+/**
+ * The Markdown in a question or a plan takes its labels ("Copy") from the open
+ * thread's texts, which the phone's sheet may be the first to need. They are
+ * asked for along with the code and never waited for: an answer does not
+ * depend on them, and the labels are drawn again once they are in.
+ */
+const answers = () => {
+  void ensureNamespaces(["thread"]).catch(() => undefined);
+  return import("./ApprovalAnswer");
+};
+const questionFields = lazyChunk(() => answers().then((module) => module?.QuestionFields));
+const planBody = lazyChunk(() => answers().then((module) => module?.PlanBody));
 
 type QuestionProps = {
   draft: QuestionDraft;
@@ -59,7 +68,7 @@ export function PlanBody(props: ComponentProps<typeof planBody.Component>) {
 }
 
 export function RetryRow({ retry }: { retry: () => void }) {
-  const { t } = useTranslation(["thread", "common"]);
+  const { t } = useTranslation(["threadShell", "common"]);
   return (
     <div className="flex items-center justify-between gap-2" data-answer-fallback>
       <span className="q-faint" style={{ fontSize: 12 }}>
@@ -84,7 +93,7 @@ export function PlainQuestionFields({
   onSend,
   retry,
 }: QuestionProps & { retry: () => void }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   return (
     <div className="q-ask-qs">
       <RetryRow retry={retry} />

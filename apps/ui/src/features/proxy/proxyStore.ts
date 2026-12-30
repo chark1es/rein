@@ -218,7 +218,11 @@ export function createProxyStore(clientOf: () => ReinClient) {
     patch({ loading: true, error: null });
     try {
       const response = await clientOf().request({ type: "list_proxy_profiles" });
-      if (response.type !== "proxy_profiles") return;
+      if (response.type !== "proxy_profiles") {
+        // Not an answer, but the read is over: nothing stays loading for it.
+        patch({ loaded: true, loading: false });
+        return;
+      }
       const selected =
         state.selectedId && response.profiles.some((profile) => profile.id === state.selectedId)
           ? state.selectedId

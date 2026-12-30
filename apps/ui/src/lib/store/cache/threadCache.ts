@@ -17,10 +17,11 @@
  * device is kept; no token, key or secret is ever written here.
  */
 
-import type { HostSummary, ThreadId, ThreadSummary } from "@/gen";
+import type { Attachment, HostSummary, ThreadId, ThreadSummary } from "@/gen";
 
 import type { StreamTurn, ThreadLog, TurnItem } from "../projection";
 import type { CacheBackend, CacheRow } from "./backend";
+import { allows, Fence, type Generations, isGeneration, type Pass, passOf } from "./fence";
 import { redactSecrets } from "./redact";
 
 export const CACHE_LIMITS = {
@@ -152,6 +153,19 @@ function keepsPathSummary(name: string): boolean {
 }
 
 /**
+ * An attachment as it is saved. `id` is empty: everything that fetches one goes
+ * by it, and a saved copy never asks a computer for anything. An image's
+ * content address is kept apart, only to find the bytes this device has
+ * (`imageCache.ts`, ADR-297).
+ */
+export type SavedAttachment = Attachment & { deviceImage?: string };
+
+/** The address to look for on this device, for an attachment shown from its saved copy. */
+export function deviceImageOf(attachment: SavedAttachment): string | null {
+  return attachment.id === "" ? (attachment.deviceImage ?? null) : null;
+}
+
+/**
  * One transcript item as it is saved: credential-shaped text redacted, and a
  * tool call reduced to its name and status, plus the (redacted) path or
  * pattern of a file tool. Raw tool arguments, output and command lines are
@@ -164,14 +178,17 @@ function savedItem(item: TurnItem): TurnItem {
         ...item,
         text: redactSecrets(item.text),
         streaming: false,
-        // The saved copy shows an attachment; it never fetches one, so the
-        // content id is not kept.
-        attachments: item.attachments.map((attachment) => ({
-          ...attachment,
-          id: "",
-          name: redactSecrets(attachment.name),
-          local_path: redactSecrets(attachment.local_path),
-        })),
+        attachments: item.attachments.map(
+          (attachment): SavedAttachment => ({
+            ...attachment,
+            id: "",
+            ...(attachment.id && attachment.mime.startsWith("image/")
+              ? { deviceImage: attachment.id }
+              : {}),
+            name: redactSecrets(attachment.name),
+            local_path: redactSecrets(attachment.local_path),
+          }),
+        ),
       };
     case "tool": {
       // An MCP App's arguments, result and private metadata never reach the
@@ -212,6 +229,9 @@ function savedItem(item: TurnItem): TurnItem {
             description: option.description === null ? null : redactSecrets(option.description),
           })),
         })),
+        ...(item.answers === undefined
+          ? {}
+          : { answers: item.answers.map((answer) => answer.map(redactSecrets)) }),
       };
     case "system_notice":
       return { ...item, message: redactSecrets(item.message) };
@@ -421,17 +441,59 @@ function newestThreads(threads: ThreadSummary[], limit: number): ThreadSummary[]
 export class ThreadCache {
   /** Writes run one at a time, so an eviction never races the save it follows. */
   private queue: Promise<unknown> = Promise.resolve();
+  /**
+   * Told each host whose saved threads go, however they go, so what is kept
+   * beside them goes too (`imageCache.ts`).
+   */
+  onHostGone: ((hostKey: string) => Promise<void>) | null = null;
+  /**
+   * Told the names of each computer that was forgotten, not only let go for its
+   * age or for room: nothing may be written for them any more by an older pass.
+   */
+  onForgotten: ((names: readonly string[]) => Promise<void>) | null = null;
+  /** Everything that is saved goes through it, so no tab writes over a forget. */
+  private readonly fence: Fence;
+  /** The targets this tab reached. Not the hosts: an older daemon's is named like a machine. */
+  private readonly targetsReached = new Set<string>();
 
   constructor(
     private readonly backend: CacheBackend,
     private readonly now: () => number = Date.now,
     private readonly limits: CacheLimits = CACHE_LIMITS,
-  ) {}
+  ) {
+    this.fence = new Fence(backend, "targets");
+  }
 
   private serial<T>(work: () => Promise<T>): Promise<T> {
-    const next = this.queue.then(work, work);
+    const run = async () => {
+      await this.fence.open().catch(() => undefined);
+      return work();
+    };
+    const next = this.queue.then(run, run);
     this.queue = next.catch(() => undefined);
     return next;
+  }
+
+  /**
+   * A hello named the host `target` reached. Returns the pass every save for it
+   * needs. The pointer is written now: whichever tab forgets the target then
+   * knows its host, also before the first list is saved.
+   */
+  reach(target: string | null, hostKey: string): Pass {
+    const names = target === null ? [hostKey] : [hostKey, target];
+    return passOf(() =>
+      this.serial(async () => {
+        const generations = await this.fence.take(names);
+        if (target === null) return generations;
+        this.targetsReached.add(target);
+        const pointer = await this.backend.get<TargetRow>("targets", target);
+        if (pointer?.hostKey !== hostKey) {
+          const row: TargetRow = { key: target, hostKey };
+          await this.fence.write([{ store: "targets", row }], generations);
+        }
+        return generations;
+      }),
+    );
   }
 
   /**
@@ -483,34 +545,45 @@ export class ThreadCache {
       if (this.now() - Math.max(entry.savedAt, entry.usedAt) > this.limits.maxAgeMs) {
         await this.backend.delete("logs", logKey(hostKey, threadId));
         const { [threadId]: _gone, ...logs } = row.logs;
-        await this.backend.put("hosts", { ...row, logs } satisfies HostRow);
+        await this.writeHost({ ...row, logs });
         return null;
       }
       const saved = await this.backend.get<LogRow>("logs", logKey(hostKey, threadId));
       if (!saved) return null;
-      await this.backend.put("hosts", {
+      await this.writeHost({
         ...row,
         logs: { ...row.logs, [threadId]: { ...entry, usedAt: this.now() } },
-      } satisfies HostRow);
+      });
       return saved.log;
     });
   }
 
-  /** Saves a host's thread list and cursor, and points `target` at it. */
+  /** Changes the row of a host that is still saved: a use, or logs that went. */
+  private writeHost(row: HostRow): Promise<boolean> {
+    return this.backend.change("hosts", (hosts) =>
+      hosts.some(({ key }) => key === row.key) ? { put: [{ store: "hosts", row }] } : null,
+    );
+  }
+
+  /** Whether a save by `pass` could land now. */
+  private async stands(pass: Pass): Promise<boolean> {
+    return allows(await this.backend.getAll("targets"), await pass());
+  }
+
+  /**
+   * Saves a host's thread list and cursor, and points `target` at it. False
+   * when the computer was forgotten since `pass` was taken ({@link reach}).
+   */
   saveHost(
     target: string | null,
     snapshot: HostSnapshot,
-    stillWanted: () => boolean = () => true,
-  ): Promise<void> {
-    return this.serial(async () => {
-      // Checked when the write runs, not when it was asked for: a forget
-      // queued in between wins.
-      if (!stillWanted()) return;
+    pass: Pass = this.reach(target, snapshot.hostKey),
+  ): Promise<boolean> {
+    return this.withPass(pass, async (generations) => {
       const { list, bytes: listBytes } = this.listWithin(snapshot);
       const existing = await this.backend.get<HostRow>("hosts", snapshot.hostKey);
       const now = this.now();
-      await this.backend.put("lists", list);
-      await this.backend.put("hosts", {
+      const host: HostRow = {
         key: snapshot.hostKey,
         journalId: snapshot.journalId,
         machineId: snapshot.machineId ?? existing?.machineId ?? null,
@@ -519,15 +592,28 @@ export class ThreadCache {
         cursor: snapshot.cursor,
         listBytes,
         logs: existing?.logs ?? {},
-      } satisfies HostRow);
-      if (target) {
-        await this.backend.put("targets", {
-          key: target,
-          hostKey: snapshot.hostKey,
-        } satisfies TargetRow);
-      }
-      await this.evict();
+      };
+      const pointer: TargetRow | null = target ? { key: target, hostKey: snapshot.hostKey } : null;
+      const wrote = await this.fence.write(
+        [
+          { store: "lists", row: list },
+          { store: "hosts", row: host },
+          ...(pointer ? [{ store: "targets" as const, row: pointer }] : []),
+        ],
+        generations,
+      );
+      if (wrote) await this.evict();
+      return wrote;
     });
+  }
+
+  /** Runs a save once its pass is known. Before its turn: the pass may need one of its own. */
+  private async withPass(
+    pass: Pass,
+    save: (generations: Generations) => Promise<boolean>,
+  ): Promise<boolean> {
+    const generations = await pass();
+    return this.serial(() => save(generations));
   }
 
   /**
@@ -537,19 +623,14 @@ export class ThreadCache {
   saveCursor(
     hostKey: string,
     cursor: number,
-    stillWanted: () => boolean = () => true,
-  ): Promise<void> {
-    return this.serial(async () => {
-      if (!stillWanted()) return;
+    pass: Pass = this.reach(null, hostKey),
+  ): Promise<boolean> {
+    return this.withPass(pass, async (generations) => {
       const row = await this.backend.get<HostRow>("hosts", hostKey);
-      if (!row) return;
+      if (!row) return this.stands(pass);
       const now = this.now();
-      await this.backend.put("hosts", {
-        ...row,
-        cursor,
-        savedAt: now,
-        usedAt: now,
-      } satisfies HostRow);
+      const host: HostRow = { ...row, cursor, savedAt: now, usedAt: now };
+      return this.fence.write([{ store: "hosts", row: host }], generations);
     });
   }
 
@@ -560,31 +641,37 @@ export class ThreadCache {
   saveLogs(
     hostKey: string,
     logs: ReadonlyArray<{ threadId: ThreadId; log: ThreadLog }>,
-    stillWanted: () => boolean = () => true,
-  ) {
-    return this.serial(async () => {
-      if (!stillWanted()) return;
+    pass: Pass = this.reach(null, hostKey),
+  ): Promise<boolean> {
+    return this.withPass(pass, async (generations) => {
       const row = await this.backend.get<HostRow>("hosts", hostKey);
-      if (!row) return;
+      if (!row) return this.stands(pass);
       const now = this.now();
       const entries = { ...row.logs };
+      const rows: LogRow[] = [];
+      const gone: string[] = [];
       for (const { threadId, log } of logs) {
         const saved = savedLogFrom(log, this.limits.logBytes);
         if (!saved) {
           delete entries[threadId];
-          await this.backend.delete("logs", logKey(hostKey, threadId));
+          gone.push(logKey(hostKey, threadId));
           continue;
         }
-        await this.backend.put("logs", {
-          key: logKey(hostKey, threadId),
-          hostKey,
-          threadId,
-          log: saved.log,
-        } satisfies LogRow);
+        rows.push({ key: logKey(hostKey, threadId), hostKey, threadId, log: saved.log });
         entries[threadId] = { bytes: saved.bytes, savedAt: now, usedAt: now };
       }
-      await this.backend.put("hosts", { ...row, logs: entries } satisfies HostRow);
+      const host: HostRow = { ...row, logs: entries };
+      const wrote = await this.fence.write(
+        [
+          ...rows.map((each) => ({ store: "logs" as const, row: each })),
+          { store: "hosts", row: host },
+        ],
+        generations,
+      );
+      if (!wrote) return false;
+      for (const key of gone) await this.backend.delete("logs", key);
       await this.evict();
+      return true;
     });
   }
 
@@ -630,25 +717,58 @@ export class ThreadCache {
     return built;
   }
 
+  /** The hosts with something saved. */
+  hostKeys(): Promise<string[]> {
+    return this.serial(async () =>
+      (await this.backend.getAll<HostRow>("hosts")).map((row) => row.key),
+    );
+  }
+
   /** Forgets one host and every target that points at it. */
   clearHost(hostKey: string): Promise<void> {
     return this.serial(async () => {
-      const row = await this.backend.get<HostRow>("hosts", hostKey);
-      if (row) await this.dropHost(row);
-      await this.dropTargets((pointer) => pointer.hostKey === hostKey);
+      await this.forget(() => [hostKey]);
     });
   }
 
-  /** Forgets whatever `target` points at, and the pointer. */
-  clearTarget(target: string): Promise<void> {
-    return this.serial(async () => {
-      const pointer = await this.backend.get<TargetRow>("targets", target);
-      await this.backend.delete("targets", target);
-      if (!pointer) return;
-      const row = await this.backend.get<HostRow>("hosts", pointer.hostKey);
+  /**
+   * Forgets `target` and the host it points at, in every tab. Returns all the
+   * names that went: a host can be named like a target.
+   */
+  clearTarget(target: string): Promise<string[]> {
+    return this.serial(() =>
+      this.forget((pointers) => [
+        ...this.fence.namesWith(target),
+        ...pointers.filter(({ key }) => key === target).map(({ hostKey }) => hostKey),
+      ]),
+    );
+  }
+
+  /**
+   * Forgets the targets and hosts `pick` names of the pointers, and whatever
+   * points at such a host.
+   */
+  private async forget(
+    pick: (pointers: readonly TargetRow[]) => string[],
+    asked?: Generations,
+  ): Promise<string[]> {
+    let names: string[] = [];
+    await this.fence.forget((rows) => {
+      const pointers = rows.filter((row) => !isGeneration(row)) as TargetRow[];
+      names = [...new Set(pick(pointers))];
+      const going = pointers.filter(
+        ({ key, hostKey }) => names.includes(key) || names.includes(hostKey),
+      );
+      return { names, drop: going.map(({ key }) => ({ store: "targets", key })) };
+    }, asked);
+    if (names.length === 0) return [];
+    for (const name of names) this.targetsReached.delete(name);
+    await this.onForgotten?.(names);
+    for (const name of names) {
+      const row = await this.backend.get<HostRow>("hosts", name);
       if (row) await this.dropHost(row);
-      await this.dropTargets((other) => other.hostKey === pointer.hostKey);
-    });
+    }
+    return names;
   }
 
   /**
@@ -658,47 +778,81 @@ export class ThreadCache {
    * account its daemon is signed in to, which for a direct pairing or a daemon
    * reached by address can be another account entirely; such hosts keep their
    * own forget paths and the age and size limits. A host another target still
-   * points at stays.
+   * points at stays. `asked` is the {@link account} the list was asked of: an
+   * answer that comes after a sign-out, in any tab, deletes nothing.
    */
-  keepMachines(
-    keep: ReadonlySet<string>,
-    onGone: (hostKeys: ReadonlySet<string>) => void = () => undefined,
-  ): Promise<void> {
+  async keepMachines(keep: ReadonlySet<string>, asked?: Pass): Promise<void> {
+    const leaves = (target: string) =>
+      target.startsWith("machine:") && !keep.has(target.slice("machine:".length));
+    // In its place in the queue at once: a save asked for right after this comes
+    // after it, and is refused.
     return this.serial(async () => {
-      const pointers = await this.backend.getAll<TargetRow>("targets");
-      const leaving = pointers.filter(
-        (pointer) =>
-          pointer.key.startsWith("machine:") && !keep.has(pointer.key.slice("machine:".length)),
-      );
-      const leavingKeys = new Set(leaving.map((pointer) => pointer.key));
-      const stillPointed = new Set(
-        pointers
-          .filter((pointer) => !leavingKeys.has(pointer.key))
-          .map((pointer) => pointer.hostKey),
-      );
-      const gone = new Set(
-        leaving.map((pointer) => pointer.hostKey).filter((hostKey) => !stillPointed.has(hostKey)),
-      );
-      // Told before anything is deleted, inside this write: a save queued
-      // behind it already sees the fence.
-      onGone(gone);
-      for (const hostKey of gone) {
-        const row = await this.backend.get<HostRow>("hosts", hostKey);
-        if (row) await this.dropHost(row);
-      }
-      await this.dropTargets((pointer) => leavingKeys.has(pointer.key));
+      const account = await asked?.();
+      await this.forget((pointers) => {
+        const leaving = [
+          ...pointers.map(({ key }) => key),
+          // Reached by this tab and forgotten by another one already.
+          ...this.targetsReached,
+        ].filter(leaves);
+        const staying = new Set(
+          pointers.filter(({ key }) => !leaves(key)).map(({ hostKey }) => hostKey),
+        );
+        const reached = leaving.flatMap((target) => [
+          target,
+          ...this.fence.namesWith(target),
+          ...pointers.filter(({ key }) => key === target).map(({ hostKey }) => hostKey),
+        ]);
+        return reached.filter((name) => !staying.has(name));
+      }, account);
     });
   }
 
-  /** Forgets everything saved. */
+  /**
+   * Deletes what was reached through the targets `leaves` picks, asked when the
+   * deletion runs. A host another target still points at stays. Nobody forgot
+   * these computers, so no generation is named: they are saved again as soon as
+   * they are used again.
+   */
+  leaveTargets(leaves: (target: string) => boolean): Promise<void> {
+    return this.serial(async () => {
+      const pointers = await this.targets();
+      const staying = new Set(
+        pointers.filter(({ key }) => !leaves(key)).map(({ hostKey }) => hostKey),
+      );
+      for (const { key, hostKey } of pointers.filter(({ key }) => leaves(key))) {
+        const row = staying.has(hostKey)
+          ? undefined
+          : await this.backend.get<HostRow>("hosts", hostKey);
+        if (row) await this.dropHost(row);
+        await this.backend.delete("targets", key);
+      }
+    });
+  }
+
+  /**
+   * The account as it is now, for what is asked of it and answered later
+   * ({@link keepMachines}). Beside the queue, since a step in it waits for this.
+   */
+  account(): Pass {
+    return passOf(() => this.fence.take([]));
+  }
+
+  /** Forgets everything saved, whichever tab saved it, and refuses what other tabs still write. */
   clearAll(): Promise<void> {
     return this.serial(async () => {
-      for (const row of await this.backend.getAll<HostRow>("hosts")) await this.dropHost(row);
-      await this.dropTargets(() => true);
+      const hosts = await this.backend.getAll<HostRow>("hosts").catch(() => []);
+      await this.fence.reset();
+      for (const { key } of hosts) await this.onHostGone?.(key);
     });
+  }
+
+  private async targets(): Promise<TargetRow[]> {
+    const rows = await this.backend.getAll<TargetRow>("targets");
+    return rows.filter((row) => !isGeneration(row));
   }
 
   private async dropHost(row: HostRow): Promise<void> {
+    await this.onHostGone?.(row.key);
     for (const threadId of Object.keys(row.logs)) {
       await this.backend.delete("logs", logKey(row.key, threadId));
     }
@@ -707,7 +861,7 @@ export class ThreadCache {
   }
 
   private async dropTargets(match: (pointer: TargetRow) => boolean): Promise<void> {
-    for (const pointer of await this.backend.getAll<TargetRow>("targets")) {
+    for (const pointer of await this.targets()) {
       if (match(pointer)) await this.backend.delete("targets", pointer.key);
     }
   }
@@ -742,7 +896,7 @@ export class ThreadCache {
           await this.backend.delete("logs", logKey(row.key, threadId));
           delete row.logs[threadId];
         }
-        await this.backend.put("hosts", row);
+        await this.writeHost(row);
       }
       for (const [threadId, entry] of keep) candidates.push({ row, threadId, entry });
     }
@@ -760,7 +914,7 @@ export class ThreadCache {
       touched.add(candidate.row);
       total -= candidate.entry.bytes;
     }
-    for (const row of touched) await this.backend.put("hosts", row);
+    for (const row of touched) await this.writeHost(row);
     if (total <= this.limits.totalBytes) return;
 
     // Lists alone are still over: whole hosts go, least recently used first.

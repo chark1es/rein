@@ -1,6 +1,8 @@
 import { useEffect, useSyncExternalStore } from "react";
-import type { ForgeCommentPage, ForgePullRequest } from "@/gen";
+import type { ForgeCommentPage, ForgePullRequest, ForgeRepoRef } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
+import { draftPlace } from "./commentDrafts";
+import type { ReadSource } from "./reads";
 
 /**
  * What is being sent about each pull request (ADR-266): an action, a comment,
@@ -15,8 +17,24 @@ export type PrSlot = "act" | "comment" | "rerun" | "hand" | `reply:${string}`;
 
 type Slots = ReadonlyMap<PrSlot, string>;
 
+/** Names one pull request as one account on one computer sees it. */
+export function prPlace(
+  machine: string | null,
+  accountId: string | null,
+  repo: ForgeRepoRef,
+  number: number,
+): string {
+  return JSON.stringify([machine, ...draftPlace(accountId ?? "", "pull", repo, number)]);
+}
+
 /** How a write left the pull request. */
 export type PrOutcome = {
+  /**
+   * What the write was sent with. A page that reads through another client by
+   * now, or was refused since, takes nothing of the answer but that it has to
+   * read again.
+   */
+  from?: ReadSource;
   /** The pull request after it, as the forge has it. */
   pr?: ForgePullRequest;
   /** What it did to the conversation. */

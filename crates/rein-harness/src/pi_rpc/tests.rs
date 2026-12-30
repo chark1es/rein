@@ -429,12 +429,22 @@ while read -r line; do
   id=$(printf '%s' "$line" | sed 's/.*"id":"\([^"]*\)".*/\1/')
   ok() { printf '{"id":"%s","type":"response","success":true,"data":%s}\n' "$id" "$1"; }
   case "$line" in
-    *'"get_state"'*) ok "{\"sessionId\":\"$session\",\"model\":$model,\"thinkingLevel\":\"high\"}" ;;
+    *'"get_state"'*)
+      if [ "$session" = fail ]; then
+        printf '{"id":"%s","type":"response","success":false}\n' "$id"
+        continue
+      fi
+      ok "{\"sessionId\":\"$session\",\"model\":$model,\"thinkingLevel\":\"high\"}" ;;
     *'"get_available_models"'*) ok "{\"models\":[$model]}" ;;
     *'"get_available_thinking_levels"'*) ok '{"levels":["off","high"]}' ;;
     *'"get_session_stats"'*) ok "{\"userMessages\":MESSAGES,\"assistantMessages\":0}" ;;
     *'"get_commands"'*) ok '{"commands":[{"name":"skill:docs"}]}' ;;
     *'"prompt"'*)
+      case "$line" in
+        *switch-session*) session=new-id ;;
+        *invalid-session*) session=../bad ;;
+        *failed-state*) session=fail ;;
+      esac
       ok '{"disposition":"started"}'
       echo '{"type":"agent_start"}'
       echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hi"}}'
@@ -536,6 +546,46 @@ done
         session.shutdown().await.expect("shutdown");
         assert!(session.is_closed());
         assert!(events.next().await.is_none(), "a shutdown is not a failure");
+    }
+
+    #[tokio::test]
+    async fn the_live_id_precedes_settlement_and_is_used_on_restart() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut session = started(folder.path(), 2, RuntimeMode::FullAccess, Some("old-id"))
+            .await
+            .unwrap();
+        let mut events = session.events();
+        for (text, changed) in [
+            ("switch-session", true),
+            ("invalid-session", false),
+            ("failed-state", false),
+        ] {
+            session
+                .send(UserInput {
+                    text: text.into(),
+                    attachments: Vec::new(),
+                })
+                .await
+                .unwrap();
+            let mut changes = Vec::new();
+            loop {
+                match events.next().await.unwrap() {
+                    HarnessEvent::SessionChanged { session_id } => changes.push(session_id),
+                    HarnessEvent::TurnCompleted { .. } => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(changes.len(), usize::from(changed));
+            assert_eq!(session.session_id().as_deref(), Some("new-id"));
+        }
+        let saved = session.session_id();
+        session.shutdown().await.unwrap();
+        let mut resumed = started(folder.path(), 2, RuntimeMode::FullAccess, saved.as_deref())
+            .await
+            .unwrap();
+        let args = std::fs::read_to_string(folder.path().join("args")).unwrap();
+        assert_eq!(args.trim(), "--session-id new-id --mode rpc");
+        resumed.shutdown().await.unwrap();
     }
 
     #[tokio::test]

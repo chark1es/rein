@@ -353,6 +353,7 @@ describe("savedLogFrom", () => {
           multi_select: false,
         },
       ],
+      answers: [[`use ${key}`]],
     } as unknown as StreamTurn["items"][number];
     const cache = new ThreadCache(memoryBackend());
     await cache.saveHost("local", snapshot("journal:jrn_a"));
@@ -721,9 +722,119 @@ describe("ThreadCache", () => {
     await cache.saveLogs("journal:jrn_a", [{ threadId: "t1", log: log([turn("a", "hi")]) }]);
 
     await cache.clearAll();
-    for (const store of ["hosts", "lists", "logs", "targets"] as const) {
+    for (const store of ["hosts", "lists", "logs"] as const) {
       expect(await backend.getAll(store)).toEqual([]);
     }
+    // Only the name of the new generation, which other tabs' writes are checked against.
+    expect(await backend.getAll("targets")).toEqual([
+      { key: "generation", id: expect.any(String) },
+    ]);
+  });
+
+  describe("a sign-out in another tab while this one writes", () => {
+    /** This tab, whose read of the host row is overtaken by the other tab's sign-out. */
+    const overtaken = async () => {
+      const idb = fakeIndexedDb();
+      const open = () => indexedDbBackend(idb.factory) ?? memoryBackend();
+      const other = new ThreadCache(open());
+      const backend = open();
+      let leaving = false;
+      const cache = new ThreadCache({
+        ...backend,
+        get: async (store, key) => {
+          const row = await backend.get(store, key);
+          if (leaving && store === "hosts") {
+            leaving = false;
+            await other.clearAll();
+          }
+          return row as never;
+        },
+      });
+      await cache.saveHost("machine:m_1", snapshot("journal:jrn_a", { machineId: "m_1" }));
+      await cache.saveLogs("journal:jrn_a", [{ threadId: "t1", log: log([turn("a", "hi")]) }]);
+      leaving = true;
+      const rows = () =>
+        ["hosts", "lists", "logs"].flatMap((store) => [
+          ...(idb.rows("rein-thread-cache", store)?.keys() ?? []),
+        ]);
+      return { cache, other, rows };
+    };
+    // Each has begun when the sign-out lands.
+    const writes: Array<[string, (cache: ThreadCache) => Promise<unknown>]> = [
+      ["a list", (cache) => cache.saveHost("machine:m_1", snapshot("journal:jrn_a"))],
+      ["a cursor", (cache) => cache.saveCursor("journal:jrn_a", 99)],
+      [
+        "an open thread",
+        (cache) =>
+          cache.saveLogs("journal:jrn_a", [{ threadId: "t2", log: log([turn("b", "late")]) }]),
+      ],
+      ["the use of a thread", (cache) => cache.loadLog("journal:jrn_a", "t1")],
+    ];
+
+    it.each(writes)("keeps nothing of %s", async (_what, write) => {
+      const { cache, other, rows } = await overtaken();
+      await write(cache);
+      expect(rows()).toEqual([]);
+      expect(await other.loadTarget("machine:m_1")).toBeNull();
+      // Nor of what this tab writes later; the other one goes on.
+      await cache.saveHost("machine:m_1", snapshot("journal:jrn_a"));
+      expect(rows()).toEqual([]);
+      await other.saveHost("machine:m_2", snapshot("journal:jrn_b"));
+      expect(await other.loadTarget("machine:m_2")).not.toBeNull();
+    });
+  });
+
+  describe("a computer removed in another tab while this one is connected to it", () => {
+    const tabs = () => {
+      const idb = fakeIndexedDb();
+      const open = () => new ThreadCache(indexedDbBackend(idb.factory) ?? memoryBackend());
+      return { here: open(), there: open() };
+    };
+    const saved = snapshot("journal:jrn_a", { machineId: "m_1" });
+    const opened = [{ threadId: "t1", log: log([turn("a", "hi")]) }];
+
+    it.each([
+      ["with something saved", true],
+      ["before anything was saved", false],
+    ])("is not saved again, %s", async (_when, first) => {
+      const { here, there } = tabs();
+      const pass = here.reach("machine:m_1", "journal:jrn_a");
+      const other = here.reach("machine:m_2", "journal:jrn_b");
+      await pass();
+      if (first) await here.saveHost("machine:m_1", saved, pass);
+      await there.clearTarget("machine:m_1");
+
+      expect(await here.saveHost("machine:m_1", saved, pass)).toBe(false);
+      expect(await here.saveCursor("journal:jrn_a", 99, pass)).toBe(false);
+      expect(await here.saveLogs("journal:jrn_a", opened, pass)).toBe(false);
+      // Nor after a reconnect, which the person did not ask for.
+      const again = here.reach("machine:m_1", "journal:jrn_a");
+      expect(await here.saveHost("machine:m_1", saved, again)).toBe(false);
+      expect(await there.loadHost("journal:jrn_a")).toBeNull();
+      expect(await there.loadTarget("machine:m_1")).toBeNull();
+      expect(await here.saveHost("machine:m_2", snapshot("journal:jrn_b"), other)).toBe(true);
+    });
+
+    it("is saved again by both once both know it left the account, and it is back", async () => {
+      const { here, there } = tabs();
+      await here.reach("machine:m_1", "journal:jrn_a")();
+      await there.reach("machine:m_1", "journal:jrn_a")();
+      await there.keepMachines(new Set());
+      await here.keepMachines(new Set());
+      for (const tab of [there, here]) {
+        const pass = tab.reach("machine:m_1", "journal:jrn_a");
+        expect(await tab.saveHost("machine:m_1", saved, pass)).toBe(true);
+      }
+    });
+
+    it("goes on being saved when its copy was only deleted, not forgotten", async () => {
+      const { here, there } = tabs();
+      const pass = here.reach("machine:m_1", "journal:jrn_a");
+      await here.saveHost("machine:m_1", saved, pass);
+      await there.leaveTargets((target) => target === "machine:m_1");
+      expect(await there.loadTarget("machine:m_1")).toBeNull();
+      expect(await here.saveHost("machine:m_1", saved, pass)).toBe(true);
+    });
   });
 
   it("forgets a machine that left the account and keeps the others", async () => {
@@ -749,6 +860,16 @@ describe("ThreadCache", () => {
       await cache.keepMachines(new Set(["m_mine"]));
     }
     expect((await cache.loadTarget("paired:key_a"))?.hostKey).toBe("journal:jrn_p");
+  });
+
+  it("keeps an older daemon reached by address whose host is named like a machine", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    // It names no journal, only the machine of an account that is not this one.
+    const pass = cache.reach(null, "machine:m_elsewhere");
+    await cache.saveHost(null, snapshot("machine:m_elsewhere"), pass);
+    await cache.keepMachines(new Set(["m_mine"]));
+    expect(await cache.loadHost("machine:m_elsewhere")).not.toBeNull();
+    expect(await cache.saveHost(null, snapshot("machine:m_elsewhere"), pass)).toBe(true);
   });
 
   it("keeps a host another target still points at when its machine leaves", async () => {

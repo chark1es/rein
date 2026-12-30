@@ -5,6 +5,7 @@ import type { BrowserAgentSettings } from "./BrowserAgentSettings";
 import type { BrowserOp } from "./BrowserOp";
 import type { DeviceStreamEnd } from "./DeviceStreamEnd";
 import type { Event } from "./Event";
+import type { GitFileStatus } from "./GitFileStatus";
 import type { HarnessModelCatalog } from "./HarnessModelCatalog";
 import type { HarnessSetupEvent } from "./HarnessSetupEvent";
 import type { HarnessUpdateEvent } from "./HarnessUpdateEvent";
@@ -33,7 +34,27 @@ export type ServerFrame = { "kind": "thread_moves_changed",
 /**
  * Whether new moves are allowed.
  */
-enabled: boolean, } | { "kind": "response", 
+enabled: boolean, } | { "kind": "folder_badges", 
+/**
+ * Requested workspace.
+ */
+workspace: string, 
+/**
+ * Requested directory.
+ */
+path: string, 
+/**
+ * Opaque id from the request.
+ */
+listing_id: string, 
+/**
+ * Dirty entries only.
+ */
+badges: Array<[string, GitFileStatus]>, } | { "kind": "git_status_changed", 
+/**
+ * Workspace to refresh.
+ */
+workspace: string, } | { "kind": "response", 
 /**
  * The `id` from the request being answered.
  */

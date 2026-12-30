@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
+
+await ensureNamespaces(["thread"]);
 
 const sent = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 

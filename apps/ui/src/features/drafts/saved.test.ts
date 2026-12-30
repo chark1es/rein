@@ -5,11 +5,11 @@ import {
   attachmentStorageKey,
   newThreadTrayKey,
   type StoredAttachment,
-} from "@/features/attachments/persistence";
+} from "@/features/attachments/trayIndex";
 import { referencesKey } from "@/lib/composerReferences";
 import { DRAFT_MAX_AGE_MS, draftStorageKey } from "@/lib/drafts";
 
-const uploads = vi.hoisted(() => ({ loaded: 0, clients: 0 }));
+const uploads = vi.hoisted(() => ({ loaded: 0, clients: 0, writes: 0, stashes: 0 }));
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => {
     uploads.clients += 1;
@@ -24,6 +24,15 @@ vi.mock("@/lib/store/appStore", () => ({
 vi.mock("@/features/attachments/use-attachments", async (importOriginal) => {
   uploads.loaded += 1;
   return await importOriginal<typeof import("@/features/attachments/use-attachments")>();
+});
+
+vi.mock("@/features/attachments/persistence", async (importOriginal) => {
+  uploads.writes += 1;
+  return await importOriginal<typeof import("@/features/attachments/persistence")>();
+});
+vi.mock("@/lib/promptStash", async (importOriginal) => {
+  uploads.stashes += 1;
+  return await importOriginal<typeof import("@/lib/promptStash")>();
 });
 
 const HOSTS = new Set(["host_a"]);
@@ -57,6 +66,8 @@ beforeEach(async () => {
   vi.resetModules();
   uploads.loaded = 0;
   uploads.clients = 0;
+  uploads.writes = 0;
+  uploads.stashes = 0;
   saved = await import("./saved");
 });
 afterEach(() => vi.restoreAllMocks());
@@ -74,7 +85,7 @@ describe("savedNewThreadDrafts", () => {
       ["/words", "Fix it"],
       ["/v1.2/chips", "Other thread"],
     ]);
-    expect(uploads).toEqual({ loaded: 0, clients: 0 });
+    expect(uploads).toEqual({ loaded: 0, clients: 0, writes: 0, stashes: 0 });
     expect(stored()).toBe(before);
   });
 

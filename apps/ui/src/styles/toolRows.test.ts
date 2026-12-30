@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
  * Chromium against this stylesheet), so the meta is capped and ellipsised.
  */
 describe("tool rows", () => {
-  const css = readFileSync(new URL("./quiet.css", import.meta.url), "utf8");
+  const css = readFileSync(new URL("./toolRows.css", import.meta.url), "utf8");
 
   function rule(selector: string): string {
     const start = css.indexOf(selector);
@@ -40,5 +40,29 @@ describe("tool rows", () => {
 
   it("keeps the chevron from shrinking", () => {
     expect(rule(".q-tool .q-icon.chev {")).toMatch(/flex: none/);
+  });
+
+  it("animates a running row with transforms alone, and only where motion is wanted", () => {
+    // A moving background is painted again on every step, on the main thread,
+    // for as long as the tool runs.
+    const endless = [...css.matchAll(/animation:\s*([\w-]+)[^;]*\binfinite\b/g)].map(
+      (match) => match[1] as string,
+    );
+    expect(endless).toContain("q-tool-shine");
+    expect(endless).toContain("q-tool-shine-words");
+    for (const name of endless) {
+      const start = css.indexOf(`@keyframes ${name} {`);
+      expect(start, name).toBeGreaterThan(-1);
+      const frames = css.slice(start, css.indexOf("\n}\n", start));
+      expect(frames, name).not.toMatch(/background|width|height|left|right|top|bottom/);
+    }
+    expect(rule(".q-tool-shine {")).toMatch(/display: none/);
+  });
+
+  it("lights every word of a running row, a fold's kinds included", () => {
+    // More specific than the row's own colours, or the highlight is invisible.
+    const words = css.indexOf(".q-tool[data-running] .q-tool-shine-words > * {");
+    expect(words).toBeGreaterThan(css.indexOf(".q-tool-group .tgt.kinds {"));
+    expect(rule(".q-tool[data-running] .q-tool-shine-words > * {")).toMatch(/color: var\(--fg\)/);
   });
 });

@@ -1,4 +1,5 @@
 import { type RefObject, useLayoutEffect, useState } from "react";
+import { observeResize } from "@/lib/observeResize";
 
 /** One segment button's natural width: padding plus its parts side by side. */
 export type SegmentItem = { padding: number; gap: number; parts: number[] };
@@ -59,8 +60,8 @@ export function useSegmentFit(ref: RefObject<HTMLElement | null>, key: string): 
     void key;
     const update = () => setFit(measure(segment));
     update();
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
-    observer?.observe(segment);
+    // In the same frame: the last tab would stand past the edge for one.
+    const stop = observeResize(segment, update);
     // Widths change once the web font arrives.
     let live = true;
     void document.fonts?.ready.then(() => {
@@ -68,7 +69,7 @@ export function useSegmentFit(ref: RefObject<HTMLElement | null>, key: string): 
     });
     return () => {
       live = false;
-      observer?.disconnect();
+      stop();
     };
   }, [ref, key]);
   return fit;

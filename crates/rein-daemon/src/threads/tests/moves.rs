@@ -546,6 +546,7 @@ async fn a_pull_never_moves_what_was_checked_out_during_its_fetch() {
         next_turn_status(&mut events).await;
         let main = run(dir, &["rev-parse", "main"]);
         let expect = rein_protocol::GitTarget {
+            head_commit: None,
             branch: "feature".into(),
             push_remote: None,
             push_url: None,

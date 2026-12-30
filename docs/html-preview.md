@@ -115,7 +115,7 @@ An agent has two tools for a page of its own
   (240 to 1600, 720 by default) and `appearance` (`light` or `dark`) choose the frame. You see
   nothing of it.
 - **`rein__html_render`** puts the finished page in the conversation, under the call, interactive.
-  It is named by its `title`. The frame follows the content's height up to 2000 px; a longer page
+  It is named by its `title`. The frame follows the content's height up to 2000 px, and stands behind a placeholder until that is known; a longer page
   scrolls inside it.
 
 Both take the page as `html`, or as a `path` to an `.html` file inside the thread's folder (a link

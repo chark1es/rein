@@ -17,6 +17,7 @@ import type {
   SubagentView,
   ThreadId,
 } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { threadHarnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
 import { getClient, newStartId, pushToast, threadTarget } from "@/lib/store/appStore";
@@ -82,12 +83,16 @@ export function useNativeTranscript(
     let cancelled = false;
     let timer: number | undefined;
     let current: NativeSubagentTranscript | null = null;
+    // Whose cursor `current` holds. Another client starts from the beginning.
+    let from: ReinClient | null = null;
     const read = async () => {
       const { threadId: own, client } = threadTarget(threadId);
       if (!client) {
         setState((previous) => ({ ...previous, loading: false, error: null }));
         return;
       }
+      if (client !== from) current = null;
+      from = client;
       try {
         const response = await client.request({
           type: "subagent",

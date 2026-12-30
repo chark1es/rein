@@ -93,8 +93,11 @@ export function cancelSpeechDownload(): Promise<void> {
   return change({ type: "cancel_download" });
 }
 
-export function removeSpeechModel(modelId: string): Promise<void> {
-  return change({ type: "remove", model_id: modelId });
+export function removeSpeechModel(model: LocalSpeechModel): Promise<void> {
+  return change({
+    type: model.state === "absent" ? "remove_partial" : "remove",
+    model_id: model.id,
+  });
 }
 
 /** Picks the model dictation uses on that computer; `null` stops using one. */
@@ -131,6 +134,7 @@ export function pickedSpeechModel(value: LocalSpeechState): LocalSpeechModel | n
  * cannot run, the host does not fall back to a service (`serviceReady`).
  */
 export function hostCanTranscribe(view: LocalSpeechView | null, serviceReady: boolean): boolean {
+  if (view?.choice_required) return false;
   if (!view?.selected) return serviceReady;
   return view.models.some((model) => model.id === view.selected && model.state === "ready");
 }

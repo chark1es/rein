@@ -231,7 +231,7 @@ pub fn probe_health(port: u16, timeout: Duration, cancelled: &dyn Fn() -> bool) 
         || stream
             .write_all(
                 format!(
-                    "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                    "GET /healthz?probe=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
                 )
                 .as_bytes(),
             )
@@ -1614,9 +1614,14 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            let mut request = [0u8; 1024];
-            let _ = socket.read(&mut request);
-            let body = r#"{"status":"ok","version":"2.7.0"}"#;
+            let expected = format!(
+                "GET /healthz?probe=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            let mut request = vec![0; expected.len()];
+            socket.read_exact(&mut request).unwrap();
+            assert_eq!(request, expected.as_bytes());
+            // An older daemon ignores the query and includes diagnostics.
+            let body = r#"{"status":"ok","version":"2.7.0","threads":25}"#;
             let _ = write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

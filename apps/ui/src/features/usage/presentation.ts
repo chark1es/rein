@@ -6,16 +6,8 @@ import type {
   UsageGroupBy,
 } from "@/gen";
 import { harnessFromKey, harnessLabel } from "@/lib/entities";
-import {
-  activeLocale,
-  formatClock,
-  formatClockUnit,
-  formatCountdown,
-  formatDateTime,
-  formatList,
-  formatNumber,
-  i18n,
-} from "@/lib/i18n";
+import { activeLocale, formatDateTime, formatList, formatNumber, i18n } from "@/lib/i18n";
+import { formatClock, formatClockUnit, formatCountdown } from "@/lib/i18n/durations";
 
 const SERIES_COLORS = ["var(--s1)", "var(--s2)", "var(--s3)", "var(--s4)"];
 

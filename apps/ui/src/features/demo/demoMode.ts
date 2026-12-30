@@ -7,14 +7,15 @@
  * by IANA, so it can never be a real rein-connect deployment).
  *
  * This module is read synchronously while the app boots, before any store
- * exists, so it keeps no state of its own beyond one `localStorage` record and
- * imports nothing that reads storage when it loads.
+ * exists, so it imports nothing that reads storage when it loads.
  *
- * Demo state never reaches a real session: entering takes a snapshot of this
- * origin's `localStorage` on the next start, and exiting puts that snapshot
- * back on the start after, so whatever the demo wrote (drafts, layout,
- * thread choices) is gone. Both happen at start-up, after the previous page
- * has flushed its own writes on `pagehide`.
+ * The demo has storage of its own (ADR-321): from its first import on, the page
+ * that runs it sees only keys and databases under {@link DEMO_NAMESPACE}. It
+ * finds nothing of the real session, neither its drafts nor what is kept of its
+ * computers, and changes nothing of it. One `localStorage` record, outside that
+ * namespace, says that the next start runs it. Leaving removes both, at the start
+ * after, when the demo's page has written its last. A page decides once, at its
+ * start, which of the two it is, whatever another tab enters or leaves later.
  *
  * The hosted web app (ADR-098) never runs the demo in its own document: it
  * holds real credentials, and the demo belongs in the relay's sandboxed
@@ -29,6 +30,7 @@ import {
   removeSessionState,
   writeSessionState,
 } from "@/lib/platform/sessionState";
+import { installStorageNamespace, namespacedStorage } from "@/lib/platform/storageNamespace";
 import { withBase } from "@/lib/router";
 
 export const DEMO_HOST = "demo.example.com";
@@ -37,6 +39,8 @@ export const DEMO_CONNECT_URL = `https://${DEMO_HOST}`;
 export const DEMO_SCENARIO = "demo";
 
 const DEMO_KEY = "rein.demo";
+/** What the demo's keys begin with, and its databases' names end with. */
+export const DEMO_NAMESPACE = "rein-demo/";
 /** The relay URL to show again after the demo, for one start in this tab. */
 const RETURN_URL_KEY = "rein.demo.return-connect-url";
 
@@ -46,9 +50,17 @@ type DemoRecord = {
   phase: DemoPhase;
   /** The relay URL in the field before the demo URL replaced it. */
   previousConnectUrl: string | null;
-  /** This origin's `localStorage` from before the demo, keys and values. */
+  /**
+   * The real session's `localStorage`, from a build that ran the demo in its
+   * place: it is put back.
+   */
   snapshot?: Record<string, string>;
 };
+
+/** Whether this page runs the demo, decided at its start; null before that. */
+let runsDemo: boolean | null = null;
+/** The real session's storage, where the record is, while this page has the demo's. */
+let outside: Storage | null = null;
 
 /**
  * Whether a typed relay URL is the demo switch.
@@ -68,7 +80,7 @@ export function isDemoConnectUrl(raw: string | null | undefined): boolean {
 
 function storage(): Storage | null {
   try {
-    return typeof window === "undefined" ? null : window.localStorage;
+    return outside ?? (typeof window === "undefined" ? null : window.localStorage);
   } catch {
     return null;
   }
@@ -124,19 +136,16 @@ function removeRecord(): void {
 export function isDemoMode(): boolean {
   // The hosted app never runs the demo in its own document (ADR-098).
   if (isHostedWeb()) return false;
-  return readRecord()?.phase === "active";
+  return runsDemo ?? readRecord()?.phase === "active";
 }
 
 /**
  * Finishes a demo switch at start-up; `features/demo/boot.ts` runs it before
  * any other module reads storage.
  *
- * Entering: remember the real session's `localStorage` and turn the demo on.
- * If the snapshot cannot be stored (a full or locked storage), the demo stays
- * off rather than risk writing over the real session.
- *
- * Exiting: put the snapshot back exactly, which also removes the demo record,
- * and leave the earlier relay URL for the sign-in form to show.
+ * Entering turns the demo on, in storage of its own. Where the record cannot be
+ * written the demo stays off. Exiting removes what the demo stored, and leaves
+ * the earlier relay URL for the sign-in form to show.
  *
  * The hosted app (ADR-098) has no demo to enter or keep: a record an earlier
  * build left, in any phase, is removed with its snapshot and never
@@ -146,52 +155,81 @@ export function isDemoMode(): boolean {
  */
 export function settleDemoStorage(): void {
   const record = readRecord();
+  runsDemo = false;
   if (!record) return;
   if (isHostedWeb()) {
     removeRecord();
     return;
   }
-  if (record.phase === "active") return;
   const store = storage();
   if (!store) return;
-  if (record.phase === "entering") {
-    const snapshot: Record<string, string> = {};
-    try {
-      for (let index = 0; index < store.length; index += 1) {
-        const key = store.key(index);
-        if (key === null || key === DEMO_KEY) continue;
-        const value = store.getItem(key);
-        if (value !== null) snapshot[key] = value;
-      }
-    } catch {
+  // An earlier build's demo wrote over the real session. Until all of that is
+  // back, the record keeps it, and this start is the demo's, which touches none.
+  const isBack = !record.snapshot || putBack(store, record.snapshot);
+  if (record.phase === "exiting" && isBack) {
+    leaveDemo(record);
+    return;
+  }
+  if (isBack && (record.phase === "entering" || record.snapshot)) {
+    const { previousConnectUrl } = record;
+    if (!writeRecord({ phase: "active", previousConnectUrl })) {
       removeRecord();
       return;
     }
-    if (
-      !writeRecord({ phase: "active", previousConnectUrl: record.previousConnectUrl, snapshot })
-    ) {
-      removeRecord();
-    }
-    return;
+    // What a tab still in the demo wrote after the last one left it.
+    emptyDemoKeys();
   }
-  restoreSnapshot(record);
+  outside = store;
+  installStorageNamespace(window, DEMO_NAMESPACE);
+  runsDemo = true;
 }
 
-/** Puts the real session's storage back, which also drops the demo record. */
-function restoreSnapshot(record: DemoRecord): void {
-  const store = storage();
+/**
+ * Puts the real session's storage back, beside the record that has it. False when
+ * storage did not take all of it: doing it again starts over, and loses nothing.
+ */
+function putBack(store: Storage, snapshot: Record<string, string>): boolean {
   try {
-    if (store && record.snapshot) {
-      store.clear();
-      for (const [key, value] of Object.entries(record.snapshot)) store.setItem(key, value);
-    } else {
-      removeRecord();
+    const keys = Array.from({ length: store.length }, (_, index) => store.key(index));
+    for (const key of keys) {
+      // First what the demo added, for the room it takes.
+      if (key !== null && key !== DEMO_KEY && !(key in snapshot)) store.removeItem(key);
     }
+    for (const [key, value] of Object.entries(snapshot)) {
+      if (key !== DEMO_KEY && store.getItem(key) !== value) store.setItem(key, value);
+    }
+    return true;
   } catch {
-    removeRecord();
+    return false;
   }
-  if (record.previousConnectUrl && !isDemoConnectUrl(record.previousConnectUrl)) {
-    writeSessionState(RETURN_URL_KEY, record.previousConnectUrl);
+}
+
+function emptyDemoKeys(): void {
+  for (const area of [storage, () => window.sessionStorage]) {
+    try {
+      const inner = area();
+      if (inner) namespacedStorage(inner, DEMO_NAMESPACE).clear();
+    } catch {
+      // Refused: nothing could be written there either.
+    }
+  }
+}
+
+/** Removes everything the demo stored. For a page that does not run it. */
+function leaveDemo({ previousConnectUrl }: DemoRecord): void {
+  removeRecord();
+  emptyDemoKeys();
+  void emptyDemoDatabases().catch(() => undefined);
+  if (previousConnectUrl && !isDemoConnectUrl(previousConnectUrl)) {
+    writeSessionState(RETURN_URL_KEY, previousConnectUrl);
+  }
+}
+
+async function emptyDemoDatabases(): Promise<void> {
+  // Not every browser lists them; what is left there is sample data.
+  const all = (await window.indexedDB?.databases?.()) ?? [];
+  for (const { name } of all) {
+    if (name?.endsWith(`@${DEMO_NAMESPACE}`)) window.indexedDB.deleteDatabase(name);
   }
 }
 
@@ -290,7 +328,7 @@ export function enterDemoMode(previousConnectUrl: string | null): boolean {
   return true;
 }
 
-/** Leaves the demo: the next start restores the real session's storage. */
+/** Leaves the demo: the next start is the real session's again. */
 export function exitDemoMode(): void {
   const record = readRecord();
   if (!record) return;
@@ -298,8 +336,10 @@ export function exitDemoMode(): void {
     // Never started: there is nothing of the demo to wipe.
     removeRecord();
   } else if (!writeRecord({ ...record, phase: "exiting" })) {
-    // Storage refused the marker: restore now rather than keep demo data.
-    restoreSnapshot(record);
+    // Storage refused the marker: the next start is the real session's all the
+    // same, unless that is still in the record alone.
+    const store = storage();
+    if (!record.snapshot || (store && putBack(store, record.snapshot))) leaveDemo(record);
   }
   demoNavigation.restart();
 }

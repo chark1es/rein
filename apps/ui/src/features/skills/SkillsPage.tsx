@@ -1,3 +1,7 @@
+import "@/styles/pages.css";
+import "@/styles/viewParts.css";
+
+import { SwapLabel } from "@/components/common/SwapLabel";
 import "@/styles/settings.css";
 import {
   ChevronRightIcon,
@@ -22,7 +26,8 @@ import type { SkillConflict, SkillDuplicate, SkillInventory, SkillPlace, SkillTw
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { HARNESS_LABELS } from "@/lib/entities";
-import { formatList, formatRelativeTime } from "@/lib/i18n";
+import { formatList } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { useRemote } from "../remote/remoteStore";
@@ -205,7 +210,10 @@ function Conflicts({ conflicts }: { conflicts: SkillConflict[] }) {
                   ).finally(() => setBusy((current) => ({ ...current, [conflict.id]: false })));
                 }}
               >
-                {busy[conflict.id] ? t("skills.conflicts.settling") : t("skills.conflicts.resolve")}
+                <SwapLabel
+                  labels={[t("skills.conflicts.resolve"), t("skills.conflicts.settling")]}
+                  on={busy[conflict.id] ?? false}
+                />
               </Button>
             </div>
           );
@@ -301,11 +309,14 @@ function DuplicateCard({ duplicate }: { duplicate: SkillDuplicate }) {
         disabled={pending || !keep}
         onClick={() => void resolveSkillDuplicate(duplicate.name, keep)}
       >
-        {pending
-          ? t("skills.duplicates.fixing")
-          : duplicate.same_version
-            ? t("skills.duplicates.fix")
-            : t("skills.duplicates.keepSelected")}
+        <SwapLabel
+          labels={[
+            t("skills.duplicates.keepSelected"),
+            t("skills.duplicates.fixing"),
+            t("skills.duplicates.fix"),
+          ]}
+          on={pending ? 1 : duplicate.same_version ? 2 : 0}
+        />
       </Button>
     </div>
   );

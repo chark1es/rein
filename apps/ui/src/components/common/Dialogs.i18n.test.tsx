@@ -2,7 +2,8 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ensureNamespaces, formatDuration, setLocalePreference } from "@/lib/i18n";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
+import { formatDuration } from "@/lib/i18n/durations";
 
 const mcp = vi.hoisted(() => ({ removeMcpServer: vi.fn(async () => false) }));
 
@@ -33,7 +34,7 @@ import { sourceLabel } from "@/features/skills/SkillDialogs";
 import type { McpServerView } from "@/gen";
 import { stubPhoneLayout, stubPopupApis } from "@/test/popups";
 
-await ensureNamespaces(["dialogs", "library"]);
+await ensureNamespaces(["dialogs", "library", "thread"]);
 
 beforeEach(() => {
   stubPopupApis();

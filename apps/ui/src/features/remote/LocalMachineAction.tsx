@@ -10,6 +10,7 @@
  */
 
 import { useTranslation } from "react-i18next";
+import { Tip } from "@/components/ui/tooltip";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { cn } from "@/lib/utils";
 import { bringThisComputerToFront, forgetMachine, useRemote } from "./remoteStore";
@@ -48,7 +49,7 @@ export function UseThisMachineButton({
   // The desktop keeps every computer connected (ADR-115): using this one
   // brings it to the front and leaves the other connected; disconnecting
   // removes the other from this device.
-  const act = onUseLocal ?? (disconnect ? forgetMachine : bringThisComputerToFront);
+  const act = onUseLocal ?? (disconnect ? () => forgetMachine() : bringThisComputerToFront);
   const label = mobile
     ? t("disconnect")
     : verb === "disconnect"
@@ -65,15 +66,19 @@ export function UseThisMachineButton({
       ? t("useLocalLabel", { name })
       : t("useThisLabel", { name });
   return (
-    <button
-      type="button"
-      className={cn("q-btn ghost", className)}
-      style={{ height: 24 }}
-      title={mobile ? t("mobileTitle", { name }) : t("desktopTitle", { name })}
-      aria-label={ariaLabel}
-      onClick={act}
+    <Tip
+      label={mobile ? t("mobileTitle", { name }) : t("desktopTitle", { name })}
+      type="description"
     >
-      {label}
-    </button>
+      <button
+        type="button"
+        className={cn("q-btn ghost", className)}
+        style={{ height: 24 }}
+        aria-label={ariaLabel}
+        onClick={act}
+      >
+        {label}
+      </button>
+    </Tip>
   );
 }

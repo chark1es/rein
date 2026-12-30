@@ -23,6 +23,8 @@
   },
   "accountsFailed": "Forge accounts did not load",
   "listFailed": "The pull requests did not load",
+  "notReadAgain": "This could not be read again, so it may be out of date.",
+  "notReadYet": "This page is still being read, so nothing was sent. Try again in a moment.",
   "empty": {
     "open": "No pull requests",
     "review": "No reviews waiting",
@@ -54,7 +56,8 @@
   "reviewChip": {
     "changes_requested": "Changes requested",
     "approved": "Approved",
-    "commented": "Review comments"
+    "commented": "Review comments",
+    "unknown": "Review unknown"
   },
   "mergeable": {
     "mergeable": "No conflicts",
@@ -89,7 +92,6 @@
   "detail": {
     "label": "Pull request",
     "failed": "This pull request did not load",
-    "noDetail": "The forge returned no detail.",
     "notRead": "#{{number}} could not be read again, so this page may be out of date.",
     "back": "Back to list",
     "breadcrumb": "Breadcrumb",
@@ -312,7 +314,9 @@
     "binary": "Binary file",
     "truncated": "Patch truncated by the forge",
     "noPatch": "No inline patch",
-    "loadMore": "Load more files"
+    "loadMore": "Load more files",
+    "showMore_one": "Show the last line",
+    "showMore_other": "Show more · {{count, number}} lines not shown"
   },
   "side": {
     "merge": "Merge",
@@ -520,7 +524,8 @@
     "askTitle_other": "Close {{count, number}} pull requests?",
     "askBody": "They close without merging. Branches stay, and you can reopen them.",
     "askConfirm_one": "Close {{count, number}} pull request",
-    "askConfirm_other": "Close {{count, number}} pull requests"
+    "askConfirm_other": "Close {{count, number}} pull requests",
+    "moved": "It has changed since this list was read, so nothing was sent. Refresh the list and look again."
   },
   "viewed": {
     "label": "Viewed",
@@ -608,6 +613,8 @@
     "toolsFailed": "What you can change here did not load.",
     "draft": "Draft, not submitted yet",
     "addToReview": "Add to review",
+    "notStored": "This device's storage is full or blocked, so the comment was not added. Try again, or keep it until you close or reload rein.",
+    "keepForNow": "Keep until reload",
     "commentOnLine": "Comment on line {{line}}",
     "review": "Review",
     "reviewCount_one": "Review with {{count, number}} comment",
@@ -638,5 +645,27 @@
       "approve": "Pull request approved.",
       "request_changes": "Changes requested."
     }
+  },
+  "kept": {
+    "title": "Text you have not sent",
+    "refused": "This cannot be read now. What you wrote stays on this device until you discard it.",
+    "kind": {
+      "line": "Comment on a line",
+      "reply": "Reply",
+      "comment": "Comment",
+      "edit": "Edit",
+      "summary": "Review summary"
+    },
+    "gone": "The commit, line or conversation it was written for is not here any more.",
+    "later": "Its file is not loaded.",
+    "open": "Open the file",
+    "discard": "Discard",
+    "unread": "What it was written for could not be read.",
+    "unclaimed": "A review was started here on this device, before rein kept which account wrote it.",
+    "claim": "It is from this account"
+  },
+  "reviewsPartial": {
+    "held": "Some reviews could not be read, so rein cannot tell whether an approval still stands. Merging waits until they are read.",
+    "unknown": "Some reviews could not be read. The verdict is unknown."
   }
 }

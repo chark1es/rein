@@ -12,6 +12,10 @@
   "tryAgain": "Volver a intentarlo",
   "copy": "Copiar",
   "copied": "Copiado",
+  "copyFailed": {
+    "title": "No se pudo copiar",
+    "description": "El navegador lo rechazó. Selecciona el texto y cópialo tú."
+  },
   "close": "Cerrar",
   "back": "Atrás",
   "edit": "Editar",

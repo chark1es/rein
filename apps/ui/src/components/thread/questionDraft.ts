@@ -3,6 +3,7 @@ import { useEffect, useSyncExternalStore } from "react";
 import { approvalPromptText } from "@/features/subagents/subagentStore";
 import type { ApprovalQuestion, ApprovalQuestionOption } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
+import { wordsLeftOut } from "@/lib/answerApproval";
 import { type ApprovalDraft, approvalDrafts, type QuestionAnswer } from "@/lib/sideDrafts";
 import { useApp } from "@/lib/store/appStore";
 import type { ApprovalItem } from "@/lib/store/projection";
@@ -69,12 +70,6 @@ export type QuestionDraft = {
   /** What to change in a plan before it is approved. */
   feedback: string;
   setFeedback: (text: string) => void;
-  /**
-   * The card is answered without what was typed (Skip, Approve plan). An
-   * answer that did not go, or may not have, leaves nothing behind: the words
-   * are handed back like any others.
-   */
-  leave: (answer: Promise<boolean>) => void;
 };
 
 const NO_ANSWER: QuestionAnswer = { picked: [], text: "" };
@@ -104,11 +99,12 @@ export function useQuestionDraft(approval: ApprovalItem, threadId: string): Ques
       () => approvalDrafts.read(key),
       () => null,
     ) ?? EMPTY;
-  const save = (next: Omit<ApprovalDraft, "left">) => {
+  const save = (next: Pick<ApprovalDraft, "answers" | "feedback">) => {
     const empty =
       next.feedback === "" &&
       next.answers.every((answer) => answer.text === "" && answer.picked.length === 0);
-    approvalDrafts.write(key, empty ? null : next);
+    // What an answer on its way carried stays noted: it may have arrived.
+    approvalDrafts.write(key, empty ? null : { ...approvalDrafts.read(key), ...next });
   };
   const change = (
     index: number,
@@ -172,30 +168,14 @@ export function useQuestionDraft(approval: ApprovalItem, threadId: string): Ques
     feedback: saved.feedback,
     setFeedback: (feedback) =>
       save({ answers: (approvalDrafts.read(key) ?? EMPTY).answers, feedback }),
-    leave: (answer) => {
-      const current = approvalDrafts.read(key);
-      if (!current) return;
-      approvalDrafts.write(key, { ...current, left: true });
-      void answer.then((taken) => {
-        const now = taken ? null : approvalDrafts.read(key);
-        if (now?.left) approvalDrafts.write(key, { answers: now.answers, feedback: now.feedback });
-      });
-    },
   };
-}
-
-/** The words a person typed for an approval, without the suggestions picked. */
-function typedWords(draft: ApprovalDraft): string {
-  return [...draft.answers.map((answer) => answer.text), draft.feedback]
-    .map((text) => text.trim())
-    .filter(Boolean)
-    .join("\n");
 }
 
 /**
  * Forgets what was typed for `threadId`'s approvals once they are answered,
  * here or on another device. One that ended with nobody answering it (its turn
- * stopped, ADR-196) hands its words to `onWords` instead, as T3 Code does.
+ * stopped, ADR-196) hands its words to `onWords` instead, as T3 Code does, and
+ * one answered here without them hands over what it left out (ADR-310).
  */
 export function useTypedAnswersBack(
   host: string,
@@ -211,8 +191,8 @@ export function useTypedAnswersBack(
       const state = approvals[approvalId];
       if (state?.status !== "resolved") continue;
       approvalDrafts.write([host, threadId, approvalId], null);
-      const words = typedWords(value);
-      if (state.withdrawn && !value.left && words) latest.current(words);
+      const words = wordsLeftOut(value, state.withdrawn === true);
+      if (words) latest.current(words);
     }
   }, [approvals, host, threadId]);
 }

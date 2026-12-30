@@ -5,11 +5,13 @@
  *
  * They follow the drafts' rules (`drafts.ts`): kept on this device per host
  * and thread, written soon after typing and when the page is hidden, dropped
- * after 30 days, and held in memory when storage refuses them. Each entry is
- * its own key, so two windows on different threads never erase each other's.
+ * after 30 days (never while their computer refuses this device), and held in
+ * memory when storage refuses them. Each entry is its own key, so two windows on
+ * different threads never erase each other's.
  */
 import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } from "./drafts";
 import { freeSpareBytes } from "./spareBytes";
+import { hostRefused } from "./store/refusals";
 
 /** Entries kept per store; the oldest go first. */
 const MAX_ENTRIES = 100;
@@ -36,11 +38,15 @@ function browserStorage(): Storage | null {
   }
 }
 
-/** A store under `prefix`; `parse` refuses a stored value it cannot use. */
+/**
+ * A store under `prefix`; `parse` refuses a stored value it cannot use, and
+ * `hostIn` says which part of a key names the host an entry is about.
+ */
 export function createSideDrafts<T>(
   prefix: string,
   parse: (value: unknown) => T | null,
   now: () => number = Date.now,
+  hostIn: (parts: readonly string[]) => string | undefined = ([host]) => host,
 ): SideDrafts<T> {
   const entries = new Map<string, Entry<T>>();
   const pending = new Set<string>();
@@ -63,6 +69,15 @@ export function createSideDrafts<T>(
     }
   }
 
+  /** The host an entry is about. */
+  function hostOf(key: string): string {
+    try {
+      return hostIn(key.slice(prefix.length).split(".").map(decodeURIComponent)) ?? "";
+    } catch {
+      return "";
+    }
+  }
+
   function removeStored(key: string): void {
     try {
       browserStorage()?.removeItem(key);
@@ -81,7 +96,8 @@ export function createSideDrafts<T>(
       for (const key of keys) {
         if (!key?.startsWith(prefix)) continue;
         const entry = parseEntry(storage.getItem(key));
-        if (entry && now() - entry.updatedAt <= DRAFT_MAX_AGE_MS) entries.set(key, entry);
+        if (entry && (now() - entry.updatedAt <= DRAFT_MAX_AGE_MS || hostRefused(hostOf(key))))
+          entries.set(key, entry);
         else removeStored(key);
       }
     } catch {
@@ -191,9 +207,19 @@ export type ApprovalDraft = {
   answers: QuestionAnswer[];
   /** What to change in a plan. */
   feedback: string;
-  /** Skipped or approved here without these words: they are not handed back. */
+  /** A plan approved here: its feedback goes with it, and is not handed back. */
   left?: boolean;
+  /** The words the last answer sent from here carried, trimmed (`answerApproval`). */
+  carried?: { answers: string[]; feedback: string };
 };
+
+function isCarried(value: ApprovalDraft["carried"]): value is NonNullable<typeof value> {
+  return (
+    typeof value?.feedback === "string" &&
+    Array.isArray(value.answers) &&
+    value.answers.every((text) => typeof text === "string")
+  );
+}
 
 /** By host, thread and approval. */
 export const approvalDrafts = createSideDrafts<ApprovalDraft>(
@@ -212,6 +238,7 @@ export const approvalDrafts = createSideDrafts<ApprovalDraft>(
           answers: draft.answers,
           feedback: draft.feedback,
           ...(draft.left === true ? { left: true } : {}),
+          ...(isCarried(draft.carried) ? { carried: draft.carried } : {}),
         }
       : null;
   },
@@ -236,13 +263,18 @@ export type FormDraft = Readonly<Record<string, string>>;
 /**
  * Text typed in a form and not sent yet: by the form's name, then by what the
  * form is about (its repository, host and thread). A dialog that closes, or a
- * view that moves on, loses none of it; `useFormDraft` reads it.
+ * view that moves on, loses none of it; `useFormDraft` reads it. A form about a
+ * thread names its host next, but for `open-pr`, which names the repository first.
  */
-export const formDrafts = createSideDrafts<FormDraft>("rein.form-draft.v1.", (value) =>
-  value !== null &&
-  typeof value === "object" &&
-  !Array.isArray(value) &&
-  Object.values(value).every((text) => typeof text === "string")
-    ? (value as FormDraft)
-    : null,
+export const formDrafts = createSideDrafts<FormDraft>(
+  "rein.form-draft.v1.",
+  (value) =>
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.values(value).every((text) => typeof text === "string")
+      ? (value as FormDraft)
+      : null,
+  Date.now,
+  ([form, first, second]) => (form === "open-pr" ? second : first),
 );

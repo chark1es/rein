@@ -9,6 +9,13 @@ Open **Settings → Scheduled tasks** to create one. For a job with several step
 waits for your answer in the middle, use a [workflow](workflows.md). The list shows the schedule,
 the next real run, the last outcome and whether the task is enabled.
 
+An open editor follows the task: a field you have not touched shows what another device changed it
+to, and **Save task** sends only your changes over the task as it is then. A task paused elsewhere
+stays paused when you rename it here. When both changed the same thing, the editor names it and
+saves nothing; saving again takes your version. A schedule with its time zone and filters counts as
+one thing, and so does a harness with its model, effort and fast tier. What you write while a save
+is on its way stays in the editor as a change that is not saved yet.
+
 ## Schedules
 
 A task runs in one of these ways:

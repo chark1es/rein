@@ -90,7 +90,9 @@ import {
 import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import type { ThreadSummary } from "@/gen";
 import { useMessageSearch } from "@/hooks/use-message-search";
-import { glyphForThread, isTurnRunning } from "@/lib/agent";
+import { isTurnRunning } from "@/lib/agent";
+import { glyphForThread } from "@/lib/agentGlyph";
+import { answerApproval } from "@/lib/answerApproval";
 import { harnessLabel } from "@/lib/entities";
 import { latestForkableTurn } from "@/lib/fork";
 import { hostEnabled } from "@/lib/host-switch";
@@ -99,9 +101,10 @@ import type enCommands from "@/lib/i18n/locales/en/commands.json";
 import { isWorking } from "@/lib/inbox";
 import { commandName } from "@/lib/keybindingLabels";
 import type { CommandId } from "@/lib/keybindings";
-import { paletteScore } from "@/lib/palette";
+import { paletteScorer } from "@/lib/palette";
 import { recentThreads } from "@/lib/recentThreads";
 import { threadUrl } from "@/lib/router";
+import { askRowReveal } from "@/lib/rowReveal";
 import { pickSnoozePreset, resolveSnoozePresets } from "@/lib/snooze";
 import {
   type AppState,
@@ -115,7 +118,6 @@ import {
   openNewThread,
   openShortcuts,
   openThread,
-  respondApproval,
   setPanelTab,
   setThreadAutoSettle,
   snoozeThread,
@@ -141,7 +143,7 @@ import {
   rememberSearch,
   searchThreads,
   subscribeSearchHistory,
-} from "@/lib/threadSearch";
+} from "@/lib/threadSearchHits";
 
 const NO_TURNS: StreamTurn[] = [];
 
@@ -257,12 +259,13 @@ function paletteRow({
  */
 export function rankGroups(groups: PaletteGroup[], query: string): PaletteGroup[] {
   if (!query.trim()) return groups;
+  const scoreOf = paletteScorer(query);
   return groups
     .map((group) => {
       const kept = group.rows.filter((row) => row.preRanked);
       const shown = group.rows
         .filter((row) => !row.preRanked)
-        .map((row) => ({ row, score: paletteScore(row.value, query, row.keywords) }))
+        .map((row) => ({ row, score: scoreOf(row.value, row.keywords) }))
         .filter((entry) => entry.score > 0);
       const rows = [
         ...kept,
@@ -276,15 +279,22 @@ export function rankGroups(groups: PaletteGroup[], query: string): PaletteGroup[
     .filter((group) => group.rows.length > 0);
 }
 
+/** Opens a thread and shows its row in the list, which the person was not looking at. */
+function openFromPalette(threadId: string): void {
+  askRowReveal(threadId);
+  openThread(threadId);
+}
+
 export function CommandPalette() {
   const open = useApp((state) => state.ui.paletteOpen);
   const route = useWhileOpen((state) => state.ui.route);
   const localThreads = useWhileOpen((state) => state.threads);
   const localHosts = useWhileOpen((state) => state.hosts);
   const elsewhere = useWhileOpen((state) => state.elsewhere);
+  const pendingPatches = useWhileOpen((state) => state.pendingPatches);
   const { threads, hosts } = useMemo(
-    () => mergedRows({ threads: localThreads, hosts: localHosts, elsewhere }),
-    [localThreads, localHosts, elsewhere],
+    () => mergedRows({ threads: localThreads, hosts: localHosts, elsewhere, pendingPatches }),
+    [localThreads, localHosts, elsewhere, pendingPatches],
   );
   const focus = useWhileOpen((state) => state.focus);
   const memoryOn = useMemoryOn();
@@ -377,7 +387,7 @@ export function CommandPalette() {
   const openFound = (threadId: string, findText?: string) =>
     close(() => {
       rememberSearch(query);
-      openThread(threadId);
+      openFromPalette(threadId);
       if (findText !== undefined) openThreadFind(threadId, findText);
     });
 
@@ -385,14 +395,14 @@ export function CommandPalette() {
     key: `thread:${thread.thread_id}`,
     value: `${thread.title} ${thread.host} ${harnessLabel(thread.harness)}`,
     preRanked: searching,
-    label: thread.title,
+    label: <bdi>{thread.title}</bdi>,
     command: !searching && recent === thread ? "thread.recent" : undefined,
     icon: (
       <AgentGlyph glyph={glyphForThread(thread, hosts[thread.host]?.online ?? false)} size={14} />
     ),
     trailing: `${hosts[thread.host]?.name ?? thread.host} · ${harnessLabel(thread.harness)}`,
     onSelect: () =>
-      searching ? openFound(thread.thread_id) : close(() => openThread(thread.thread_id)),
+      searching ? openFound(thread.thread_id) : close(() => openFromPalette(thread.thread_id)),
   });
 
   const close = (action: () => void) => {
@@ -451,7 +461,7 @@ export function CommandPalette() {
                 icon: <ShieldCheckIcon aria-hidden />,
                 command: "approval.approve",
                 onSelect: () =>
-                  close(() => void respondApproval(current.thread_id, approvalId, "approve")),
+                  close(() => void answerApproval(current.thread_id, approvalId, "approve")),
               }),
               paletteRow({
                 key: "deny",
@@ -460,7 +470,7 @@ export function CommandPalette() {
                 icon: <XIcon aria-hidden />,
                 command: "approval.deny",
                 onSelect: () =>
-                  close(() => void respondApproval(current.thread_id, approvalId, "deny")),
+                  close(() => void answerApproval(current.thread_id, approvalId, "deny")),
               }),
             ]
           : []),
@@ -777,7 +787,7 @@ export function CommandPalette() {
               synonyms: "recent previous switch back last thread",
               icon: <HistoryIcon aria-hidden />,
               command: "thread.recent",
-              onSelect: () => close(() => openThread(recent.thread_id)),
+              onSelect: () => close(() => openFromPalette(recent.thread_id)),
             }),
           ]
         : []),
@@ -804,7 +814,7 @@ export function CommandPalette() {
           preRanked: true,
           label: (
             <>
-              {thread.title}
+              <bdi>{thread.title}</bdi>
               <span className="ms-2 text-muted-foreground">{hit.snippet}</span>
             </>
           ),
@@ -816,23 +826,23 @@ export function CommandPalette() {
         },
       ];
     });
-  if (messageHits.length > 0 || messages.more) {
+  if (messageHits.length > 0 || messages.more || messages.failed) {
     groups.push({
       key: "messages",
       heading: t("palette.groups.inMessages"),
       rows: [
         ...messageRows(),
-        ...(messages.more
+        ...(messages.more || messages.failed
           ? [
               {
                 key: "messages:older",
                 value: query,
                 preRanked: true,
-                label: t("palette.searchOlder"),
+                label: messages.failed ? t("palette.searchAgain") : t("palette.searchOlder"),
                 icon: <HistoryIcon aria-hidden />,
-                trailing: t("palette.searchedNewest"),
+                trailing: messages.failed ? t("palette.searchFailed") : t("palette.searchedNewest"),
                 disabled: messages.loading,
-                // Stays open: the older matches join this list.
+                // Stays open: what it finds joins this list.
                 onSelect: messages.searchOlder,
               } satisfies PaletteRow,
             ]
@@ -1093,7 +1103,9 @@ export function CommandPalette() {
             ) : null
           }
         />
-        <CommandEmpty>{t("palette.empty")}</CommandEmpty>
+        <CommandEmpty>
+          {messages.loading ? t("palette.searching") : t("palette.empty")}
+        </CommandEmpty>
         <CommandList>
           {ranked.map((group) => (
             <CommandGroup key={group.key} heading={group.heading}>

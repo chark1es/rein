@@ -21,6 +21,8 @@ await ensureNamespaces([
   "memory",
   "pullRequests",
   "settings",
+  "thread",
+  "library",
 ]);
 
 const ANDROID_USER_AGENT =
@@ -98,6 +100,23 @@ afterEach(() => {
 });
 
 describe("notification settings", () => {
+  it("shows Host offline from the start, off until the account has said which computers it links", async () => {
+    const user = { id: "user-1", email: null, display_name: "Dev", avatar_url: null };
+    remoteStore.setState({
+      ...remoteStore.getState(),
+      phase: "signed_in",
+      user,
+      linkedSupported: null,
+      linkedMachines: [],
+    });
+    render(<SettingsPage section="notifications" />);
+    const offline = await screen.findByRole("switch", { name: /offline/i });
+    expect(offline.hasAttribute("data-disabled")).toBe(true);
+    // Signed out, nothing is coming: no row that would only go away.
+    act(() => remoteStore.setState({ ...remoteStore.getState(), user: null }));
+    expect(screen.queryByRole("switch", { name: /offline/i })).toBeNull();
+  });
+
   it("says delivery stopped on this page without blaming the OS permission", async () => {
     render(<SettingsPage section="notifications" />);
 

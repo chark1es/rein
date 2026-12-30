@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 
-import { type GitActionsApi, gitActionsApi } from "@/features/git-actions/store";
+import type { GitActionsApi } from "@/features/git-actions/store";
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
@@ -57,19 +57,19 @@ export function useSetupRunning(threadId: string): boolean {
  */
 export async function runSetup(
   threadId: string,
-  git: Pick<GitActionsApi, "setUpWorktree"> = gitActionsApi(getState().focus),
+  git: Pick<GitActionsApi, "setUpWorktree">,
 ): Promise<void> {
   if (running.has(threadId)) return;
   running.add(threadId);
   changed();
   try {
     noteWorktreeStatus(threadId, await git.setUpWorktree(threadId));
-    pushToast({ variant: "success", title: i18n.t("thread:worktreeSetup.done") });
+    pushToast({ variant: "success", title: i18n.t("threadShell:worktreeSetup.done") });
   } catch (cause) {
     const { message, hint } = toProtoError(cause);
     pushToast({
       variant: "error",
-      title: i18n.t("thread:worktreeSetup.failed"),
+      title: i18n.t("threadShell:worktreeSetup.failed"),
       description: joinSentences([message, hint]),
     });
   } finally {

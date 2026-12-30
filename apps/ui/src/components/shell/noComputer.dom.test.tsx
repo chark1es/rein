@@ -21,8 +21,10 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 });
 
 import { LiveHostsForm } from "@/features/remote/SettingsRemote";
+import { drafts } from "@/lib/drafts";
 import "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
+import { endRefusals, noteLeft } from "@/lib/store/refusals";
 import { AppShell } from "./AppShell";
 import { OfflineBanner } from "./OfflineBanner";
 
@@ -71,6 +73,22 @@ describe("a phone with no computer (ADR-083)", () => {
     expect(screen.queryByRole("button", { name: /Add a project/ })).toBeNull();
     // The one way forward is in the main pane.
     expect(screen.getByRole("button", { name: "Add a computer" })).toBeTruthy();
+  });
+
+  it("still offers in the sidebar what was written for the computer that left", () => {
+    noComputer();
+    store.setState({
+      ...getState(),
+      focus: null,
+      ui: { ...getState().ui, layout: { ...getState().ui.layout, sidebarOpen: true } },
+    });
+    drafts.writeThreadDraft("host_atlas", "t_1", "Use the other API");
+    drafts.flush();
+    noteLeft(() => true, [{ target: "machine:m_atlas", name: "atlas", host: "host_atlas" }]);
+    render(<AppShell />);
+    expect(screen.getByRole("button", { name: "1 unsent" })).toBeTruthy();
+    drafts.clearThreadDraft("host_atlas", "t_1");
+    endRefusals(() => true);
   });
 
   it("is not reported as offline", () => {

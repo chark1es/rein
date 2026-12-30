@@ -54,88 +54,52 @@ type TipProps = {
   side?: React.ComponentProps<typeof TooltipContentPrimitive>["side"];
   /** Whether the tooltip names the control or only adds to its own name. */
   type?: "label" | "description";
-  disabled?: boolean;
+  disabled?: boolean | undefined;
+  /**
+   * Mounted only while it shows: for a control that repeats down a list, or whose
+   * own words are the tip's. It needs a name of its own. A screen reader hears a
+   * tip in plain words all the same, when it says more than the name.
+   */
+  lazy?: boolean;
+  /** With `lazy`: the tip only repeats, uncut, what the control already reads. */
+  silent?: boolean;
   /** The control. It keeps its own element, props and children. */
   children: React.ReactElement;
 };
 
 /** A tooltip on an existing control, with its shortcut when it has one. */
-function Tip({ label, command, keys, side = "bottom", type, disabled, children }: TipProps) {
-  return (
-    <Tooltip {...(type ? { type } : {})} {...(disabled ? { disabled } : {})}>
-      <TooltipTrigger render={children} />
-      <TooltipContent side={side}>
-        <span className="min-w-0">{label}</span>
-        {command ? <ShortcutCaps command={command} /> : keys ? <KeyCaps value={keys} /> : null}
-      </TooltipContent>
-    </Tooltip>
-  );
-}
-
-/** Text that ellipsizes, with a tooltip of the full value only while it is cut off. */
-function TruncatedText({
+function Tip({
+  label,
+  command,
+  keys,
+  side = "bottom",
+  type,
+  disabled,
+  lazy = false,
+  silent = false,
   children,
-  className,
-  render,
-}: {
-  children: string;
-  className?: string;
-  render?: React.ReactElement;
-}) {
-  const ref = React.useRef<HTMLElement | null>(null);
-  return (
-    <Tooltip
-      type="label"
-      onOpenChange={(open, details) => {
-        const node = ref.current;
-        if (open && node && node.scrollWidth <= node.clientWidth) details.cancel();
-      }}
-    >
-      <TooltipTrigger
-        ref={ref as React.Ref<HTMLButtonElement>}
-        render={render ?? <span />}
-        className={cn("block min-w-0 truncate", className)}
-      >
-        {children}
-      </TooltipTrigger>
-      <TooltipContent side="bottom" align="start">
-        {children}
-      </TooltipContent>
-    </Tooltip>
-  );
-}
-
-/**
- * A tooltip naming a control only while a narrow toolbar has collapsed its
- * text label (marked `.q-clabel`) away; with the label on screen it stays shut.
- */
-function CollapsedLabelTip({ label, children }: { label: string; children: React.ReactElement }) {
-  const ref = React.useRef<HTMLElement | null>(null);
-  // Mounted only while open: the label is already on the page, once.
+}: TipProps) {
   const [open, setOpen] = React.useState(false);
+  const own = children.props as { "aria-label"?: string; "aria-description"?: string };
+  const said =
+    lazy && !silent && !disabled && typeof label === "string" && !own["aria-label"]?.includes(label)
+      ? (own["aria-description"] ?? label)
+      : undefined;
   return (
     <Tooltip
-      onOpenChange={(next, details) => {
-        const text = ref.current?.querySelector(".q-clabel");
-        if (next && text && text.getBoundingClientRect().width > 1) {
-          details.cancel();
-          return;
-        }
-        setOpen(next);
-      }}
+      {...(type ? { type } : lazy ? { type: "description" as const } : {})}
+      {...(disabled ? { disabled } : {})}
+      {...(lazy ? { onOpenChange: setOpen } : {})}
     >
-      <TooltipTrigger ref={ref as React.Ref<HTMLButtonElement>} render={children} />
-      {open ? <TooltipContent side="bottom">{label}</TooltipContent> : null}
+      <TooltipTrigger render={children} {...(said ? { "aria-description": said } : {})} />
+      {!lazy || open ? (
+        <TooltipContent side={side}>
+          <span className="min-w-0">{label}</span>
+          {command ? <ShortcutCaps command={command} /> : keys ? <KeyCaps value={keys} /> : null}
+        </TooltipContent>
+      ) : null}
     </Tooltip>
   );
 }
 
-export {
-  CollapsedLabelTip,
-  Tip,
-  type TipProps,
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-  TruncatedText,
-};
+export { Tip, type TipProps, Tooltip, TooltipContent, TooltipTrigger };

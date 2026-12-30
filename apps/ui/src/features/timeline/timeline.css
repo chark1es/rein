@@ -41,7 +41,7 @@
 }
 .q-timeline-step[aria-disabled="true"] {
   cursor: default;
-  opacity: 0.4;
+  opacity: var(--disabled-opacity);
 }
 /* The target is the full 24px by 10px; the line is drawn inside it. */
 .q-timeline-mark {

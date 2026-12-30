@@ -9,6 +9,8 @@ import type {
   GitThreadStatus,
 } from "@/gen";
 
+import { ReinRequestError } from "@/lib/client/errors";
+
 import { type ChainDeps, type ChainPhase, NO_MESSAGE, runGitChain } from "./chain";
 import type { ForgeContext } from "./logic";
 
@@ -450,6 +452,86 @@ describe("runGitChain", () => {
       { branch: "feature/widget", push_remote: null, push_url: null },
       ["a.ts"],
     );
+  });
+
+  describe("the commit the person saw", () => {
+    const SEEN = "a".repeat(40);
+    const pins = (calls: string[], name: string) =>
+      calls.filter((call) => call.startsWith(`${name}(`)).map((call) => /\{.*\}/.exec(call)?.[0]);
+    const pin = (head: string) => ({ head_commit: head, ...PINNED });
+
+    it("is pinned on the commit, and the commit made on everything after it", async () => {
+      const api = deps();
+      await runGitChain(api, {
+        threadId: "th_1",
+        action: "commit_push_pr",
+        // What the status says after the commit is not what was asked for.
+        status: { ...STATUS, head_commit: SEEN },
+      });
+      expect(pins(api.calls, "commit")).toEqual([JSON.stringify(pin(SEEN))]);
+      expect(pins(api.calls, "push")).toEqual([JSON.stringify(pin(COMMITTED.commit))]);
+      expect(api.calls.at(-1)).toContain(`"head_commit":"${COMMITTED.commit}"`);
+    });
+
+    it("is pinned as none on a branch without a commit, never left out", async () => {
+      const api = deps();
+      await runGitChain(api, {
+        threadId: "th_1",
+        action: "commit",
+        status: { ...STATUS, head_commit: "" },
+      });
+      expect(api.calls.at(-1)).toContain('"head_commit":""');
+    });
+
+    it("is left out all the way when the daemon names none", async () => {
+      const api = deps();
+      await runGitChain(api, { threadId: "th_1", action: "commit_push_pr", status: STATUS });
+      expect(api.calls.join()).not.toContain("head_commit");
+    });
+
+    it("stops a push when a hook added a commit of its own, and says what it was pinned to", async () => {
+      // The daemon as it is: a push goes out only for the commit it names.
+      let head = SEEN;
+      const pushed: string[] = [];
+      const api = deps({
+        commit: async () => {
+          head = "f".repeat(40);
+          return { ...COMMITTED, status: { ...COMMITTED.status, head_commit: head } };
+        },
+        push: async (_thread, _upstream, expect) => {
+          if (expect.head_commit !== undefined && expect.head_commit !== head) {
+            throw new ReinRequestError({ code: "conflict", message: "changed", hint: null });
+          }
+          pushed.push(head);
+          return PUSHED;
+        },
+      });
+      const outcome = await runGitChain(api, {
+        threadId: "th_1",
+        action: "commit_push_pr",
+        status: { ...STATUS, head_commit: SEEN },
+      });
+      expect(pushed).toEqual([]);
+      expect(outcome).toMatchObject({
+        kind: "failed",
+        step: "push",
+        error: "changed",
+        refused: pin(COMMITTED.commit),
+      });
+      expect(api.calls.some((call) => call.startsWith("openPr"))).toBe(false);
+    });
+
+    it("goes to the pull request dialog as the commit the chain made", async () => {
+      const outcome = await runGitChain(deps(), {
+        threadId: "th_1",
+        action: "commit_push_pr",
+        status: { ...withTarget({ default_branch: null }), head_commit: SEEN },
+      });
+      expect(outcome).toMatchObject({
+        kind: "needs_pr_details",
+        status: { head_commit: COMMITTED.commit },
+      });
+    });
   });
 
   it("keeps an empty error as the no-message marker", async () => {

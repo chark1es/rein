@@ -196,7 +196,7 @@ export type UnclearSend = {
  * and the same files, and not a row that was already there at the press.
  */
 export function isUnclearRow(sent: UnclearSend, row: QueuedMessage): boolean {
-  if (!row.delivery_unknown || row.text !== sent.text) return false;
+  if (!row.delivery_unknown || row.text.trim() !== sent.text) return false;
   if (sent.earlierRows.includes(row.message_id)) return false;
   const ids = (list: readonly { id: string }[]) =>
     list

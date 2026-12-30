@@ -23,6 +23,8 @@
   },
   "accountsFailed": "平台账户未能加载",
   "listFailed": "拉取请求未能加载",
+  "notReadAgain": "无法重新读取，内容可能已过时。",
+  "notReadYet": "此页面仍在读取，因此未发送任何内容。请稍后重试。",
   "empty": {
     "open": "没有拉取请求",
     "review": "没有等待评审的拉取请求",
@@ -53,7 +55,8 @@
   "reviewChip": {
     "changes_requested": "要求修改",
     "approved": "已批准",
-    "commented": "有评审意见"
+    "commented": "有评审意见",
+    "unknown": "评审结果未知"
   },
   "mergeable": {
     "mergeable": "无冲突",
@@ -88,7 +91,6 @@
   "detail": {
     "label": "拉取请求",
     "failed": "此拉取请求未能加载",
-    "noDetail": "平台未返回详情。",
     "notRead": "无法重新读取 #{{number}}，此页面可能不是最新的。",
     "back": "返回列表",
     "breadcrumb": "面包屑导航",
@@ -305,7 +307,8 @@
     "binary": "二进制文件",
     "truncated": "补丁已被平台截断",
     "noPatch": "没有内联补丁",
-    "loadMore": "加载更多文件"
+    "loadMore": "加载更多文件",
+    "showMore_other": "显示更多 · 还有 {{count, number}} 行未显示"
   },
   "side": {
     "merge": "合并",
@@ -508,7 +511,8 @@
     "closed_other": "已关闭 {{count, number}} 个拉取请求。",
     "askTitle_other": "关闭 {{count, number}} 个拉取请求？",
     "askBody": "它们会直接关闭而不合并。分支会保留，你可以重新打开它们。",
-    "askConfirm_other": "关闭 {{count, number}} 个拉取请求"
+    "askConfirm_other": "关闭 {{count, number}} 个拉取请求",
+    "moved": "自读取此列表后它已更改，因此未发送任何内容。请刷新列表后重新查看。"
   },
   "viewed": {
     "label": "已查看",
@@ -592,6 +596,8 @@
     "toolsFailed": "未能加载你可以在此更改的内容。",
     "draft": "草稿，尚未提交",
     "addToReview": "加入评审",
+    "notStored": "此设备的存储已满或不可用，因此评论未加入。请重试，或将其保留到关闭或重新加载 rein 为止。",
+    "keepForNow": "保留到重新加载",
     "commentOnLine": "评论第 {{line}} 行",
     "review": "评审",
     "reviewCount_other": "评审（{{count, number}} 条评论）",
@@ -619,5 +625,27 @@
       "approve": "拉取请求已批准。",
       "request_changes": "已要求修改。"
     }
+  },
+  "kept": {
+    "title": "未发送的文字",
+    "refused": "目前无法读取。你写的内容会保留在此设备上，直到你将其丢弃。",
+    "kind": {
+      "line": "行评论",
+      "reply": "回复",
+      "comment": "评论",
+      "edit": "编辑",
+      "summary": "评审摘要"
+    },
+    "gone": "它所针对的提交、行或对话已不在这里。",
+    "later": "其文件尚未加载。",
+    "open": "打开文件",
+    "discard": "丢弃",
+    "unread": "无法读取它所针对的内容。",
+    "unclaimed": "在 rein 开始记录由哪个账户编写之前，此设备上已在这里开始了一次评审。",
+    "claim": "它属于此账户"
+  },
+  "reviewsPartial": {
+    "held": "部分评审无法读取，因此 rein 无法判断批准是否仍然有效。读取完成之前无法合并。",
+    "unknown": "部分评审无法读取。评审结果未知。"
   }
 }

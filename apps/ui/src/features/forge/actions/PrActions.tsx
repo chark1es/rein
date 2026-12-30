@@ -21,6 +21,7 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import {
   Menu,
   MenuContent,
@@ -39,10 +40,19 @@ import type {
   ForgePrLifecycleAction,
   ForgePrSummary,
 } from "@/gen";
+import { useLatest } from "@/hooks/use-latest";
 import { formatList } from "@/lib/i18n";
 import { pushToast } from "@/lib/store/appStore";
-import { usePrApi } from "../route/usePrRoute";
-import { asksFirst, autoMerge, defaultMethod, type PrPrimary, prActionPlan } from "./plan";
+import type { Press } from "../reads";
+import { ActButton } from "../SwapLabel";
+import {
+  asksFirst,
+  autoMerge,
+  defaultMethod,
+  NEEDS_REVIEWS,
+  type PrPrimary,
+  prActionPlan,
+} from "./plan";
 import { usePrLifecycle } from "./usePrLifecycle";
 
 /** An action waiting for the person's answer, with the commit they decided from. */
@@ -59,9 +69,11 @@ export function PrActions({
   summary,
   accountId,
   signal,
+  about = "",
   elsewhere,
   held = false,
-  begin,
+  partialReviews = false,
+  press,
   end,
   onChanged,
   onHeadMoved,
@@ -72,12 +84,19 @@ export function PrActions({
   accountId: string | null;
   /** Changes when the page reloads or its checks do. */
   signal: string;
+  /** The commit, base and round on screen: what is offered was read for these. */
+  about?: string;
   /** Actions the page offers in another place, left out here. */
   elsewhere?: ReadonlySet<ForgePrActionKind>;
   /** Nothing may be done now: something else is on its way, or the state is not known. */
   held?: boolean;
-  /** Claims the pull request for one action; false while it has another. */
-  begin?: (action: ForgePrActionKind) => boolean;
+  /** Not every review could be read: what merges waits, and says why. */
+  partialReviews?: boolean;
+  /**
+   * Asked when an action is sent: what it goes through, having claimed the pull
+   * request for it. Null while it may not be done, or another one is on its way.
+   */
+  press: (action: ForgePrActionKind) => Pick<Press, "api"> | null;
   /** The action ended, whether or not this page is still there; `cause` when it failed. */
   end?: (action: ForgePrActionKind, cause?: unknown) => void;
   /** The pull request changed; the page should read it again. */
@@ -88,8 +107,13 @@ export function PrActions({
 }) {
   const { t } = useTranslation("pullRequests");
   const { repo, number } = summary;
-  const api = usePrApi();
-  const { lifecycle, error, reload } = usePrLifecycle(repo, number, accountId, signal);
+  const { lifecycle, current, error, reload } = usePrLifecycle(
+    repo,
+    number,
+    accountId,
+    signal,
+    about,
+  );
   const [picked, setPicked] = useState<ForgeLifecycleMergeMethod | null>(null);
   const [busy, setBusy] = useState<ForgePrActionKind | null>(null);
   // The question stays set while its dialog closes, so the words do not blank.
@@ -109,6 +133,16 @@ export function PrActions({
     updated.current = false;
   }, [movedTo, onHeadMoved]);
 
+  const locked = busy !== null || moved || held || !current;
+  const waits = (action: ForgePrActionKind) => partialReviews && NEEDS_REVIEWS.has(action);
+  // Whatever holds the buttons takes an open question back, too. It is asked
+  // again from the buttons, about what is on screen by then.
+  const lock = useLatest({ locked, shown, waits });
+  const taken = locked || (asked !== null && waits(asked.action.type));
+  useEffect(() => {
+    if (taken) setAsking(false);
+  }, [taken]);
+
   if (error !== null) {
     return (
       <Tip label={error} type="description">
@@ -123,14 +157,24 @@ export function PrActions({
   const { primary, menu } = prActionPlan(lifecycle, elsewhere);
   const method =
     picked && lifecycle.merge_methods.includes(picked) ? picked : defaultMethod(lifecycle);
-  const locked = busy !== null || moved || held;
 
   const perform = async ({ action, head }: Asked) => {
-    if (begin && !begin(action.type)) return;
+    const now = lock.current;
+    const waiting = now.waits(action.type);
+    const held = now.locked || waiting || (now.shown !== null && now.shown !== head);
+    const go = held ? null : press(action.type);
+    if (!go) {
+      pushToast({
+        title: t("lifecycle.failed"),
+        description: t(waiting ? "reviewsPartial.held" : "notReadYet"),
+        variant: "error",
+      });
+      return;
+    }
     setBusy(action.type);
     let failure: unknown;
     try {
-      const outcome = await api().applyPrLifecycle(repo, number, accountId, head, action);
+      const outcome = await go.api.applyPrLifecycle(repo, number, accountId, head, action);
       if (action.type === "update_branch") updated.current = true;
       pushToast({ title: doneText(outcome), variant: "success" });
       onChanged(action.type);
@@ -195,6 +239,7 @@ export function PrActions({
           method={method}
           busy={busy}
           locked={locked}
+          waits={waits(primary.kind === "blocked" ? "merge" : primary.kind)}
           onPick={setPicked}
           onStart={start}
         />
@@ -205,7 +250,6 @@ export function PrActions({
             className="q-ibtn"
             aria-label={t("lifecycle.more")}
             aria-busy={busy !== null || undefined}
-            disabled={locked}
           >
             <EllipsisIcon className="q-icon" strokeWidth={1.5} aria-hidden />
           </MenuTrigger>
@@ -218,6 +262,9 @@ export function PrActions({
                     key={item.id}
                     icon={ICONS[item.action.type]}
                     destructive={item.action.type === "delete_branch"}
+                    // The menu's button keeps the focus while an action runs.
+                    disabled={locked || waits(item.action.type)}
+                    description={waits(item.action.type) ? t("reviewsPartial.held") : null}
                     onSelect={() => start(item.action)}
                   >
                     {label(item.action)}
@@ -230,7 +277,7 @@ export function PrActions({
       ) : null}
       {asked ? (
         <ActionQuestion
-          open={asking}
+          open={asking && !taken}
           asked={asked}
           summary={summary}
           lifecycle={lifecycle}
@@ -282,6 +329,7 @@ function PrimaryControl({
   method,
   busy,
   locked,
+  waits,
   onPick,
   onStart,
 }: {
@@ -289,6 +337,8 @@ function PrimaryControl({
   method: ForgeLifecycleMergeMethod | null;
   busy: ForgePrActionKind | null;
   locked: boolean;
+  /** It merges, and not every review could be read. */
+  waits: boolean;
   onPick: (method: ForgeLifecycleMergeMethod) => void;
   onStart: (action: ForgePrLifecycleAction) => void;
 }) {
@@ -300,65 +350,82 @@ function PrimaryControl({
       idle
     );
 
-  if (primary.kind === "blocked") {
+  if (primary.kind === "blocked" || waits) {
+    const words =
+      primary.kind === "enable_auto_merge" || primary.kind === "join_merge_queue"
+        ? t(`lifecycle.${primary.kind}`)
+        : t(`lifecycle.method.${(primary.kind === "merge" && method) || "merge"}`);
     // Focusable, so the reason reaches a keyboard and a screen reader too.
     return (
-      <Tip label={t(`lifecycle.blocked.${primary.reason}`)} type="description">
+      <Tip
+        label={
+          waits || primary.kind !== "blocked"
+            ? t("reviewsPartial.held")
+            : t(`lifecycle.blocked.${primary.reason}`)
+        }
+        type="description"
+      >
         <button type="button" className="q-btn secondary q-pr-blocked" aria-disabled="true">
           <GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {t("lifecycle.method.merge")}
+          {words}
         </button>
       </Tip>
     );
   }
   if (primary.kind === "mark_ready") {
     return (
-      <button
-        type="button"
+      <ActButton
         className="q-btn secondary"
         disabled={locked}
         onClick={() => onStart({ type: "mark_ready" })}
       >
         {icon(<CheckCheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         {t("lifecycle.mark_ready")}
-      </button>
+      </ActButton>
     );
   }
   if (primary.kind === "join_merge_queue" || primary.kind === "disable_auto_merge") {
     const { kind } = primary;
     return (
-      <button
-        type="button"
+      <ActButton
         className="q-btn secondary"
         disabled={locked}
         onClick={() => onStart({ type: kind })}
       >
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         {t(`lifecycle.${kind}`)}
-      </button>
+      </ActButton>
     );
   }
 
   const now = primary.kind === "merge";
-  const text = now && method ? t(`lifecycle.method.${method}`) : t("lifecycle.enable_auto_merge");
+  const text = (
+    <SwapLabel
+      labels={[
+        t("lifecycle.enable_auto_merge"),
+        ...(method ? [t(`lifecycle.method.${method}`)] : []),
+      ]}
+      on={now && method !== null}
+    />
+  );
   const start = () => {
     if (!now) onStart(autoMerge(method));
     else if (method) onStart({ type: "merge", method });
   };
   if (primary.methods.length < 2) {
     return (
-      <button type="button" className="q-btn secondary" disabled={locked} onClick={start}>
+      <ActButton className="q-btn secondary" disabled={locked} onClick={start}>
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         {text}
-      </button>
+      </ActButton>
     );
   }
   return (
     <fieldset className="q-git-split" aria-label={t("lifecycle.group")}>
-      <button type="button" className="q-btn q-git-part main" disabled={locked} onClick={start}>
+      <ActButton className="q-btn q-git-part main" disabled={locked} onClick={start}>
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         <span className="q-clabel">{text}</span>
-      </button>
+      </ActButton>
       <Menu>
         <MenuTrigger
           className="q-btn q-git-part menu"

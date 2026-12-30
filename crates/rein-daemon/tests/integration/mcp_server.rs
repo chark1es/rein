@@ -1375,6 +1375,7 @@ impl rein_daemon::pr_links::PrSource for MockSource {
     ) -> Result<rein_protocol::ForgePullRequest, rein_daemon::pr_links::PrSourceError> {
         Ok(rein_protocol::ForgePullRequest {
             summary: rein_protocol::ForgePrSummary {
+                reviews_incomplete: None,
                 repo: repo.clone(),
                 number,
                 title: "Add the widget".into(),
@@ -4038,6 +4039,7 @@ mod watch_grant {
             let head_sha = format!("sha-{failing}");
             Ok(rein_protocol::ForgePullRequest {
                 summary: rein_protocol::ForgePrSummary {
+                    reviews_incomplete: None,
                     repo: repo.clone(),
                     number,
                     title: "Add the widget".into(),

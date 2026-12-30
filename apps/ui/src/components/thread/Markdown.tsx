@@ -15,7 +15,9 @@ import remarkGfm from "remark-gfm";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { previewLinkOpens, previewPathFromLink } from "@/features/preview/previewLink";
 import { useThreadFind } from "@/features/threadFind/store";
+import { keptBlock } from "@/lib/blockCache";
 import { isLocalLink, openLocalLink } from "@/lib/browserLinks";
+import { copyText } from "@/lib/clipboard";
 import {
   CODE_REF_ATTRIBUTE,
   keepLocalUrls,
@@ -118,15 +120,33 @@ function CodeSource({ code, language }: { code: string; language: string | null 
 
   return html ? (
     <div
-      className="overflow-x-auto text-code [&>pre]:p-2.5"
+      className="overflow-x-auto overscroll-x-contain text-code [&>pre]:p-2.5"
       // Shiki escapes the source before wrapping it in spans.
       // biome-ignore lint/security/noDangerouslySetInnerHtml: highlighted markup is generated from text
       dangerouslySetInnerHTML={{ __html: html }}
     />
   ) : (
-    <pre className="overflow-x-auto p-2.5 font-mono text-code text-fg">
+    <pre className="overflow-x-auto overscroll-x-contain p-2.5 font-mono text-code text-fg">
       <code>{code}</code>
     </pre>
+  );
+}
+
+/** One of the Copy button's two labels; both are laid out, so its width never changes. */
+function CopyLabel({
+  shown,
+  icon,
+  children,
+}: {
+  shown: boolean;
+  icon: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <span className="q-swap-i flex items-center justify-end gap-1" data-on={shown ? "" : undefined}>
+      {icon}
+      {children}
+    </span>
   );
 }
 
@@ -146,29 +166,41 @@ function CodeBlock({
   const [copied, setCopied] = useState(false);
 
   const copy = () => {
-    void navigator.clipboard?.writeText(code).then(() => {
+    void copyText(code).then((done) => {
+      if (!done) return;
       setCopied(true);
       setTimeout(() => setCopied(false), 1_400);
     });
   };
 
   return (
-    <div className="group/code relative my-2 overflow-hidden rounded-lg border border-line bg-bg-sunk">
+    // `clip`, not `hidden`: a scroll container here would hold the sticky header.
+    <div
+      dir="ltr"
+      className="group/code relative my-2 overflow-clip rounded-lg border border-line bg-bg-sunk"
+    >
       <div
         className={cn(
-          "flex h-7 items-center gap-2 border-b border-line px-2.5",
+          "q-cb-head flex h-7 items-center gap-2 border-b border-line px-2.5",
           view && "h-8 pr-1 phone:h-10",
         )}
       >
         <span className="text-caption text-fg-3">{language ?? "text"}</span>
         <button
           type="button"
-          className="ml-auto flex items-center gap-1 text-caption text-fg-3 opacity-0 transition-opacity duration-micro hover:text-fg focus-visible:opacity-100 group-hover/code:opacity-100"
+          className="q-cb-copy ml-auto text-caption text-fg-3 opacity-0 transition-opacity duration-micro hover:text-fg focus-visible:opacity-100 group-hover/code:opacity-100"
           onClick={copy}
           aria-label={t("code.copy")}
+          data-find-skip=""
         >
-          {copied ? <CheckIcon className="size-3" /> : <CopyIcon className="size-3" />}
-          {copied ? t("common:copied") : t("common:copy")}
+          <span className="q-swap">
+            <CopyLabel shown={!copied} icon={<CopyIcon className="size-3" />}>
+              {t("common:copy")}
+            </CopyLabel>
+            <CopyLabel shown={copied} icon={<CheckIcon className="size-3" />}>
+              {t("common:copied")}
+            </CopyLabel>
+          </span>
         </button>
         {view}
       </div>
@@ -307,6 +339,10 @@ const baseComponents: Components = {
   pre: ({ children }) => <>{children}</>,
 };
 
+/** One set each, so a block's element is the same whichever message draws it. */
+const PLAIN_COMPONENTS = markdownComponents(false);
+const THREAD_COMPONENTS = markdownComponents(true);
+
 const REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [remarkGfm];
 /** Thread messages keep Windows paths' backslashes and open paths in code (ADR-128). */
 const THREAD_REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [
@@ -365,17 +401,23 @@ const MarkdownBlock = memo(function MarkdownBlock({
   // any block past the hard cap) reads as its text, its fences as code wells
   // (ADR-114); the open block is parsed once it finishes.
   if (plainBlock(text, open)) return <PlainBlock text={text} />;
-  const plain = (
-    <ReactMarkdown
-      remarkPlugins={remarkPlugins}
-      rehypePlugins={rehypePlugins}
-      components={components}
-      {...(thread ? { urlTransform: keepLocalUrls } : {})}
-    >
-      {text}
-    </ReactMarkdown>
-  );
-  if (math === "none" || !mayContainMath(text)) return plain;
+  const options: Options = {
+    remarkPlugins,
+    rehypePlugins,
+    components,
+    ...(thread ? { urlTransform: keepLocalUrls } : {}),
+    children: text,
+  };
+  if (math === "none" || !mayContainMath(text)) {
+    // `ReactMarkdown` is a plain function of its options, without hooks: its
+    // own result is what is kept, so a kept block draws exactly what a fresh
+    // one does. The open block's text is never seen again.
+    const parse = () => ReactMarkdown(options);
+    const shared = components === THREAD_COMPONENTS || components === PLAIN_COMPONENTS;
+    if (open || !shared || rehypePlugins) return parse();
+    return keptBlock(thread ? "thread" : "plain", text, parse);
+  }
+  const plain = <ReactMarkdown {...options} />;
   // Until the chunk arrives the block reads as it did before math existed,
   // and it stays that way if the chunk cannot be fetched; the next block to
   // mount asks for it again.
@@ -427,16 +469,19 @@ export function Markdown({
   const rendering = useMathRendering();
   const mathOn = rendering && math;
   const mathMode: MathMode = !math ? "none" : rendering ? "typeset" : "source";
-  const components = useMemo(
-    () => customComponents ?? markdownComponents(interceptHtmlLinks),
-    [customComponents, interceptHtmlLinks],
-  );
+  const components =
+    customComponents ?? (interceptHtmlLinks ? THREAD_COMPONENTS : PLAIN_COMPONENTS);
   // Cut into blocks that render alone, so a growing reply parses only its
   // open tail (ADR-114). Forge HTML may run across blank lines: kept whole.
   const blocks = useMemo(() => (whole ? null : splitMarkdownBlocks(text)), [text, whole]);
   const parts = blocks ?? [text];
   const body = (
-    <div className={cn("stream-prose", className)} onCopy={mathOn ? copyMath : undefined}>
+    <div
+      className={cn("stream-prose", className)}
+      // A reply reads in its own script's direction; its code stays left to right.
+      dir={interceptHtmlLinks ? "auto" : undefined}
+      onCopy={mathOn ? copyMath : undefined}
+    >
       {parts.map((part, index) => (
         <StreamingBlock.Provider
           // Blocks only grow at the end, so a position names the same block.

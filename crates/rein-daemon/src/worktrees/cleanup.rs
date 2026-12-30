@@ -21,7 +21,7 @@
 //! before git forgets it ([`LastLook`]). Any doubt puts it back. The branch
 //! is never touched.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use chrono::TimeDelta;
@@ -129,6 +129,32 @@ struct Folder {
     /// The same path as git names it.
     real: PathBuf,
     branch: Option<String>,
+}
+
+/// Preliminary only. A removal always takes a fresh inventory under the
+/// folder lock, then another one after the folder moves aside.
+#[derive(Default)]
+struct Occupants {
+    there: Vec<ThreadSummary>,
+    scheduled: bool,
+    project: bool,
+}
+
+fn containing_folders<'a>(
+    folders: &'a BTreeMap<PathBuf, Occupants>,
+    paths: impl Iterator<Item = &'a String>,
+) -> BTreeSet<PathBuf> {
+    let mut found = BTreeSet::new();
+    for path in paths {
+        for form in workspace_forms(Path::new(path)) {
+            for parent in form.ancestors() {
+                if folders.contains_key(parent) {
+                    found.insert(parent.to_owned());
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Why a worktree stays.
@@ -313,13 +339,25 @@ impl Inner {
             return;
         };
         let mut kept = Vec::new();
-        for folder in self.made_folders().await {
+        let threads = self.threads.list_threads(&thread_filter()).await;
+        let folders = self.made_folders(&threads).await;
+        let Ok(mut inventory) = self.inventory(&services, &folders, threads).await else {
+            tracing::warn!("could not inventory worktree occupants");
+            return;
+        };
+        for folder in folders {
             // Turned off or changed meanwhile: a later tick starts over.
             if self.closed.load(Ordering::Relaxed) || self.cleanup_days() != Some(days) {
                 return;
             }
             let path = folder.real.display().to_string();
-            match self.clean_folder(&services, &folder, days, now).await {
+            let occupants = inventory
+                .remove(&folder.real)
+                .expect("one entry per folder");
+            match self
+                .clean_folder(&services, &folder, occupants, days, now)
+                .await
+            {
                 Ok(cleaned) => {
                     tracing::info!(%path, branch = %cleaned.branch, "removed a finished thread's worktree");
                     self.cleanup.note(|report| {
@@ -347,9 +385,9 @@ impl Inner {
 
     /// The folders on disk of the worktrees rein made for a thread, that of a
     /// deleted thread included.
-    async fn made_folders(&self) -> Vec<Folder> {
+    async fn made_folders(&self, threads: &[ThreadSummary]) -> Vec<Folder> {
         let mut recorded = Vec::new();
-        for summary in self.threads.list_threads(&thread_filter()).await {
+        for summary in threads {
             if let Some(meta) = self.threads.thread_meta(&summary.thread_id).await
                 && let Some(target) = Target::of(&meta)
             {
@@ -373,7 +411,12 @@ impl Inner {
                 }
                 let real = git::norm(&recorded);
                 folders.entry(real.clone()).or_insert_with(|| Folder {
-                    branch: git::current_branch(&real, CLEAR_GIT_TIMEOUT).ok().flatten(),
+                    // A label for the report only. Removal checks Git again.
+                    branch: crate::fs::git::head_facts(&real)
+                        .map(|(branch, _)| branch)
+                        .unwrap_or_else(|| {
+                            git::current_branch(&real, CLEAR_GIT_TIMEOUT).ok().flatten()
+                        }),
                     recorded,
                     real,
                 });
@@ -397,6 +440,28 @@ impl Inner {
             return Err(Keep::refused("a thread using this folder needs repair"));
         }
         let threads = self.threads.list_threads(&thread_filter()).await;
+        let mut inventory = self
+            .inventory(services, std::slice::from_ref(folder), threads)
+            .await?;
+        let occupants = inventory
+            .remove(&folder.real)
+            .expect("one entry per folder");
+        self.eligible(occupants, days, now).await
+    }
+
+    async fn inventory(
+        &self,
+        services: &CleanupServices,
+        folders: &[Folder],
+        threads: Vec<ThreadSummary>,
+    ) -> Result<BTreeMap<PathBuf, Occupants>, Keep> {
+        let mut occupants: BTreeMap<_, _> = folders
+            .iter()
+            .map(|folder| (folder.real.clone(), Occupants::default()))
+            .collect();
+        if occupants.is_empty() {
+            return Ok(occupants);
+        }
         let schedules = lock(&self.schedules).clone();
         let tasks = match schedules {
             Some(schedules) => schedules.list().await,
@@ -412,30 +477,47 @@ impl Inner {
                 (summary, checkouts)
             })
             .collect();
-        let real = folder.real.clone();
-        let (there, tasks, project) = tokio::task::spawn_blocking(move || {
-            let inside = |path: &str| workspace_inside(&workspace_forms(Path::new(path)), &real);
-            let there: Vec<ThreadSummary> = threads
-                .into_iter()
-                .filter(|(summary, checkouts)| {
-                    std::iter::once(&summary.workspace_path)
-                        .chain(checkouts)
-                        .any(|workspace| inside(workspace))
-                })
-                .map(|(summary, _)| summary)
+        tokio::task::spawn_blocking(move || {
+            // Paused tasks count too. A schedule may reference a thread
+            // directly even when its recorded workspace is elsewhere.
+            let scheduled: BTreeSet<_> = tasks
+                .iter()
+                .filter_map(|task| task.thread_id.as_ref())
                 .collect();
-            // A paused task counts: it can be turned on again.
-            let tasks = tasks.iter().any(|task| {
-                inside(&task.workspace_path)
-                    || there
-                        .iter()
-                        .any(|summary| task.thread_id.as_ref() == Some(&summary.thread_id))
-            });
-            let project = projects.iter().any(|project| inside(&project.path));
-            (there, tasks, project)
+            for (summary, checkouts) in threads {
+                let paths = std::iter::once(&summary.workspace_path).chain(&checkouts);
+                for root in containing_folders(&occupants, paths) {
+                    let entry = occupants.get_mut(&root).expect("matched folder");
+                    entry.scheduled |= scheduled.contains(&summary.thread_id);
+                    entry.there.push(summary.clone());
+                }
+            }
+            for root in
+                containing_folders(&occupants, tasks.iter().map(|task| &task.workspace_path))
+            {
+                occupants.get_mut(&root).expect("matched folder").scheduled = true;
+            }
+            for root in containing_folders(&occupants, projects.iter().map(|project| &project.path))
+            {
+                occupants.get_mut(&root).expect("matched folder").project = true;
+            }
+            occupants
         })
         .await
-        .map_err(|_| Keep::refused("could not compare the folder with the threads"))?;
+        .map_err(|_| Keep::refused("could not compare the folder with the threads"))
+    }
+
+    async fn eligible(
+        &self,
+        occupants: Occupants,
+        days: u16,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ThreadSummary>, Keep> {
+        let Occupants {
+            there,
+            scheduled: tasks,
+            project,
+        } = occupants;
         let title = there
             .first()
             .map(|summary| summary.title.clone())
@@ -570,10 +652,11 @@ impl Inner {
         self: &Arc<Self>,
         services: &CleanupServices,
         folder: &Folder,
+        occupants: Occupants,
         days: u16,
         now: DateTime<Utc>,
     ) -> Result<CleanedWorktree, Keep> {
-        let there = self.finished_threads(services, folder, days, now).await?;
+        let there = self.eligible(occupants, days, now).await?;
         let title = there
             .first()
             .map(|summary| summary.title.clone())
@@ -774,4 +857,23 @@ async fn default_branch_holds(repo: &Path, work: &Work) -> Result<bool, Keep> {
         .await
         .map_err(|_| Keep::refused("the clear task failed"))?
         .map_err(Keep::refused)
+}
+
+#[cfg(test)]
+#[test]
+fn inventory_matches_each_containing_worktree_once_even_for_missing_checkouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer = git::norm(dir.path());
+    let inner = outer.join("wt");
+    let other = outer.join("wt2");
+    let folders = [outer.clone(), inner.clone(), other]
+        .into_iter()
+        .map(|root| (root, Occupants::default()))
+        .collect();
+    let paths = [inner.join("removed/file"), inner.join("removed/../other")]
+        .map(|path| path.display().to_string());
+    assert_eq!(
+        containing_folders(&folders, paths.iter()),
+        BTreeSet::from([outer, inner])
+    );
 }

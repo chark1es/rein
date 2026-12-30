@@ -7,6 +7,8 @@
 //! If GraphQL is unavailable (very old GHES), the client falls back to grouping
 //! REST comments by reply chain.
 
+use std::sync::{Arc, Mutex, Weak};
+
 use async_trait::async_trait;
 use chrono::Utc;
 use rein_protocol::{
@@ -65,9 +67,50 @@ enum CheckSource {
 /// trusted.
 const RULES_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+#[derive(Default)]
+struct Snapshot {
+    pr: Arc<tokio::sync::OnceCell<Result<Value>>>,
+    reviews: Arc<ReviewRead>,
+}
+
+#[derive(Default)]
+struct ReviewRead {
+    complete: tokio::sync::OnceCell<Result<Vec<ForgeReview>>>,
+    // Only while there is another page. A detail can time out while
+    // comments on the same snapshot are still waiting for that page.
+    partial: Mutex<Vec<ForgeReview>>,
+}
+
+fn pending<T>(part: &Arc<tokio::sync::OnceCell<T>>) -> Arc<tokio::sync::OnceCell<T>> {
+    if part.initialized() {
+        Arc::default()
+    } else {
+        part.clone()
+    }
+}
+
+type SnapshotKey = (String, Option<std::time::Instant>, bool, u64);
+
+tokio::task_local! {
+    static READ: (u64,Mutex<Vec<Arc<Snapshot>>>);
+}
+
+/// Keep the initial GitHub PR and reviews through a multi-section read.
+/// A second scope always starts fresh for the final head check.
+pub async fn pr_snapshot<F: std::future::Future>(read: F) -> F::Output {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static GENERATION: AtomicU64 = AtomicU64::new(1);
+    READ.scope(
+        (GENERATION.fetch_add(1, Ordering::Relaxed), Mutex::default()),
+        read,
+    )
+    .await
+}
+
 /// GitHub REST and GraphQL client.
 pub struct GitHubClient {
     http: ForgeHttp,
+    snapshots: Mutex<std::collections::HashMap<SnapshotKey, Weak<Snapshot>>>,
     api: String,
     graphql: String,
     base_url: String,
@@ -96,6 +139,7 @@ impl GitHubClient {
         )?;
         Ok(Self {
             http,
+            snapshots: Mutex::default(),
             api,
             graphql,
             base_url,
@@ -117,12 +161,46 @@ impl GitHubClient {
     }
 
     async fn get_all(&self, url: &str, max_pages: usize) -> Result<Vec<Value>> {
+        self.pages(url, max_pages, false, None).await
+    }
+
+    // A later dismissal can reverse an earlier approval. Never calculate
+    // a verdict or offer an action from just the beginning of the history.
+    async fn review_pages(&self, url: &str) -> Result<Vec<Value>> {
+        self.pages(url, LINKED_PAGES, true, None).await
+    }
+
+    // A list or detail may show what was read. A merge must know the
+    // review history was complete, including on a retry from an old app.
+    async fn require_reviews(&self, repo: &ForgeRepoRef, number: u32) -> Result<()> {
+        let url = format!(
+            "{}/pulls/{number}/reviews?per_page=100",
+            self.repo_url(repo)
+        );
+        self.review_pages(&url).await.map(|_| ()).map_err(|error| {
+            ForgeError::Conflict(format!(
+                "The reviews of #{} could not all be read. Refresh before merging. {}",
+                number, error
+            ))
+        })
+    }
+
+    async fn pages(
+        &self,
+        url: &str,
+        max_pages: usize,
+        reviews: bool,
+        progress: Option<&ReviewRead>,
+    ) -> Result<Vec<Value>> {
         let mut values = Vec::new();
         let mut next = Some(url.to_owned());
         let mut page = 0;
         while let Some(current) = next {
             page += 1;
             if page > max_pages {
+                if reviews {
+                    return Err(ForgeError::Parse("GitHub returned more review pages than can be read. The review verdict is incomplete.".into()));
+                }
                 break;
             }
             // Conditional: an unchanged list answers `304`, which GitHub
@@ -136,10 +214,60 @@ impl GitHubClient {
             let array = value
                 .as_array()
                 .ok_or_else(|| ForgeError::Parse("GitHub returned no list".into()))?;
+            if reviews && array.iter().any(|v| review_state(v).is_none()) {
+                return Err(ForgeError::Parse(
+                    "GitHub returned an unreadable review. The review verdict is incomplete."
+                        .into(),
+                ));
+            }
+            if let Some(progress) = progress
+                && following.is_some()
+            {
+                progress
+                    .partial
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(array.iter().filter_map(map_review));
+            }
             values.extend(array.iter().cloned());
             next = following;
         }
         Ok(values)
+    }
+
+    // An account owns its own map. Ordinary panel requests share only
+    // in-flight reads. No completed response survives the last reader.
+    fn snapshot(&self, repo: &ForgeRepoRef, number: u32) -> Arc<Snapshot> {
+        let generation = READ.try_with(|(id, _)| *id).unwrap_or_default();
+        let key = (
+            format!("{}/pulls/{number}", self.repo_url(repo)),
+            self.http.write_generation(),
+            crate::http::current_priority() == crate::http::Priority::Background,
+            generation,
+        );
+        let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, snapshot| snapshot.strong_count() > 0);
+        let slot = map.entry(key).or_default();
+        let snapshot = match slot.upgrade() {
+            // Only an explicit multi-section read may use finished parts.
+            Some(snapshot) if generation != 0 => return snapshot,
+            Some(previous) => Arc::new(Snapshot {
+                pr: pending(&previous.pr),
+                reviews: if previous.reviews.complete.initialized() {
+                    Arc::default()
+                } else {
+                    previous.reviews.clone()
+                },
+            }),
+            None => Arc::new(Snapshot::default()),
+        };
+        *slot = Arc::downgrade(&snapshot);
+        let _ = READ.try_with(|(_, held)| {
+            held.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(snapshot.clone())
+        });
+        snapshot
     }
 
     async fn fetch_pr(&self, repo: &ForgeRepoRef, number: u32) -> Result<Value> {
@@ -147,12 +275,27 @@ impl GitHubClient {
             .await
     }
 
-    async fn fetch_reviews(&self, repo: &ForgeRepoRef, number: u32) -> Result<Vec<ForgeReview>> {
+    async fn fetch_reviews(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u32,
+        progress: &ReviewRead,
+    ) -> Result<Vec<ForgeReview>> {
         let url = format!(
             "{}/pulls/{number}/reviews?per_page=100",
             self.repo_url(repo)
         );
-        let values = self.get_all(&url, 3).await?;
+        progress
+            .partial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let values = self.pages(&url, LINKED_PAGES, true, Some(progress)).await?;
+        progress
+            .partial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         Ok(values.iter().filter_map(map_review).collect())
     }
 
@@ -295,7 +438,7 @@ fragment row on PullRequest {{
   headRefOid
   baseRefName
   reviewDecision
-  latestOpinionatedReviews(first: 20) {{ nodes {{ state }} }}
+  latestOpinionatedReviews(first: 20) {{ nodes {{ state }} pageInfo {{ hasNextPage }} }}
   commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }}
 }}"#
         );
@@ -1063,10 +1206,38 @@ impl Forge for GitHubClient {
 
     async fn get_pr(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgePullRequest> {
         validate_repo(repo)?;
-        let value = self.fetch_pr(repo, number).await?;
-        let mut pr = map_pr_detail(repo, &value)?;
-        let reviews = optional_read(optional_deadline(), self.fetch_reviews(repo, number)).await;
-        pr.reviewers = latest_verdicts(reviews.and_then(Result::ok).unwrap_or_default());
+        let snapshot = self.snapshot(repo, number);
+        let (value, reviews) = tokio::join!(
+            snapshot.pr.get_or_init(|| self.fetch_pr(repo, number)),
+            optional_read(
+                optional_deadline(),
+                snapshot.reviews.complete.get_or_init(|| self.fetch_reviews(
+                    repo,
+                    number,
+                    &snapshot.reviews
+                ))
+            )
+        );
+        let mut pr = map_pr_detail(repo, value.as_ref().map_err(Clone::clone)?)?;
+        pr.reviewers = match reviews {
+            Some(Ok(all)) => {
+                pr.summary.reviews_incomplete = None;
+                latest_verdicts(all.clone())
+            }
+            _ => {
+                let mut known = latest_verdicts(
+                    snapshot
+                        .reviews
+                        .partial
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone(),
+                );
+                // A dismissal may still follow any approval.
+                known.retain(|review| review.state != ForgeReviewState::Approved);
+                known
+            }
+        };
         pr.summary.review = aggregate_review(&pr.reviewers);
         Ok(pr)
     }
@@ -1103,19 +1274,30 @@ impl Forge for GitHubClient {
     async fn list_comments(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeCommentPage> {
         validate_repo(repo)?;
         let base = self.repo_url(repo);
-        let general = self
-            .get_all(&format!("{base}/issues/{number}/comments?per_page=100"), 5)
-            .await?;
-        let inline = self
-            .get_all(&format!("{base}/pulls/{number}/comments?per_page=100"), 5)
-            .await?;
-        let reviews = self.fetch_reviews(repo, number).await?;
+        let snapshot = self.snapshot(repo, number);
+        let url = format!("{base}/issues/{number}/comments?per_page=100");
+        let (general, reviews, threads) = tokio::join!(
+            self.get_all(&url, 5),
+            snapshot.reviews.complete.get_or_init(|| self.fetch_reviews(
+                repo,
+                number,
+                &snapshot.reviews
+            )),
+            self.review_threads(repo, number)
+        );
+        let general = general?;
+        let reviews = reviews.clone()?;
         let comments = general.iter().filter_map(map_comment).collect::<Vec<_>>();
-        let (threads, threads_truncated) = match self.review_threads(repo, number).await? {
+        let (threads, threads_truncated) = match threads? {
             Some(read) => read,
-            None => (Self::fallback_threads(&inline), false),
+            None => {
+                let inline = self
+                    .get_all(&format!("{base}/pulls/{number}/comments?per_page=100"), 5)
+                    .await?;
+                (Self::fallback_threads(&inline), inline.len() >= 500)
+            }
         };
-        let has_more = general.len() >= 500 || inline.len() >= 500 || threads_truncated;
+        let has_more = general.len() >= 500 || threads_truncated;
         Ok(ForgeCommentPage {
             repo: repo.clone(),
             number,
@@ -1128,7 +1310,13 @@ impl Forge for GitHubClient {
 
     async fn list_checks(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeChecks> {
         validate_repo(repo)?;
-        let pr = self.fetch_pr(repo, number).await?;
+        let snapshot = self.snapshot(repo, number);
+        let pr = snapshot
+            .pr
+            .get_or_init(|| self.fetch_pr(repo, number))
+            .await
+            .as_ref()
+            .map_err(Clone::clone)?;
         let sha = pr["head"]["sha"]
             .as_str()
             .map(ToOwned::to_owned)
@@ -1139,12 +1327,16 @@ impl Forge for GitHubClient {
         // check-runs read next to a green commit status would otherwise look
         // like a complete, passing list while CI is still running.
         let commit = format!("{base}/commits/{sha}");
-        let mut runs = self.check_pages(&commit, CheckSource::Runs).await?;
-        let statuses = self.check_pages(&commit, CheckSource::Statuses).await?;
-        let required = match pr["base"]["ref"].as_str() {
-            Some(branch) => self.required_contexts(repo, branch).await?,
-            None => None,
-        };
+        let (mut runs, statuses, required) = tokio::try_join!(
+            self.check_pages(&commit, CheckSource::Runs),
+            self.check_pages(&commit, CheckSource::Statuses),
+            async {
+                match pr["base"]["ref"].as_str() {
+                    Some(branch) => self.required_contexts(repo, branch).await,
+                    None => Ok(None),
+                }
+            }
+        )?;
         self.drop_superseded_cancelled(
             &base,
             &sha,
@@ -1227,7 +1419,7 @@ impl Forge for GitHubClient {
         let (pr, repository, reviews, viewer) = futures::try_join!(
             self.fetch_pr(repo, number),
             self.http.request(Method::GET, &repo_url, None, true),
-            self.get_all(&reviews_url, 3),
+            self.review_pages(&reviews_url),
             async { Ok::<_, ForgeError>(self.get_json(&user_url).await.ok()) },
         )?;
         let scopes = token_scopes(&repository.headers);
@@ -1763,6 +1955,7 @@ pub(crate) fn map_pr_summary(repo: &ForgeRepoRef, value: &Value) -> Option<Forge
         updated_at,
     );
     Some(ForgePrSummary {
+        reviews_incomplete: Some(true),
         repo: repo.clone(),
         number,
         title,
@@ -1805,6 +1998,7 @@ pub(crate) fn map_search_item(repo: &ForgeRepoRef, value: &Value) -> Option<Forg
         updated_at,
     );
     Some(ForgePrSummary {
+        reviews_incomplete: Some(true),
         repo: repo.clone(),
         number,
         title: text(value, "title"),
@@ -1836,6 +2030,17 @@ fn fill_list_row(pr: &mut ForgePrSummary, row: &Value) {
     if pr.head_sha.is_none() {
         pr.head_sha = optional_text(row, "headRefOid");
     }
+    let latest = &row["latestOpinionatedReviews"];
+    let decision = row["reviewDecision"].as_str();
+    let known = matches!(
+        decision,
+        Some("APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED")
+    ) || (row.get("reviewDecision").is_some_and(Value::is_null)
+        && latest["nodes"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().all(|v| review_state(v).is_some()))
+        && latest["pageInfo"]["hasNextPage"] == false);
+    pr.reviews_incomplete = (!known).then_some(true);
     pr.review = match row["reviewDecision"].as_str() {
         Some("APPROVED") => ForgeReviewState::Approved,
         Some("CHANGES_REQUESTED") => ForgeReviewState::ChangesRequested,
@@ -1851,6 +2056,9 @@ fn fill_list_row(pr: &mut ForgePrSummary, row: &Value) {
                 .collect::<Vec<_>>(),
         ),
     };
+    if !known && pr.review == ForgeReviewState::Approved {
+        pr.review = ForgeReviewState::Pending;
+    }
     let rollup = &row["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"];
     pr.checks = match rollup.as_str() {
         Some("SUCCESS") => ForgeChecksState::Passing,
@@ -2028,20 +2236,26 @@ fn map_review_thread(value: &Value) -> Option<ForgeReviewThread> {
     })
 }
 
+fn review_state(value: &Value) -> Option<ForgeReviewState> {
+    Some(
+        match value["state"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "approved" => ForgeReviewState::Approved,
+            "changes_requested" => ForgeReviewState::ChangesRequested,
+            "commented" => ForgeReviewState::Commented,
+            "dismissed" => ForgeReviewState::Dismissed,
+            "pending" => ForgeReviewState::Pending,
+            _ => return None,
+        },
+    )
+}
+
 fn map_review(value: &Value) -> Option<ForgeReview> {
-    let state = match value["state"]
-        .as_str()
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "approved" => ForgeReviewState::Approved,
-        "changes_requested" => ForgeReviewState::ChangesRequested,
-        "commented" => ForgeReviewState::Commented,
-        "dismissed" => ForgeReviewState::Dismissed,
-        "pending" => ForgeReviewState::Pending,
-        _ => ForgeReviewState::Pending,
-    };
+    let state = review_state(value)?;
     Some(ForgeReview {
         author: text(&value["user"], "login"),
         state,
@@ -2094,5 +2308,30 @@ fn map_status_context(value: &Value) -> ForgeCheck {
         duration_ms: duration_ms(created_at.as_ref(), updated_at.as_ref()),
         started_at: created_at,
         completed_at: updated_at,
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_new_detail_read_shares_a_pending_head_but_not_finished_reviews() {
+        let client = GitHubClient::new("https://github.com", "", 120).unwrap();
+        let repo = ForgeRepoRef {
+            forge: ForgeKind::GitHub,
+            base_url: "https://github.com".into(),
+            owner: "test".into(),
+            repo: "repo".into(),
+        };
+        let first = client.snapshot(&repo, 7);
+        first.reviews.complete.set(Ok(Vec::new())).unwrap();
+        let next = client.snapshot(&repo, 7);
+        assert!(Arc::ptr_eq(&first.pr, &next.pr));
+        assert!(!next.reviews.complete.initialized());
+        next.pr.set(Ok(serde_json::Value::Null)).unwrap();
+        let last = client.snapshot(&repo, 7);
+        assert!(!last.pr.initialized());
+        assert!(Arc::ptr_eq(&next.reviews, &last.reviews));
     }
 }

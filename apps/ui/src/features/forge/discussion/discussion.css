@@ -64,6 +64,7 @@
   margin: 0;
   padding: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   border: 0;
 }
 .q-dsc-choice,
@@ -140,4 +141,55 @@
   .q-dsc-verdict {
     min-height: 44px;
   }
+}
+/* Lines of a long diff that are not mounted yet. */
+.q-dsc-more {
+  padding: 4px 8px;
+  font: 13px / 18px var(--font);
+}
+.q-dsc-lines:focus {
+  outline: none;
+}
+/* Words with no place on the page: kept to copy or to discard. */
+.q-dsc-kept {
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  text-align: start;
+}
+.q-dsc-kept h3 {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.q-dsc-kept ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.q-dsc-kept li {
+  padding: 8px 0;
+}
+.q-dsc-kept li + li {
+  border-top: 1px solid var(--line);
+}
+.q-dsc-kept li > p {
+  margin: 4px 0;
+  max-height: 200px;
+  overflow-y: auto;
+  font-size: 13px;
+  line-height: 20px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.q-dsc-kept .q-dsc-where {
+  flex-wrap: wrap;
+}
+.q-dsc-kept .q-mono {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.q-empty > .q-dsc-kept {
+  margin: 20px 0 0;
 }

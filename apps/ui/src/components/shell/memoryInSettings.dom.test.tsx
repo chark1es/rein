@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { saveMemorySettings } from "@/features/memory/changes";
 import { MemoryPage } from "@/features/memory/MemoryPage";
 import {
   applyMemoryEvent,
   resetMemoryStoreForTests,
-  saveMemorySettings,
   setMemoryRequesterForTests,
 } from "@/features/memory/store";
 import type { ResponseBody } from "@/gen";
@@ -18,7 +18,7 @@ import { getState, store } from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
 import { Sidebar } from "./Sidebar";
 
-await ensureNamespaces(["memory"]);
+await ensureNamespaces(["memory", "thread"]);
 
 beforeAll(installPopupStubs);
 

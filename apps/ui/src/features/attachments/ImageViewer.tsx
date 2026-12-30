@@ -1,3 +1,5 @@
+import "@/styles/imageViewer.css";
+
 import {
   ChevronLeftIcon,
   ChevronRightIcon,

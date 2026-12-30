@@ -83,11 +83,40 @@ fn priority(status: GitFileStatus) -> u8 {
     }
 }
 
+// Only skip discovery on a definite miss. Check again on every listing so
+// git init, nested checkouts and .git files take effect immediately.
+pub(super) fn may_have_repo(workspace: &Path) -> bool {
+    if !workspace.is_absolute()
+        || ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some())
+    {
+        return true;
+    }
+    workspace.ancestors().any(|dir| {
+        if dir
+            .symlink_metadata()
+            .map_or(true, |meta| meta.is_symlink())
+        {
+            return true;
+        }
+        [".git", "HEAD"]
+            .iter()
+            .any(|name| match dir.join(name).symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                _ => true,
+            })
+    })
+}
+
 /// Reads `git status --porcelain=v1 -z` for a workspace.
 ///
 /// Outside a repository (or with git missing) this returns an empty map; the
 /// editor still works, it just shows no badges.
 pub fn status_map(workspace: &Path) -> StatusMap {
+    if !may_have_repo(workspace) {
+        return StatusMap::default();
+    }
     let repo_root = match repository_root(workspace) {
         Some(root) => root,
         None => return StatusMap::default(),
@@ -122,17 +151,14 @@ pub fn status_map(workspace: &Path) -> StatusMap {
         let x = part[0] as char;
         let y = part[1] as char;
         let rel = String::from_utf8_lossy(&part[3..]).into_owned();
-        let mut rel = strip_prefix(&rel, &prefix);
-        if rel.is_empty() {
-            continue;
-        }
+        let rel = strip_prefix(&rel, &prefix);
         if (x == 'R' || x == 'C') && parts.peek().is_some() {
             // `-z` puts the original path next; the current path is the one we
             // key the badge on.
             let _original = parts.next();
         }
-        if y == ' ' && (x == 'R' || x == 'C') {
-            rel = rel.trim_start_matches('/').to_owned();
+        if rel.is_empty() {
+            continue;
         }
         if let Some(status) = parse_xy(x, y) {
             statuses.insert(rel, status);
@@ -147,7 +173,8 @@ pub fn status_map(workspace: &Path) -> StatusMap {
 /// The repository root that contains `workspace`, if any.
 pub fn repository_root(workspace: &Path) -> Option<PathBuf> {
     let stdout = run_git(workspace, &["rev-parse", "--show-toplevel"])?;
-    let root = String::from_utf8_lossy(&stdout).trim().to_owned();
+    let stdout = stdout.strip_suffix(b"\n").unwrap_or(&stdout);
+    let root = std::str::from_utf8(stdout).ok()?;
     if root.is_empty() {
         None
     } else {
@@ -260,7 +287,8 @@ fn strip_prefix(path: &str, prefix: &str) -> String {
         return path.to_owned();
     }
     path.strip_prefix(prefix)
-        .map(|rest| rest.trim_start_matches('/').to_owned())
+        .and_then(|rest| rest.strip_prefix('/'))
+        .map(str::to_owned)
         .unwrap_or_default()
 }
 
@@ -308,6 +336,35 @@ mod tests {
             .status()
             .expect("git");
         assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn listing_discovers_a_new_repo_in_an_ancestor() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let child = child.canonicalize().unwrap();
+        let before = crate::worktrees::git::spawns_under(&child);
+        for _ in 0..2 {
+            assert!(status_map(&child).is_empty());
+        }
+        assert_eq!(before, crate::worktrees::git::spawns_under(&child));
+        git(dir.path(), &["init", "-q"]);
+        std::fs::write(child.join("new"), "").unwrap();
+        assert_eq!(
+            status_map(&child).for_path("new"),
+            Some(GitFileStatus::Untracked)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn checkout_names_keep_trailing_spaces() {
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("project ");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        assert_eq!(repository_root(&repo), Some(repo.canonicalize().unwrap()));
     }
 
     /// The files answer what `git` answers, with no git run.
@@ -378,6 +435,14 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(head_facts(root.path()), None);
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn badges_belong_only_to_the_exact_workspace_subdirectory() {
+        assert_eq!(strip_prefix("appfoo", "app"), "");
+        assert_eq!(strip_prefix("app2/foo", "app"), "");
+        assert_eq!(strip_prefix("app/foo", "app"), "foo");
+        assert_eq!(strip_prefix("app/foo", ""), "app/foo");
     }
 
     #[test]

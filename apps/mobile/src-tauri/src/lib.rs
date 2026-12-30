@@ -400,6 +400,53 @@ fn device_info() -> device_info::DeviceInfo {
     device_info::current()
 }
 
+/// The page has painted a screen. Independent of OTA probation, which
+/// requires several more seconds without a render error.
+#[tauri::command]
+async fn ui_drawn(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        app.state::<PushBridge>()
+            .0
+            .run_mobile_plugin_async::<()>("uiDrawn", ())
+            .await
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum HapticKind {
+    Selection,
+    Impact,
+    Success,
+    Error,
+}
+
+/// Optional feedback for a gesture or completed pairing. The native view
+/// chooses the system effect and respects the person's haptic settings.
+#[tauri::command]
+async fn haptic(app: tauri::AppHandle, kind: HapticKind) -> Result<(), String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        app.state::<PushBridge>()
+            .0
+            .run_mobile_plugin_async::<()>("haptic", serde_json::json!({ "kind": kind }))
+            .await
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (app, kind);
+        Ok(())
+    }
+}
+
 /// Reports whether this build can push, the OS permission, and a cached token.
 #[tauri::command]
 fn push_status(app: tauri::AppHandle) -> Result<PushStatusValue, String> {
@@ -939,6 +986,8 @@ pub fn run() {
             secret_set,
             secret_delete,
             device_info,
+            ui_drawn,
+            haptic,
             push_status,
             push_request_permission,
             push_token,

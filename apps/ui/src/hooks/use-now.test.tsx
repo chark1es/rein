@@ -2,7 +2,7 @@
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { nextSnoozeWake, useInboxNow } from "./use-now";
+import { nextSnoozeWake, useClockText, useInboxNow } from "./use-now";
 
 const START = Date.parse("2026-01-01T12:00:00.000Z");
 const at = (seconds: number) => new Date(START + seconds * 1000).toISOString();
@@ -49,5 +49,52 @@ describe("useInboxNow", () => {
     expect(shown()).toBe(START);
     act(() => vi.advanceTimersByTime(1_000));
     expect(shown()).toBe(START + 30_000);
+  });
+});
+
+let draws = 0;
+function Minutes() {
+  draws += 1;
+  return <output>{useClockText((now) => `${Math.floor((now - START) / 60_000)}m`)}</output>;
+}
+
+describe("useClockText", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(START);
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it("draws a label again only when its words change", () => {
+    render(<Minutes />);
+    draws = 0;
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(draws).toBe(0);
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(document.querySelector("output")?.textContent).toBe("1m");
+    expect(draws).toBe(1);
+  });
+
+  it("runs one timer for every label, and none once they are gone", () => {
+    const { unmount } = render(
+      <>
+        <Minutes />
+        <Minutes />
+        <Minutes />
+      </>,
+    );
+    expect(vi.getTimerCount()).toBe(1);
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("says the present time after the last label had gone for a while", () => {
+    render(<Minutes />).unmount();
+    vi.advanceTimersByTime(10 * 60_000);
+    render(<Minutes />);
+    expect(document.querySelector("output")?.textContent).toBe("10m");
   });
 });

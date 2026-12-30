@@ -196,10 +196,24 @@ impl Inner {
             if self.closed.load(Ordering::Relaxed) {
                 return;
             }
+            if self
+                .quarantined
+                .get()
+                .is_some_and(|held| held.contains_key(&thread_id))
+            {
+                continue;
+            }
             if let Err(error) = self.journal.store_lifecycle_state(&thread_id).await {
                 tracing::warn!(%error, %thread_id, "could not store a thread's state");
             }
         }
+    }
+
+    /// Keep the gate only for the possible index build. Discovery runs on
+    /// the reader and must not hold up a send.
+    pub(super) async fn prepare_delta_compaction(&self) -> Result<(), JournalError> {
+        let _index = self.index_build(0).await;
+        self.journal.prepare_delta_compaction().await
     }
 
     /// Removes the rows finished tool calls replaced, below `through`.
@@ -250,8 +264,24 @@ impl Inner {
         }
         {
             let _index = self.index_build(0).await;
+            if let Err(error) = self.journal.ensure_receipt_index().await {
+                tracing::warn!(%error, "could not index send receipt expiry");
+            }
             if let Err(error) = self.journal.ensure_rewind_index().await {
                 tracing::warn!(%error, "could not index the journal's rewinds");
+            }
+        }
+        for _ in 0..COMPACTION_BATCHES {
+            if self.closed.load(Ordering::Relaxed) || self.reclaim.running.load(Ordering::SeqCst) {
+                return;
+            }
+            match self.journal.backfill_event_headers().await {
+                Ok(true) => tokio::task::yield_now().await,
+                Ok(false) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "could not backfill journal event headers");
+                    break;
+                }
             }
         }
         for _ in 0..COMPACTION_BATCHES {

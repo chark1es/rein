@@ -62,6 +62,23 @@ describe("the swipe", () => {
     page.remove();
   });
 
+  it("signals the commit distance once even when the finger crosses it again", () => {
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke, transformCallback: vi.fn() });
+    vi.stubGlobal("navigator", { userAgent: "iPhone" });
+    try {
+      send("touchstart", 0, { x: 0 });
+      send("touchmove", 40, { x: COMMIT_PX - 1 });
+      expect(invoke).not.toHaveBeenCalled();
+      send("touchmove", 50, { x: COMMIT_PX });
+      send("touchmove", 60, { x: 52 });
+      send("touchmove", 70, { x: COMMIT_PX + 10 });
+      expect(invoke).toHaveBeenCalledExactlyOnceWith("haptic", { kind: "selection" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("goes back once, with a chevron while the finger is down", () => {
     send("touchstart", 0, { x: 4 });
     expect(chevron()).toBeNull();

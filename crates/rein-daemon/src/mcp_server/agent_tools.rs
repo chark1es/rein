@@ -372,7 +372,8 @@ impl AgentToolsProvider {
         })?;
         let remotes = self
             .forge
-            .detect_repo(&meta.workspace_path)
+            .detect_repo_async(&meta.workspace_path)
+            .await
             .map_err(|error: ForgeServiceError| ToolError::tool(error.to_string()))?;
         if remotes.is_empty() {
             return Err(ToolError::tool(format!(
@@ -1777,7 +1778,9 @@ fn pull_text(prefix: &str, pull: &ThreadPullRequest) -> String {
 fn listed_pull(summary: &rein_protocol::ForgePrSummary) -> Value {
     let mut row = json!(summary);
     if let Some(fields) = row.as_object_mut() {
-        if summary.review == rein_protocol::ForgeReviewState::Pending {
+        if summary.reviews_incomplete == Some(true)
+            || summary.review == rein_protocol::ForgeReviewState::Pending
+        {
             fields.remove("review");
         }
         if summary.checks == rein_protocol::ForgeChecksState::Unknown {
@@ -1791,6 +1794,9 @@ fn listed_pull(summary: &rein_protocol::ForgePrSummary) -> Value {
 fn standing(summary: &rein_protocol::ForgePrSummary) -> String {
     use rein_protocol::{ForgeChecksState, ForgeReviewState};
     let review = match summary.review {
+        _ if summary.reviews_incomplete == Some(true) => {
+            "; review verdict unknown (some reviews were unavailable)"
+        }
         ForgeReviewState::Approved => "; approved",
         ForgeReviewState::ChangesRequested => "; changes requested",
         ForgeReviewState::Commented | ForgeReviewState::Pending | ForgeReviewState::Dismissed => "",
@@ -2282,6 +2288,7 @@ mod tests {
     fn a_listed_pull_request_says_only_what_the_list_knows() {
         use rein_protocol::{ForgeChecksState, ForgeReviewState};
         let row = |review, checks| rein_protocol::ForgePrSummary {
+            reviews_incomplete: None,
             repo: rein_protocol::ForgeRepoRef {
                 forge: rein_protocol::ForgeKind::GitHub,
                 base_url: "https://github.com".into(),
@@ -2314,6 +2321,11 @@ mod tests {
         assert_eq!(listed["review"], "approved");
         assert_eq!(listed["checks"], "failing");
         assert_eq!(standing(&known), "; approved; checks failing");
+        let mut partial = known;
+        partial.reviews_incomplete = Some(true);
+        assert!(listed_pull(&partial).get("review").is_none());
+        assert!(standing(&partial).contains("unknown"));
+        assert!(!standing(&partial).contains("approved"));
     }
 
     #[test]

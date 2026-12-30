@@ -20,9 +20,11 @@ export function usePrLifecycle(
   number: number,
   accountId: string | null,
   signal: string,
+  /** The commit, base and round it is read for: another one's says nothing about it. */
+  about = "",
 ) {
   const api = usePrApi();
-  const [lifecycle, setLifecycle] = useState<ForgePrLifecycle | null>(null);
+  const [read, setRead] = useState<{ lifecycle: ForgePrLifecycle; about: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
   const retries = useRef(0);
@@ -36,7 +38,7 @@ export function usePrLifecycle(
       .prLifecycle(repo, number, accountId)
       .then((next) => {
         if (cancelled) return;
-        setLifecycle(next);
+        setRead({ lifecycle: next, about });
         setError(null);
         if (next.merge_blocked !== "checking") {
           retries.current = 0;
@@ -48,7 +50,7 @@ export function usePrLifecycle(
       .catch((cause: unknown) => {
         if (cancelled) return;
         // Controls from an older read could act on something that changed.
-        setLifecycle(null);
+        setRead(null);
         setError(
           hasNoActions(cause) ? null : cause instanceof Error ? cause.message : String(cause),
         );
@@ -57,11 +59,16 @@ export function usePrLifecycle(
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [api, repo, number, accountId, signal, nonce]);
+  }, [api, repo, number, accountId, signal, about, nonce]);
 
   const reload = useCallback(() => {
     retries.current = 0;
     setNonce((value) => value + 1);
   }, []);
-  return { lifecycle, error, reload };
+  return {
+    lifecycle: read?.lifecycle ?? null,
+    current: read?.about === about,
+    error,
+    reload,
+  };
 }

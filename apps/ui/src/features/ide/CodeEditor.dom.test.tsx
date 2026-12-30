@@ -29,6 +29,9 @@ type Props = {
   revision?: number;
   onChange?: (content: string) => void;
   onCursor?: (position: { line: number; column: number }) => void;
+  openNonce?: number;
+  reveal?: { line: number; nonce: number };
+  takesFocus?: (path: string) => boolean;
 };
 
 function editor(props: Props) {
@@ -40,8 +43,10 @@ function editor(props: Props) {
       {...(props.revision === undefined ? {} : { revision: props.revision })}
       content={props.content}
       readOnly={false}
-      revealLine={null}
-      revealNonce={0}
+      revealLine={props.reveal?.line ?? null}
+      revealNonce={props.reveal?.nonce ?? 0}
+      {...(props.openNonce === undefined ? {} : { openNonce: props.openNonce })}
+      {...(props.takesFocus === undefined ? {} : { takesFocus: props.takesFocus })}
       onChange={props.onChange ?? (() => undefined)}
       onSave={() => undefined}
       onCursor={props.onCursor ?? (() => undefined)}
@@ -343,5 +348,30 @@ describe("find in the file", () => {
       });
       expect(event.defaultPrevented).toBe(false);
     }
+  });
+});
+
+describe("the focus after a file is opened", () => {
+  it("goes to the editor for the file that was asked for, and not for another", () => {
+    const wanted = { path: null as string | null };
+    const takesFocus = (path: string) => path === wanted.path;
+    const { container, rerender } = render(editor({ path: "a.ts", content: "a", takesFocus }));
+    expect(document.activeElement).toBe(document.body);
+    wanted.path = "b.ts";
+    rerender(editor({ path: "b.ts", content: "b", takesFocus }));
+    expect(document.activeElement).toBe(view(container).contentDOM);
+
+    // A line revealed later shows itself and leaves the focus where it is.
+    act(() => (document.activeElement as HTMLElement).blur());
+    const late = { path: "b.ts", content: "b\nc", revision: 1, reveal: { line: 2, nonce: 1 } };
+    wanted.path = null;
+    rerender(editor({ ...late, takesFocus }));
+    expect(view(container).state.selection.main.head).toBe(2);
+    expect(document.activeElement).toBe(document.body);
+    wanted.path = "b.ts";
+
+    // Opening the file that is already shown asks again.
+    rerender(editor({ ...late, takesFocus, openNonce: 1 }));
+    expect(document.activeElement).toBe(view(container).contentDOM);
   });
 });

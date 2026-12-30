@@ -22,8 +22,11 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { KeyCaps, TAB } from "@/components/ui/kbd";
 import { Menu, MenuContent, MenuContextTrigger, MenuItem } from "@/components/ui/menu";
+import { HeldButton, SpotTip } from "@/components/ui/tips";
+import { Tip } from "@/components/ui/tooltip";
 import { AttachMenu, offersCamera } from "@/features/attachments/AttachMenu";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
 import {
@@ -39,9 +42,14 @@ import {
   waitForUploads,
 } from "@/features/attachments/pendingSends";
 import { threadTrayKey } from "@/features/attachments/persistence";
-import { useAttachmentDrafts, useAttachShortcut } from "@/features/attachments/use-attachments";
+import {
+  readTray,
+  useAttachmentDrafts,
+  useAttachShortcut,
+} from "@/features/attachments/use-attachments";
 import { useCaptureSlot } from "@/features/capture/target";
 import { compactThread, parseCompactCommand } from "@/features/compaction/compaction";
+import { focusOnOpen, typeInto } from "@/features/composer/autofocus";
 import {
   cachedGoalSupport,
   loadHarnessCommandList,
@@ -66,7 +74,6 @@ import { useHarnessModels } from "@/features/models/modelStore";
 import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
 import { parseSideChatCommand } from "@/features/sideChats/sideChats";
 import {
-  clampToLines,
   placeholderHeight,
   placeholderWidth,
   suggestionKeyAction,
@@ -82,7 +89,8 @@ import { wslDistroFromPlatform } from "@/features/wsl/wslPaths";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
 import { useIsPhone } from "@/hooks/use-media-query";
-import { canStopTurn, isTurnRunning } from "@/lib/agent";
+import { isTurnRunning } from "@/lib/agent";
+import { canStopTurn } from "@/lib/agentGlyph";
 import { useFollowUpBehavior } from "@/lib/chatSettings";
 import { composerCommands } from "@/lib/composerCommands";
 import { sentPrompts } from "@/lib/composerHistory";
@@ -102,12 +110,14 @@ import {
   readThreadDraft,
   readThreadDraftEntry,
   subscribeDraftChanges,
+  threadDraftMark,
   writeThreadDraft,
 } from "@/lib/drafts";
 import { harnessLabel } from "@/lib/entities";
 import { formatList, useActiveLocale } from "@/lib/i18n";
-import { chordFromEvent, matchCommand, useShortcutTitle } from "@/lib/keybindings";
+import { chordFromEvent, matchCommand } from "@/lib/keybindings";
 import { openPhonePanel } from "@/lib/phonePanels";
+import { addBusyCheck } from "@/lib/platform/otaSafeApply";
 import {
   isOccupied,
   keepStash,
@@ -125,6 +135,7 @@ import {
   forceStopTurn,
   getState,
   interruptThread,
+  loadEarlierUntil,
   pushToast,
   sendMessage,
   setUi,
@@ -133,9 +144,12 @@ import {
   toastAddedToDraft,
   useApp,
 } from "@/lib/store/appStore";
-import { scopedThreadId } from "@/lib/store/machines";
+import { useLinkDown } from "@/lib/store/linkDown";
+import { LOCAL_MACHINE, scopedThreadId } from "@/lib/store/machines";
+import { forgetRefusedSend, useRefusedSend } from "@/lib/store/refusedSends";
 import { cn } from "@/lib/utils";
-import { composerMessage } from "./composerMessage";
+import { sizesItself } from "./AnswerField";
+import { chipsToSend, composerMessage } from "./composerMessage";
 import {
   boxMetrics,
   type PhoneBoxWidth,
@@ -147,6 +161,7 @@ import {
   wrapsByHeight,
 } from "./phoneComposer";
 import { useTypedAnswersBack } from "./questionDraft";
+import { beginEditSave, useSavingEdit } from "./queuedEditSave";
 import { ThreadControls } from "./ThreadControls";
 import { useComposerBox, useComposerEditor } from "./useComposerEditor";
 import { FileDropOverlay, useFileDrop } from "./useFileDrop";
@@ -183,16 +198,25 @@ function boxCap(element: HTMLTextAreaElement, phone: boolean): number {
 }
 
 /**
- * Makes the box as tall as its text, up to its cap. Put away while a card over
- * it is answered, or for the terminal (quiet.css), it measures as nothing and
- * keeps the height it had.
+ * Whether the stylesheet sizes the desktop's box to its text (`field-sizing`),
+ * so a key press measures nothing. A height left by the phone's layout goes.
  */
-function fitBox(element: HTMLTextAreaElement, phone: boolean): void {
-  const before = element.style.height;
+function boxSizesItself(element: HTMLTextAreaElement, phone: boolean): boolean {
+  if (phone || !sizesItself()) return false;
+  if (element.style.height !== "") element.style.height = "";
+  return true;
+}
+
+/**
+ * Sets the box to the height `measure` reads from it at its natural one. The
+ * room it had stays taken meanwhile: a shorter box makes the thread above
+ * taller for a moment, and the browser would scroll it off its end.
+ */
+function resizeBox(element: HTMLTextAreaElement, measure: () => string): void {
+  element.style.marginBottom = `${element.offsetHeight}px`;
   element.style.height = "auto";
-  const { scrollHeight } = element;
-  element.style.height =
-    scrollHeight === 0 ? before : `${Math.min(scrollHeight, boxCap(element, phone))}px`;
+  element.style.height = measure();
+  element.style.marginBottom = "";
 }
 
 /** Takes the chips a send carried out of a draft; one added meanwhile stays. */
@@ -259,6 +283,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    * text instead of discarding it.
    */
   const editRevision = useRef(0);
+  const editSaving = useSavingEdit(trayKey);
   /** The Save on its way, and whether another message has taken the box since. */
   const savingEdit = useRef<{ messageId: string; text: string; displaced: boolean } | null>(null);
   /** The thread whose unsaved edit was looked for, once each time it is shown. */
@@ -275,7 +300,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     !stopping &&
     !!summary.active_turn_id &&
     (summary.turn_controls?.steer_ready ?? true);
-  // `defaultAction` is set below, once `writable` is known: a reply written
+  // `defaultAction` is set below, once `reachable` is known: a reply written
   // while the daemon is out of reach always waits in the queue (ADR-093).
   // Rows come from the queue cache, which the daemon serves separately from
   // the summary; a bounded page is all this composer needs to act on.
@@ -285,8 +310,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const ref = useRef<HTMLTextAreaElement | null>(null);
   const rootRef = useRef<HTMLFieldSetElement | null>(null);
   const isPhone = useIsPhone();
-  /** For the frame callbacks that size the box after the render that asked. */
-  const phoneRef = useLatest(isPhone);
   /**
    * The revision of the text this composer is showing: set when the draft is
    * loaded, when it is written, and when another tab's change is adopted.
@@ -352,9 +375,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const stashes = useStashes(draftStashKey);
 
   const online = connection === "online";
-  // A dropped or degraded connection can't confirm a Stop (the header's rule).
-  const stale = connection === "offline" || connection === "degraded";
+  // A connection that stays down can't confirm a Stop (the header's rule).
+  const stale = useLinkDown();
+  /** A request reaches the daemon now: what uploads and a capture need. */
   const writable = online && hostOnline;
+  /**
+   * What the box shows and offers. A drop that may be over in a moment changes
+   * none of it (ADR-297): a Stop, a steer and an answer pressed meanwhile wait
+   * for the reconnect, and each names the turn or question it is for.
+   */
+  const reachable = writable || (connection === "degraded" && !stale && hostOnline);
   // Steering needs the running turn's daemon now, so the button shows Steer
   // only when a press would really steer; offline it queues and says so.
   const stopNotice = forceTarget ? (
@@ -363,7 +393,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       <button
         className="q-btn secondary"
         type="button"
-        disabled={!writable || pendingStop}
+        disabled={!reachable || pendingStop}
         onClick={() => void forceStopTurn(summary.thread_id, forceTarget)}
       >
         {t("queue.forceStop")}
@@ -376,12 +406,37 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       {t("thread:header.stopping")}
     </div>
   ) : null;
-  const defaultAction = running && canSteer && writable ? followUp : "queue";
+  // Why the draft in the box did not go (ADR-315), for whoever comes back to it
+  // after the toast went.
+  const { key: ownMachine, threadId: ownId } = threadTarget(summary.thread_id);
+  const refused = useRefusedSend(ownMachine, ownId);
+  useEffect(() => {
+    // Nothing is left of the draft it was about. A recalled prompt is no draft.
+    if (refused === null || editing || box.history.current.index >= 0) return;
+    if (text === "" && !isSlotOccupied(draftSlot)) forgetRefusedSend(ownMachine, ownId, refused.id);
+  }, [refused, editing, text, draftSlot, ownMachine, ownId, box.history]);
+  const refusedNotice =
+    refused !== null && !editing ? (
+      <div className="q-stop-notice" data-refused-send>
+        <span>
+          <b>{t("thread:stream.notSent")}</b> <bdi>{refused.why}</bdi>
+        </span>
+        <button
+          type="button"
+          className="q-ibtn"
+          aria-label={t("common:close")}
+          onClick={() => forgetRefusedSend(ownMachine, ownId, refused.id)}
+        >
+          <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+        </button>
+      </div>
+    ) : null;
+  const defaultAction = running && canSteer && reachable ? followUp : "queue";
   // A text reply to a thread the daemon already has can be written and sent
   // while its host reconnects: the outbox holds it and sends it when the host
   // is back (ADR-093). Sending files, mentions, steering and queue edits still
-  // need a live daemon, so they stay behind `writable`.
-  const typable = writable || !summary.thread_id.startsWith("local-");
+  // need a live daemon, so they stay behind `reachable`.
+  const typable = reachable || !summary.thread_id.startsWith("local-");
   /**
    * Why files cannot be added right now. Out of reach they can: they wait in
    * the tray and upload once the host is back, and Send waits with them. The
@@ -394,7 +449,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       ? null
       : t("disabled.attachOffline", { host: hostName });
   const canAttach = attachReason === null;
-  const disabledReason = !online
+  // Nothing is said while the first connect is still under way either.
+  const disabledReason = stale
     ? t("disabled.offline", { host: hostName })
     : !hostOnline
       ? t("disabled.unreachable", { host: hostName })
@@ -428,6 +484,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     [draftRefsKey],
   );
 
+  // A recalled prompt is only in the box: it is not the stored draft.
+  const { history: recall } = box;
+  useEffect(() => addBusyCheck(() => recall.current.index >= 0), [recall]);
   const editor = useComposerEditor({
     box,
     onTextChange: (value) => {
@@ -442,7 +501,20 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     },
     inputRef: ref,
     prompts: () => sentPrompts(getState().logs[summary.thread_id]),
-    menusEnabled: writable,
+    loadEarlierPrompts: (wanted) => {
+      const threadId = summary.thread_id;
+      if (getState().logs[threadId]?.earlier === undefined) return null;
+      const count = () => sentPrompts(getState().logs[threadId]).length;
+      const had = count();
+      const found = () => count() > had;
+      return loadEarlierUntil(threadId, found, wanted).then(found);
+    },
+    undo: {
+      key: editing ? JSON.stringify([trayKey, editing.messageId]) : trayKey,
+      host: summary.host,
+      computer: threadTarget(summary.thread_id).key ?? LOCAL_MACHINE,
+    },
+    menusEnabled: reachable,
     isPhone,
     listId: menuListId,
     workspace: workspaceTarget,
@@ -497,7 +569,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     dropRoot: rootRef,
   });
 
-  useEffect(() => {
+  // Before paint: the thread left must not show its words in this one.
+  useLayoutEffect(() => {
     shownThread.current = { host: summary.host, threadId: summary.thread_id };
     const entry = readThreadDraftEntry(summary.host, summary.thread_id);
     box.show(entry.text);
@@ -507,11 +580,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     editLookedFor.current = null;
     setEditing(null);
     setUi({ queuedEdit: null });
-    requestAnimationFrame(() => {
-      const element = ref.current;
-      if (!element) return;
-      fitBox(element, phoneRef.current);
-    });
   }, [summary.host, summary.thread_id, editor.reset, box.show]);
 
   useEffect(() => showComposer(summary.host, summary.thread_id), [summary.host, summary.thread_id]);
@@ -519,6 +587,23 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   useEffect(() => {
     if (focusNonce > 0) ref.current?.focus();
   }, [focusNonce]);
+
+  // Whoever opens a thread, or types with the focus nowhere, is writing to it.
+  // Not on a thread that waits for an answer: they came to read what it asks.
+  const waitsForAnswer = useLatest(summary.agent_state === "awaiting_approval");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another thread is the trigger
+  useEffect(() => {
+    if (waitsForAnswer.current) return;
+    return focusOnOpen(() => ref.current);
+  }, [summary.host, summary.thread_id]);
+  useEffect(
+    () =>
+      typeInto(
+        () => ref.current,
+        () => waitsForAnswer.current,
+      ),
+    [],
+  );
 
   // Another tab may edit this thread's draft. Adopt its text only while this
   // composer has no unsaved edit of its own: an active queue edit owns the box,
@@ -618,9 +703,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // The harness's prediction of the next message (ADR-143), offered only in an
   // empty box with nothing in the way: no running turn, no queued message open
   // for editing, a daemon in reach.
+  // A message on its way is the next prompt: another is not offered for the
+  // moment until its turn starts.
+  const onItsWay = useApp(
+    (state) => state.logs[summary.thread_id]?.pending?.some((message) => !message.unsent) ?? false,
+  );
   const suggestion = useOfferedSuggestion(summary, {
     empty: text.length === 0 && attachments.attachments.length === 0 && references.length === 0,
-    blocked: editing !== null || running || !writable || sending || newThreadOpen,
+    blocked: editing !== null || running || !reachable || sending || onItsWay || newThreadOpen,
   });
   /**
    * Why Send (or an edit's Save) is off although there is something to send,
@@ -630,7 +720,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    */
   const heldReason =
     editing !== null
-      ? writable
+      ? reachable
         ? null
         : t("edit.offline", { host: hostName })
       : attachments.tasks.length > 0 &&
@@ -648,12 +738,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       : (heldReason ?? disabledReason);
   /**
    * Whether the empty box's placeholder is words to read rather than a plain
-   * "Reply to …": an offered suggestion, or on a phone why the box can't send
-   * now (offline, the reply waits in the outbox). Those wrap and count for the
-   * phone's layout like text; a plain placeholder stays one line. A ref, so a
-   * frame callback from an earlier render measures what is on screen now.
+   * "Reply to …": on a phone, why the box can't send now (offline, the reply
+   * waits in the outbox). Those wrap and count for the phone's layout like
+   * text; a plain placeholder and a suggested prompt stay on one line. A ref,
+   * so a frame callback from an earlier render measures what is on screen now.
    */
-  const placeholderWords = useLatest(suggestion.text !== null || (isPhone && boxReason !== null));
+  const placeholderWords = useLatest(isPhone && boxReason !== null);
   const placeholderIsWords = () => placeholderWords.current;
 
   /**
@@ -669,54 +759,46 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const phoneExpandedRef = useRef(false);
   /** The text's width in the one-row slot, measured while the row is one. */
   const compactWidth = useRef(0);
-  /** The text (or offered suggestion) that last expanded the row. */
+  /** The text (or the reason it can't send) that last expanded the row. */
   const expandedFor = useRef<string | null>(null);
   const layoutPhoneRow = (element: HTMLTextAreaElement) => {
     const { lineHeight, padX, padY } = boxMetrics(element);
     const expanded = phoneExpandedRef.current;
     if (!expanded) compactWidth.current = Math.max(0, element.clientWidth - padX);
-    // An offered suggestion counts as the text it would become, as in T3: a
-    // short one keeps the row, a long one expands it. A plain placeholder
-    // never does.
+    // Why the box can't send counts as text: cutting it would hide that the
+    // reply is held. A plain placeholder and a suggested prompt never expand
+    // the row: a prompt comes by itself, and nothing may move for it (ADR-295).
     const empty = element.value.length === 0;
-    const offered = empty && placeholderIsWords() && element.placeholder.length > 0;
-    const contentHeight = (offered ? placeholderHeight(element) : element.scrollHeight) - padY;
+    const reason = empty && placeholderIsWords() && element.placeholder.length > 0;
+    const contentHeight = (reason ? placeholderHeight(element) : element.scrollHeight) - padY;
     // The unwrapped width only matters for one line in the expanded row:
     // text that wraps (or a long paste) is decided by its height alone, and
     // the measurement is skipped rather than run for nothing.
-    const needsWidth = expanded && (!empty || offered) && !wrapsByHeight(contentHeight, lineHeight);
+    const needsWidth = expanded && (!empty || reason) && !wrapsByHeight(contentHeight, lineHeight);
     const next = phoneRowExpanded({
-      hasText: !empty || offered,
+      hasText: !empty || reason,
       expanded,
       lineHeight,
       contentHeight,
-      naturalWidth: needsWidth
-        ? offered
-          ? placeholderWidth(element)
-          : unwrappedWidth(element)
-        : 0,
+      naturalWidth: needsWidth ? (reason ? placeholderWidth(element) : unwrappedWidth(element)) : 0,
       compactWidth: compactWidth.current,
     });
     if (next === expanded) return;
     // Belt and braces: a text that just expanded the row never collapses it
     // again by itself, so a measurement that disagrees between the two
     // layouts can't make them trade places.
-    const shown = empty ? (offered ? `\u0000${element.placeholder}` : "") : element.value;
+    const shown = empty ? (reason ? `\u0000${element.placeholder}` : "") : element.value;
     if (!next && expandedFor.current === shown) return;
     expandedFor.current = next ? shown : null;
     phoneExpandedRef.current = next;
     setPhoneExpanded(next);
   };
 
-  const autosize = () => {
-    const element = ref.current;
-    if (!element) return;
-    const before = element.style.height;
-    element.style.height = "auto";
-    // An empty box showing a suggestion is as tall as the suggestion's words.
-    // On a phone an empty box with a plain placeholder is one line, however
-    // a browser measures a placeholder that would wrap (it is cut with an
-    // ellipsis instead).
+  /** The height its words ask for, read at its natural one; null when not laid out. */
+  const naturalHeight = (element: HTMLTextAreaElement): string | null => {
+    // An empty box is one line on a phone, however a browser measures a
+    // placeholder that would wrap (it is cut with an ellipsis instead), unless
+    // it says why the box can't send.
     const empty = element.value.length === 0;
     const shown =
       empty && placeholderIsWords()
@@ -725,9 +807,20 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           ? phoneBoxLine(element)
           : element.scrollHeight;
     if (isPhone) layoutPhoneRow(element);
-    // Not laid out, like `fitBox`.
-    element.style.height =
-      element.scrollHeight === 0 ? before : `${Math.min(shown, boxCap(element, isPhone))}px`;
+    return element.scrollHeight === 0 ? null : `${Math.min(shown, boxCap(element, isPhone))}px`;
+  };
+
+  /**
+   * Makes the box as tall as its text, up to its cap: the one rule for it,
+   * whatever put the text there. Put away while a card over it is answered, or
+   * for the terminal (quiet.css), it measures as nothing and keeps the height
+   * it had.
+   */
+  const autosize = () => {
+    const element = ref.current;
+    if (!element || boxSizesItself(element, isPhone)) return;
+    const before = element.style.height;
+    resizeBox(element, () => naturalHeight(element) ?? before);
   };
 
   // On a phone the box's text decides its layout, however the text arrived
@@ -744,6 +837,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // layout's own switch caused is only noted, so the two never chase each
   // other.
   const autosizeRef = useLatest(autosize);
+  // The next thread's draft has its own height, once it is in the box.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another thread is the trigger
+  useLayoutEffect(() => {
+    const frame = requestAnimationFrame(() => autosizeRef.current());
+    return () => cancelAnimationFrame(frame);
+  }, [summary.host, summary.thread_id]);
   /** The phone's mic, whose width changes while it listens (its timer). */
   const micRef = useRef<HTMLSpanElement | null>(null);
   useEffect(() => {
@@ -803,35 +902,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       t(isPhone ? "suggestion.announcePhone" : "suggestion.announce", { text: words }),
     [t, isPhone],
   );
-  // On a phone the ghost text stops at two lines (with an ellipsis), so a long
-  // suggestion never pushes the thread up; the whole of it is what the button
-  // fills in. Measured against the box once it is laid out, and again when the
-  // screen turns.
-  const [phoneGhost, setPhoneGhost] = useState<string | null>(null);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the layout changes the box's width, which the words are cut for.
-  useLayoutEffect(() => {
-    const words = suggestion.text;
-    const element = ref.current;
-    if (!isPhone || words === null || !element) {
-      setPhoneGhost(null);
-      return;
-    }
-    const measure = () => setPhoneGhost(clampToLines(element, words, 2));
-    measure();
-    window.addEventListener("resize", measure);
-    return () => window.removeEventListener("resize", measure);
-  }, [isPhone, suggestion.text, phoneExpanded]);
-  // The cut words are the placeholder the layout rule measures.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: autosize reads the box itself; the ghost text is what changed.
-  useLayoutEffect(() => {
-    if (isPhone) autosize();
-  }, [phoneGhost]);
   const suggestionAnnouncement = useSuggestionAnnouncement(suggestion, announceWords);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the box resizes whenever the offered words change.
-  useEffect(() => {
-    const frame = requestAnimationFrame(autosize);
-    return () => cancelAnimationFrame(frame);
-  }, [suggestion.text]);
 
   /**
    * Puts the offered suggestion in the box, ready to edit or send. `draft` is
@@ -914,12 +985,23 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       if (!element) return;
       element.focus();
       element.setSelectionRange(element.value.length, element.value.length);
-      fitBox(element, phoneRef.current);
+      autosizeRef.current();
     });
   }, [composerRestores, summary.thread_id, attachments.restore]);
 
+  /**
+   * Words dictated for a message that left the box before they were written
+   * down (a queued message opened or closed meanwhile): they join the thread's
+   * draft, and never land in the message that has the box now.
+   */
+  const dictatedElsewhere = (words: string) => {
+    if (addToDraft(words, "\n")) requestAnimationFrame(() => autosizeRef.current());
+    else toastAddedToDraft();
+  };
+
   // A question or plan that ended before it was answered hands back what was
-  // typed for it (ADR-260). It joins the draft, never a queued message's edit.
+  // typed for it (ADR-260), and so does one answered without it (Skip, or a
+  // suggestion picked instead). It joins the draft, never a queued message's edit.
   useTypedAnswersBack(summary.host, summary.thread_id, (typed) => {
     const current = readThreadDraft(summary.host, summary.thread_id);
     // Another window showing this thread may have put it there already.
@@ -932,7 +1014,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     ? queued?.find((item) => item.message_id === editing.messageId)
     : undefined;
   const sendable = hasSendable({
-    writable,
+    writable: reachable,
     editing: editing !== null,
     text,
     // Every file in the tray counts: one still uploading goes with the send
@@ -970,6 +1052,13 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const submitted = revision.current;
     const submittedHost = summary.host;
     const submittedThread = summary.thread_id;
+    // Named at the press: another computer may be in front once a wait ends,
+    // and the thread's own id names one of the computer in front.
+    const { key: machine } = threadTarget(submittedThread);
+    const ownThread = machine === null ? submittedThread : scopedThreadId(machine, submittedThread);
+    // Planned now, while this thread still sits where the person saw it.
+    // Phones never advance (ADR-110): the thread stays open after the send.
+    const advance = next ? planSendAndNext(submittedThread) : null;
     // A recalled prompt is not the stored draft: recall left the user's
     // in-progress text in storage on purpose, so a successful send of the
     // recalled text must not clear it. Remember whether this send came from
@@ -978,6 +1067,33 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const preservedDraft = box.history.current.draft;
     /** Where in history this send started; a newer recall replaces the restore. */
     const submittedHistoryIndex = box.history.current.index;
+    /**
+     * Empties the box of what was sent, once it has gone. If this tab typed
+     * again, or another tab saved newer text, that text stays in the box and in
+     * storage. A held reply (`queued`) goes like a sent one: the outbox keeps
+     * its words, on this device across a reload too, so the draft is not a
+     * second copy that could be sent again.
+     */
+    const leaveBox = () => {
+      const cleared = recalled
+        ? false
+        : clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
+      // The pane may show another thread by now, whose box is its own, or a
+      // queued message opened while the send waited (its unsaved edit came
+      // back with the queue): the draft is read again at its end.
+      if (!showsDraftOf(submittedHost, submittedThread)) return;
+      const { index } = box.history.current;
+      if (recalled && index >= 0 && index === submittedHistoryIndex) {
+        // The recalled prompt was sent; the text from before recall is still
+        // unsent. A newer recall stays on screen instead.
+        box.show(preservedDraft);
+      } else if (cleared) {
+        revision.current = null;
+        if (index >= 0) box.keepDraft("");
+        else box.show("");
+      }
+      requestAnimationFrame(autosize);
+    };
     // `/goal …` sets or changes the thread's goal where goals work (ADR-144).
     // Only the draft that was sent is cleared, so words typed while the
     // computer answers stay.
@@ -999,17 +1115,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       editor.closeMenu(false);
       flushDrafts();
       const goal = await sendAsGoal(
-        summary,
+        { ...summary, thread_id: ownThread },
         typed,
         async () => (await loadHarnessCommandList(commandTarget)).goals,
       );
       if (goal === "done") {
-        const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
-        if (cleared && showsDraftOf(submittedHost, submittedThread)) {
-          revision.current = null;
-          box.show("");
-          requestAnimationFrame(autosize);
-        }
+        leaveBox();
       }
       if (goal !== "none") return;
     }
@@ -1022,12 +1133,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       flushDrafts();
       const owner = await compactThread(summary.thread_id, compactFocus || null);
       if (owner !== null) {
-        const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
-        if (cleared && showsDraftOf(submittedHost, submittedThread)) {
-          revision.current = null;
-          box.show("");
-          requestAnimationFrame(autosize);
-        }
+        leaveBox();
       }
       return;
     }
@@ -1049,32 +1155,27 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         },
       );
       if (side === "asked") {
-        const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
-        if (cleared && showsDraftOf(submittedHost, submittedThread)) {
-          revision.current = null;
-          box.show("");
-          requestAnimationFrame(autosize);
-        }
+        leaveBox();
       }
       if (side !== "none") return;
     }
-    editor.closeMenu(false);
+    // After a `/goal` lookup the menu may be another thread's.
+    if (goalCommand === null) editor.closeMenu(false);
     // A newer draft written elsewhere while this send waits must not be
     // cleared (`submitted`, above). Chips go along as plain lines after the
-    // text, read once the file check is done (below).
+    // text, read again once the file check is done (below).
     const refsKey = referencesKey("thread", submittedHost, submittedThread);
+    const pressedReferences = goalCommand === null ? readReferences(refsKey) : [];
+    const pressedMark = threadDraftMark(submittedHost, submittedThread);
     // This thread's tray: `prepareSubmit` and `discard` are bound to it, so
     // the files sent are the ones captured here, and they leave this tray even
     // if the pane shows another thread by the time the daemon answers.
     const { prepareSubmit, discard: discardSent } = attachments;
-    // Planned now, while this thread still sits where the person saw it.
-    // Phones never advance (ADR-110): the thread stays open after the send.
-    const advance = next ? planSendAndNext(submittedThread) : null;
     // The button and the send shortcut agree: a running turn on a harness with
     // mid-turn input now gets Steer when the client's default says so; the
     // opposite shortcut always means the other action.
     let steer = false;
-    if (running && writable) {
+    if (running && reachable) {
       const action = opposite ? (defaultAction === "steer" ? "queue" : "steer") : defaultAction;
       steer = action === "steer" && canSteer;
     }
@@ -1085,8 +1186,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // Store the draft before the send waits so a second tab's edit during the
     // request is not hidden behind this tab's pending write.
     flushDrafts();
-    // Named at the press: another computer may be in front once uploads end.
-    const { key: machine } = threadTarget(submittedThread);
     // The press's snapshot of the tray, confirmed with the daemon (a composer
     // idle past the recheck window has not rendered since) and narrowed to
     // the chips still there: one removed during the check is not sent. Files
@@ -1099,7 +1198,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       title: summary.title,
     };
     const signal = attachments.uploading ? waitForUploads(trayKey, target) : undefined;
-    const submission = await prepareSubmit(signal ? { signal } : {});
+    // A `/goal` that goes as a message was sent with nothing beside it: files
+    // and chips that came while the computer was asked are the next message's.
+    const submission =
+      goalCommand === null
+        ? await prepareSubmit(signal ? { signal } : {})
+        : { keys: [], attachments: [] };
     // Cancelled, out of reach, a failed upload or a file that is gone: the
     // draft stays, and a wait nobody may be watching says so.
     if (submission === null) {
@@ -1109,9 +1213,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     if (signal) beginSend(trayKey);
     // The chips as they are now, not as the press rendered them: one added
     // during the check goes with this send (and leaves the box with it), one
-    // removed during it stays out. No chip looks sent without being sent.
-    const sentReferences = readReferences(refsKey);
-    const value = composerMessage(typed, sentReferences);
+    // removed during it stays out. Words typed since the press begin the next
+    // message, and a chip added since is that one's.
+    const sentReferences = chipsToSend(
+      pressedReferences,
+      readReferences(refsKey),
+      goalCommand !== null || threadDraftMark(submittedHost, submittedThread) !== pressedMark,
+    );
+    const value = composerMessage(typed, sentReferences, sliceFor(machine) ?? undefined);
     if (!value.trim() && submission.attachments.length === 0) return;
     /**
      * The rows there before this send, on its own computer. Any of them can
@@ -1120,12 +1229,34 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const earlierRows = (sliceFor(machine)?.queues[submittedThread]?.queued ?? []).map(
       (message) => message.message_id,
     );
-    const outcome = await sendMessage(
-      machine === null ? submittedThread : scopedThreadId(machine, submittedThread),
-      value,
-      submission.attachments,
-      { steer, ...(steer ? { observedTurnId } : {}) },
-    );
+    /**
+     * Whether the draft that was sent is still all there, for a refusal: in
+     * storage, which is where a box that shows another thread, and another
+     * tab, have it. A recalled prompt is only on screen.
+     */
+    const inBox = () => {
+      // The files themselves too: a picture drawn on again keeps its chip.
+      const files = readTray(trayKey);
+      if (!submission.keys.every((key) => files.keys.includes(key))) return false;
+      const ids = files.attachments.map((file) => file.id);
+      if (!submission.attachments.every((file) => ids.includes(file.id))) return false;
+      const chips = readReferences(refsKey).map(referenceKey);
+      if (!sentReferences.every((chip) => chips.includes(referenceKey(chip)))) return false;
+      if (recalled) {
+        return (
+          showsDraftOf(submittedHost, submittedThread) &&
+          box.history.current.index === submittedHistoryIndex &&
+          ref.current?.value === typed
+        );
+      }
+      const draft = readThreadDraftEntry(submittedHost, submittedThread);
+      return draft.revision === submitted || draft.text === typed;
+    };
+    const outcome = await sendMessage(ownThread, value, submission.attachments, {
+      inBox,
+      steer,
+      ...(steer ? { observedTurnId } : {}),
+    });
     // A send the daemon could not confirm may already be in the turn. Keep the
     // draft until the recovered "May have been delivered" row appears, so the
     // person's text is never lost while they decide.
@@ -1150,46 +1281,19 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       });
       return;
     }
-    // Clear only the draft that was sent. If this tab typed again, or another
-    // tab saved newer text, that text stays in the box and in storage.
-    // A held reply (`queued`) clears like a sent one: the outbox keeps its
-    // words, on this device across a reload too, so the draft is not a
-    // second copy that could be sent again.
-    const cleared = recalled
-      ? false
-      : clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
     // The sent files leave their tray (and storage) whichever thread is on
     // screen now, so a reload cannot offer them as an unsent draft. Files
     // added while the send waited stay.
     discardSent(submission.keys, submission.attachments);
     // The chips that went with it leave too; one added meanwhile stays.
     removeSentReferences(refsKey, sentReferences);
-    // The pane may have switched threads while the send waited. The new
-    // thread's box belongs to that thread, so leave its text and files alone.
-    const stillShowing =
-      shownThread.current.host === submittedHost &&
-      shownThread.current.threadId === submittedThread;
-    if (!stillShowing) return;
-    // A recall the person made while the send waited is their newer intent:
-    // its text (and its recall) stays on screen instead of the draft recall
-    // had preserved.
-    const stillRecalled =
-      recalled &&
-      box.history.current.index >= 0 &&
-      box.history.current.index === submittedHistoryIndex;
-    // A queued message opened while the send waited (its unsaved edit came
-    // back with the queue) keeps the box: the draft is read again at its end.
-    const showsDraft = showsDraftOf(submittedHost, submittedThread);
-    if (showsDraft && stillRecalled) {
-      // Put the preserved draft back: the recalled prompt was sent, but the
-      // unsent text from before recall is still unsent.
-      box.show(preservedDraft);
-    } else if (showsDraft && cleared) {
-      revision.current = null;
-      if (box.history.current.index >= 0) box.keepDraft("");
-      else box.show("");
+    // Refused with other words in the box by now: the thread keeps this one as
+    // Not sent, with its files and chips, and the box keeps what it shows.
+    if (outcome === "kept") {
+      if (!recalled) leaveBox();
+      return;
     }
-    requestAnimationFrame(autosize);
+    leaveBox();
     if (advance && isOpenThread(submittedThread)) advance();
   };
 
@@ -1296,14 +1400,19 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       endEdit(false);
       return;
     }
+    // One Save at a time, whichever button or key asks: words typed since the
+    // press stay in the box, to be saved once this one is answered.
+    const saved = beginEditSave(trayKey);
+    if (!saved) return;
     const saving = { messageId: submitted.messageId, text, displaced: false };
     savingEdit.current = saving;
+    // `.finally`, not try/finally, which the React Compiler cannot compile.
     const ok = await editQueuedMessage(
       summary.thread_id,
       submitted.messageId,
       text,
       message.attachments,
-    );
+    ).finally(saved);
     if (savingEdit.current === saving) savingEdit.current = null;
     if (!ok) {
       if (saving.displaced) keepEditAside(text);
@@ -1389,7 +1498,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     showText,
   ]);
 
-  const canSend = editing ? sendable : typable && !blocked && sendable;
+  const canSend = editing ? sendable && !editSaving : typable && !blocked && sendable;
 
   const replyTo = isPhone
     ? t("replyTo", { harness: harnessLabel(summary.harness) })
@@ -1453,8 +1562,11 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       ref={ref}
       value={text}
       rows={1}
+      dir="auto"
       aria-label={replyTo}
-      placeholder={boxReason ?? (isPhone ? phoneGhost : null) ?? suggestion.text ?? replyTo}
+      placeholder={boxReason ?? suggestion.text ?? replyTo}
+      // The words the one line may have cut short.
+      title={suggestion.text ?? undefined}
       data-suggestion={suggestion.text !== null ? "" : undefined}
       data-reason={isPhone && boxReason !== null ? "" : undefined}
       disabled={!typable}
@@ -1479,52 +1591,53 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   );
 
   // The pointer's way to take a suggestion: a Tab keycap on a desktop, a
-  // labelled pill where Tab is out of reach (the phone), on its own line above
-  // the input row so it never reads as a second send button. It never takes
+  // labelled pill where Tab is out of reach (the phone), above the input row
+  // so it never reads as a second send button. It never takes
   // focus from the box, so a click lands the words where the caret is.
   const suggestionButton =
     suggestion.text !== null ? (
-      <button
-        type="button"
-        className={isPhone ? "q-suggest-use" : "q-suggest-tab"}
-        tabIndex={-1}
-        onPointerDown={(event) => event.preventDefault()}
-        onClick={() => acceptSuggestion()}
-        aria-label={isPhone ? undefined : t("suggestion.use")}
-        title={isPhone ? undefined : t("suggestion.useTitle")}
-      >
-        {isPhone ? (
-          t("suggestion.use")
-        ) : (
-          <span aria-hidden>
-            <KeyCaps value={TAB} />
-          </span>
-        )}
-      </button>
+      <Tip lazy side="top" disabled={isPhone} label={t("suggestion.useTitle")}>
+        <button
+          type="button"
+          className={isPhone ? "q-suggest-use" : "q-suggest-tab"}
+          tabIndex={-1}
+          onPointerDown={(event) => event.preventDefault()}
+          onClick={() => acceptSuggestion()}
+          aria-label={isPhone ? undefined : t("suggestion.use")}
+        >
+          {isPhone ? (
+            <span className="truncate">{t("suggestion.use")}</span>
+          ) : (
+            <span aria-hidden>
+              <KeyCaps value={TAB} />
+            </span>
+          )}
+        </button>
+      </Tip>
     ) : null;
 
   // The button does what the chord does in an empty box: bring back the
   // newest. With text in the box the chord stashes instead, so the button
   // waits until the box is empty.
-  const stashTitle = useShortcutTitle(t("stash.restoreTitle"), "composer.stash");
-  const attachTitle = useShortcutTitle(t("attach.label"), "composer.attach");
-  const stopTitle = useShortcutTitle(t("thread:header.stop"), "turn.interrupt");
   const boxOccupied = isOccupied({ text, attachments: attachments.tasks, references });
-  const stashCount =
-    stashes.length > 1 ? t("stash.stashedCount", { count: stashes.length }) : t("stash.stashed");
+  const stashLabels = [
+    t("stash.stashed"),
+    t("stash.stashedCount", { count: Math.max(stashes.length, 2) }),
+  ];
   const stashButton =
     stashes.length > 0 && !editing ? (
-      <button
-        type="button"
-        className="q-stash"
-        onClick={toggleStash}
-        disabled={boxOccupied}
-        title={stashTitle}
-        aria-label={t("stash.restoreTitle")}
-      >
-        <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        {stashCount}
-      </button>
+      <Tip lazy side="top" label={t("stash.restoreTitle")} command="composer.stash">
+        <button
+          type="button"
+          className="q-stash"
+          onClick={toggleStash}
+          disabled={boxOccupied}
+          aria-label={t("stash.restoreTitle")}
+        >
+          <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          <SwapLabel labels={stashLabels} on={stashes.length > 1} />
+        </button>
+      </Tip>
     ) : null;
   // A phone has no chord and no hover: the button is a tap target beside the
   // suggestion's, above the box. With something in the box a tap says what it
@@ -1536,14 +1649,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         className={cn("q-suggest-use gap-1.5", boxOccupied && "opacity-60")}
         aria-disabled={boxOccupied || undefined}
         disabled={sending}
-        aria-label={`${stashCount}. ${t("stash.restoreTitle")}`}
+        aria-label={`${stashLabels[stashes.length > 1 ? 1 : 0]}. ${t("stash.restoreTitle")}`}
         onClick={() => {
           if (boxOccupied) pushToast({ variant: "info", title: t("stash.occupied") });
           else toggleStash();
         }}
       >
         <ArchiveRestoreIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        {stashCount}
+        <SwapLabel labels={stashLabels} on={stashes.length > 1} />
       </button>
     ) : null;
 
@@ -1583,7 +1696,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       }
       text={text}
       target={ref}
-      disabled={!writable || sending || newThreadOpen}
+      disabled={!reachable || sending || newThreadOpen}
       onChange={(value) => {
         editor.reset();
         // On a phone the rewrite and its Undo sit in the toolbar row: a
@@ -1618,27 +1731,27 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // On a phone a long press (or the context-menu key) on Send offers the
   // other of queue and steer, the way the opposite chord does on a keyboard.
   const offersChoice =
-    isPhone && running && canSteer && writable && canSend && !editing && goalAction === null;
-  const sendButton = (
+    isPhone && running && canSteer && reachable && canSend && !editing && goalAction === null;
+  // What the button does, or why it cannot yet.
+  const sendTitle = editing
+    ? (heldReason ?? t("send.saveTitle"))
+    : (attachments.sendBlockedReason ??
+      (waitingForUploads ? t("send.waiting") : null) ??
+      disabledReason ??
+      goalTitle ??
+      (defaultAction === "steer"
+        ? t(restart ? "queue.restart" : "send.steerTitle")
+        : running
+          ? t("send.queueTitle")
+          : t("send.sendTitle")));
+  const sendAction = (
     <button
       type="button"
       className={cn("q-send", canSend && "ready")}
       disabled={!canSend}
       aria-describedby={offersChoice ? choiceHoldId : undefined}
       onClick={() => void (editing ? saveEdit() : submit())}
-      title={
-        editing
-          ? (heldReason ?? t("send.saveTitle"))
-          : (attachments.sendBlockedReason ??
-            (waitingForUploads ? t("send.waiting") : null) ??
-            disabledReason ??
-            goalTitle ??
-            (defaultAction === "steer"
-              ? t(restart ? "queue.restart" : "send.steerTitle")
-              : running
-                ? t("send.queueTitle")
-                : t("send.sendTitle")))
-      }
+      aria-description={sendTitle}
       aria-label={
         editing ? t("send.saveLabel") : goalAction ? (goalTitle ?? "") : t("send.sendLabel")
       }
@@ -1658,12 +1771,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     </button>
   );
 
+  // Stop stands in the same spot: React keeps the one button, and with it the
+  // focus, when a turn starts or ends.
+  const sendButton = <SpotTip label={sendTitle}>{sendAction}</SpotTip>;
+
   const goalChip = summary.goal ? (
     <GoalChip
       key={trayKey}
       threadId={summary.thread_id}
       goal={summary.goal}
-      disabled={!writable}
+      disabled={!reachable}
       running={running}
     />
   ) : null;
@@ -1685,16 +1802,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         {t("common:cancel")}
       </button>
-      <button
-        type="button"
+      <HeldButton
         className="q-btn ghost"
-        disabled={!sendable}
-        title={heldReason ?? undefined}
+        disabled={!sendable || editSaving}
+        reason={heldReason}
+        side="top"
         onClick={() => void saveEdit()}
       >
         <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         {t("common:save")}
-      </button>
+      </HeldButton>
     </div>
   ) : null;
 
@@ -1732,22 +1849,26 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // drop it from view. Enter never presses it: an empty box sends nothing.
   const hasContent =
     text.trim().length > 0 || attachments.tasks.length > 0 || references.length > 0;
-  const showStop = !hasContent && !editing && canStopTurn(summary, { stale, hostOnline });
+  // Without a turn to name, a Stop held for the reconnect could end another one.
+  const stopNow = online || !!summary.active_turn_id;
+  const showStop =
+    !hasContent && !editing && stopNow && canStopTurn(summary, { stale, hostOnline });
   const stopLabel = stopping ? t("thread:header.stopping") : t("thread:header.stop");
   const stopButton = showStop ? (
-    <button
-      type="button"
-      className="q-send q-stop"
-      // Like T3: the click leaves the caret in the box, so typing goes on.
-      onPointerDown={(event) => event.preventDefault()}
-      disabled={stopping}
-      onClick={() => void interruptThread(summary.thread_id)}
-      aria-label={stopLabel}
-      title={isPhone || stopping ? stopLabel : stopTitle}
-      data-action="stop"
-    >
-      <SquareIcon className="q-icon q-stop-icon" strokeWidth={2} aria-hidden />
-    </button>
+    <SpotTip label={stopLabel} command={isPhone || stopping ? undefined : "turn.interrupt"}>
+      <button
+        type="button"
+        className="q-send q-stop"
+        // Like T3: the click leaves the caret in the box, so typing goes on.
+        onPointerDown={(event) => event.preventDefault()}
+        disabled={stopping}
+        onClick={() => void interruptThread(summary.thread_id)}
+        aria-label={stopLabel}
+        data-action="stop"
+      >
+        <SquareIcon className="q-icon q-stop-icon" strokeWidth={2} aria-hidden />
+      </button>
+    </SpotTip>
   ) : null;
 
   // The draft's files, not a queued message's: they wait with its text.
@@ -1825,6 +1946,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         }}
       >
         {stopNotice}
+        {refusedNotice}
         {uploadNotice}
         {goalChip}
         {heldReason !== null ? (
@@ -1833,7 +1955,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           </p>
         ) : null}
         {phoneStashButton || suggestionButton ? (
-          <div className="q-ph-suggest flex-wrap gap-2">
+          // The suggestion alone floats over the empty end of the thread, so
+          // that its coming moves nothing; the person's stash has its own row,
+          // and the suggestion joins it there.
+          <div className="q-ph-suggest gap-2" data-float={phoneStashButton ? undefined : ""}>
             {phoneStashButton}
             {suggestionButton}
           </div>
@@ -1854,16 +1979,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
                 <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
               </AttachMenu>
             ) : (
-              <button
-                type="button"
-                disabled={!canAttach}
+              <HeldButton
                 onClick={attachments.openPicker}
                 aria-label={t("attach.label")}
-                title={attachReason ?? t("attach.label")}
+                reason={attachReason}
+                tip={t("attach.label")}
+                side="top"
                 className="q-ibtn q-ph-plus"
               >
                 <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-              </button>
+              </HeldButton>
             )}
             {/* Rein's own: the prompt rewrite has no room in the one row. */}
             {phoneExpanded ? <span className="q-ph-enhance">{enhanceButton}</span> : null}
@@ -1878,6 +2003,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
               <span ref={micRef} className="q-ph-mic">
                 <DictationButton
                   scope={`${summary.host}/${summary.thread_id}`}
+                  draft={editing?.messageId ?? null}
+                  onElsewhere={dictatedElsewhere}
                   project={dictationProject}
                   target={ref}
                   onChange={(value) => {
@@ -1885,7 +2012,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
                     update(value);
                     requestAnimationFrame(autosize);
                   }}
-                  disabled={!writable}
+                  disabled={!reachable}
                   active={!newThreadOpen}
                   size={20}
                 />
@@ -1918,6 +2045,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         {draftTray}
 
         {stopNotice}
+        {refusedNotice}
         {uploadNotice}
         {goalChip}
 
@@ -1943,29 +2071,33 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
               <PaperclipIcon className="q-icon" strokeWidth={1.5} aria-hidden />
             </AttachMenu>
           ) : (
-            <button
-              type="button"
-              disabled={!canAttach}
+            <HeldButton
               onClick={attachments.openPicker}
               aria-label={t("attach.label")}
-              title={attachReason ?? attachTitle}
+              reason={attachReason}
+              tip={t("attach.label")}
+              command="composer.attach"
+              side="top"
               className="q-ibtn"
             >
               <PaperclipIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-            </button>
+            </HeldButton>
           )}
-          <button
-            type="button"
-            disabled={!writable}
-            onClick={editor.insertMention}
-            aria-label={t("mention")}
-            title={t("mention")}
-            className="q-ibtn"
-          >
-            <AtSignIcon className="q-icon" strokeWidth={1.5} aria-hidden />
-          </button>
+          <Tip lazy side="top" label={t("mention")}>
+            <button
+              type="button"
+              disabled={!reachable}
+              onClick={editor.insertMention}
+              aria-label={t("mention")}
+              className="q-ibtn"
+            >
+              <AtSignIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+            </button>
+          </Tip>
           <DictationButton
             scope={`${summary.host}/${summary.thread_id}`}
+            draft={editing?.messageId ?? null}
+            onElsewhere={dictatedElsewhere}
             project={dictationProject}
             target={ref}
             onChange={(value) => {
@@ -1973,7 +2105,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
               update(value);
               requestAnimationFrame(autosize);
             }}
-            disabled={!writable}
+            disabled={!reachable}
             active={!newThreadOpen}
           />
           {enhanceButton}

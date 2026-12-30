@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, createEvent, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { closeThreadFind, getThreadFind } from "@/features/threadFind/store";
 import {
@@ -12,6 +12,7 @@ import type { ThreadSummary } from "@/gen";
 import { projectKey } from "@/lib/grouping";
 import { getState, navigate, openNewThread, store } from "@/lib/store/appStore";
 import { beginUndoClaim, resetThreadUndo, showUndoNotice } from "@/lib/threadUndo";
+
 import { renderedThreadOrder, runCommand, useKeyboardShortcuts } from "./use-keyboard-shortcuts";
 
 function Shortcuts() {
@@ -123,6 +124,18 @@ describe("mod+b", () => {
     expect(getState().ui.layout.sidebarOpen).toBe(false);
     fireEvent.keyDown(field, { ...modB, keyCode: 229 });
     expect(getState().ui.layout.sidebarOpen).toBe(false);
+  });
+
+  it("leaves what AltGr types alone, which Windows reports with Ctrl", () => {
+    setSidebar(false);
+    const { getByLabelText } = render(<Shortcuts />);
+    const press = createEvent.keyDown(getByLabelText("composer"), modB);
+    Object.defineProperty(press, "getModifierState", {
+      value: (key: string) => key === "AltGraph",
+    });
+    fireEvent(getByLabelText("composer"), press);
+    expect(getState().ui.layout.sidebarOpen).toBe(false);
+    expect(press.defaultPrevented).toBe(false);
   });
 
   it("leaves a key the terminal already handled alone", () => {
@@ -398,6 +411,7 @@ describe("flow commands (ADR-110)", () => {
     saved = getState();
     closeThreadFind();
   });
+
   afterEach(() => {
     store.setState(saved);
     closeThreadFind();
@@ -485,6 +499,178 @@ describe("flow commands (ADR-110)", () => {
       ctrlKey: true,
     });
     expect(document.activeElement).toBe(rowEl);
+  });
+});
+
+describe("a held shortcut", () => {
+  const press = (init: KeyboardEventInit) => fireEvent.keyDown(window, init);
+  const layoutNow = () => getState().ui.layout;
+
+  beforeEach(() => {
+    const threads = ["a1", "a2", "a3", "a4"].map((id, index) =>
+      row(id, { created_at: new Date(Date.UTC(2026, 0, 1, 10, 10 - index)).toISOString() }),
+    );
+    store.setState({
+      ...getState(),
+      threads: Object.fromEntries(threads.map((item) => [item.thread_id, item])),
+      ui: {
+        ...getState().ui,
+        route: { kind: "thread", threadId: "a1" },
+        selectedThreadId: "a1",
+        query: "",
+        paletteOpen: false,
+      },
+    });
+    render(<Shortcuts />);
+  });
+
+  it.each([
+    [
+      "the palette",
+      { key: "k", code: "KeyK", ctrlKey: true },
+      () => getState().ui.paletteOpen as unknown,
+    ],
+    ["the sidebar", { key: "b", code: "KeyB", ctrlKey: true }, () => layoutNow().sidebarOpen],
+    [
+      "a settle",
+      { key: "S", code: "KeyS", ctrlKey: true, shiftKey: true },
+      () => getState().pendingActions,
+    ],
+  ])("runs %s once and keeps its repeats from the page", (_label, chord, read) => {
+    press(chord);
+    const after = read();
+    // Consumed, so the browser does nothing with them either.
+    expect(press({ ...chord, repeat: true })).toBe(false);
+    expect(press({ ...chord, repeat: true })).toBe(false);
+    expect(read()).toBe(after);
+  });
+
+  it("still steps through the threads", () => {
+    const next = { key: "ArrowDown", code: "ArrowDown", ctrlKey: true, altKey: true };
+    press(next);
+    press({ ...next, repeat: true });
+    expect(getState().ui.route).toEqual({ kind: "thread", threadId: "a3" });
+  });
+});
+
+describe("shortcuts and what lies over the thread", () => {
+  const before = getState();
+  const chord = (key: string, code: string, more: KeyboardEventInit = {}) => ({
+    key,
+    code,
+    ctrlKey: true,
+    ...more,
+  });
+  const settle = chord("S", "KeyS", { shiftKey: true });
+  const BEHIND: [string, KeyboardEventInit][] = [
+    ["settle", settle],
+    ["next thread", chord("ArrowDown", "ArrowDown", { altKey: true })],
+    ["the inbox", chord("H", "KeyH", { shiftKey: true })],
+    ["the sidebar", chord("b", "KeyB")],
+    ["the panel", chord("b", "KeyB", { altKey: true })],
+    ["the terminal", chord("`", "Backquote")],
+    ["find", chord("f", "KeyF")],
+  ];
+  /** What any of them would have changed. */
+  const page = () => {
+    const { route, layout, newThreadOpen } = getState().ui;
+    return JSON.stringify([
+      route,
+      layout,
+      newThreadOpen,
+      getState().pendingActions,
+      getThreadFind(),
+    ]);
+  };
+
+  /** Opens `role` over the page as the app's dialogs and menus are drawn. */
+  function openLayer(role: string, attribute: string): HTMLElement {
+    const layer = document.createElement("div");
+    layer.setAttribute("role", role);
+    layer.setAttribute(attribute, "true");
+    layer.innerHTML = '<input aria-label="name" />';
+    document.body.append(layer);
+    const field = layer.querySelector("input") as HTMLInputElement;
+    field.focus();
+    return field;
+  }
+
+  beforeEach(() => {
+    store.setState({
+      ...before,
+      threads: { a1: row("a1", {}), a2: row("a2", {}) },
+      ui: {
+        ...before.ui,
+        route: { kind: "thread", threadId: "a1" },
+        selectedThreadId: "a1",
+        newThreadOpen: false,
+        paletteOpen: false,
+        shortcutsOpen: false,
+      },
+    });
+    render(<Shortcuts />);
+  });
+  afterEach(() => {
+    document.body.innerHTML = "";
+    closeThreadFind();
+    store.setState(before);
+  });
+
+  it.each([
+    ["a dialog", "dialog", "aria-modal"],
+    ["a menu", "menu", "data-open"],
+    ["a list", "listbox", "data-open"],
+  ])("never act behind %s, and work again once it is closed", (_name, role, attribute) => {
+    const field = openLayer(role, attribute);
+    const held = page();
+    for (const [name, press] of BEHIND) {
+      fireEvent.keyDown(field, press);
+      expect(page(), name).toBe(held);
+      expect(document.activeElement, name).toBe(field);
+    }
+    field.parentElement?.remove();
+    fireEvent.keyDown(document.body, chord("b", "KeyB"));
+    expect(page()).not.toBe(held);
+  });
+
+  it("still open the palette over a dialog", () => {
+    fireEvent.keyDown(openLayer("dialog", "aria-modal"), chord("k", "KeyK"));
+    expect(getState().ui.paletteOpen).toBe(true);
+  });
+
+  it("go elsewhere from the palette, which acts on nothing behind it", () => {
+    store.setState({ ...getState(), ui: { ...getState().ui, paletteOpen: true } });
+    const field = openLayer("dialog", "aria-modal");
+    const held = page();
+    fireEvent.keyDown(field, settle);
+    expect(page()).toBe(held);
+    fireEvent.keyDown(field, chord("H", "KeyH", { shiftKey: true }));
+    expect(getState().ui.route).toEqual({ kind: "inbox" });
+    expect(getState().ui.paletteOpen).toBe(false);
+  });
+
+  it("do not settle the thread under a draft", () => {
+    store.setState({ ...getState(), ui: { ...getState().ui, newThreadOpen: true } });
+    const held = page();
+    fireEvent.keyDown(document.body, settle);
+    expect(page()).toBe(held);
+  });
+
+  it("leave the snooze chord to what AltGr types", () => {
+    const field = document.querySelector("textarea") as HTMLTextAreaElement;
+    const press = createEvent.keyDown(field, {
+      key: "ś",
+      code: "KeyS",
+      ctrlKey: true,
+      altKey: true,
+    });
+    Object.defineProperty(press, "getModifierState", {
+      value: (key: string) => key === "AltGraph",
+    });
+    const held = page();
+    fireEvent(field, press);
+    expect(page()).toBe(held);
+    expect(press.defaultPrevented).toBe(false);
   });
 });
 

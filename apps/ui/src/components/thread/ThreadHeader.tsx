@@ -14,8 +14,11 @@ import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { useTitlebarTint } from "@/components/common/MachineMark";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
+import { pressPanelToggle } from "@/components/panel/panelFocus";
 import { RenameThreadDialog } from "@/components/shell/lazyDialogs";
+import { preloadPanes, warmOn } from "@/components/shell/lazyPanes";
 import { SidebarReveal } from "@/components/shell/Sidebar";
 import { ThreadForkLine } from "@/components/thread/ThreadForkLine";
 import { ToolCallModeMenu } from "@/components/thread/ToolCallModeMenu";
@@ -30,7 +33,8 @@ import {
   MenuTrigger,
 } from "@/components/ui/menu";
 import { Tabs, TabsList, TabsTab } from "@/components/ui/tabs";
-import { CollapsedLabelTip, Tip, TruncatedText } from "@/components/ui/tooltip";
+import { CollapsedLabelTip, TruncatedText } from "@/components/ui/tips";
+import { Tip } from "@/components/ui/tooltip";
 import {
   OpenInWindowItem,
   useConversationWindowTitle,
@@ -46,28 +50,33 @@ import { useHostSeed } from "@/hooks/use-host-seed";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
-import { glyphForThread, isTurnRunning } from "@/lib/agent";
+import { isTurnRunning } from "@/lib/agent";
+import { glyphForThread } from "@/lib/agentGlyph";
 import { harnessSeed, threadHarnessLabel } from "@/lib/entities";
 import { latestForkableTurn } from "@/lib/fork";
 import { absoluteDateTime } from "@/lib/format";
-import { formatRelativeTime } from "@/lib/i18n";
+import { formatRelativeTime } from "@/lib/i18n/durations";
 import { isSettled, isWorking } from "@/lib/inbox";
-import { useShortcutTitle } from "@/lib/keybindings";
 import { threadUrl } from "@/lib/router";
-import {
-  forkThread,
-  panelFits,
-  pushToast,
-  setView,
-  togglePanel,
-  useApp,
-} from "@/lib/store/appStore";
+import { forkThread, panelFits, pushToast, setView, useApp } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
 import { cn } from "@/lib/utils";
 import { isWaiting, threadWaits, waitsPhrase } from "@/lib/waits";
 import { HarnessSwitch } from "./HarnessSwitch";
 
 const NO_TURNS: StreamTurn[] = [];
+
+/** The words a turn goes through: the state keeps the longest one's room. */
+const STATE_WORDS = [
+  "thinking",
+  "searching",
+  "reading",
+  "editing",
+  "runningTool",
+  "needsApproval",
+  "queued",
+  "doneUnread",
+] as const;
 
 /**
  * The thread and IDE views each mount their own view switch, so choosing a
@@ -81,6 +90,11 @@ const takeViewFocus = (node: HTMLElement | null) => {
   node.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
 };
 
+/** Each view's code loads when a pointer or focus reaches what opens it. */
+const ideCode = warmOn(() => preloadPanes.ide());
+const terminalCode = warmOn(() => preloadPanes.terminal());
+const panelCode = warmOn(() => preloadPanes.rightPanel());
+
 export function ViewCluster({
   terminalOpen = false,
   onToggleTerminal,
@@ -89,8 +103,7 @@ export function ViewCluster({
   onToggleTerminal?: (() => void) | undefined;
 }) {
   "use memo";
-  const { t } = useTranslation("thread");
-  const switchViewTitle = useShortcutTitle(t("header.switchView"), "view.toggle");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const view = useApp((state) => state.ui.layout.view);
   const layout = useApp((state) => state.ui.layout);
   const viewportWidth = useViewportWidth();
@@ -108,10 +121,14 @@ export function ViewCluster({
             setView(value);
           }}
         >
-          <TabsList variant="segmented" aria-label={t("header.view")} title={switchViewTitle}>
-            <TabsTab value="thread">{t("header.thread")}</TabsTab>
-            <TabsTab value="ide">IDE</TabsTab>
-          </TabsList>
+          <Tip label={t("header.switchView")} command="view.toggle" type="description">
+            <TabsList variant="segmented" aria-label={t("header.view")}>
+              <TabsTab value="thread">{t("threadShell:header.thread")}</TabsTab>
+              <TabsTab value="ide" {...ideCode}>
+                IDE
+              </TabsTab>
+            </TabsList>
+          </Tip>
         </Tabs>
       </span>
       {onToggleTerminal ? (
@@ -121,6 +138,7 @@ export function ViewCluster({
             className={cn("q-ibtn", terminalOpen && "on")}
             aria-label={t("header.toggleTerminal")}
             aria-pressed={terminalOpen}
+            {...terminalCode}
             onClick={onToggleTerminal}
           >
             <TerminalIcon className="q-icon" strokeWidth={1.5} aria-hidden />
@@ -133,7 +151,8 @@ export function ViewCluster({
           className={cn("q-ibtn", panelOpen && "on")}
           aria-label={t("header.rightPanel")}
           aria-pressed={panelOpen}
-          onClick={togglePanel}
+          {...panelCode}
+          onClick={pressPanelToggle}
         >
           <PanelRightIcon className="q-icon" strokeWidth={1.5} aria-hidden />
         </button>
@@ -160,7 +179,7 @@ export function ThreadHeader({
   stale?: boolean;
 }) {
   "use memo";
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const [renaming, setRenaming] = useState(false);
   const [gitOpen, setGitOpen] = useState(false);
   useConversationWindowTitle(summary.title);
@@ -180,7 +199,7 @@ export function ThreadHeader({
   // the daemon can no longer confirm.
   const glyph =
     stale && working && !unreachable
-      ? { kind: "offline" as const, label: t("glyph.lastSeenRunning") }
+      ? { kind: "offline" as const, label: t("threadShell:glyph.lastSeenRunning") }
       : glyphForThread(summary, hostOnline);
   const isPhone = useIsPhone();
   const hostName = host?.name ?? summary.host;
@@ -214,7 +233,7 @@ export function ThreadHeader({
       </Tip>
       <MenuContent align="end" className="min-w-56">
         {isPhone ? <ProjectActionsSection summary={summary} /> : null}
-        <ThreadMenuItems thread={summary} shortcuts label={t("header.thread")} />
+        <ThreadMenuItems thread={summary} shortcuts label={t("threadShell:header.thread")} />
         <MenuSeparator />
         <MenuGroup>
           <MenuItem icon={<PencilIcon />} onSelect={() => setRenaming(true)}>
@@ -273,6 +292,7 @@ export function ThreadHeader({
       <GitActions
         summary={summary}
         showButton={showButton}
+        paused={summary.agent_state === "awaiting_approval"}
         panelOpen={gitOpen}
         onPanelOpenChange={setGitOpen}
       />
@@ -284,9 +304,14 @@ export function ThreadHeader({
         {renameDialog}
         {gitActions(false)}
         <div className={cn("q-ph-nav", tint && "q-tinted")} style={tint}>
-          <button type="button" className="navbtn" aria-label={t("header.back")} onClick={onBack}>
+          <button
+            type="button"
+            className="navbtn"
+            aria-label={t("threadShell:header.back")}
+            onClick={onBack}
+          >
             <ChevronLeftIcon className="q-icon s22 -ms-1" strokeWidth={1.5} aria-hidden />
-            {t("header.inbox")}
+            {t("threadShell:header.inbox")}
           </button>
           <span className="ttl" />
           <div className="q-ph-nav-actions">
@@ -315,7 +340,7 @@ export function ThreadHeader({
           </div>
         </div>
         <div className="q-ph-th-title">
-          <div className="q-ph-th-name" title={summary.title}>
+          <div className="q-ph-th-name" dir="auto" title={summary.title}>
             {summary.title}
           </div>
           <ThreadForkLine summary={summary} />
@@ -349,42 +374,46 @@ export function ThreadHeader({
     <header className={cn("q-th-head", tint && "q-tinted")} style={tint}>
       {renameDialog}
       <SidebarReveal />
-      <div className="q-th-titles">
-        {/* Like T3 Code: the project, then the thread, on one line. The
+      <div className="q-th-lead">
+        <div className="q-th-titles">
+          {/* Like T3 Code: the project, then the thread, on one line. The
             host, harness and branch sit under the composer, and the model and
             permission controls live in it. */}
-        <div className="q-th-crumb">
-          <span className="proj">
-            <TruncatedText>{project}</TruncatedText>
-          </span>
-          <span className="q-sep" aria-hidden>
-            /
-          </span>
-          <h1 className="q-th-name">
-            <TruncatedText>{summary.title}</TruncatedText>
-          </h1>
-        </div>
-        <ThreadForkLine summary={summary} />
-      </div>
-
-      {/* Before the state, not among the actions: the badge arrives with the
-          forge's answer, a moment after the header, and from here it takes
-          its room from the title instead of shoving the state sideways. */}
-      <ThreadPullRequestBadge threadId={summary.thread_id} />
-
-      {summary.agent_state !== "awaiting_approval" || stale || unreachable ? (
-        <CollapsedLabelTip label={stateLabel}>
-          <div className={cn("q-th-state", summary.needs_attention && "q-accent")}>
-            <AgentGlyph glyph={glyph} size={14} />
-            <span className="q-clabel">{stateLabel}</span>
+          <div className="q-th-crumb">
+            <span className="proj">
+              <TruncatedText>{project}</TruncatedText>
+            </span>
+            <span className="q-sep" aria-hidden>
+              /
+            </span>
+            <h1 className="q-th-name" dir="auto">
+              <TruncatedText>{summary.title}</TruncatedText>
+            </h1>
           </div>
-        </CollapsedLabelTip>
-      ) : null}
+          <ThreadForkLine summary={summary} />
+        </div>
+        {/* Both arrive a moment after the header, the badge with the forge's
+          answer and the project's actions with `rein.json`. The badge stands
+          by the title and the actions at the other end of the free room
+          between them, so each takes its room from that, then from the title,
+          and the badge never moves a button (ADR-299). */}
+        <ThreadPullRequestBadge threadId={summary.thread_id} />
+      </div>
+      <ProjectActionsMenu summary={summary} />
+
+      <CollapsedLabelTip label={stateLabel}>
+        <div className={cn("q-th-state", summary.needs_attention && "q-accent")}>
+          <AgentGlyph glyph={glyph} size={14} />
+          <SwapLabel
+            className="q-clabel"
+            labels={[stateLabel, ...STATE_WORDS.map((word) => t(`threadShell:glyph.${word}`))]}
+          />
+        </div>
+      </CollapsedLabelTip>
 
       <div className="q-th-actions">
-        {gitActions(summary.agent_state !== "awaiting_approval")}
         {/* Stop lives in the composer, in Send's place (Composer.tsx). */}
-        <ProjectActionsMenu summary={summary} />
+        {gitActions(true)}
         {threadMenu}
         <span className="q-vsep" />
         <ViewCluster terminalOpen={terminalOpen} onToggleTerminal={onToggleTerminal} />

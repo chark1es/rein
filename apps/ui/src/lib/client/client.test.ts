@@ -1,4 +1,4 @@
-import { describe, expect, expectTypeOf, it, vi } from "vitest";
+import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { type DeviceStream, watchDevice } from "@/features/devices/deviceStream";
 import {
   emulatorConfirmed,
@@ -67,6 +67,13 @@ class FakeTransport implements Transport {
   connect(handlers: TransportHandlers): void {
     this.handlers = handlers;
     handlers.onOpen();
+  }
+
+  /** The id of the first request of a type, which a test then answers. */
+  sentId(type: string): ClientFrame["id"] {
+    const frame = this.sent.find((sent) => sent.body.type === type);
+    if (!frame) throw new Error(`no ${type} was sent`);
+    return frame.id;
   }
 
   send(data: string | ArrayBuffer | Uint8Array): void {
@@ -1092,7 +1099,7 @@ describe("ReinClient", () => {
       const fixed = client.request(read, { timeoutMs: 10_000 }).catch(expired);
       const listing = client.request({ type: "list_threads", filter: EMPTY_FILTER });
       await settle();
-      const id = transport.sent.find((frame) => frame.body.type === "list_threads")!.id;
+      const id = transport.sentId("list_threads");
       for (let i = 0; i < 14; i++) {
         await vi.advanceTimersByTimeAsync(8_192);
         lastBulk = Date.now();
@@ -1126,7 +1133,7 @@ describe("ReinClient", () => {
       const listing = client.request({ type: "list_threads", filter: EMPTY_FILTER });
       const fixed = client.request(read, { timeoutMs: 10_000 }).catch(expired);
       await settle();
-      const id = transport.sent.find((frame) => frame.body.type === "list_threads")!.id;
+      const id = transport.sentId("list_threads");
       for (const acknowledge of acknowledgements) {
         await vi.advanceTimersByTimeAsync(6_000);
         transport.handlers?.onBinary?.(new ArrayBuffer(16));
@@ -1167,7 +1174,7 @@ describe("ReinClient", () => {
       }
       expect(expired).toHaveBeenCalledTimes(1);
       await fixed;
-      const id = (type: string) => transport.sent.find((frame) => frame.body.type === type)!.id;
+      const id = (type: string) => transport.sentId(type);
       transport.reply(id("begin_upload"), {
         type: "upload_started",
         upload: { upload_id: "a", stream_id: 1, chunk_size: 32768 },
@@ -1255,7 +1262,7 @@ describe("ReinClient", () => {
           await vi.advanceTimersByTimeAsync(8_300);
           bulk[index] = Date.now();
           if (round === 2) {
-            const id = transport.sent.find((frame) => frame.body.type === "list_threads")!.id;
+            const id = transport.sentId("list_threads");
             transport.reply(id, { type: "threads", threads: [] });
           }
         }
@@ -1275,9 +1282,13 @@ describe("ReinClient", () => {
       client.start();
       await vi.advanceTimersByTimeAsync(1);
       const expired = vi.fn();
-      const page = client.request({ type: "get_thread", thread_id: "t1", since_seq: 0 }).catch(expired);
+      const page = client
+        .request({ type: "get_thread", thread_id: "t1", since_seq: 0 })
+        .catch(expired);
       await vi.advanceTimersByTimeAsync(18_000);
-      transport.handlers?.onMessage(JSON.stringify({ kind: "chunk", index: 0, last: false, data: "{" }));
+      transport.handlers?.onMessage(
+        JSON.stringify({ kind: "chunk", index: 0, last: false, data: "{" }),
+      );
       await vi.advanceTimersByTimeAsync(24_999);
       expect(expired).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(2);
@@ -3515,6 +3526,76 @@ describe("ReinClient", () => {
     }
   });
 
+  describe("while the app is put away (ADR-297)", () => {
+    /** A client that connected once, on fake timers. */
+    async function connected() {
+      vi.useFakeTimers();
+      const { client, transports } = harness(undefined, {
+        reconnect: { baseMs: 100, maxMs: 1_000, jitter: 0, maxAttempts: 4 },
+      });
+      client.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.getSnapshot().status).toBe("online");
+      return { client, transports };
+    }
+    afterEach(() => vi.useRealTimers());
+
+    it("does not dial again after a drop until the app is back, then at once", async () => {
+      const { client, transports } = await connected();
+      client.holdRetries(() => false);
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(transports).toHaveLength(1);
+      expect(client.getSnapshot()).toMatchObject({ status: "degraded", nextRetryAt: null });
+
+      client.holdRetries(null);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transports).toHaveLength(2);
+      expect(client.getSnapshot().status).toBe("online");
+      client.stop();
+    });
+
+    it("drops a retry already planned", async () => {
+      const { client, transports } = await connected();
+      transports[0]?.drop();
+      expect(client.getSnapshot().nextRetryAt).not.toBeNull();
+      client.holdRetries(() => false);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(transports).toHaveLength(1);
+      client.stop();
+    });
+
+    it("keeps dialing while a reply waits for the computer", async () => {
+      const { client, transports } = await connected();
+      client.holdRetries(() => true);
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(transports.length).toBeGreaterThan(1);
+      client.stop();
+    });
+
+    it("keeps dialing while an upload runs, and dials when one starts", async () => {
+      const { client, transports } = await connected();
+      client.holdRetries(() => false);
+      transports[0]?.drop();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(transports).toHaveLength(1);
+      const done = client.needLink();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(transports).toHaveLength(2);
+      transports[1]?.drop();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(transports).toHaveLength(3);
+
+      done();
+      done();
+      transports[2]?.drop();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(transports).toHaveLength(3);
+      client.stop();
+    });
+  });
+
   it("retries at once on online and focus without stacking sockets", async () => {
     vi.useFakeTimers();
     const windowStub = new EventTarget();
@@ -4195,6 +4276,24 @@ describe("recovery (ADR-092)", () => {
       client.stop();
     } finally {
       Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+
+  it("races a replacement when the transport says the device slept (ADR-297)", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => new ResumeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      const first = transports[0] as ResumeTransport;
+      first.handlers?.onSlept?.();
+      expect(first.resume).toHaveBeenCalledTimes(1);
+      client.stop();
+      // A socket that is no longer the client's says nothing.
+      first.handlers?.onSlept?.();
+      expect(first.resume).toHaveBeenCalledTimes(1);
+    } finally {
       vi.useRealTimers();
     }
   });

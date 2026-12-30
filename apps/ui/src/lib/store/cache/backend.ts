@@ -7,25 +7,60 @@
  * keyed by a `key` field on the row.
  */
 
-/** The cache's stores: one index row and one list per host, one row per saved log. */
-export type CacheStoreName = "hosts" | "lists" | "logs" | "targets";
+/**
+ * The caches' stores: one index row and one list per host, one row per saved
+ * log; in the images' own database, one row per image and its index; and in the
+ * one for unsaved IDE work, the same for each piece of it (`keptWork.ts`).
+ */
+export type CacheStoreName =
+  | "hosts"
+  | "lists"
+  | "logs"
+  | "targets"
+  | "images"
+  | "imageIndex"
+  | "work"
+  | "workIndex";
 
 const STORES: readonly CacheStoreName[] = ["hosts", "lists", "logs", "targets"];
+const IMAGE_STORES: readonly CacheStoreName[] = ["images", "imageIndex"];
+const WORK_STORES: readonly CacheStoreName[] = ["work", "workIndex"];
 
 /** A row in any cache store. */
 export type CacheRow = { key: string };
+
+/** A row that names one filling of a database: another id means it was emptied since. */
+export type GenerationRow = CacheRow & { id: string };
+/** A row and the store it goes to. */
+export type StoredRow = { store: CacheStoreName; row: CacheRow };
+/** What a transaction writes and deletes. */
+export type CacheChange = {
+  put?: readonly StoredRow[];
+  drop?: readonly { store: CacheStoreName; key: string }[];
+};
 
 export interface CacheBackend {
   get<T extends CacheRow>(store: CacheStoreName, key: string): Promise<T | undefined>;
   getAll<T extends CacheRow>(store: CacheStoreName): Promise<T[]>;
   put<T extends CacheRow>(store: CacheStoreName, row: T): Promise<void>;
   delete(store: CacheStoreName, key: string): Promise<void>;
+  /**
+   * Reads every row of `index` and carries out what `decide` makes of them, in
+   * one transaction: what it looked at is still so when its writes land,
+   * whatever other tabs do. False, with nothing changed, when it answers null.
+   */
+  change(
+    index: CacheStoreName,
+    decide: (rows: readonly CacheRow[]) => CacheChange | null,
+  ): Promise<boolean>;
+  /** Empties every store and leaves only `row` in `store`, in one transaction. */
+  reset(store: CacheStoreName, row: GenerationRow): Promise<void>;
 }
 
 /** A backend kept in memory: tests, and browsers without IndexedDB. */
 export function memoryBackend(): CacheBackend {
   const stores = new Map<CacheStoreName, Map<string, CacheRow>>(
-    STORES.map((name) => [name, new Map()]),
+    [...STORES, ...IMAGE_STORES, ...WORK_STORES].map((name) => [name, new Map()]),
   );
   const rows = (store: CacheStoreName) => stores.get(store) ?? new Map<string, CacheRow>();
   // Rows are copied in and out, as IndexedDB's structured clone does, so a
@@ -44,6 +79,16 @@ export function memoryBackend(): CacheBackend {
     delete: async (store, key) => {
       rows(store).delete(key);
     },
+    change: async (index, decide) => {
+      const change = decide([...rows(index).values()].map(copy));
+      for (const { store, row } of change?.put ?? []) rows(store).set(row.key, copy(row));
+      for (const { store, key } of change?.drop ?? []) rows(store).delete(key);
+      return change !== null;
+    },
+    reset: async (store, row) => {
+      for (const each of stores.values()) each.clear();
+      rows(store).set(row.key, copy(row));
+    },
   };
 }
 
@@ -58,7 +103,33 @@ function storageError(kind: string): Error {
 
 /** The IndexedDB database that holds saved threads. Never holds a secret. */
 export const THREAD_CACHE_DB = "rein-thread-cache";
+/** The one that holds chat images (ADR-297). */
+export const IMAGE_CACHE_DB = "rein-image-cache";
+/** The one that holds unsaved IDE work (ADR-309). */
+export const KEPT_WORK_DB = "rein-kept-work";
 const DB_VERSION = 1;
+
+/** Which database a backend is, and whether it goes on in memory without it. */
+type DatabaseOptions = {
+  name: string;
+  stores: readonly CacheStoreName[];
+  memoryFallback: boolean;
+};
+
+const THREADS: DatabaseOptions = { name: THREAD_CACHE_DB, stores: STORES, memoryFallback: true };
+/** Images held in memory are the session cache's (`blobCache.ts`), never this one's too. */
+export const IMAGES: DatabaseOptions = {
+  name: IMAGE_CACHE_DB,
+  stores: IMAGE_STORES,
+  memoryFallback: false,
+};
+
+/** Work in this page's memory is the IDE's own, and says so: never a second, silent copy. */
+export const WORK: DatabaseOptions = {
+  name: KEPT_WORK_DB,
+  stores: WORK_STORES,
+  memoryFallback: false,
+};
 
 /** Whether a storage call failed because its connection is closed. */
 function isClosedConnection(error: unknown): boolean {
@@ -85,6 +156,7 @@ function isClosedConnection(error: unknown): boolean {
  */
 export function indexedDbBackend(
   factory: IDBFactory | undefined = typeof indexedDB === "undefined" ? undefined : indexedDB,
+  { name, stores, memoryFallback }: DatabaseOptions = THREADS,
 ): CacheBackend | null {
   if (!factory) return null;
   let opening: Promise<IDBDatabase> | null = null;
@@ -94,10 +166,10 @@ export function indexedDbBackend(
     if (opening) return opening;
     const attempt: Promise<IDBDatabase> = new Promise<IDBDatabase>((resolve, reject) => {
       try {
-        const request = factory.open(THREAD_CACHE_DB, DB_VERSION);
+        const request = factory.open(name, DB_VERSION);
         request.onupgradeneeded = () => {
           const db = request.result;
-          for (const store of STORES) {
+          for (const store of stores) {
             if (!db.objectStoreNames.contains(store)) {
               db.createObjectStore(store, { keyPath: "key" });
             }
@@ -150,17 +222,28 @@ export function indexedDbBackend(
       transaction.onabort = () => reject(transaction.error ?? storageError("abort"));
     });
 
+  /** One read-write transaction over every store; `work` may add requests as earlier ones answer. */
+  const transactAll = (
+    db: IDBDatabase,
+    work: (objects: (store: CacheStoreName) => IDBObjectStore) => void,
+  ): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction([...stores], "readwrite");
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error ?? storageError("transaction"));
+      transaction.onabort = () => reject(transaction.error ?? storageError("abort"));
+      work((store) => transaction.objectStore(store));
+    });
+
   const run = async <T>(
-    store: CacheStoreName,
-    mode: IDBTransactionMode,
-    work: (objects: IDBObjectStore) => IDBRequest,
+    attempt: (db: IDBDatabase) => Promise<T>,
     inMemory: (memory: CacheBackend) => Promise<T>,
   ): Promise<T> => {
     if (fallback) return inMemory(fallback);
     const pending = database();
     const db = await pending;
     try {
-      return await transact<T>(db, store, mode, work);
+      return await attempt(db);
     } catch (error) {
       if (!isClosedConnection(error)) throw error;
       // The connection was closed under us: open a new one, once.
@@ -168,17 +251,18 @@ export function indexedDbBackend(
       let reopened: IDBDatabase;
       try {
         reopened = await database();
-      } catch {
+      } catch (openError) {
+        if (!memoryFallback) throw openError;
         // IndexedDB will not open again: the rest of this page keeps rows in memory.
         fallback ??= memoryBackend();
         return inMemory(fallback);
       }
       try {
-        return await transact<T>(reopened, store, mode, work);
+        return await attempt(reopened);
       } catch (retryError) {
         // Any other failure (a full quota, an abort) is this one request's,
         // reported as before; only a connection closed again gives up on it.
-        if (!isClosedConnection(retryError)) throw retryError;
+        if (!isClosedConnection(retryError) || !memoryFallback) throw retryError;
         fallback ??= memoryBackend();
         return inMemory(fallback);
       }
@@ -188,33 +272,52 @@ export function indexedDbBackend(
   return {
     get: <T extends CacheRow>(store: CacheStoreName, key: string) =>
       run<T | undefined>(
-        store,
-        "readonly",
-        (objects) => objects.get(key),
+        (db) => transact(db, store, "readonly", (objects) => objects.get(key)),
         (memory) => memory.get<T>(store, key),
       ),
     getAll: <T extends CacheRow>(store: CacheStoreName) =>
       run<T[]>(
-        store,
-        "readonly",
-        (objects) => objects.getAll(),
+        (db) => transact(db, store, "readonly", (objects) => objects.getAll()),
         (memory) => memory.getAll<T>(store),
       ),
     put: async <T extends CacheRow>(store: CacheStoreName, row: T) => {
-      await run(
-        store,
-        "readwrite",
-        (objects) => objects.put(row),
+      await run<unknown>(
+        (db) => transact(db, store, "readwrite", (objects) => objects.put(row)),
         (memory) => memory.put(store, row),
       );
     },
     delete: async (store, key) => {
-      await run(
-        store,
-        "readwrite",
-        (objects) => objects.delete(key),
+      await run<unknown>(
+        (db) => transact(db, store, "readwrite", (objects) => objects.delete(key)),
         (memory) => memory.delete(store, key),
       );
     },
+    change: (index, decide) =>
+      run(
+        async (db) => {
+          let changed = false;
+          await transactAll(db, (objects) => {
+            const all = objects(index).getAll();
+            all.onsuccess = () => {
+              const change = decide(all.result as CacheRow[]);
+              if (!change) return;
+              for (const { store, row } of change.put ?? []) objects(store).put(row);
+              for (const { store, key } of change.drop ?? []) objects(store).delete(key);
+              changed = true;
+            };
+          });
+          return changed;
+        },
+        (memory) => memory.change(index, decide),
+      ),
+    reset: (store, row) =>
+      run(
+        (db) =>
+          transactAll(db, (objects) => {
+            for (const each of stores) objects(each).clear();
+            objects(store).put(row);
+          }),
+        (memory) => memory.reset(store, row),
+      ),
   };
 }

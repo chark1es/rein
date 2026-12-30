@@ -1,0 +1,301 @@
+// @vitest-environment jsdom
+
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ThreadId } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
+import { forgetSavedThreads } from "@/lib/store/cache/instance";
+import { dropWorkOrigins, resetKeptWorkForTests } from "@/lib/store/cache/keptWork";
+import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
+import { reachDaemon } from "@/test/workOwner";
+import {
+  addReviewComment,
+  claimReviewComments,
+  deleteReviewComment,
+  editReviewComment,
+  followQuote,
+  listReviewComments,
+  type ReviewCommentInput,
+  type ReviewPlace,
+  readReviewDraft,
+  resetReviewComments,
+  restoreReviewComments,
+  sendCommentsToDraft,
+  updateReviewComment,
+  useKeptReviewComments,
+  useReviewDraft,
+  useReviewEdit,
+} from "./reviewComments";
+
+await ensureNamespaces(["ide"]);
+
+const thread = "th_1" as ThreadId;
+const HOST = "journal:a";
+const input: ReviewCommentInput = {
+  computer: HOST,
+  threadId: thread,
+  path: "a.ts",
+  side: "new",
+  startLine: 2,
+  endLine: 2,
+  lines: [{ number: 2, sign: "+", text: "let x = 1;" }],
+  text: "Keep it const.",
+  scope: "head",
+  source: "head",
+  sourceLabel: "HEAD",
+};
+const place: ReviewPlace = { computer: HOST, threadId: thread, path: "a.ts", scope: "head" };
+const words = (computer = HOST) =>
+  listReviewComments(thread, computer).map((comment) => comment.text);
+
+let idb: FakeIndexedDb;
+const rows = () =>
+  [...(idb.rows("rein-kept-work", "work")?.keys() ?? [])].map((key) => String(key));
+
+/** The thread's view opens on a live connection to the daemon. */
+const open = (hostKey = HOST, target = "local"): Promise<void> =>
+  restoreReviewComments(reachDaemon(hostKey, target), thread);
+
+/** Everything in the page's memory goes; what was kept comes back. */
+async function restart(): Promise<void> {
+  await settled();
+  resetReviewComments();
+  expect(words()).toEqual([]);
+  await open();
+}
+
+function type(text: string): void {
+  const { result } = renderHook(() => useReviewDraft(place));
+  const { side, startLine, endLine, lines } = input;
+  act(() => result.current[1](() => ({ quote: { side, startLine, endLine, lines }, text })));
+}
+
+/** Whether the browser would ask now; asking also writes what is not stored yet. */
+function leave(): boolean {
+  const event = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+/** Everything written so far has landed or was refused. */
+async function settled(): Promise<void> {
+  leave();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+}
+
+beforeEach(async () => {
+  // What the last case left waiting never reaches this one's database.
+  resetReviewComments();
+  await resetKeptWorkForTests();
+  localStorage.clear();
+  idb = fakeIndexedDb();
+  vi.stubGlobal("indexedDB", idb.factory);
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("review comments kept on this device", () => {
+  it("come back after a restart, with the edit and the new comment being typed", async () => {
+    await open();
+    const first = addReviewComment(input);
+    addReviewComment({ ...input, path: "b.ts", text: "And here.", scope: "base:main" });
+    updateReviewComment(first.id, "Keep it const, please.");
+    editReviewComment(first.id, "Keep it const, or");
+    type("Half a thought");
+    await restart();
+
+    expect(words()).toEqual(["Keep it const, please.", "And here."]);
+    expect(listReviewComments(thread, HOST)[0]).toMatchObject({
+      lines: input.lines,
+      scope: "head",
+    });
+    expect(renderHook(() => useReviewEdit(first.id)).result.current).toBe("Keep it const, or");
+    expect(readReviewDraft(place)?.text).toBe("Half a thought");
+    expect(leave()).toBe(false);
+  });
+
+  it("belong to one computer's thread, not to another's with the same id", async () => {
+    await open();
+    addReviewComment(input);
+    await settled();
+    await open("journal:b", "machine:m_1");
+    expect(words("journal:b")).toEqual([]);
+    addReviewComment({ ...input, computer: "journal:b", text: "On the other one." });
+    await settled();
+    resetReviewComments();
+    await open("journal:b", "machine:m_1");
+    expect(words("journal:b")).toEqual(["On the other one."]);
+    expect(words()).toEqual([]);
+    await open();
+    expect(words()).toEqual(["Keep it const."]);
+  });
+
+  it("are never stored with a secret in them, and the page asks instead", async () => {
+    await open();
+    const key = `-----BEGIN ${"OPENSSH"} PRIVATE KEY-----`;
+    const cases: ReviewCommentInput[] = [
+      { ...input, path: ".env.local" },
+      { ...input, secret: true },
+      { ...input, text: `Drop this: ${key}` },
+      { ...input, lines: [{ number: 2, sign: "+", text: key }] },
+    ];
+    for (const secret of cases) {
+      const { id } = addReviewComment(secret);
+      editReviewComment(id, "Even its edit.");
+      await settled();
+      expect(rows(), secret.path).toEqual([]);
+      expect(leave()).toBe(true);
+      deleteReviewComment(id);
+    }
+    type(`Drop ${key}`);
+    await settled();
+    expect(rows()).toEqual([]);
+    expect(leave()).toBe(true);
+    type("Drop the key");
+    await settled();
+    expect(rows()).toHaveLength(1);
+    // One that got a secret later goes again.
+    type(`Drop the key ${key}`);
+    await settled();
+    expect(rows()).toEqual([]);
+  });
+
+  it("stay gone once deleted", async () => {
+    await open();
+    const { id } = addReviewComment(input);
+    await restart();
+    editReviewComment(id, "changed");
+    deleteReviewComment(id);
+    await restart();
+    expect(words()).toEqual([]);
+    expect(rows()).toEqual([]);
+  });
+
+  it("are kept when they were written before the connection answered", async () => {
+    const owner = reachDaemon(HOST);
+    addReviewComment({ ...input, computer: "local" });
+    expect(leave()).toBe(true);
+    const { result } = renderHook(() => useKeptReviewComments("local", owner, thread));
+    expect(result.current).toBe(HOST);
+    expect(words()).toEqual(["Keep it const."]);
+    await settled();
+    expect(leave()).toBe(false);
+    await restart();
+    expect(words()).toEqual(["Keep it const."]);
+  });
+
+  it("stay on screen when storage refuses them, and the page asks before it is left", async () => {
+    await open();
+    idb.failWrites("rein-kept-work", "work");
+    addReviewComment(input);
+    await settled();
+    expect(leave()).toBe(true);
+    expect(words()).toEqual(["Keep it const."]);
+    idb.allowWrites("rein-kept-work", "work");
+    await settled();
+    expect(leave()).toBe(false);
+    await restart();
+    expect(words()).toEqual(["Keep it const."]);
+  });
+
+  it("go once the draft that has them is stored, and take no newer one along", async () => {
+    await open();
+    addReviewComment(input);
+    let stored: () => void = () => undefined;
+    const send = () =>
+      sendCommentsToDraft({
+        host: "host_1",
+        threadId: thread,
+        comments: listReviewComments(thread, HOST),
+        read: () => "",
+        write: () => ({ updatedAt: 1, nonce: "a" }),
+        stored: () => new Promise<void>((resolve) => (stored = resolve)),
+        remove: deleteReviewComment,
+      });
+    send();
+    expect(words()).toEqual([]);
+    // The page went before the draft reached the disk: nothing is lost.
+    await restart();
+    expect(words()).toEqual(["Keep it const."]);
+
+    send();
+    addReviewComment({ ...input, text: "Written since." });
+    stored();
+    await restart();
+    expect(words()).toEqual(["Written since."]);
+  });
+
+  it("still count as unsaved when neither they nor the draft could be stored", async () => {
+    await open();
+    idb.failWrites("rein-kept-work", "work");
+    const { id } = addReviewComment(input);
+    let stored: () => void = () => undefined;
+    deleteReviewComment(id, new Promise<void>((resolve) => (stored = resolve)));
+    expect(words()).toEqual([]);
+    await settled();
+    expect(leave()).toBe(true);
+    stored();
+    await settled();
+    expect(leave()).toBe(false);
+  });
+
+  it("come back without the lines they quote once those were dropped", async () => {
+    await open(HOST, "machine:m_1");
+    addReviewComment(input);
+    await settled();
+    await dropWorkOrigins((target) => target === "machine:m_1");
+    // Out of this page too: the words are safe on disk.
+    expect(words()).toEqual([]);
+    await open(HOST, "machine:m_1");
+    expect(words()).toEqual(["Keep it const."]);
+    const [comment] = listReviewComments(thread, HOST);
+    expect(comment?.lines).toEqual([{ number: 2, sign: "+", text: "" }]);
+    // So it is put under no line that it may not be about.
+    expect(comment && followQuote(comment, ["a", "let x = 1;"])).toBeNull();
+  });
+
+  it("are sent from one window only", async () => {
+    await open();
+    addReviewComment(input);
+    addReviewComment({ ...input, text: "Second." });
+    await settled();
+
+    // Another window on the same thread, which shows both.
+    vi.resetModules();
+    const other = await import("./reviewComments");
+    const modules = {
+      ...(await import("@/lib/store/cache/keptWork")),
+      ...(await import("@/lib/store/cache/instance")),
+    };
+    await other.restoreReviewComments(reachDaemon(HOST, "local", "local", modules), thread);
+    const there = () => other.listReviewComments(thread, HOST);
+    expect(there()).toHaveLength(2);
+
+    // Pressed in both at once: only one of them gets each.
+    const [first] = listReviewComments(thread, HOST);
+    if (!first) throw new Error("no comment");
+    const mine = claimReviewComments([first]);
+    // A second press while the first is asked sends nothing twice.
+    expect(claimReviewComments([first])).toEqual([]);
+    const [here, theirs] = await Promise.all([mine, other.claimReviewComments(there())]);
+    expect([...here, ...theirs].map((comment) => comment.text).sort()).toEqual([
+      "Keep it const.",
+      "Second.",
+    ]);
+    await vi.waitFor(() => expect([...words(), ...there()]).toHaveLength(2));
+  });
+
+  it("go at sign-out, and are not written back from the page", async () => {
+    await open(HOST, "machine:m_1");
+    addReviewComment(input);
+    await settled();
+    expect(rows()).toHaveLength(1);
+    await forgetSavedThreads();
+    expect(words()).toEqual([]);
+    type("After");
+    await settled();
+    expect(rows()).toEqual([]);
+  });
+});

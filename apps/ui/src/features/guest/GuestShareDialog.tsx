@@ -1,6 +1,9 @@
+import "@/styles/viewParts.css";
+
 import { CheckIcon, CopyIcon, LinkIcon, LoaderCircleIcon, ShieldIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -13,7 +16,8 @@ import {
 } from "@/components/ui/dialog";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { useNow } from "@/hooks/use-now";
-import { formatDateTime, formatDuration, i18n } from "@/lib/i18n";
+import { formatDateTime, i18n } from "@/lib/i18n";
+import { formatDuration } from "@/lib/i18n/durations";
 import { pushToast, useApp } from "@/lib/store/appStore";
 import {
   closeGuestShare,
@@ -53,7 +57,7 @@ export function GuestShareDialog() {
 }
 
 function GuestShare() {
-  const { t } = useTranslation(["dialogs", "common"]);
+  const { t } = useTranslation(["dialogs", "common", "thread"]);
   const threadId = useGuest().dialogThreadId;
   const sharing = useGuest().sharing[threadId ?? ""];
   const loading = useGuest().sharingLoading[threadId ?? ""] ?? false;
@@ -142,10 +146,10 @@ function GuestShare() {
                   if (next) await loadGuestSharing(threadId);
                 }}
               >
-                {busy === "settings" || settingsSaving ? (
-                  <LoaderCircleIcon className="animate-spin" aria-hidden />
-                ) : null}
-                {t("guest.off.turnOn")}
+                <SwapLabel
+                  labels={[t("guest.off.turnOn"), t("common:saving")]}
+                  on={busy === "settings" || settingsSaving}
+                />
               </Button>
             </DialogFooter>
           </>
@@ -155,7 +159,9 @@ function GuestShare() {
               <div className="q-field" style={{ padding: 0, border: 0 }}>
                 <div className="lab">
                   <div className="t">{t("guest.thread")}</div>
-                  <div className="s">{thread.title}</div>
+                  <div className="s" dir="auto">
+                    {thread.title}
+                  </div>
                 </div>
               </div>
 
@@ -191,7 +197,7 @@ function GuestShare() {
                           ) : (
                             <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                           )}
-                          {copied ? t("common:copied") : t("common:copy")}
+                          <SwapLabel labels={[t("common:copy"), t("common:copied")]} on={copied} />
                         </Button>
                       </div>
                     ) : link.no_serving_listener ? (
@@ -231,8 +237,10 @@ function GuestShare() {
                     setBusy(null);
                   }}
                 >
-                  {stopping ? <LoaderCircleIcon className="animate-spin" aria-hidden /> : null}
-                  {t("guest.stop")}
+                  <SwapLabel
+                    labels={[t("guest.stop"), t("thread:header.stopping")]}
+                    on={stopping}
+                  />
                 </Button>
                 <Button
                   variant="secondary"

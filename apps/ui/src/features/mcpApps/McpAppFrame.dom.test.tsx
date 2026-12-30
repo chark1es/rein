@@ -45,6 +45,7 @@ import {
   isAppsOffRefusal,
   setAppSenderForTests,
 } from "./api";
+import { APP_DEFAULT_HEIGHT, appHeight, appHeightAt, rememberAppHeight } from "./heights";
 import McpAppFrame, { ASK_ARM_MS, AskBar } from "./McpAppFrame";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -124,6 +125,57 @@ describe("an app's frame", () => {
       tool_call_id: "call_1",
       offset: 0,
     });
+  });
+
+  it("keeps the height it last had, from loading on, when its row comes back", async () => {
+    let deliver: (reply: unknown) => void = () => undefined;
+    setAppSenderForTests(
+      () =>
+        new Promise((resolve) => {
+          deliver = resolve as (reply: unknown) => void;
+        }),
+    );
+    rememberAppHeight("desk/thr_1", "call_1", 640, 0);
+    const container = await render(<McpAppFrame threadId="desk/thr_1" toolCall={call} />);
+    expect(container.querySelector<HTMLElement>(".q-skel")?.style.height).toBe("640px");
+    // The wait is drawn, not written, and said to a screen reader (ADR-072).
+    expect(container.querySelector(".q-mcp-app-note")).toBeNull();
+    await act(async () => {
+      deliver(documentReply);
+    });
+    await settle();
+    expect(container.querySelector("iframe")?.style.height).toBe("640px");
+    // Another call's app has its own.
+    expect(appHeight("desk/thr_1", "call_2")).toBe(APP_DEFAULT_HEIGHT);
+  });
+
+  it("keeps a height for each width, and starts from the last one at a new width", () => {
+    rememberAppHeight("desk/thr_1", "call_w", 640, 700);
+    rememberAppHeight("desk/thr_1", "call_w", 900, 400);
+    expect(appHeightAt("desk/thr_1", "call_w", 700)).toBe(640);
+    expect(appHeightAt("desk/thr_1", "call_w", 400)).toBe(900);
+    expect(appHeightAt("desk/thr_1", "call_w", 500)).toBeNull();
+    expect(appHeight("desk/thr_1", "call_w")).toBe(900);
+  });
+
+  it("is not seen at a guessed height, and not hidden for good when it never says one", async () => {
+    setAppSenderForTests(async () => documentReply);
+    const other = { ...call, tool_call_id: "call_quiet" };
+    const container = await render(<McpAppFrame threadId="desk/thr_1" toolCall={other} />);
+    await settle();
+    const app = container.querySelector("iframe");
+    expect(app?.hasAttribute("data-waiting")).toBe(true);
+    // Tab passes an app nobody can see.
+    expect(app?.hasAttribute("inert")).toBe(true);
+    expect(container.querySelector(".q-mcp-app-wait")).not.toBeNull();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1_600));
+    });
+    // The same frame: hiding it never loads the app twice.
+    expect(container.querySelector("iframe")).toBe(app);
+    expect(app?.hasAttribute("data-waiting")).toBe(false);
+    expect(app?.hasAttribute("inert")).toBe(false);
+    expect(container.querySelector(".q-mcp-app-wait")).toBeNull();
   });
 
   it("stops when its own computer turns apps off, not when another does", async () => {

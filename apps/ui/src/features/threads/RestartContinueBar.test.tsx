@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ThreadSummary } from "@/gen";
 import "@/lib/i18n";
+import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => ({
   continued: [] as Array<[string, string]>,
@@ -23,6 +24,8 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 import { RestartContinueBar } from "./RestartContinueBar";
+
+await ensureNamespaces(["thread"]);
 
 function thread(patch: Record<string, unknown> = {}): ThreadSummary {
   return {

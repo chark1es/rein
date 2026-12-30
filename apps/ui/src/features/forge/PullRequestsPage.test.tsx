@@ -33,7 +33,13 @@ const mock = vi.hoisted(() => {
     machines: {},
     elsewhere: {},
     hosts: {},
-    ui: { theme: "light", selectedThreadId: null as string | null },
+    ui: {
+      theme: "light",
+      selectedThreadId: null as string | null,
+      route: { kind: "inbox" } as { kind: string; surface?: string },
+    },
+    /** The link has no room for a read nobody asked for yet. */
+    slow: false,
     listeners: [] as Array<(payload: { event: unknown }) => void>,
     readyListeners: [] as Array<(info: { reconnected: boolean }) => void>,
   };
@@ -165,6 +171,8 @@ const mock = vi.hoisted(() => {
   };
   const client = {
     prActions: false,
+    getSnapshot: () => ({ status: "online" }),
+    onSessionEnd: () => () => undefined,
     request: vi.fn(defaultRequest),
     onReady: vi.fn((listener: (info: { reconnected: boolean }) => void) => {
       state.readyListeners.push(listener);
@@ -179,7 +187,16 @@ const mock = vi.hoisted(() => {
       };
     }),
   };
-  return { state, client, defaultRequest, checksPayload, storeListeners: new Set<() => void>() };
+  return {
+    state,
+    client,
+    /** The client the app has now; a sign-in or a pairing puts another in its place. */
+    inUse: { client },
+    defaultRequest,
+    checksPayload,
+    storeListeners: new Set<() => void>(),
+    clientListeners: new Set<() => void>(),
+  };
 });
 
 vi.mock("@/lib/store/appStore", async () => ({
@@ -191,7 +208,14 @@ vi.mock("@/lib/store/appStore", async () => ({
     return (selector: (state: unknown) => unknown) =>
       useSyncExternalStore(subscribe, () => selector(mock.state));
   }),
-  getClient: () => mock.client,
+  getClient: () => mock.inUse.client,
+  getState: () => mock.state,
+  clientFor: () => null,
+  onClientChange: (listener: () => void) => {
+    mock.clientListeners.add(listener);
+    return () => mock.clientListeners.delete(listener);
+  },
+  limitThreadReads: () => mock.state.slow,
   connectedMachines: () => ["local"],
   resolvedTheme: () => "light",
   pushToast: vi.fn(),
@@ -200,14 +224,22 @@ vi.mock("@/lib/store/appStore", async () => ({
   openNewThread: vi.fn(),
 }));
 
+vi.mock("./store", async (load) => {
+  const real = await load<typeof import("./store")>();
+  return { ...real, parsePatch: vi.fn(real.parsePatch) };
+});
+
+import type { ReinClient } from "@/lib/client/client";
 import { openNewThread, openThread, pushToast } from "@/lib/store/appStore";
 import { pauseBeforeConfirming } from "@/test/twoStep";
 import { forgetAccountDrafts } from "./commentDrafts";
 import { PullRequestsPage } from "./PullRequestsPage";
-import { beginPrWrite, endPrWrite, resetPrWrites } from "./prWrites";
+import { prMemory, resetPrMemory } from "./pageMemory";
+import { beginPrWrite, endPrWrite, prPlace, resetPrWrites } from "./prWrites";
 import { reloadGuides } from "./review/guideStore";
+import { prKey } from "./review/key";
 import { ACCOUNTS_KEY, accountChoiceKey, parseAccountChoices } from "./route/account";
-import { PR_ACTION_TIMEOUT_MS } from "./store";
+import { PR_ACTION_TIMEOUT_MS, parsePatch } from "./store";
 
 // The screen's own production preload list, not a hand-written superset.
 await ensureNamespaces(PANE_NAMESPACES.pullRequests);
@@ -226,22 +258,28 @@ afterEach(() => {
   mock.state.readyListeners = [];
   mock.state.threads = {};
   mock.state.ui.selectedThreadId = null;
+  mock.state.ui.route = { kind: "inbox" };
+  mock.state.slow = false;
+  mock.inUse.client = mock.client;
+  resetPrMemory();
   for (const id of ["acct_1", "acct_2", "acct_3"]) forgetAccountDrafts(id);
   resetPrWrites();
   mock.client.prActions = false;
   vi.mocked(pushToast).mockClear();
   vi.mocked(openNewThread).mockClear();
   vi.mocked(openThread).mockClear();
+  vi.mocked(parsePatch).mockClear();
   mock.client.request.mockReset();
   mock.client.request.mockImplementation(mock.defaultRequest);
   window.history.replaceState({}, "", "/");
 });
 
-/** Renders the list, opens #7 and waits for its header. */
+/** Renders the list, opens #7 and waits until it was read. */
 async function openPr() {
   render(<PullRequestsPage />);
   fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
-  await screen.findByRole("heading", { name: /Fix the widget/ });
+  // The row already gave the title; only the pull request itself says this.
+  await screen.findByText(/1 commit ·/);
 }
 
 function requestsOfType(type: string): number {
@@ -515,8 +553,12 @@ describe("PR detail tabs", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
-    // While the tab loads again, the header and the checks stay on screen.
-    expect(await screen.findByText("Loading commits…")).toBeTruthy();
+    // While the tab loads again, the header and the checks stay on screen, and
+    // so does the error: its button says that an answer is on its way.
+    await waitFor(() => expect(counts.get("forge_list_pr_commits")).toBe(2));
+    expect(screen.getByText("Commits did not load")).toBeTruthy();
+    expect(screen.queryByText("Loading commits…")).toBeNull();
+    expect(screen.getByRole("button", { name: "Retry" }).getAttribute("aria-busy")).toBe("true");
     expect(screen.getByRole("heading", { name: /Fix the widget/ })).toBeTruthy();
     expect(screen.getAllByText("1 of 1 passed").length).toBeGreaterThan(0);
     expect(counts.get("forge_get_pr")).toBe(1);
@@ -1103,7 +1145,7 @@ describe("the thread a pull request goes to", () => {
     ]);
     render(<PullRequestsPage />);
     const button = () => screen.getByRole<HTMLButtonElement>("button", { name: "Open PR" });
-    await waitFor(() => expect(button().disabled).toBe(false));
+    await waitFor(() => expect(button().matches(":disabled, [aria-disabled]")).toBe(false));
     await waitFor(() => expect(requestsOfType("forge_repo_info")).toBe(1));
     await act(async () => undefined);
     fireEvent.click(button());
@@ -1121,7 +1163,12 @@ describe("the thread a pull request goes to", () => {
     render(<PullRequestsPage />);
     await waitFor(() => expect(requestsOfType("forge_detect_repo")).toBe(1));
     await act(async () => undefined);
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Open PR" }).disabled).toBe(true);
+    // Off, and it can still be reached to hear why.
+    const open = screen.getByRole("button", { name: "Open PR" });
+    expect(open.getAttribute("aria-disabled")).toBe("true");
+    expect(open.getAttribute("aria-description")).toBeTruthy();
+    fireEvent.click(open);
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.queryByRole("radio", { name: "This branch" })).toBeNull();
   });
 });
@@ -1154,7 +1201,7 @@ describe("a pull request being written", () => {
   ) {
     withThreads(threads, answer);
     render(<PullRequestsPage />);
-    await waitFor(() => expect(button().disabled).toBe(false));
+    await waitFor(() => expect(button().matches(":disabled, [aria-disabled]")).toBe(false));
     await act(async () => undefined);
     fireEvent.click(button());
     await screen.findByLabelText("Pull request title");
@@ -1255,7 +1302,7 @@ describe("a pull request being written", () => {
 
     fireEvent.click(await screen.findByRole("combobox", { name: /^Repository/ }));
     fireEvent.click(await screen.findByRole("option", { name: /gadget/ }));
-    await waitFor(() => expect(button().disabled).toBe(false));
+    await waitFor(() => expect(button().matches(":disabled, [aria-disabled]")).toBe(false));
     fireEvent.click(button());
     expect(title().value).toBe("G");
     expect(body().value).toBe("");
@@ -1274,6 +1321,23 @@ describe("an unsent comment", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
     return box();
   };
+
+  it("is posted as it was written, on Cmd/Ctrl+Enter alone", async () => {
+    const posted: string[] = [];
+    withThreads([], (request) => {
+      if (request.type !== "forge_comment") return null;
+      posted.push(request.body);
+      throw new Error("GitHub returned HTTP 502");
+    });
+    await openPr();
+    fireEvent.change(await box(), { target: { value: "    const a = 1;" } });
+    for (const extra of [{ shiftKey: true }, { altKey: true }, { keyCode: 229 }]) {
+      fireEvent.keyDown(await box(), { key: "Enter", ctrlKey: true, ...extra });
+    }
+    expect(posted).toEqual([]);
+    fireEvent.keyDown(await box(), { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(posted).toEqual(["    const a = 1;"]));
+  });
 
   it("is still there after a look at something else, and gone once posted", async () => {
     let fail = true;
@@ -1631,6 +1695,19 @@ describe("acting on a pull request", () => {
     expect(box.value).toBe("Add a test.");
   });
 
+  it("keeps the first line's indentation, which can make it code", async () => {
+    serve(allowed);
+    await openPr();
+    const box = await screen.findByLabelText("Comment on #7");
+    fireEvent.change(box, { target: { value: "\n    let a = 1;\n    a += 1;\n\nUse this.\n" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Request changes" }));
+    await waitFor(() =>
+      expect(sent()[0]).toMatchObject({
+        action: { type: "review", body: "    let a = 1;\n    a += 1;\n\nUse this." },
+      }),
+    );
+  });
+
   it("keeps words typed while a review was on its way", async () => {
     let answer: (body: ResponseBody) => void = () => undefined;
     serve(
@@ -1820,7 +1897,15 @@ describe("acting on a pull request", () => {
     const closed = await read({ state: "closed" });
     act(() => {
       beginPrWrite(place, "act", "close");
-      endPrWrite(place, "act", { pr: closed });
+      endPrWrite(place, "act", {
+        pr: closed,
+        from: {
+          client: mock.client as unknown as ReinClient,
+          account: "acct_1",
+          subject: prKey(repo, 7),
+          era: 0,
+        },
+      });
     });
     expect(badge("Closed")).toBe(true);
     await act(async () => late());
@@ -1841,7 +1926,10 @@ describe("acting on a pull request", () => {
     expect(await screen.findByText(/New commits were pushed/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Show them" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    // The button is there and waits until the new commits are on screen.
+    const approve = () => screen.getByRole<HTMLButtonElement>("button", { name: "Approve" });
+    await waitFor(() => expect(approve().disabled).toBe(false));
+    fireEvent.click(approve());
     await waitFor(() => expect(sent().at(-1)).toMatchObject({ head_sha: "def456" }));
   });
 
@@ -2021,8 +2109,7 @@ describe("the pull requests page in another language", () => {
     render(<PullRequestsPage />);
 
     fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
-    await screen.findByRole("heading", { name: /Fix the widget/ });
-    expect(screen.getByText(/alice が作成（3 時間前）/)).toBeTruthy();
+    expect(await screen.findByText(/alice が作成（3 時間前）/)).toBeTruthy();
     expect(screen.queryByText(/3h前/)).toBeNull();
   });
 
@@ -2030,17 +2117,16 @@ describe("the pull requests page in another language", () => {
     await setLocalePreference("es");
     render(<PullRequestsPage />);
 
-    expect(await screen.findByRole("heading", { name: "Pull requests" })).toBeTruthy();
+    expect(await screen.findByText("Abierto")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Pull requests" })).toBeTruthy();
     expect(screen.getByRole("radio", { name: "Abiertos" })).toBeTruthy();
     expect(screen.getByRole("radio", { name: "Por revisar" })).toBeTruthy();
-    expect(await screen.findByText("Abierto")).toBeTruthy();
     expect(screen.getByText("Todas las comprobaciones superadas")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Actualizar pull requests" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /Fix the widget/ }));
-    await screen.findByRole("heading", { name: /Fix the widget/ });
+    expect(await screen.findByText(/1 commit ·/)).toBeTruthy();
     expect(screen.getByRole("tab", { name: /Conversación/ })).toBeTruthy();
-    expect(screen.getByText(/1 commit ·/)).toBeTruthy();
     expect(screen.getByText(/abierto por alice hace \d+ (días|meses|semanas)/)).toBeTruthy();
     expect(screen.getByText("1 de 1 superadas")).toBeTruthy();
     expect(screen.getByText("Sin conflictos")).toBeTruthy();
@@ -2051,5 +2137,864 @@ describe("the pull requests page in another language", () => {
     // The forge's own error is shown as it was sent.
     expect(screen.getByText(/the diff failed/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Reintentar" })).toBeTruthy();
+  });
+});
+
+describe("what stays on screen", () => {
+  /** Answers one request type with `answer`, and the rest as before. */
+  function answering(
+    type: ClientRequest["type"],
+    answer: (request: ClientRequest) => Promise<ResponseBody>,
+  ) {
+    const before = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.client.request.mockImplementation(async (request: ClientRequest) =>
+      request.type === type ? answer(request) : before(request),
+    );
+  }
+  /** Holds one request type until it is let go. */
+  function hold(type: ClientRequest["type"]) {
+    const waiting: Array<() => void> = [];
+    const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    answering(type, async (request) => {
+      await new Promise<void>((resolve) => waiting.push(resolve));
+      return served(request);
+    });
+    return () =>
+      act(async () => {
+        for (const go of waiting.splice(0)) go();
+      });
+  }
+  const rowActions = () =>
+    answering("forge_list_accounts", async (request) => {
+      const body = await mock.defaultRequest(request);
+      return body.type === "forge_accounts" ? { ...body, capabilities: [withActions] } : body;
+    });
+  const row = () => screen.getByRole("button", { name: /Fix the widget/ });
+  const back = () => fireEvent.click(screen.getByRole("button", { name: "Pull requests" }));
+  const tab = (name: RegExp) => screen.getByRole("tab", { name });
+  const store = (state: Partial<typeof mock.state>) =>
+    act(async () => {
+      Object.assign(mock.state, state);
+      for (const listener of [...mock.storeListeners]) listener();
+    });
+
+  afterEach(() => {
+    mock.state.connection = { status: "ready" };
+  });
+
+  it("draws the last rows on a second visit, with no action until they are read again", async () => {
+    rowActions();
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: "Close #7" });
+    cleanup();
+
+    const accounts = hold("forge_list_accounts");
+    const list = hold("forge_list_prs");
+    render(<PullRequestsPage />);
+    expect(row()).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Close #7" })).toBeNull();
+    await accounts();
+    expect(screen.queryByRole("button", { name: "Close #7" })).toBeNull();
+    await list();
+    expect(await screen.findByRole("button", { name: "Close #7" })).toBeTruthy();
+  });
+
+  it("forgets what an account read once that account may do something else", async () => {
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    cleanup();
+
+    rowActions();
+    hold("forge_list_prs");
+    render(<PullRequestsPage />);
+    expect(row()).toBeTruthy();
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /Fix the widget/ })).toBeNull(),
+    );
+  });
+
+  it("shows no old rows for a repository that may not be read any more", async () => {
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    cleanup();
+    answering("forge_list_prs", async () => {
+      throw new ReinRequestError(protoError("forbidden", "no access"));
+    });
+    render(<PullRequestsPage />);
+    expect(await screen.findByText("no access")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Fix the widget/ })).toBeNull();
+  });
+
+  it("opens with the row's title and state in the final frame, and claims nothing else", async () => {
+    mock.client.prActions = true;
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    hold("forge_get_pr");
+    hold("forge_list_checks");
+    hold("forge_list_pr_comments");
+    hold("forge_list_pr_commits");
+    fireEvent.click(row());
+
+    expect(screen.getByRole("heading", { name: /Fix the widget/ })).toBeTruthy();
+    expect(document.querySelector(".q-pr-meta .q-badge")?.textContent).toBe("Open");
+    expect(document.querySelector(".q-pr-meta")?.textContent).toContain("alice/fix");
+    expect(document.querySelector(".q-cmt-h b")?.textContent).toBe("alice");
+    // Not known yet is not zero.
+    for (const name of [/^Conversation/, /^Checks/, /^Commits/, /^Files/]) {
+      expect(tab(name).querySelector("[data-slot=tabs-count]")?.textContent).not.toBe("0");
+    }
+    expect(screen.queryByText("No reviews yet.")).toBeNull();
+    for (const name of ["Comment", "Approve", "Squash and merge"]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
+    const hand = screen.getByRole<HTMLButtonElement>("button", { name: "Hand PR to agent" });
+    expect(hand.disabled).toBe(true);
+  });
+
+  it("keeps the checks on screen while a reconnect reads them again", async () => {
+    await openPr();
+    fireEvent.click(tab(/Checks/));
+    await screen.findAllByText("build");
+    hold("forge_list_checks");
+    act(() => {
+      for (const listener of [...mock.state.readyListeners]) listener({ reconnected: true });
+    });
+    await waitFor(() => expect(requestsOfType("forge_list_checks")).toBe(2));
+    expect(screen.getAllByText("build").length).toBeGreaterThan(0);
+    expect(screen.queryByText("Loading checks…")).toBeNull();
+  });
+
+  it("reads nothing again when the same session resumes", async () => {
+    withThreads([thread("Widget fix", { branch: "alice/fix" })]);
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    await waitFor(() => expect(requestsOfType("forge_repo_info")).toBe(1));
+    await act(async () => undefined);
+    const before = mock.client.request.mock.calls.length;
+    await store({ connection: { status: "degraded" } });
+    await store({ connection: { status: "ready" } });
+    expect(mock.client.request.mock.calls).toHaveLength(before);
+  });
+
+  it("comes back to every loaded page, and reads as many again in place", async () => {
+    answering("forge_list_prs", async (request) => {
+      const body = await mock.defaultRequest(request);
+      if (request.type !== "forge_list_prs" || body.type !== "forge_prs") return body;
+      const page = request.page ?? 1;
+      return {
+        ...body,
+        page,
+        has_more: page === 1,
+        prs: body.prs.map((pr) => ({ ...pr, number: page * 7 + 14, title: `PR on page ${page}` })),
+      };
+    });
+    render(<PullRequestsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    fireEvent.click(await screen.findByRole("button", { name: /PR on page 2/ }));
+    mock.client.request.mockClear();
+    back();
+    expect(screen.getByRole("button", { name: /PR on page 1/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /PR on page 2/ })).toBeTruthy();
+    await waitFor(() => expect(sent("forge_list_prs").map(({ page }) => page)).toEqual([1, 2]));
+    // Only the list: neither the accounts nor any workspace's remotes.
+    expect(requestsOfType("forge_list_accounts")).toBe(0);
+    expect(screen.getAllByRole("button", { name: /PR on page 2/ })).toHaveLength(1);
+  });
+
+  it("puts the focus back on the row that was opened", async () => {
+    render(<PullRequestsPage />);
+    const pressed = await screen.findByRole("button", { name: /Fix the widget/ });
+    pressed.focus();
+    fireEvent.click(pressed);
+    // A browser takes the focus from what it hides; jsdom does not.
+    act(() => pressed.blur());
+    act(() => screen.getByRole("button", { name: "Pull requests" }).focus());
+    back();
+    expect(document.activeElement).toBe(pressed);
+  });
+
+  it.each([
+    ["keeps the pull request and its tab when only the layout changes", "pulls", true],
+    ["starts at the list after a visit elsewhere", "usage", false],
+  ])("%s", async (_what, surface, kept) => {
+    await openPr();
+    fireEvent.click(tab(/Commits/));
+    mock.state.ui.route = { kind: "placeholder", surface };
+    cleanup();
+    render(<PullRequestsPage />);
+    if (kept) {
+      expect(tab(/Commits/).getAttribute("aria-selected")).toBe("true");
+    } else {
+      expect(screen.queryByRole("tab")).toBeNull();
+      expect(row()).toBeTruthy();
+    }
+  });
+
+  it("lists the open thread's repository while another workspace still answers", async () => {
+    window.history.replaceState({}, "", "/");
+    const workspaces = Array.from({ length: 9 }, (_, index) =>
+      thread(`Slow ${index}`, { workspace_path: `/code/slow-${index}` }),
+    );
+    withThreads([...workspaces, thread("Open", { workspace_path: "/code/widget" })], (request) =>
+      request.type === "forge_detect_repo" && request.workspace !== "/code/widget"
+        ? new Promise<ResponseBody>(() => undefined)
+        : null,
+    );
+    mock.state.ui.selectedThreadId = "Open";
+    render(<PullRequestsPage />);
+    expect(await screen.findByRole("button", { name: /Fix the widget/ })).toBeTruthy();
+    // The open thread's own answered, and four others are being asked.
+    expect(requestsOfType("forge_detect_repo")).toBe(5);
+  });
+
+  it("starts the read with the press, and never for a pointer that only rests", async () => {
+    render(<PullRequestsPage />);
+    await screen.findByRole("button", { name: /Fix the widget/ });
+    // Reading one makes the computer watch it, so looking at a list must not.
+    fireEvent.pointerEnter(row(), { pointerType: "mouse" });
+    fireEvent.pointerMove(row(), { pointerType: "mouse" });
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 200)));
+    expect(requestsOfType("forge_get_pr")).toBe(0);
+    mock.state.slow = true;
+    fireEvent.pointerDown(row(), { pointerType: "mouse", button: 0 });
+    expect(requestsOfType("forge_get_pr")).toBe(0);
+    mock.state.slow = false;
+    fireEvent.pointerDown(row(), { pointerType: "mouse", button: 0 });
+    expect(requestsOfType("forge_get_pr")).toBe(1);
+    fireEvent.click(row());
+    await screen.findByText(/1 commit ·/);
+    expect(requestsOfType("forge_get_pr")).toBe(1);
+  });
+
+  it("reads no patch again when an unrelated thread changes, and none of a folded file", async () => {
+    const files = ["a.ts", "b.ts"].map((path) => ({
+      path,
+      previous_path: null,
+      status: "modified" as const,
+      additions: 1,
+      deletions: 0,
+      patch: `@@ -1 +1,2 @@\n keep\n+added to ${path}`,
+      binary: false,
+      truncated: false,
+    }));
+    withThreads([thread("Elsewhere", { workspace_path: "/code/gadget" })], (request) =>
+      request.type === "forge_get_pr_diff"
+        ? {
+            type: "forge_diff",
+            diff: { repo, number: 7, files, page: 1, per_page: 30, has_more: false },
+          }
+        : null,
+    );
+    await openPr();
+    expect(parsePatch).not.toHaveBeenCalled();
+    fireEvent.click(tab(/Files/));
+    await screen.findByText("added to a.ts");
+    vi.mocked(parsePatch).mockClear();
+    await store({
+      threads: {
+        Elsewhere: thread("Elsewhere", {
+          workspace_path: "/code/gadget",
+          agent_state: "running_tool",
+          last_activity: "2026-01-05T00:00:00Z",
+        }),
+      },
+    });
+    expect(parsePatch).not.toHaveBeenCalled();
+    // Marking one file folds it, and reads neither.
+    fireEvent.click(screen.getByRole("checkbox", { name: "Viewed: a.ts" }));
+    expect(screen.queryByText("added to a.ts")).toBeNull();
+    expect(parsePatch).not.toHaveBeenCalled();
+  });
+});
+
+describe("acting only on what was read", () => {
+  const yes = { available: true, block: null };
+  const none = { available: false, block: "not_applicable" as const };
+  const offer = (head_sha = "abc123"): ResponseBody => ({
+    type: "forge_pr_actions",
+    actions: {
+      repo,
+      number: 7,
+      head_sha,
+      head_repo: null,
+      merge_methods: ["squash"],
+      merge: yes,
+      approve: yes,
+      request_changes: yes,
+      close: yes,
+      reopen: none,
+      mark_ready: none,
+      resolve_threads: yes,
+      start: yes,
+    },
+  });
+  const diffOf = (text: string): ResponseBody => ({
+    type: "forge_diff",
+    diff: {
+      repo,
+      number: 7,
+      files: [
+        {
+          path: "a.ts",
+          previous_path: null,
+          status: "modified",
+          additions: 1,
+          deletions: 0,
+          patch: `@@ -1 +1,2 @@\n keep\n+${text}`,
+          binary: false,
+          truncated: false,
+        },
+      ],
+      page: 1,
+      per_page: 30,
+      has_more: false,
+    },
+  });
+  const conversation: ForgeReviewThread = {
+    thread_id: "PRRT_1",
+    path: "a.ts",
+    line: 2,
+    side: "right",
+    resolved: false,
+    outdated: false,
+    comments: [],
+  };
+  /** The forge as it is now; a test changes it, or holds one answer back. */
+  let forge: {
+    head: string;
+    base: string;
+    checksHead: string;
+    threads: ForgeReviewThread[];
+    diff: () => Promise<ResponseBody>;
+    fail: ClientRequest["type"] | null;
+    held: Partial<Record<ClientRequest["type"], Promise<void>>>;
+  };
+  const hold = (type: ClientRequest["type"]) => {
+    let go: () => void = () => {};
+    forge.held[type] = new Promise<void>((resolve) => {
+      go = resolve;
+    });
+    return () =>
+      act(async () => {
+        delete forge.held[type];
+        go();
+      });
+  };
+
+  beforeEach(() => {
+    forge = {
+      head: "abc123",
+      base: "main",
+      checksHead: "abc123",
+      threads: [conversation],
+      diff: async () => diffOf("first"),
+      fail: null,
+      held: {},
+    };
+    mock.client.prActions = true;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      await forge.held[request.type];
+      if (forge.fail === request.type) throw new Error(`${request.type} failed`);
+      // Not after the shared answers: those refuse every diff.
+      if (request.type === "forge_get_pr_diff") return forge.diff();
+      const body = await mock.defaultRequest(request);
+      switch (request.type) {
+        case "forge_pr_actions":
+          return offer(forge.head);
+        case "forge_list_checks": {
+          const checks = mock.checksPayload(request.repo);
+          return {
+            type: "forge_checks",
+            checks: {
+              ...checks,
+              head_sha: forge.checksHead,
+              state: "failing",
+              failed: 1,
+              rerun: { supported: true, reason: null },
+            },
+          };
+        }
+        default:
+          if (body.type === "forge_pr") {
+            Object.assign(body.pr.summary, { head_sha: forge.head, base_branch: forge.base });
+          }
+          if (body.type === "forge_comments") body.page.threads = forge.threads;
+          return body;
+      }
+    });
+  });
+
+  const button = (name: string) => screen.getByRole<HTMLButtonElement>("button", { name });
+  const usable = (name: string) => waitFor(() => expect(button(name).disabled).toBe(false));
+  const settle = () => act(async () => undefined);
+  const tab = (name: RegExp) => fireEvent.click(screen.getByRole("tab", { name }));
+  const reconnect = () =>
+    act(async () => {
+      for (const listener of [...mock.state.readyListeners]) listener({ reconnected: true });
+    });
+
+  it("approves a commit only over its own diff, however the header came to name it", async () => {
+    forge.fail = "forge_get_pr";
+    render(<PullRequestsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
+    await screen.findByText("This pull request did not load");
+    await waitFor(() => expect(requestsOfType("forge_get_pr_diff")).toBe(1));
+    await settle();
+
+    // Somebody pushes, and the header is read by itself.
+    forge.fail = null;
+    forge.head = "def456";
+    forge.checksHead = "def456";
+    const go = hold("forge_get_pr_diff");
+    forge.diff = async () => diffOf("second");
+    await reconnect();
+    await screen.findByText(/1 commit ·/);
+    await waitFor(() => expect(requestsOfType("forge_get_pr_diff")).toBe(2));
+    await screen.findByRole("button", { name: "Approve" });
+    await settle();
+    expect(button("Approve").disabled).toBe(true);
+    expect(button("Squash and merge").disabled).toBe(true);
+
+    await go();
+    await usable("Approve");
+    fireEvent.click(button("Approve"));
+    await waitFor(() => expect(sent("forge_act_on_pr")).toMatchObject([{ head_sha: "def456" }]));
+  });
+
+  it("holds a merge until every review was read, says why, and reads them again", async () => {
+    let partial = true;
+    const answer = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      const body = await answer(request);
+      if (body.type === "forge_prs") {
+        for (const pr of body.prs) Object.assign(pr, { review: "approved" });
+        if (partial) for (const pr of body.prs) pr.reviews_incomplete = true;
+      }
+      if (body.type === "forge_pr" && partial) body.pr.summary.reviews_incomplete = true;
+      return body;
+    });
+    render(<PullRequestsPage />);
+    const row = await screen.findByRole("button", { name: /Fix the widget/ });
+    expect(row.querySelector(".q-pr-review")?.textContent).toBe("Review unknown");
+    fireEvent.click(row);
+    await screen.findByText(/1 commit ·/);
+
+    // What needs no approval goes on.
+    await usable("Approve");
+    await usable("Close");
+    expect(button("Squash and merge").disabled).toBe(true);
+    expect(screen.getByText(/cannot tell whether an approval still stands/)).toBeTruthy();
+    expect(screen.getByText(/The verdict is unknown/)).toBeTruthy();
+    expect(screen.queryByText("No reviews yet.")).toBeNull();
+
+    partial = false;
+    fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0] as HTMLElement);
+    await usable("Squash and merge");
+    expect(screen.queryByText(/The verdict is unknown/)).toBeNull();
+    expect(sent("forge_act_on_pr")).toHaveLength(0);
+  });
+
+  it("does not take a remembered diff onto another base, not even when its read fails", async () => {
+    await openPr();
+    tab(/Files/);
+    await screen.findByText("first");
+    cleanup();
+
+    forge.base = "next";
+    const go = hold("forge_get_pr_diff");
+    await openPr();
+    await screen.findByRole("button", { name: "Approve" });
+    await settle();
+    expect(button("Approve").disabled).toBe(true);
+    tab(/Files/);
+    expect(screen.getByText("first")).toBeTruthy();
+
+    forge.fail = "forge_get_pr_diff";
+    await go();
+    expect(await screen.findByText("The diff did not load")).toBeTruthy();
+    expect(screen.queryByText("first")).toBeNull();
+  });
+
+  it("keeps nothing of the old client for a new one, and sends nothing by a shortcut", async () => {
+    await openPr();
+    const box = await screen.findByLabelText<HTMLTextAreaElement>("Comment on #7");
+    fireEvent.change(box, { target: { value: "Half a thought" } });
+    await usable("Comment");
+
+    const go = hold("forge_get_pr");
+    const next = { ...mock.client };
+    await act(async () => {
+      mock.inUse.client = next;
+      for (const listener of [...mock.clientListeners, ...mock.storeListeners]) listener();
+    });
+    const place = prPlace(null, "acct_1", repo, 7);
+    expect(prMemory(next as unknown as ReinClient).detail(place)).toBeNull();
+    // The page and its words stay; nothing goes out until it was read again.
+    expect(screen.getByLabelText("Comment on #7")).toBe(box);
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    await settle();
+    expect(requestsOfType("forge_comment")).toBe(0);
+    expect(box.value).toBe("Half a thought");
+
+    await go();
+    await usable("Comment");
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(requestsOfType("forge_comment")).toBe(1));
+  });
+
+  it("neither replies to remembered threads nor re-runs remembered checks", async () => {
+    await openPr();
+    fireEvent.click(await screen.findByRole("button", { name: "Reply" }));
+    fireEvent.change(screen.getByLabelText("Reply to a.ts"), { target: { value: "Yes" } });
+    await usable("Send reply");
+    await usable("Re-run failed");
+    cleanup();
+
+    const comments = hold("forge_list_pr_comments");
+    const checks = hold("forge_list_checks");
+    await openPr();
+    await settle();
+    expect(button("Send reply").disabled).toBe(true);
+    expect(button("Re-run failed").disabled).toBe(true);
+    await comments();
+    await usable("Send reply");
+    expect(button("Re-run failed").disabled).toBe(true);
+    await checks();
+    await usable("Re-run failed");
+  });
+
+  it("re-runs no checks of another commit", async () => {
+    forge.checksHead = "9999999";
+    await openPr();
+    await screen.findByRole("button", { name: "Re-run failed" });
+    await settle();
+    expect(button("Re-run failed").disabled).toBe(true);
+  });
+
+  it("forgets the repository when access is refused while loading more", async () => {
+    const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    let refuse = false;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      const body = await served(request);
+      if (request.type !== "forge_list_prs" || body.type !== "forge_prs") return body;
+      if (refuse) throw new ReinRequestError(protoError("forbidden", "no access"));
+      return { ...body, has_more: true };
+    });
+    await openPr();
+    fireEvent.click(button("Pull requests"));
+    await usable("Load more");
+    const place = prPlace(null, "acct_1", repo, 7);
+    const memory = prMemory(mock.client as unknown as ReinClient);
+    expect(memory.detail(place)).not.toBeNull();
+
+    refuse = true;
+    fireEvent.click(button("Load more"));
+    expect(await screen.findByText("no access")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Fix the widget/ })).toBeNull();
+    expect(memory.detail(place)).toBeNull();
+    cleanup();
+    hold("forge_list_prs");
+    render(<PullRequestsPage />);
+    await settle();
+    expect(screen.queryByRole("button", { name: /Fix the widget/ })).toBeNull();
+  });
+
+  const replaceClient = async () => {
+    const next = { ...mock.client };
+    await act(async () => {
+      mock.inUse.client = next;
+      for (const listener of [...mock.clientListeners, ...mock.storeListeners]) listener();
+    });
+  };
+  const badge = () => document.querySelector(".q-pr-meta .q-badge")?.textContent;
+
+  it("takes nothing of an old client's late answer but that there is something to read", async () => {
+    await openPr();
+    await usable("Close");
+    const answer = hold("forge_act_on_pr");
+    const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      const body = await served(request);
+      if (request.type !== "forge_act_on_pr") return body;
+      const read = await mock.defaultRequest({ ...request, type: "forge_get_pr" } as ClientRequest);
+      if (read.type !== "forge_pr") throw new Error(read.type);
+      Object.assign(read.pr.summary, { state: "closed" });
+      return { type: "forge_pr_acted", pr: read.pr };
+    });
+    fireEvent.click(button("Close"));
+    await waitFor(() => expect(requestsOfType("forge_act_on_pr")).toBe(1));
+
+    const go = hold("forge_get_pr");
+    await replaceClient();
+    await answer();
+    expect(badge()).not.toBe("Closed");
+    expect(button("Hand PR to agent").disabled).toBe(true);
+    await go();
+    await waitFor(() => expect(badge()).toBe("Open"));
+  });
+
+  it("holds a re-run and an approval once pushed checks name a newer commit", async () => {
+    await openPr();
+    await usable("Re-run failed");
+    await usable("Approve");
+    hold("forge_list_checks");
+    hold("forge_get_pr");
+    act(() => {
+      for (const listener of [...mock.state.listeners]) {
+        listener({
+          event: {
+            type: "forge_checks_updated",
+            repo,
+            number: 7,
+            checks: {
+              ...mock.checksPayload(repo),
+              head_sha: "def456",
+              failed: 1,
+              rerun: { supported: true, reason: null },
+            },
+          },
+        });
+      }
+    });
+    await waitFor(() => expect(button("Approve").disabled).toBe(true));
+    for (const rerun of screen.queryAllByRole<HTMLButtonElement>("button", {
+      name: "Re-run failed",
+    })) {
+      expect(rerun.disabled).toBe(true);
+    }
+  });
+
+  /** Somebody pushes, and the page hears of it from the checks its computer watches. */
+  const push = (head: string) => {
+    Object.assign(forge, { head, checksHead: head });
+    act(() => {
+      for (const listener of [...mock.state.listeners]) {
+        listener({
+          event: {
+            type: "forge_checks_updated",
+            repo,
+            number: 7,
+            checks: {
+              ...mock.checksPayload(repo),
+              head_sha: head,
+              state: "failing",
+              failed: 1,
+              rerun: { supported: true, reason: null },
+            },
+          },
+        });
+      }
+    });
+  };
+  const allUsable = async () => {
+    for (const name of ["Approve", "Squash and merge", "Close", "Re-run failed"]) {
+      await usable(name);
+    }
+  };
+
+  it("gives every action back over the new commits, each time somebody pushes", async () => {
+    await openPr();
+    await allUsable();
+    push("def456");
+    await screen.findByRole("button", { name: "Show them" });
+    // Once more before anybody looked, and again after.
+    push("fed7890");
+    fireEvent.click(await screen.findByRole("button", { name: "Show them" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Show them" })).toBeNull());
+    await allUsable();
+    push("bbb2222");
+    fireEvent.click(await screen.findByRole("button", { name: "Show them" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Show them" })).toBeNull());
+    await allUsable();
+    fireEvent.click(button("Approve"));
+    await waitFor(() => expect(sent("forge_act_on_pr")).toMatchObject([{ head_sha: "bbb2222" }]));
+  });
+
+  it("asks once about checks that stay at another commit, and holds only the re-run", async () => {
+    forge.checksHead = "9999999";
+    await openPr();
+    await waitFor(() => expect(requestsOfType("forge_list_checks")).toBe(2));
+    await usable("Approve");
+    await usable("Squash and merge");
+    await settle();
+    expect(button("Re-run failed").disabled).toBe(true);
+    expect(requestsOfType("forge_get_pr")).toBe(2);
+    expect(requestsOfType("forge_list_checks")).toBe(2);
+    // They catch up by themselves.
+    push("abc123");
+    await usable("Re-run failed");
+  });
+
+  it("asks no more than once for each part of a pull request nobody pushed to", async () => {
+    await openPr();
+    await allUsable();
+    await settle();
+    for (const type of ["forge_get_pr", "forge_get_pr_diff", "forge_list_checks"]) {
+      expect(requestsOfType(type), type).toBe(1);
+    }
+  });
+
+  it("decides over the files it has when the same commit's cannot be read again", async () => {
+    await openPr();
+    await usable("Approve");
+    push("def456");
+    const show = await screen.findByRole("button", { name: "Show them" });
+    // The push is taken back before anybody looked.
+    Object.assign(forge, { head: "abc123", checksHead: "abc123", fail: "forge_get_pr_diff" });
+    fireEvent.click(show);
+    await waitFor(() => expect(requestsOfType("forge_get_pr_diff")).toBe(2));
+    await usable("Approve");
+    tab(/Files/);
+    expect(screen.getByText("first")).toBeTruthy();
+  });
+
+  it("reads everything again after a refusal and a reconnect, and nothing spins on", async () => {
+    await openPr();
+    const comments = hold("forge_list_pr_comments");
+    const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+    let refuse = true;
+    mock.client.request.mockImplementation(async (request: ClientRequest) => {
+      if (refuse && request.type === "forge_get_pr") {
+        throw new ReinRequestError(protoError("forbidden", "no access"));
+      }
+      return served(request);
+    });
+    // The state is asked for again; the conversation is still on its way then.
+    act(() => endPrWrite(prPlace(null, "acct_1", repo, 7), "act", { read: ["pr"] }));
+    await screen.findByText("This pull request did not load");
+    await comments();
+
+    // Turned to another layout meanwhile, the page brings no title back.
+    mock.state.ui.route = { kind: "placeholder", surface: "pulls" };
+    cleanup();
+    render(<PullRequestsPage />);
+    await screen.findByText("This pull request did not load");
+    expect(screen.queryByRole("heading", { name: /Fix the widget/ })).toBeNull();
+
+    refuse = false;
+    await reconnect();
+    expect(await screen.findByRole("heading", { name: /Fix the widget/ })).toBeTruthy();
+    expect(await screen.findByLabelText("Comment on #7")).toBeTruthy();
+    tab(/Commits/);
+    expect(await screen.findByText("No commits")).toBeTruthy();
+  });
+
+  describe("words that lost their place", () => {
+    const kept = () => screen.findByRole("region", { name: "Text you have not sent" });
+    const refuse = { on: false };
+
+    beforeEach(() => {
+      refuse.on = false;
+      const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+      mock.client.request.mockImplementation(async (request: ClientRequest) => {
+        if (request.type === "forge_get_pr" && refuse.on) {
+          throw new ReinRequestError(protoError("forbidden", "no access"));
+        }
+        if (request.type === "forge_get_pr_review_tools") {
+          if (forge.fail === request.type) throw new Error("no tools");
+          return {
+            type: "forge_pr_review_tools",
+            tools: {
+              repo,
+              number: 7,
+              head_sha: forge.head,
+              subjects: [],
+              requested_reviewers: [],
+              can_request_reviewers: false,
+              can_label: false,
+              verdicts: ["comment"],
+              resolvable_threads: [],
+              reopenable_threads: [],
+            },
+          };
+        }
+        const body = await served(request);
+        if (body.type !== "forge_accounts") return body;
+        return {
+          ...body,
+          capabilities: [
+            {
+              ...withActions,
+              capabilities: {
+                ...withActions.capabilities,
+                pull_request_actions: false,
+                pull_request_review: true,
+              },
+            },
+          ],
+        };
+      });
+    });
+
+    /** Types on line 2 of a.ts, without adding it to the review. */
+    const writeOnLine = async () => {
+      await openPr();
+      tab(/Files/);
+      fireEvent.click(await screen.findByRole("button", { name: "Comment on line 2" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Comment on line 2" }), {
+        target: { value: "Half a thought" },
+      });
+    };
+
+    it("lists a comment of a commit that is gone, and puts it on no other line", async () => {
+      await writeOnLine();
+      cleanup();
+      forge.head = "def456";
+      forge.checksHead = "def456";
+      await openPr();
+      tab(/Files/);
+      await screen.findByText("first");
+      const list = await kept();
+      expect(list.textContent).toContain("Half a thought");
+      expect(list.textContent).toContain("a.ts:2");
+      expect(screen.queryByRole("textbox", { name: "Comment on line 2" })).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+      expect(screen.queryByText("Half a thought")).toBeNull();
+    });
+
+    it("takes comments on lines again once the connection is back", async () => {
+      forge.fail = "forge_get_pr_review_tools";
+      await openPr();
+      tab(/Files/);
+      await screen.findByText("first");
+      expect(screen.queryByRole("button", { name: "Comment on line 2" })).toBeNull();
+      forge.fail = null;
+      await reconnect();
+      expect(await screen.findByRole("button", { name: "Comment on line 2" })).toBeTruthy();
+    });
+
+    it("lists a reply whose conversation is gone", async () => {
+      await openPr();
+      fireEvent.click(await screen.findByRole("button", { name: "Reply" }));
+      fireEvent.change(screen.getByLabelText("Reply to a.ts"), { target: { value: "Still so?" } });
+      cleanup();
+      forge.threads = [];
+      await openPr();
+      expect((await kept()).textContent).toContain("Still so?");
+    });
+
+    it("shows the words alone after a refusal, and has them back on their line", async () => {
+      await writeOnLine();
+      cleanup();
+      refuse.on = true;
+      render(<PullRequestsPage />);
+      fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
+      expect((await kept()).textContent).toContain("Half a thought");
+      const page = document.body.textContent ?? "";
+      for (const secret of ["a.ts", "Fix the widget", "alice/fix"]) {
+        expect(page).not.toContain(secret);
+      }
+
+      refuse.on = false;
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      await screen.findByText(/1 commit ·/);
+      tab(/Files/);
+      const box = await screen.findByRole<HTMLTextAreaElement>("textbox", {
+        name: "Comment on line 2",
+      });
+      expect(box.value).toBe("Half a thought");
+      expect(screen.queryByRole("region", { name: "Text you have not sent" })).toBeNull();
+    });
   });
 });

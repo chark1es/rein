@@ -18,7 +18,7 @@ function Checkbox({ className, ...props }: CheckboxProps) {
         "transition-[background-color,box-shadow] duration-micro ease-enter",
         "data-checked:bg-primary data-checked:shadow-none data-checked:hover:shadow-none data-indeterminate:bg-primary data-indeterminate:shadow-none data-indeterminate:hover:shadow-none",
         "outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-ring",
-        "data-disabled:opacity-45",
+        "data-disabled:opacity-(--disabled-opacity)",
         className,
       )}
       {...props}

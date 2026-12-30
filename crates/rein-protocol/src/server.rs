@@ -35,6 +35,22 @@ pub enum ServerFrame {
         /// Whether new moves are allowed.
         enabled: bool,
     },
+    /// Badges for one opted-in folder listing.
+    FolderBadges {
+        /// Requested workspace.
+        workspace: String,
+        /// Requested directory.
+        path: String,
+        /// Opaque id from the request.
+        listing_id: String,
+        /// Dirty entries only.
+        badges: Vec<(String, crate::GitFileStatus)>,
+    },
+    /// A Git action changed a workspace this client read.
+    GitStatusChanged {
+        /// Workspace to refresh.
+        workspace: String,
+    },
     /// Reply to one [`crate::ClientFrame`].
     Response {
         /// The `id` from the request being answered.
@@ -596,6 +612,14 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         local_speech: bool,
+        /// Whether local speech reports saved downloads and supports removing them.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        local_speech_partials: bool,
+        /// Whether removal preserves local dictation and TranscribeAudio honors local_only.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        local_speech_guard: bool,
         /// Whether the daemon answers `ProjectFolders` and reads the object
         /// form of `CreateThread.worktree` (ADR-278). An older daemon omits
         /// it (`false`); a client then offers the project's own folder only.
@@ -743,6 +767,10 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         thread_tail: bool,
+        /// The client can request folder badges and Git invalidations separately.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        workspace_updates: bool,
         /// A thread action, a Stop or an approval answer may be sent again
         /// after a dropped connection (ADR-210): the daemon runs a request
         /// wrapped in `once` at most once per action id and answers later
