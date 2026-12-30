@@ -2420,6 +2420,7 @@ describe("acting only on what was read", () => {
     head: string;
     base: string;
     checksHead: string;
+    threads: ForgeReviewThread[];
     diff: () => Promise<ResponseBody>;
     fail: ClientRequest["type"] | null;
     held: Partial<Record<ClientRequest["type"], Promise<void>>>;
@@ -2441,6 +2442,7 @@ describe("acting only on what was read", () => {
       head: "abc123",
       base: "main",
       checksHead: "abc123",
+      threads: [conversation],
       diff: async () => diffOf("first"),
       fail: null,
       held: {},
@@ -2472,7 +2474,7 @@ describe("acting only on what was read", () => {
           if (body.type === "forge_pr") {
             Object.assign(body.pr.summary, { head_sha: forge.head, base_branch: forge.base });
           }
-          if (body.type === "forge_comments") body.page.threads = [conversation];
+          if (body.type === "forge_comments") body.page.threads = forge.threads;
           return body;
       }
     });
@@ -2618,5 +2620,112 @@ describe("acting only on what was read", () => {
     render(<PullRequestsPage />);
     await settle();
     expect(screen.queryByRole("button", { name: /Fix the widget/ })).toBeNull();
+  });
+
+  describe("words that lost their place", () => {
+    const kept = () => screen.findByRole("region", { name: "Text you have not sent" });
+    const refuse = { on: false };
+
+    beforeEach(() => {
+      refuse.on = false;
+      const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
+      mock.client.request.mockImplementation(async (request: ClientRequest) => {
+        if (request.type === "forge_get_pr" && refuse.on) {
+          throw new ReinRequestError(protoError("forbidden", "no access"));
+        }
+        if (request.type === "forge_get_pr_review_tools") {
+          return {
+            type: "forge_pr_review_tools",
+            tools: {
+              repo,
+              number: 7,
+              head_sha: forge.head,
+              subjects: [],
+              requested_reviewers: [],
+              can_request_reviewers: false,
+              can_label: false,
+              verdicts: ["comment"],
+              resolvable_threads: [],
+              reopenable_threads: [],
+            },
+          };
+        }
+        const body = await served(request);
+        if (body.type !== "forge_accounts") return body;
+        return {
+          ...body,
+          capabilities: [
+            {
+              ...withActions,
+              capabilities: {
+                ...withActions.capabilities,
+                pull_request_actions: false,
+                pull_request_review: true,
+              },
+            },
+          ],
+        };
+      });
+    });
+
+    /** Types on line 2 of a.ts, without adding it to the review. */
+    const writeOnLine = async () => {
+      await openPr();
+      tab(/Files/);
+      fireEvent.click(await screen.findByRole("button", { name: "Comment on line 2" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Comment on line 2" }), {
+        target: { value: "Half a thought" },
+      });
+    };
+
+    it("lists a comment of a commit that is gone, and puts it on no other line", async () => {
+      await writeOnLine();
+      cleanup();
+      forge.head = "def456";
+      forge.checksHead = "def456";
+      await openPr();
+      tab(/Files/);
+      await screen.findByText("first");
+      const list = await kept();
+      expect(list.textContent).toContain("Half a thought");
+      expect(list.textContent).toContain("a.ts:2");
+      expect(screen.queryByRole("textbox", { name: "Comment on line 2" })).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+      expect(screen.queryByText("Half a thought")).toBeNull();
+    });
+
+    it("lists a reply whose conversation is gone", async () => {
+      await openPr();
+      fireEvent.click(await screen.findByRole("button", { name: "Reply" }));
+      fireEvent.change(screen.getByLabelText("Reply to a.ts"), { target: { value: "Still so?" } });
+      cleanup();
+      forge.threads = [];
+      await openPr();
+      expect((await kept()).textContent).toContain("Still so?");
+    });
+
+    it("shows the words alone after a refusal, and has them back on their line", async () => {
+      await writeOnLine();
+      cleanup();
+      refuse.on = true;
+      render(<PullRequestsPage />);
+      fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
+      expect((await kept()).textContent).toContain("Half a thought");
+      const page = document.body.textContent ?? "";
+      for (const secret of ["a.ts", "Fix the widget", "alice/fix"]) {
+        expect(page).not.toContain(secret);
+      }
+
+      refuse.on = false;
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      await screen.findByText(/1 commit ·/);
+      tab(/Files/);
+      const box = await screen.findByRole<HTMLTextAreaElement>("textbox", {
+        name: "Comment on line 2",
+      });
+      expect(box.value).toBe("Half a thought");
+      expect(screen.queryByRole("region", { name: "Text you have not sent" })).toBeNull();
+    });
   });
 });

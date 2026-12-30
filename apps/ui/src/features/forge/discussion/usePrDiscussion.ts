@@ -14,8 +14,11 @@ import { i18n } from "@/lib/i18n";
 import { hasNoActions } from "../actions/plan";
 import type { ReadStamp } from "../reads";
 import { usePrApi } from "../route/usePrRoute";
+import { prScope } from "./keptText";
 
 export type PrDiscussion = {
+  /** Whose and which pull request, for what is typed on it (`keptText.ts`). */
+  scope: readonly string[];
   /** What the account can do; null while unknown, and where it can do nothing. */
   tools: ForgePrReviewTools | null;
   /** What they were read with, where the page says so. */
@@ -56,6 +59,7 @@ export function usePrDiscussion({
   repo,
   number,
   accountId,
+  account = accountId,
   signal,
   stamp = NO_STAMP,
   allow = ALWAYS,
@@ -64,6 +68,8 @@ export function usePrDiscussion({
   repo: ForgeRepoRef;
   number: number;
   accountId: string | null;
+  /** The same account while nothing may be asked yet: what was typed is already there. */
+  account?: string | null;
   /** Changes when the page read the pull request or its comments again. */
   signal: string;
   /** What a read that starts now is made with. */
@@ -152,8 +158,9 @@ export function usePrDiscussion({
     [api, repo, number, accountId],
   );
 
+  const scope = useMemo(() => prScope(account, repo, number), [account, repo, number]);
   return useMemo(
-    () => ({ tools, read, error, reload, subject, write, latest }),
-    [tools, read, error, reload, subject, write, latest],
+    () => ({ scope, tools, read, error, reload, subject, write, latest }),
+    [scope, tools, read, error, reload, subject, write, latest],
   );
 }

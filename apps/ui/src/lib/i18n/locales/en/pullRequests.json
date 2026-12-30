@@ -641,5 +641,21 @@
       "approve": "Pull request approved.",
       "request_changes": "Changes requested."
     }
+  },
+  "kept": {
+    "title": "Text you have not sent",
+    "refused": "This cannot be read now. What you wrote stays on this device until you discard it.",
+    "kind": {
+      "line": "Comment on a line",
+      "reply": "Reply",
+      "comment": "Comment",
+      "edit": "Edit",
+      "summary": "Review summary"
+    },
+    "gone": "The commit, line or conversation it was written for is not here any more.",
+    "later": "Its file is not loaded.",
+    "open": "Open the file",
+    "discard": "Discard",
+    "unread": "What it was written for could not be read."
   }
 }

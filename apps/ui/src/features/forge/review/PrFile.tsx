@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import type { ForgeFileDiff } from "@/gen";
 import { DiffLines } from "../discussion/DiffLines";
 import type { DraftComment, DraftLines } from "../discussion/draftReview";
+import type { KeptLine } from "../discussion/keptText";
 import { parsePatch } from "../store";
 import { diffFileId } from "./useDiffJump";
 import { FileViewed } from "./ViewedControls";
@@ -26,15 +27,18 @@ type PrFileProps = {
   onOpen: ViewedFiles["setOpen"];
   drafted: readonly DraftComment[];
   draft: DraftLines;
-  /** The commit on screen, or null where no review can be submitted. */
+  scope: readonly string[];
+  unfinished: readonly KeptLine[];
+  /** The commit these lines are of. */
   head: string | null;
+  /** The account can submit a review here. */
+  writable: boolean;
 };
 
 function sameProps(a: PrFileProps, b: PrFileProps): boolean {
   return (Object.keys(b) as (keyof PrFileProps)[]).every((key) =>
-    key === "drafted"
-      ? a.drafted.length === b.drafted.length &&
-        a.drafted.every((comment, index) => comment === b.drafted[index])
+    key === "drafted" || key === "unfinished"
+      ? a[key].length === b[key].length && a[key].every((item, index) => item === b[key][index])
       : a[key] === b[key],
   );
 }
@@ -52,7 +56,10 @@ export const PrFile = memo(function PrFile({
   onOpen,
   drafted,
   draft,
+  scope,
+  unfinished,
   head,
+  writable,
 }: PrFileProps) {
   const { t } = useTranslation("pullRequests");
   const { directory, name } = splitPath(file.path);
@@ -84,7 +91,10 @@ export const PrFile = memo(function PrFile({
           rows={rows}
           drafted={drafted}
           draft={draft}
+          scope={scope}
+          unfinished={unfinished}
           head={head}
+          writable={writable}
           held={held}
         />
       ) : (

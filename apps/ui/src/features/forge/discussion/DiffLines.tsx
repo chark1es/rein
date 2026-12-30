@@ -2,33 +2,55 @@ import { Fragment, memo, useCallback, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { ForgeFileDiff } from "@/gen";
+import { useFormDraft } from "@/hooks/use-form-draft";
+import type { FormDraft } from "@/lib/sideDrafts";
 import type { PatchRow } from "../store";
 import { useReturnFocus } from "../useReturnFocus";
 import { type DraftComment, type DraftLines, isAt } from "./draftReview";
+import { aboutLine, isOnRow, type KeptLine, lineDraft, NEW } from "./keptText";
 import { LINE_PAGE, type LineRange, mountedRanges } from "./linePages";
 import "./discussion.css";
 
 const focusOnMount = (element: HTMLElement | null) => element?.focus();
 
 function LineEditor({
+  parts,
+  about,
+  focus,
   label,
   body,
   held = false,
+  onFocus,
   onSave,
   onClose,
 }: {
+  /** Where the typed text is kept until it is saved or cancelled. */
+  parts: readonly string[];
+  /** What finds its line again. */
+  about: FormDraft;
+  /** The person opened it. One that comes back with its text takes no focus. */
+  focus: boolean;
   label: string;
   body: string;
   /** The lines are being replaced, so nothing can be written on one now. */
   held?: boolean;
+  onFocus?: () => void;
   onSave: (body: string) => void;
   onClose: () => void;
 }) {
   const { t } = useTranslation(["pullRequests", "common"]);
-  const [draft, setDraft] = useState(body);
+  const kept = useFormDraft(parts);
+  const draft = kept.typed.text ?? body;
+  const setDraft = (next: string) => {
+    if (next === body) kept.clear();
+    else kept.type({ ...about, text: next });
+  };
   const save = () => {
     if (held || draft.trim() === "") return;
+    // In the review first: the words are never in neither place.
+    const sent = kept.read();
     onSave(draft);
+    kept.clear(sent);
     onClose();
   };
   return (
@@ -36,7 +58,8 @@ function LineEditor({
       <textarea
         className="q-input"
         rows={3}
-        ref={focusOnMount}
+        ref={focus ? focusOnMount : undefined}
+        onFocus={onFocus}
         aria-label={label}
         placeholder={label}
         value={draft}
@@ -61,7 +84,14 @@ function LineEditor({
         >
           {t(body === "" ? "discussion.addToReview" : "common:save")}
         </button>
-        <button type="button" className="q-btn ghost" onClick={onClose}>
+        <button
+          type="button"
+          className="q-btn ghost"
+          onClick={() => {
+            kept.clear();
+            onClose();
+          }}
+        >
           {t("common:cancel")}
         </button>
       </div>
@@ -69,13 +99,28 @@ function LineEditor({
   );
 }
 
-function DraftedComment({ draft, comment }: { draft: DraftLines; comment: DraftComment }) {
+function DraftedComment({
+  scope,
+  draft,
+  comment,
+  kept,
+}: {
+  scope: readonly string[];
+  draft: DraftLines;
+  comment: DraftComment;
+  /** A change to it was typed and not saved. */
+  kept: boolean;
+}) {
   const { t } = useTranslation(["pullRequests", "common"]);
-  const [editing, setEditing] = useState(false);
+  const [pressed, setEditing] = useState(false);
+  const editing = pressed || kept;
   const opener = useReturnFocus(editing);
   if (editing) {
     return (
       <LineEditor
+        parts={lineDraft(scope, comment, comment.id)}
+        about={aboutLine(comment, comment.line)}
+        focus={pressed}
         label={t("discussion.commentText")}
         body={comment.body}
         onSave={(body) => draft.edit(comment.id, body)}
@@ -151,7 +196,10 @@ export function DiffLines({
   rows,
   drafted,
   draft,
+  scope,
+  unfinished,
   head,
+  writable,
   held = false,
 }: {
   file: ForgeFileDiff;
@@ -159,8 +207,14 @@ export function DiffLines({
   /** The comments drafted on this file. */
   drafted: readonly DraftComment[];
   draft: DraftLines;
-  /** The commit on screen, or null where no review can be submitted. */
+  /** The pull request and the account, for what is typed here. */
+  scope: readonly string[];
+  /** Comments typed on this file and not finished; each shows on its own line only. */
+  unfinished: readonly KeptLine[];
+  /** The commit these lines are of. */
   head: string | null;
+  /** The account can submit a review here. */
+  writable: boolean;
   /** The lines of a newer commit are on their way: no comment is added until then. */
   held?: boolean;
 }) {
@@ -171,10 +225,14 @@ export function DiffLines({
   const write = useCallback((key: string) => setWriting(key), []);
 
   const at = (index: number) => rows[index] as PatchRow;
+  const keptOn = (row: PatchRow) =>
+    unfinished.find((line) => line.what === NEW && isOnRow(line, row));
   const pinned = rows.flatMap((row, index) =>
     index >= LINE_PAGE &&
     row.kind !== "hunk" &&
-    (lineKey(row) === writing || drafted.some((comment) => isAt(comment, row)))
+    (lineKey(row) === writing ||
+      drafted.some((comment) => isAt(comment, row)) ||
+      keptOn(row) !== undefined)
       ? [index]
       : [],
   );
@@ -216,19 +274,33 @@ export function DiffLines({
     }
     const key = lineKey(row);
     const here = drafted.filter((comment) => isAt(comment, row));
+    const kept = keptOn(row);
+    const spot = { path: file.path, head: head ?? "", oldLine: row.oldLine, newLine: row.newLine };
+    const open = kept !== undefined || (writing === key && head !== null);
     return (
       <Fragment key={key}>
-        <Line row={row} writable={head !== null} writing={writing === key} onWrite={write} />
-        {here.length > 0 || writing === key ? (
+        <Line row={row} writable={writable && head !== null} writing={open} onWrite={write} />
+        {here.length > 0 || open ? (
           <div className="q-dsc-at-line">
             {here.map((comment) => (
-              <DraftedComment key={comment.id} draft={draft} comment={comment} />
+              <DraftedComment
+                key={comment.id}
+                scope={scope}
+                draft={draft}
+                comment={comment}
+                kept={unfinished.some((line) => line.what === comment.id)}
+              />
             ))}
-            {writing === key ? (
+            {open ? (
               <LineEditor
+                parts={kept?.parts ?? lineDraft(scope, spot)}
+                about={aboutLine(spot, row.text)}
+                focus={writing === key}
+                // From here on it is the open one, also when it is emptied.
+                onFocus={() => write(key)}
                 label={t("discussion.commentOnLine", { line: row.newLine ?? row.oldLine })}
                 body=""
-                held={held || head === null}
+                held={held || !writable || head === null}
                 onSave={(body) => {
                   if (!head) return;
                   draft.add({

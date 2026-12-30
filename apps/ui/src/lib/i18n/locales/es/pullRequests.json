@@ -661,5 +661,21 @@
       "approve": "Pull request aprobado.",
       "request_changes": "Cambios solicitados."
     }
+  },
+  "kept": {
+    "title": "Texto sin enviar",
+    "refused": "Esto no se puede leer ahora. Lo que escribiste se conserva en este dispositivo hasta que lo descartes.",
+    "kind": {
+      "line": "Comentario en una línea",
+      "reply": "Respuesta",
+      "comment": "Comentario",
+      "edit": "Edición",
+      "summary": "Resumen de la revisión"
+    },
+    "gone": "El commit, la línea o la conversación para la que se escribió ya no está aquí.",
+    "later": "Su archivo no está cargado.",
+    "open": "Abrir el archivo",
+    "discard": "Descartar",
+    "unread": "No se pudo leer aquello para lo que se escribió."
   }
 }

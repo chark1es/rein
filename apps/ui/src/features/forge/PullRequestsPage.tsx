@@ -57,7 +57,14 @@ import { PrActions } from "@/features/forge/actions/PrActions";
 import { hasNoActions, PANEL_ACTIONS } from "@/features/forge/actions/plan";
 import { PrArtifacts } from "@/features/forge/artifacts";
 import { draftPlace, useCommentDrafts } from "@/features/forge/commentDrafts";
-import { type DraftComment, useDraftReview } from "@/features/forge/discussion/draftReview";
+import {
+  type DraftComment,
+  isAt,
+  rowsOf,
+  useDraftReview,
+} from "@/features/forge/discussion/draftReview";
+import { type KeptPlace, type KeptText, KeptTexts } from "@/features/forge/discussion/KeptTexts";
+import { isOnRow, type KeptLine, NEW, useKeptLines } from "@/features/forge/discussion/keptText";
 import { ResolveThread } from "@/features/forge/discussion/ResolveThread";
 import { ReviewButton } from "@/features/forge/discussion/ReviewForm";
 import {
@@ -146,6 +153,7 @@ import {
   logCheck,
   mergeableLabel,
   mergeDiffPages,
+  type PatchRow,
   parsePatch,
   removeComment,
   requiredMark,
@@ -1106,6 +1114,7 @@ function PullRequests({ client, memory }: { client: ReinClient; memory: PrMemory
                 <ActButton className="q-btn secondary" busy={listLoading} onClick={reload}>
                   {t("common:retry")}
                 </ActButton>
+                <KeptTexts account={accountId} repo={repo} number={null} />
               </div>
             </div>
           ) : listLoading && list.rows.length === 0 ? (
@@ -1620,6 +1629,7 @@ function writeAct(write: ForgePrWrite): PrAct {
 
 const NO_FILES: ForgeFileDiff[] = [];
 const NO_COMMENTS: DraftComment[] = [];
+const NO_LINES: KeptLine[] = [];
 const NO_LABELS: ForgePullRequest["labels"] = [];
 const NO_REVIEWS: ForgePullRequest["reviewers"] = [];
 
@@ -2410,12 +2420,13 @@ function PrDetail({
     repo,
     number,
     accountId: discussionAccount,
+    account: accountId,
     signal: `${pr?.summary.head_sha ?? ""} ${pr?.summary.state ?? ""} ${commentsNonce} ${talkVersion}`,
     stamp,
     allow: (write) => may(writeAct(write)),
     onWritten: onDiscussionWritten,
   });
-  const draftReview = useDraftReview(prKey(repo, number));
+  const draftReview = useDraftReview(prKey(repo, number), accountId);
   /**
    * Sends one action for the commit this page shows. The daemon refuses it
    * when the head has moved; the next read of the actions then says so.
@@ -2572,6 +2583,74 @@ function PrDetail({
     }
     return byPath;
   }, [draftReview.review.comments]);
+  // ---- What was typed and is not finished ----
+  const filesHead = change.read?.head ?? null;
+  const unfinished = useKeptLines(discussion.scope);
+  const unfinishedByPath = useMemo(() => {
+    const byPath = new Map<string, KeptLine[]>();
+    for (const line of unfinished) {
+      // A new comment belongs to the commit it was typed on, and to no other.
+      if (line.what === NEW && !sameCommit(line.head, filesHead)) continue;
+      byPath.set(line.path, [...(byPath.get(line.path) ?? []), line]);
+    }
+    return byPath;
+  }, [unfinished, filesHead]);
+  /** Where words that were typed belong now; what has no place is listed, not moved. */
+  const placeOfText = (item: KeptText): KeptPlace => {
+    const files = change.read || diffError ? diffFiles : null;
+    const onScreen = (path: string, on: (row: PatchRow) => boolean): KeptPlace => {
+      // Still being read: nothing is said to be gone.
+      if (!files) return "here";
+      if (!change.value) return "unread";
+      const file = files.find((candidate) => candidate.path === path);
+      if (!file) return diffPage?.has_more ? "later" : "gone";
+      return rowsOf(file).some(on) ? "here" : "gone";
+    };
+    // The conversation did not load at all, so nothing typed in it has its box.
+    const noTalk: KeptPlace = !comments && commentsError ? "unread" : "here";
+    switch (item.kind) {
+      case "line": {
+        const { line } = item;
+        if (line.what === NEW) {
+          if (files && filesHead && !sameCommit(line.head, filesHead)) return "gone";
+          return onScreen(line.path, (row) => isOnRow(line, row));
+        }
+        const comment = draftReview.review.comments.find(({ id }) => id === line.what);
+        return comment ? onScreen(comment.path, (row) => isAt(comment, row)) : "gone";
+      }
+      case "drafted":
+        // The review itself lists them, wherever one can be opened.
+        return discussion.tools?.verdicts.length === 0
+          ? onScreen(item.comment.path, (row) => isAt(item.comment, row))
+          : "here";
+      case "reply":
+        if (!talk.read) return noTalk;
+        return comments?.threads.some(({ thread_id: id }) => id === item.thread) ? "here" : "gone";
+      case "edit": {
+        const id = item.subject.split(":").slice(1).join(":");
+        const all = [
+          ...(comments?.comments ?? []),
+          ...(comments?.threads.flatMap((thread) => thread.comments) ?? []),
+        ];
+        if (id === "") return "here";
+        if (!talk.read) return noTalk;
+        return all.some((comment) => comment.comment_id === id) ? "here" : "gone";
+      }
+      case "comment":
+        return noTalk;
+      default:
+        return "here";
+    }
+  };
+  const keptTexts = (
+    <KeptTexts
+      account={accountId}
+      repo={repo}
+      number={number}
+      placeOf={placeOfText}
+      onOpenFile={(path) => openFile(path)}
+    />
+  );
   // ---- What may be done now. One question, asked of what was really read ----
   const frontNow = links?.by ?? null;
   const linked = linkedThreads?.some((link) => link.thread_id === agentThread?.thread_id) ?? false;
@@ -2987,6 +3066,8 @@ function PrDetail({
                   {t("common:retry")}
                 </ActButton>
               </div>
+              {/* The words only, and nothing of where they were typed. */}
+              <KeptTexts account={accountId} repo={repo} number={number} />
             </div>
           </div>
         ) : null}
@@ -3352,6 +3433,7 @@ function PrDetail({
                     )}
                   </>
                 )}
+                {keptTexts}
               </>
             ) : null}
 
@@ -3524,6 +3606,7 @@ function PrDetail({
 
             {tab === "files" ? (
               <div aria-busy={(change.value !== null && diffReading) || undefined}>
+                {keptTexts}
                 {!change.value && diffError ? (
                   <TabError
                     title={t("files.failed")}
@@ -3581,9 +3664,10 @@ function PrDetail({
                         onOpen={viewed.setOpen}
                         drafted={draftsByPath.get(file.path) ?? NO_COMMENTS}
                         draft={draftReview.lines}
-                        head={
-                          discussion.tools?.verdicts.length ? (pr?.summary.head_sha ?? null) : null
-                        }
+                        scope={discussion.scope}
+                        unfinished={unfinishedByPath.get(file.path) ?? NO_LINES}
+                        head={filesHead}
+                        writable={(discussion.tools?.verdicts.length ?? 0) > 0}
                       />
                     ))}
                     {diffLoading ? <TabLoading kind="files" label={t("files.loading")} /> : null}
