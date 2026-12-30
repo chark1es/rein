@@ -22148,20 +22148,26 @@ cannot show a completed question the program is still waiting on.
 - With `hello.terminal_paste`, a multi-frame paste takes one place in the daemon's input queue.
   Bit 0 of the PTY input flag word stays clear. The low nibble is 2 for the first part, 4 for a
   continuation, 6 for the last part and 8 to abort. The higher bits name the paste on this
-  connection. The writer can drain the first parts as they arrive. Other input waits behind
-  them, under the same byte limit. A bracketed paste reserves room for its end marker up front.
-- On abort, detach, refusal of a part or 15 seconds without another part, close the bracket and
-  let the queue advance. Refuse late continuations. The app gives up on a busy send window
-  after ten seconds. Older peers keep the previous unmarked frames.
+  connection. Hold the entire paste against the same 1 MiB input budget. Only the last part
+  turns it into one write. Discard the whole reservation on abort, detach, replacement, refusal
+  of a part or 15 seconds from the first part. Refuse late continuations. The app stops sending
+  after ten seconds. For older daemons it sends at most one unmarked frame.
+- Remove control characters except tabs and line breaks before xterm adds brackets. Repeat the
+  check on the assembled bytes in the daemon, keeping only an outer bracket pair. Older apps
+  mark no frames, so the daemon can recognize bracketed pastes but cannot distinguish plain
+  text from keyboard input. A marker at the end of an unmarked frame is the only end signal.
 - The existing VT scan remembers up to 256 completed queries and at most 64 KiB of query bytes.
   It counts answers from the chunk that began the query and takes cursor positions when asked.
   On a gap the daemon can answer cursor and device requests through the same writer and answer
   record as raw replies. It puts viewer-specific reads after the restored state, before the
   unfinished tail. It translates their snapshot ordinals back to the original ones. With an
-  older viewer that cannot name its replies, the single-owner rule still applies.
+  older viewer that cannot name its replies, the single-owner rule still applies. Once that
+  owner writes a reply, retire the queries it received, including those in a snapshot. A later
+  viewer must not send a second answer after the owner leaves.
 
 ### Consequences
 
-A stalled paste can delay another device's input, including an interrupt. It cannot block resize,
-output or closing the terminal. Query history is bounded independently of ordinary output, so
+A stalled transfer can delay another device's input, including an interrupt, for up to 15 seconds.
+It cannot block resize, output or closing the terminal. As with typing, a complete write can
+still wait for the program to read it. Query history is bounded independently of ordinary output, so
 a long burst of text cannot evict a waiting question. A flood of queries can exhaust that history.

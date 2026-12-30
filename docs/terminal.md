@@ -10,8 +10,8 @@ has focus first. A shell that is still opening gets the same question. A tab who
 goes away immediately. The **X** on the panel just hides it.
 
 Opening another thread, Inbox or Settings, reloading or closing the app, and losing the connection
-all leave the shell running, with
-whatever runs in it. When you come back to the thread, on this device or another, its running
+all leave the shell and its jobs running, even if you leave while the shell is still opening.
+When you come back to the thread, on this device or another, its running
 terminals are there as tabs, on the one you had in front (after a reload, the newest). A device
 only takes part in a terminal's size once it has shown its tab. Any device paired with terminal
 access can open, type in and close the terminals of a thread.
@@ -41,15 +41,21 @@ input until the program catches up. Everything you send meanwhile, Ctrl+C too, w
 stuck paste until the program reads it; closing the terminal always works (ADR-206).
 
 A paste belongs to the terminal where you asked for it. If you leave, hide the panel or interrupt
-the program while rein is reading the clipboard, a notice says the paste was cancelled. With an
-updated app and daemon, typing on another device waits until the whole paste has arrived. If the
-sending device disconnects or stops sending for 15 seconds, the daemon ends the paste and lets the
-other input through (ADR-307).
+the program while rein is reading the clipboard, a notice says the paste was cancelled. rein removes
+control characters from pasted or dropped text and lets you know when it does. Tabs and line breaks
+stay in the text. In a shell without bracketed paste, a line break can run a command.
+
+With an updated app and daemon, the shell receives the whole paste together. Typing on another
+device waits behind it. If the sending device disconnects before it finishes, or the transfer takes
+15 seconds, the daemon discards the unfinished paste and lets other input through. A paste must fit
+in the 1 MiB input queue, including any brackets. With an older daemon it must fit in one message
+(just under 512 KiB). Split longer text into smaller pastes (ADR-307).
 
 When several devices view one terminal, a question the program asks the terminal (its cursor
 position, its colours) gets one answer, even when a device falls behind and gets a new copy of the
 screen (ADR-192, ADR-307). When you finish dragging a divider, rein sends the new grid size to the
-computer.
+computer. The terminal uses the smallest width and height requested by its viewers, even when
+two devices change size together.
 
 ### Keys
 
