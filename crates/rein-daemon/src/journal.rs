@@ -3574,6 +3574,31 @@ impl SqliteJournal {
         sqlx::query("CREATE TABLE IF NOT EXISTS daemon_pr_finals (payload TEXT NOT NULL)")
             .execute(&self.pool)
             .await?;
+        // Preserve the stop keys even if a final receipt becomes unreadable.
+        self.ensure_columns(
+            "daemon_pr_finals",
+            &[("thread_id", "TEXT"), ("pr_key", "TEXT")],
+        )
+        .await?;
+        for row in sqlx::query("SELECT rowid,payload FROM daemon_pr_finals WHERE thread_id IS NULL")
+            .fetch_all(&self.pool)
+            .await?
+        {
+            #[derive(serde::Deserialize)]
+            struct Identity {
+                thread_id: ThreadId,
+                repo: ForgeRepoRef,
+                number: u32,
+            }
+            let Ok(payload) = row.try_get::<&str, _>("payload") else {
+                continue;
+            };
+            if let Ok(id) = serde_json::from_str::<Identity>(payload) {
+                sqlx::query("UPDATE daemon_pr_finals SET thread_id=?, pr_key=? WHERE rowid=? AND payload=? AND thread_id IS NULL")
+                    .bind(id.thread_id.as_str()).bind(final_key(&id.repo,id.number)?)
+                    .bind(row.try_get::<i64,_>("rowid")?).bind(payload).execute(&self.pool).await?;
+            }
+        }
         sqlx::query("CREATE TABLE IF NOT EXISTS daemon_pr_receipts (ticket TEXT PRIMARY KEY, queued INTEGER NOT NULL)")
             .execute(&self.pool).await?;
 
@@ -6790,6 +6815,17 @@ impl Journal for SqliteJournal {
                     .execute(&mut *transaction)
                     .await?;
             }
+            let key = pr
+                .map(|(repo, number)| final_key(repo, number))
+                .transpose()?;
+            sqlx::query(
+                "DELETE FROM daemon_pr_finals WHERE thread_id=? AND (? IS NULL OR pr_key=?)",
+            )
+            .bind(thread.as_str())
+            .bind(&key)
+            .bind(&key)
+            .execute(&mut *transaction)
+            .await?;
         }
         // Unreadable rows are not represented in a snapshot. Leave them
         // byte-for-byte intact, including the grant, on every replacement.
@@ -6832,9 +6868,21 @@ impl Journal for SqliteJournal {
         .bind(serde_json::to_string(&pending)?)
         .execute(&mut *transaction)
         .await?;
-        sqlx::query("DELETE FROM daemon_pr_finals")
-            .execute(&mut *transaction)
-            .await?;
+        keep.clear();
+        for row in sqlx::query("SELECT rowid,thread_id,pr_key,payload FROM daemon_pr_finals")
+            .fetch_all(&mut *transaction)
+            .await?
+        {
+            if final_watch(&row).is_none() {
+                keep.push(row.try_get("rowid")?);
+            }
+        }
+        sqlx::query(
+            "DELETE FROM daemon_pr_finals WHERE rowid NOT IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(&keep)?)
+        .execute(&mut *transaction)
+        .await?;
         for watch in watches {
             if watch.told.as_deref() == Some(crate::pr_links::FINAL_NOTICE) {
                 save_final_on(&mut transaction, watch.clone()).await?;
@@ -6910,17 +6958,15 @@ impl Journal for SqliteJournal {
                 }
             })
             .collect();
-        for payload in sqlx::query_scalar::<_, String>("SELECT payload FROM daemon_pr_finals")
+        for row in sqlx::query("SELECT thread_id,pr_key,payload FROM daemon_pr_finals")
             .fetch_all(&mut *read)
             .await?
         {
-            let watch: StoredPrWatch = serde_json::from_str(&payload)?;
-            if watch.told.as_deref() != Some(crate::pr_links::FINAL_NOTICE) {
-                return Err(JournalError::Migration(
-                    "Invalid final pull request receipt".into(),
-                ));
+            if let Some(watch) = final_watch(&row) {
+                watches.push(watch);
+            } else {
+                tracing::warn!("keeping an unreadable final PR notice offline");
             }
-            watches.push(watch);
         }
         read.commit().await?;
         Ok(watches)
@@ -8122,13 +8168,43 @@ fn pr_link_from_row(row: sqlx::sqlite::SqliteRow) -> Result<PrLinkRecord, Journa
     })
 }
 
+fn final_key(repo: &ForgeRepoRef, number: u32) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&(
+        repo.forge.slug(),
+        &repo.base_url,
+        &repo.owner,
+        &repo.repo,
+        number,
+    ))
+}
+
+fn final_watch(row: &sqlx::sqlite::SqliteRow) -> Option<StoredPrWatch> {
+    let watch: StoredPrWatch = serde_json::from_str(row.try_get("payload").ok()?).ok()?;
+    let thread: Option<&str> = row.try_get("thread_id").ok()?;
+    let key: Option<&str> = row.try_get("pr_key").ok()?;
+    if watch.told.as_deref() != Some(crate::pr_links::FINAL_NOTICE)
+        || !match (thread, key) {
+            (None, None) => true, // A valid row written by an older daemon.
+            (Some(id), Some(pr)) => {
+                id == watch.thread_id.as_str() && pr == final_key(&watch.repo, watch.number).ok()?
+            }
+            _ => false,
+        }
+    {
+        return None;
+    }
+    Some(watch)
+}
+
 async fn save_final_on(
     conn: &mut sqlx::SqliteConnection,
     mut watch: StoredPrWatch,
 ) -> Result<(), JournalError> {
     watch.told = Some(crate::pr_links::FINAL_NOTICE.into());
-    sqlx::query("INSERT INTO daemon_pr_finals(payload) VALUES(?)")
+    sqlx::query("INSERT INTO daemon_pr_finals(payload,thread_id,pr_key) VALUES(?,?,?)")
         .bind(serde_json::to_string(&watch)?)
+        .bind(watch.thread_id.as_str())
+        .bind(final_key(&watch.repo, watch.number)?)
         .execute(&mut *conn)
         .await?;
     Ok(())
@@ -8164,6 +8240,13 @@ pub(crate) fn pr_watch_from_row(
         _ => return Err(JournalError::Migration("incomplete PR watch grant".into())),
     };
     let watched_at: String = row.try_get("watched_at")?;
+    let told: Option<String> = row.try_get("told")?;
+    if told
+        .as_deref()
+        .is_some_and(|cursor| !crate::pr_links::valid_watch_cursor(cursor))
+    {
+        return Err(JournalError::Migration("unreadable PR watch cursor".into()));
+    }
     Ok(StoredPrWatch {
         dispatch: None,
         thread_id: ThreadId::new(row.try_get::<String, _>("thread_id")?),
@@ -8191,7 +8274,7 @@ pub(crate) fn pr_watch_from_row(
                     "unparsable watched_at {watched_at:?} in daemon_pr_watches: {error}"
                 )))
             })?,
-        told: row.try_get("told")?,
+        told,
     })
 }
 
@@ -8313,6 +8396,8 @@ mod tests {
             unrecorded: false,
             recorded_at: Utc::now(),
         };
+        let before_cursor = r#"{"failure_seen":false,"comment_only_wakes":0}"#;
+        let after_cursor = r#"{"failure_seen":true,"comment_only_wakes":1}"#;
         let watch = |number, after| StoredPrWatch {
             thread_id: thread.clone(),
             account_id: "account".into(),
@@ -8325,10 +8410,10 @@ mod tests {
                 repo: "repo".into(),
             },
             watched_at: Utc::now(),
-            told: Some("before".into()),
+            told: Some(before_cursor.into()),
             dispatch: Some((ticket.clone(), after)),
         };
-        let snapshot = [watch(7, None), watch(8, Some("after".into()))];
+        let snapshot = [watch(7, None), watch(8, Some(after_cursor.into()))];
         journal.replace_pr_watches(&snapshot).await.unwrap();
         let mut tx = journal.pool.begin().await.unwrap();
         insert_send_receipt_on(&mut tx, &thread, &receipt)
@@ -8340,7 +8425,7 @@ mod tests {
         assert!(
             before
                 .iter()
-                .all(|row| row.told.as_deref() == Some("before"))
+                .all(|row| row.told.as_deref() == Some(before_cursor))
         );
         journal
             .record_send_receipt(&thread, &receipt)
@@ -8358,7 +8443,7 @@ mod tests {
             );
             assert!(
                 rows.iter()
-                    .any(|row| row.number == 8 && row.told.as_deref() == Some("after"))
+                    .any(|row| row.number == 8 && row.told.as_deref() == Some(after_cursor))
             );
             // A downgraded reader sees only the live watch.
             let active: Vec<i64> = sqlx::query_scalar("SELECT number FROM daemon_pr_watches")
@@ -8373,6 +8458,30 @@ mod tests {
                     .is_err()
             );
         }
+        sqlx::query("UPDATE daemon_pr_finals SET payload='{'")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        let healthy = journal.pr_watches().await.unwrap();
+        assert_eq!(healthy.len(), 1);
+        assert_eq!(healthy[0].number, 8);
+        journal.replace_pr_watches(&healthy).await.unwrap();
+        let saved: String = sqlx::query_scalar("SELECT payload FROM daemon_pr_finals")
+            .fetch_one(&journal.pool)
+            .await
+            .unwrap();
+        assert_eq!(saved, "{");
+        journal
+            .save_pr_watches(&healthy, Some((&thread, Some((&healthy[0].repo, 7)))))
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM daemon_pr_finals")
+                .fetch_one(&journal.pool)
+                .await
+                .unwrap(),
+            0
+        );
         journal.replace_pr_watches(&[]).await.unwrap();
         assert!(journal.pr_watches().await.unwrap().is_empty());
     }

@@ -3403,6 +3403,12 @@ struct Seen {
     comment_only_wakes: u32,
 }
 
+// An absent cursor starts a baseline. An unreadable one must stay
+// offline so a later snapshot cannot discard what this watch still owed.
+pub(crate) fn valid_watch_cursor(told: &str) -> bool {
+    serde_json::from_str::<Seen>(told).is_ok()
+}
+
 impl Seen {
     /// Takes a first read as known: nothing before it is news, except what
     /// waits for someone, unless the agent was `told` (see
@@ -5395,6 +5401,30 @@ pub(crate) mod tests {
             .unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_damaged_cursor_is_kept_offline_until_explicit_removal() {
+        let (first, _, sink) = service().await;
+        let id = thread("bad-cursor");
+        watched(&first, &sink, &id).await;
+        let pool = first.journal.sql_pool().unwrap();
+        sqlx::query("UPDATE daemon_pr_watches SET told='{'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let (later, _, sink) = service_with_journal(first.journal.clone());
+        sink.add(&id);
+        later.restore_watches().await;
+        assert!(!later.is_watched(&id));
+        later.save_watches().await.unwrap();
+        let saved: String = sqlx::query_scalar("SELECT told FROM daemon_pr_watches")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(saved, "{");
+        later.unwatch(&id, &repo(), 7).await.unwrap();
+        later.watch(&id, &repo(), 7).await.unwrap();
     }
 
     #[tokio::test]
