@@ -379,14 +379,8 @@ impl EventStream {
                         line.trim().strip_prefix("data:").unwrap_or(&line),
                     )
                     && let Some(session) = value["data"]["sessionID"].as_str()
-                    && {
-                        let parser = lock(&self.ctx.parser);
-                        parser.steer_boundary(probe, &value)
-                    }
-                    && let Ok(page) = self.ctx.message_page(session).await
-                    && let Some(messages) = page["data"].as_array()
                 {
-                    let recovered = lock(&self.ctx.parser).before_steer(probe, &value, messages);
+                    let recovered = self.ctx.before_steer(session, probe, &value).await;
                     if !self.send_all(recovered).await {
                         return Followed::Stop;
                     }
@@ -950,6 +944,35 @@ impl StreamContext {
             }
         }
         Ok(None)
+    }
+
+    // Routing the live start clears the original prefix. Retry one failed
+    // read here while that prefix still belongs to the same turn.
+    async fn before_steer(
+        &self,
+        session: &str,
+        probe: &TurnProbe,
+        value: &Value,
+    ) -> Vec<HarnessEvent> {
+        for attempt in 0..2 {
+            if attempt != 0 {
+                tokio::time::sleep(self.timing.retry).await;
+            }
+            if !lock(&self.parser).steer_boundary(probe, value) {
+                return Vec::new();
+            }
+            if let Ok(page) = self.message_page(session).await
+                && let Some(messages) = page["data"].as_array()
+            {
+                return lock(&self.parser).before_steer(probe, value, messages);
+            }
+        }
+        if !lock(&self.parser).steer_boundary(probe, value) {
+            return Vec::new();
+        }
+        vec![HarnessEvent::Notice {
+            message: "Rein could not read OpenCode's reply before the steer. Some text or tool results may be missing.".into(),
+        }]
     }
 
     async fn message_page(&self, session: &str) -> Result<Value, String> {
@@ -1558,6 +1581,42 @@ mod tests {
                 .collect();
             assert_eq!(visible, ["one", " tail", "tag", "two"]);
             assert_eq!(ended(&events), [TurnStatus::Failed]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_before_a_live_steer_gets_one_retry_then_warns() {
+        for recovers in [true, false] {
+            let server = fake(Arc::new(move |path, nth| match path {
+                "/api/session/ses_own/message" if recovers && nth == 2 => page(vec![
+                    idle("succeeded", 200),
+                    json!({"type":"assistant","id":"a","content":[{"type":"text","text":"one tail"}]}),
+                    json!({"type":"user","id":"prompt"}),
+                ]),
+                _ => Reply::Json(503, json!({})),
+            }))
+            .await;
+            let mut parser = OpenCodeParser::new();
+            parser.adopt_session(OWN);
+            parser.begin_post(100, Some("prompt".into()));
+            parser.posted();
+            parser.push_value(&ev(
+                "session.text.delta",
+                json!({"sessionID":OWN,"assistantMessageID":"a","delta":"one"}),
+            ));
+            parser.admission.begin("follow".into(), "tag".into());
+            let gap = parser.reconnected().unwrap();
+            let ctx = history_context(parser, &server);
+            let start = own("session.execution.started");
+            let events = ctx.before_steer(OWN, &gap, &start).await;
+            assert_eq!(server.count("/api/session/ses_own/message"), 2);
+            if recovers {
+                assert!(
+                    matches!(events.as_slice(), [HarnessEvent::TextDelta { text }] if text == " tail")
+                );
+            } else {
+                assert!(matches!(events.as_slice(), [HarnessEvent::Notice { .. }]));
+            }
         }
     }
 
