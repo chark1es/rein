@@ -2467,10 +2467,12 @@ async fn handle_socket<S, E>(
     let (lane_tx, lane_rx) = mpsc::channel(ORDERED_LANE_CAPACITY);
     let mut next_input = 0_u64;
     let mut ping_sender = connection.page_queue.paired();
+    let session = connection.reads.generation.clone();
     let mut lane = tokio::spawn(ordered_lane(connection, lane_rx, Arc::clone(&pings.hello)));
     let mut finished = None;
     loop {
         tokio::select! {
+            _ = tx.closed() => break,
             // The lane stops once a reply can no longer be written.
             joined = &mut lane => {
                 finished = Some(joined);
@@ -2507,8 +2509,9 @@ async fn handle_socket<S, E>(
             }
         }
     }
-    // What the lane already holds still runs to completion, as frames read
-    // before a close always did.
+    // The lane may still be in a handler. End queued work before waiting
+    // for it. Dispatched writes keep their grant and finish independently.
+    session.send_replace(true);
     drop(lane_tx);
     let joined = match finished {
         Some(joined) => joined,
@@ -2530,7 +2533,6 @@ async fn handle_socket<S, E>(
     for handle in service_forwards {
         handle.abort();
     }
-    connection.reads.cancel();
     // Before the writer is awaited: a tunnel open still checking or dialling
     // holds a sender of the writer's queue, so only this stops it (ADR-158).
     connection.local_servers.close();
@@ -7404,10 +7406,13 @@ mod tests {
         type Item = Result<Message, std::io::Error>;
 
         fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            self.get_mut()
-                .inbound
-                .poll_recv(cx)
-                .map(|message| message.map(Ok))
+            let inbound = &mut self.get_mut().inbound;
+            let next = inbound.poll_recv(cx);
+            if matches!(next, Poll::Ready(Some(Message::Close(_)))) {
+                // Let the test know the reader has consumed the close.
+                inbound.close();
+            }
+            next.map(|message| message.map(Ok))
         }
     }
 
@@ -7664,6 +7669,37 @@ mod tests {
             Ok(ResponseBody::Subscribed { .. })
         ));
         socket.task.abort();
+    }
+
+    #[tokio::test]
+    async fn socket_loss_closes_admission_before_the_ordered_lane_drains() {
+        let (_data, state, _) = replay_fixture().await;
+        let mut socket = LiveSocket::open(&state).await;
+        let held = state.manager.lock_append().await;
+        socket.send(
+            2,
+            ClientRequest::Subscribe {
+                watch_damaged_threads: None,
+                since_boot_id: None,
+                topics: vec![Topic::All],
+                since_seq: None,
+                accepts_snapshot: false,
+                thread_ids: None,
+            },
+        );
+        let mut settings = state.worktree_settings.get();
+        let before = settings.branch_prefix.clone();
+        settings.branch_prefix = "never-dispatched/".into();
+        socket.send(3, ClientRequest::SetWorktreeSettings { settings });
+        socket.to_daemon.send(Message::Close(None)).unwrap();
+        within("reader saw close", socket.to_daemon.closed()).await;
+        drop(held);
+        // The memory sink remains open so we can inspect the drain.
+        socket.reply(2).await.unwrap();
+        let refusal = socket.reply(3).await.unwrap_err();
+        assert_eq!(refusal.code, ProtoErrorCode::Forbidden);
+        assert_eq!(state.worktree_settings.get().branch_prefix, before);
+        socket.task.await.unwrap();
     }
 
     /// The control case: anything but a ping still waits its turn.
@@ -9028,7 +9064,7 @@ mod tests {
     pub(crate) async fn disconnected_forge_write(
         forge: Arc<ForgeService>,
         body: ClientRequest,
-        on_first_merge: impl FnOnce(watch::Sender<()>),
+        on_first_merge: impl FnOnce(watch::Sender<bool>),
     ) {
         let (_data, mut state, _) = replay_fixture().await;
         state.forge = forge;
@@ -9289,8 +9325,17 @@ mod tests {
                 .after_saves(1, 1, ClientRequest::SetWorktreeSettings { settings })
                 .is_none()
         );
-        connection.reads.cancel();
+        // The reader sees the close while the lane still owns connection.
+        let session = connection.reads.generation.clone();
+        session.send_replace(true);
         drop(held);
+        // A frame already in the lane must not revive admission, even
+        // if an engine replacement is processed during the drain.
+        connection.reads.cancel();
+        let body = ClientRequest::SetWorktreeSettings {
+            settings: state.worktree_settings.get(),
+        };
+        assert!(reads::Gate::new(&connection, &body).is_err());
         drop(connection);
         assert!(rx.recv().await.is_none());
         assert_eq!(state.worktree_settings.get().branch_prefix, before);

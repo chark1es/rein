@@ -1233,7 +1233,8 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
             let seen = generation.subscribe();
             let permission = crate::server::Permission::new(move || {
                 crate::remote::authorize_scope(&devices, &origin, rein_protocol::PairScope::View)?;
-                if !matches!(seen.has_changed(), Ok(false))
+                if *seen.borrow()
+                    || !matches!(seen.has_changed(), Ok(false))
                     || !forge.has_reader(viewer, &account.account_id, &repo, number)
                 {
                     return Err(changed());

@@ -341,7 +341,9 @@ pub(super) struct Work {
     requests: Arc<Semaphore>,
     pub(super) replies: Arc<Semaphore>,
     reviews: Arc<Semaphore>,
-    pub(super) generation: watch::Sender<()>,
+    // A generation change ends existing requests. A true value also
+    // closes admission for frames still waiting on the ordered lane.
+    pub(super) generation: watch::Sender<bool>,
 }
 
 impl Default for Work {
@@ -358,7 +360,7 @@ impl Default for Work {
             requests: Arc::new(Semaphore::new(BYTES)),
             replies: Arc::new(Semaphore::new(BYTES)),
             reviews: Arc::new(Semaphore::new(3)),
-            generation: watch::channel(()).0,
+            generation: watch::channel(false).0,
         }
     }
 }
@@ -460,7 +462,7 @@ impl Work {
     }
 
     pub(super) fn cancel(&mut self) {
-        self.generation.send_replace(());
+        self.generation.send_modify(|_| {});
         self.pages = None;
         self.projects = None;
     }
@@ -487,7 +489,7 @@ pub(super) struct Gate {
     recovery: bool,
     account_or_admin: bool,
     thread: Option<rein_protocol::ThreadId>,
-    generation: watch::Receiver<()>,
+    generation: watch::Receiver<bool>,
     tx: ReplySender,
     account: handlers::forge::Account,
 }
@@ -495,6 +497,13 @@ pub(super) struct Gate {
 impl Gate {
     pub(super) fn new(conn: &Connection, body: &ClientRequest) -> Result<Self, ProtoError> {
         use ClientRequest::*;
+        let generation = conn.reads.generation.subscribe();
+        if *generation.borrow() {
+            return Err(ProtoError::plain(
+                ProtoErrorCode::Forbidden,
+                "this session has ended",
+            ));
+        }
         let thread = match body {
             // Read-only recovery publishes a permanent history handle, never
             // a workspace. The session and device checks still apply.
@@ -538,7 +547,7 @@ impl Gate {
                 ThreadMoveOptions { .. } | MoveThreadToComputer { .. } | CancelThreadMove { .. }
             ),
             thread,
-            generation: conn.reads.generation.subscribe(),
+            generation,
             tx: conn.replies(),
             account: handlers::forge::account(&conn.state, body)?,
         })
@@ -1033,7 +1042,7 @@ impl Connection {
         let write = durable_write(&body);
         let permission = gate.work_permission(&body);
         let file_turn = workspace(&body).map(|path| (work.turn(write), path.to_owned()));
-        let mut cancel = work.generation.subscribe();
+        let mut cancel = gate.generation.clone();
         let reviews = work.reviews.clone();
         let replies = work.replies.clone();
         let tx = self.replies();
