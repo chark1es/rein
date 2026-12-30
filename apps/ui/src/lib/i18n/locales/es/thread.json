@@ -613,7 +613,7 @@
     "reconnecting": "Reconectando. El shell sigue en marcha.",
     "closedAway": "Esta terminal se cerró mientras no estabas.",
     "inputNotSent": "La entrada no llegó a la terminal",
-    "inputPartlySent": "Solo una parte de lo pegado llegó a la terminal",
+    "pasteTooLarge": "El texto es demasiado largo. Selecciona menos texto e inténtalo de nuevo.",
     "inputNotSentHint": "La conexión estaba ocupada o caída. Vuelve a intentarlo cuando la terminal esté activa.",
     "addToChat": "Añadir al chat",
     "quoted": "De la terminal ({{name}}):",

@@ -7,6 +7,7 @@ import { type ILinkProvider, Terminal } from "@xterm/xterm";
 import type { TerminalExit } from "@/gen";
 import {
   AckTracker,
+  BINARY_HEADER_LEN,
   type BinaryFrame,
   BinaryKind,
   decodeBinaryFrame,
@@ -102,7 +103,7 @@ export type TerminalControllerOptions = {
 const RESIZE_DEBOUNCE_MS = 120;
 
 /**
- * Largest PTY input frame. A bigger paste goes out as several frames in
+ * Target PTY input frame size. A bigger paste goes out as several frames in
  * order: the paired transport refuses a frame over 512 KiB, and smaller
  * frames let the send window drain between them.
  */
@@ -111,11 +112,11 @@ export const INPUT_CHUNK_BYTES = 32 * 1024;
 /** How long input waits for a full send window before it is given up. */
 const INPUT_BUSY_LIMIT_MS = 10_000;
 const INPUT_RETRY_MS = 50;
-const PASTE_END_RETRY_MS = 250;
-
-const PASTE_START = "\u001b[200~";
-const PASTE_END = "\u001b[201~";
-const PASTE_END_BYTES = new TextEncoder().encode(PASTE_END);
+const PASTE_ABORT_RETRY_MS = 250;
+/** The daemon holds the entire paste under its input queue's 1 MiB limit.
+ * Older daemons need one atomic frame, including on a paired connection. */
+const PASTE_BYTES = 1024 * 1024;
+const LEGACY_PASTE_BYTES = 512 * 1024 - BINARY_HEADER_LEN;
 
 // With hello.terminal_paste, bits 1–3 of non-reply input name the part
 // and the remaining high bits identify one paste on this connection.
@@ -152,11 +153,11 @@ type InputItem = {
   chunks: Uint8Array[];
   /** The flag word for the frame (a marked query answer, or 0). */
   seq: number;
-  /** A bracketed paste: cut short, the program must be told it ended. */
-  bracketed: boolean;
+  /** The same bytes as the chunks, for an older daemon on reconnect. */
+  bytes: Uint8Array;
   /** Nonzero once the daemon has reserved this paste's place (ADR-307). */
   paste: number;
-  lastSent: number;
+  started: number;
   /** Chunks already sent. */
   sent: number;
 };
@@ -288,8 +289,8 @@ export class TerminalController {
   private input: InputItem[] = [];
   private inputTimer: ReturnType<typeof setTimeout> | null = null;
   private inputBusySince: number | null = null;
-  /** A bracketed paste was cut short: its end marker goes before any input. */
-  private pasteEndOwed: number | null = null;
+  /** Release a refused paste before sending another key. */
+  private pasteAbort: number | null = null;
   /** Tells a stale re-attach answer from the current one. */
   private attachGeneration = 0;
   /** The attached status to return to when the same connection recovers. */
@@ -449,8 +450,7 @@ export class TerminalController {
         : reply.position > 0
           ? ptyInputReplySeq(reply.position, reply.ordinal)
           : PTY_INPUT_REPLY;
-    const bracketed = data.startsWith(PASTE_START) && data.endsWith(PASTE_END);
-    this.enqueueInput(new TextEncoder().encode(data), seq, bracketed);
+    this.enqueueInput(new TextEncoder().encode(data), seq);
   }
 
   /**
@@ -466,7 +466,7 @@ export class TerminalController {
     if (clean !== text) pushToast({ title: i18n.t("thread:terminal.pasteCleaned") });
     if (!clean) return;
     // xterm silently ignores paste when stdin is disabled.
-    if (this.term?.options.disableStdin) this.notSent(false);
+    if (this.term?.options.disableStdin) this.notSent();
     else if (this.term) {
       // One pasted character is not a key for the armed Ctrl.
       const armed = this.ctrlArmed;
@@ -504,11 +504,11 @@ export class TerminalController {
   /** Sends raw bytes, such as a legacy mouse report, exactly as given. */
   private sendBytes(bytes: Uint8Array): void {
     if (!this.client || this.streamId === 0) return;
-    this.enqueueInput(bytes, 0, false);
+    this.enqueueInput(bytes, 0);
   }
 
   /** Queues input behind anything still going out, and sends what it can. */
-  private enqueueInput(bytes: Uint8Array, seq: number, bracketed: boolean): void {
+  private enqueueInput(bytes: Uint8Array, seq: number): void {
     if (bytes.length === 0) return;
     if (
       this.status.phase === "reconnecting" ||
@@ -517,30 +517,20 @@ export class TerminalController {
       this.status.phase === "error"
     ) {
       // Nobody is attached to write it: say so rather than lose it quietly.
-      this.notSent(false);
+      this.notSent();
       return;
     }
-    // A new key can wake a waiting end marker immediately.
-    if (this.pasteEndOwed !== null && !this.input.length && this.inputTimer) {
+    if (!seq && bytes.length > (this.client?.terminalPaste ? PASTE_BYTES : LEGACY_PASTE_BYTES)) {
+      this.tooLarge();
+      return;
+    }
+    // A new key can wake a waiting abort immediately.
+    if (this.pasteAbort !== null && !this.input.length && this.inputTimer) {
       clearTimeout(this.inputTimer);
       this.inputTimer = null;
     }
     const chunks = splitUtf8(bytes, INPUT_CHUNK_BYTES);
-    // A cut just inside the closing marker must not leave half of it in
-    // front of the cleanup marker if the final frame never arrives.
-    const last = chunks.at(-1);
-    if (bracketed && last && last.length < PASTE_END_BYTES.length) {
-      const previous = chunks.at(-2);
-      if (previous) {
-        chunks.splice(
-          -2,
-          2,
-          previous.subarray(0, previous.length + last.length - PASTE_END_BYTES.length),
-          PASTE_END_BYTES,
-        );
-      }
-    }
-    this.input.push({ chunks, seq, bracketed, sent: 0, paste: 0, lastSent: 0 });
+    this.input.push({ bytes, chunks, seq, sent: 0, paste: 0, started: 0 });
     this.pumpInput();
   }
 
@@ -548,40 +538,52 @@ export class TerminalController {
   private pumpInput(): void {
     if (this.inputTimer || this.disposed || this.status.phase !== "attached") return;
     const stuck = this.sendQueued();
-    if (stuck && this.pasteEndOwed !== null && !this.input.length) {
-      this.retryInputAfter(PASTE_END_RETRY_MS);
+    if (stuck && this.pasteAbort !== null && !this.input.length) {
+      this.retryInputAfter(PASTE_ABORT_RETRY_MS);
     } else if (stuck === "busy") this.waitForWindow();
     else if (stuck === "failed") this.dropInput();
   }
 
   /** Sends what it can; says why it stopped short, or null when all is out. */
   private sendQueued(): "busy" | "failed" | null {
-    if (this.pasteEndOwed !== null) {
-      const result = this.sendFrame(
-        this.pasteEndOwed ? new Uint8Array() : PASTE_END_BYTES,
-        this.pasteEndOwed,
-      );
+    if (this.pasteAbort !== null) {
+      const result = this.sendFrame(new Uint8Array(), this.pasteAbort);
       if (result !== "sent") return result;
-      this.pasteEndOwed = null;
+      this.pasteAbort = null;
       this.inputBusySince = null;
     }
     for (let item = this.input[0]; item; item = this.input[0]) {
+      // An older peer cannot discard the prefix on disconnect. Only
+      // hand it a whole paste, or refuse it before sending any bytes.
+      if (!item.sent && !item.seq && !this.client?.terminalPaste) {
+        if (item.bytes.length > LEGACY_PASTE_BYTES) {
+          this.input = [];
+          this.inputBusySince = null;
+          this.tooLarge();
+          return null;
+        }
+        const result = this.sendFrame(item.bytes, 0);
+        if (result !== "sent") return result;
+        this.inputBusySince = null;
+        this.input.shift();
+        continue;
+      }
       const chunk = item.chunks[item.sent];
       if (chunk) {
         if (!item.sent && !item.seq && item.chunks.length > 1) {
-          item.paste = this.client?.terminalPaste ? ++nextPasteId * 16 : 0;
+          item.paste = ++nextPasteId * 16;
         }
         let seq = item.seq;
         if (item.paste) {
           // A long pause may have expired the daemon's slot. Never send
           // Enter behind a tail the daemon will refuse.
-          if (item.sent && Date.now() - item.lastSent > INPUT_BUSY_LIMIT_MS) return "failed";
+          if (item.sent && Date.now() - item.started >= INPUT_BUSY_LIMIT_MS) return "failed";
           const last = item.sent + 1 === item.chunks.length;
           seq = item.paste + (item.sent === 0 ? PASTE_BEGIN : last ? PASTE_LAST : PASTE_MORE);
         }
         const result = this.sendFrame(chunk, seq);
         if (result !== "sent") return result;
-        if (item.paste) item.lastSent = Date.now();
+        if (item.paste && !item.sent) item.started = Date.now();
         this.inputBusySince = null;
         item.sent += 1;
       }
@@ -626,33 +628,28 @@ export class TerminalController {
     this.inputBusySince = null;
   }
 
-  /**
-   * Gives up on queued input after the connection refused it. A bracketed
-   * paste that was cut short owes the program its end marker, or the
-   * program stays in paste mode and takes everything after as pasted text;
-   * the marker goes first once input can be sent again.
-   */
+  /** Never send the rest of a refused paste or a queued Enter behind it. */
   private dropInput(): void {
     this.cancelInputRetry();
-    const dropped = this.input.splice(0);
-    const first = dropped[0];
-    if (first?.sent) {
-      if (first.paste) this.pasteEndOwed = first.paste + PASTE_ABORT;
-      else if (first.bracketed) this.pasteEndOwed = 0;
-    }
-    this.notSent(dropped.some((item) => item.sent > 0));
-    // Give up on the payload, never on closing paste mode. A paused viewer
-    // restarts its pump on recovery, even if no other key is pressed.
-    if (this.pasteEndOwed !== null && this.status.phase === "attached") {
-      this.retryInputAfter(PASTE_END_RETRY_MS);
+    const first = this.input[0];
+    this.input = [];
+    if (first?.sent && first.paste) this.pasteAbort = first.paste + PASTE_ABORT;
+    this.notSent();
+    if (this.pasteAbort !== null && this.status.phase === "attached") {
+      this.retryInputAfter(PASTE_ABORT_RETRY_MS);
     }
   }
 
-  private notSent(partly: boolean): void {
+  private tooLarge(): void {
     pushToast({
-      title: partly
-        ? i18n.t("thread:terminal.inputPartlySent")
-        : i18n.t("thread:terminal.inputNotSent"),
+      title: i18n.t("thread:terminal.pasteTooLarge"),
+      variant: "error",
+    });
+  }
+
+  private notSent(): void {
+    pushToast({
+      title: i18n.t("thread:terminal.inputNotSent"),
       description: i18n.t("thread:terminal.inputNotSentHint"),
       variant: "error",
     });
@@ -944,7 +941,7 @@ export class TerminalController {
     this.setStdin(false);
     this.cancelInputRetry();
     this.input = [];
-    this.pasteEndOwed = null;
+    this.pasteAbort = null;
     this.exit = exit;
     this.writeExitLine(exit);
     this.emit({
@@ -1096,7 +1093,7 @@ export class TerminalController {
         if (this.input[0]?.sent) this.dropInput();
         // The old viewer's detach closes its own slot. A new connection
         // has no such paste and might not even support paste flags.
-        if (this.pasteEndOwed) this.pasteEndOwed = null;
+        this.pasteAbort = null;
       }),
       client.onStatus(({ status }) => {
         if (this.disposed) return;
@@ -1236,7 +1233,7 @@ export class TerminalController {
     this.liveStatus = null;
     this.failed = true;
     this.input = [];
-    this.pasteEndOwed = null;
+    this.pasteAbort = null;
     this.setStdin(false);
     this.emit({
       phase: "closed",

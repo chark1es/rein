@@ -234,6 +234,7 @@ function fakeClient(
   snapshot = "",
 ) {
   return {
+    terminalPaste: true,
     getSnapshot: () => ({ status: "online" }),
     request: async (body: { type: string; reply_positions_v2?: boolean }) => {
       requests.push(body);
@@ -670,8 +671,7 @@ describe("terminal controller query replies", () => {
         };
         term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
         await vi.advanceTimersByTimeAsync(151);
-        const release = () =>
-          window.dispatchEvent(Object.assign(new Event("keyup"), { key: "v" }));
+        const release = () => window.dispatchEvent(Object.assign(new Event("keyup"), { key: "v" }));
         if (first === "native") native();
         if (first === "release") release();
         if (first === "denied") read.reject(new Error("denied"));
@@ -1978,9 +1978,8 @@ describe("terminal controller query replies", () => {
       term.input(paste);
       term.input("x");
       expect(sent.map(payload).join("")).toBe(`${paste}x`);
-      expect(sent.map((frame) => frame.seq % 16)).toEqual(on ? [2, 4, 6, 0] : [0, 0, 0, 0]);
-      expect(new Set(sent.slice(0, 3).map((frame) => Math.floor(frame.seq / 16))).size).toBe(1);
-      expect(sent.slice(0, 3).map(payload).at(-1)).toBe("\x1b[201~");
+      expect(sent.map((frame) => frame.seq % 16)).toEqual(on ? [2, 4, 6, 0] : [0, 0]);
+      expect(new Set(sent.slice(0, -1).map((frame) => Math.floor(frame.seq / 16))).size).toBe(1);
       controller.dispose();
     });
 
@@ -2001,10 +2000,22 @@ describe("terminal controller query replies", () => {
       controller.dispose();
     });
 
-    it("splits a 2 MB paste into ordered frames that each fit", async () => {
+    it.each([true, false])("refuses oversized pastes before sending (%s)", async (on) => {
+      toasts.pushed.length = 0;
+      const sent: BinaryFrame[] = [];
+      const { client } = linkedClient(sent);
+      client.terminalPaste = on;
+      const { controller } = await startController(sent, 0, { client });
+      controller.paste("x".repeat(on ? 1024 * 1024 + 1 : 512 * 1024));
+      expect(sent).toEqual([]);
+      expect(toasts.pushed.at(-1)?.title).toBe(i18n.t("thread:terminal.pasteTooLarge"));
+      controller.dispose();
+    });
+
+    it("splits an accepted paste into ordered frames that each fit", async () => {
       const sent: BinaryFrame[] = [];
       const { controller, term } = await startController(sent);
-      const paste = `\x1b[200~${"echo hello world; ".repeat(120_000)}\x1b[201~`;
+      const paste = `\x1b[200~${"echo hello world; ".repeat(40_000)}\x1b[201~`;
       term.input(paste);
       expect(sent.length).toBeGreaterThanOrEqual(4);
       for (const frame of sent) {
@@ -2067,15 +2078,15 @@ describe("terminal controller query replies", () => {
       return { controller, term, link, sent };
     }
 
-    it("sends only the owed end marker after a session ends mid-paste", async () => {
+    it("never sends the tail, a marker or Enter on a new session", async () => {
       const { controller, link, sent } = await startBlockedPaste();
       link.drop();
       link.refuse = null;
       link.hello();
       await flush();
-      expect(sent.slice(1).map(payload)).toEqual(["\x1b[201~"]);
+      expect(sent.slice(1)).toEqual([]);
       expect(toasts.pushed.map((toast) => toast.title)).toEqual([
-        i18n.t("thread:terminal.inputPartlySent"),
+        i18n.t("thread:terminal.inputNotSent"),
       ]);
       controller.dispose();
     });
@@ -2090,16 +2101,34 @@ describe("terminal controller query replies", () => {
       controller.dispose();
     });
 
-    it("excludes a long secure pause from the busy window timeout", async () => {
+    it("aborts an expired paste on resume without sending the tail or Enter", async () => {
       const { controller, link, sent } = await startBlockedPaste();
       link.status("degraded");
       await vi.advanceTimersByTimeAsync(11_000);
       link.status("online");
-      // The first attempt after resuming still finds the window full.
+      // Give the scheduled abort a clear send window.
       link.refuse = null;
-      await vi.advanceTimersByTimeAsync(100);
-      expect(sent.slice(1).map(payload)).toEqual(["tail\x1b[201~", "\r"]);
-      expect(toasts.pushed).toEqual([]);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(sent.slice(1).map((frame) => frame.seq % 16)).toEqual([8]);
+      expect(sent.slice(1).map(payload)).toEqual([""]);
+      expect(toasts.pushed).toHaveLength(1);
+      controller.dispose();
+    });
+
+    it("does not renew a paste deadline after the second part", async () => {
+      vi.useFakeTimers();
+      const sent: BinaryFrame[] = [];
+      const { controller, term, link } = await startLinked(sent);
+      const start = Date.now();
+      link.refuse = () => {
+        if (Date.now() - start < sent.length * 6000) return new Error("window is full");
+        return null;
+      };
+      term.input("a".repeat(3 * INPUT_CHUNK_BYTES));
+      term.input("\r");
+      await vi.advanceTimersByTimeAsync(12_500);
+      expect(sent.map((frame) => frame.seq % 16)).toEqual([2, 4, 8]);
+      expect(payload(sent.at(-1) as BinaryFrame)).toBe("");
       controller.dispose();
     });
 
@@ -2136,7 +2165,7 @@ describe("terminal controller query replies", () => {
       controller.dispose();
     });
 
-    it("retries only the end marker when the window drains without another key", async () => {
+    it("retries only the abort when the window drains without another key", async () => {
       vi.useFakeTimers();
       toasts.pushed.length = 0;
       const sent: BinaryFrame[] = [];
@@ -2148,12 +2177,13 @@ describe("terminal controller query replies", () => {
       expect(toasts.pushed).toHaveLength(1);
       link.refuse = null;
       await vi.advanceTimersByTimeAsync(1000);
-      expect(sent.slice(1).map(payload)).toEqual(["\x1b[201~"]);
+      expect(sent.slice(1).map(payload)).toEqual([""]);
+      expect(sent.slice(1).map((frame) => frame.seq % 16)).toEqual([8]);
       expect(toasts.pushed).toHaveLength(1);
       controller.dispose();
     });
 
-    it("closes a bracketed paste that was cut short and says so", async () => {
+    it("aborts a paste that was cut short and says so", async () => {
       toasts.pushed.length = 0;
       const sent: BinaryFrame[] = [];
       const { controller, term, link } = await startLinked(sent);
@@ -2162,10 +2192,11 @@ describe("terminal controller query replies", () => {
       term.input(`\x1b[200~${"y".repeat(INPUT_CHUNK_BYTES * 3)}\x1b[201~`);
       expect(sent).toHaveLength(1);
       expect(toasts.pushed).toHaveLength(1);
-      // Back: the program is told the paste ended before anything else.
+      // Back: discard the reservation before sending another key.
       link.refuse = null;
       term.input("z");
-      expect(sent.slice(1).map(payload)).toEqual(["\x1b[201~", "z"]);
+      expect(sent.slice(1).map(payload)).toEqual(["", "z"]);
+      expect(sent.slice(1).map((frame) => frame.seq % 16)).toEqual([8, 0]);
       controller.dispose();
     });
   });

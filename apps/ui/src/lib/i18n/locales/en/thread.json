@@ -590,7 +590,7 @@
     "reconnecting": "Reconnecting. The shell keeps running.",
     "closedAway": "This terminal closed while you were away.",
     "inputNotSent": "Terminal input wasn’t sent",
-    "inputPartlySent": "Only part of the paste reached the terminal",
+    "pasteTooLarge": "Paste too large. Select less text and try again.",
     "inputNotSentHint": "The connection was busy or down. Try again once the terminal is live.",
     "addToChat": "Add to chat",
     "quoted": "From the terminal ({{name}}):",
