@@ -175,7 +175,7 @@ import {
   stateLabel,
   summaryChecksLabel,
 } from "@/features/forge/store";
-import { isConflict, NO_MESSAGE } from "@/features/git-actions/chain";
+import { isConflict, NO_MESSAGE, unconfirmedPush } from "@/features/git-actions/chain";
 import { lacksDestination, placeKey, sameRepo } from "@/features/git-actions/logic";
 import { NoDestination } from "@/features/git-actions/NoDestination";
 import { placeText } from "@/features/git-actions/place";
@@ -1519,14 +1519,17 @@ function OpenPrButton({
       if (here) close();
       onOpened(pr, here, go.by);
     } catch (cause) {
+      const uncertain = unconfirmedPush(cause);
+      const reason = cause instanceof Error ? cause.message : String(cause);
       pushToast({
-        title: t("open.failed"),
-        description: cause instanceof Error ? cause.message : String(cause),
+        title: t(uncertain ? "dialogs:git.unconfirmed" : "open.failed"),
+        description: uncertain ? `${reason} ${t("dialogs:git.pushUnconfirmed")}` : reason,
         variant: "error",
       });
-      // Refused because something moved: say what. Nothing is sent again by itself.
-      // Another thread's reading is left alone: this says nothing about it.
-      if (isConflict(cause) && same()) check();
+      // Something moved, or nobody knows: say what is different. Nothing is sent
+      // again by itself. Another thread's reading is left alone: this says nothing
+      // about it.
+      if ((uncertain || isConflict(cause)) && same()) check();
     } finally {
       setBusy(false);
     }

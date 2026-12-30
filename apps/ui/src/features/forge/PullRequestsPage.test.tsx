@@ -1417,6 +1417,30 @@ describe("a pull request being written", () => {
     await readable();
   });
 
+  it("says what is different after an answer that got lost, and sends nothing for it", async () => {
+    let head = HEAD;
+    await write([a("feat/a")], (request) => {
+      if (request.type === "git_status") {
+        return {
+          type: "git_status",
+          status: { ...statusOf(request.thread_id), head_commit: head },
+        };
+      }
+      if (request.type !== "forge_open_pr") return null;
+      head = "b".repeat(40);
+      throw new Error("the request timed out");
+    });
+    fireEvent.click(submit());
+    await screen.findByText(/another latest commit now/);
+    expect(vi.mocked(pushToast).mock.calls.at(-1)?.[0]).toMatchObject({
+      title: "Could not confirm the result",
+      description: expect.stringContaining("may have landed"),
+    });
+    fireEvent.click(submit());
+    expect(requestsOfType("forge_open_pr")).toBe(1);
+    expect(title().value).toBe("My title");
+  });
+
   it("explains a lock on the checkout, and never calls it another repository", async () => {
     let locked = true;
     withThreads([a("feat/a")], (request) => {

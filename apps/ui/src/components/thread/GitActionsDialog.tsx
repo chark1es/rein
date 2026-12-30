@@ -461,8 +461,9 @@ export function GitActionsDialog({
       : describeError(cause);
     if (shown.current) {
       setError(reason);
-      // Refused: find out what is different, and say so beside git's reason.
-      if (uncertain || isConflict(cause)) void refresh(false);
+      // Refused, or nobody knows: find out what is different, and say so beside
+      // the reason. Never taken for what was on screen.
+      if (unconfirmedPush(cause) || isConflict(cause)) void refresh(false);
     } else {
       pushToast({
         title: uncertain ? t("git.unconfirmed") : t(`gitButton.failed.${step}`),
@@ -900,7 +901,9 @@ export function GitActionsDialog({
         }}
         open={prOpen}
         onOpenChange={setPrOpen}
-        onPushed={() => void refresh(true)}
+        // Also after an answer that got lost: what is there now may be another
+        // checkout, and the text in that dialog was written for this one.
+        onPushed={() => void refresh(false)}
       />
     </>
   );
