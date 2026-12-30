@@ -645,7 +645,17 @@ describe("terminal controller query replies", () => {
     }
   });
 
-  it.each(["native", "fallback", "denied", "release", "releaseAfterRead", "changed", "menu"])(
+  it.each([
+    "native",
+    "fallback",
+    "denied",
+    "release",
+    "releaseAfterRead",
+    "changed",
+    "menu",
+    "command",
+    "unmarked",
+  ])(
     "pastes one bracketed command when the clipboard race ends with %s first",
     async (first) => {
       vi.useFakeTimers();
@@ -678,11 +688,16 @@ describe("terminal controller query replies", () => {
         else read.resolve(text);
         await vi.advanceTimersByTimeAsync(0);
         if (first === "releaseAfterRead") release();
-        if (first !== "native" && first !== "menu") {
+        if (!["native", "menu", "command", "unmarked"].includes(first)) {
           native(first === "changed" ? "another command" : text);
         }
         expect(sent.map(payload)).toEqual([bracketed]);
-        window.dispatchEvent(new Event("contextmenu"));
+        if (first === "command") {
+          input.dispatchEvent(
+            Object.assign(new Event("beforeinput"), { inputType: "insertFromPaste" }),
+          );
+        } else if (first === "unmarked") await vi.advanceTimersByTimeAsync(1600);
+        else window.dispatchEvent(new Event("contextmenu"));
         native();
         expect(sent.map(payload)).toEqual([bracketed, bracketed]);
         controller.dispose();
