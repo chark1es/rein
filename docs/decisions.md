@@ -22758,7 +22758,10 @@ and transcript again. On success a separate read-only handle serves lists and hi
 The next normal startup restores the live handle and its workers together. This prevents
 a retry from waking a scheduled run or sending a queued message.
 
-An unreadable supervisor record still names its parent and child in separate columns.
+The supervisor stores its parent, child and run ID separately. If an identity
+column is unreadable, quarantine just that row. Use a readable record to fill
+missing IDs only for holds. If both copies of the parent ID are unreadable,
+the hold applies to every possible parent until repair.
 A decoded record must agree with those columns and its run ID. On disagreement,
 protect the independently named threads from compaction and hold the child.
 The child cannot resume, and a peer asking about the run learns that its status is unknown.
@@ -22774,8 +22777,10 @@ The next attempt skips completed paths and rechecks the others before writing.
 Live rollback after an apply or commit failure visits only paths actually
 replaced or removed. Remove skipped paths from the durable journal before
 continuing, so a restart leaves those files alone too. Verify the staged mode
-where the drive supports it. If the worktree probe finds synthetic modes,
-record that the mode is unknown and compare regular files by contents.
+where the drive supports it. Probe the nearest existing destination folder
+once per device, since a linked worktree can be on a different drive from
+its repository. If the probe finds synthetic modes, record that the mode
+is unknown and compare regular files by contents.
 Publish backup blobs atomically and check their bytes before reuse. Write the
 staging names into the journal before use and verify abandoned files against
 the recorded contents before removing them. Durably assign a new name before

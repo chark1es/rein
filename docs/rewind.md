@@ -342,8 +342,9 @@ After a crash, rein checks the temporary files named in the journal before
 removing them. It skips files it already put back and refuses to overwrite an
 edit it cannot account for. If a previous write left an incomplete temporary
 file in the checkout, rein logs its path and uses a fresh name. Inspect the
-leftover file before removing it. On drives that support Unix permissions,
-rein verifies them before replacing the original. On drives that report fixed
+leftover file before removing it. Rein checks the drive where each file will
+be written, including when a linked worktree is on another drive. On drives
+that support Unix permissions, rein verifies them before replacing the original. On drives that report fixed
 permissions, rein records the mode as unknown and checks file contents during
 rollback. If your editor already made the intended change, rein removes the
 skipped path from the journal before continuing. Recovery leaves it alone.

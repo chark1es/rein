@@ -23,8 +23,9 @@ impl Book {
 pub(super) struct Records {
     all: HashMap<String, Record>,
     pub(super) quarantined: HashMap<String, Option<rein_protocol::HostId>>,
-    pub(super) unknown_requests: BTreeSet<ThreadId>,
-    pub(super) reserved_requests: BTreeSet<(ThreadId, String)>,
+    // None if neither the parent column nor the payload could be read.
+    pub(super) unknown_requests: BTreeSet<Option<ThreadId>>,
+    pub(super) reserved_requests: BTreeSet<(Option<ThreadId>, String)>,
     changed: BTreeSet<String>,
     parents: HashMap<ThreadId, BTreeSet<String>>,
     holders: HashMap<ThreadId, BTreeSet<String>>,

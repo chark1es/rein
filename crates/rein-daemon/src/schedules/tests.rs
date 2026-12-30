@@ -1147,6 +1147,38 @@ fn event(secret: &str, action: &str) -> WebhookRequest {
 }
 
 #[tokio::test]
+async fn a_disconnected_sender_does_not_strand_a_webhook_launch() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let (task, secret) = opened_only(&f).await;
+    // Hold the in-memory journal's only connection. Admission can take
+    // its place but cannot yet write the launch.
+    let connection = f.journal.sql_pool().unwrap().acquire().await.unwrap();
+    let service = f.service.clone();
+    let sender = tokio::spawn(async move {
+        let request = axum::http::Request::post(format!("{WEBHOOK_PREFIX}{secret}"))
+            .body(axum::body::Body::from(r#"{"action":"opened"}"#))
+            .unwrap();
+        crate::server::serve_webhook_request(&service, secret, request).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !lock(&f.service.inner.in_flight).contains(&task.task_id) {
+            tokio::task::yield_now().await;
+        }
+        sender.abort();
+        assert!(sender.await.unwrap_err().is_cancelled());
+        drop(connection);
+        while lock(&f.service.inner.in_flight).contains(&task.task_id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the launch should finish and release its place after disconnect");
+    let runs = f.service.runs(&task.task_id).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+}
+
+#[tokio::test]
 async fn an_unsaved_webhook_launch_is_retryable() {
     let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
     let (task, secret) = opened_only(&f).await;

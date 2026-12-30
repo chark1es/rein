@@ -1364,7 +1364,7 @@ struct Inner {
     /// the lookup then reports the thread as gone.
     start_index: std::sync::Mutex<HashMap<String, ThreadId>>,
     /// No live handle, but these identities are still taken (ADR-302).
-    unknown_runs: std::sync::OnceLock<Vec<(ThreadId, Option<ThreadId>)>>,
+    unknown_runs: std::sync::OnceLock<Vec<(Option<ThreadId>, Option<ThreadId>)>>,
     supervisor_only: std::sync::OnceLock<HashMap<ThreadId, crate::journal::QuarantinedThread>>,
     quarantined: std::sync::OnceLock<HashMap<ThreadId, crate::journal::QuarantinedThread>>,
     recovered: std::sync::RwLock<HashMap<ThreadId, ThreadHandle>>,
@@ -9895,7 +9895,7 @@ impl ThreadManager {
 
     // The supervisor stores these identities independently of the run JSON.
     // A normal workflow releasing its pause cannot release a repair hold.
-    pub(crate) async fn hold_unknown_runs(&self, runs: Vec<(ThreadId, Option<ThreadId>)>) {
+    pub(crate) async fn hold_unknown_runs(&self, runs: Vec<(Option<ThreadId>, Option<ThreadId>)>) {
         // The child itself may have decoded normally. Keep its control
         // handle private and offer the same read-only recovery as a bad row.
         let mut rows = HashMap::new();
@@ -9963,16 +9963,18 @@ impl ThreadManager {
             }
             false
         };
-        unknown.is_some_and(|runs| runs.iter().any(|(parent, _)| belongs(parent)))
-            || held.is_some_and(|rows| {
-                rows.values().any(|row| {
-                    let Ok(parent) = &row.parent else { return true };
-                    parent
-                        .iter()
-                        .chain(row.run.get().map(|run| &run.parent))
-                        .any(belongs)
-                })
+        unknown.is_some_and(|runs| {
+            runs.iter()
+                .any(|(parent, _)| parent.as_ref().is_none_or(belongs))
+        }) || held.is_some_and(|rows| {
+            rows.values().any(|row| {
+                let Ok(parent) = &row.parent else { return true };
+                parent
+                    .iter()
+                    .chain(row.run.get().map(|run| &run.parent))
+                    .any(belongs)
             })
+        })
     }
 
     pub(crate) fn blocked_by_child(&self, parent: &ThreadId) -> bool {
@@ -21736,7 +21738,7 @@ impl Inner {
             .into_iter()
             .flatten()
             .filter(|(id, child)| {
-                id == parent
+                id.as_ref().is_none_or(|id| id == parent)
                     && !child.as_ref().is_some_and(|child| {
                         self.quarantined
                             .get()
@@ -32925,7 +32927,7 @@ impl Inner {
             }
         }
         for (parent, child) in self.unknown_runs.get().into_iter().flatten() {
-            protected.insert(parent.clone());
+            protected.extend(parent.iter().cloned());
             protected.extend(child.iter().cloned());
         }
         protected
@@ -34688,7 +34690,7 @@ mod tests {
         journal.upsert_thread(&meta).await.unwrap();
         let manager = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
         manager
-            .hold_unknown_runs(vec![(parent.clone(), Some(id.clone()))])
+            .hold_unknown_runs(vec![(Some(parent.clone()), Some(id.clone()))])
             .await;
         let protected = manager.inner.compaction_holds();
         assert!(protected.contains(&id));
