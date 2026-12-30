@@ -12,7 +12,8 @@ threads need the person is defined in [ux.md §3](ux.md#3-thread-lifecycle-and-t
 | Turn finished | Yes, optional (default on) | Yes, through Connect | Unread dot |
 | Host offline | Yes, optional (default off) | No | Connection banner (see [ux.md](ux.md#7-empty-loading-error-and-offline-states)) |
 
-Every alert deep-links to the thread. Choices are stored per device; phone alerts also need the
+Opening the thread on any device takes a browser's alert about it away; the desktop app cannot
+withdraw one it has shown. Every alert deep-links to the thread. Choices are stored per device; phone alerts also need the
 machine setting described in [mobile-notifications.md](mobile-notifications.md).
 
 ## When a notification fires

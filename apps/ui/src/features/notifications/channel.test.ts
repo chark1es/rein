@@ -134,6 +134,36 @@ describe("browser notification delivery", () => {
   });
 });
 
+describe("a browser notification that was read elsewhere", () => {
+  it("closes only the one on screen for its key, once", () => {
+    const made: { body: string; close: ReturnType<typeof vi.fn> }[] = [];
+    const Notification = vi.fn(function (this: object, _title: string, init: { body: string }) {
+      const notification = Object.assign(this, { body: init.body, close: vi.fn() });
+      made.push(notification);
+    });
+    Object.assign(Notification, { permission: "granted" });
+    vi.stubGlobal("Notification", Notification);
+    vi.stubGlobal("window", {
+      Notification,
+      navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64)" },
+    });
+    const channel = notificationChannel();
+    const show = (id: string, body: string) =>
+      channel?.show({ id: 1, key: `thread:${id}`, title: "T", body, threadId: id });
+    show("t1", "old");
+    show("t1", "new");
+    show("t2", "other");
+    made[0]?.close.mockClear();
+    channel?.dismiss?.("thread:t1");
+    channel?.dismiss?.("thread:t1");
+    expect(made.map(({ body, close }) => [body, close.mock.calls.length])).toEqual([
+      ["old", 0],
+      ["new", 1],
+      ["other", 0],
+    ]);
+  });
+});
+
 describe("desktop notification delivery", () => {
   it("shows through the plugin with the thread as click data", async () => {
     const win = desktopWindow();

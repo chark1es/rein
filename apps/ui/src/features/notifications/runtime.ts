@@ -160,6 +160,11 @@ function enabledFor(kind: NotificationKind, settings: NotificationSettings): boo
   return settings.hostOffline;
 }
 
+/** When the thread was last opened, on its computer's clock; 0 if never. */
+function visitOf(summary: ThreadSummary): number {
+  return Date.parse(summary.last_visited_at ?? "") || 0;
+}
+
 export class NotificationRuntime {
   private readonly deps: NotificationRuntimeDeps;
   private readonly now: () => number;
@@ -218,6 +223,10 @@ export class NotificationRuntime {
   >();
   /** Coalescing a newer request must not lose an older one. */
   private readonly approvals = new Map<ThreadId, Map<string, OutstandingApproval>>();
+  /** The thread alerts on screen, with the last thing the thread's computer had by then. */
+  private readonly onScreen = new Map<string, { threadId: ThreadId; since: number }>();
+  /** The thread map {@link dismissRead} last looked at. */
+  private readFrom: Record<ThreadId, ThreadSummary> | null = null;
   private started = false;
 
   constructor(deps: NotificationRuntimeDeps) {
@@ -430,6 +439,27 @@ export class NotificationRuntime {
       body: draft.body,
       threadId: draft.threadId,
     });
+    if (!draft.threadId || !this.deps.channel.dismiss) return;
+    const summary = this.deps.state().threads[draft.threadId];
+    const since = summary ? Math.max(visitOf(summary), Date.parse(summary.last_activity) || 0) : 0;
+    this.onScreen.set(draft.key, { threadId: draft.threadId, since });
+  }
+
+  /**
+   * Takes away an alert whose thread was opened since, on any device. Only the
+   * computer's own times are compared: a visit from before the alert, which a
+   * late summary can bring, leaves it.
+   */
+  private dismissRead(): void {
+    const threads = this.deps.state().threads;
+    if (this.onScreen.size === 0 || threads === this.readFrom) return;
+    this.readFrom = threads;
+    for (const [key, { threadId, since }] of this.onScreen) {
+      const summary = threads[threadId];
+      if (!summary || visitOf(summary) <= since) continue;
+      this.onScreen.delete(key);
+      this.deps.channel.dismiss?.(key);
+    }
   }
 
   /**
@@ -921,6 +951,7 @@ export class NotificationRuntime {
     this.updateSessions();
     this.seedListed();
     this.resolvePendingFailures();
+    this.dismissRead();
     this.evaluateHosts();
   }
 
