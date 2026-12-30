@@ -15,7 +15,7 @@ import { useSyncExternalStore } from "react";
 import type { Attachment } from "@/gen";
 import { parseReferences } from "@/lib/composerReferences";
 import { installDraftFlushHandlers } from "@/lib/drafts";
-import { joinMoves, KeptMap, keyNow, parseKeptKey } from "@/lib/keptHost";
+import { parseKeptKey } from "@/lib/keptHost";
 import { parsePullStart } from "@/lib/pullStart";
 import { isRuntimeMode } from "@/lib/runtimeMode";
 import { setFreeingSpares } from "@/lib/spareBytes";
@@ -41,7 +41,7 @@ export type PromptStash = Draft & {
 export const MAX_STASHES = 20;
 
 const NONE: readonly PromptStash[] = Object.freeze([]);
-const listeners = new KeptMap<Set<() => void>>();
+const listeners = new Map<string, Set<() => void>>();
 /** Told of a change to any list. */
 const everyListener = new Set<() => void>();
 /** The last parse of each key, so a render sees the same array until it changes. */
@@ -50,7 +50,7 @@ const parsed = new Map<
   { raw: string | null; held: readonly PromptStash[]; value: readonly PromptStash[] }
 >();
 /** What {@link keepStash} has and storage does not take, after the stored ones. */
-const heldBack = new KeptMap<readonly PromptStash[]>();
+const heldBack = new Map<string, readonly PromptStash[]>();
 
 function storage(): Storage | null {
   try {
@@ -107,7 +107,7 @@ export function parseStashes(raw: string | null): PromptStash[] {
 
 function readRaw(key: string): string | null {
   try {
-    return storage()?.getItem(keyNow(key)) ?? null;
+    return storage()?.getItem(key) ?? null;
   } catch {
     return null;
   }
@@ -136,10 +136,10 @@ function write(key: string, entries: readonly PromptStash[]): boolean {
   try {
     const store = storage();
     if (!store) return false;
-    if (entries.length === 0) store.removeItem(keyNow(key));
+    if (entries.length === 0) store.removeItem(key);
     else {
       const plain = entries.map(({ receipt: _receipt, ...entry }) => entry);
-      setFreeingSpares(store, keyNow(key), JSON.stringify({ entries: plain }));
+      setFreeingSpares(store, key, JSON.stringify({ entries: plain }));
     }
   } catch {
     return false;
@@ -234,23 +234,10 @@ function subscribe(key: string, listener: () => void): () => void {
     listeners.set(key, set);
   }
   set.add(listener);
-  return () => void listeners.get(key)?.delete(listener);
+  return () => {
+    set?.delete(listener);
+  };
 }
-
-joinMoves({
-  isWaiting: (key) => heldBack.has(key),
-  store: (key) => void storeHeld(key),
-  follow: (from, to) => {
-    const held = heldBack.get(from);
-    heldBack.delete(from);
-    if (held) heldBack.set(to, [...(heldBack.get(to) ?? NONE), ...held]);
-    const [showing, there] = [listeners.get(from), listeners.get(to)];
-    if (!showing && !there) return;
-    listeners.delete(from);
-    listeners.set(to, new Set([...(there ?? []), ...(showing ?? [])]));
-    queueMicrotask(() => tell(to));
-  },
-});
 
 // Another tab's stash or restore shows here too.
 if (typeof window !== "undefined") {

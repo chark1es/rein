@@ -1,6 +1,6 @@
 /** Saved drafts list file names without loading the composer's byte conversion and writes. */
 import { DRAFT_MAX_AGE_MS, type DraftStorage, isLocalThreadId } from "@/lib/drafts";
-import { keyNow, slotPlace, threadPlace } from "@/lib/keptHost";
+import { threadPlace } from "@/lib/keptHost";
 import { ATTACHMENT_KEY_PREFIX } from "@/lib/spareBytes";
 
 /** More than a message can carry, for a rewind that put extra back. */
@@ -50,7 +50,7 @@ export function threadTrayKey(host: string, threadId: string): string {
 
 /** The tray of one new-thread draft slot on one host. */
 export function newThreadTrayKey(host: string, slot: string): string {
-  return `${NEW_THREAD_TRAY_PREFIX}${slotPlace("new-thread", host, slot).join(TRAY_SEPARATOR)}`;
+  return `${NEW_THREAD_TRAY_PREFIX}${host}${TRAY_SEPARATOR}${slot}`;
 }
 
 export function isNewThreadTrayKey(key: string): boolean {
@@ -86,13 +86,6 @@ export function parseAttachmentStorageKey(key: string): string | null {
   } catch {
     return null;
   }
-}
-
-/** The key of a tray as it is now: an older build's went to its computer's (ADR-323). */
-export function trayNow(trayKey: string): string {
-  const key = attachmentStorageKey(trayKey);
-  const now = keyNow(key);
-  return now === key ? trayKey : (parseAttachmentStorageKey(now) ?? trayKey);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

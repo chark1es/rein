@@ -1,6 +1,6 @@
 import { createAsLoaded } from "@/lib/asLoaded";
 import { installDraftFlushHandlers } from "@/lib/drafts";
-import { joinMoves, KeptMap, keyNow, slotPlace } from "@/lib/keptHost";
+import { threadPlace } from "@/lib/keptHost";
 import { setFreeingSpares } from "@/lib/spareBytes";
 
 export type ThreadReference = {
@@ -88,8 +88,8 @@ export function composerDropTarget(x: number, y: number, threadId: string): HTML
 const STORAGE_PREFIX = "rein.composer-refs.v1.";
 
 type Listener = () => void;
-const listeners = new KeptMap<Set<Listener>>();
-const memory = new KeptMap<ComposerReference[]>();
+const listeners = new Map<string, Set<Listener>>();
+const memory = new Map<string, ComposerReference[]>();
 const EMPTY: ComposerReference[] = [];
 
 /** The storage key for one draft: a thread's, or a new-thread slot's. */
@@ -98,8 +98,8 @@ export function referencesKey(
   host: string,
   target: string,
 ): string {
-  const place = slotPlace(scope, host, target);
-  return keyNow(`${STORAGE_PREFIX}${scope}.${place.map(encodeURIComponent).join(".")}`);
+  const place = scope === "thread" ? threadPlace(host, target) : [host, target];
+  return `${STORAGE_PREFIX}${scope}.${place.map(encodeURIComponent).join(".")}`;
 }
 
 const NEW_THREAD_PREFIX = `${STORAGE_PREFIX}new-thread.`;
@@ -181,14 +181,13 @@ export function parseReferences(raw: string | null): ComposerReference[] {
 
 function readStored(key: string): string | null {
   try {
-    return storage()?.getItem(keyNow(key)) ?? null;
+    return storage()?.getItem(key) ?? null;
   } catch {
     return null;
   }
 }
 
-export function readReferences(asked: string): ComposerReference[] {
-  const key = keyNow(asked);
+export function readReferences(key: string): ComposerReference[] {
   const cached = memory.get(key);
   if (cached) return cached;
   loadedAs.note(key);
@@ -215,7 +214,7 @@ function store(key: string, value: readonly ComposerReference[]): void {
 }
 
 const loadedAs = createAsLoaded(readStored);
-export const areReferencesAsLoaded = (key: string): boolean => loadedAs.isSame(keyNow(key));
+export const areReferencesAsLoaded = loadedAs.isSame;
 
 /** The chips a box that opens now would show, without loading them for one. */
 export function peekReferences(key: string): readonly ComposerReference[] {
@@ -224,8 +223,7 @@ export function peekReferences(key: string): readonly ComposerReference[] {
 }
 
 /** Reads the list again for a box that opens, when another tab changed it. */
-export function reopenReferences(asked: string): void {
-  const key = keyNow(asked);
+export function reopenReferences(key: string): void {
   if (areReferencesAsLoaded(key)) return;
   memory.delete(key);
   readReferences(key);
@@ -233,8 +231,7 @@ export function reopenReferences(asked: string): void {
 }
 
 /** Keeps a draft's chips. */
-export function writeReferences(asked: string, references: readonly ComposerReference[]): void {
-  const key = keyNow(asked);
+export function writeReferences(key: string, references: readonly ComposerReference[]): void {
   const value = references.length === 0 ? EMPTY : [...references];
   memory.set(key, value);
   store(key, value);
@@ -242,36 +239,11 @@ export function writeReferences(asked: string, references: readonly ComposerRefe
 }
 
 /** Whether a reload would find exactly `expected`. Writes what waits first. */
-export function areReferencesStored(
-  asked: string,
-  expected: readonly ComposerReference[],
-): boolean {
-  const key = keyNow(asked);
+export function areReferencesStored(key: string, expected: readonly ComposerReference[]): boolean {
   if (unstored.has(key)) store(key, readReferences(key));
   const found = parseReferences(readStored(key));
   return !unstored.has(key) && JSON.stringify(found) === JSON.stringify(expected);
 }
-
-joinMoves({
-  isWaiting: (key) => unstored.has(key),
-  store: (key) => store(key, readReferences(key)),
-  follow: (from, to) => {
-    const list = memory.get(from);
-    memory.delete(from);
-    if (list) memory.set(to, list);
-    else memory.delete(to);
-    if (unstored.delete(from)) unstored.add(to);
-    loadedAs.follow(from, to);
-    const [showing, there] = [listeners.get(from), listeners.get(to)];
-    if (!showing && !there) return;
-    listeners.delete(from);
-    const all = new Set([...(there ?? []), ...(showing ?? [])]);
-    listeners.set(to, all);
-    queueMicrotask(() => {
-      for (const listener of [...all]) listener();
-    });
-  },
-});
 
 if (typeof window !== "undefined") {
   installDraftFlushHandlers(
@@ -293,12 +265,10 @@ export function subscribeReferences(key: string, listener: Listener): () => void
   }
   set.add(listener);
   return () => {
-    // Another set by now, where the draft went to another key.
-    const now = listeners.get(key);
-    now?.delete(listener);
+    set?.delete(listener);
     // The last composer showing this draft left: forget its set, and an
     // empty list too (storage has nothing for it, so a later read is free).
-    if (now?.size === 0) {
+    if (set && set.size === 0 && listeners.get(key) === set) {
       listeners.delete(key);
       if (memory.get(key) === EMPTY) memory.delete(key);
     }
@@ -316,8 +286,7 @@ if (typeof window !== "undefined") {
       for (const key of keys) for (const listener of listeners.get(key) ?? []) listener();
       return;
     }
-    if (!event.key.startsWith(`${STORAGE_PREFIX}thread.`) || keyNow(event.key) !== event.key)
-      return;
+    if (!event.key.startsWith(`${STORAGE_PREFIX}thread.`)) return;
     memory.delete(event.key);
     for (const listener of listeners.get(event.key) ?? []) listener();
   });
