@@ -964,13 +964,14 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
           label: `${repo.owner}/${repo.repo}`,
           accountId: account.account_id,
           capabilities,
+          current: accountsReady && forgeAccountsKnown && reposReady,
           kind: "forge",
           repo,
         });
       }
     }
     const mapping = mappings.find((candidate) => candidate.project_id === project.id);
-    const key = mapping ? `linear:${mapping.account_id}:${mapping.team_id}` : "";
+    const key = mapping ? linearTarget(mapping) : "";
     if (
       mapping &&
       linearCapabilities?.issues.create &&
@@ -981,12 +982,13 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
         label: linearTeamLabel(mapping),
         accountId: mapping.account_id,
         capabilities: linearCapabilities.issues,
+        current: accountsReady,
         kind: "linear",
         projectId: project.id,
       });
     }
     const binding = jira?.bindings.find((candidate) => candidate.project_id === project.id);
-    const jiraKey = binding ? `jira:${binding.account_id}:${binding.project.id}` : "";
+    const jiraKey = binding ? jiraTarget(binding) : "";
     if (
       jira?.capabilities.create &&
       binding &&
@@ -997,11 +999,46 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
         label: jiraBindingLabel(binding),
         accountId: binding.account_id,
         capabilities: jira.capabilities,
+        current: accountsReady,
         kind: "jira",
         projectId: project.id,
       });
     }
   }
+  /** Whether a project still files where the dialog says; what it says is brought up to date. */
+  const recheckTarget = async (target: IssueTarget): Promise<boolean> => {
+    if (target.kind === "forge") return true;
+    if (target.kind === "linear") {
+      const now = await api().projectTeams();
+      if (JSON.stringify(now) !== JSON.stringify(mappings)) {
+        memory.access = { ...memory.access, mappings: now };
+        setMappings(now);
+      }
+      const mapping = now.find((candidate) => candidate.project_id === target.projectId);
+      return mapping !== undefined && linearTarget(mapping) === target.key;
+    }
+    const now = await jiraApi().overview();
+    if (JSON.stringify(now) !== JSON.stringify(jira)) {
+      memory.access = { ...memory.access, jira: now };
+      setJira(now);
+    }
+    const binding = now.bindings.find((candidate) => candidate.project_id === target.projectId);
+    return binding !== undefined && jiraTarget(binding) === target.key;
+  };
+  // What the open issue's account may do now. A row of an earlier visit brings
+  // the capabilities of then, which allow nothing.
+  const capabilitiesNow = (() => {
+    if (!selected) return null;
+    const { row, capabilities } = selected;
+    const account = accounts.find((candidate) => candidate.account_id === row.accountId);
+    const now =
+      row.scope.tracker === "forge"
+        ? account && issueCapabilitiesFor("forge", account, forgeCapabilities, linearCapabilities)
+        : row.scope.tracker === "jira"
+          ? jira?.capabilities
+          : linearCapabilities?.issues;
+    return now ?? capabilities;
+  })();
   const newIssueButton =
     issueTargets.length > 0 ? (
       <button
@@ -1183,6 +1220,7 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
         onOpenChange={setCreating}
         targets={issueTargets}
         api={api}
+        recheck={recheckTarget}
         onCreated={(row, capabilities) => {
           setSelected({ row, capabilities });
           setReading(true);
@@ -1324,7 +1362,8 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
               key={`${selected.row.key}:${selected.row.accountId}`}
               host={host}
               row={selected.row}
-              capabilities={selected.capabilities}
+              capabilities={capabilitiesNow ?? selected.capabilities}
+              held={!accountsReady}
               threadId={threadId}
               linked={linked.has(selected.row.key)}
               fallback={<IssueDetailSkeleton row={selected.row} label={t("detail.reading")} />}
@@ -1347,7 +1386,8 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
               key={`${selected.row.key}:${selected.row.accountId}`}
               host={host}
               row={selected.row}
-              capabilities={selected.capabilities}
+              capabilities={capabilitiesNow ?? selected.capabilities}
+              held={!accountsReady}
               memory={memory}
               threadId={threadId}
               linked={linked.has(selected.row.key)}
@@ -1373,6 +1413,12 @@ function ComputerIssues({ memory: current }: { memory: IssuesMemory }) {
     </main>
   );
 }
+
+/** Names where a project's new issues go. */
+const linearTarget = (mapping: LinearProjectTeam) =>
+  `linear:${mapping.account_id}:${mapping.team_id}`;
+const jiraTarget = (binding: JiraOverview["bindings"][number]) =>
+  `jira:${binding.account_id}:${binding.project.id}`;
 
 function sourceKey(source: Source): string {
   return source.kind === "forge"
@@ -1514,6 +1560,7 @@ function IssueDetail({
   host,
   row,
   capabilities,
+  held,
   memory,
   threadId,
   linked,
@@ -1526,6 +1573,8 @@ function IssueDetail({
   host: HostId;
   row: IssueRow;
   capabilities: ForgeIssueCapabilities;
+  /** What the account may do was not read on this visit yet: nothing is changed. */
+  held: boolean;
   memory: IssuesMemory;
   threadId: string | null;
   linked: boolean;
@@ -1548,8 +1597,9 @@ function IssueDetail({
   const [linearCommentsCursor, setLinearCommentsCursor] = useState<string | null>(null);
   const [readOnly, setReadOnly] = useState(kept?.readOnly ?? false);
   const [loading, setLoading] = useState(true);
+  const [answers, setAnswers] = useState(false);
   /** The last read answered, so what is shown can be worked on. */
-  const [fresh, setFresh] = useState(false);
+  const fresh = answers && !held;
   /** One read of this visit did: the fields are there, if only to be read. */
   const [opened, setOpened] = useState(false);
   const [retries, setRetries] = useState(0);
@@ -1591,11 +1641,11 @@ function IssueDetail({
     void retries;
     let cancelled = false;
     setLoading(true);
-    setFresh(false);
+    setAnswers(false);
     const answered = () => {
       setError(null);
       setLoading(false);
-      setFresh(true);
+      setAnswers(true);
       setOpened(true);
     };
     const failed = (cause: unknown) => {
@@ -1767,7 +1817,7 @@ function IssueDetail({
 
   const postComment = () =>
     run(async () => {
-      if (!comment.trim()) return;
+      if (!fresh || !comment.trim()) return;
       const settle = draft.send(comment);
       try {
         if (repo) {

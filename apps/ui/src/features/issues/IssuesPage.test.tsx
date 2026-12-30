@@ -2527,6 +2527,60 @@ describe("filing an issue", () => {
     expect(requestsOfType("forge_create_issue")).toHaveLength(0);
   });
 
+  /** The project's Linear team, as it is mapped by now. */
+  const team = (id: string, name: string) => [
+    { ...ENG_TEAM.mappings[0], team_id: id, team_key: name.slice(0, 3), team_name: name },
+  ];
+  const openLinear = async () => {
+    render(<IssuesPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "New issue" }));
+    const dialog = await screen.findByRole("dialog", { name: "New issue" });
+    fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Overlap" } });
+    return dialog;
+  };
+  const create = (dialog: HTMLElement) =>
+    within(dialog).getByRole<HTMLButtonElement>("button", { name: "Create issue" });
+
+  it("sends nothing to a team an earlier visit left, and asks about the one there is now", async () => {
+    resetTracker({ ...ENG_TEAM, repos: {} });
+    await openLinear();
+    cleanup();
+
+    mock.state.mappings = team("team_2", "Design");
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "linear_project_teams") await answered;
+      return mock.defaultRequest(request);
+    });
+    const dialog = await openLinear();
+    expect(create(dialog).disabled).toBe(true);
+    // Enter in the title goes the same way as the button.
+    fireEvent.keyDown(within(dialog).getByLabelText("Title"), { key: "Enter" });
+    await act(async () => answer());
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("has changed");
+    expect(create(dialog).disabled).toBe(true);
+    expect(requestsOfType("linear_create_issue")).toHaveLength(0);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Use / }));
+    await waitFor(() => expect(create(dialog).disabled).toBe(false));
+    fireEvent.click(create(dialog));
+    await waitFor(() => expect(requestsOfType("linear_create_issue")).toHaveLength(1));
+  });
+
+  it("asks again when the team changed while the dialog was open", async () => {
+    resetTracker({ ...ENG_TEAM, repos: {} });
+    const dialog = await openLinear();
+    await waitFor(() => expect(create(dialog).disabled).toBe(false));
+    mock.state.mappings = team("team_2", "Design");
+    fireEvent.click(create(dialog));
+    expect((await within(dialog).findByRole("alert")).textContent).toContain("nothing was sent");
+    expect(requestsOfType("linear_create_issue")).toHaveLength(0);
+    expect(within(dialog).getByLabelText<HTMLInputElement>("Title").value).toBe("Overlap");
+  });
+
   it("is not offered by a daemon or tracker that cannot file one", async () => {
     // An older daemon sends no `create` field at all.
     const older = issueCapabilities();

@@ -67,6 +67,7 @@ export function JiraIssueDetail({
   host,
   row,
   capabilities,
+  held = false,
   threadId,
   linked,
   fallback,
@@ -81,6 +82,8 @@ export function JiraIssueDetail({
   host: HostId;
   row: IssueRow;
   capabilities: ForgeIssueCapabilities;
+  /** What the account may do was not read on this visit yet: nothing is changed. */
+  held?: boolean;
   threadId: string | null;
   linked: boolean;
   /** Shown while the issue is read and nothing is known of it. */
@@ -100,8 +103,9 @@ export function JiraIssueDetail({
   const [kept] = useState(() => memory?.details.get(detailKey));
   const [issue, setIssue] = useState<JiraIssue | null>(kept?.jira ?? null);
   const [readOnly, setReadOnly] = useState(kept?.readOnly ?? true);
+  const [answers, setAnswers] = useState(false);
   /** The last read answered, so what is shown can be worked on. */
-  const [fresh, setFresh] = useState(false);
+  const fresh = answers && !held;
   /** One read of this visit did: the fields are there, if only to be read. */
   const [opened, setOpened] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -135,7 +139,7 @@ export function JiraIssueDetail({
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    setFresh(false);
+    setAnswers(false);
     api()
       .read(row.accountId, row.id, null)
       .then((result) => {
@@ -144,7 +148,7 @@ export function JiraIssueDetail({
         setReadOnly(result.readOnly);
         setError(null);
         setLoading(false);
-        setFresh(true);
+        setAnswers(true);
         setOpened(true);
       })
       .catch((cause: unknown) => {
@@ -240,7 +244,7 @@ export function JiraIssueDetail({
   const audienceMissing = needsAudience && visibility === null;
 
   const post = async () => {
-    if (!comment.trim() || audienceMissing) return;
+    if (!fresh || !comment.trim() || audienceMissing) return;
     setBusy(true);
     setCommentError(null);
     try {
