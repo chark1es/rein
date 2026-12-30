@@ -5092,6 +5092,10 @@ button.q-upd-notes {
 .q-notice-float:empty {
   display: none;
 }
+/* Whatever is put in it takes its own presses, or they reach the page under it. */
+.q-notice-float > * {
+  pointer-events: auto;
+}
 /* The connection as a card there: the banner's strip on a raised ground. */
 .q-banner.q-notice-card {
   flex: none;
@@ -5101,7 +5105,6 @@ button.q-upd-notes {
   border-radius: 10px;
   background: var(--bg-raised);
   box-shadow: var(--shadow-popup);
-  pointer-events: auto;
 }
 .q-notice-x {
   width: 24px;
@@ -5110,7 +5113,6 @@ button.q-upd-notes {
 /* A shared tool's question there: its own card, sized by the float. */
 .q-notice-float > .q-ask-app {
   flex: none;
-  pointer-events: auto;
 }
 /* On the phone it sits where the phone's toasts do: under the nav row,
    full width less 16 px a side. */

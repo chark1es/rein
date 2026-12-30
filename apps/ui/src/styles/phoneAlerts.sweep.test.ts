@@ -46,6 +46,56 @@ sweepOrSkip("phone alerts", () => {
     }
   }, 90_000);
 
+  it("takes the tap that brings back a tool approval put away", async () => {
+    const page = await app.browser.newPage({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+    });
+    try {
+      await page.goto(`${app.base}/t/thr_a?mock=1`);
+      await settle(page, ".q-ph-nav-actions button");
+      await inApp(
+        page,
+        `
+        const mcp = await import("/src/features/mcp/inventory.ts");
+        mcp.applyMcpEvent({
+          type: "mcp_share_approval_requested",
+          approval: {
+            approval_id: "sweep",
+            machine: "atlas",
+            server: "github",
+            tool: "read_file",
+            arguments_preview: "{}",
+            requested_at: new Date().toISOString(),
+            expires_at: new Date(Date.now() + 600000).toISOString(),
+          },
+        });
+      `,
+      );
+      const card = page.locator(".q-notice-float > .q-ask-app");
+      await card.getByRole("button", { name: "Not now" }).click();
+      const line = page.locator(".q-notice-float button.q-upd-notes");
+      await line.waitFor({ timeout: 5_000 });
+      expect(
+        await line.evaluate((button) => {
+          const box = button.getBoundingClientRect();
+          const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+          return hit !== null && button.contains(hit);
+        }),
+      ).toBe(true);
+      // Nothing else in the float lets a press through either.
+      expect(
+        await page
+          .locator(".q-notice-float > *")
+          .evaluateAll((cards) => cards.map((each) => getComputedStyle(each).pointerEvents)),
+      ).not.toContain("none");
+      await line.tap();
+      await card.waitFor({ timeout: 5_000 });
+    } finally {
+      await page.close();
+    }
+  }, 90_000);
+
   it("leaves thread actions clear during a reconnect and centres compact toasts", async () => {
     const page = await app.browser.newPage({
       viewport: { width: 390, height: 844 },
