@@ -93,7 +93,7 @@ impl TextBlock {
         if self
             .resumed
             .as_ref()
-            .is_some_and(|tail| tail.len() > suffix.len())
+            .is_some_and(|tail| !suffix.ends_with(tail.as_str()))
         {
             return None;
         }

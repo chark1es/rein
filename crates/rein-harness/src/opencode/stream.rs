@@ -1969,6 +1969,30 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_copy_cannot_replace_resumed_words_even_at_the_same_length() {
+        for stale in ["oneOLD", "one longer OLD"] {
+            let mut parser = OpenCodeParser::new();
+            parser.adopt_session(OWN);
+            parser.begin_send(100);
+            let delta = |text: &str| json!({"type":"session.text.delta","data":{"assistantMessageID":"a","delta":text}});
+            parser.push_value(&delta("one"));
+            let probe = parser.reconnected().unwrap();
+            parser.push_value(&delta("NEW"));
+            assert!(
+                parser
+                    .push_value(&json!({
+                        "type":"session.text.ended","data":{"assistantMessageID":"a","text":stale}
+                    }))
+                    .is_empty()
+            );
+            let events = parser.settle_from_history(&probe, &saved_blocks("a", &[stale]));
+            assert!(
+                matches!(events.as_slice(), [HarnessEvent::TextDelta { text }, HarnessEvent::TurnCompleted { .. }] if text == "NEW")
+            );
+        }
+    }
+
+    #[test]
     fn live_and_saved_endings_must_extend_the_same_block() {
         for (id, full, expected) in [("a", "écho", "cho"), ("a", "echo", ""), ("b", "écho", "")] {
             let mut parser = OpenCodeParser::new();
