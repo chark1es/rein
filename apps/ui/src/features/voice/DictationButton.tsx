@@ -333,11 +333,13 @@ export function DictationButton({
       sessionDraft.current = spokenFor;
       setPhase("transcribing");
       const words = projectRef.current;
-      session.current = polishDictation(
+      const startedSession = polishDictation(
         (callbacks) => retryTranscription(recording, callbacks, words?.path),
         { language: hostLanguage(), project: words },
         sessionCallbacks(retryScope),
       );
+      // The retry may have failed synchronously and already called end().
+      if (sessionScope.current === retryScope) session.current = startedSession;
     },
     [sessionCallbacks],
   );
@@ -380,11 +382,12 @@ export function DictationButton({
     stopReadAloud();
     const engine = choice.engine;
     const words = projectRef.current;
-    session.current = polishDictation(
+    const startedSession = polishDictation(
       (callbacks) => startDictation(engine, language, callbacks, words?.path),
       { language: engine === "browser" ? language : hostLanguage(), project: words },
       sessionCallbacks(scope),
     );
+    if (sessionScope.current === scope) session.current = startedSession;
   }, [
     choice.engine,
     choice.reason,

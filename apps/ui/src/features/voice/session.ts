@@ -499,6 +499,11 @@ function startHostSession(callbacks: DictationCallbacks, path: string | null): D
   };
 
   void (async () => {
+    if (local && !getClient().keepsSpeechLocal) {
+      const { message, hint } = clientProto("unsupported", "localSpeechGuardUnsupported");
+      out.fail({ kind: "host", message, hint, recording: null });
+      return;
+    }
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     } catch (error) {

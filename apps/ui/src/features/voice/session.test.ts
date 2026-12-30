@@ -482,6 +482,15 @@ describe("a recording the host transcribes", () => {
       }
     });
 
+    it("refuses an older host before opening the microphone", async () => {
+      mocks.keepsSpeechLocal = false;
+      const out = callbacks();
+      startDictation("host", "en", out);
+      await settle();
+      expect(out.onFailure).toHaveBeenCalledOnce();
+      expect(getUserMedia).not.toHaveBeenCalled();
+    });
+
     it("does not upload local audio to an older host", async () => {
       mocks.keepsSpeechLocal = false;
       const out = callbacks();
