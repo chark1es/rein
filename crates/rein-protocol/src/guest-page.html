@@ -1064,9 +1064,12 @@
           els.send.disabled = true;
           els.note.textContent = "Sending to the owner…";
           try {
-            const read = await Promise.all(sent.map((entry) => entry.read));
-            // Not without a file that was meant to go: the message stays.
-            if (read.includes(false)) throw new Error(els.note.textContent);
+            // Only a file still being read is waited for: words go at once.
+            if (sent.some((entry) => !entry.data)) {
+              const read = await Promise.all(sent.map((entry) => entry.read));
+              // Not without a file that was meant to go: the message stays.
+              if (read.includes(false)) throw new Error(els.note.textContent);
+            }
             // One removed while the others were read stays out.
             sent = sent.filter((entry) => files.includes(entry));
             if (!text && sent.length === 0) {
