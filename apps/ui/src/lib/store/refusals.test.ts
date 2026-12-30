@@ -76,6 +76,14 @@ describe("what may be done with the data of a computer that refuses this device 
     expect(nextExpiry(2_000)).toBe(1_000 + REFUSED_KEEP_MS);
   });
 
+  it("is remembered across a restart", async () => {
+    noteRefusal(ATLAS, about, 1_000);
+    vi.resetModules();
+    const again = await import("./refusals");
+    expect(again.keptDataAccess(ATLAS, 2_000)).toBe("hide");
+    expect(again.refusalOf(ATLAS)).toEqual({ ...about, computer: ATLAS, since: 1_000 });
+  });
+
   it("still hides where the browser refuses storage", () => {
     const refuse = () => {
       throw new Error("blocked");

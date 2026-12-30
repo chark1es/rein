@@ -32,6 +32,7 @@ export type Refusal = {
   computer: MachineKey;
   /** When it first refused; a connection it accepts ends the record. */
   since: number;
+  /** Its name when it refused; empty when none was known. */
   name: string;
   /** Its daemon's host id, which drafts are kept under, when it was known. */
   host: string | null;
@@ -66,7 +67,7 @@ function parse(raw: string): Refusals {
                 {
                   computer: value.computer,
                   since: value.since,
-                  name: typeof value.name === "string" ? value.name : value.computer,
+                  name: typeof value.name === "string" ? value.name : "",
                   host: typeof value.host === "string" ? value.host : null,
                 },
               ],
@@ -123,6 +124,11 @@ export function keptDataAccess(computer: MachineKey, now = Date.now()): KeptData
   const refusals = read();
   if (refusals === NONE) return "use";
   return accessOf(refusals[targetOf(computer)], now);
+}
+
+/** The record of a computer that refuses this device, or null. */
+export function refusalOf(computer: MachineKey): Refusal | null {
+  return read()[targetOf(computer)] ?? null;
 }
 
 /** The computer refused this device. The first time starts the clock. */
