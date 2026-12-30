@@ -1162,14 +1162,20 @@ describe("only what the person saw goes out", () => {
       });
     const file = () => screen.findByRole<HTMLInputElement>("checkbox", { name: /src\/new\.ts/ });
 
-    it("are not taken by the button, which opens the panel and goes on from there", async () => {
-      pinning({ ...DIRTY, head_commit: SEEN, staged_renames: [] });
+    it.each([true, false])("stay out through the button (include unstaged: %s)", async (all) => {
+      const staged = { count: 2, paths: ["src/widget.ts", "src/new.ts"], truncated: false };
+      const status = all ? DIRTY : { ...DIRTY, staged, untracked: EMPTY };
+      pinning({ ...status, head_commit: SEEN, staged_renames: [] });
       leaveOut("feature/widget");
       render(<WithPanel />);
       fireEvent.click(await screen.findByRole("button", { name: "Commit, push & PR" }));
       expect((await file()).checked).toBe(false);
       expect(screen.getByText(/this button takes them all/)).toBeTruthy();
       expect(writes()).toEqual([]);
+      if (!all) {
+        fireEvent.click(screen.getByLabelText("Include unstaged changes"));
+        expect(screen.getByText(/1 chosen file is partly staged/)).toBeTruthy();
+      }
 
       fireEvent.change(screen.getByLabelText("Commit message"), { target: { value: "Mine" } });
       const primary = within(screen.getByRole("dialog")).getByRole<HTMLButtonElement>("button", {
@@ -1180,6 +1186,7 @@ describe("only what the person saw goes out", () => {
       await waitFor(() => expect(writes()).toContain("git_commit"));
       const commit = request.mock.calls.find(([body]) => body.type === "git_commit")?.[0];
       expect(commit).toMatchObject({ message: "Mine", paths: ["src/widget.ts"] });
+      if (!all) expect(commit).toMatchObject({ include_unstaged: false, whole: ["src/widget.ts"] });
     });
 
     it("are not taken when they come back after the question was answered", async () => {

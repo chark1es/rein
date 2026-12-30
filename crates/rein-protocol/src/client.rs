@@ -2652,6 +2652,10 @@ pub enum ClientRequest {
         /// folder's name chooses none of the files in it.
         #[serde(default)]
         paths: Option<Vec<String>>,
+        /// Chosen files the panel said would be taken whole in a staged-only commit. Older apps omit this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        whole: Option<Vec<String>>,
         /// The branch and remote the client decided from; the daemon refuses
         /// the write when the workspace no longer matches. `None` skips the
         /// check (the panel's own buttons act on whatever is checked out).

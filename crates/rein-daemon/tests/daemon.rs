@@ -7604,6 +7604,7 @@ async fn git_actions_answer_on_the_wire_and_never_block_the_socket() {
             message: "Change a".into(),
             include_unstaged: false,
             paths: None,
+            whole: None,
             expect: None,
         })
         .await;
@@ -8251,6 +8252,7 @@ async fn a_pinned_git_chain_refuses_every_write_once_the_workspace_moves() {
             message: "Feature work, part two".into(),
             include_unstaged: true,
             paths: None,
+            whole: None,
             expect: Some(pinned.clone()),
         })
         .await

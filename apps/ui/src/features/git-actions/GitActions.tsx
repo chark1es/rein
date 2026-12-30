@@ -314,8 +314,8 @@ function ThreadGitActions({
       // rein does not run for text). The toast says which.
       generateCommitMessage: (id, includeUnstaged, expect) =>
         git.writeCommitMessage(id, includeUnstaged, null, true, expect),
-      commit: (id, message, includeUnstaged, expect, paths) =>
-        git.commit(id, message, includeUnstaged, paths ?? null, expect),
+      commit: (id, message, includeUnstaged, expect, paths, whole) =>
+        git.commit(id, message, includeUnstaged, paths ?? null, expect, whole),
       push: (id, setUpstream, expect) => git.push(id, setUpstream, expect),
       generatePullRequest: (id, base, baseRemote, expect) =>
         git.generatePullRequest(id, base, true, baseRemote, expect),
@@ -546,6 +546,7 @@ function ThreadGitActions({
         message?: string;
         includeUnstaged?: boolean;
         paths?: string[] | null;
+        whole?: string[];
         confirmed?: boolean;
         pinned?: GitThreadStatus;
         pinnedForge?: ForgeContext;
@@ -584,7 +585,7 @@ function ThreadGitActions({
             ...(options.includeUnstaged === undefined
               ? {}
               : { includeUnstaged: options.includeUnstaged }),
-            ...(options.paths ? { paths: options.paths } : {}),
+            ...(options.paths ? { paths: options.paths, whole: options.whole ?? [] } : {}),
           },
           (next) => setGitStep(thread, next),
         );
@@ -951,7 +952,12 @@ function ThreadGitActions({
                           });
                         },
                       }),
-                run: (message: string, includeUnstaged: boolean, paths: string[] | null) => {
+                run: (
+                  message: string,
+                  includeUnstaged: boolean,
+                  paths: string[] | null,
+                  whole: string[],
+                ) => {
                   const { action, status: pinned, forge: pinnedForge } = panelChain;
                   setPanelChain(null);
                   onPanelOpenChange(false);
@@ -960,6 +966,7 @@ function ThreadGitActions({
                     message,
                     includeUnstaged,
                     paths,
+                    whole,
                     confirmed: true,
                     pinned,
                     pinnedForge,

@@ -184,6 +184,7 @@ export class GitActionsApi {
     includeUnstaged: boolean,
     paths: string[] | null = null,
     expect: GitTarget | null = null,
+    whole: string[] = [],
   ): Promise<GitCommitResult> {
     const response = await this.call(
       {
@@ -192,6 +193,7 @@ export class GitActionsApi {
         message,
         include_unstaged: includeUnstaged,
         paths,
+        ...(paths && !includeUnstaged ? { whole } : {}),
         ...(expect ? { expect } : {}),
       },
       "git_committed",

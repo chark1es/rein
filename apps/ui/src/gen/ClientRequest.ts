@@ -2520,6 +2520,10 @@ include_unstaged: boolean,
  */
 paths: Array<string> | null, 
 /**
+ * Chosen files the panel said would be taken whole in a staged-only commit. Older apps omit this.
+ */
+whole?: Array<string>, 
+/**
  * The branch and remote the client decided from; the daemon refuses
  * the write when the workspace no longer matches. `None` skips the
  * check (the panel's own buttons act on whatever is checked out).

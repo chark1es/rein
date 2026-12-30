@@ -23553,6 +23553,10 @@ Pre-push hooks get the cancellable 30-minute safety ceiling for long writes.
 A forge request after a push retains its own time allowance. Closing the
 app after dispatch does not cancel either step. Revoking access still does.
 
+For a staged-only selection, name the files the panel warned would be taken
+whole. Before staging and before committing by name, refuse other selected
+files with unstaged changes. Older clients omit this check.
+
 Keep the original index before a staged-only commit too. A rejecting hook
 can reset it even when rein never ran add. Offer inspection if that index
 changed. A refusal before either write needs no recovery copy.

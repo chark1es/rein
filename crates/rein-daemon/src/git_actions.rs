@@ -646,6 +646,7 @@ pub async fn commit(
     message: String,
     include_unstaged: bool,
     paths: Option<Vec<String>>,
+    whole: Option<Vec<String>>,
     expect: Option<GitTarget>,
     naming: Option<RepoNaming>,
     backups: PathBuf,
@@ -657,6 +658,7 @@ pub async fn commit(
             &message,
             include_unstaged,
             paths.as_deref(),
+            whole.as_deref(),
             expect.as_ref(),
             Some(&backups),
         )?;
@@ -2101,7 +2103,15 @@ pub(crate) fn commit_blocking(
     include_unstaged: bool,
     paths: Option<&[String]>,
 ) -> Result<GitCommitResult, GitActionError> {
-    commit_pinned(workspace, message, include_unstaged, paths, None, None)
+    commit_pinned(
+        workspace,
+        message,
+        include_unstaged,
+        paths,
+        None,
+        None,
+        None,
+    )
 }
 
 fn commit_pinned(
@@ -2109,6 +2119,7 @@ fn commit_pinned(
     message: &str,
     include_unstaged: bool,
     paths: Option<&[String]>,
+    whole: Option<&[String]>,
     expect: Option<&GitTarget>,
     backups: Option<&Path>,
 ) -> Result<GitCommitResult, GitActionError> {
@@ -2160,6 +2171,7 @@ fn commit_pinned(
         include_unstaged,
         chosen: chosen.as_deref(),
         paths: paths.as_deref(),
+        whole,
         route,
         target: &target,
         expect,
@@ -2268,6 +2280,8 @@ struct CommitPlan<'a> {
     chosen: Option<&'a [String]>,
     /// The selection as git is asked for it ([`selection_pathspecs`]).
     paths: Option<&'a [String]>,
+    /// Chosen paths the person was told would include unstaged changes.
+    whole: Option<&'a [String]>,
     /// How the selection reaches git; `Some` with `paths`.
     route: Option<SelectionRoute>,
     /// What a rerun after a held lock must still find (ADR-194).
@@ -2369,6 +2383,7 @@ fn stage_and_commit(
         include_unstaged,
         chosen,
         paths,
+        whole,
         route,
         target,
         expect,
@@ -2379,6 +2394,14 @@ fn stage_and_commit(
             check_target(workspace, expect, "committed")?;
         }
         ensure_commit_target(workspace, target, budget, "commit")
+    };
+    // Both add and commit --only can take new changes from disk. Check
+    // before each real write, including a retry after waiting for a lock.
+    let before_write = || {
+        if let (false, Some(paths), Some(whole)) = (include_unstaged, paths, whole) {
+            refuse_new_unstaged(workspace, paths, whole, budget)?;
+        }
+        check()
     };
     if include_unstaged || paths.is_some() {
         let mut args = vec!["--literal-pathspecs", "add"];
@@ -2430,7 +2453,7 @@ fn stage_and_commit(
                 check()?;
                 crate::server::check_effect().map_err(|e| GitActionError::Conflict(e.message))?;
                 backup.prepare_add(workspace, run, input.as_deref(), budget.read()?);
-                check()?;
+                before_write()?;
                 if !backup.unchanged() {
                     return Err(GitActionError::Conflict("The index changed during staging preparation. Review the new staged changes before trying again.".into()));
                 }
@@ -2573,7 +2596,7 @@ fn stage_and_commit(
     };
     only_chosen()?;
     recheck()?;
-    check()?;
+    before_write()?;
     *attempted = true;
     if let Err(error) = git_write_output(
         workspace,
@@ -2583,7 +2606,7 @@ fn stage_and_commit(
         || {
             recheck()?;
             only_chosen()?;
-            check()
+            before_write()
         },
         budget,
         Some(action),
@@ -2597,6 +2620,45 @@ fn stage_and_commit(
             "git commit failed: {}",
             tail(&message)
         )));
+    }
+    Ok(())
+}
+
+/// A staged-only selection names files to keep excluded ones out. Of those
+/// named, only files shown as partly staged may be taken whole. Ask Git for
+/// the actual paths, even when the status list was cut short.
+fn refuse_new_unstaged(
+    workspace: &Path,
+    paths: &[String],
+    whole: &[String],
+    budget: &CommitBudget,
+) -> Result<(), GitActionError> {
+    let allowed: HashSet<_> = whole.iter().map(|path| path.as_bytes()).collect();
+    for batch in path_batches(Some(paths)).into_iter().flatten() {
+        let mut args = vec![
+            "-c",
+            "diff.autoRefreshIndex=false",
+            "--literal-pathspecs",
+            "diff",
+            "--relative",
+            "--no-renames",
+            "--ignore-submodules=dirty",
+            "--name-only",
+            "-z",
+            "--",
+        ];
+        args.extend(batch.iter().map(String::as_str));
+        let diff = git::run_bytes_with_timeout(workspace, &args, budget.read()?)
+            .map_err(|error| budget.read_error(error))?;
+        if let Some(path) = diff
+            .split(|byte| *byte == 0)
+            .find(|path| !path.is_empty() && !allowed.contains(path))
+        {
+            return Err(GitActionError::Conflict(format!(
+                "{} now has unstaged changes. Review the selected files before committing.",
+                String::from_utf8_lossy(path)
+            )));
+        }
     }
     Ok(())
 }
