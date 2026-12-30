@@ -53,7 +53,7 @@ pub(crate) struct SavedSession {
     pub(crate) source: ImportSource,
     /// The harness's own id. A transcript that records none cannot be named.
     pub(crate) session_id: Option<String>,
-    /// The first line of its first request.
+    /// Its saved name or the first line of its first request.
     pub(crate) title: Option<String>,
     /// When its transcript was last written.
     pub(crate) last_active: DateTime<Utc>,
@@ -134,6 +134,7 @@ impl Lookup {
             ..Walk::default()
         };
         let mut identities = HashMap::new();
+        let names = Arc::new(names::CodexNames::new(&self.codex_home));
         for candidate in candidates.into_iter().take(self.max_heads) {
             let located = match examine(&candidate, &self.home, &self.imported, &mut identities) {
                 Examined::Located(located) => *located,
@@ -159,18 +160,27 @@ impl Lookup {
                 path: located.path.display().to_string(),
             });
             let owned = located.claim.is_none() && self.owned.contains(&located.head_key);
+            let codex_names = (candidate.source == ImportSource::Codex).then(|| Arc::clone(&names));
+            let session_id = located
+                .claim
+                .as_deref()
+                .and_then(|claim| claimed_session(candidate.source, claim))
+                .or(located.peek.session_id);
+            let title = codex_names
+                .as_ref()
+                .and_then(|names| names.get(session_id.as_deref()))
+                .map(str::to_owned)
+                .or_else(|| {
+                    located
+                        .peek
+                        .first_prompt
+                        .map(|title| rein_forge::redact(&title))
+                });
             let found = FoundSession {
                 session: SavedSession {
                     source: candidate.source,
-                    session_id: located
-                        .claim
-                        .as_deref()
-                        .and_then(|claim| claimed_session(candidate.source, claim))
-                        .or(located.peek.session_id),
-                    title: located
-                        .peek
-                        .first_prompt
-                        .map(|title| rein_forge::redact(&title)),
+                    session_id,
+                    title,
                     last_active: candidate.mtime,
                     thread_id: located
                         .claim
@@ -184,6 +194,7 @@ impl Lookup {
                     path: candidate.path,
                     size: candidate.size,
                     already_imported: located.claim.is_some(),
+                    codex_names,
                     project_path: located.project_path,
                 },
                 head_key: located.head_key,

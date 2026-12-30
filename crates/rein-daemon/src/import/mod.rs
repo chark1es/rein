@@ -12,6 +12,7 @@
 mod claude;
 mod codex;
 mod input;
+mod names;
 mod record;
 mod session;
 
@@ -572,6 +573,7 @@ struct ConversationFile {
     path: PathBuf,
     size: u64,
     already_imported: bool,
+    codex_names: Option<Arc<names::CodexNames>>,
     /// The checkout this conversation belongs to, when it differed from the
     /// folder the conversation ran in.
     project_path: Option<String>,
@@ -1042,7 +1044,7 @@ async fn prepare(
     // cannot hold a worker thread that other requests need.
     let path = file.path.clone();
     let source = file.source;
-    let parsed = match parse_off_runtime(source, path, remaining).await {
+    let parsed = match parse_off_runtime(source, path, remaining, file.codex_names.clone()).await {
         Ok(parsed) => parsed,
         Err(failure) => return Err(failure),
     };
@@ -1117,6 +1119,7 @@ async fn parse_off_runtime(
     source: ImportSource,
     path: PathBuf,
     remaining: &mut u64,
+    codex_names: Option<Arc<names::CodexNames>>,
 ) -> Result<ParsedConversation, ImportFailure> {
     struct StopOnDrop(crate::process_tree::Cancel);
     impl Drop for StopOnDrop {
@@ -1130,7 +1133,15 @@ async fn parse_off_runtime(
     let parsed = tokio::task::spawn_blocking(move || {
         let result = match source {
             ImportSource::ClaudeCode => claude::parse_with_budget(&path, &budget),
-            ImportSource::Codex => codex::parse_with_budget(&path, &budget),
+            ImportSource::Codex => codex::parse_with_budget(&path, &budget).map(|mut parsed| {
+                if let Some(title) = codex_names
+                    .as_ref()
+                    .and_then(|names| names.get(parsed.session_id.as_deref()))
+                {
+                    parsed.title = title.to_owned();
+                }
+                parsed
+            }),
         };
         (result, budget.remaining.get())
     })
@@ -1291,6 +1302,7 @@ fn scan_blocking(
 ) -> ScanOutcome {
     let mut warnings = Vec::new();
     let candidates = discover_all(claude_home, codex_home, &mut warnings);
+    let codex_names = Arc::new(names::CodexNames::new(codex_home));
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     let mut identities: HashMap<PathBuf, Option<GitGroup>> = HashMap::new();
     // Claude keeps one folder per working directory, so once a project's quota
@@ -1318,6 +1330,7 @@ fn scan_blocking(
                     path: candidate.path,
                     size: candidate.size,
                     already_imported: true,
+                    codex_names: None,
                     project_path: None,
                 });
             }
@@ -1401,6 +1414,8 @@ fn scan_blocking(
             path: candidate.path,
             size: candidate.size,
             already_imported,
+            codex_names: (candidate.source == ImportSource::Codex)
+                .then(|| Arc::clone(&codex_names)),
             project_path,
         });
     }
@@ -2441,7 +2456,7 @@ mod tests {
         let parse_path = path.clone();
         let parse = tokio::spawn(async move {
             let mut remaining = MAX_PROJECT_BYTES;
-            parse_off_runtime(ImportSource::ClaudeCode, parse_path, &mut remaining).await
+            parse_off_runtime(ImportSource::ClaudeCode, parse_path, &mut remaining, None).await
         });
 
         let parsed = tokio::time::timeout(Duration::from_secs(20), parse)

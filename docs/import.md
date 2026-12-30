@@ -40,7 +40,10 @@ both active and retired sessions.
   `.jsonl.zst` rollouts, defaulting to `~/.codex/sessions`. `CODEX_HOME` is
   resolved the same way. Compressed history needs the `zstd` command on
   the daemon's PATH. If it is missing, the scan warns and plain rollouts
-  remain available.
+  remain available. To name a conversation, rein looks up the latest nonblank
+  name saved for that exact session ID in the last 4 MiB of
+  `<CODEX_HOME>/session_index.jsonl`. Without a match it uses the first
+  request. A later import leaves the existing thread's name alone.
 
 rein scans both folders together and sorts the combined results by last write
 time, newest first. Conversations are grouped by the folder they ran in. A git checkout groups all of

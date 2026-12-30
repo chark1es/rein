@@ -549,6 +549,53 @@ async fn a_rein_threads_own_session_is_not_imported() {
 }
 
 #[tokio::test]
+async fn a_codex_rename_is_used_for_discovery_and_both_import_paths() {
+    let fixture = Fixture::new().await;
+    fixture.codex(Some("a"), "First request", 50);
+    fixture.codex(Some("b"), "Second request", 100);
+    fixture.claude("a", Some("a"), "Claude request", 200);
+    let index = fixture.home.join(".codex/session_index.jsonl");
+    write(
+        &index,
+        &[
+            serde_json::json!({"id":"a","thread_name":"Saved A"}),
+            serde_json::json!({"id":"b","thread_name":"Saved B"}),
+        ],
+        10,
+    );
+    let page = fixture.page(0, 10).await;
+    let titles: Vec<_> = page
+        .sessions
+        .iter()
+        .map(|s| s.title.as_deref().unwrap())
+        .collect();
+    assert_eq!(titles, ["Saved A", "Saved B", "Claude request"]);
+    let first = fixture.import(Some("a")).await;
+    assert_eq!(
+        fixture
+            .manager
+            .thread_meta(&first.thread_id)
+            .await
+            .unwrap()
+            .title,
+        "Saved A"
+    );
+    fixture.import_project().await;
+    let second = fixture.import(Some("b")).await;
+    assert!(!second.created);
+    assert_eq!(
+        fixture
+            .manager
+            .thread_meta(&second.thread_id)
+            .await
+            .unwrap()
+            .title,
+        "Saved B"
+    );
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn the_choices_are_listed_newest_first_in_pages() {
     let fixture = Fixture::new().await;
     fixture.claude("a", Some("a"), "Write the parser\nwith care", 400);
