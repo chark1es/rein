@@ -6,13 +6,12 @@
  * decides. A computer that cannot be reached is an error: a request never moves
  * to another computer by itself, because that would act as someone else.
  */
-import type { ClientRequest, ProtoErrorCode, ResponseBody } from "@/gen";
-import { neverDispatched, outcomeUnknown, type ReinClient } from "@/lib/client/client";
-import { toProtoError } from "@/lib/client/errors";
+import type { ClientRequest, ResponseBody } from "@/gen";
 import { i18n } from "@/lib/i18n";
 import { clientFor, getClient, getState } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
 import { ForgeApi } from "../store";
+import { NotSentError, type WriteWords, writeOnce } from "../writeOnce";
 
 /** How long a request waits for a reconnect that is already under way. */
 const REACH_MS = 3_000;
@@ -53,88 +52,13 @@ export const THREAD_WRITES: ReadonlySet<ClientRequest["type"]> = new Set<ClientR
   "forge_hand_pr_to_agent",
 ]);
 
-/** A request was held back here, so nothing was read or changed. */
-export class NotSentError extends Error {}
-
 /** The computer picked for the repository has no working connection. */
 export class RouteOfflineError extends NotSentError {}
 
-/** A write was sent and no answer came back, so it may have been made. */
-export class WriteUnconfirmedError extends Error {}
-
-/** The answers that say a change was turned down, so nothing was made. */
-const REFUSALS: ReadonlySet<ProtoErrorCode> = new Set([
-  "conflict",
-  "forbidden",
-  "invalid_request",
-  "not_found",
-  "rate_limited",
-  "unauthorized",
-  "unsupported",
-]);
-
-/**
- * Whether a write was turned down, or never left, so nothing changed. Any other
- * failure can be of a change that was made: a lost answer, and a forge that did
- * not answer the computer.
- */
-export function wasRefused(cause: unknown): boolean {
-  return (
-    cause instanceof NotSentError ||
-    neverDispatched(cause) ||
-    REFUSALS.has(toProtoError(cause).code)
-  );
-}
-
-/** What is said of a write that waits for another account's, and of a lost answer. */
-export type WriteWords = { pending: () => string; lost: () => string };
 const PULL_WORDS: WriteWords = {
   pending: () => i18n.t("pullRequests:account.stillSending"),
   lost: () => i18n.t("pullRequests:route.unconfirmed"),
 };
-
-// Account ids are local to a daemon. Even equal (or missing) ids on two
-// connections must never make one computer claim another computer's write.
-const sending = new Map<
-  string,
-  { client: ReinClient; account: unknown; work: Promise<ResponseBody> }
->();
-
-/** The same change has the same key, whichever account makes it. */
-function writeKey(request: ClientRequest): { account: unknown; key: string } {
-  const { account_id: account, ...change } = request as { account_id?: unknown };
-  return { account, key: JSON.stringify(change) };
-}
-
-/**
- * Sends one write once. The same write joins the one still on its way, and a
- * lost answer is told apart from a refusal, so nobody repeats a change that
- * was made. Nothing here sends a write again. Another account's write is
- * refused meanwhile: joining would pass one account's change off as the
- * other's, and sending it would make the change twice.
- */
-export function writeOnce(
-  client: ReinClient,
-  request: ClientRequest,
-  send: () => Promise<ResponseBody>,
-  words: WriteWords = PULL_WORDS,
-): Promise<ResponseBody> {
-  const { account, key } = writeKey(request);
-  const earlier = sending.get(key);
-  if (earlier) {
-    return earlier.client === client && earlier.account === account
-      ? earlier.work
-      : Promise.reject(new NotSentError(words.pending()));
-  }
-  const work = send()
-    .catch((cause: unknown) => {
-      if (!outcomeUnknown(cause) || neverDispatched(cause)) throw cause;
-      throw new WriteUnconfirmedError(words.lost(), { cause });
-    })
-    .finally(() => sending.delete(key));
-  sending.set(key, { client, account, work });
-  return work;
-}
 
 /** The computer in front, held even if another one comes to the front meanwhile. */
 export function frontApi(): ForgeApi {
@@ -143,7 +67,7 @@ export function frontApi(): ForgeApi {
     const send = (): Promise<ResponseBody> =>
       options ? client.request(request, options) : client.request(request);
     return WRITES.has(request.type) || THREAD_WRITES.has(request.type)
-      ? writeOnce(client, request, send)
+      ? writeOnce(client, request, send, PULL_WORDS)
       : send();
   });
 }
@@ -176,6 +100,6 @@ export function computerApi(machine: MachineKey, name: string): ForgeApi {
       if (write && client.getSnapshot().status !== "online") throw offline();
       return client.request(request, options);
     };
-    return write ? writeOnce(client, request, send) : send();
+    return write ? writeOnce(client, request, send, PULL_WORDS) : send();
   });
 }

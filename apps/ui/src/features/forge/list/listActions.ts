@@ -6,7 +6,7 @@ import type {
 } from "@/gen";
 import { i18n } from "@/lib/i18n";
 import { type Press, sameCommit } from "../reads";
-import { NotSentError } from "../route/request";
+import { NotSentError } from "../writeOnce";
 
 /**
  * Actions a row offers. Merging is not one: the row does not show the code it

@@ -39,9 +39,9 @@ import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
 import { draftPlace, useCommentDrafts } from "@/features/forge/commentDrafts";
 import { eachLimited, REMOTE_READS } from "@/features/forge/eachLimited";
 import { mayNotRead } from "@/features/forge/pageMemory";
-import { wasRefused } from "@/features/forge/route/request";
 import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import { accountsForRepo, forgeLabel } from "@/features/forge/store";
+import { wasRefused } from "@/features/forge/writeOnce";
 import { useProjects } from "@/features/projects/store";
 import type {
   ForgeAccount,

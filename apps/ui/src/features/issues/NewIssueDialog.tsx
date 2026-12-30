@@ -12,8 +12,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { WriteUnconfirmedError, wasRefused } from "@/features/forge/route/request";
 import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
+import { WriteUnconfirmedError, wasRefused } from "@/features/forge/writeOnce";
 import type {
   ForgeIssueCapabilities,
   ForgeRepoRef,

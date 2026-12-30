@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { type WriteWords, writeOnce } from "@/features/forge/route/request";
+import { type WriteWords, writeOnce } from "@/features/forge/writeOnce";
 import type { ClientRequest } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
 import type { ReinClient } from "@/lib/client/client";

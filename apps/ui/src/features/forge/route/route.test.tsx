@@ -47,10 +47,11 @@ vi.mock("@/lib/store/appStore", async () => {
   };
 });
 
+import { WriteUnconfirmedError } from "../writeOnce";
 import { ACCOUNTS_KEY, accountChoiceKey, resolveAccount } from "./account";
 import { chooseRoute, parseChoices, ROUTES_KEY, reloadChoices } from "./choice";
 import { AccountPicker, RouteNote, RouteOffer, RoutePicker } from "./RouteControls";
-import { computerApi, frontApi, RouteOfflineError, WriteUnconfirmedError } from "./request";
+import { computerApi, frontApi, RouteOfflineError } from "./request";
 import { type Access, usePrRoute } from "./usePrRoute";
 
 await ensureNamespaces(PANE_NAMESPACES.pullRequests);

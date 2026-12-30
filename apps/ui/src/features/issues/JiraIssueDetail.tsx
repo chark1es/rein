@@ -5,8 +5,8 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { ForgeMarkdown } from "@/components/thread/ForgeMarkdown";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { mayNotRead } from "@/features/forge/pageMemory";
-import { wasRefused } from "@/features/forge/route/request";
 import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
+import { wasRefused } from "@/features/forge/writeOnce";
 import type {
   ForgeIssueCapabilities,
   ForgeIssueUpdate,

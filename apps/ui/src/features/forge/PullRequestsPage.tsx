@@ -148,7 +148,7 @@ import {
   RouteOffer,
   RoutePicker,
 } from "@/features/forge/route/RouteControls";
-import { frontApi, wasRefused } from "@/features/forge/route/request";
+import { frontApi } from "@/features/forge/route/request";
 import {
   PrApiProvider,
   type PrRoute,
@@ -181,6 +181,7 @@ import {
   stateLabel,
   summaryChecksLabel,
 } from "@/features/forge/store";
+import { wasRefused } from "@/features/forge/writeOnce";
 import { isConflict, NO_MESSAGE, unconfirmedPush } from "@/features/git-actions/chain";
 import { lacksDestination, placeKey, sameRepo } from "@/features/git-actions/logic";
 import { NoDestination } from "@/features/git-actions/NoDestination";
