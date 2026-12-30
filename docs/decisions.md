@@ -22091,7 +22091,8 @@ That accident was also the only thing that kept the tab current.
    (`showsListed`), wherever the diff came from: the version it was made from has to be the listed one. A diff
    that names none is shown and not reverted by. With an older daemon the version it was asked for stands in, for a
    diff that was read here and not for one kept from before. While they differ, because the new diff is on its way or could not be read, Revert waits for that file, says why,
-   and "Revert all" leaves it out and counts it. A file over the read limit is never shown: its one readable
+   and "Revert all" leaves it out and counts it. A file whose changes were not near the view yet is in it, and the
+   question before a revert says how many of those there are. A file over the read limit is never shown: its one readable
    side would look like the whole change. The panel says so and draws no line, and Revert leaves the file as it
    is, from the IDE as well and also one the turn created. It is asked for once more with the next list, as it can
    have grown only for a moment. A first load, or a reload after a revert, still switches Revert off until it lands.

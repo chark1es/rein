@@ -432,6 +432,8 @@ export type RevertPlan = {
   files: FsTurnFile[];
   /** Files left out because the diff on screen is of an earlier version. */
   moved: number;
+  /** Of `files`, those whose changes the panel has not shown yet: the question says so. */
+  unseen: number;
   scope: "all" | "file";
 };
 

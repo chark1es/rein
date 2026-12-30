@@ -674,10 +674,13 @@ export function usePanelChanges(
         turnId: listed.turn_id,
         files,
         moved: able.length - files.length,
+        // Where no diff is drawn (the IDE), its own editor shows the changes.
+        unseen:
+          wantedKey === "none" ? 0 : files.filter((file) => diffs[file.path] === undefined).length,
         scope: path === undefined ? "all" : "file",
       };
     },
-    [actionable, listed, listedFor, owner, moved],
+    [actionable, listed, listedFor, owner, moved, wantedKey, diffs],
   );
 
   // The diff cache belongs to the live panel. Fetch the plan's own turn
