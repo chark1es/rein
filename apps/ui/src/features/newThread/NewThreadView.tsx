@@ -2435,9 +2435,12 @@ export function NewThreadView() {
               type="button"
               className={cn("q-send", canStart && "ready")}
               disabled={!canStart}
-              // For the draft that was there as the press began, and its computer.
+              // For the draft that was there as the press began, and where it was to run.
               {...press.button(
-                JSON.stringify([slotHost, workspace, preset?.machine, savedStart?.startId]),
+                JSON.stringify([
+                  [slotHost, workspace, preset?.machine, savedStart?.startId],
+                  [worktree, fromOrigin, pull],
+                ]),
                 { onClick: () => void submit() },
               )}
               aria-description={disabledReason ?? undefined}
