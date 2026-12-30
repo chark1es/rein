@@ -1945,6 +1945,9 @@ impl PrLinkService {
         // recorded survives this watcher's arrival. A transient failure
         // leaves the watch running; the next successful read decides.
         let read = self.read_full(&record.account_id, repo, number).await;
+        if read.is_ok() {
+            self.clear_elapsed_limit(&key);
+        }
         let start = match &read {
             Ok(snapshot) => WatchStart::of(snapshot),
             Err(error) => WatchStart::Unread {
@@ -1980,7 +1983,6 @@ impl PrLinkService {
                             );
                             return Ok(start);
                         }
-                        watched.limits = 0;
                         watched.outages = 0;
                         watched.retry_at = None;
                         watch.generation = next_generation.fetch_add(1, Ordering::Relaxed);
@@ -2345,8 +2347,11 @@ impl PrLinkService {
             watches
                 .prs
                 .iter()
-                .filter(|(_, watched)| {
-                    !watched.watchers.is_empty() && !watched.waiting() && wanted(watched)
+                .filter(|(key, watched)| {
+                    !watches.paused(key)
+                        && !watched.watchers.is_empty()
+                        && !watched.waiting()
+                        && wanted(watched)
                 })
                 .map(|(key, watched)| {
                     let generations: HashMap<_, _> = watched
@@ -2364,18 +2369,15 @@ impl PrLinkService {
         // job on each queue. Threads with several PRs can share a delivery.
         let mut accounts = HashMap::new();
         let mut threads = HashMap::new();
-        let mut shared = HashSet::new();
         let mut next = vec![Vec::<usize>::new(); jobs.len()];
         let mut waiting = vec![0usize; jobs.len()];
         let hosts: Vec<_> = jobs.iter().map(|(key, _)| poll_host(&key.repo)).collect();
         let mut ready = PollQueue::default();
         for (index, (key, generations)) in jobs.iter().enumerate() {
             for previous in accounts.insert(&key.account_id, index).into_iter().chain(
-                generations.keys().filter_map(|thread| {
-                    threads.insert(thread.as_str(), index).inspect(|_| {
-                        shared.insert(thread.as_str());
-                    })
-                }),
+                generations
+                    .keys()
+                    .filter_map(|thread| threads.insert(thread.as_str(), index)),
             ) {
                 next[previous].push(index);
                 waiting[index] += 1;
@@ -2387,40 +2389,47 @@ impl PrLinkService {
         const PARALLEL_POLLS: usize = 4;
         let mut running = FuturesUnordered::new();
         let mut pending: HashMap<String, (Instant, Vec<ReadyWake<'_>>)> = HashMap::new();
-        let shared = &shared;
+        let mut sending = FuturesUnordered::new();
+        let mut busy = HashSet::<String>::new();
         loop {
             while running.len() < PARALLEL_POLLS {
                 let Some(index) = ready.pop() else {
                     break;
                 };
                 let (key, generations) = &jobs[index];
-                running.push(async move {
-                    let rows = self.poll_pr(key, generations, now).await;
-                    let (grouped, single): (Vec<_>, Vec<_>) = rows
-                        .into_iter()
-                        .partition(|row| shared.contains(row.wake.thread_id.as_str()));
-                    self.deliver(single).await;
-                    (index, grouped)
-                });
+                running.push(async move { (index, self.poll_pr(key, generations, now).await) });
             }
-            let deadline = pending.values().map(|(until, _)| *until).min();
-            let completed = match deadline {
-                Some(until) => tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep_until(until) => {
-                        let now = Instant::now();
-                        let due: Vec<_> = pending.iter().filter(|(_, (end,_))| *end <= now).map(|(id,_)|id.clone()).collect();
-                        for id in due {
-                            if let Some((_,rows))=pending.remove(&id) { self.deliver(rows).await; }
-                        }
-                        continue;
-                    }
-                    result = running.next() => result,
-                },
-                None => running.next().await,
-            };
-            let Some((done, rows)) = completed else {
-                break;
+            // Waiting for the thread lock, provider or journal must not hold
+            // a read slot or the next thread's deadline. One send per thread.
+            let clock = Instant::now();
+            let due: Vec<_> = pending
+                .iter()
+                .filter(|(id, (until, _))| !busy.contains(*id) && *until <= clock)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in due {
+                if let Some((_, rows)) = pending.remove(&id) {
+                    busy.insert(id.clone());
+                    sending.push(async move {
+                        self.deliver(rows).await;
+                        id
+                    });
+                }
+            }
+            let until = pending
+                .iter()
+                .filter(|(id, _)| !busy.contains(*id))
+                .map(|(_, (until, _))| *until)
+                .min();
+            let (done, rows) = tokio::select! {
+                biased;
+                Some(id) = sending.next(), if !sending.is_empty() => {
+                    busy.remove(&id);
+                    continue;
+                }
+                _ = tokio::time::sleep_until(until.unwrap_or(clock)), if until.is_some() => continue,
+                Some(value) = running.next(), if !running.is_empty() => value,
+                else => break,
             };
             for row in rows {
                 pending
@@ -2431,9 +2440,9 @@ impl PrLinkService {
             }
             for thread in jobs[done].1.keys() {
                 if threads.get(thread.as_str()) == Some(&done)
-                    && let Some((_, rows)) = pending.remove(thread)
+                    && let Some((until, _)) = pending.get_mut(thread)
                 {
-                    self.deliver(rows).await;
+                    *until = Instant::now();
                 }
             }
             for &index in &next[done] {
@@ -2489,23 +2498,30 @@ impl PrLinkService {
             .clone();
         let read = {
             let _turn = account.lock().await;
-            if !self.lock_watches().prs.get(key).is_some_and(|pr| {
-                !pr.waiting()
-                    && pr
-                        .watchers
-                        .iter()
-                        .any(|(thread, watch)| generations.get(thread) == Some(&watch.generation))
-            }) {
+            if self.paused(key)
+                || !self.lock_watches().prs.get(key).is_some_and(|pr| {
+                    !pr.waiting()
+                        && pr.watchers.iter().any(|(thread, watch)| {
+                            generations.get(thread) == Some(&watch.generation)
+                        })
+                })
+            {
                 return Vec::new();
             }
-            rein_forge::background(self.read_full(&key.account_id, &key.repo, key.number)).await
+            let result =
+                rein_forge::background(self.read_full(&key.account_id, &key.repo, key.number))
+                    .await;
+            // Publish before another poll acquires the same account.
+            if let Err(PrSourceError::RateLimited { retry_after }) = &result {
+                self.pause(key, *retry_after);
+            } else if result.is_ok() {
+                self.clear_elapsed_limit(key);
+            }
+            result
         };
         let snapshot = match read {
             Ok(snapshot) => snapshot,
-            Err(PrSourceError::RateLimited { retry_after }) => {
-                self.pause(key, retry_after);
-                return Vec::new();
-            }
+            Err(PrSourceError::RateLimited { .. }) => return Vec::new(),
             Err(PrSourceError::Transient(message)) => {
                 self.record_outage(key, &message);
                 return Vec::new();
@@ -2537,7 +2553,6 @@ impl PrLinkService {
             let Some(watched) = prs.get_mut(key) else {
                 return Vec::new();
             };
-            watched.limits = 0;
             watched.outages = 0;
             watched.retry_at = None;
             watched.observe(
@@ -2687,23 +2702,31 @@ impl PrLinkService {
     }
 
     fn pause(&self, key: &PrKey, retry_after: Option<u64>) {
-        if let Some(watched) = self.lock_watches().prs.get_mut(key) {
-            let fallback = (DEFAULT_RATE_LIMIT_PAUSE_SECS << watched.limits.min(3)).min(600);
-            let seconds = retry_after.filter(|n| *n > 0).unwrap_or(fallback).max(5);
-            watched.limits = watched.limits.saturating_add(1);
-            let until = Instant::now() + Duration::from_secs(seconds.min(86400 * 365));
-            watched.paused_until = Some(watched.paused_until.map_or(until, |old| old.max(until)));
+        let mut watches = self.lock_watches();
+        let now = Instant::now();
+        let (until, failures) = watches
+            .limits
+            .entry(key.account_id.clone())
+            .or_insert((now, 0));
+        let fallback =
+            (DEFAULT_RATE_LIMIT_PAUSE_SECS << (*failures).min(3)).min(MAX_OUTAGE_BACKOFF_SECS);
+        let seconds = retry_after
+            .filter(|n| *n > 0)
+            .unwrap_or(fallback)
+            .clamp(5, 86400 * 365);
+        *failures = failures.saturating_add(1);
+        *until = (*until).max(now + Duration::from_secs(seconds));
+    }
+
+    fn clear_elapsed_limit(&self, key: &PrKey) {
+        let mut watches = self.lock_watches();
+        if !watches.paused(key) {
+            watches.limits.remove(&key.account_id);
         }
     }
 
-    /// Whether the poller is waiting out a rate limit for this PR. A wait
-    /// after an outage does not count: a new watch may try at once.
     fn paused(&self, key: &PrKey) -> bool {
-        self.lock_watches()
-            .prs
-            .get(key)
-            .and_then(|watched| watched.paused_until)
-            .is_some_and(|until| until > Instant::now())
+        self.lock_watches().paused(key)
     }
 
     /// Ends every wait before the next read, for tests that cannot sit it out.
@@ -2711,8 +2734,8 @@ impl PrLinkService {
     fn clear_pause(&self, repo: &ForgeRepoRef, number: u32) {
         let mut watches = self.lock_watches();
         for key in matching_keys(&watches, repo, number) {
+            watches.limits.remove(&key.account_id);
             if let Some(watched) = watches.prs.get_mut(&key) {
-                watched.paused_until = None;
                 watched.retry_at = None;
             }
         }
@@ -3013,6 +3036,7 @@ impl PrKey {
 
 #[derive(Default)]
 struct WatchRegistry {
+    limits: HashMap<String, (Instant, u32)>,
     loaded: bool,
     prs: HashMap<PrKey, WatchedPr>,
     quarantined: Vec<StoredPrWatch>,
@@ -3030,6 +3054,12 @@ struct WatchRegistry {
 }
 
 impl WatchRegistry {
+    fn paused(&self, key: &PrKey) -> bool {
+        self.limits
+            .get(&key.account_id)
+            .is_some_and(|(until, _)| *until > Instant::now())
+    }
+
     fn allocate_generation(&self) -> u64 {
         self.next_generation.fetch_add(1, Ordering::Relaxed)
     }
@@ -3037,10 +3067,6 @@ impl WatchRegistry {
 
 #[derive(Default)]
 struct WatchedPr {
-    /// Shared by every watcher: a rate limit applies to the account, not to
-    /// one thread, so a new watch never clears it.
-    paused_until: Option<Instant>,
-    limits: u32,
     /// Reads in a row the forge could not answer, and when the next may run.
     outages: u32,
     retry_at: Option<Instant>,
@@ -3291,12 +3317,8 @@ struct Wake {
 }
 
 impl WatchedPr {
-    /// Whether the next read waits out a rate limit or an outage.
     fn waiting(&self) -> bool {
-        [self.paused_until, self.retry_at]
-            .into_iter()
-            .flatten()
-            .any(|until| until > Instant::now())
+        self.retry_at.is_some_and(|until| until > Instant::now())
     }
 
     /// Applies one successful snapshot and returns the wakes for every watcher.
@@ -6479,6 +6501,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_secondary_limit_stops_only_the_affected_account_in_this_pass() {
+        let (service, source, sink) = service().await;
+        let id = thread("th_limits");
+        watched(&service, &sink, &id).await;
+        for (account, n) in [("acct_1", 8), ("acct_2", 9)] {
+            service.link_known(&id, account, &repo(), n).await.unwrap();
+            service.watch(&id, &repo(), n).await.unwrap();
+        }
+        source.reset_calls();
+        source.set(|state| state.error = Some(PrSourceError::RateLimited { retry_after: None }));
+        service.poll_once().await;
+        assert_eq!(source.get_pr_calls(), 2);
+        service
+            .link_known(&id, "acct_1", &repo(), 10)
+            .await
+            .unwrap();
+        service.watch(&id, &repo(), 10).await.unwrap();
+        assert_eq!(source.get_pr_calls(), 2);
+    }
+
+    #[tokio::test]
     async fn secondary_throttles_back_off_until_a_successful_poll() {
         let (service, source, sink) = service().await;
         watched(&service, &sink, &thread("th_secondary")).await;
@@ -6521,7 +6564,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_shared_thread_groups_news_while_a_shared_account_serializes_delivery() {
+    async fn a_shared_thread_groups_news_but_a_stalled_send_does_not_block_the_next_thread() {
         for (second, account) in [("same", "acct_2"), ("other", "acct_1")] {
             let (service, source, sink) = service().await;
             watched(&service, &sink, &thread("same")).await;
@@ -6550,11 +6593,16 @@ pub(crate) mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(
-                source.get_pr_calls(),
-                if second == "same" { 2 } else { 1 },
-                "only a shared thread needs another read before delivery"
-            );
+            if second == "other" {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while sink.wakes().is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the next thread was notified during a stalled delivery");
+            }
+            assert_eq!(source.get_pr_calls(), 2);
             release.send(()).unwrap();
             poll.await.unwrap();
             assert_eq!(source.get_pr_calls(), 2);
