@@ -2146,7 +2146,7 @@ fn commit_pinned(
         if !attempted {
             return Err(error);
         }
-        return Err(undo_staging(workspace, &target, &backup, error, backups));
+        return Err(undo_staging(&plan, &backup, error, backups));
     }
 
     // The commit landed. Nothing below may report it as failed: a retry would
@@ -2261,27 +2261,31 @@ const MAYBE_STAGED: &str = "Files rein staged for this commit may still be stage
 /// a commit that landed after all keeps its index, and so does a branch that
 /// a hook or another git moved.
 fn undo_staging(
-    workspace: &Path,
-    target: &CommitTarget,
+    plan: &CommitPlan<'_>,
     backup: &git::IndexBackup,
     error: GitActionError,
     backups: Option<&Path>,
 ) -> GitActionError {
+    let &CommitPlan {
+        workspace, target, ..
+    } = plan;
     let recover = |failure: GitActionError| match backups.and_then(|root| backup.recovery(root)) {
         Some(note) => failure.with_note(&note),
         None => failure,
     };
     if !backup.added() {
-        // Only a hook or another writer could have changed this index.
-        // Offer inspection without ever overwriting the newer staging.
+        // An `add` that failed can have staged some of its files. Otherwise only
+        // a hook or another writer could have changed this index. Offer
+        // inspection without ever overwriting the newer staging.
+        let note = if plan.include_unstaged || plan.paths.is_some() {
+            MAYBE_STAGED
+        } else {
+            "The index may have changed. Review the staged files before retrying."
+        };
         return if backup.untouched(workspace, STATUS_TIMEOUT) {
             error
         } else {
-            recover(
-                error.with_note(
-                    "The index may have changed. Review the staged files before retrying.",
-                ),
-            )
+            recover(error.with_note(note))
         };
     }
     // The commit's own budget may be what ran out.

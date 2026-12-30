@@ -274,14 +274,12 @@ async fn a_task_rechecks_the_agent_after_waiting_for_the_switch_gate() {
 async fn a_held_queue_keeps_one_run_per_task() {
     let (manager, thread_id, _sent, _workspace) = stopped_thread(&["one"]).await;
     let send = async |task: &str, text: &str| {
+        let run = ScheduledRun {
+            provider: Some((HarnessKind::Codex, None)),
+            ..scheduled_run(task, "task-model")
+        };
         manager
-            .send_scheduled_message(
-                &thread_id,
-                text.to_owned(),
-                None,
-                scheduled_run(task, "task-model"),
-                None,
-            )
+            .send_scheduled_message(&thread_id, text.to_owned(), None, run, None)
             .await
             .expect("scheduled run")
             .queued_message_id
