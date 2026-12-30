@@ -335,7 +335,7 @@ pub(super) struct Work {
     projects: Tail,
     slots: Arc<Semaphore>,
     requests: Arc<Semaphore>,
-    replies: Arc<Semaphore>,
+    pub(super) replies: Arc<Semaphore>,
     reviews: Arc<Semaphore>,
     pub(super) generation: watch::Sender<()>,
 }
@@ -653,6 +653,47 @@ impl Gate {
     }
 
     pub(super) async fn answer(&self, id: u64, text: String) -> Result<(), ()> {
+        self.enqueue(id, text, None).await
+    }
+
+    // Keep the byte charge through the last fragment or until the queued
+    // reply is dropped. A full queue can refuse a read, never a landed write.
+    async fn answer_deferred(&self, id: u64, mut text: String, replies: &Semaphore, write: bool) {
+        if text.len() > BYTES {
+            text = error_frame(
+                id,
+                ProtoError::plain(
+                    ProtoErrorCode::InvalidRequest,
+                    "response exceeds the connection byte budget",
+                ),
+            );
+        }
+        let mut session = self.generation.clone();
+        let budget = match replies.try_acquire_many(text.len() as u32) {
+            Ok(permit) => permit,
+            Err(_) => {
+                if !write {
+                    text = busy(id);
+                }
+                tokio::select! {
+                    _=session.changed()=>return,
+                    permit=replies.acquire_many(text.len() as u32)=>permit.expect("connection budget"),
+                }
+            }
+        };
+        let (written, accepted) = oneshot::channel();
+        if self.enqueue(id, text, Some(written)).await.is_ok() {
+            let _ = accepted.await;
+        }
+        drop(budget);
+    }
+
+    async fn enqueue(
+        &self,
+        id: u64,
+        text: String,
+        written: Option<oneshot::Sender<()>>,
+    ) -> Result<(), ()> {
         let mut session = self.generation.clone();
         let room = tokio::select! {
             biased;
@@ -668,7 +709,17 @@ impl Gate {
         }
         self.account.publish(&self.state, |result| match result {
             Ok(()) => {
-                room.send(self.reply(text));
+                room.send(if written.is_some() {
+                    Outbound::Reply {
+                        permission: self.permission(),
+                        text,
+                        paired: self.tx.paired.clone().map(Box::new),
+                        bulk: false,
+                        written,
+                    }
+                } else {
+                    self.reply(text)
+                });
                 Ok(())
             }
             Err(error) => {
@@ -817,6 +868,8 @@ impl Connection {
         let view = self.git_view.clone();
         let limit = self.frame_limit();
         let permission = gate.work_permission(&body);
+        let write = durable_write(&body);
+        let replies = self.reads.replies.clone();
         // Reserve a settings ticket at admission, before any asynchronous work.
         enum Task {
             Worktree(handlers::worktrees::Deferred),
@@ -886,7 +939,8 @@ impl Connection {
                 }
             })
             .await;
-            let _ = gate.answer(id, outcome_frame(id, result, limit)).await;
+            gate.answer_deferred(id, outcome_frame(id, result, limit), &replies, write)
+                .await;
         });
         None
     }
@@ -1121,9 +1175,8 @@ impl Connection {
             drop((access, done));
             // Hold the charge through the actual write, including a
             // fragmented reply. A replacement drops the old writer.
-            tokio::select! {
-                _ = cancel.changed() => return,
-                result = accepted => if result.is_err() { return; }
+            if accepted.await.is_err() || !matches!(cancel.has_changed(), Ok(false)) {
+                return;
             }
             drop(budget);
             if let Some((late, host, workspace, path, listing_id)) = pending {
@@ -1173,10 +1226,7 @@ impl Connection {
                         })
                         .is_ok()
                     {
-                        tokio::select! {
-                            _ = cancel.changed() => {},
-                            _ = accepted => {},
-                        }
+                        let _ = accepted.await;
                     }
                 }
             }

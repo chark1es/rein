@@ -8924,6 +8924,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_deferred_answer_charges_its_bytes_until_the_writer_drops_it() {
+        let (_data, state, _) = replay_fixture().await;
+        let (conn, mut rx) = replay_connection(&state, 4);
+        let replies = conn.reads.replies.clone();
+        let capacity = replies.available_permits();
+        assert!(
+            conn.after_saves(1, 1, ClientRequest::ListWorktrees)
+                .is_none()
+        );
+        let reply = rx.recv().await.unwrap();
+        let Outbound::Reply { text, .. } = &reply else {
+            panic!("expected a charged reply")
+        };
+        assert_eq!(replies.available_permits(), capacity - text.len());
+        drop(reply);
+        let _all = replies.acquire_many(capacity as u32).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn deferred_actions_hold_capacity_after_the_last_save() {
         let (_data, state, _) = replay_fixture().await;
         let (mut conn, _rx) = replay_connection(&state, 4);
