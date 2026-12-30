@@ -638,11 +638,15 @@ export function NewThreadView() {
         (!hostChosen.current && session.snapshot().host !== first.host_id)
       ) {
         hostChosen.current = false;
+        const before = slotHostOf(session.snapshot());
         showDraft(session.rebindHost(first.host_id));
+        // A start that still runs is the other slot's, and goes on: this one is free.
+        if (slotHostOf(session.snapshot()) !== before) setActiveStart(null);
       }
     }
-    // `starting` is never reset here: a host list or harness refresh during a
-    // slow start must not re-enable Start (a second click would start twice).
+    // For the slot it was, `starting` is never reset here: a host list or harness
+    // refresh during a slow start must not re-enable Start (a second click would
+    // start twice).
   }, [
     open,
     onlineHosts,
@@ -2399,7 +2403,7 @@ export function NewThreadView() {
           <DictationButton
             // The box follows the host and folder slot; a recording started
             // for one slot never lands in another.
-            scope={open ? `${boundHost}/${workspace}` : ""}
+            scope={open ? JSON.stringify([slotHost, workspace]) : ""}
             project={boundHost ? { host: boundHost, path: chat ? null : workspacePath } : null}
             target={textareaRef}
             onChange={updatePrompt}
