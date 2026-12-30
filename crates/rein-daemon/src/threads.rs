@@ -9639,7 +9639,19 @@ impl ThreadManager {
     }
 
     async fn check_restore_overlap(&self, workspace: &Path) -> Result<(), ManagerError> {
-        let paths = self.recovery_paths();
+        // A file rewind affects checkouts. A missing sidebar project on
+        // a damaged row does not make its known checkout ambiguous.
+        let paths = self.inner.quarantined.get().and_then(|held| {
+            let mut paths = Vec::new();
+            for row in held.values() {
+                paths.push(row.workspace.clone()?);
+                paths.extend(self.folder_checkouts(&row.id));
+            }
+            paths
+                .iter()
+                .all(|path| Path::new(path).is_absolute())
+                .then_some(paths)
+        });
         if paths.as_ref().is_some_and(Vec::is_empty) {
             return Ok(());
         }
@@ -33347,6 +33359,10 @@ mod tests {
         assert!(!manager.owns_damaged_descendant(&ThreadId::new("unrelated")));
         assert!(manager.recovery_holds_folder(held_folder.path()).await);
         assert!(manager.folder_in_use(held_folder.path()).await);
+        manager
+            .check_restore_overlap(workspace.path())
+            .await
+            .expect("a separate worktree is safe");
         for path in [
             held_folder.path().join("nested"),
             held_folder.path().parent().unwrap().to_owned(),
