@@ -185,6 +185,7 @@ import {
   foldEvent,
   foldEvents,
   isRealTurn,
+  messageExists,
   type PendingMessage,
   prependEarlier,
   type StreamTurn,
@@ -8158,6 +8159,44 @@ function release(entry: OutboxEntry): void {
   entry.held = false;
 }
 
+/**
+ * Whether the transcript already holds a message whose answer was lost: its
+ * item carries the id it was sent with (`clientItemId`).
+ */
+function delivered(entry: OutboxEntry): boolean {
+  const log = entry.maybeSent ? sliceFor(entry.machine)?.logs[entry.threadId] : undefined;
+  return log !== undefined && messageExists(log, entry.localId);
+}
+
+/** It arrived after all: nothing of it is waiting, shown or stored any more. */
+function settleDelivered(entry: OutboxEntry): void {
+  dequeue(entry);
+  unsent.delete(entry.localId);
+  release(entry);
+  report(entry, "sent");
+  patchPending(entry.machine, entry.threadId, entry.localId, null);
+}
+
+/** Each doubtful message's log when it was last looked through for it. */
+const searched = new WeakMap<OutboxEntry, ThreadLog>();
+
+/**
+ * Settles messages kept as maybe delivered once their transcript shows them,
+ * by an event or when the thread is read: one that left the screen as a
+ * delivered row must not come back as "May have been delivered" (ADR-297).
+ */
+function settleArrived(): void {
+  if (unsent.size === 0 && !outbox.some((entry) => entry.maybeSent)) return;
+  for (const entry of [...outbox, ...unsent.values()]) {
+    if (!entry.maybeSent) continue;
+    const log = sliceFor(entry.machine)?.logs[entry.threadId];
+    if (!log || searched.get(entry) === log) continue;
+    searched.set(entry, log);
+    if (delivered(entry)) settleDelivered(entry);
+  }
+}
+store.subscribe(settleArrived);
+
 /** Whether a computer's own connection is up; a computer not connected is not. */
 function connectionOnline(machine: MachineKey | null): boolean {
   return sliceFor(machine)?.connection.status === "online";
@@ -8268,6 +8307,10 @@ async function attemptSend(entry: OutboxEntry): Promise<SendAttempt> {
  * delivered when it may already be in the thread.
  */
 function keepUnsent(entry: OutboxEntry, reason: UnsentReason): void {
+  if (delivered(entry)) {
+    settleDelivered(entry);
+    return;
+  }
   dequeue(entry);
   entry.held = true;
   persistHeld(entry, reason);
@@ -8404,6 +8447,8 @@ async function pumpOutbox(
           continue;
         }
         flushEvents();
+        // Delivered before its answer was lost: there is nothing to decide.
+        if (!outbox.includes(entry)) continue;
         const running = sliceFor(machine)?.threads[threadId]?.active_turn_id ?? null;
         if (!entry.observedTurn || running !== entry.observedTurn) {
           report(entry, "queued");
