@@ -54,6 +54,9 @@ function isSecondHalf({ on, down }: Press, now: number): boolean {
 /** A click follows its pointer at once, or after the wait for a double tap. */
 const CLICK_LATE_MS = 1_000;
 
+/** A press can wait this long for a page that stood still, in ms. */
+const LATE_PRESS_MS = 10_000;
+
 /** What every pointer that is down, or was a moment ago, went down on: anywhere in the window. */
 const wentDownOn = new Map<number, { target: EventTarget | null }>();
 
@@ -233,9 +236,10 @@ export function usePress({ asks = false }: { asks?: boolean | string } = {}) {
     const pointer = ended.find((press) => press.down);
     const now = event?.timeStamp ?? pointer?.down?.at ?? 0;
     const second = pointer !== undefined && isSecondHalf(pointer, now);
-    // Some webviews count an event's time from another start: far off says nothing.
+    // A press from before it was there can come late, from a page that stood still. Some
+    // webviews count an event's time from another start: far off says nothing.
     const age = (pointer?.down?.at ?? Number.POSITIVE_INFINITY) - shownAt.current;
-    const unread = Math.abs(age) < SECOND_PRESS_MS;
+    const unread = age > -LATE_PRESS_MS && age < SECOND_PRESS_MS;
     if (
       !second &&
       !unread &&

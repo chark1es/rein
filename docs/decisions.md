@@ -23467,6 +23467,8 @@ page one.
   touched here follows the saved task while the form is open. When both sides changed the same thing,
   nothing is sent until the person has been told and saves again, and a further change asks again.
   A value that arrives, also as the answer to another field's save, never replaces words being typed.
+- **A save that would replace a change made elsewhere asks first,** and its warning names each field. It asks again
+  until every field that it would replace now was named: a yes counts only for what was on screen.
 - **An answer belongs to the opening it was sent from.** Each opening of an editor is a session. A late
   save closes only its own, and only if nothing was written since; otherwise the words stay as a
   change to what was saved.
