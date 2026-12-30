@@ -76,7 +76,8 @@ All notable changes to rein are recorded here. The format follows
   answer is lost, it says that it could not confirm the push or commit, not that it failed.
 - **Work goes to its own computer.** A waiting reply, a start or a draft goes only to the computer it was
   written for, and is sent once, also with two windows open or after an update. After a restored backup rein
-  asks first in most cases. Signing out clears the account's saved threads, images and unsaved edits.
+  asks first in most cases. A message that was not sent says why. Signing out clears the account's saved
+  threads, images and unsaved edits, and keeps what you have open on your own computer.
 - **Pull request watches** tell an agent of each check, review and merge once, also after a restart, and
   wait for workflows that GitHub still has in line.
 - **Scheduled tasks** survive restarts without running twice. A one-time task that could not start is tried
@@ -84,7 +85,10 @@ All notable changes to rein are recorded here. The format follows
 - **Search** opens the very message it found, and finds more accented and Greek text and either kind of
   apostrophe. File suggestions appear while a large project is still being scanned.
 - **Terminal.** Closing a running one asks first. A paste runs once, and is dropped instead of run late when
-  the connection was lost.
+  the connection was lost. One that arrives right after you cancelled it is offered in a notice.
+- **Requests that move up.** Approve, Confirm and the like ignore a press in the first moment after another
+  request made room, so it never counts for the wrong one.
+- **Revert all** says how many of the files you have not been shown yet.
 - Settling a thread with the new-thread draft open leaves the draft open.
 - Every icon button shows rein's own tip, also to say why it is off.
 - Android: rein stops redialling while put away, unless a reply, new thread or upload is waiting.
@@ -127,11 +131,25 @@ All notable changes to rein are recorded here. The format follows
 - A file that is too large to show is no longer drawn as deleted, and Revert leaves it alone.
 - OpenCode keeps replies, questions and approvals after a lost connection.
 - Dictation set to stay on this computer never goes to an outside service because a model is missing.
-- Questions that Codex marks as secret are no longer asked in the conversation.
+- Questions that Codex marks as secret are asked on a private card, not in the conversation. Older answers
+  that may be secret are hidden.
 - After a double click or a held button, Approve, Start and Discard act only on what you pressed them for.
 - With several accounts on a code host, an issue is changed only as the account its project uses now.
 - When you lose access to a repository, its issues and pull requests disappear from the page.
-- File rewind works on drives with fixed permissions, and keeps edits made meanwhile.
+- File rewind works on drives with fixed permissions, and keeps edits made meanwhile, also after an
+  interruption.
+- Removing a code host or tracker account takes effect at once, also while a change with it is running.
+- An unsaved edit of a queued message shows in every window, and comes back as a draft if the message starts
+  without it. A review comment changed in two windows keeps both texts.
+- A double click on Settle, Un-settle or Wake acts on one thread, and undo takes back what you did last.
+- Dialogs for MCP servers, skills and `rein.json` approvals stay with the computer they were opened for. An
+  import of several MCP servers does as well, and names the ones rein already has.
+- Two scheduled tasks with the same prompt keep their own models.
+- A window left open across a sign-out asks to be reloaded before it adds or removes a computer. Unsent text
+  from an older version comes back when you sign in to the same account again.
+- An interrupted clone is cleaned up only when everything in it comes from Git, and can be cloned again under
+  the same name.
+- An agent that continues a project's latest conversation never gets an older one by mistake.
 
 ## 2.10.0 — 2026-12-28
 
