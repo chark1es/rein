@@ -2626,7 +2626,9 @@ fn stage_and_commit(
 
 /// A staged-only selection names files to keep excluded ones out. Of those
 /// named, only files shown as partly staged may be taken whole. Ask Git for
-/// the actual paths, even when the status list was cut short.
+/// the actual paths, even when the status list was cut short. Counted, not
+/// listed: without the refresh, which would rewrite the index, `--name-only`
+/// names a file that was only touched, too.
 fn refuse_new_unstaged(
     workspace: &Path,
     paths: &[String],
@@ -2643,16 +2645,18 @@ fn refuse_new_unstaged(
             "--relative",
             "--no-renames",
             "--ignore-submodules=dirty",
-            "--name-only",
+            "--numstat",
             "-z",
             "--",
         ];
         args.extend(batch.iter().map(String::as_str));
         let diff = git::run_bytes_with_timeout(workspace, &args, budget.read()?)
             .map_err(|error| budget.read_error(error))?;
+        // `<added> TAB <deleted> TAB <path>`; a path can have tabs of its own.
         if let Some(path) = diff
             .split(|byte| *byte == 0)
-            .find(|path| !path.is_empty() && !allowed.contains(path))
+            .filter_map(|row| row.splitn(3, |byte| *byte == b'\t').nth(2))
+            .find(|path| !allowed.contains(path))
         {
             return Err(GitActionError::Conflict(format!(
                 "{} now has unstaged changes. Review the selected files before committing.",

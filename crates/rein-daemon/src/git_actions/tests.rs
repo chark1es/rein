@@ -455,6 +455,28 @@ fn a_staged_selection_refuses_unseen_edits_before_adding_anything() {
         assert_eq!(repo.git(&["write-tree"]), index);
     }
 
+    // A file that was only touched has nothing new in it: what is staged of it goes.
+    repo.write("a.txt", "staged a\n");
+    let touched = std::fs::File::options()
+        .write(true)
+        .open(repo.path().join("a.txt"))
+        .unwrap();
+    touched
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    commit_pinned(
+        repo.path(),
+        "Touched",
+        false,
+        Some(&paths[..1]),
+        Some(&paths[..0]),
+        None,
+        None,
+    )
+    .expect("nothing new in it");
+    assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "staged a");
+    repo.write("a.txt", "newer a\n");
+
     // Once warned, the person can take a whole, keeping b staged as it was.
     commit_pinned(
         repo.path(),
