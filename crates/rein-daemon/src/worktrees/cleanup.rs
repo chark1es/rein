@@ -393,6 +393,9 @@ impl Inner {
         days: u16,
         now: DateTime<Utc>,
     ) -> Result<Vec<ThreadSummary>, Keep> {
+        if self.threads.recovery_holds_folder(&folder.real).await {
+            return Err(Keep::refused("a thread using this folder needs repair"));
+        }
         let threads = self.threads.list_threads(&thread_filter()).await;
         let schedules = lock(&self.schedules).clone();
         let tasks = match schedules {

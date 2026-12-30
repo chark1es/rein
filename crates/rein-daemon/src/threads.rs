@@ -33089,6 +33089,7 @@ mod tests {
         let host = HostId::new("host_test");
         let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
         let pool = journal.sql_pool().unwrap();
+        let held_folder = tempfile::tempdir().unwrap();
         let fields = [
             "moves_json",
             "queued_json",
@@ -33108,6 +33109,7 @@ mod tests {
                 Utc::now(),
             );
             meta.start_id = Some(field.to_owned());
+            meta.workspace_path = held_folder.path().to_string_lossy().into_owned();
             if field != "healthy" {
                 meta.parent_thread_id = Some(ThreadId::new("healthy"));
             }
@@ -33140,6 +33142,7 @@ mod tests {
                 .is_some()
         );
         let workspace = tempfile::tempdir().unwrap();
+        assert!(manager.recovery_holds_folder(held_folder.path()).await);
         for field in &fields[..fields.len() - 1] {
             let id = ThreadId::new(*field);
             assert!(manager.thread_summary(&id).await.is_none());
@@ -33202,6 +33205,7 @@ mod tests {
             .unwrap();
         let manager =
             open_test_manager_with_journal(FakeHarness::new(), host, journal.clone()).await;
+        assert!(!manager.recovery_holds_folder(held_folder.path()).await);
         for field in fields {
             assert!(
                 manager

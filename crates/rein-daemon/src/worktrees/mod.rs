@@ -1324,6 +1324,13 @@ impl Inner {
         }
         // Any thread working in the entry, listed or not, compared exactly as
         // the selection compares (the listed path; its normalised form too).
+        if self
+            .threads
+            .recovery_holds_folder(Path::new(&entry.path))
+            .await
+        {
+            return Some(LiveUse::ThreadWorkspace);
+        }
         let mut workspace_thread = false;
         let threads = self.threads.list_threads(&thread_filter()).await;
         let listed = PathBuf::from(&entry.path);
