@@ -284,5 +284,10 @@ describe("work kept on this device", () => {
     vi.advanceTimersByTime(2 * page.KEPT_WORK_EXPIRY_MS);
     await vi.waitFor(() => expect(stored()).toEqual(["newer"]));
     await vi.waitFor(() => expect(page.kept.holds(owner, ["a"])).toBe(false));
+
+    // And at a start at which no computer answers.
+    vi.setSystemTime(Date.now() + DRAFT_MAX_AGE_MS);
+    (await openPage()).savedThreads();
+    await vi.waitFor(() => expect(stored()).toEqual([]));
   });
 });

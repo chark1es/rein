@@ -18,7 +18,7 @@ import {
   PHONE_IMAGE_LIMITS,
   type SavedImage,
 } from "./imageCache";
-import { dropWorkOrigins, forgetAllWork, forgetWorkOf } from "./keptWork";
+import { dropWorkOrigins, forgetAllWork, forgetWorkOf, startKeptWork } from "./keptWork";
 import { ThreadCache } from "./threadCache";
 
 /** The store; `undefined` until first asked for, `null` where there is none. */
@@ -86,6 +86,8 @@ export function savedThreads(): ThreadCache | null {
   if (threadCache === undefined) {
     const backend = indexedDbBackend();
     threadCache = backend ? new ThreadCache(backend) : null;
+    // The app asks for its saved threads as it starts.
+    if (backend) startKeptWork();
     if (threadCache) threadCache.onHostGone = forgetImagesOf;
   }
   return threadCache;

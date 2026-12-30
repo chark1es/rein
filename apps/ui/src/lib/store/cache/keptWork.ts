@@ -133,6 +133,14 @@ function inTurn<T>(step: (db: Database) => Promise<T>): Promise<T> {
   return next;
 }
 
+/**
+ * Deletes what is too old at the app's start and every hour from then on,
+ * whether or not a computer answers or the IDE is opened.
+ */
+export function startKeptWork(): void {
+  void inTurn(async () => undefined).catch(() => undefined);
+}
+
 let channel: BroadcastChannel | null | undefined;
 
 /** The windows of this app on this device; each only hears the others. */
