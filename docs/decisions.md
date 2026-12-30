@@ -22538,7 +22538,8 @@ covered only a browser tab, and not a process that is killed.
 2. **It has an IndexedDB database of its own beside the saved threads** (`lib/store/cache/keptWork.ts`).
    `localStorage` could still be written while a page closes, but has no transactions: another tab's
    waiting write came back after a sign-out. What was typed in the last moment before a reload is
-   therefore asked about instead.
+   therefore asked about instead. It is rare: what usually comes before a reload or a close, the pointer
+   leaving the page, a shortcut's first key or the window losing the focus, stores what waits.
 3. **Forgetting wins over every write, by the fence of ADR-297.** `Fence` had one generation, for signing
    out. It now also has one for each target and host key. A connection gets a pass at its hello: the
    generations as they are then. Every write compares its pass inside its own transaction. Signing out,
@@ -22550,9 +22551,10 @@ covered only a browser tab, and not a process that is killed.
 4. **It is the person's words, so nothing else deletes it but a month without a change.** A row keeps the
    words apart from what came from the computer: the text and etag an edit is based on, the lines a
    comment quotes. `keptDataAccess` decides about a computer that refuses this device. `hide` shows
-   nothing in the IDE and changes nothing. `delete` drops only what came from the computer, and so does
-   a computer leaving the account without the person having removed it here. The words are offered in the
-   list of what was not sent (`HiddenComputers.tsx`).
+   nothing in the IDE and changes nothing. `delete` drops only what came from the computer. A computer
+   that the account does not name any more, removed on another device, is on the same list with its own
+   reason (`noteLeft`) and is `delete` at once. Either way the words are offered with the drafts and
+   replies that were not sent (`HiddenComputers.tsx`). They go by their own age once the computer left.
 5. **An edit comes back as an unsaved tab with the etag it was based on.** The file is then read like any
    other tab's, and the conflict checks that were there decide the rest. An edit whose base was dropped
    carries an etag no file has, so its save is always a conflict. Only a whole text confirms an edit: a
@@ -22574,8 +22576,6 @@ covered only a browser tab, and not a process that is killed.
 
 - Code a person is editing lies unencrypted in the browser's storage until it is saved, up to 30 days.
   `PRIVACY.md` says so.
-- What is kept for a computer that left the account elsewhere is not offered anywhere until that computer
-  is back, and goes after the month.
 - A tab left open while another one removed a computer saves nothing more of it, also once it is added
   back, until the tab is loaded again or learns itself that the computer left.
 - Undo history does not survive a reload; a phone still does not apply an update over an unsaved edit.

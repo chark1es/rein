@@ -328,8 +328,9 @@ that computer's. If the browser refuses that deletion, what is left goes as old 
 unchanged for 30 days is deleted when the app starts, and once an hour while it is open. For a
 computer that refuses the device, or that left your account in another way than on this device, the
 version an edit is based on and the quoted lines are deleted with its saved threads, and your own
-text stays for those 30 days. For one that refuses the device, the app lists it for you to copy or
-discard. Nothing of this is kept for a computer you added over SSH.
+text stays for those 30 days. The app then lists it for you to copy or discard, with the drafts and
+replies you did not send there. To name a computer that left your account, the device remembers its
+name and an id of it for 30 days. Nothing of this is kept for a computer you added over SSH.
 
 An edit or a comment that looks like it holds a secret is not stored. The app goes by the name of
 the file, the one from before a rename too when a diff shows it (such as `.env`, `.git-credentials`

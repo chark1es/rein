@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { recordEdit, stepEdit } from "@/features/composer/draftUndo";
 
-import { endRefusals, keptDataAccess, noteRefusal, REFUSED_KEEP_MS } from "../refusals";
+import { endRefusals, keptDataAccess, noteRefusal, REFUSED_KEEP_MS, refusalOf } from "../refusals";
 import { memoryBackend } from "./backend";
 import {
   forgetLongRefused,
@@ -108,12 +108,13 @@ describe("a computer that refuses this device (ADR-297)", () => {
     expect((await cache.loadTarget("paired:key_a"))?.hostKey).toBe("journal:jrn_a");
   });
 
-  it("deletes at once on the account's own answer, Remove or a sign-out, which end the record", async () => {
+  it("deletes at once on the account's own answer, Remove or a sign-out", async () => {
     noteRefusal("machine:m_1", about);
     noteRefusal("machine:m_2", about);
     forgetRemovedMachines(["m_2"]);
     expect(await cache.loadTarget("machine:m_1")).toBeNull();
-    expect(keptDataAccess("machine:m_1")).toBe("use");
+    // Not refusing any more: it left the account, and only unsent words are offered.
+    expect(refusalOf("machine:m_1")).toMatchObject({ name: "atlas", left: true });
     expect(keptDataAccess("machine:m_2")).toBe("hide");
     await forgetSavedTarget("machine:m_2");
     expect(await cache.loadTarget("machine:m_2")).toBeNull();
@@ -122,10 +123,12 @@ describe("a computer that refuses this device (ADR-297)", () => {
     noteRefusal("machine:m_3", about);
     await forgetSavedThreads();
     expect(keptDataAccess("machine:m_3")).toBe("use");
+    expect(refusalOf("machine:m_1")).toBeNull();
   });
 });
 
 describe("forgetRemovedMachines", () => {
+  afterEach(() => endRefusals(() => true));
   const saved = { ...host, hostKey: "journal:jrn_a", machineId: "m_1" };
 
   it("stops the still-connected session from writing a removed machine back", async () => {

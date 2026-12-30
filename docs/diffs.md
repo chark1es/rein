@@ -139,11 +139,14 @@ are there once the computer answers.
 - **A computer that refuses this device hides them.** The notice after the thread list offers them for
   copying or discarding. After 7 days the version an edit was based on goes, and the lines a comment
   quotes; your words stay. If the computer accepts this device again, such an edit is a conflict.
+- **A computer removed from your account on another device** keeps your words here too. The same notice
+  says that it is no longer in your account, and offers them for up to 30 days.
 - **Some work is not kept:** edits past about 20 million characters in all, storage that is full or
   blocked, a file another window has other unsaved text for, a computer you added over SSH, and
   anything that may hold a secret, by the file's name or by what the text says. It stays in the
   window, and a browser asks before you close or reload the page. It also asks when what you typed a
-  moment ago is still being stored. The desktop and phone apps have no such question.
+  moment ago is still being stored. That is rare: it is stored at once when the pointer leaves the page,
+  a shortcut begins, or the window loses the focus. The desktop and phone apps have no such question.
 
 ## Reading the pane
 

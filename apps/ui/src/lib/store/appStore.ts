@@ -205,7 +205,9 @@ import {
   noteRefusal,
   onRefusalsChange,
   refusalOf,
+  refuses,
   setKeptDataTarget,
+  setKnownComputers,
 } from "./refusals";
 import { forgetStreamPlaces } from "./streamPlaces";
 import { mergeThreadList } from "./threadList";
@@ -3936,6 +3938,12 @@ function imageHostOf(app: object): string | null {
 
 setImageHost(imageHostOf);
 setKeptDataTarget((key) => cacheTargetFor(key) ?? key);
+setKnownComputers(() =>
+  Object.values(getState().machines).flatMap(({ key, name }) => {
+    const target = cacheTargetFor(key);
+    return target === null ? [] : [{ target, name, host: sliceFor(key)?.localHostId ?? null }];
+  }),
+);
 
 /** Where a computer's threads are saved on this device (ADR-094). */
 function cacheTargetFor(key: MachineKey): string | null {
@@ -4875,7 +4883,8 @@ function catchUpLog(threadId: ThreadId, log: ThreadLog): Promise<void> {
 function noteWorkOf(key: MachineKey | null, target: string | null, hostKey: string | null): void {
   // Under the name a refusal of it goes by (`setKeptDataTarget`).
   const at = target ?? key ?? LOCAL_MACHINE;
-  noteWorkOwner(key, hostKey === null ? null : { hostKey, target: at }, signedOutElsewhere);
+  const name = getState().machines[key ?? LOCAL_MACHINE]?.name ?? "";
+  noteWorkOwner(key, hostKey === null ? null : { hostKey, target: at, name }, signedOutElsewhere);
 }
 
 /**
@@ -4973,7 +4982,7 @@ function noteRefusedBy(key: MachineKey): void {
 /** One this tab is connected to accepts this device, whatever another tab was told. */
 function endRefusalsOfConnected(): void {
   for (const key of connectedMachines()) {
-    if (sliceFor(key)?.connection.status === "online" && refusalOf(key)) noteAccepted(key);
+    if (sliceFor(key)?.connection.status === "online" && refuses(key)) noteAccepted(key);
   }
 }
 onRefusalsChange(endRefusalsOfConnected);

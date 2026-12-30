@@ -4,12 +4,17 @@ import {
   expiredTargets,
   hostRefused,
   keptDataAccess,
+  LEFT_KEEP_MS,
   nextExpiry,
   noteAccepted,
+  noteLeft,
   noteRefusal,
   onRefusalsChange,
   REFUSED_KEEP_MS,
+  refusalOf,
+  refuses,
   setKeptDataTarget,
+  setKnownComputers,
 } from "./refusals";
 
 const ATLAS = "machine:atlas";
@@ -95,5 +100,49 @@ describe("what may be done with the data of a computer that refuses this device 
     expect(keptDataAccess(ATLAS, 1_000)).toBe("hide");
     noteAccepted(ATLAS);
     expect(keptDataAccess(ATLAS, 1_000)).toBe("use");
+  });
+});
+
+describe("a computer that left the account by somebody else's hand (ADR-309)", () => {
+  const NOVA = "machine:nova";
+  const nova = { target: NOVA, name: "nova", host: "host_nova" };
+  const listed =
+    (...targets: string[]) =>
+    (target: string) =>
+      target.startsWith("machine:") && !targets.includes(target);
+  afterEach(() => setKnownComputers(() => []));
+
+  it("is named with its host from then on, and used again once it is back", () => {
+    setKnownComputers(() => [nova, { target: "paired:key", name: "mine", host: null }]);
+    noteLeft(listed(NOVA), [], 1_000);
+    expect(refusalOf(NOVA)).toBeNull();
+    noteLeft(listed(), [], 2_000);
+    // Known by its record from here on, not by the list of connected ones.
+    setKnownComputers(() => []);
+    noteLeft(listed(), [], 3_000);
+    expect(refusalOf(NOVA)).toMatchObject({ name: "nova", host: "host_nova", left: true });
+    expect(refusalOf("paired:key")).toBeNull();
+    // What came from it goes at once, and its words by their own age.
+    expect(keptDataAccess(NOVA, 3_000)).toBe("delete");
+    expect([refuses(NOVA), hostRefused("host_nova")]).toEqual([false, false]);
+    noteLeft(listed(NOVA), [], 4_000);
+    expect(keptDataAccess(NOVA, 4_000)).toBe("use");
+  });
+
+  it("is told apart from one that refused, and forgotten after 30 days", () => {
+    noteRefusal(ATLAS, about, 1_000);
+    noteLeft(listed(), [], 2_000);
+    expect(refusalOf(ATLAS)).toMatchObject({ name: "atlas", left: true, since: 2_000 });
+    // A last refusal of it does not change the reason.
+    noteRefusal(ATLAS, { name: "", host: null }, 3_000);
+    expect(refusalOf(ATLAS)?.left).toBe(true);
+    expect(nextExpiry(3_000)).toBeNull();
+    noteLeft(listed(), [], 2_000 + LEFT_KEEP_MS);
+    expect(refusalOf(ATLAS)).toBeNull();
+  });
+
+  it("is named by the words left of it when nothing else knows it", () => {
+    noteLeft(listed(), [{ target: NOVA, name: "nova", host: null }], 1_000);
+    expect(refusalOf(NOVA)).toMatchObject({ name: "nova", left: true });
   });
 });

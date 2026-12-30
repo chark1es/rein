@@ -9,7 +9,7 @@
  * same rule, each in a database of its own.
  */
 
-import { endRefusals, expiredTargets, targetExpired } from "../refusals";
+import { endRefusals, expiredTargets, noteLeft, targetExpired } from "../refusals";
 import { IMAGES, indexedDbBackend } from "./backend";
 import type { Pass } from "./fence";
 import { tellThreadsForgotten } from "./forgotten";
@@ -264,9 +264,12 @@ export function forgetRemovedMachines(machineIds: Iterable<string>): void {
   const keep = new Set(machineIds);
   const gone = (target: string) =>
     target.startsWith("machine:") && !keep.has(target.slice("machine:".length));
-  endRefusals(gone);
-  // The account's answer, not the person's: unsaved words stay (`keptWork.ts`).
-  void dropWorkOrigins(gone);
+  // The account's answer, not the person's: what they wrote and did not send is
+  // kept, and offered under the name of the computer that left.
+  noteLeft(gone);
+  void dropWorkOrigins(gone).then((left) => {
+    if (left.length > 0) noteLeft(gone, left);
+  });
   tellThreadsForgotten(gone);
   void savedThreads()
     ?.keepMachines(keep)

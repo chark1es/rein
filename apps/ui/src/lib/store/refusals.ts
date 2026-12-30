@@ -9,6 +9,10 @@
  * connection deletes. {@link keptDataAccess} is the one place that decides;
  * everything kept per computer asks it.
  *
+ * A computer that left the account by somebody else's hand is kept in the same
+ * list ({@link noteLeft}): nothing that came from it stays, and for as long as a
+ * person's words are kept, they are offered in the same place.
+ *
  * Words the person wrote and that were not delivered are never deleted here,
  * whatever it answers: they are hidden with the rest, and offered for copying
  * or discarding (`HiddenComputers.tsx`).
@@ -18,16 +22,18 @@ import type { MachineKey } from "./machines";
 
 /** How long what is kept of a computer stays hidden before it is deleted. */
 export const REFUSED_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+/** How long a computer that left the account is named: no unsent words outlive this. */
+export const LEFT_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 
 /**
  * - `use`: show it, write to it.
  * - `hide`: neither show, use nor change it, and delete nothing.
- * - `delete`: hidden for {@link REFUSED_KEEP_MS}. What came from the computer
+ * - `delete`: hidden for {@link REFUSED_KEEP_MS}, or no longer in the account. What came from the computer
  *   goes; undelivered words stay hidden.
  */
 export type KeptDataAccess = "use" | "hide" | "delete";
 
-/** A computer that refuses this device, from its first refusal on. */
+/** A computer that refuses this device, from its first refusal on, or that left the account. */
 export type Refusal = {
   computer: MachineKey;
   /** When it first refused; a connection it accepts ends the record. */
@@ -36,6 +42,8 @@ export type Refusal = {
   name: string;
   /** Its daemon's host id, which drafts are kept under, when it was known. */
   host: string | null;
+  /** It does not refuse: it is no longer in the account, removed on another device. */
+  left?: boolean;
 };
 
 type Refusals = Readonly<Record<string, Refusal>>;
@@ -74,6 +82,7 @@ function parse(raw: string): Refusals {
                   since: value.since,
                   name: typeof value.name === "string" ? value.name : "",
                   host: typeof value.host === "string" ? value.host : null,
+                  ...(value.left === true ? { left: true } : {}),
                 },
               ],
             ]
@@ -117,6 +126,7 @@ function announce(): void {
 
 function accessOf(refusal: Refusal | undefined, now: number): KeptDataAccess {
   if (!refusal) return "use";
+  if (refusal.left) return "delete";
   return now - refusal.since >= REFUSED_KEEP_MS ? "delete" : "hide";
 }
 
@@ -148,8 +158,44 @@ export function noteRefusal(
   if (before && (before.host !== null || about.host === null)) return;
   write({
     ...refusals,
-    [target]: { ...about, computer, since: before?.since ?? now },
+    [target]: { ...before, ...about, computer, since: before?.since ?? now },
   });
+}
+
+/** A computer this device knows, by what its data is kept under. */
+type Known = { target: string; name: string; host: string | null };
+let knownComputers: () => readonly Known[] = () => [];
+
+/** The app store says which computers it knows. */
+export function setKnownComputers(list: () => readonly Known[]): void {
+  knownComputers = list;
+}
+
+/**
+ * The account's own answer, which `isGone` reads: computers it does not name any
+ * more left, and one that is back is used again. `others` are gone ones that
+ * only unsent words are left of.
+ */
+export function noteLeft(
+  isGone: (target: string) => boolean,
+  others: readonly Known[] = [],
+  now = Date.now(),
+): void {
+  const refusals = read();
+  const next: Record<string, Refusal> = {};
+  for (const [target, refusal] of Object.entries(refusals)) {
+    if (!refusal.left)
+      next[target] = isGone(target) ? { ...refusal, left: true, since: now } : refusal;
+    else if (isGone(target) && now - refusal.since < LEFT_KEEP_MS) next[target] = refusal;
+  }
+  for (const { target, name, host } of [...knownComputers(), ...others]) {
+    if (!isGone(target)) continue;
+    next[target] ??= { computer: target, since: now, name, host, left: true };
+  }
+  const isSame =
+    Object.keys(next).length === Object.keys(refusals).length &&
+    Object.entries(next).every(([target, refusal]) => refusals[target] === refusal);
+  if (!isSame) write(next);
 }
 
 /** An authenticated connection with the computer: what was hidden may be used again. */
@@ -177,6 +223,7 @@ export function expiredTargets(now = Date.now()): string[] {
 /** When the next hidden data is to be deleted; null when none waits. */
 export function nextExpiry(now = Date.now()): number | null {
   const waiting = Object.values(read())
+    .filter((refusal) => !refusal.left)
     .map((refusal) => refusal.since + REFUSED_KEEP_MS)
     .filter((at) => at > now);
   return waiting.length === 0 ? null : Math.min(...waiting);
@@ -184,7 +231,13 @@ export function nextExpiry(now = Date.now()): number | null {
 
 /** Whether drafts kept under `host` belong to a computer that refuses this device. */
 export function hostRefused(host: string): boolean {
-  return Object.values(read()).some((refusal) => refusal.host === host);
+  return Object.values(read()).some((refusal) => !refusal.left && refusal.host === host);
+}
+
+/** Whether `computer` itself refuses this device, rather than having left the account. */
+export function refuses(computer: MachineKey): boolean {
+  const refusal = refusalOf(computer);
+  return refusal !== null && !refusal.left;
 }
 
 /** Told when a computer is hidden, shown again, or its hidden data became due. */

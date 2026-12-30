@@ -33,6 +33,8 @@ export type WorkOwner = {
   readonly hostKey: string;
   /** What its data is kept under, as a refusal names it: `machine:<id>`, `paired:<key>`, `local`. */
   readonly target: string;
+  /** The computer's name at its hello, to name it by once it is gone. */
+  readonly name?: string;
   /** Leave to write for it, from its hello: a forget since then, in any tab, ends it. */
   readonly pass: Pass;
   /** The same, as far as this tab knows without looking: for what a view shows. */
@@ -55,6 +57,7 @@ type IndexRow = CacheRow & {
   kind: string;
   hostKey: string;
   target: string;
+  name?: string;
   revision: string;
   size: number;
   /** What came from the computer was dropped. */
@@ -202,7 +205,7 @@ function ownersChanged(): void {
  */
 export function noteWorkOwner(
   key: MachineKey | null,
-  daemon: Whose | null,
+  daemon: (Whose & { name?: string }) | null,
   signedOut: () => boolean,
 ): WorkOwner | null {
   const at = key ?? LOCAL_MACHINE;
@@ -214,10 +217,11 @@ export function noteWorkOwner(
   // The same daemon again: whatever is bound to it stays bound.
   const isSame = before?.hostKey === daemon.hostKey && before.target === daemon.target;
   if (isSame && before?.stillWanted()) return before;
-  const { hostKey, target } = daemon;
+  const { hostKey, target, name = "" } = daemon;
   const owner: WorkOwner = {
     hostKey,
     target,
+    name,
     // Read now: a computer forgotten from here on must stop what comes later.
     pass: passOf(() => inTurn(({ fence }) => fence.take([hostKey, target]))),
     stillWanted: () => !retired.has(owner) && !signedOut(),
@@ -307,15 +311,18 @@ export async function forgetWorkOf(target: string | null, hostKey: string | null
 /**
  * Drops what came from the computers `gone` picks by target, and keeps the
  * person's words. For whenever their saved threads go without the person having
- * asked for it (`keptDataAccess`, and a computer that left the account).
+ * asked for it (`keptDataAccess`, and a computer that left the account). Returns
+ * the computers it kept words of.
  */
-export async function dropWorkOrigins(gone: (target: string) => boolean): Promise<void> {
+export async function dropWorkOrigins(
+  gone: (target: string) => boolean,
+): Promise<{ target: string; name: string; host: null }[]> {
   for (const listener of [...forgetListeners]) listener("stripped", ({ target }) => gone(target));
+  const left = new Map<string, string>();
   await inTurn(async ({ backend }) => {
-    const rows = work(await backend.getAll("workIndex")).filter(
-      (row) => gone(row.target) && !row.stripped,
-    );
-    for (const { key, revision } of rows) {
+    const rows = work(await backend.getAll("workIndex")).filter((row) => gone(row.target));
+    for (const { target, name = "" } of rows) left.set(target, name || (left.get(target) ?? ""));
+    for (const { key, revision } of rows.filter((row) => !row.stripped)) {
       const stored = await backend.get<WorkRow>("work", key);
       if (!stored) continue;
       await backend.change("workIndex", (all) => {
@@ -334,6 +341,7 @@ export async function dropWorkOrigins(gone: (target: string) => boolean): Promis
       });
     }
   }).catch(() => undefined);
+  return [...left].map(([target, name]) => ({ target, name, host: null }));
 }
 
 /** A piece of work for a computer that refuses this device, as a person is offered it. */
@@ -505,8 +513,8 @@ export function createKeptWork<T>(
         const others = all.filter((row) => row.kind === kind && row.key !== key);
         if (others.reduce((sum, row) => sum + row.size, size) > maxChars) return null;
         settled = true;
-        const { hostKey, target } = owner;
-        const row = { key, kind, hostKey, target, revision, size, updatedAt: Date.now() };
+        const { hostKey, target, name } = owner;
+        const row = { key, kind, hostKey, target, name, revision, size, updatedAt: Date.now() };
         const stored: WorkRow = { key, ...split(value, partsOf(key)?.parts ?? []) };
         return {
           put: [

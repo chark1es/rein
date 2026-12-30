@@ -5,7 +5,13 @@ import { drafts } from "@/lib/drafts";
 import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { createKeptWork, resetKeptWorkForTests } from "@/lib/store/cache/keptWork";
-import { endRefusals, noteAccepted, noteRefusal, REFUSED_KEEP_MS } from "@/lib/store/refusals";
+import {
+  endRefusals,
+  noteAccepted,
+  noteLeft,
+  noteRefusal,
+  REFUSED_KEEP_MS,
+} from "@/lib/store/refusals";
 import { fakeIndexedDb } from "@/test/indexedDb";
 import { installPopupStubs } from "@/test/popups";
 import { reachDaemon } from "@/test/workOwner";
@@ -94,6 +100,23 @@ describe("a computer that refuses this device (ADR-297)", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Discard" })[0] as HTMLElement);
     await waitFor(() => expect(screen.getAllByRole("listitem")).toHaveLength(1));
     vi.unstubAllGlobals();
+  });
+
+  it("names one that left the account only while something for it is unsent", async () => {
+    drafts.writeThreadDraft("host_orion", "t_1", "Use the other API");
+    drafts.flush();
+    store.setState({ ...getState(), elsewhere: {} });
+    const { container } = render(<HiddenComputers />);
+    const known = { target: ORION, name: "orion", host: "host_orion" };
+    act(() => noteLeft((target) => target === ORION, [known]));
+    expect(container.textContent).toContain("orion is no longer in your account");
+    expect(container.textContent).not.toContain("accepts this device");
+    fireEvent.click(screen.getByRole("button", { name: "1 unsent" }));
+    expect(await screen.findByText(/or orion is back in your account/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(screen.queryByText("Use the other API")).toBeNull());
+    cleanup();
+    expect(render(<HiddenComputers />).container.textContent).toBe("");
   });
 
   it("leaves the reason of the computer in front to the connection notice", () => {

@@ -22,17 +22,20 @@ export type Unsent = {
   discard: () => void;
 };
 
-/** What was written for a computer that refuses this device, to copy or discard (ADR-297). */
+/** What was written for a computer that refuses this device, or left the account, to copy or discard. */
 export function UnsentDialog({
   open,
   onOpenChange,
   name,
+  left,
   unsent,
   onDiscarded,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   name: string;
+  /** It is no longer in the account. */
+  left: boolean;
   unsent: Unsent[];
   onDiscarded: () => void;
 }) {
@@ -43,7 +46,9 @@ export function UnsentDialog({
         <DialogHeader>
           <DialogTitle>{t("hiddenComputer.title", { name })}</DialogTitle>
           <DialogDescription>
-            {t(unsent.length > 0 ? "hiddenComputer.body" : "hiddenComputer.empty", { name })}
+            {t(`hiddenComputer.${unsent.length === 0 ? "empty" : left ? "leftBody" : "body"}`, {
+              name,
+            })}
           </DialogDescription>
         </DialogHeader>
         <DialogBody>

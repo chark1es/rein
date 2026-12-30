@@ -69,7 +69,8 @@ function useUnsent(target: string, refusal: Refusal): { unsent: Unsent[]; change
 
 /**
  * The computers that refuse this device (ADR-297): that their threads are
- * hidden and why, and the way to what was written for them and never sent.
+ * hidden and why, and the way to what was written for them and never sent. One
+ * that left the account stands here only for such words (ADR-309).
  * The one in front is named by the connection notice already, so here it
  * stands only for such words. It sits after the thread list, with the other
  * late notices (ADR-299).
@@ -91,7 +92,8 @@ function HiddenComputer({ target, refusal }: { target: string; refusal: Refusal 
   const [open, setOpen] = useState(false);
   const front = useApp((state) => state.focus === refusal.computer);
   const kept = useApp((state) => connectedMachines(state).includes(refusal.computer));
-  if (unsent.length === 0 && (front || !kept) && !open) return null;
+  const left = refusal.left === true;
+  if (unsent.length === 0 && (left || front || !kept) && !open) return null;
   const name = machineName(refusal.computer, refusal.name || undefined);
   const gone = keptDataAccess(refusal.computer) === "delete";
   return (
@@ -100,8 +102,8 @@ function HiddenComputer({ target, refusal }: { target: string; refusal: Refusal 
         <KeyRoundIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
       </span>
       <span className="grow">
-        <b>{t("connection.headline.authExpired", { name })}</b>{" "}
-        {t(gone ? "hiddenComputer.deleted" : "hiddenComputer.hidden")}
+        <b>{t(left ? "hiddenComputer.left" : "connection.headline.authExpired", { name })}</b>{" "}
+        {t(`hiddenComputer.${left ? "leftKept" : gone ? "deleted" : "hidden"}`)}
       </span>
       {unsent.length > 0 ? (
         <button
@@ -118,7 +120,7 @@ function HiddenComputer({ target, refusal }: { target: string; refusal: Refusal 
         open={open}
         title={t("hiddenComputer.title", { name })}
         onClose={() => setOpen(false)}
-        props={{ open, onOpenChange: setOpen, name, unsent, onDiscarded: changed }}
+        props={{ open, onOpenChange: setOpen, name, left, unsent, onDiscarded: changed }}
       />
     </div>
   );

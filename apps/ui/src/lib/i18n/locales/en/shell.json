@@ -908,6 +908,9 @@
   "hiddenComputer": {
     "hidden": "Its threads are hidden until it does.",
     "deleted": "Its saved threads were deleted after 7 days.",
+    "left": "{{name}} is no longer in your account",
+    "leftKept": "What you wrote for it and did not send stays here for up to 30 days.",
+    "leftBody": "{{name}} never got this. Copy what you still need. It stays here for up to 30 days, until you discard it or {{name}} is back in your account.",
     "unsent_one": "{{count, number}} unsent",
     "unsent_other": "{{count, number}} unsent",
     "title": "Not sent to {{name}}",

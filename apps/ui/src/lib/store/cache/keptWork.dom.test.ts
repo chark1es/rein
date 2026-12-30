@@ -233,8 +233,9 @@ describe("work kept on this device", () => {
     page.kept.write(owner, ["a"], "words|theirs");
     await page.kept.flush();
     page.forgetRemovedMachines(["m_2"]);
-    await page.kept.list(owner, []);
-    expect(rows()).toMatchObject([{ text: "words", origin: null }]);
+    await waitFor(() => expect(rows()).toMatchObject([{ text: "words", origin: null }]));
+    // Nothing but the words knows the computer, and it is named for them.
+    await waitFor(() => expect(page.refusalOf("machine:m_1")).toMatchObject({ left: true }));
   });
 
   it("is kept again for a computer added back, once a hello named it", async () => {
