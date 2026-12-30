@@ -557,6 +557,28 @@ describe("a daemon that takes a repeat as a second message", () => {
     await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));
   });
 
+  it("gets no reply by itself while an older build's list cannot be read, and gets it on Retry", async () => {
+    keep();
+    const page = await openWindow();
+    const getItem = Storage.prototype.getItem;
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+    ) {
+      if (key === `${HELD}host.t_1`) throw new Error("the disk is busy");
+      return getItem.call(this, key);
+    });
+    page.connect("jrn_a");
+    await vi.waitFor(() =>
+      expect(page.rows()).toMatchObject([
+        { unsent: true, uncertain: false, why: expect.stringContaining("store") },
+      ]),
+    );
+    expect(page.sent()).toEqual([]);
+    page.app.retryUnsentMessage("t_1", page.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));
+  });
+
   it("gets a reply whose copy could be marked in a storage that is full", async () => {
     keep();
     fake.daemon.answer = () => new Promise(() => undefined);

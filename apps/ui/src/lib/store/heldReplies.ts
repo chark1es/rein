@@ -216,7 +216,8 @@ function asItWas(there: HeldReply, { maybeSent, maybeSentUnkeyed, status }: Held
 /**
  * Writes (or rewrites) one held reply. False when the browser refused: the
  * reply is then only in memory, and goes when the app closes. False as well when it may
- * have left, and the old list still says to an older build that it never did.
+ * have left, and the old list still says to an older build that it never did, or cannot
+ * be read.
  */
 export function saveHeldReply(host: string, threadId: ThreadId, reply: HeldReply): boolean {
   try {
@@ -240,16 +241,19 @@ export function saveHeldReply(host: string, threadId: ThreadId, reply: HeldReply
 /**
  * A build from before ADR-315 reads the old list alone. Where that has the reply, it says
  * the same as the record: that it left already, or such a build would send it once more.
- * False where the list has it and could not be written.
+ * False where the list has it and could not be written, or does not say whether it has it.
  */
 function noteInList(store: HeldReplyStorage, key: string, reply: HeldReply): boolean {
-  let list: unknown[];
-  try {
-    list = readList(store, key);
-  } catch {
-    // Nothing says that it is in there. The record says it, for this build.
-    return true;
-  }
+  const read = (): unknown[] | null => {
+    try {
+      return readList(store, key);
+    } catch {
+      return null;
+    }
+  };
+  // The second look is for a refusal that was over at once.
+  const list = read() ?? read();
+  if (list === null) return false;
   const isIt = (held: unknown): held is HeldReply =>
     isHeldReply(held) && held.clientMessageId === reply.clientMessageId;
   if (!list.some(isIt)) return true;

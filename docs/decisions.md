@@ -23845,8 +23845,8 @@ deletes reads it again and decides.
   Where the database takes no note either, that start sends it.
   To a daemon without message ids no reply goes by itself whose copy still says that it never left, nor one that still
   stands so in the list an older build reads, since such a build would send it once more: it is Not sent, and says that
-  this device stores nothing. That does not hold for a Retry, for a reply that no storage ever took, nor where that
-  list cannot be read.
+  this device stores nothing. Where that list cannot be read, also at a second look, it counts as standing there. None
+  of this holds for a Retry, nor for a reply that no storage ever took.
 - **What a page keeps in memory only names its computer too** (`pageOwner.ts`): folders, diffs, menus, project
   lists, settings, import scans and the logs of agent updates. A machine key is no identity. `local` is also the
   key of the computer paired directly, and the next one paired takes it over without a reload, often with the
