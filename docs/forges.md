@@ -1559,8 +1559,9 @@ and grant, including its permission ceiling. The first result waits up to
 200 ms for the others. Other threads can still get news while one waits.
 Stopping or replacing a watch or removing its account retires the affected
 update, including any private remarks. A push or a change to the tested
-merge or its checks retires old CI results. Reviews and comments in that
-message can still reach the agent.
+merge retires old CI results. Progress in another job leaves pending
+approvals, failures and required-check results in the queue. Reviews and
+comments in that message can still reach the agent after a push.
 
 Accepting the message and recording what the watch reported happen together.
 A queued merge or close survives a restart even though its watch has ended.

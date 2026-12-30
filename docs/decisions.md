@@ -23763,8 +23763,11 @@ never see these receipts as live watches.
 
 Before delivery check each part under the thread lock against its watch
 and account, including the account creation time for final notices. Check
-CI against the latest observed head, base, checked commit and revision of
-the jobs and approvals. A push leaves remarks in the queue. A person's edit
+passes against the head, base, checked commit and revision of the jobs
+that decide the result. Match a failure to its attempt and each approval
+to its run and environment. Progress elsewhere leaves them queued. A push
+leaves remarks in the queue. If the registry could not load, preserve
+guarded rows until the daemon can validate them. A person's edit
 removes the automatic guards.
 
 With Keep Awake enabled, a watched build counts as work for four minutes
