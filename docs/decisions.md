@@ -23025,9 +23025,10 @@ cannot show a completed question the program is still waiting on.
   returns `PtyPasteResult` (kind 12) on that stream and sequence, with one byte, 1 for accepted
   into the queue or 0 for refused. Only this viewer's following typing waits, from the gesture
   through the clipboard read and confirmation. An empty clipboard releases it. Where the browser refuses
-  the read, wait 1.5 seconds more for its own paste event, which some webviews deliver late. Drop it on
+  the read, wait 1.5 seconds more for its own paste event, which some webviews deliver late. Drop the typing on
   cancellation, ten seconds without a clipboard result, refusal, loss of the viewer or 20 seconds
-  without confirmation. Ctrl+C discards held typing and interrupts without waiting for either
+  without confirmation. A paste event within 1.5 seconds of a cancelled paste does not say whether it is that
+  one or a new one from a menu: offer it in a notice and paste nothing unasked. Ctrl+C discards held typing and interrupts without waiting for either
   result. If the send window is full, remove the queued paste and its following keys and abort
   any unfinished reservation before sending the interrupt. A complete paste cannot be retracted.
   Older daemons receive the previous format, at most one unmarked frame if they cannot assemble parts.

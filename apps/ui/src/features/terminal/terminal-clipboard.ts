@@ -1,5 +1,5 @@
 import { i18n } from "@/lib/i18n";
-import { pushToast } from "@/lib/toast";
+import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
 
 /** Some webviews send no paste event for the platform's second paste chord. */
 const PASTE_EVENT_WAIT_MS = 150;
@@ -8,6 +8,8 @@ const READ_LIMIT_MS = 10_000;
 // Some native menus deliver only a paste event, without any preceding
 // gesture in the webview. Never suppress an unmarked event indefinitely.
 const LATE_PASTE_MS = 1500;
+/** Long enough to read the notice and press its button. */
+const OFFER_MS = 8000;
 
 /** Says that a paste was cancelled, and that what was typed behind it went with it. */
 export const pasteCancelled = () => ({
@@ -20,6 +22,9 @@ export class TerminalClipboard {
   private finish: ((cancelled: boolean, text?: string) => void) | null = null;
   /** Ends the wait for an event of a gesture that is over with. */
   private late: (() => void) | null = null;
+  /** That gesture was cancelled, so nothing of it was pasted. */
+  private lateCancelled = false;
+  private offer: ToastId | null = null;
 
   constructor(
     private readonly paste: (text: string) => void,
@@ -38,8 +43,11 @@ export class TerminalClipboard {
       event.stopImmediatePropagation();
       const text = event.clipboardData?.getData("text/plain") ?? "";
       if (this.finish) this.finish(false, text);
-      else if (this.late) this.late();
-      else if (text) this.paste(text);
+      else if (this.late) {
+        const wasCancelled = this.lateCancelled;
+        this.late();
+        if (wasCancelled && text) this.offerLate(text);
+      } else if (text) this.paste(text);
     };
     const drag = (event: DragEvent) => {
       const transfer = event.dataTransfer;
@@ -58,15 +66,31 @@ export class TerminalClipboard {
       surface.removeEventListener("dragover", drag, true);
       surface.removeEventListener("drop", drag, true);
       this.late?.();
+      if (this.offer !== null) dismissToast(this.offer);
     };
+  }
+
+  /**
+   * A paste event does not say what it came from: the late one of the cancelled
+   * gesture and a new paste from a menu look the same. Pasted unasked it could run a
+   * command that somebody called off, so it is one press away instead.
+   */
+  private offerLate(text: string): void {
+    this.offer = pushToast({
+      title: i18n.t("thread:terminal.pasteHeld"),
+      description: i18n.t("thread:terminal.pasteHeldHint"),
+      ttlMs: OFFER_MS,
+      action: { label: i18n.t("thread:terminal.pasteNow"), onClick: () => this.paste(text) },
+    });
   }
 
   /**
    * Some webviews deliver the native paste after keyup, even after the asynchronous
    * fallback has finished, or the person cancelled it. That one event is not pasted,
-   * whatever is typed meanwhile, unless another way to paste is taken first.
+   * whatever is typed meanwhile, unless another way to paste is taken first. After a
+   * cancelled one it is offered (`offerLate`).
    */
-  private ignoreLate(area: HTMLElement): void {
+  private ignoreLate(area: HTMLElement, wasCancelled: boolean): void {
     const end = () => {
       if (this.late !== end) return;
       this.late = null;
@@ -81,6 +105,7 @@ export class TerminalClipboard {
     };
     const timer = setTimeout(end, LATE_PASTE_MS);
     this.late = end;
+    this.lateCancelled = wasCancelled;
     window.addEventListener("pointerdown", end, true);
     window.addEventListener("contextmenu", end, true);
     document.addEventListener("pointerleave", end);
@@ -102,7 +127,7 @@ export class TerminalClipboard {
       document.removeEventListener("visibilitychange", visibility);
       document.removeEventListener("focusin", focus, true);
       area.removeEventListener("blur", blur, true);
-      if (cancelled && input) this.ignoreLate(area);
+      if (cancelled && input) this.ignoreLate(area, true);
       resolve(text ?? null);
       if (cancelled) pushToast(pasteCancelled());
     };
@@ -146,7 +171,7 @@ export class TerminalClipboard {
       ) {
         return cancel();
       }
-      if (input && text) this.ignoreLate(area);
+      if (input && text) this.ignoreLate(area, false);
       finish(false, text);
     };
     this.finish = finish;

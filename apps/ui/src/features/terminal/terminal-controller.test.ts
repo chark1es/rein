@@ -155,7 +155,10 @@ const fakes = vi.hoisted(() => {
   return { FakeTerminal };
 });
 
-const toasts = vi.hoisted(() => ({ pushed: [] as Array<{ title: string; variant?: string }> }));
+const toasts = vi.hoisted(() => ({
+  pushed: [] as Array<{ title: string; variant?: string; action?: { onClick: () => void } }>,
+  dismissed: [] as unknown[],
+}));
 
 vi.mock("@xterm/xterm", () => ({ Terminal: fakes.FakeTerminal }));
 vi.mock("@/lib/toast", () => ({
@@ -163,6 +166,7 @@ vi.mock("@/lib/toast", () => ({
     toasts.pushed.push(input);
     return input.title;
   },
+  dismissToast: (id: unknown) => toasts.dismissed.push(id),
 }));
 const fit = vi.hoisted(() => vi.fn());
 vi.mock("@xterm/addon-fit", () => ({
@@ -742,6 +746,40 @@ describe("terminal controller query replies", () => {
       expect(sent.map(payload)).toEqual(["ls", "\r"]);
       expect(toasts.pushed).toEqual([]);
       controller.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("offers a paste that came right after a cancelled one, and pastes it when asked", async () => {
+    vi.useFakeTimers();
+    toasts.pushed.length = 0;
+    toasts.dismissed.length = 0;
+    vi.stubGlobal("navigator", { platform: "Win32", clipboard: { readText: async () => "" } });
+    try {
+      const sent: BinaryFrame[] = [];
+      const input = surface();
+      const { controller, term } = await startController(sent, 0, { view: { element: input } });
+      Object.assign(term, { textarea: input });
+      term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
+      window.dispatchEvent(new Event("blur"));
+      // From a menu, or the cancelled one after all: the event does not say.
+      input.dispatchEvent(
+        Object.assign(new Event("paste", { cancelable: true }), {
+          clipboardData: { getData: () => "ls" },
+        }),
+      );
+      expect(sent).toEqual([]);
+      expect(toasts.pushed.map(({ title }) => title)).toEqual([
+        "Paste cancelled",
+        "Nothing was pasted",
+      ]);
+      toasts.pushed[1]?.action?.onClick();
+      expect(sent.map(payload)).toEqual(["ls"]);
+      controller.dispose();
+      // There is nothing left to paste into.
+      expect(toasts.dismissed).toEqual(["Nothing was pasted"]);
     } finally {
       vi.unstubAllGlobals();
       vi.useRealTimers();
