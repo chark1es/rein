@@ -16,6 +16,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -289,27 +290,38 @@ function withoutRows(groups: Group[], isGone: (row: IssueRow) => boolean): Group
 const isListed = (source: Source, row: IssueRow): boolean =>
   row.accountId === source.accountId && isFrom(source, row.scope);
 
-/**
- * Whether a project on the page still reads the repository of `row` with its account.
- * One without a choice may use any; nothing is said of a repository no project has.
- */
-function isChosen(
-  row: IssueRow,
-  repos: Record<string, ForgeRepoRef>,
-  hidden: ReadonlySet<string>,
+/** The account a project reads its repository with: the one picked for it, else the first. */
+function accountOf(
+  project: Project,
+  repo: ForgeRepoRef,
+  accounts: ForgeAccount[],
   choices: Record<string, string>,
-): boolean {
-  const { scope } = row;
-  if (scope.tracker !== "forge") return true;
-  const readers = Object.keys(repos).filter((id) => {
-    const repo = repos[id];
-    return repo !== undefined && !hidden.has(id) && sameRepo(repo, scope.repo);
-  });
+): ForgeAccount | undefined {
+  const candidates = accountsForRepo(accounts, repo);
   return (
-    readers.length === 0 ||
-    readers.some((id) => choices[id] === undefined || choices[id] === row.accountId)
+    candidates.find((candidate) => candidate.account_id === choices[project.id]) ?? candidates[0]
   );
 }
+
+/** An account that a project on the page reads issues with now, and where. */
+type Reader =
+  | { tracker: "forge"; accountId: string; repo: ForgeRepoRef }
+  | { tracker: "linear" | "jira"; accountId: string };
+
+const readsPlaceOf = (reader: Reader, { scope }: IssueRow): boolean =>
+  reader.tracker === "forge"
+    ? scope.tracker === "forge" && sameRepo(reader.repo, scope.repo)
+    : reader.tracker === scope.tracker;
+
+/** Whether the page still reads with the account of `row` where it is from. */
+const isRead = (readers: readonly Reader[], row: IssueRow): boolean =>
+  readers.some((reader) => reader.accountId === row.accountId && readsPlaceOf(reader, row));
+
+/** Whether the page reads the repository of `row`, and with another account only. */
+const isReplaced = (readers: readonly Reader[], row: IssueRow): boolean =>
+  row.scope.tracker === "forge" &&
+  !isRead(readers, row) &&
+  readers.some((reader) => readsPlaceOf(reader, row));
 
 const NO_LINKS: ReadonlySet<string> = new Set();
 
@@ -425,13 +437,10 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
   // no menu it could not serve.
   const [savedFilters, setSavedFilters] = useState<SavedIssueFilter[] | null>(memory.savedFilters);
   const [creating, setCreating] = useState(false);
-  // Rows of the last visit are there at once, and read again behind it. Not those of
-  // an account that was replaced since, in another window: they would be changed as it.
-  const [groups, setGroups] = useState<Group[]>(() =>
-    withoutRows(memory.groups, (row) => !isChosen(row, repos, hidden, accountChoices)),
-  );
+  // Rows of the last visit are there at once, and read again behind it.
+  const [groups, setGroups] = useState<Group[]>(memory.groups);
   // The read the groups are from; 0 until every tracker was read once.
-  const [landed, setLanded] = useState(groups.length > 0 ? REMEMBERED : 0);
+  const [landed, setLanded] = useState(memory.groups.length > 0 ? REMEMBERED : 0);
   // The read that last put rows on screen, which may be only part of one:
   // Linear and Jira land before the git remotes are known.
   const [rowsSession, setRowsSession] = useState(0);
@@ -457,9 +466,37 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
   const [selected, setSelected] = useState<{
     row: IssueRow;
     capabilities: ForgeIssueCapabilities;
-  } | null>(() =>
-    memory.open && isChosen(memory.open.row, repos, hidden, accountChoices) ? memory.open : null,
+  } | null>(memory.open);
+  const readers = useMemo(
+    () =>
+      projects
+        .filter((project) => !hidden.has(project.id))
+        .flatMap((project): Reader[] => {
+          const repo = repos[project.id];
+          const account = repo && accountOf(project, repo, accounts, accountChoices);
+          const mapping = mappings.find((each) => each.project_id === project.id);
+          const binding = jira?.bindings.find((each) => each.project_id === project.id);
+          return [
+            ...(repo && account
+              ? [{ tracker: "forge" as const, accountId: account.account_id, repo }]
+              : []),
+            ...(mapping ? [{ tracker: "linear" as const, accountId: mapping.account_id }] : []),
+            ...(binding ? [{ tracker: "jira" as const, accountId: binding.account_id }] : []),
+          ];
+        }),
+    [projects, hidden, repos, accounts, accountChoices, mappings, jira],
   );
+  const readersNow = useLatest(readers);
+  // Whatever put them there, nothing of an account that another one took the place of
+  // is drawn: it would be changed as that account.
+  const hasReplaced = useMemo(
+    () => groups.some(({ rows }) => rows.some((row) => isReplaced(readers, row))),
+    [groups, readers],
+  );
+  if (hasReplaced) setGroups(withoutRows(groups, (row) => isReplaced(readers, row)));
+  if (selected && isReplaced(readers, selected.row)) setSelected(null);
+  // An issue whose project is hidden or gone stays, and is only there to be read.
+  const isHeld = !accountsReady || (selected !== null && !isRead(readers, selected.row));
   // A phone shows the list or the issue, one screen at a time. Both stay
   // mounted, so going back keeps the list's place and a comment draft.
   const [reading, setReading] = useState(memory.open?.reading ?? false);
@@ -513,16 +550,9 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
   }, [memory]);
 
   // Another window chose an account: this page goes on with it, as the next visit would.
-  const listed = useLatest({ repos, hidden });
   useEffect(() => {
     const hear = ({ key }: StorageEvent) => {
-      if (key !== PROJECT_ACCOUNTS) return;
-      const choices = readProjectAccounts();
-      const { repos, hidden } = listed.current;
-      const isGone = (row: IssueRow) => !isChosen(row, repos, hidden, choices);
-      setAccountChoices(choices);
-      setGroups((current) => withoutRows(current, isGone));
-      setSelected((now) => (now && isGone(now.row) ? null : now));
+      if (key === PROJECT_ACCOUNTS) setAccountChoices(readProjectAccounts());
     };
     window.addEventListener("storage", hear);
     return () => window.removeEventListener("storage", hear);
@@ -781,10 +811,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
       if (!repo) continue;
       // Two accounts on one host are both valid; the person's choice for the
       // project decides, and only the named account is read.
-      const candidates = accountsForRepo(accounts, repo);
-      const account =
-        candidates.find((candidate) => candidate.account_id === accountChoices[project.id]) ??
-        candidates[0];
+      const account = accountOf(project, repo, accounts, accountChoices);
       if (!account) continue;
       const capabilities = issueCapabilitiesFor(
         "forge",
@@ -1131,16 +1158,6 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
   const threadId = selectedThreadId;
   const chooseAccount = (projectId: string, accountId: string) => {
     setAccountChoices((current) => ({ ...current, [projectId]: accountId }));
-    // What the account before read there goes at once, the rows as well as the issue
-    // that is open: a comment on it would go out as that account.
-    const repo = repos[projectId];
-    const isBefore = (row: IssueRow) =>
-      row.scope.tracker === "forge" &&
-      row.accountId !== accountId &&
-      repo !== undefined &&
-      sameRepo(repo, row.scope.repo);
-    setGroups((current) => withoutRows(current, isBefore));
-    setSelected((now) => (now && isBefore(now.row) ? null : now));
     // A blocked storage still leaves the choice working for this session.
     changeKey(PROJECT_ACCOUNTS, (stored) =>
       JSON.stringify({ ...recordIn(stored), [projectId]: accountId }),
@@ -1176,10 +1193,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
   for (const project of projects) {
     if (hidden.has(project.id)) continue;
     const repo = repos[project.id];
-    const candidates = repo ? accountsForRepo(accounts, repo) : [];
-    const account =
-      candidates.find((candidate) => candidate.account_id === accountChoices[project.id]) ??
-      candidates[0];
+    const account = repo && accountOf(project, repo, accounts, accountChoices);
     if (repo && account) {
       const capabilities = issueCapabilitiesFor("forge", account, forgeCapabilities);
       const key = `forge:${account.account_id}:${repo.base_url}:${repo.owner}/${repo.repo}`;
@@ -1312,9 +1326,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
           projects.map((project) => {
             const repo = repos[project.id];
             const candidates = repo ? accountsForRepo(accounts, repo) : [];
-            const chosen =
-              candidates.find((candidate) => candidate.account_id === accountChoices[project.id]) ??
-              candidates[0];
+            const chosen = repo && accountOf(project, repo, accounts, accountChoices);
             return (
               <MenuGroup
                 key={project.id}
@@ -1445,8 +1457,11 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
         press={pressNew}
         recheck={recheckTarget}
         onCreated={(row, capabilities) => {
-          setSelected({ row, capabilities });
-          setReading(true);
+          // Another account may read there by the time the tracker answered.
+          if (isRead(readersNow.current, row)) {
+            setSelected({ row, capabilities });
+            setReading(true);
+          }
           setRefresh((value) => value + 1);
         }}
         onUnconfirmed={() => setRefresh((value) => value + 1)}
@@ -1591,7 +1606,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
               host={host}
               row={selected.row}
               capabilities={capabilitiesNow ?? selected.capabilities}
-              held={!accountsReady}
+              held={isHeld}
               threadId={threadId}
               linked={linked.has(selected.row.key)}
               fallback={<IssueDetailSkeleton row={selected.row} label={t("detail.reading")} />}
@@ -1616,7 +1631,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
               host={host}
               row={selected.row}
               capabilities={capabilitiesNow ?? selected.capabilities}
-              held={!accountsReady}
+              held={isHeld}
               memory={memory}
               reader={apis.issues}
               threadId={threadId}
