@@ -1738,6 +1738,48 @@ describe("acting on a pull request", () => {
     await waitFor(() => expect(vi.mocked(pushToast).mock.calls[0]?.[0].title).toBe("Merged #7."));
   });
 
+  it.each([
+    ["a double click", [1, 1], [1, 2]],
+    ["a double tap", [1, 2], [1, 1]],
+  ])("takes %s for one press, and says nothing about it", async (_what, ids, details) => {
+    serve(allowed);
+    await openPr();
+    const merge = await screen.findByRole("button", { name: "Squash and merge" });
+    ids.forEach((pointerId, at) => {
+      fireEvent.pointerDown(merge, { pointerId });
+      fireEvent.pointerUp(merge, { pointerId });
+      fireEvent.click(merge, { detail: details[at] ?? 1 });
+    });
+    expect(screen.getByRole("button", { name: "Confirm merge" })).toBe(merge);
+    expect(sent()).toHaveLength(0);
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("says nothing when a second finger was down before it asked, and merges nothing", async () => {
+    serve(allowed);
+    await openPr();
+    const merge = await screen.findByRole("button", { name: "Squash and merge" });
+    fireEvent.pointerDown(merge, { pointerId: 1, pointerType: "touch" });
+    fireEvent.pointerDown(merge, { pointerId: 2, pointerType: "touch" });
+    const click = (pointerId: number) =>
+      fireEvent(
+        merge,
+        new PointerEvent("click", {
+          bubbles: true,
+          cancelable: true,
+          detail: 1,
+          pointerId,
+          pointerType: "touch",
+        }),
+      );
+    click(1);
+    expect(merge.textContent).toContain("Confirm merge");
+    await pauseBeforeConfirming();
+    click(2);
+    expect(sent()).toHaveLength(0);
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
   it("leaves merging and closing to the side column, and the rest to the header", async () => {
     serve(allowed);
     const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;

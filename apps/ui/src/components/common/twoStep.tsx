@@ -1,6 +1,7 @@
 import {
   type KeyboardEvent,
   type MouseEvent,
+  type PointerEvent,
   type ReactNode,
   useCallback,
   useEffect,
@@ -23,6 +24,9 @@ export const SECOND_PRESS_MS = 600;
  * iOS sends as two single ones), quick presses of a key and a held key are all
  * one press. `Step` names the button that asks, where a place has several.
  *
+ * A press that began before the button asked is no answer either, however late it
+ * ends: a second finger, or a key that was down together with the pointer.
+ *
  * `shown` is what the first press was about, as a string: when it changes, the
  * first press is taken back. Say what the second press does in a
  * {@link TwoStepNote} that is always there.
@@ -34,6 +38,9 @@ export function useTwoStep<Step extends string>(shown = "") {
   const cancel = useRef<HTMLButtonElement | null>(null);
   /** The timer that waits for a pause; null once there was one. */
   const pause = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /** Presses put down while nothing was asked yet, and not let go of since. */
+  const early = useRef(0);
 
   const waitForPause = () => {
     if (pause.current !== null) clearTimeout(pause.current);
@@ -77,6 +84,16 @@ export function useTwoStep<Step extends string>(shown = "") {
     disarm();
   };
   const noteId = (step: Step) => `${id}-${step}`;
+  /** Put down on a button that asks, a press is an answer; before that, it is not. */
+  const begins = (step: Step) => {
+    early.current = armed === step ? 0 : early.current + 1;
+  };
+  /** One of them ended; whether one from before the question was still down. */
+  const ends = () => {
+    const was = early.current > 0;
+    early.current = Math.max(0, early.current - 1);
+    return was;
+  };
 
   return {
     /** The button that was pressed once and waits for the second press. */
@@ -86,15 +103,23 @@ export function useTwoStep<Step extends string>(shown = "") {
     /** The asking button's props. Keep it one element, armed or not. */
     button: (step: Step, send: () => void) => ({
       "aria-describedby": armed === step ? noteId(step) : undefined,
-      onKeyDown,
+      onKeyDown: (event: KeyboardEvent) => {
+        if (!event.repeat && (event.key === "Enter" || event.key === " ")) begins(step);
+        onKeyDown(event);
+      },
+      onPointerDown: (event: PointerEvent) => {
+        if (!event.button) begins(step);
+      },
+      onPointerCancel: () => void ends(),
       onClick: (event: MouseEvent<HTMLElement>) => {
+        const before = ends();
         if (armed !== step) {
           asking.current = event.currentTarget;
           waitForPause();
           setArmed(step);
           return;
         }
-        if (event.detail > 1 || pause.current !== null) {
+        if (before || event.detail > 1 || pause.current !== null) {
           waitForPause();
           return;
         }

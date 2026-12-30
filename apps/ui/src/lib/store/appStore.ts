@@ -3435,7 +3435,7 @@ function wireClient(app: ReinClient): void {
       if (visible !== null) {
         const log = current.logs[visible];
         if (log?.loaded || log?.cached) catchUp(visible, log);
-        else if (!log && mayHaveSavedLog(visible)) ensureThread(visible);
+        else if (hasOnlyRows(log) && mayHaveSavedLog(visible)) ensureThread(visible);
         else void loadThread(visible, log?.nextSeq ?? 0);
       }
       for (const [threadId, log] of Object.entries(current.logs)) {
@@ -5070,6 +5070,14 @@ function mayHaveSavedLog(threadId: ThreadId): boolean {
   return frontCache() !== null && shownHostKey() !== null && !savedLogLookups.has(threadId);
 }
 
+/**
+ * Whether nothing of a transcript is in memory: no log at all, or one that only
+ * holds the rows of replies that wait or were not sent (`withHeldRows`).
+ */
+function hasOnlyRows(log: ThreadLog | undefined): boolean {
+  return !log || (log.turns.length === 0 && log.nextSeq === 0);
+}
+
 /** Puts `threadId`'s saved log on screen, marked as not yet caught up. */
 async function showSavedLog(threadId: ThreadId): Promise<void> {
   const cache = frontCache();
@@ -6023,7 +6031,7 @@ export function ensureThread(threadId: ThreadId): void {
     return;
   }
   if (log?.loaded || log?.loading) return;
-  if (!log && mayHaveSavedLog(threadId)) {
+  if (hasOnlyRows(log) && mayHaveSavedLog(threadId)) {
     if (state.connection.status === "online" && !state.threadErrors[threadId]) {
       // Online: the live read and the saved copy start together rather than
       // one after the other. Whichever lands first is drawn; the live read

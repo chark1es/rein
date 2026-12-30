@@ -9,8 +9,11 @@ vi.mock("@/lib/store/appStore", () => ({ pushToast }));
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
+import { ensureNamespaces } from "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
 import { usePress } from "./use-press";
+
+await ensureNamespaces(["common"]);
 
 const send = vi.fn();
 
@@ -187,12 +190,8 @@ describe("several presses at once", () => {
   });
 
   it("takes a click like a pointer's when no pointer went down anywhere", async () => {
+    // What the tests before this one put down is over (`test/setup.ts`).
     render(<Merge commit="a" />);
-    // What the tests before this one put down is over.
-    vi.useFakeTimers();
-    window.dispatchEvent(new Event("focus"));
-    vi.advanceTimersByTime(1_000);
-    vi.useRealTimers();
     clickOf(9);
     expect(send).toHaveBeenCalledTimes(1);
   });

@@ -222,7 +222,9 @@ export function PrActionsPanel({
               busy={acting === "merge"}
               disabled={busy || block !== null || reviews !== null || !method}
               {...press.button(
-                about(`merge ${method} ${step.armed}`),
+                // Not whether it asks: `useTwoStep` ignores a press from before
+                // that by itself, and nothing changed that has to be said.
+                about(`merge ${method}`),
                 step.button("merge", () => method && onAct({ type: "merge", method })),
               )}
               {...(reviews ? { "aria-describedby": whyReviews } : {})}
@@ -264,7 +266,7 @@ export function PrActionsPanel({
             busy={acting === "close"}
             disabled={busy || !actions.close.available}
             {...press.button(
-              about(`close ${step.armed}`),
+              about("close"),
               closeIsFinal
                 ? step.button("close", () => onAct({ type: "close" }))
                 : { onClick: () => onAct({ type: "close" }) },

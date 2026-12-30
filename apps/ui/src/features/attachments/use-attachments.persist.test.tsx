@@ -424,16 +424,19 @@ describe("composer attachments that outlive the composer", { timeout: 20_000 }, 
       // Nor what comes from outside the box, such as a capture.
       const captured = new File(["ghi"], "capture.txt", { type: "text/plain" });
       act(() => void hook.addAttachmentFiles(tray, [captured], clientNumbered(0) as never));
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(daemon.requests).toEqual([]);
+      // A file that is for the second one, added last: once it leaves, the others would have.
+      const theirs = newThreadTrayKey(kept.ownedHost("host_a", "machine:b"), "~/code");
+      const own = new File(["jkl"], "own.txt", { type: "text/plain" });
+      act(() => void hook.addAttachmentFiles(theirs, [own], clientNumbered(0) as never));
+      const begun = () =>
+        daemon.requests.filter(({ type }) => type === "begin_upload").map(({ name }) => name);
+      await waitFor(() => expect(begun()).toContain("own.txt"), SLOW);
+      expect(begun()).toEqual(["own.txt"]);
       expect(latest?.tasks).toHaveLength(3);
       // The first one is back: all go to it.
       front = "machine:a";
       view.rerender(<Probe tray={tray} />);
-      await waitFor(
-        () => expect(daemon.requests.filter(({ type }) => type === "begin_upload")).toHaveLength(3),
-        SLOW,
-      );
+      await waitFor(() => expect(begun()).toHaveLength(4), SLOW);
     } finally {
       cleanup();
       kept.resetKeptHostsForTests();

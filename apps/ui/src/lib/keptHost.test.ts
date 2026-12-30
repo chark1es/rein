@@ -44,6 +44,8 @@ function twoStudios(way = "machine:b"): void {
 }
 
 beforeEach(() => {
+  // What an earlier test typed is written a moment later, and would come into this one.
+  for (const store of [drafts, approvalDrafts, queuedEdits, formDrafts]) store.flush();
   localStorage.clear();
   resetKeptHostsForTests();
 });
@@ -251,7 +253,7 @@ describe("what an older build kept under the name alone", () => {
       ofThread: () => null,
       ofComputer: () => null,
       ofClient: () => null,
-      front: () => null,
+      front: () => "machine:b",
       countOf: () => 0,
       hasThread: () => false,
       remember: () => undefined,
