@@ -23437,19 +23437,23 @@ hold, buttons that did nothing.
 - **The chords are for the thread's card, and the rule names where they work.** The focus has to be on the page
   itself, in the card, on a tab, or on something in the transcript that only unfolds (`RESTS` in
   `approvalShortcut.ts`). Three reviews each found another button that a list of exceptions had missed.
-- **What is asked has to be readable.** The browser is asked what lies at nine points of the command's visible
-  part. It does not matter what covers it. A browser that cannot say gets no chord and no palette command. A
+- **What is asked has to be readable.** The browser is asked what lies at points all over the command's
+  visible part, half a line apart. It does not matter what covers it. A browser that cannot say gets no chord and no palette command. A
   plan is shown as it was written until the code that draws it is there.
 - **A command longer than its box is approved by key only once all of it was scrolled into view.** Its box
   shades its lower edge for as long as there is more below; the shade is a background, so nothing moves and no
-  script decides when. What was in view is kept as ranges, so a jump to the end does not count what it passed.
+  script decides when. What was in view with nothing over it is kept as ranges, which have to join without
+  a gap from the top: a jump to the end does not count what it passed. When the text is laid out anew before all
+  of it was read, reading begins again, and nothing is taken for seen that was not looked at.
   The chord and the palette's Approve wait for the last line. Deny never waits, and the card's own Approve
   button works as before: whoever aims at it has the shaded edge right above it.
 - **An answer is decided when its press begins** (`usePress`, ADR-301), also when its card has given way to
   another by the release. The approval's card, a question's choices, a guest's message, a shared tool's card and
   the phone's sheet use it, and so do the other answers: a waiting device, an outside agent's sign-in, an app's
   or a secret's request, a queued message, Resume now, a workflow's question and the review of `rein.json`, whose
-  command can change under its name. The answer's own words, and whether it could be given,
+  command can change under its name. What a press is about is all that its action sends or reads as it runs: for
+  a queued message its text, its files in their order, whether it may have been delivered, the turn, and whether
+  it steers, restarts or waits. The answer's own words, and whether it could be given,
   are part of what a press is about. A saved copy's buttons are replaced once the thread was read, and neither the focus
   nor a held key goes over to the new ones.
 - **Send, Save and Stop share a spot, not a press.** A press there is for what the button did, for the draft, its
@@ -23465,7 +23469,8 @@ hold, buttons that did nothing.
   the running session, Plan aside, which can wait for a fresh one. Codex carries the mode with the prompt, but a
   turn is announced before its prompt goes out, so Full access picked in between is already that turn's. For
   OpenCode and ACP agents nobody can say. There, and while a session may still be starting, the looser mode is
-  named until the turn is over. That can be too careful, never too reassuring.
+  named until the turn is over. That can be too careful, never too reassuring. What is held goes along when the
+  computer in front gets its key and its threads' ids change.
 - **Every summary counts, not only the last.** They are noted as they are folded in, before a flush keeps only the
   newest one: while a window sleeps, a thread can go to Full access and back. The summary a slow read
   carries is used only if none came by itself meanwhile: the daemon takes it before it reads the journal, so the
@@ -23485,7 +23490,7 @@ hold, buttons that did nothing.
   shown. That needs the daemon: an optional `turn_runtime_mode` in `ThreadSummary`, the mode the session of the
   running turn really has (`session_settings.runtime_mode`, clamped by the turn's ceiling), absent while no turn
   runs. With it the guesses for OpenCode and ACP agents would go as well.
-- A queued message that another device changed can still be sent from here before this device has read the
+- A queued message that another device changed can still be sent from here as long as this device has not read the
   change. `QueueAction` names the message, not its version; the daemon has to compare one.
 - A project's issue tracker can still change between the last check and the creation of an issue. The daemon has
   to compare: `LinearCreateIssue` would carry an optional `expected` with `account_id` and `team_id`,
