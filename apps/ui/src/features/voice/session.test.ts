@@ -36,6 +36,8 @@ vi.mock("@/lib/store/appStore", () => {
   return { getClient: () => client };
 });
 
+vi.mock("../localSpeech/wav", () => ({ toSpeechWav: mocks.toSpeechWav }));
+
 vi.mock("../attachments/upload", () => {
   /** An upload the test finishes by hand. */
   class FakeUploader {
@@ -599,10 +601,14 @@ describe("a recording the host transcribes", () => {
       await settle();
       mocks.uploads[0]?.resolve({ id: "first" });
       await settle();
-      const recording = out.onFailure.mock.calls[0]?.[0].recording;
+      const failure = out.onFailure.mock.calls[0]?.[0];
+      expect(failure?.kind).toBe("host");
+      const recording = failure.recording;
       expect(recording).toBeInstanceOf(Blob);
       retryTranscription(recording, callbacks());
       await settle();
+      expect(mocks.toSpeechWav.mock.calls[0]?.[0]).toBe(recording);
+      expect(mocks.toSpeechWav.mock.calls[1]?.[0]).toBe(recording);
       mocks.uploads[1]?.resolve({ id: "second" });
       await settle();
       for (const blob of ["first", "second"]) {
