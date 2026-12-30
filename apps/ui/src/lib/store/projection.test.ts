@@ -1120,6 +1120,64 @@ describe("foldEvent", () => {
     expect(log.approvals.appr_1).toEqual({ status: "resolved" });
   });
 
+  describe("a question that was answered (ADR-315)", () => {
+    const ask = (kind: "question" | "permission" = "question") =>
+      foldEvent(createThreadLog(), {
+        type: "approval_requested",
+        thread_id: "t1",
+        turn_id: "turn_1",
+        approval_id: "appr_1",
+        subagent_id: null,
+        kind,
+        prompt: "Two things",
+        options: [{ id: "opt_main", label: "main" }],
+        questions: [
+          {
+            id: "q1",
+            header: null,
+            question: "Which colours?",
+            options: [
+              { id: "q1.o1", label: "Red", description: null },
+              { id: "q1.o2", label: "Blue", description: null },
+            ],
+            multi_select: true,
+          },
+          { id: "q2", header: null, question: "Why?", options: [], multi_select: false },
+        ],
+      });
+    const resolve = (log: ReturnType<typeof ask>, option_id: string | null, by = "device_2") =>
+      foldEvent(log, {
+        type: "approval_resolved",
+        thread_id: "t1",
+        approval_id: "appr_1",
+        option_id,
+        by_device: by || null,
+      });
+    const answers = (log: ReturnType<typeof ask>) => {
+      const item = log.turns[0]?.items[0];
+      return item?.kind === "approval" ? item.answers : undefined;
+    };
+
+    it("keeps the labels and words, and a new turn for the row to draw", () => {
+      const before = ask();
+      const after = resolve(before, JSON.stringify({ q1: ["q1.o2", "and green"], q2: "Because" }));
+      expect(answers(after)).toEqual([["Blue", "and green"], ["Because"]]);
+      expect(JSON.stringify(after.turns)).not.toContain('["q1.o2"');
+      expect(after.turns[0]).not.toBe(before.turns[0]);
+      expect(answers(before)).toBeUndefined();
+    });
+
+    it("reads a plain text as the answer to each, and a skip as none", () => {
+      expect(answers(resolve(ask(), "do both"))).toEqual([["do both"], ["do both"]]);
+      expect(answers(resolve(ask(), null))).toEqual([[], []]);
+    });
+
+    it("keeps nothing of a withdrawn question or a permission", () => {
+      expect(answers(resolve(ask(), null, ""))).toBeUndefined();
+      expect(answers(resolve(ask("permission"), "opt_main"))).toBeUndefined();
+    });
+  });
+
   it("marks an approval that ended with nobody answering it", () => {
     const log = foldEvent(createThreadLog(), {
       type: "approval_resolved",

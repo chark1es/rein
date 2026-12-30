@@ -23,6 +23,7 @@ import type {
   TurnStatus,
   Usage,
 } from "@/gen";
+import { questionAnswers } from "@/lib/questionAnswers";
 
 export type TurnStatusOrRunning = TurnStatus | "running";
 
@@ -54,6 +55,11 @@ export type ApprovalItem = {
   subagentId?: SubagentId | null;
   /** The harness's own subagent that asks, by its task id (ADR-155). */
   nativeSubagent?: string | null;
+  /**
+   * What an answered question was answered with, as the person read it: one
+   * list for each question (ADR-315). Never the raw answer.
+   */
+  answers?: string[][];
 };
 
 export type LimitItem = {
@@ -220,6 +226,8 @@ export type PendingMessage = {
    * recognise a repeat, so only an explicit Send again sends it (ADR-093).
    */
   uncertain?: boolean;
+  /** With `unsent`: what the computer said when it refused it, for this session. */
+  why?: string | undefined;
   /**
    * Sent to a daemon that names its own item ids: equal text is the only way
    * to match its transcript row. Every other row matches by its id alone.
@@ -1125,6 +1133,7 @@ function foldInto(draft: Draft, event: Event, at: string): void {
           ...(event.option_id == null && event.by_device == null ? { withdrawn: true } : {}),
         },
       };
+      if (event.option_id != null || event.by_device != null) keepAnswers(draft, event);
       return;
     }
 
@@ -1290,6 +1299,26 @@ function foldInto(draft: Draft, event: Event, at: string): void {
     default:
       return;
   }
+}
+
+/** An answered question keeps its answers in its place in the turn (ADR-315). */
+function keepAnswers(draft: Draft, event: Extract<Event, { type: "approval_resolved" }>): void {
+  const itemId = `approval:${event.approval_id}`;
+  for (let index = draft.log.turns.length - 1; index >= 0; index -= 1) {
+    const at = (draft.log.turns[index] as StreamTurn).items.findIndex(
+      (item) => item.kind === "approval" && item.itemId === itemId,
+    );
+    if (at < 0) continue;
+    const item = draft.log.turns[index]?.items[at] as ApprovalItem;
+    // Only a question has words worth keeping: the others show what was allowed
+    // by what the agent then did.
+    if (item.approvalKind !== "question") return;
+    const answers = questionAnswers(item, event.option_id);
+    ownTurnAt(draft, index).items[at] = { ...item, answers };
+    return;
+  }
+  // It may have been asked in a turn not read yet (ADR-229).
+  if (isPartial(draft.log)) holdUnplaced(draft, itemId, event);
 }
 
 /** The running turn, else the newest daemon turn: where a limit or error row goes. */

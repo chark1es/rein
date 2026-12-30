@@ -176,8 +176,14 @@
     "noOutput": "まだ出力はありません。",
     "noOutputDone": "出力はありません。"
   },
+  "announce": {
+    "finished": "エージェントが完了しました。",
+    "step": "{{tool}} を実行中"
+  },
   "approval": {
     "label": "承認リクエスト",
+    "answered": "回答済み",
+    "noAnswer": "回答なし",
     "theHost": "ホスト",
     "agent": "エージェント",
     "fromSubagent": "サブエージェント「{{name}}」からの確認",
@@ -670,6 +676,7 @@
     "label": "スレッド内を検索",
     "placeholder": "スレッド内を検索",
     "count": "{{current}} / {{total}}",
+    "said": "{{total}} 件中 {{current}} 件目",
     "none": "一致なし",
     "previous": "前の一致",
     "next": "次の一致",

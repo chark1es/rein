@@ -236,6 +236,14 @@
   color: var(--danger);
   font-weight: 500;
 }
+/* What the computer said when it refused it. */
+.q-you-why {
+  max-width: 100%;
+  font-size: 12px;
+  color: var(--fg-2);
+  text-align: end;
+  overflow-wrap: anywhere;
+}
 
 /* Edit from here: a quiet action under a sent message. */
 .q-edit-here {

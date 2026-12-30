@@ -49,6 +49,7 @@ import { harnessUpdateWait, isLegacyHookNotice, localizeThreadError } from "@/li
 import { useThreadToolCallMode, visibleTurnItems } from "@/lib/toolCallMode";
 import { stoppedNotice } from "@/lib/turn";
 import { cn } from "@/lib/utils";
+import { AnsweredQuestion } from "./AnsweredQuestion";
 import { CompactionRow } from "./CompactionRow";
 import { Markdown } from "./Markdown";
 import { MessageCopyButton, MessageShareButton } from "./MessageActions";
@@ -430,7 +431,9 @@ const Item = memo(function Item({
     case "tool":
       return <ToolCard toolCall={item.toolCall} scope={toolScope(threadId, turnId)} />;
     case "approval":
-      return null;
+      return item.answers ? (
+        <AnsweredQuestion item={item} answers={item.answers} scope={toolScope(threadId, turnId)} />
+      ) : null;
     case "limit":
       return <LimitItemView resetAt={item.resetAt} autoResume={item.autoResume} />;
     case "delegated":
@@ -664,10 +667,11 @@ function TurnBlockView({
       toolGroup.push(item);
       continue;
     }
-    // An approval renders nothing here (it has its own card), and neither
-    // does a reply with no words (a blank line a harness sent between two
-    // tool calls), so neither splits one run of calls into two folds.
-    if (item.kind === "approval") continue;
+    // An approval renders nothing here (it has its own card) until it is a
+    // question with an answer, and neither does a reply with no words (a blank
+    // line a harness sent between two tool calls), so neither splits one run
+    // of calls into two folds.
+    if (item.kind === "approval" && !item.answers) continue;
     if (item.kind === "message" && item.role === "assistant" && item.text.trim() === "") continue;
     // The wait for an update is over once its turn has ended (ADR-227).
     if (item.kind === "error" && turn.status !== "running" && harnessUpdateWait(item.message)) {

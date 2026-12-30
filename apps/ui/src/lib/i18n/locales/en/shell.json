@@ -763,6 +763,10 @@
       "description": "{{message}} Your draft is still in the composer.",
       "kept": "{{message}} It stays in the thread, marked Not sent, so you can retry it."
     },
+    "memoryOnly": {
+      "title": "This device can’t store unsent replies.",
+      "description": "They wait for the connection only while rein stays open."
+    },
     "notSent": {
       "title": "A reply wasn’t sent.",
       "description": "{{host}} stayed out of reach for two minutes. The reply stays in the thread, marked Not sent, so you can retry it.",
