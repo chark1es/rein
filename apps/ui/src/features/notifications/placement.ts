@@ -25,7 +25,12 @@ export function isPlacementMove(tab: ThreadTab): boolean {
   return tab === "done" || tab === "settled";
 }
 
-/** Subscribes to manual placements; returns the unsubscribe. */
+/**
+ * Subscribes to manual placements; returns the unsubscribe. A listener is given
+ * the thread's fixed id (`fixedThreadId`), which names its computer: settling
+ * the open thread moves on at the press, so another computer can be in front by
+ * the time the daemon answers, and a plain id would then name its thread.
+ */
 export function onManualPlacement(listener: (threadId: ThreadId) => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
