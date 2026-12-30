@@ -185,6 +185,14 @@ impl JiraService {
             None => None,
         };
         crate::server::check_effect().map_err(|e| ForgeError::Conflict(e.message))?;
+        // Removal may have passed the project lookup. Keep the account
+        // through the local save so its cleanup always wins.
+        let accounts = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(choice) = choice
+            && !accounts.iter().any(|a| a.account_id == choice.account_id)
+        {
+            return Err(ForgeError::NotConfigured("no such Jira connection".into()).into());
+        }
         self.change_bindings(|bindings| {
             bindings.retain(|known| known.project_id != project_id);
             bindings.extend(binding.clone());

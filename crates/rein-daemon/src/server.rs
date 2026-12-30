@@ -9216,6 +9216,8 @@ mod tests {
         ];
         let gate = reads::Gate::new(&conn, &requests[3]).unwrap();
         let slow_change = conn.reads.changes.arrive(&requests[3], &gate);
+        let permission = gate.work_permission(&requests[3]).unwrap();
+        permission.check().unwrap();
         let count = requests.len();
         for (i, body) in requests.into_iter().enumerate() {
             let text = serde_json::to_string(&ClientFrame { id: i as u64, body }).unwrap();
@@ -9232,7 +9234,25 @@ mod tests {
         assert!(within("Stop", conn.handle_text(&text)).await.is_some());
         assert!(rx.try_recv().is_err());
         let before = server.received_requests().await.unwrap().len();
-        state.forge.remove_account("acct_pr").unwrap();
+        let remove = ClientFrame {
+            id: 11,
+            body: ClientRequest::ForgeRemoveAccount {
+                account_id: "acct_pr".into(),
+            },
+        };
+        let text = serde_json::to_string(&remove).unwrap();
+        assert!(within("remove", conn.handle_text(&text)).await.is_none());
+        let Some(Outbound::Reply { text, .. }) = within("removal first", rx.recv()).await else {
+            panic!("missing removal reply")
+        };
+        assert!(matches!(
+            serde_json::from_str::<ServerFrame>(&text).unwrap(),
+            ServerFrame::Response {
+                id: 11,
+                result: Ok(ResponseBody::Ack),
+            }
+        ));
+        assert!(permission.check().is_err(), "the next write must fail");
         drop((slow_link, slow_change));
         for _ in 0..count {
             let Some(Outbound::Text(text)) = within("expired account", rx.recv()).await else {
