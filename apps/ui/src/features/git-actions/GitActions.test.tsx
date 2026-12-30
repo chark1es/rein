@@ -1067,7 +1067,8 @@ describe("only what the person saw goes out", () => {
       .map(([body]) => body as Body)
       .filter((body) => body.expect)
       .map((body) => (body.expect as { head_commit: string }).head_commit);
-    expect(pins).toEqual([SEEN, "abc1234def"]);
+    // The message, the commit, and the push of that commit.
+    expect(pins).toEqual([SEEN, SEEN, "abc1234def"]);
     const toast = pushToast.mock.calls.at(-1)?.[0];
     expect(toast.description).toContain("feature/widget has another latest commit now");
     expect(toast.description).toContain("Committed abc1234; it was not pushed.");
@@ -1144,8 +1145,12 @@ describe("only what the person saw goes out", () => {
     await waitFor(() =>
       expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Commit failed" })),
     );
-    const commit = request.mock.calls.find(([body]) => body.type === "git_commit")?.[0];
-    expect(commit.expect).toMatchObject({ branch: "rein/widget", head_commit: SEEN });
+    const generate = request.mock.calls.find(
+      ([body]) => body.type === "generate_git_commit_message",
+    )?.[0];
+    expect(generate?.expect).toMatchObject({ branch: "rein/widget", head_commit: SEEN });
+    // It is refused already: nothing is described to a model, committed or pushed.
+    expect(writes()).not.toContain("git_commit");
     expect(writes()).not.toContain("git_push");
   });
 
