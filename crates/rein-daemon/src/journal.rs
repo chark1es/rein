@@ -7604,6 +7604,24 @@ impl SqliteJournal {
         if !domain.is_empty() {
             SqliteEventStore::append_in(&mut tx, &meta.thread_id, domain).await?;
         }
+        // A broken watch has no in-memory registration for a hook to
+        // remove. Retire it with settlement itself, under the same record
+        // lock as registration. A later reopen can safely start new watches.
+        if domain.iter().any(|event| {
+            matches!(
+                event,
+                ThreadEvent::Settled { .. } | ThreadEvent::Archived { .. }
+            )
+        }) {
+            sqlx::query("DELETE FROM daemon_pr_watches WHERE thread_id=?")
+                .bind(meta.thread_id.as_str())
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM daemon_pr_finals WHERE thread_id=?")
+                .bind(meta.thread_id.as_str())
+                .execute(&mut *tx)
+                .await?;
+        }
         if let Some(item_id) = pending_item {
             mark_item_pending_on(&mut tx, &meta.thread_id, item_id).await?;
         }
@@ -8381,6 +8399,56 @@ mod tests {
         assert!(!plan().await.contains("idx_daemon_receipts_expiry"));
         reopened.ensure_receipt_index().await.unwrap();
         assert!(plan().await.contains("idx_daemon_receipts_expiry"));
+    }
+
+    #[tokio::test]
+    async fn settling_removes_even_unreadable_watches_before_reopening() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let owner = meta("owner");
+        let now = Utc::now();
+        for id in ["owner", "other"] {
+            sqlx::query(
+                "INSERT INTO daemon_pr_finals(thread_id,pr_key,payload) VALUES (?, 'key', '{')",
+            )
+            .bind(id)
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO daemon_pr_watches(thread_id,account_id,forge,base_url,owner,repo,number,watched_at) VALUES (?, 'acct','github','url','org','repo',1,'invalid')")
+                .bind(id).execute(&journal.pool).await.unwrap();
+        }
+        journal
+            .append(
+                &owner,
+                &[ThreadEvent::Settled {
+                    settled_at: now,
+                    auto: false,
+                    migrated: false,
+                    at: now,
+                }],
+                &[],
+            )
+            .await
+            .unwrap();
+        journal
+            .append(
+                &owner,
+                &[ThreadEvent::Unsettled {
+                    restore: false,
+                    restore_unsettled_at: None,
+                    at: now,
+                }],
+                &[],
+            )
+            .await
+            .unwrap();
+        for table in ["daemon_pr_watches", "daemon_pr_finals"] {
+            let left: Vec<String> = sqlx::query_scalar(&format!("SELECT thread_id FROM {table}"))
+                .fetch_all(&journal.pool)
+                .await
+                .unwrap();
+            assert_eq!(left, ["other"]);
+        }
     }
 
     #[tokio::test]
