@@ -801,7 +801,11 @@ impl OpenCodeParser {
     pub(super) fn reconnected(&mut self) -> Option<TurnProbe> {
         let probe = self.turn_probe()?;
         if self.prompt_id.is_some() && self.admission.pending_ids().next().is_some() {
-            self.unplaced.get_or_insert_default();
+            for block in self.unplaced.get_or_insert_default() {
+                if !block.ended && block.resumed.last().is_some_and(|part| !part.is_empty()) {
+                    block.resumed.push(String::new());
+                }
+            }
         }
         // The gap may also have covered the start of a new block.
         self.may_have_missed_start = true;
@@ -818,7 +822,7 @@ impl OpenCodeParser {
             .unplaced
             .take()?
             .into_iter()
-            .map(|block| block.shown)
+            .flat_map(|block| block.resumed)
             .collect();
         (!text.is_empty()).then_some(HarnessEvent::TextDelta { text })
     }
@@ -1024,8 +1028,18 @@ impl OpenCodeParser {
                         tracing::warn!("opencode history differs from the streamed reply");
                         continue;
                     }
-                    if let Some(blocks) = &mut self.unplaced {
-                        blocks.retain(|block| !block.matches(message, *ordinal));
+                    // The page may be older than the live tail. Use the
+                    // same ordered fragment check as for a shown prefix.
+                    if let Some(blocks) = &mut self.unplaced
+                        && let Some(at) = blocks
+                            .iter()
+                            .position(|block| block.matches(message, *ordinal))
+                    {
+                        if blocks[at].suffix(text).is_none() {
+                            matches = false;
+                            continue;
+                        }
+                        blocks.remove(at);
                     }
                     let offset = self.reply.get_mut(index).map_or(0, |block| {
                         block.resumed.clear();
@@ -1480,6 +1494,7 @@ impl OpenCodeParser {
                     blocks.push(TextBlock {
                         message: message.to_owned(),
                         ordinal,
+                        resumed: vec![String::new()],
                         ..TextBlock::default()
                     });
                     blocks.len() - 1
@@ -1487,10 +1502,13 @@ impl OpenCodeParser {
             let block = &mut blocks[index];
             if !block.ended {
                 if ended {
-                    block.shown.clear();
-                    block.ended = true;
+                    if block.suffix(text).is_some() {
+                        block.resumed = vec![text.to_owned()];
+                        block.ended = true;
+                    }
+                } else if let Some(piece) = block.resumed.last_mut() {
+                    piece.push_str(text);
                 }
-                block.shown.push_str(text);
             }
             return self.progress.tick().into_iter().collect();
         }

@@ -1006,7 +1006,6 @@ pub(super) fn history_end(messages: &[Value], since_ms: Option<i64>) -> Option<H
 
 #[cfg(test)]
 mod tests {
-
     use rein_protocol::{NativeSubagentStatus, TurnStatus};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1447,6 +1446,40 @@ mod tests {
             assert_eq!(visible, ["first", "tag", "second tail"]);
             assert_eq!(ended(&events), [TurnStatus::Completed]);
         }
+    }
+
+    #[test]
+    fn an_older_steer_copy_cannot_discard_the_live_words() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_post(100, Some("prompt".into()));
+        parser.posted();
+        parser.admission.begin("follow".into(), "tag".into());
+        let probe = parser.reconnected().unwrap();
+        parser.push_value(&ev(
+            "session.text.delta",
+            json!({"sessionID":OWN,"assistantMessageID":"late","delta":"fresh"}),
+        ));
+        parser.push_value(&ev(
+            "session.text.ended",
+            json!({"sessionID":OWN,"assistantMessageID":"late","text":"old"}),
+        ));
+        let mut original = saved_blocks("early", &["first"]);
+        original.idle_id = Some("early-end".into());
+        parser.settle_from_history(&probe, &original);
+        let events = parser.settle_inbox_history(&[
+            idle("succeeded", 400),
+            json!({"type":"assistant","id":"late","content":[{"type":"text","text":"old"}]}),
+            json!({"type":"user","id":"follow"}),
+        ]);
+        assert!(
+            matches!(events.as_slice(), [
+            HarnessEvent::SteerReceipt { accepted: true, .. },
+            HarnessEvent::TextDelta { text },
+            HarnessEvent::TurnCompleted { .. }
+        ] if text == "fresh"),
+            "{events:?}"
+        );
     }
 
     #[tokio::test]
