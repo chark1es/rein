@@ -13,7 +13,8 @@ text model, that provider receives the transcript.
 ## Using it
 
 - Press the microphone button beside the attach button, or `⌘⌥V` / `Ctrl+Alt+V`, to start. Press
-  either again to stop; the text appears when the transcript is back.
+  either again to stop; the text appears when the transcript is back, where you left the cursor, or
+  after the draft if you have not been in the box yet.
 - `Esc` discards the recording, and so does switching threads (or, in the new-thread draft,
   switching its host or folder) or closing the draft. The microphone is
   released at once, and a recording already uploaded is deleted from the host. A transcript never

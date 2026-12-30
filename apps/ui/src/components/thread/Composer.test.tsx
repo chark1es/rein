@@ -2205,6 +2205,13 @@ describe("Composer @ file picker", () => {
     expect(textarea().value).toBe("@");
   });
 
+  it("puts the @ button's mark after a draft nobody was in yet", () => {
+    writeThreadDraft(HOST, THREAD, "look at");
+    renderComposer();
+    fireEvent.click(screen.getByRole("button", { name: /^Mention/ }));
+    expect(textarea().value).toBe("look at @");
+  });
+
   it("separates the @ button from a word and keeps the menu usable", async () => {
     renderComposer();
     const input = textarea();

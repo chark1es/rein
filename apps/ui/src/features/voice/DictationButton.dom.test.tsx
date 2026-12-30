@@ -359,6 +359,35 @@ describe("dictation and what the person does meanwhile", () => {
     expect(document.activeElement).toBe(other);
   });
 
+  it("puts the words where the person left the caret, and at the end if they never were there", () => {
+    const say = () => {
+      start();
+      act(() => FakeRecognition.last?.say("spoken words"));
+      stop();
+    };
+    render(<QueueComposer message={null} />);
+    say();
+    expect(box().value).toBe("my draft spoken words");
+    cleanup();
+
+    render(<QueueComposer message={null} />);
+    box().focus();
+    box().setSelectionRange(2, 2);
+    // On to the mic, as a click does.
+    screen.getByRole("button", { name: "Dictate" }).focus();
+    say();
+    expect(box().value).toBe("my spoken words draft");
+    cleanup();
+
+    // The very start is a place too, for somebody who went there.
+    render(<QueueComposer message={null} />);
+    box().focus();
+    box().setSelectionRange(0, 0);
+    screen.getByRole("button", { name: "Dictate" }).focus();
+    say();
+    expect(box().value).toBe("spoken words my draft");
+  });
+
   it("puts the caret after the words when the focus is nowhere else", () => {
     render(<QueueComposer message={null} />);
     start();

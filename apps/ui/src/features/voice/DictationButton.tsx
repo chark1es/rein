@@ -9,6 +9,7 @@ import {
   useLocalSpeech,
   useLocalSpeechData,
 } from "@/features/localSpeech/store";
+import { insertionPoint } from "@/lib/caret";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { titleWithShortcut } from "@/lib/keybindings";
 import { OPEN_LAYER } from "@/lib/openLayer";
@@ -269,7 +270,8 @@ export function DictationButton({
         return;
       }
       if (!box) return;
-      const next = insertTranscript(box.value, box.selectionStart, box.selectionEnd, text);
+      const at = insertionPoint(box);
+      const next = insertTranscript(box.value, at.start, at.end, text);
       onChangeRef.current(next.value);
       requestAnimationFrame(() => {
         // The words may have been typed over by now, or another field is in use.
