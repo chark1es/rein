@@ -555,7 +555,9 @@ function ThreadGitActions({
       const pinned = options.pinned ?? status;
       const pinnedForge = options.pinnedForge ?? forge;
       if (!pinned || running || status?.index_lock || pinned.index_lock) return;
-      if (!options.confirmed && pushesToDefaultBranch(pinned, action, pinnedForge)) {
+      // Opening alone can still push when the remote probe finds missing commits.
+      const mayPush = action === "pr" && pinned.push_target?.counts_unknown;
+      if (!options.confirmed && (mayPush || pushesToDefaultBranch(pinned, action, pinnedForge))) {
         setConfirming({ action, status: pinned, forge: pinnedForge });
         return;
       }
@@ -873,6 +875,10 @@ function ThreadGitActions({
   const confirmBranch = confirming?.status.branch ?? "";
   // In a fork the push updates the fork's own default branch; say whose.
   const confirmTarget = confirming?.status.push_target ?? null;
+  const possiblePush =
+    confirming?.action === "pr" && confirmTarget?.counts_unknown
+      ? actionText("createPr", confirming.forge)
+      : null;
   const confirmRepo =
     confirming && forkBaseName(confirming.forge) ? (confirmTarget?.repo ?? null) : null;
   // The push repository's default is not known yet (split fetch and push
@@ -893,7 +899,9 @@ function ThreadGitActions({
   // branch is offered as soon as it says a pull request can be opened.
   const confirmForge = confirming?.forge.kind === "ready" ? confirming.forge : forge;
   const branchFrom =
-    confirming?.status.suggested_branch && confirmForge.kind === "ready" ? confirmForge : null;
+    !possiblePush && confirming?.status.suggested_branch && confirmForge.kind === "ready"
+      ? confirmForge
+      : null;
 
   /** Commits of the default branch that would go along, when known. */
   const unpushed =
@@ -1012,28 +1020,30 @@ function ThreadGitActions({
       />
       <GitDefaultBranchConfirmDialog
         open={confirming !== null}
-        title={t("gitButton.confirm.title", { branch: confirmBranch })}
+        title={possiblePush ?? t("gitButton.confirm.title", { branch: confirmBranch })}
         description={
-          confirmUnknownRepo
-            ? t(into ? "gitButton.confirm.bodyUnknownPr" : "gitButton.confirm.bodyUnknown", {
-                branch: confirmBranch,
-                repo: `${confirmUnknownRepo.owner}/${confirmUnknownRepo.repo}`,
-                into,
-              })
-            : confirmRepo
-              ? t(into ? "gitButton.confirm.bodyForkPr" : "gitButton.confirm.bodyFork", {
+          possiblePush
+            ? t("gitButton.confirm.mayPush", { branch: confirmBranch })
+            : confirmUnknownRepo
+              ? t(into ? "gitButton.confirm.bodyUnknownPr" : "gitButton.confirm.bodyUnknown", {
                   branch: confirmBranch,
-                  repo: `${confirmRepo.owner}/${confirmRepo.repo}`,
+                  repo: `${confirmUnknownRepo.owner}/${confirmUnknownRepo.repo}`,
                   into,
                 })
-              : t("gitButton.confirm.body", { branch: confirmBranch })
+              : confirmRepo
+                ? t(into ? "gitButton.confirm.bodyForkPr" : "gitButton.confirm.bodyFork", {
+                    branch: confirmBranch,
+                    repo: `${confirmRepo.owner}/${confirmRepo.repo}`,
+                    into,
+                  })
+                : t("gitButton.confirm.body", { branch: confirmBranch })
         }
         moved={confirmMoved}
         onLookAgain={() => lookAgain(confirming?.status ?? null)}
         place={confirming ? placeText(t, confirming.status) : null}
         asked={JSON.stringify([placeKey(confirming?.status ?? null), changesKey(status)])}
         cancelLabel={t("common:cancel")}
-        continueLabel={t("gitButton.confirm.continue", { branch: confirmBranch })}
+        continueLabel={possiblePush ?? t("gitButton.confirm.continue", { branch: confirmBranch })}
         {...(confirming && branchFrom
           ? {
               newBranch: {

@@ -4683,7 +4683,8 @@ it on the main project from `alice:feature` into `acme/parent:main`.
   repository; the status marks them `counts_unknown`, and the client never reads them as behind:
   the daemon's push probe decides. Unknown is never safe: while the forge has not answered, a
   request to another repository is off, the dialog will not open one, and every push asks first
-  until the fork's own default branch is known.
+  until the fork's own default branch is known. With unknown counts, even Create PR
+  asks about a possible push before the daemon checks the remote.
 - **The base is a parent the forge confirms.** Local configuration cannot prove a fork: an
   `upstream` may be unrelated, a branch's remote may be a collaborator's fork, and with `pushurl`
   the remote's `HEAD` is the fetch repository's default, not the fork's. The status therefore

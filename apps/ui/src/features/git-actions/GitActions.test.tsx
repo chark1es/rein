@@ -666,7 +666,7 @@ describe("GitActions button", () => {
     expect(request.mock.calls.some(([body]) => body.type === "forge_detect_repo")).toBe(false);
   });
 
-  it("names the main project in the button, menu and open for a fork", async () => {
+  it.each([false, true])("asks about a possible push (counts unknown: %s)", async (unknown) => {
     // origin pushes to alice/fork; `upstream` fetches acme/parent, and the
     // forge confirms it is the fork's parent.
     const FORK = { ...REPO, owner: "alice", repo: "fork" };
@@ -674,6 +674,7 @@ describe("GitActions button", () => {
     const forkUrl = "https://github.com/alice/fork.git";
     daemon({
       status: retarget(PUSHED_STATUS, {
+        counts_unknown: unknown,
         repo: FORK as GitPushTarget["repo"],
         url: forkUrl,
         pr_candidates: [
@@ -704,6 +705,12 @@ describe("GitActions button", () => {
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
 
     fireEvent.click(button);
+    if (unknown) {
+      const dialog = within(await screen.findByRole("dialog"));
+      expect(dialog.getByText(/may push feature\/widget/)).toBeTruthy();
+      expect(writes()).toEqual([]);
+      fireEvent.click(dialog.getByRole("button", { name: "Create PR into acme/parent" }));
+    }
     await waitFor(() => expect(writes()).toContain("forge_open_pr"));
     const open = request.mock.calls.find(([body]) => body.type === "forge_open_pr")?.[0];
     expect(open).toMatchObject({

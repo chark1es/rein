@@ -1321,6 +1321,11 @@ export function CreatePullRequestDialog({
           ) : goesTo ? (
             <p className="q-git-note q-git-place">{goesTo}</p>
           ) : null}
+          {target?.counts_unknown && !moved ? (
+            <p className="q-git-note" role="status">
+              {t("gitButton.confirm.mayPush", { branch: target.branch })}
+            </p>
+          ) : null}
           {nowhere && status ? (
             <p className="q-git-note" role="status">
               <NoDestination status={status} />
@@ -1415,7 +1420,16 @@ export function CreatePullRequestDialog({
           <ActButton
             className={buttonVariants()}
             {...press.button(
-              JSON.stringify([placeKey(status), moved, repo, title, body, base, draft]),
+              JSON.stringify([
+                placeKey(status),
+                moved,
+                repo,
+                title,
+                body,
+                base,
+                draft,
+                target?.counts_unknown,
+              ]),
               { onClick: () => void create() },
             )}
             disabled={
