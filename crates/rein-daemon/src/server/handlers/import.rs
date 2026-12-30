@@ -20,42 +20,44 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
     )
 }
 
-/// Handles one import request for this daemon's host.
+/// Scan and start use the bounded background queue, which checks the
+/// host before dispatch and checks the grant again beside the reply.
+pub(in crate::server) async fn deferred(
+    import: &crate::import::ImportService,
+    request: ClientRequest,
+    check: impl FnOnce() -> Result<(), ProtoError>,
+) -> Result<ResponseBody, ProtoError> {
+    match request {
+        ClientRequest::ScanSessionImports { .. } => Ok(ResponseBody::SessionImports {
+            scan: import.scan().await,
+        }),
+        ClientRequest::ImportSessions {
+            projects,
+            submission_id,
+            ..
+        } => {
+            let submission_id = super::submission_id(submission_id)?;
+            let progress = import.start_checked(projects, submission_id, check).await?;
+            Ok(ResponseBody::SessionImportStatus {
+                progress: Some(progress),
+            })
+        }
+        other => Err(crate::server::not_implemented(&other)),
+    }
+}
+
+/// Status needs no filesystem walk and stays on the connection.
 pub(super) async fn handle(
     conn: &Connection,
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
-    let import = &conn.state.import;
     match request {
-        ClientRequest::ScanSessionImports { host } => {
-            if let Some(error) = conn.local_host_error(&host) {
-                return Err(error);
-            }
-            Ok(ResponseBody::SessionImports {
-                scan: import.scan().await,
-            })
-        }
-        ClientRequest::ImportSessions {
-            host,
-            projects,
-            submission_id,
-        } => {
-            if let Some(error) = conn.local_host_error(&host) {
-                return Err(error);
-            }
-            let submission_id = super::submission_id(submission_id)?;
-            import.start(projects, submission_id).await.map(|progress| {
-                ResponseBody::SessionImportStatus {
-                    progress: Some(progress),
-                }
-            })
-        }
         ClientRequest::SessionImportStatus { host } => {
             if let Some(error) = conn.local_host_error(&host) {
                 return Err(error);
             }
             Ok(ResponseBody::SessionImportStatus {
-                progress: import.status().await,
+                progress: conn.state.import.status().await,
             })
         }
         other => Err(crate::server::not_implemented(&other)),

@@ -564,8 +564,8 @@ pub enum HarnessEvent {
     /// Sent before any completion it affects, so the daemon records an
     /// accepted steer inside the turn and puts a declined one back at the
     /// queue front before that turn settles. `accepted: false` is definite:
-    /// the provider cancelled or discarded it, or the turn ended (a Stop, a
-    /// failure, a closed transport) before the provider read it.
+    /// the provider cancelled or discarded it, or ending the turn reliably
+    /// discarded it. OpenCode's persistent inbox needs explicit cancellation.
     SteerReceipt {
         /// The id the daemon passed to `steer_tagged`.
         steer_id: String,

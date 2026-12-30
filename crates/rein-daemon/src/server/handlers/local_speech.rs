@@ -44,7 +44,7 @@ pub(super) async fn handle(
     let audit = |action: &str, model: Option<&str>| {
         conn.audit(action, Some("speech_model"), model, json!({}));
     };
-    let view = match request {
+    let mut view = match request {
         LocalSpeechRequest::Status => blocking(move || Ok(service.view())).await?,
         LocalSpeechRequest::Download { model_id } => {
             let view = service.download(&model_id)?;
@@ -76,6 +76,10 @@ pub(super) async fn handle(
             view
         }
     };
+    if let Some(epoch) = &mut view.speech_epoch {
+        epoch.push('.');
+        epoch.push_str(&conn.state.text_generation.dictation_destination().await);
+    }
     Ok(ResponseBody::LocalSpeech { view })
 }
 

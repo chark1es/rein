@@ -251,7 +251,8 @@ pub(crate) async fn off_loop(
             blob,
             path,
             local_only,
-        } => transcribe(state, origin, blob, path, local_only).await,
+            speech_epoch,
+        } => transcribe(state, origin, blob, path, local_only, speech_epoch).await,
         ClientRequest::VoiceWords {
             request: VoiceWordsRequest::Clean { path, text },
         } => super::voice_words::clean(state, origin, path, text).await,
@@ -268,6 +269,7 @@ async fn transcribe(
     blob: rein_protocol::AttachmentId,
     path: Option<String>,
     local_only: bool,
+    speech_epoch: Option<String>,
 ) -> Result<ResponseBody, ProtoError> {
     use crate::blobs::BlobError;
     use crate::text_generation::{DictationError, MAX_RECORDING_BYTES};
@@ -281,6 +283,13 @@ async fn transcribe(
         },
         None => None,
     };
+
+    let (local_epoch, destination) = speech_epoch
+        .as_deref()
+        .and_then(|epoch| epoch.split_once('.'))
+        .map_or((None, ""), |(local, target)| {
+            (Some(local.to_owned()), target)
+        });
 
     // The recorded size is checked first: an oversized blob is never read
     // into memory.
@@ -299,11 +308,26 @@ async fn transcribe(
                 .await
                 .map_err(ProtoError::from),
         ),
+        Ok((info, _))
+            if local_epoch.is_none()
+                || !state.local_speech.permits_generator(local_epoch.as_deref()) =>
+        {
+            (info.size, Err(DictationError::ChoiceChanged.into()))
+        }
         Ok((info, bytes)) => (
             info.size,
             state
                 .text_generation
-                .transcribe_hinted(&bytes, &info.mime, hint.as_deref())
+                .transcribe_hinted(
+                    &bytes,
+                    &info.mime,
+                    hint.as_deref(),
+                    destination.to_owned(),
+                    {
+                        let speech = state.local_speech.clone();
+                        move || speech.permits_generator(local_epoch.as_deref())
+                    },
+                )
                 .await
                 .map_err(ProtoError::from),
         ),
@@ -354,6 +378,7 @@ async fn discard_recording(
             "Remove other attachments from the composer instead.",
         ));
     }
+    crate::server::check_effect()?;
     state
         .blobs
         .discard_if_unused(blob)

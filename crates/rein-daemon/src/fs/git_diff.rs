@@ -1001,7 +1001,7 @@ impl BlobStream {
         self.reader
             .read_exact(&mut newline)
             .map_err(|_| invalid())?;
-        if newline != [b'\n'] {
+        if newline != *b"\n" {
             return Err(invalid());
         }
         Ok(Blob::Bytes(bytes))

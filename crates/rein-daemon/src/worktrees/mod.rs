@@ -3058,6 +3058,7 @@ where
     }
     // The last look before the folder goes: with it, a message to one of its
     // threads brings the worktree back (ADR-264).
+    crate::server::check_effect().map_err(|e| e.message)?;
     inner.note_checkouts(&path).await;
     let data_dir = inner.data_dir.clone();
     let trash_roots = inner.trash_roots();
@@ -3068,7 +3069,8 @@ where
     if let Some(terminals) = terminals {
         terminals.close_idle_in(Path::new(&path)).await;
     }
-    match tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(crate::server::checked_worker(move || {
+        crate::server::check_effect().map_err(|e| e.message)?;
         let prepared = remove_command::remove_first(
             &entry,
             force,
@@ -3085,7 +3087,7 @@ where
             &prepared,
             &commons,
         )
-    })
+    }))
     .await
     {
         Ok(result) => result,
@@ -3290,6 +3292,7 @@ fn execute(
         prepared.unseen,
         flipped,
     )?;
+    crate::server::check_effect().map_err(|e| e.message)?;
     let picked = prepared.identity.as_deref();
     let trash = trash::trash_dir_for(&path, trash_roots);
     let last_look = prepared.last_look.as_ref();
