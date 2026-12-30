@@ -3428,6 +3428,99 @@ describe("follow-up behaviour and queued messages", () => {
     expect(queuedEdits.read([HOST, THREAD])).toMatchObject({ ...kept, text: "A" });
   });
 
+  describe("a Save whose box was closed before the answer", () => {
+    const place = [HOST, THREAD];
+    /** Saves "saved words" over `row`, types `then`, and closes the box. */
+    const saveAndLeave = async (row: ReturnType<typeof queuedMessage>, then: string | null) => {
+      let answer: (ok: boolean) => void = () => undefined;
+      mock.editQueuedMessage.mockReturnValueOnce(
+        new Promise<boolean>((resolve) => {
+          answer = resolve;
+        }),
+      );
+      const view = render(showQueued({}, [row]));
+      const input = textarea();
+      input.setSelectionRange(0, 0);
+      fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+      fireEvent.change(input, { target: { value: "saved words" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      if (then !== null) fireEvent.change(input, { target: { value: then } });
+      view.unmount();
+      // The event of the change comes before the answer.
+      const saved = { ...row, text: "saved words", revision: 4 };
+      showQueued({}, [saved]);
+      return { saved, answer: (ok: boolean) => act(async () => answer(ok)) };
+    };
+
+    it.each([
+      ["newer words", "typed since"],
+      ["the words from before", "queued words"],
+    ])("keeps %s, as a change of what was saved", async (_what, then) => {
+      const row = { ...queuedMessage("qm_one", "queued words"), revision: 3 };
+      const { answer } = await saveAndLeave(row, then);
+      await answer(true);
+      expect(queuedEdits.read(place)).toEqual({
+        messageId: "qm_one",
+        originalText: "saved words",
+        text: then,
+        revision: 4,
+      });
+    });
+
+    it("keeps nothing when nothing was typed since, and closes the box that came back", async () => {
+      const row = { ...queuedMessage("qm_one", "queued words"), revision: 3 };
+      const { saved, answer } = await saveAndLeave(row, null);
+      render(showQueued({}, [saved]));
+      expect(screen.getByRole("button", { name: "Save" })).toBeTruthy();
+      await answer(true);
+      expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+      expect(queuedEdits.read(place)).toBeNull();
+    });
+  });
+
+  it("asks before it replaces words that changed while an older daemon named no version", async () => {
+    const row = queuedMessage("qm_one", "queued words");
+    const view = render(showQueued({}, [row]));
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    fireEvent.change(input, { target: { value: "begun before the update" } });
+    // The computer was updated, and another device changed the message.
+    view.rerender(showQueued({}, [{ ...row, text: "of the other device", revision: 7 }]));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.getByText(/Changed elsewhere since/)).toBeTruthy());
+    expect(mock.editQueuedMessage).not.toHaveBeenCalled();
+    expect(input.value).toBe("begun before the update");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(mock.editQueuedMessage).toHaveBeenCalledWith(
+        THREAD,
+        "qm_one",
+        "begun before the update",
+        [],
+        7,
+      ),
+    );
+  });
+
+  it("knows its own words in the row that a repeated Save meets", async () => {
+    const row = { ...queuedMessage("qm_one", "queued words"), revision: 3 };
+    render(showQueued({}, [row]));
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    fireEvent.change(input, { target: { value: "saved with no answer" } });
+    mock.editQueuedMessage.mockResolvedValueOnce({
+      ...row,
+      text: "saved with no answer",
+      revision: 5,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Save" })).toBeNull());
+    expect(screen.queryByText(/Changed elsewhere since/)).toBeNull();
+    expect(queuedEdits.read([HOST, THREAD])).toBeNull();
+  });
+
   it("goes on from its own save when more was typed meanwhile", async () => {
     const row = { ...queuedMessage("qm_one", "queued words"), revision: 0 };
     let answer: (ok: boolean) => void = () => undefined;
@@ -4316,6 +4409,30 @@ describe("Composer harness commands, references and stash (ADR-119)", () => {
     expect(sent).not.toContain("Of the second");
     await waitFor(() => expect(readReferences(key)).toEqual([next]));
     expect(input.value).toBe("First question");
+  });
+
+  it("leaves a chip taken out and added again to the message it was added to", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    const key = referencesKey("thread", HOST, THREAD);
+    const chip = { kind: "thread" as const, threadId: "thr_again", host: HOST, title: "Again" };
+    writeReferences(key, [{ ...chip, added: "first" }]);
+    let release: () => void = () => undefined;
+    mock.prepare.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    renderComposer();
+    typeInto(textarea(), "Without it after all");
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() => expect(mock.prepare.calls).toHaveLength(1));
+    act(() => writeReferences(key, []));
+    typeInto(textarea(), "The next one, with it");
+    const again = { ...chip, added: "second" };
+    act(() => writeReferences(key, [again]));
+    await act(async () => release());
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    expect(mock.sendMessage.mock.calls[0]?.[1]).toBe("Without it after all");
+    await waitFor(() => expect(textarea().value).toBe("The next one, with it"));
+    expect(readReferences(key)).toEqual([again]);
   });
 
   it("counts words typed and erased in another window as the next message's", async () => {

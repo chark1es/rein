@@ -23130,10 +23130,11 @@ covered only a browser tab, and not a process that is killed.
 
 | What happens in A | What is stored | What B does |
 | --- | --- | --- |
-| Typed (new) | after a pause, a row for its place | nothing; it is A's box |
-| Added | a row for the comment | shows it |
+| Typed (new) | after a pause, a row for its place | nothing. A window that opens the thread later shows it in its box, too |
+| Added | a row for the comment; the one for its place goes | shows it, and empties a box that only held A's words |
+| Stored by both with the same words, as when its lines moved | the first one's row | takes that row for its own |
 | Its edit is typed | a row for the edit, and the comment's month starts anew | nothing. Its own edit of the same comment is not stored beside A's: B asks before it is left |
-| Its edit is saved | the comment's row, by its revision | shows the new words, or keeps its open edit |
+| Its edit is saved | the comment's row, by its revision | shows the new words, or keeps its open edit. If nothing told it, its next claim says that the comment changed, and it reads it then |
 | Claimed (Send to agent) | a mark: A has it, renewed every few seconds | hides the comment, unless its edit is open here. Can neither claim nor change it |
 | Claimed by both at once | the mark of the first one | is told that it is taken |
 | A's claim gets no answer | nothing, or a mark that A can use | nothing changes |
@@ -23149,7 +23150,10 @@ covered only a browser tab, and not a process that is killed.
 | Sign-out, or the computer is removed | rows and marks go, and older passes end | keeps it in the page; a claim is not answered, see 6 |
 
 A file's edit has no claim. Where one window closes or saves the same edit, another that still has it open and
-unsaved stores it again.
+unsaved stores it again. What is done with a file, one step after another, is for the computer it was begun on: with
+another one in front, or another pairing in its place, the next step is refused, and that computer's tabs are its own.
+Words that were undone while a save of others was out come back as unsaved, whatever the file holds: nobody heard
+whether the save landed, so a save then asks.
 - An older daemon that names no journal and is signed out keeps no work here, and the tab asks.
 
 ## ADR-310: Writing a message never loses, changes or sends something by accident
@@ -23183,7 +23187,9 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   has it when the words arrive, they join the thread's draft. Dropping them loses speech, and T3
   Code's owner per target needs a place to show words for a text that is closed.
 - **One save of a queued message at a time, per thread.** The claim lives outside the composer, so
-  leaving and coming back cannot save twice. Newer words stay in the box.
+  leaving and coming back cannot save twice. Newer words stay in the box. What became of the edit is read from
+  what is kept of it, under the place named at the press, never from the box: that can be closed by the time of the
+  answer, and whichever box shows the thread then is told.
 - **Typed words that an answer leaves out go to the message box.** Every way to answer goes through
   `answerApproval`, which notes the words the answer carried. Once the approval is resolved the
   others are handed back. A lost reply decides nothing, so until then they stay on the card. A plan's
@@ -23215,6 +23221,9 @@ apostrophes are one character wherever rein searches, since they share one foldi
 A message, a new thread, recall and a review's summary go through `trimMessage`
 (`lib/messageText.ts`), which keeps the first line's indentation. A guest's message and the forges'
 own trimming of a review are the daemon's, and still trim whole.
+
+A chip has an id of its own from the moment it is added. The same reference taken out and added again while a message
+waits for its files is the next message's.
 
 ## ADR-315: Nothing written or answered in a thread is lost, and the reading place holds
 
@@ -23661,7 +23670,7 @@ means listed under **n unsent** there. "A month" is 30 days unchanged.
 | --- | --- | --- | --- |
 | Saved threads and lists (`rein-thread-cache`) | pinned identity and journal | a refusal | sign-out, Remove, replacing the pairing, leaving the account, 7 days of refusal, a month unused, the size limit |
 | Chat images (`rein-image-cache`) | pinned identity and journal | as their threads | with their threads, the size limit |
-| Unsaved edits, review comments (`rein-kept-work`) | pinned identity and journal | a refusal, leaving; the words are offered | save, close or send; sign-out, Remove, replacing the pairing, a month. What came from the computer goes with its threads |
+| Unsaved edits, review comments (`rein-kept-work`) | pinned identity and journal | a refusal, leaving, a replaced pairing; the words are offered | save, close or send; sign-out, Remove, a month. What came from the computer goes with its threads, as when its pairing is replaced |
 | Computers reached and files kept out, in that database | pinned identity; a print of the file's key | never shown | sign-out, a month; a computer with Remove |
 | Claims of replies, and that one is over, in that database | the reply's id | never shown | a month, and not before the reply |
 | Waiting and unsent replies (`heldReplies`) | computer, pinned identity, journal | out of reach; offered | the daemon's answer, Discard, a month (not during a refusal) |
@@ -23837,10 +23846,14 @@ gives itself. That is made from the host's name. Two computers named alike had o
   computer of an account, also not for one of the same name in the next account, nor for a thread that a restored
   computer there has too. What is offered is chosen entry by entry, and each stashed prompt on its own. The notice of a
   computer that refuses this device leaves them out as well. A pairing, and a computer that this
-  one added or is, belong to the device, whoever is signed in. Words written after the sign-out are as before, and the
-  computers of the account that left do not count for them.
+  one added or is, belong to the device, whoever is signed in, but only where no computer of an account has the name
+  as well. Words written after the sign-out are as before, and the computers of the account that left do not count for
+  them. A build from before this one noted no sign-out. So for an account the day this device came to it counts too, by
+  the account's own list of devices, and with nobody signed in, words from before now are nobody's if this device ever
+  checked a computer for an account.
 - **Where a thread's words are is remembered with its computer**, not only with the way in, which another pairing takes
-  over. A box that opened before its computer was known keeps its place.
+  over. A box that opened before its computer was known keeps its place. It is the first computer's that answers
+  there, and no later one's.
 - **A chip is stored after the words typed before it.** Another window sends what storage has, and would take a chip
   without its words for a part of the message it sends. Where storage refuses the words, the chip waits with them.
 - **A recording goes to the computer it was begun for**, whichever is in front once it ends.
@@ -24241,7 +24254,9 @@ holds back that copy, not the first. A test makes every new optional field choos
   that row has another revision is it called changed. An edit keeps its words and notes the revision that is
   on screen by then, so the next Save replaces what the person could see. The revision is kept with an unsaved
   edit on this device. After a save that was overtaken by more typing, the edit goes on from what was
-  saved, the text and the revision together: typing the old words again is a change by then.
+  saved, the text and the revision together: typing the old words again is a change by then. An edit begun on an
+  older daemon names no revision. Once the daemon names them, its text says whether the row is still the one it was
+  begun from. A refused save whose row has the very words that were sent is that save, its answer lost before.
 - **A waiting message is one's own by `client_message_id` alone.** Words decide only with a daemon that names none.
   A reply whose answer was lost is settled by its queue row, as it is by its transcript row.
 - **A side question has one id until the daemon answers it,** by computer, thread and words, together with the turn it

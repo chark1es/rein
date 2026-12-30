@@ -32,8 +32,9 @@ vi.mock("@/lib/store/appStore", () => ({
   }),
 }));
 
-import type { MachineSummary, PairingInfo } from "@/gen";
+import type { ConnectDevice, MachineSummary, PairingInfo } from "@/gen";
 import { setLocalePreference } from "@/lib/i18n";
+import { hereSince } from "@/lib/store/cache/instance";
 import {
   clearActiveRemote,
   onActiveRemoteChange,
@@ -1311,6 +1312,25 @@ describe("the machine in use after a machine-list refresh", () => {
       );
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("since when the account is here, for words an older build kept", () => {
+  it("is when this device came to it, and now where an account left without a note", () => {
+    const before = remoteStore.getState();
+    const created = "2026-05-04T10:00:00Z";
+    const device = { ...(before.device ?? {}), id: "phone", created_at: created } as ConnectDevice;
+    try {
+      remoteStore.setState({ ...before, phase: "signed_in", device });
+      expect(hereSince()).toBe(Date.parse(created));
+      const out = { ...before, phase: "signed_out" as const, device: null };
+      remoteStore.setState({ ...out, verified: null });
+      expect(hereSince()).toBeNull();
+      remoteStore.setState({ ...out, verified: { deviceId: "phone", machines: {} } });
+      expect(hereSince()).toBeGreaterThan(Date.parse(created));
+    } finally {
+      remoteStore.setState(before);
     }
   });
 });

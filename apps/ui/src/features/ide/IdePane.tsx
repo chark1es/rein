@@ -62,6 +62,7 @@ import {
 } from "@/lib/store/appStore";
 import { useWorkOwner } from "@/lib/store/cache/keptWork";
 import type { MachineKey } from "@/lib/store/machines";
+import { frontPane } from "@/lib/store/pageOwner";
 import { latestRealTurn } from "@/lib/store/projection";
 import { activeThread } from "@/lib/thread-selection";
 import { cn } from "@/lib/utils";
@@ -102,10 +103,12 @@ function workspaceFor(
   thread: ThreadSummary | null,
   turnId: string | null,
   computer: MachineKey | null,
+  owner: string,
 ): WorkspaceOption | null {
   if (!thread?.workspace_path) return null;
   return {
     computer,
+    owner,
     path: thread.workspace_path,
     host: thread.host,
     branch: thread.branch ?? null,
@@ -181,9 +184,10 @@ export function IdePane() {
   );
   // An open thread is always the computer in front's.
   const computer = useApp((state) => state.focus);
+  const owner = useApp(frontPane);
   const workspace = useMemo(
-    () => workspaceFor(thread, latestTurn, computer),
-    [thread, latestTurn, computer],
+    () => workspaceFor(thread, latestTurn, computer, owner),
+    [thread, latestTurn, computer, owner],
   );
   const reviewComputer = useKeptReviewComments(computer, useWorkOwner(computer), threadId);
 

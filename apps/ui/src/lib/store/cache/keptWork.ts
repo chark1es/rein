@@ -76,6 +76,8 @@ type IndexRow = CacheRow & {
   name?: string;
   revision: string;
   size: number;
+  /** Of what it says, to know the same words by; missing on a long one. */
+  print?: string;
   /** What came from the computer was dropped. */
   stripped?: boolean;
   updatedAt: number;
@@ -149,6 +151,11 @@ const work = (rows: readonly CacheRow[]) =>
   ) as IndexRow[];
 const claims = (rows: readonly CacheRow[]) =>
   rows.filter((row) => row.key.startsWith(CLAIMED)) as ReplyClaim[];
+
+/** Longer words are not compared: they are read whole for it, with every write. */
+const MAX_PRINTED_CHARS = 100_000;
+const printOf = ({ text, more, origin }: Stored): string | undefined =>
+  text.length > MAX_PRINTED_CHARS ? undefined : textPrint(JSON.stringify([text, more, origin]));
 
 const bothRows = ({ key }: CacheRow) => [
   { store: "work" as const, key },
@@ -769,6 +776,8 @@ type Options<T> = {
    * anew; the part is out of reach while the whole is claimed, and ends with it.
    */
   partOf?: (parts: readonly string[]) => readonly string[] | null;
+  /** A value of this window is stored, or another one had stored the same. */
+  onStored?: (hostKey: string, parts: string[], value: T) => void;
   /** The claim of another window on an entry ran out, and it is still there. */
   onReleased?: (hostKey: string, parts: string[]) => void;
   /** The person threw an entry away from the list of what was not sent. */
@@ -792,6 +801,7 @@ export function createKeptWork<T>(
     join,
     onElsewhere,
     partOf,
+    onStored,
     onReleased,
     onDiscard,
   }: Options<T>,
@@ -895,6 +905,10 @@ export function createKeptWork<T>(
     return inTurn(async ({ backend }) => {
       let settled = false;
       const out: { key?: string; mark?: Mark } = {};
+      const parts = partsOf(key)?.parts ?? [];
+      const said = value === null ? null : split(value, parts);
+      const print = said === null ? undefined : printOf(said);
+      let sameAs: string | null = null;
       written += 1;
       const revision = `${page}-${written}`;
       const wrote = await backend.change("workIndex", (rows) => {
@@ -938,7 +952,13 @@ export function createKeptWork<T>(
         }
         // While it is handed on nobody changes it. It is tried again.
         if (takenFor(markOf(whole ?? key)) > 0) return null;
-        if (!isOurs) return null;
+        if (there && !isOurs) {
+          if (print === undefined || there.print !== print) return null;
+          // Another window stored the very same: that row is this one's as well.
+          settled = true;
+          sameAs = there.revision;
+          return null;
+        }
         const size = sizeOf(value);
         const others = all.filter((row) => row.kind === kind && row.key !== key);
         if (others.reduce((sum, row) => sum + row.size, size) > maxChars) return null;
@@ -955,13 +975,16 @@ export function createKeptWork<T>(
           revision,
           size,
           updatedAt: Date.now(),
+          ...(print === undefined ? {} : { print }),
           ...(isStripped ? { stripped: true } : {}),
         };
-        const parts = partsOf(key)?.parts ?? [];
-        const said = split(value, parts);
         const renewed = all.find((other) => other.key === whole);
         shared.add(key);
-        const stored: WorkRow = { key, ...said, ...(isStripped ? { origin: null } : {}) };
+        const stored: WorkRow = {
+          key,
+          ...(said as Stored),
+          ...(isStripped ? { origin: null } : {}),
+        };
         return {
           put: [
             { store: "workIndex", row },
@@ -976,7 +999,13 @@ export function createKeptWork<T>(
         if (value === null || out.mark) seen.delete(key);
         else seen.set(key, { revision, owner });
         tellWindows([key], value === null);
+      } else if (sameAs !== null) {
+        shared.add(key);
+        seen.set(key, { revision: sameAs, owner });
       } else if (settled && value !== null) seen.delete(key);
+      if (value !== null && (sameAs !== null || (wrote && !out.mark))) {
+        onStored?.(owner.hostKey, parts, value);
+      }
       if (out.key && out.mark) ended(out.key, out.mark);
       return settled;
     });
@@ -1228,6 +1257,10 @@ export function createKeptWork<T>(
       if (taken.length > 0) beat ??= setInterval(() => void renewClaims(), CLAIM_MS / 3);
       tellWindows(taken);
       for (const [key, mark] of ends) ended(key, mark);
+      // This window may not have been told: it shows what is there now, for the next press.
+      for (const [place, key] of keys.entries()) {
+        if (answers[place] === "changed") void changedElsewhere(key).catch(() => undefined);
+      }
       return answers;
     },
     flush,

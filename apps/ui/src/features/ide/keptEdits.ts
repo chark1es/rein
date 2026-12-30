@@ -29,9 +29,12 @@ export const MAX_KEPT_EDIT_CHARS = 20_000_000;
 /**
  * Stands for the version an edit was based on once that was dropped. No file has
  * this etag, so the daemon refuses the save over any file, or over none, and the
- * person is asked. The base text then is one nobody can type.
+ * person is asked. The base text then is one nobody can type ({@link noBase}).
  */
 const UNKNOWN_BASE = "unknown";
+
+/** A base text that nobody can have typed: `text` is unsaved whatever the file holds. */
+const noBase = (text: string) => `${text}\0`;
 
 const LINE_ENDINGS: readonly LineEnding[] = ["\n", "\r\n", "\r"];
 
@@ -51,7 +54,7 @@ const edits = createKeptWork<KeptEdit>("ide-edit", {
     origin: etag === UNKNOWN_BASE ? null : { savedContent, etag },
   }),
   join({ text, more, origin }) {
-    const base = origin ?? { savedContent: `${text}\0`, etag: UNKNOWN_BASE };
+    const base = origin ?? { savedContent: noBase(text), etag: UNKNOWN_BASE };
     const edit = { content: text, ...(more as object), ...base } as Partial<KeptEdit>;
     return typeof edit.savedContent === "string" &&
       (edit.etag === null || typeof edit.etag === "string") &&
@@ -146,9 +149,13 @@ const asKept = new WeakSet<IdeTab>();
 export function tabFromKept(key: string, path: string, kept: KeptEdit): IdeTab {
   const { branch, ...edit } = kept;
   if (branch !== null) begunOn.set(editOf(key, path), branch);
+  // Undone while a save of other words was out, whose answer nobody heard: both texts
+  // are one, and the file can hold the other. A read that finds this one settles it.
+  const isUndone = edit.content === edit.savedContent;
   const tab: IdeTab = {
     ...createTab(path),
     ...edit,
+    ...(isUndone ? { savedContent: noBase(edit.content) } : {}),
     unsettled: true,
     loading: false,
     diskRevision: nextDiskRevision(),

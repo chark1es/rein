@@ -429,6 +429,8 @@ let isOwn: IsOwn = () => null;
  * gone. By the way in and whose that is as well, and null for a thread nobody knew then.
  */
 const places = new Map<string, string | null>();
+/** Whose a place is that a box got before anybody knew: the first computer that answered. */
+const answered = new Map<string, string>();
 const PLACES_MAX = 5_000;
 const remembered = new Set<string>();
 
@@ -485,18 +487,25 @@ export function threadPlace(host: string, threadId: string): [host: string, thre
   // Another pairing takes over the way in, and can have a thread of that id. A box that
   // opened before anybody knew whose it is keeps the place it got then.
   const whose = hosts?.ofComputer(way) ?? null;
-  const at = [whose, null].map((owner) => placeOf(way, owner, name, id));
-  const before = at.find((key) => places.has(key));
-  const had = before === undefined ? undefined : (places.get(before) ?? null);
+  const own = placeOf(way, whose, name, id);
+  // The first computer to answer there is the one it was opened on, and no later one.
+  const nobodys = placeOf(way, null, name, id);
+  if (whose !== null && !places.has(own) && places.has(nobodys) && !answered.has(nobodys)) {
+    setBounded(answered, nobodys, whose, PLACES_MAX);
+  }
+  const isFirst = whose !== null && answered.get(nobodys) === whose;
+  const had = places.has(own) || !isFirst ? places.get(own) : places.get(nobodys);
   if (had !== undefined) return had === null ? [host, threadId] : [had, id];
   const known = hosts?.ofThread(name, id, named) ?? null;
   const place = known === null ? null : given(name, known);
-  if (hosts !== null) setBounded(places, placeOf(way, whose, name, id), place, PLACES_MAX);
+  if (hosts !== null) setBounded(places, own, place, PLACES_MAX);
   if (hosts === null || place === null) return [host, threadId];
   const slot: KeptSlot = { scope: "thread", host: name, target: id };
   // Two computers have it: which of them an older build kept words for, nobody can say.
   // Nor from before a sign-out: a restored computer of the next account has the same ids.
-  if (known !== null && hosts.countOf(name, id) < 2 && hosts.mayTake(known, writtenSince(slot))) {
+  // What a box of this page keeps under the bare name is no older build's.
+  const isOld = !places.has(nobodys) && hosts.countOf(name, id) < 2;
+  if (known !== null && isOld && hosts.mayTake(known, writtenSince(slot))) {
     takeOver(slot, place);
   }
   return [place, id];
@@ -589,5 +598,6 @@ export function resetKeptHostsForTests(): void {
   isOwn = () => null;
   old = null;
   places.clear();
+  answered.clear();
   remembered.clear();
 }

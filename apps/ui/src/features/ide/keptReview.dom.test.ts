@@ -370,6 +370,41 @@ describe("review comments kept on this device", () => {
     expect(renderHook(() => other.useReviewEdit(own)).result.current).toBe("Not this, but");
   });
 
+  it("do not go on as the older wording that the words sent were made from", async () => {
+    await open();
+    const { id } = addReviewComment(input);
+    await settled();
+    // That window hears nothing of this one.
+    vi.stubGlobal("BroadcastChannel", undefined);
+    const other = await otherWindow();
+    other.updateReviewComment(id, "Older wording");
+    const texts = () =>
+      [...(idb.rows("rein-kept-work", "work")?.values() ?? [])].map((row) => row.text);
+    await vi.waitFor(() => expect(texts()).toEqual(["Older wording"]), { timeout: 2_000 });
+    resetReviewComments();
+    await open();
+    expect(words()).toEqual(["Older wording"]);
+    editReviewComment(id, "Newer wording");
+    await claimReviewComments(listReviewComments(thread, HOST));
+    deleteReviewComment(id, Promise.resolve());
+    await vi.waitFor(() => expect(rows()).toEqual([]));
+    const pressed = await other.claimReviewComments(other.listReviewComments(thread, HOST));
+    expect(pressed).toMatchObject({ mine: [], elsewhere: 1 });
+    expect(other.listReviewComments(thread, HOST)).toEqual([]);
+  });
+
+  it("half typed in one window are not added a second time from another", async () => {
+    await open();
+    type("Half a thought");
+    await settled();
+    const other = await otherWindow();
+    expect(other.readReviewDraft(place)?.text).toBe("Half a thought");
+    addReviewComment({ ...input, text: "The whole thought" });
+    const { result } = renderHook(() => useReviewDraft(place));
+    act(() => result.current[1](() => null));
+    await vi.waitFor(() => expect(other.readReviewDraft(place)).toBeNull());
+  });
+
   it("stay with the edit that another window stored since, when the comment is sent", async () => {
     await open();
     const { id } = addReviewComment(input);

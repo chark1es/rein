@@ -386,6 +386,32 @@ describe("a thread whose way in leads to another computer after a new pairing", 
   });
 });
 
+describe("a box that opened before its computer said who it is", () => {
+  it("keeps its place, and shares it with no computer that answers there later", () => {
+    let there: string | null = null;
+    setKeptHosts({
+      ofThread: () => there,
+      ofComputer: () => there,
+      ofClient: () => null,
+      front: () => "local",
+      countOf: () => 1,
+      hasThread: () => true,
+      mayTake: () => true,
+      remember: () => undefined,
+    });
+    drafts.writeThreadDraft(HOST, "t_early", "typed before the hello");
+    there = A;
+    expect(drafts.readThreadDraft(HOST, "t_early")).toBe("typed before the hello");
+    drafts.flush();
+    there = B;
+    expect(threadPlace(HOST, "t_early")).toEqual([ownedHost(HOST, B), "t_early"]);
+    expect(drafts.readThreadDraft(HOST, "t_early")).toBe("");
+    there = A;
+    expect(drafts.readThreadDraft(HOST, "t_early")).toBe("typed before the hello");
+    drafts.writeThreadDraft(HOST, "t_early", "");
+  });
+});
+
 describe("a takeover that a crash cut short", () => {
   it("is finished at the next start, whatever was removed and sent by then", () => {
     const old = draftStorageKey("thread", HOST, "t_a");

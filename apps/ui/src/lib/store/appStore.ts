@@ -153,11 +153,11 @@ import {
   accountMark,
   forgetLongRefused,
   forgetSavedHost,
+  hereSince,
   reachSaved,
   replaceSavedThreads,
   savedThreads,
   setImageHost,
-  signedOutAt,
   signedOutElsewhere,
 } from "./cache/instance";
 import {
@@ -4317,7 +4317,7 @@ setKeptHosts({
       (key) => sliceFor(key, state)?.threads?.[threadId]?.host === host,
     ).length;
   },
-  mayTake: (owner, at) => mayBeFor(owner, at, signedOutAt()),
+  mayTake: (owner, at) => mayBeFor(owner, at, hereSince()),
   hasThread: (app, threadId) => {
     const key = clientKeys.get(app as ReinClient) ?? null;
     return key !== null && listIsLive(key) && sliceFor(key)?.threads[threadId] !== undefined;
