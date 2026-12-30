@@ -1235,6 +1235,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn held_calls_keep_intermediate_rows() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        for name in ["held", "working"] {
+            journal
+                .append(&meta(name), &[], &written_call(name, "turn", "call"))
+                .await
+                .unwrap();
+        }
+        journal.set_compaction_holds(HashSet::from([ThreadId::new("held")]));
+        journal
+            .compact_tool_calls(journal.head().await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(rows(&journal, "held").await, 3);
+        assert_eq!(rows(&journal, "working").await, 2);
+    }
+
+    #[tokio::test]
     async fn a_finished_call_keeps_its_first_and_last_row() {
         let journal = SqliteJournal::in_memory().await.unwrap();
         let meta = meta("th_calls");

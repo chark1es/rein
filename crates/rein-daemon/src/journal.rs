@@ -8083,6 +8083,29 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn protected_deltas_survive_while_the_cursor_advances() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        for name in ["held", "working"] {
+            let thread = ThreadId::new(name);
+            journal
+                .append(&meta(name), &[], &long_turn(&thread, 1, 4, "reply"))
+                .await
+                .unwrap();
+        }
+        journal.set_compaction_holds(HashSet::from([ThreadId::new("held")]));
+        let head = journal.head().await.unwrap();
+        assert_eq!(compact_all_deltas(&journal, head, 1).await, 3);
+        assert_eq!(
+            deltas_left(&journal, &ThreadId::new("held"), "turn_1", "reply").await,
+            4
+        );
+        assert_eq!(
+            deltas_left(&journal, &ThreadId::new("working"), "turn_1", "reply").await,
+            1
+        );
+    }
+
     /// A settled reply keeps one delta and its completed text; the rebuilt
     /// transcript is identical, and a reply that never finished or finished
     /// with no text keeps every delta (ADR-229).
