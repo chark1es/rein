@@ -251,6 +251,28 @@ describe("the computer a waiting reply is for", () => {
     ]);
   });
 
+  it("is named on its row also where storage says only after the hello that there is one", async () => {
+    fake.pinned.current = null;
+    keep({ identity: { target: null, hostKey: "journal:jrn_a" }, status: "gaveUp" });
+    const getItem = Storage.prototype.getItem;
+    const busy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+    ) {
+      if (key.startsWith(HELD)) throw new Error("the disk is busy");
+      return getItem.call(this, key);
+    });
+    const other = await openWindow();
+    other.connect("jrn_b");
+    await settled();
+    expect(other.rows()).toEqual([]);
+    busy.mockRestore();
+    const why = expect.stringContaining("another computer");
+    await vi.waitFor(() => expect(other.rows()).toMatchObject([{ unsent: true, why }]), {
+      timeout: 4_000,
+    });
+  });
+
   it("is not taken for the same one where the daemon is too old to say which it is", async () => {
     fake.pinned.current = null;
     keep({ identity: { target: null, hostKey: null } });
@@ -530,6 +552,28 @@ describe("a daemon that takes a repeat as a second message", () => {
     page.connect("jrn_a");
     // It never left, and its own copy says so again.
     await vi.waitFor(() => expect(page.rows()).toMatchObject([{ unsent: true, uncertain: false }]));
+    expect(page.sent()).toEqual([]);
+    page.app.retryUnsentMessage("t_1", page.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));
+  });
+
+  it("gets no reply by itself while an older build's list cannot be read, and gets it on Retry", async () => {
+    keep();
+    const page = await openWindow();
+    const getItem = Storage.prototype.getItem;
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+    ) {
+      if (key === `${HELD}host.t_1`) throw new Error("the disk is busy");
+      return getItem.call(this, key);
+    });
+    page.connect("jrn_a");
+    await vi.waitFor(() =>
+      expect(page.rows()).toMatchObject([
+        { unsent: true, uncertain: false, why: expect.stringContaining("store") },
+      ]),
+    );
     expect(page.sent()).toEqual([]);
     page.app.retryUnsentMessage("t_1", page.rows()[0]?.id ?? "");
     await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));

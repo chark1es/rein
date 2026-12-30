@@ -268,6 +268,27 @@ describe("held replies (ADR-093)", () => {
     ]);
   });
 
+  it("says no where that list cannot be read, and looks once more before it does", () => {
+    const store = memoryStorage();
+    setHeldReplyStorageForTests(store);
+    store.setItem(LIST, JSON.stringify([reply("a")]));
+    const getItem = store.getItem;
+    let refused = 2;
+    store.getItem = (key) => {
+      if (key !== LIST || refused === 0) return getItem(key);
+      refused -= 1;
+      throw new Error("the disk is busy");
+    };
+    const left = { ...reply("a"), maybeSent: true, maybeSentUnkeyed: true };
+    expect(saveHeldReply("h", "th", left)).toBe(false);
+    refused = 1;
+    expect(saveHeldReply("h", "th", left)).toBe(true);
+    expect(JSON.parse(getItem(LIST) ?? "")).toEqual([left]);
+    // One that never left is noted by its own copy alone.
+    refused = 2;
+    expect(saveHeldReply("h", "th", reply("b"))).toBe(true);
+  });
+
   it("remembers for a week that a daemon has a reply, in place of its words", () => {
     const store = memoryStorage();
     setHeldReplyStorageForTests(store);

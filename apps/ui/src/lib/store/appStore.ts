@@ -10143,7 +10143,9 @@ function putBack(restored: readonly HeldThread[]): void {
         const { steer } = entry;
         waitingThreads.set(`${steer} ${pumpKey(machine, threadId)}`, { machine, threadId, steer });
       } else {
-        unsent.set(localId, { ...entry, reason: reply.status as UnsentReason });
+        // Storage can answer only after the hello that said which computer is there.
+        const why = isOfAnother(entry) ? otherComputer() : undefined;
+        unsent.set(localId, { ...entry, reason: reply.status as UnsentReason, why });
       }
     }
   }
