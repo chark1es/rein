@@ -6724,8 +6724,8 @@ skipped, never taken for "none".
 
 - a leftover is stopped and this app's own daemon started: at once when it is idle, else in the
   background once it is (polled every 15 s). The old daemon is used meanwhile. A replacement needs
-  a confirmed idle report covering background work (ADR-304), turns, harness installs and terminals
-  whose shells still run (ADR-258). A daemon too old to confirm this stays up. A dev server therefore
+  a confirmed idle report covering background work, turns, harness installs and terminals
+  whose shells still run (ADR-258), or ten quiet minutes for an older daemon (ADR-304). A dev server therefore
   keeps an old daemon until it is stopped or the app quits, which is better than ending it unasked. An
   update of a daemon in WSL checks the same before its restart. A missed answer is never taken for idle, at the first
   check or later: only an idle answer, a free port, or four silent checks in a row with the port
@@ -14557,7 +14557,8 @@ into a WSL computer were not translated.
    of the desktop port. Unknown unit state defers changes. The committing shell rechecks the
    service identity before either restart or `service install`, which can itself restart the unit.
    A fresh sample from the verified process must show zero turns and harness installs. Respect a
-   busy `restart_idle` report and require an explicit idle answer for background upgrades. A service
+   busy `restart_idle` report. Background upgrades of daemons without this field require ten
+   quiet minutes (ADR-304) and a fresh check of the same process after staging. A service
    moving from another port uses the in-distro socket so a Windows listener cannot speak for it.
    A pre-proof daemon without an install count requires separate per-distribution user confirmation
    after staging and a fresh zero turn count from that exact process. Automatic updates defer.
@@ -22719,10 +22720,19 @@ content, and a broken interface update may never draw at all.
   Refresh once with the longer deadline. Compare effective overrides for a ready, idle sidecar,
   ignoring fnm's per-shell PATH entries and a change of SSH agent while the old socket exists.
   Keep the fresh answer for the next start even when no restart is needed or the daemon is busy.
-  Require an explicit `restart_idle` from `/healthz` before an automatic replacement. Count
+  Require explicit `restart_idle: true` from `/healthz` for an environment-only restart. Count
   session holds (ADR-228), pending subagents, workflow drivers, scheduled starts, clones,
   imports, updates and requests that may write alongside turns, installs and terminals.
   This is an observation. It does not close admission between the probe and the stop.
+- A leftover sidecar (ADR-099) or a managed WSL daemon due for a background upgrade (ADR-179)
+  may predate `restart_idle`. Only when the field is absent, allow replacement after ten minutes
+  of zero reported turns, installs and terminals. This covers pauses between many agent turns,
+  though older reports cannot show background work or other connected clients. Poll every 15 s
+  on desktop and about once a minute in WSL. A busy or missing report, a version change, falling
+  uptime or a gap longer than two poll intervals resets the wait. WSL also checks turns and
+  installs on its five-second supervisor ticks and rechecks the same process after staging.
+  A missing install count there still requires user confirmation. An explicit busy answer never
+  expires. The separate rule for an unresponsive leftover is unchanged.
 - One wall-clock watcher serves every desktop window running rein and all SSH forwards. A clock
   adjustment can cause an extra connection check. Embedded browser pages receive no wake event.
 - The phone starts in the system appearance. A page that has painted its first screen can release

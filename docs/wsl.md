@@ -88,8 +88,9 @@ still finish; the failed row shows the reason and a **Retry** button.
 - After launch and once a minute, rein checks for managed distributions running an older
   version. It downloads and verifies the binary before restarting the daemon. Just before
   restart, it checks again for active turns, background work, running harness installs and open
-  terminals. Automatic upgrades wait for a daemon that confirms it is idle. To update an older
-  daemon that cannot confirm this, choose **Update** once its work ends. The row shows
+  terminals. If the daemon reports turns and installs but cannot confirm whether background
+  work is running, rein waits for ten quiet minutes before upgrading automatically. A new turn
+  or install or an open terminal starts the wait over. The row shows
   **Update available** until the new version is serving. A later attempt reuses the downloaded binary.
 - Older daemons can report turns but cannot report harness installs. Choose **Update** to
   download the new version. Once all installs have finished, choose **Restart and update** on

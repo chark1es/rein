@@ -1147,13 +1147,10 @@ fn on_sidecar_exit(app: &AppHandle, code: Option<i32>, current: bool) {
 /// How long the takeover may read `/healthz`: it lists every thread.
 const TAKEOVER_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// How often a busy leftover is asked whether its turns finished.
-const TAKEOVER_IDLE_POLL: Duration = Duration::from_secs(15);
-
 /// What the one look at startup decided.
 struct TakeoverOutcome {
-    /// `Some(silent polls so far)` when a replacement waits.
-    deferred: Option<u32>,
+    /// Includes the first observation when a replacement waits.
+    deferred: Option<takeover::Replacement>,
     /// This user's own daemon answered and is used for now.
     in_use: bool,
 }
@@ -1180,9 +1177,9 @@ async fn take_over_leftovers(app: &AppHandle) -> bool {
             deferred: None,
             in_use: false,
         });
-    if let Some(silent_polls) = outcome.deferred {
+    if let Some(wait) = outcome.deferred {
         let handle = app.clone();
-        tauri::async_runtime::spawn(replace_when_idle(handle, silent_polls));
+        tauri::async_runtime::spawn(replace_when_idle(handle, wait));
     }
     outcome.in_use
 }
@@ -1257,7 +1254,7 @@ fn check_takeover(app: &AppHandle) -> TakeoverOutcome {
                 busy.active_turns, busy.running_installs, busy.open_terminals
             ));
             TakeoverOutcome {
-                deferred: Some(0),
+                deferred: Some(takeover::Replacement::new(Some(&busy), Instant::now())),
                 in_use: true,
             }
         }
@@ -1267,7 +1264,7 @@ fn check_takeover(app: &AppHandle) -> TakeoverOutcome {
                  it is replaced with this app's {version} if it stays silent"
             ));
             TakeoverOutcome {
-                deferred: Some(1),
+                deferred: Some(takeover::Replacement::new(None, Instant::now())),
                 in_use: false,
             }
         }
@@ -1277,16 +1274,14 @@ fn check_takeover(app: &AppHandle) -> TakeoverOutcome {
 /// Waits until the leftover daemon is idle, then replaces it and starts
 /// this app's own. Gives up when a quit or an install begins: both stop it.
 ///
-/// `silent_polls` counts the checks in a row it did not answer so far.
-///
 /// Boxed: it ends in [`ensure_local`], which can start it again.
 fn replace_when_idle(
     app: AppHandle,
-    mut silent_polls: u32,
+    mut wait: takeover::Replacement,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
         loop {
-            tokio::time::sleep(TAKEOVER_IDLE_POLL).await;
+            tokio::time::sleep(takeover::TAKEOVER_IDLE_POLL).await;
             if !app.state::<Quitting>().may_spawn_sidecar() {
                 return;
             }
@@ -1305,12 +1300,7 @@ fn replace_when_idle(
             })
             .await
             .unwrap_or((None, true));
-            silent_polls = if health.is_some() {
-                0
-            } else {
-                silent_polls + 1
-            };
-            if takeover::may_replace(health.as_ref(), held, silent_polls) {
+            if wait.may_replace(health.as_ref(), held, Instant::now()) {
                 break;
             }
         }

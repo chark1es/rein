@@ -99,11 +99,13 @@ pub struct HealthInfo {
 }
 
 impl HealthInfo {
-    /// A background upgrade needs confirmation from a daemon that can
-    /// also see work left running in a session after a turn (ADR-304).
+    /// Without explicit confirmation, only the timed fallback in ADR-304 applies.
     pub fn is_idle(&self) -> bool {
-        self.restart_idle == Some(true)
-            && self.active_turns == 0
+        self.restart_idle == Some(true) && self.counts_idle()
+    }
+
+    pub fn counts_idle(&self) -> bool {
+        self.active_turns == 0
             && self.running_installs == Some(0)
             && self.open_terminals.unwrap_or(0) == 0
     }
@@ -167,7 +169,9 @@ fn health_from_json(parsed: &serde_json::Value) -> Option<HealthInfo> {
         active_turns,
         running_installs,
         open_terminals,
-        restart_idle: parsed.get("restart_idle").and_then(|v| v.as_bool()),
+        restart_idle: parsed
+            .get("restart_idle")
+            .map(|v| v.as_bool() == Some(true)),
         uptime_ms,
     })
 }

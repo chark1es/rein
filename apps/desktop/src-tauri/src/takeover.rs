@@ -13,8 +13,8 @@
 //!
 //! - one of those is an earlier launch's sidecar: it is replaced by this
 //!   app's own, at once when it is idle, otherwise as soon as its last turn
-//!   and install finish and its last terminal closes, so a restart never ends
-//!   any of them;
+//!   and install finish and its last terminal closes. An older daemon has
+//!   to stay quiet for ten minutes (ADR-304);
 //! - otherwise the daemon belongs to another install (`reind` on `PATH`, a
 //!   service): it stays, since something else manages it. A different version
 //!   is logged.
@@ -23,6 +23,57 @@
 //! never gets here: it is left alone and not used (ADR-261).
 //!
 //! Pure: the shell feeds it what it read.
+
+use std::time::{Duration, Instant};
+
+pub const TAKEOVER_IDLE_POLL: Duration = Duration::from_secs(15);
+const LEGACY_QUIET: Duration = Duration::from_secs(10 * 60);
+
+/// Older health reports cannot say what a session runs between turns.
+/// Keep a separate observation window for each daemon, never across sleep
+/// or an apparent restart. The caller clears it on busy or missing reports.
+#[derive(Clone, Debug, Default)]
+pub struct LegacyIdle(Option<QuietWindow>);
+
+#[derive(Clone, Debug)]
+struct QuietWindow {
+    first: Instant,
+    last: Instant,
+    version: String,
+    uptime_ms: u64,
+}
+
+impl LegacyIdle {
+    pub fn observe(&mut self, now: Instant, poll: Duration, version: &str, uptime_ms: u64) -> bool {
+        if let Some(w) = self.0.as_mut().filter(|w| {
+            w.version == version
+                && uptime_ms >= w.uptime_ms
+                && now
+                    .checked_duration_since(w.last)
+                    .is_some_and(|gap| gap <= poll * 2)
+        }) {
+            w.last = now;
+            w.uptime_ms = uptime_ms;
+            return now.duration_since(w.first) >= LEGACY_QUIET;
+        }
+        self.0 = Some(QuietWindow {
+            first: now,
+            last: now,
+            version: version.to_owned(),
+            uptime_ms,
+        });
+        false
+    }
+
+    /// Recheck the daemon inside WSL after staging the upgrade.
+    pub fn ready_for(&self, version: &str, uptime_ms: u64) -> bool {
+        self.0.as_ref().is_some_and(|w| {
+            w.version == version
+                && uptime_ms >= w.uptime_ms
+                && w.last.duration_since(w.first) >= LEGACY_QUIET
+        })
+    }
+}
 
 /// What a daemon's `/healthz` reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,17 +86,19 @@ pub struct Health {
     pub running_installs: u64,
     /// Terminals whose shell still runs; 0 from a daemon that does not say.
     pub open_terminals: u64,
-    /// Only a daemon that checked background work can authorize replacement.
-    pub restart_idle: bool,
+    /// Only an absent flag permits the older, timed fallback.
+    pub restart_idle: Option<bool>,
+    pub uptime_ms: u64,
 }
 
 impl Health {
     /// A session may still be working after its turn ended (ADR-228).
     pub fn is_idle(&self) -> bool {
-        self.restart_idle
-            && self.active_turns == 0
-            && self.running_installs == 0
-            && self.open_terminals == 0
+        self.restart_idle == Some(true) && self.counts_idle()
+    }
+
+    fn counts_idle(&self) -> bool {
+        self.active_turns == 0 && self.running_installs == 0 && self.open_terminals == 0
     }
 }
 
@@ -56,7 +109,7 @@ pub enum Takeover {
     Keep,
     /// Stop the leftover sidecars and start this app's own.
     Replace,
-    /// The same, once it is idle ([`Health::is_idle`]); look again later.
+    /// Wait for confirmed idle or a quiet period on an older daemon.
     ReplaceWhenIdle {
         /// What it runs now; `None` when it did not answer.
         busy: Option<Health>,
@@ -74,7 +127,7 @@ pub enum Takeover {
 /// (`leftovers`), and this app's own version.
 ///
 /// A leftover that does not answer waits like a busy one, with this silence
-/// counted as its first silent poll ([`may_replace`]): a slow but live one
+/// counted as its first silent poll ([`Replacement::may_replace`]): a slow but live one
 /// that answers later with work running keeps it, and a wedged one is
 /// replaced once it stays silent, since it keeps this app's own daemon off the
 /// port.
@@ -104,16 +157,38 @@ pub fn decide(health: Option<&Health>, leftovers: usize, app_version: &str) -> T
 /// work can no longer be reached.
 pub const SILENT_POLLS_BEFORE_REPLACE: u32 = 4;
 
-/// Whether a replacement that waits for running work may go ahead now.
-///
-/// `health` is this poll's answer, `port_held` whether anything still holds
-/// the port, and `silent_polls` how many polls in a row, this one included,
-/// got no answer. A daemon that went away needs no wait; one that is only
-/// slow to answer is not taken for idle.
-pub fn may_replace(health: Option<&Health>, port_held: bool, silent_polls: u32) -> bool {
-    match health {
-        Some(health) => health.is_idle(),
-        None => !port_held || silent_polls >= SILENT_POLLS_BEFORE_REPLACE,
+/// The polls for one leftover. An environment-only restart never uses
+/// the fallback: it can wait until the next launch.
+#[derive(Default)]
+pub struct Replacement {
+    silent_polls: u32,
+    legacy: LegacyIdle,
+}
+
+impl Replacement {
+    pub fn new(first: Option<&Health>, now: Instant) -> Self {
+        let mut wait = Self::default();
+        wait.may_replace(first, true, now);
+        wait
+    }
+
+    pub fn may_replace(&mut self, health: Option<&Health>, port_held: bool, now: Instant) -> bool {
+        if let Some(health) = health {
+            self.silent_polls = 0;
+            if health.restart_idle.is_none() && health.counts_idle() {
+                return self.legacy.observe(
+                    now,
+                    TAKEOVER_IDLE_POLL,
+                    health.version.as_deref().unwrap_or_default(),
+                    health.uptime_ms,
+                );
+            }
+            self.legacy = LegacyIdle::default();
+            return health.is_idle();
+        }
+        self.legacy = LegacyIdle::default();
+        self.silent_polls += 1;
+        !port_held || self.silent_polls >= SILENT_POLLS_BEFORE_REPLACE
     }
 }
 
@@ -137,7 +212,12 @@ pub fn parse_health(response: &str) -> Option<Health> {
     }
     let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
     Some(Health {
-        restart_idle: value.get("restart_idle").and_then(|v| v.as_bool()) == Some(true),
+        restart_idle: if value["active_turns"].is_u64() {
+            value.get("restart_idle").map(|v| v.as_bool() == Some(true))
+        } else {
+            Some(false)
+        },
+        uptime_ms: value["uptime_ms"].as_u64().unwrap_or(0),
         version: value
             .get("version")
             .and_then(serde_json::Value::as_str)
@@ -164,7 +244,8 @@ mod tests {
     fn health(version: &str, active_turns: u64) -> Health {
         Health {
             version: Some(version.to_owned()),
-            restart_idle: active_turns == 0,
+            restart_idle: Some(active_turns == 0),
+            uptime_ms: 0,
             active_turns,
             running_installs: 0,
             open_terminals: 0,
@@ -197,16 +278,12 @@ mod tests {
                 busy: Some(health("2.2.0", 2))
             }
         );
-        assert!(!may_replace(Some(&health("2.2.0", 1)), true, 0));
-        assert!(may_replace(Some(&health("2.2.0", 0)), true, 0));
-        assert!(
-            may_replace(None, false, 1),
-            "a daemon that went away needs no wait"
-        );
-        // A busy daemon that misses one answer is not taken for idle.
-        assert!(!may_replace(None, true, 1));
-        assert!(!may_replace(None, true, SILENT_POLLS_BEFORE_REPLACE - 1));
-        assert!(may_replace(None, true, SILENT_POLLS_BEFORE_REPLACE));
+        let mut wait = Replacement::default();
+        let now = Instant::now();
+        assert!(!wait.may_replace(Some(&health("2.2.0", 1)), true, now));
+        assert!(!wait.may_replace(None, true, now));
+        assert!(wait.may_replace(Some(&health("2.2.0", 0)), true, now));
+        assert!(wait.may_replace(None, false, now), "the daemon went away");
     }
 
     /// The person went on working in it, so a dev server outlives the turn.
@@ -227,12 +304,56 @@ mod tests {
                     busy: Some(busy.clone())
                 }
             );
-            assert!(!may_replace(Some(&busy), true, 0));
+            assert!(!Replacement::default().may_replace(Some(&busy), true, Instant::now()));
         }
-        // An older answer cannot rule out a session-bound job.
+    }
+
+    #[test]
+    fn only_legacy_takeover_can_use_ten_quiet_minutes() {
         let old = parse_health("HTTP/1.1 200 OK\r\n\r\n{\"version\":\"2.2.0\",\"active_turns\":0}")
-            .expect("a health report");
-        assert!(!may_replace(Some(&old), true, 0));
+            .unwrap();
+        assert!(matches!(
+            decide(Some(&old), 1, "2.3.0"),
+            Takeover::ReplaceWhenIdle { .. }
+        ));
+        let start = Instant::now();
+        let mut wait = Replacement::new(Some(&old), start);
+        let at = |tick| start + TAKEOVER_IDLE_POLL * tick;
+        let mut report = old.clone();
+        for tick in 1..=60 {
+            report.open_terminals = u64::from(tick == 19);
+            assert_eq!(wait.may_replace(Some(&report), true, at(tick)), tick == 60);
+        }
+        assert!(
+            !old.is_idle(),
+            "environment refresh still needs confirmation"
+        );
+
+        report.restart_idle = Some(false);
+        let mut wait = Replacement::new(Some(&report), start);
+        for tick in 1..=80 {
+            assert!(!wait.may_replace(Some(&report), true, at(tick)));
+        }
+    }
+
+    #[test]
+    fn a_missed_report_or_restart_breaks_the_quiet_period() {
+        let old = Health {
+            restart_idle: None,
+            uptime_ms: 1000,
+            ..health("2.2.0", 0)
+        };
+        let start = Instant::now();
+        let mut wait = Replacement::new(Some(&old), start);
+        for tick in 1..=100 {
+            let mut report = old.clone();
+            if tick >= 65 {
+                report.uptime_ms = 100;
+            }
+            let sample = (tick != 30).then_some(&report);
+            assert!(!wait.may_replace(sample, true, start + TAKEOVER_IDLE_POLL * tick));
+        }
+        assert!(!wait.may_replace(Some(&old), true, start + LEGACY_QUIET * 4));
     }
 
     #[test]
@@ -244,12 +365,12 @@ mod tests {
             decide(None, 1, "2.3.0"),
             Takeover::ReplaceWhenIdle { busy: None }
         );
-        // This silence was the first silent poll; it goes once it stays
-        // silent, or at once when it answers idle or frees the port.
-        assert!(!may_replace(None, true, 1));
-        assert!(may_replace(None, true, SILENT_POLLS_BEFORE_REPLACE));
-        assert!(may_replace(Some(&health("2.2.0", 0)), true, 0));
-        assert!(may_replace(None, false, 2));
+        let mut wait = Replacement::default();
+        let now = Instant::now();
+        for _ in 1..SILENT_POLLS_BEFORE_REPLACE {
+            assert!(!wait.may_replace(None, true, now));
+        }
+        assert!(wait.may_replace(None, true, now));
         // Another install's silent daemon is nothing this app can judge.
         assert_eq!(decide(None, 0, "2.3.0"), Takeover::Keep);
     }
@@ -274,7 +395,8 @@ mod tests {
             decide(
                 Some(&Health {
                     version: None,
-                    restart_idle: false,
+                    restart_idle: Some(false),
+                    uptime_ms: 0,
                     active_turns: 0,
                     running_installs: 0,
                     open_terminals: 0
@@ -292,7 +414,14 @@ mod tests {
                         content-length: 80\r\n\r\n\
                         {\"status\":\"ok\",\"version\":\"2.3.0\",\"threads\":4,\
                         \"active_turns\":1,\"uptime_ms\":5}";
-        assert_eq!(parse_health(response), Some(health("2.3.0", 1)));
+        assert_eq!(
+            parse_health(response),
+            Some(Health {
+                restart_idle: None,
+                uptime_ms: 5,
+                ..health("2.3.0", 1)
+            })
+        );
         assert_eq!(
             parse_health("HTTP/1.1 503 Service Unavailable\r\n\r\n{}"),
             None
@@ -303,7 +432,8 @@ mod tests {
             parse_health("HTTP/1.1 200 OK\r\n\r\n{\"status\":\"ok\"}"),
             Some(Health {
                 version: None,
-                restart_idle: false,
+                restart_idle: Some(false),
+                uptime_ms: 0,
                 active_turns: 0,
                 running_installs: 0,
                 open_terminals: 0

@@ -36,6 +36,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::daemon::{DaemonEndpoint, EndpointKind};
 use crate::diagnostics;
 use crate::platform;
+use crate::takeover::LegacyIdle;
 
 use self::parse::{WslDistroInfo, default_computer_name, is_version_older};
 use self::runner::{
@@ -68,6 +69,7 @@ const WSL_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const WSL_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
 /// Interval between background supervisor ticks.
 const SUPERVISOR_TICK: Duration = Duration::from_secs(5);
+const UPGRADE_TICKS: u32 = 12;
 /// Maximum capped delay between consecutive automatic supervisor restarts
 /// (never gives up forever; e.g. recovers after `wsl --update`).
 const MAX_SUPERVISOR_BACKOFF_SECS: u64 = 30;
@@ -229,6 +231,7 @@ struct DistroRuntime {
     error: Option<String>,
     probe: Option<DistroProbe>,
     health: Option<HealthInfo>,
+    legacy_idle: LegacyIdle,
     /// Exact Linux process identity owned by rein for fail-closed shutdown.
     owned_process: Option<OwnedProcess>,
     recheck_owner: bool,
@@ -238,6 +241,32 @@ struct DistroRuntime {
     /// HTTP 404) AND both token and journal id are non-empty.
     verified_healthy: bool,
     backoff: RestartBackoff,
+}
+
+impl DistroRuntime {
+    // Proofs between upgrade polls can interrupt a quiet period, but only
+    // full health reports include terminals and can advance it.
+    fn note_activity(&mut self, health: Option<&HealthInfo>) {
+        if !health.is_some_and(|h| h.counts_idle() && h.restart_idle.is_none()) {
+            self.legacy_idle = LegacyIdle::default();
+        }
+    }
+
+    fn may_upgrade(&mut self, health: Option<&HealthInfo>, now: Instant) -> bool {
+        self.note_activity(health);
+        let Some(h) = health else {
+            return false;
+        };
+        h.is_idle()
+            || (h.restart_idle.is_none()
+                && h.counts_idle()
+                && self.legacy_idle.observe(
+                    now,
+                    SUPERVISOR_TICK * UPGRADE_TICKS,
+                    &h.version,
+                    h.uptime_ms,
+                ))
+    }
 }
 
 struct Inner {
@@ -463,7 +492,12 @@ impl WslManager {
                     if let (Some(health), Some(owner)) = (health, pr.owned_process(p)) {
                         let check = || self.bridge_health(&distro.name, &owner);
                         match check().or_else(|_| check()) {
-                            Ok(_) => (Some(health), None),
+                            Ok(local) => {
+                                if let Some(rt) = self.lock().runtime.get_mut(&distro.name) {
+                                    rt.note_activity(Some(&local));
+                                }
+                                (Some(health), None)
+                            }
                             Err(error) => (None, Some(error)),
                         }
                     } else {
@@ -514,6 +548,7 @@ impl WslManager {
             {
                 rt.error = None;
             }
+            rt.note_activity(health.as_ref());
             rt.health = health;
             rt.verified_healthy = verified;
             if verified {
@@ -526,6 +561,9 @@ impl WslManager {
             if let Some(probe) = probe {
                 if let Some(p) = port {
                     if let Some(owned) = probe.owned_process(p) {
+                        if rt.owned_process.as_ref() != Some(&owned) {
+                            rt.legacy_idle = LegacyIdle::default();
+                        }
                         rt.owned_process = Some(owned);
                     }
                 }
@@ -841,6 +879,7 @@ impl WslManager {
             let mut inner = self.lock();
             let rt = inner.runtime.entry(distro.to_owned()).or_default();
             rt.installing = false;
+            rt.legacy_idle = LegacyIdle::default();
             match &outcome {
                 Ok((final_port, probe, health)) => {
                     rt.error = None;
@@ -922,10 +961,18 @@ impl WslManager {
         }
         // The proof doesn't cover session work. Check the process inside
         // WSL again after staging, even if the first probe was idle.
-        if local.restart_idle == Some(false)
-            || (policy == InstallPolicy::BackgroundUpgrade && !local.is_idle())
-        {
+        if local.restart_idle == Some(false) {
             return Err(SERVICE_UNKNOWN.into());
+        }
+        if policy == InstallPolicy::BackgroundUpgrade && !local.is_idle() {
+            let waited = self.lock().runtime.get(distro).is_some_and(|rt| {
+                rt.verified_healthy
+                    && rt.owned_process.as_ref() == Some(owner)
+                    && rt.legacy_idle.ready_for(&local.version, local.uptime_ms)
+            });
+            if !local.counts_idle() || !waited {
+                return Err(SERVICE_UNKNOWN.into());
+            }
         }
         if h.running_installs.is_none() || local.running_installs.is_none() {
             // A same-version pre-proof installer ignores --bind. Even
@@ -962,6 +1009,11 @@ impl WslManager {
         let initial_verified_health =
             resolve_verified_health(self.runner.as_ref(), port, &initial_probe).ok();
         let initial_verified = initial_verified_health.is_some();
+        if policy == InstallPolicy::BackgroundUpgrade {
+            if let Some(rt) = self.lock().runtime.get_mut(distro) {
+                rt.note_activity(initial_verified_health.as_ref());
+            }
+        }
 
         // An existing Linux daemon may be busy or shadowed by a Windows
         // listener. Never move or restart it when its identity is uncertain.
@@ -1305,13 +1357,14 @@ impl WslManager {
     }
 
     /// Attempts a coordinated background upgrade for any managed WSL distro
-    /// that lags `desktop_version` ONLY while it is idle ([`HealthInfo::is_idle`]).
-    /// Never disrupts turns, installs or terminals, or falls back to Windows on offline errors.
+    /// that lags `desktop_version` after confirmed idle or ten quiet minutes
+    /// for an older daemon (ADR-304).
     /// Runs for the supervisor started in `generation` and stops once that
     /// one ends.
     fn upgrade_idle_managed_in(
         &self,
         generation: u64,
+        now: impl Fn() -> Instant,
         on_change: &(dyn Fn(&WslStatusSnapshot) + Send + Sync),
     ) {
         let candidates: Vec<(String, Option<u16>)> = {
@@ -1341,10 +1394,11 @@ impl WslManager {
             if !self.supervising(generation) {
                 return;
             }
-            if !port
-                .and_then(|p| self.runner.probe_port_health(p))
-                .is_some_and(|h| h.is_idle())
-            {
+            let health = port.and_then(|p| self.runner.probe_port_health(p));
+            let ready = self.lock().runtime.get_mut(&distro).is_some_and(|rt| {
+                rt.verified_healthy && !rt.installing && rt.may_upgrade(health.as_ref(), now())
+            });
+            if !ready {
                 continue;
             }
             if let Err(error) = self.apply_distro(
@@ -1653,6 +1707,7 @@ impl WslManager {
                         let mut inner = self.lock();
                         if let Some(rt) = inner.runtime.get_mut(&distro) {
                             if rt.verified_healthy && !rt.installing {
+                                rt.note_activity(Some(&health));
                                 rt.health = Some(health);
                                 rt.dial_missed = false;
                                 rt.backoff.note_healthy(now);
@@ -1669,6 +1724,7 @@ impl WslManager {
                 let rt = inner.runtime.entry(distro.clone()).or_default();
                 let was_verified = rt.verified_healthy;
                 rt.verified_healthy = false;
+                rt.legacy_idle = LegacyIdle::default();
                 rt.health = None;
                 rt.backoff.note_unhealthy();
 
@@ -1767,6 +1823,7 @@ impl WslManager {
         {
             return Err("WSL identity changed".into());
         }
+        rt.note_activity(health.as_ref().ok());
         // Refuse this dial immediately. Another miss confirms an outage;
         // a successful dial, refresh or supervisor check clears the first.
         if health == Err(HealthFailure::Unreachable) && !rt.dial_missed {
@@ -1789,6 +1846,7 @@ impl WslManager {
             .owned_process(port)
             .ok_or("missing WSL listener owner")?;
         if recheck {
+            rt.legacy_idle = LegacyIdle::default();
             rt.owned_process = Some(owner.clone());
             rt.probe = Some(probe.clone());
             rt.recheck_owner = false;
@@ -2104,11 +2162,10 @@ pub fn spawn_background_reconcile(app: AppHandle) {
         let snap = manager.refresh();
         emit_state(&app, &snap);
         manager.supervise_managed_pass(generation, Instant::now(), &|next| emit_state(&app, next));
-        // Only run background upgrades when the desktop is not quitting; idle
-        // check inside `upgrade_idle_managed_in` guarantees active turns are safe.
-        manager.upgrade_idle_managed_in(generation, &|next| emit_state(&app, next));
+        // A distro may already qualify for an upgrade at launch.
+        manager.upgrade_idle_managed_in(generation, Instant::now, &|next| emit_state(&app, next));
 
-        let mut tick_count: u64 = 0;
+        let mut tick_count: u32 = 0;
         while manager.supervising(generation) {
             std::thread::sleep(SUPERVISOR_TICK);
             if !manager.supervising(generation) {
@@ -2118,8 +2175,10 @@ pub fn spawn_background_reconcile(app: AppHandle) {
                 .supervise_managed_pass(generation, Instant::now(), &|next| emit_state(&app, next));
             tick_count = tick_count.wrapping_add(1);
             // Retry deferred idle upgrades every ~60 seconds.
-            if tick_count % 12 == 0 {
-                manager.upgrade_idle_managed_in(generation, &|next| emit_state(&app, next));
+            if tick_count % UPGRADE_TICKS == 0 {
+                manager.upgrade_idle_managed_in(generation, Instant::now, &|next| {
+                    emit_state(&app, next)
+                });
             }
         }
     });
@@ -2432,6 +2491,16 @@ mod tests {
                     "-- {} {} {}",
                     live.port, live.pid, live.start_ticks
                 )));
+                let mut health = serde_json::json!({
+                    "status": "ok",
+                    "version": live.version,
+                    "active_turns": live.active_turns,
+                    "running_installs": (!self.legacy.load(Ordering::SeqCst)).then_some(live.running_installs),
+                    "uptime_ms": live.uptime_ms
+                });
+                if let Some(idle) = live.restart_idle {
+                    health["restart_idle"] = idle.into();
+                }
                 return Ok(ScriptOutput {
                     timed_out: self.bridge_timeout.swap(false, Ordering::SeqCst),
                     code: Some(if self.bridge_unavailable.load(Ordering::SeqCst) {
@@ -2439,10 +2508,7 @@ mod tests {
                     } else {
                         0
                     }),
-                    stdout: format!(
-                        "HTTP/1.1 200 OK\r\n\r\n{}",
-                        serde_json::json!({"status":"ok","version":live.version,"active_turns":live.active_turns,"restart_idle":live.restart_idle,"running_installs": (!self.legacy.load(Ordering::SeqCst)).then_some(live.running_installs),"uptime_ms":live.uptime_ms})
-                    ),
+                    stdout: format!("HTTP/1.1 200 OK\r\n\r\n{health}"),
                     ..Default::default()
                 });
             }
@@ -3674,14 +3740,8 @@ mod tests {
         relaunched.stop_supervised();
     }
 
-    #[test]
-    fn detects_and_applies_update_when_distro_is_behind_desktop() {
-        let runner = FakeWslRunner::new(vec![WslDistroInfo {
-            name: "rein-test-1".into(),
-            is_default: true,
-            running: true,
-            wsl_version: 2,
-        }]);
+    fn outdated_distro(dir: &std::path::Path) -> (Arc<FakeWslRunner>, WslManager) {
+        let runner = FakeWslRunner::new(one_running_distro());
         runner.systemd.lock().unwrap().insert("rein-test-1".into());
         runner
             .installed
@@ -3693,8 +3753,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert("rein-test-1".into(), RunningFake::new(47801, 888, "2.6.0"));
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join(FILE_NAME);
+        let config_path = dir.join(FILE_NAME);
         let mut cfg = WslConfig::default();
         cfg.distros.insert(
             "rein-test-1".into(),
@@ -3715,6 +3774,76 @@ mod tests {
             false,
         );
 
+        (runner, mgr)
+    }
+
+    #[test]
+    fn legacy_background_upgrade_waits_again_after_a_turn_between_polls() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runner, mgr) = outdated_distro(dir.path());
+        let set_work = |idle, turns| {
+            let mut listeners = runner.distro_listeners.lock().unwrap();
+            let live = listeners.get_mut("rein-test-1").unwrap();
+            live.restart_idle = idle;
+            live.active_turns = turns;
+        };
+        set_work(Some(false), 0);
+        mgr.refresh();
+        let start = Instant::now();
+        let poll = |minute: u64| {
+            let now = start + Duration::from_secs(minute * 60);
+            mgr.upgrade_idle_managed_in(mgr.generation(), || now, &|_| {});
+            runner.probe_port_health(47801).unwrap().version
+        };
+        for minute in 0..=12 {
+            assert_eq!(poll(minute), "2.6.0", "explicit busy never expires");
+        }
+        set_work(None, 0);
+        for minute in 13..=20 {
+            assert_eq!(poll(minute), "2.6.0");
+        }
+        set_work(None, 1);
+        mgr.supervise_managed_once(start + Duration::from_secs(20 * 60 + 5), &|_| {});
+        set_work(None, 0);
+        for minute in 21..31 {
+            assert_eq!(poll(minute), "2.6.0");
+        }
+        assert_eq!(poll(31), "2.7.0");
+        mgr.stop_supervised();
+    }
+
+    #[test]
+    fn a_new_wsl_process_cannot_inherit_quiet_time_during_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runner, mgr) = outdated_distro(dir.path());
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .get_mut("rein-test-1")
+            .unwrap()
+            .restart_idle = None;
+        mgr.refresh();
+        let weak = Arc::downgrade(&runner);
+        *runner.on_download.lock().unwrap() = Some(Box::new(move |name| {
+            let runner = weak.upgrade().unwrap();
+            let mut listeners = runner.distro_listeners.lock().unwrap();
+            listeners.get_mut(name).unwrap().start_ticks += 1;
+        }));
+        let start = Instant::now();
+        for minute in 0..=10 {
+            let now = start + Duration::from_secs(minute * 60);
+            mgr.upgrade_idle_managed_in(mgr.generation(), || now, &|_| {});
+        }
+        assert_eq!(runner.installed.lock().unwrap()["rein-test-1"], "2.7.0");
+        assert_eq!(runner.probe_port_health(47801).unwrap().version, "2.6.0");
+        mgr.stop_supervised();
+    }
+
+    #[test]
+    fn detects_and_applies_update_when_distro_is_behind_desktop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runner, mgr) = outdated_distro(dir.path());
         let snap = mgr.refresh();
         assert_eq!(snap.distros[0].state, DistroInstallState::UpdateAvailable);
         assert_eq!(snap.distros[0].installed_version.as_deref(), Some("2.6.0"));
@@ -4157,8 +4286,8 @@ mod tests {
         assert!(still_installing.contains("1 install(s)"));
         assert_eq!(runner.probe_port_health(47801).unwrap().version, "2.6.0");
 
-        // The install ends but a session keeps working or the replacement
-        // process is too old to tell. Neither permits a background restart.
+        // A busy report or a legacy answer without ten quiet minutes
+        // still prevents a background restart after staging.
         runner
             .distro_listeners
             .lock()
