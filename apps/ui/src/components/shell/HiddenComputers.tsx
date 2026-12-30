@@ -24,6 +24,7 @@ import {
   undeliveredReplies,
   useApp,
 } from "@/lib/store/appStore";
+import { signedOutAt } from "@/lib/store/cache/instance";
 import { useUnsentWork } from "@/lib/store/cache/keptWork";
 import { keptComputers, ownersOf } from "@/lib/store/keptComputers";
 import { LOCAL_MACHINE } from "@/lib/store/machines";
@@ -247,7 +248,8 @@ function HiddenComputer({
     return JSON.stringify(ownersOf(target).filter((owner) => !reachable.includes(owner)));
   });
   // What an older build kept is by host name, which another computer can share: it
-  // is then still within reach there.
+  // is then still within reach there. Once somebody signed out here it can be another
+  // person's as well, which only `lib/oldHosts.ts` tells apart.
   const shared = useApp((state) =>
     connectedMachines(state).some(
       (key) => keptDataAccess(key) === "use" && sliceFor(key, state)?.localHostId === host,
@@ -256,7 +258,7 @@ function HiddenComputer({
   const { unsent, changed } = useUnsent({
     target,
     owners,
-    bare: shared || isBareUnsure ? null : host,
+    bare: shared || isBareUnsure || signedOutAt() !== null ? null : host,
     replies,
     discardReply: (id) => discardUndeliveredReply(computer, id, target),
   });

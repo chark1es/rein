@@ -153,6 +153,7 @@ import {
   replaceSavedThreads,
   savedThreads,
   setImageHost,
+  signedOutAt,
   signedOutElsewhere,
 } from "./cache/instance";
 import {
@@ -178,6 +179,7 @@ import {
 } from "./heldReplies";
 import {
   KEPT_COMPUTERS_KEY,
+  mayBeFor,
   noteKeptComputer,
   ownerFor,
   type Proofs,
@@ -4200,6 +4202,7 @@ setKeptHosts({
       (key) => sliceFor(key, state)?.threads?.[threadId]?.host === host,
     ).length;
   },
+  mayTake: (owner, at) => mayBeFor(owner, at, signedOutAt()),
   hasThread: (app, threadId) => {
     const key = clientKeys.get(app as ReinClient) ?? null;
     return key !== null && listIsLive(key) && sliceFor(key)?.threads[threadId] !== undefined;
