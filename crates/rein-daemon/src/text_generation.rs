@@ -594,7 +594,10 @@ impl TextGenerationService {
             generators_path,
             settings_path,
             dictation_path,
-            destination_key: rand::random(),
+            destination_key: dictation::destination_key(&keys.dir).unwrap_or_else(|error| {
+                tracing::warn!(%error, "dictation destinations will only match until restart");
+                rand::random()
+            }),
             store: std::sync::Arc::new(tokio::sync::Mutex::new(Store {
                 generators,
                 settings,

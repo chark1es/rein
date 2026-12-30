@@ -44,16 +44,24 @@ Wait for **Listening** before speaking. **Starting** means the app is checking t
 waiting for the microphone. Hovering over the microphone or focusing it starts only the settings
 check. It does not open the microphone.
 
-Before opening the microphone the app reads the host’s current choice. On an updated host, selecting local speech,
-even briefly, keeps that recording local through upload and retry. A host restart also cancels
-permission to send an earlier recording to a generator. Changing the generator or its address
-keeps the recording on your device for retry. Restore the original destination before retrying.
-Changing only the model at the same address is fine.
+Before opening the microphone the app reads the host’s current choice. On an updated host,
+selecting local speech, even briefly, keeps that recording local through upload and retry.
+If this computer has never used a local model, you can finish dictation after a host restart
+with the same generator and address. Older apps that send no speech choice can also use the
+generator on these computers. They cannot check for a change of address.
+
+After a local model has been selected, the host needs a current speech choice before it can
+send audio to a generator. An older app without that choice needs an update. A restart also
+invalidates an earlier choice. If the host cannot verify your choice, use **Voice settings**
+on the notice to pick a local model. If the generator or address changed, restore the original
+destination. Changing only the model at the same address is fine. The app keeps the recording
+in memory for ten minutes. Return to the same draft and press the microphone to retry.
+Switching drafts or signing out discards the recording.
 
 On older computers, dictation still works with a generator. The app compares the settings it can
 read before recording, before each upload and again before transcription. It cannot detect changes
 hidden by permissions or made after the last check. If the computer cannot enforce a local choice,
-update it before using a local model. Update older apps to dictate to an updated computer.
+update it before using a local model.
 
 Downloading, picking and removing need the `admin` scope. Reading the list needs `view`.
 

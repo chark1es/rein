@@ -20,12 +20,15 @@ import type { ToastId } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
 import {
+  chooseForRecording,
   dropFailedRecording,
+  enterRecordingScope,
   failedRecordingDraft,
   failedRecordingScope,
   getHostDictationState,
   hostDictationReady,
   keepFailedRecording,
+  leaveRecordingScope,
   setFailedRecordingToast,
   takeFailedRecording,
   useHostDictation,
@@ -88,10 +91,14 @@ function openVoiceSettings(): void {
  * Says why dictation failed. A failure whose recording is kept (one that may
  * pass: a timeout, a lost connection, a server error) offers Try again
  * (`retry`), which sends that same recording again, and says the mic does
- * the same while it is kept; a settings or key problem points at Voice
- * settings. Answers the toast's id.
+ * the same while it is kept. A settings conflict offers Voice settings
+ * and keeps the recording for the mic on return. Answers the toast's id.
  */
-function reportFailure(failure: DictationFailure, retry?: () => void): ToastId | null {
+function reportFailure(
+  failure: DictationFailure,
+  retry?: () => void,
+  recordingId?: number,
+): ToastId | null {
   const t = i18n.getFixedT(null, "composer", "dictation");
   if (failure.kind === "permission") {
     return pushToast({ variant: "error", title: t("failed"), description: t("micDenied") });
@@ -124,9 +131,17 @@ function reportFailure(failure: DictationFailure, retry?: () => void): ToastId |
     variant: "error",
     title: t("failed"),
     ...(description ? { description } : {}),
-    action: retry
-      ? { label: t("tryAgain"), onClick: retry }
-      : { label: t("openSettings"), onClick: openVoiceSettings },
+    action:
+      failure.kind === "host" && failure.conflict && recordingId !== undefined
+        ? {
+            label: t("openSettings"),
+            onClick: () => {
+              if (chooseForRecording(recordingId)) openVoiceSettings();
+            },
+          }
+        : retry
+          ? { label: t("tryAgain"), onClick: retry }
+          : { label: t("openSettings"), onClick: openVoiceSettings },
   });
 }
 
@@ -318,7 +333,7 @@ export function DictationButton({
         }
         // The action is bound to this recording: a later one never goes
         // out in its place.
-        const toast = reportFailure(failure, () => retryRef.current(startedScope, id));
+        const toast = reportFailure(failure, () => retryRef.current(startedScope, id), id);
         if (toast !== null) setFailedRecordingToast(id, toast);
       },
     }),
@@ -451,21 +466,18 @@ export function DictationButton({
   const shownScope = useRef(scope);
   useEffect(() => {
     if (session.current && sessionScope.current !== scope) discard();
-    // Moving away from a draft drops the recording kept for it.
-    if (shownScope.current !== scope && failedRecordingScope() === shownScope.current) {
-      dropFailedRecording();
-    }
+    if (shownScope.current !== scope) leaveRecordingScope(shownScope.current);
+    if (active && scope) enterRecordingScope(scope);
     shownScope.current = scope;
-  }, [scope, discard]);
+  }, [active, scope, discard]);
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
       session.current?.discard();
-      // Nothing can reach a recording kept for this composer once it is
-      // gone (a deleted thread, a jump to Settings): drop it and its toast.
-      dropFailedRecording(scopeRef.current);
+      // A conflict's Voice settings action keeps the recording for this draft.
+      leaveRecordingScope(scopeRef.current);
     };
   }, []);
 

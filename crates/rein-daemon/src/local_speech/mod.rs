@@ -411,13 +411,13 @@ impl LocalSpeechService {
         }
     }
 
-    /// A stale choice (including a switch to local and back) cannot
-    /// authorise a generator, even if the recording is retried.
+    /// Only a host with no history of local speech may accept a recording
+    /// from an older app or a previous boot without proof of the choice.
     pub(crate) fn permits_generator(&self, epoch: Option<&str>) -> bool {
         let state = self.lock();
         !state.choice_required
             && state.saved.model.is_none()
-            && epoch.map_or(!state.local_history, |value| value == state.speech_epoch)
+            && (!state.local_history || epoch == Some(state.speech_epoch.as_str()))
     }
 
     /// Whether dictation uses a model here. True even when the model cannot

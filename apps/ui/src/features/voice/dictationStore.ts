@@ -128,6 +128,7 @@ type FailedRecording = {
   timer: ReturnType<typeof setTimeout>;
   /** The failure toast offering Try again, closed when the recording goes. */
   toast: ToastId | null;
+  choosing?: boolean;
 };
 
 let failedRecording: FailedRecording | null = null;
@@ -202,6 +203,33 @@ export function dropFailedRecording(scope?: string): void {
   failedRecording = null;
   if (kept.toast !== null) dismissToast(kept.toast);
   changed();
+}
+
+/** A conflict can take this recording's owner to Voice settings and back. */
+export function chooseForRecording(id: number): boolean {
+  if (failedRecording?.id !== id || expired(failedRecording)) return false;
+  failedRecording.choosing = true;
+  return true;
+}
+
+/** Closing the composer normally gives up its audio, including its toast. */
+export function leaveRecordingScope(scope: string): void {
+  if (!failedRecording?.choosing) dropFailedRecording(scope);
+}
+
+/** Only returning to the original draft can keep that recording. */
+export function enterRecordingScope(scope: string): void {
+  if (!failedRecording?.choosing) return;
+  if (failedRecording.scope !== scope) {
+    dropFailedRecording();
+    return;
+  }
+  // Strict Mode runs the returning composer's cleanup once during mount.
+  // Resume normal cleanup after that pass, only for this recording.
+  const id = failedRecording.id;
+  queueMicrotask(() => {
+    if (failedRecording?.id === id) failedRecording.choosing = false;
+  });
 }
 
 /** Which text of its scope the kept recording was spoken for. */
