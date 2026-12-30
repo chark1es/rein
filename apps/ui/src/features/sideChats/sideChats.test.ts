@@ -84,6 +84,7 @@ describe("the /btw and /side commands", () => {
       "what does this flag do\nand why",
     );
     expect(parseSideChatCommand("/BTW Loud")).toBe("Loud");
+    expect(parseSideChatCommand("/btw\n    if (a) {\n    }\n")).toBe("    if (a) {\n    }");
   });
 
   it("open the ask form when the question is missing", () => {

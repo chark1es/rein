@@ -37,6 +37,7 @@ import { useMultilineEnter } from "@/lib/chatSettings";
 import { belowDraft } from "@/lib/drafts";
 import { isUnread } from "@/lib/inbox";
 import { isAltGraph } from "@/lib/keybindings";
+import { trimMessage } from "@/lib/messageText";
 import { isImeKey, isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
 import { ensureThread, getState, openThread, sendMessage, useApp } from "@/lib/store/appStore";
 import { stableThreadId } from "@/lib/store/machines";
@@ -303,7 +304,7 @@ function SideChatView({
 
   const running = isTurnRunning(side);
   const send = async () => {
-    const text = reply.trim();
+    const text = trimMessage(reply);
     if (!text) return;
     // `/btw` here cannot start another side chat; keep it rather than send
     // the command to the agent as words.

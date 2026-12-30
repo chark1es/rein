@@ -5,6 +5,7 @@
  */
 import type { ThreadSummary } from "@/gen";
 import { forkableTurn } from "@/lib/fork";
+import { trimMessage } from "@/lib/messageText";
 import type { StreamTurn } from "@/lib/store/projection";
 
 /** The commands that start a side chat from a thread's composer (T3's `/side`, `/btw`). */
@@ -15,9 +16,10 @@ export const SIDE_CHAT_COMMANDS = ["btw", "side"] as const;
  * text is not one of those commands. A bare command (no question) is `""`.
  */
 export function parseSideChatCommand(text: string): string | null {
-  const match = /^\/(btw|side)(?:\s+([\s\S]*))?$/i.exec(text.trimStart());
+  const match = /^\/(btw|side)(?:(?=\s)[^\S\n]*([\s\S]*))?$/i.exec(text.trimStart());
   if (!match) return null;
-  return (match[2] ?? "").trim();
+  // Pasted under the command, the first line keeps its indentation.
+  return trimMessage(match[2] ?? "");
 }
 
 /** A thread's side chats, newest first. */

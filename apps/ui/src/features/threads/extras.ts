@@ -16,6 +16,7 @@ import { outcomeUnknown } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
+import { trimMessage } from "@/lib/messageText";
 import {
   getClient,
   getState,
@@ -204,7 +205,8 @@ export async function startSideChat(
   turnId: string | null,
   question: string,
 ): Promise<ThreadId | null> {
-  const trimmed = question.trim();
+  // The first line keeps its indentation, as a message's does (`trimMessage`).
+  const trimmed = trimMessage(question);
   if (!trimmed) return null;
   let place: string | null = null;
   try {
