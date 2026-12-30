@@ -2148,7 +2148,10 @@ impl Daemon {
         // Aborting the task at shutdown releases it.
         if let Some(inhibitor) = crate::keep_awake::system_inhibitor().filter(|_| !cfg!(test)) {
             remote_tasks.push(tokio::spawn(crate::keep_awake::run(
-                Arc::new(AgentWork(Arc::clone(&self.manager))),
+                Arc::new(AgentWork(
+                    Arc::clone(&self.manager),
+                    Arc::clone(&self.pr_links),
+                )),
                 inhibitor,
             )));
         }
@@ -3231,8 +3234,8 @@ impl crate::host_load::AgentSource for ManagerAgents {
     }
 }
 
-/// The thread manager as what this computer is kept awake for (ADR-262).
-struct AgentWork(Arc<ThreadManager>);
+/// Work that needs this computer to stay awake (ADR-262, ADR-312).
+struct AgentWork(Arc<ThreadManager>, Arc<crate::pr_links::PrLinkService>);
 
 #[async_trait::async_trait]
 impl crate::keep_awake::Work for AgentWork {
@@ -3241,7 +3244,7 @@ impl crate::keep_awake::Work for AgentWork {
     }
 
     async fn working(&self) -> bool {
-        self.0.agents_working().await
+        self.1.running_ci() || self.0.agents_working().await
     }
 }
 

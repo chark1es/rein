@@ -1679,6 +1679,16 @@ impl PrLinkService {
         Ok(threads)
     }
 
+    /// Used by Keep Awake. A watch with nothing running never holds the machine.
+    pub(crate) fn running_ci(&self) -> bool {
+        let now = Instant::now();
+        self.lock_watches().prs.values().any(|pr| {
+            pr.watchers
+                .values()
+                .any(|watch| watch.ci_until.is_some_and(|until| until > now))
+        })
+    }
+
     /// Starts watching a linked PR and takes the baseline snapshot now.
     ///
     /// The person asks here, so the agent hears nothing of the answer: a
@@ -2730,6 +2740,8 @@ struct WatchedPr {
 
 #[derive(Default)]
 struct ThreadWatch {
+    /// Fresh evidence only. Never restored or inferred from what the agent was told.
+    ci_until: Option<Instant>,
     /// What this watcher knows, and so what is not news to it.
     seen: Seen,
     /// The wake on its way to the thread, by its generation, and what the
@@ -2750,6 +2762,16 @@ struct ThreadWatch {
 }
 
 impl ThreadWatch {
+    fn note_ci(&mut self, snapshot: &PrSnapshot) {
+        let running = !is_over(snapshot)
+            && snapshot
+                .checks
+                .checks
+                .iter()
+                .any(|job| is_running(job) && job.expected != Some(true));
+        self.ci_until = running.then(|| Instant::now() + Duration::from_secs(240));
+    }
+
     /// Seed only what a pending read proved. All other fields on the first
     /// good snapshot are history, including old remarks and reviews.
     fn seed_pending(&mut self, snapshot: &PrSnapshot, now: DateTime<Utc>) {
@@ -2782,6 +2804,7 @@ impl ThreadWatch {
         tells_agent: bool,
         now: DateTime<Utc>,
     ) -> bool {
+        self.note_ci(&snapshot);
         if !tells_agent && self.held {
             self.seed_pending(&snapshot, now);
         }
@@ -2956,6 +2979,7 @@ impl WatchedPr {
                 );
                 continue;
             }
+            watch.note_ci(&snapshot);
             watch.failed_reads = 0;
             // The last wake is still on its way. Should it fail, the next
             // read has to see everything since before it.
@@ -5166,6 +5190,40 @@ pub(crate) mod tests {
 
     /// News from a long turn arrives as one message about what is true when
     /// the turn ends.
+    #[tokio::test]
+    async fn only_fresh_ci_on_a_current_watch_keeps_the_computer_awake() {
+        let (service, source, sink) = service().await;
+        let id = thread("th_awake");
+        let running = check("build", ForgeCheckStatus::InProgress, Some(true), None);
+        let mut expected = check("missing", ForgeCheckStatus::Queued, Some(true), None);
+        expected.expected = Some(true);
+        set_checks(&source, "sha-1", vec![running.clone()]);
+        watched(&service, &sink, &id).await;
+        assert!(service.running_ci());
+        sink.set_busy(&id, true);
+        set_checks(
+            &source,
+            "sha-1",
+            vec![
+                expected,
+                check("deploy", ForgeCheckStatus::ActionRequired, None, None),
+            ],
+        );
+        service.poll_once().await;
+        assert!(!service.running_ci());
+        set_checks(&source, "sha-1", vec![running]);
+        service.poll_once().await;
+        assert!(service.running_ci());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(241)).await;
+        assert!(!service.running_ci());
+        tokio::time::resume();
+        service.poll_once().await;
+        assert!(service.running_ci());
+        service.unwatch(&id, &repo(), 7).await.unwrap();
+        assert!(!service.running_ci());
+    }
+
     #[tokio::test]
     async fn a_busy_thread_gets_the_net_change_once() {
         use ForgeCheckStatus::{Failure, Success};
