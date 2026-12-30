@@ -343,6 +343,8 @@ struct StoredEntry<T> {
 #[serde(deny_unknown_fields)]
 struct EmptyRegistry {
     removed_keys: Vec<[u8; KEY_LEN]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied_revocations: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -356,6 +358,9 @@ enum StoredRegistry {
 struct Revocations {
     /// Explicit removals only. A refusal hint, never a source of grants.
     removed_keys: Vec<[u8; KEY_LEN]>,
+    /// Last revision committed to devices.json, even after cleanup.
+    applied: Option<Uuid>,
+    /// The sidecar still on disk, pending application or cleanup.
     revision: Option<Uuid>,
     keys: BTreeSet<String>,
     legacy: bool,
@@ -522,7 +527,10 @@ impl DeviceRegistry {
         let mut removed_keys = Vec::new();
         match crate::atomic_file::read_secret_json::<StoredRegistry>(&path) {
             Ok(None) => {}
-            Ok(Some(StoredRegistry::Empty(empty))) => removed_keys = empty.removed_keys,
+            Ok(Some(StoredRegistry::Empty(empty))) => {
+                removed_keys = empty.removed_keys;
+                applied = empty.applied_revocations;
+            }
             Ok(Some(StoredRegistry::Entries(mut list))) => {
                 if let Some(first) = list.first_mut() {
                     removed_keys = std::mem::take(&mut first.removed_keys);
@@ -591,6 +599,7 @@ impl DeviceRegistry {
             removed_keys.retain(|key| !entries.contains_key(key));
             notes.removed_keys = removed_keys;
         }
+        notes.applied = applied;
         if applied.is_some() && applied == notes.revision {
             notes.keys.clear();
         }
@@ -719,29 +728,35 @@ impl DeviceRegistry {
             // Version legacy removals before a later pairing can supersede them.
             notes.save(&path.with_file_name("devices.revoked"))?;
         }
+        let applied_revocations = notes.revision.or(notes.applied);
         let mut list: Vec<_> = entries
             .values()
             .map(|entry| StoredEntry {
                 entry,
-                applied_revocations: notes.revision,
+                applied_revocations,
                 removed_keys: Vec::new(),
             })
             .collect();
         list.sort_by(|a, b| a.entry.key.cmp(&b.entry.key));
-        let body = if list.is_empty() && !removed_keys.is_empty() {
-            serde_json::to_vec(&EmptyRegistry {
-                removed_keys: removed_keys.clone(),
-            })
-        } else {
-            if let Some(first) = list.first_mut() {
-                first.removed_keys.clone_from(&removed_keys);
+        let body =
+            if list.is_empty() && (!removed_keys.is_empty() || applied_revocations.is_some()) {
+                serde_json::to_vec(&EmptyRegistry {
+                    removed_keys: removed_keys.clone(),
+                    applied_revocations,
+                })
+            } else {
+                if let Some(first) = list.first_mut() {
+                    first.removed_keys.clone_from(&removed_keys);
+                }
+                serde_json::to_vec(&list)
             }
-            serde_json::to_vec(&list)
-        }
-        .map_err(|error| PersistError::new(format!("serialise the device registry: {error}")))?;
+            .map_err(|error| {
+                PersistError::new(format!("serialise the device registry: {error}"))
+            })?;
         write_secret_file(path, &body)
             .map_err(|error| PersistError::new(format!("write the device registry: {error}")))?;
         self.dirty.store(false, Ordering::Relaxed);
+        notes.applied = applied_revocations;
         notes.removed_keys = removed_keys;
         notes.keys.clear();
         notes.unsaved = false;
@@ -2253,7 +2268,11 @@ mod tests {
         registry.remove_direct(&key).1.unwrap_err();
         let stale = std::fs::read(&sidecar).unwrap();
         registry.insert_direct(key, vec![PairScope::Files]).unwrap();
-        // A crash after registry replacement but before sidecar deletion.
+        // The same revision can reappear from a backup even after another
+        // normal save and restart. It must not undo the new pairing.
+        open_registry(&path)
+            .insert_direct(other, vec![PairScope::View])
+            .unwrap();
         std::fs::write(&sidecar, stale).unwrap();
         let registry = open_registry(&path);
         assert!(
@@ -2334,7 +2353,15 @@ mod tests {
         registry.remove_direct(&removed).1.unwrap_err();
         registry.retry_revocations();
         assert!(!sidecar.exists());
-        assert!(open_registry(&path).is_admitted(&kept));
+        let registry = open_registry(&path);
+        assert!(registry.is_admitted(&kept));
+        // An ordinary save must preserve the last applied revision. Now
+        // only the sidecar knows about a later removal of the other device.
+        registry
+            .insert_direct(kept, vec![PairScope::Files])
+            .unwrap();
+        registry.fail_persist_once();
+        registry.remove_direct(&kept).1.unwrap_err();
 
         // A readable but older replacement cannot be assumed complete.
         let old = b"revision:00000000-0001-7000-8000-000000000001";
@@ -2355,6 +2382,40 @@ mod tests {
             .insert_direct(kept, vec![PairScope::View])
             .unwrap_err();
         assert_eq!(read_secret_file(&sidecar).unwrap().unwrap().as_slice(), old);
+    }
+
+    #[test]
+    fn the_last_applied_revision_survives_an_empty_registry_and_a_later_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let sidecar = path.with_file_name("devices.revoked");
+        // A pre-revision empty registry has no marker. Legacy sidecars
+        // must still be applied, even if they have no revision either.
+        write_secret_file(&path, br#"{"removed_keys":[]}"#).unwrap();
+        let key = [7; KEY_LEN];
+        let registry = open_registry(&path);
+        registry.insert_direct(key, vec![PairScope::View]).unwrap();
+        write_secret_file(&sidecar, hex::encode(key).as_bytes()).unwrap();
+        assert!(open_registry(&path).is_empty());
+        assert!(!sidecar.exists());
+        let empty = read_secret_file(&path).unwrap().unwrap();
+        let empty: EmptyRegistry = serde_json::from_slice(&empty).unwrap();
+        assert!(empty.removed_keys.is_empty());
+        let applied = empty.applied_revocations.expect("acknowledged while empty");
+
+        open_registry(&path)
+            .insert_direct(key, vec![PairScope::Files])
+            .unwrap();
+        let bytes = read_secret_file(&path).unwrap().unwrap();
+        // A downgrade can still read every live pairing as an ordinary array.
+        let legacy: Vec<Entry> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(legacy[0].key_bytes(), Some(key));
+        let list: Vec<StoredEntry<Entry>> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(list[0].applied_revocations, Some(applied));
+        // A legacy rewrite loses the marker. Removals must take precedence.
+        write_secret_file(&path, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+        write_secret_file(&sidecar, hex::encode(key).as_bytes()).unwrap();
+        assert!(!open_registry(&path).is_admitted(&key));
     }
 
     #[test]

@@ -1071,7 +1071,10 @@ pending and the UI reports the error. The encrypted `devices.revoked` sidecar
 records removals, including which grant was removed from a key paired both
 directly and through Connect. The daemon applies it before admitting anyone
 on restart. A registry replacement acknowledges the sidecar revision before
-deleting it. If cleanup fails, the leftover file cannot undo a later pairing.
+deleting it. Every later save retains that revision, even with no devices
+left. A copy of the same file cannot undo a later pairing. Older daemons
+can still read all live grants, but a rewrite by one that lacks the revision
+field loses the marker. Without a marker the daemon applies all removals.
 
 If the daemon cannot read the sidecar or its revision predates the one the
 registry already applied, it blocks device access and pairing (ADR-303).
