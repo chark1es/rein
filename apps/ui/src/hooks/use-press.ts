@@ -32,6 +32,46 @@ type Press = {
 /** A click follows its pointer at once, or after the wait for a double tap. */
 const CLICK_LATE_MS = 1_000;
 
+/** What every pointer that is down, or was a moment ago, went down on: anywhere in the window. */
+const wentDownOn = new Map<number, { target: EventTarget | null }>();
+
+if (typeof window !== "undefined") {
+  const dropLater = (id: number) => {
+    const down = wentDownOn.get(id);
+    if (!down) return;
+    setTimeout(() => {
+      if (wentDownOn.get(id) === down) wentDownOn.delete(id);
+    }, CLICK_LATE_MS);
+  };
+  const passive = { capture: true, passive: true };
+  window.addEventListener(
+    "pointerdown",
+    (event) => void wentDownOn.set(event.pointerId, { target: event.target }),
+    passive,
+  );
+  window.addEventListener("pointerup", (event) => dropLater(event.pointerId), passive);
+  window.addEventListener("pointercancel", (event) => wentDownOn.delete(event.pointerId), passive);
+  // A release outside the window may never be seen.
+  window.addEventListener("focus", () => [...wentDownOn.keys()].forEach(dropLater));
+}
+
+/**
+ * Whether the pointer that clicked `on` is known to have gone down on something
+ * else: a touch clicks what is under it when it is let go, and that can be a new
+ * card's button in the old one's place. Unknown is not elsewhere: some screen
+ * readers click like a pointer that never went down.
+ */
+function beganElsewhere(on: Node | null, event: Event): boolean {
+  const pointer = pointerOf(event);
+  if (pointer === null) return false;
+  const own = pointer === "some" ? undefined : wentDownOn.get(pointer);
+  const downs = own ? [own] : [...wentDownOn.values()];
+  return (
+    downs.length > 0 &&
+    !downs.some(({ target }) => target instanceof Node && on !== null && on.contains(target))
+  );
+}
+
 /** Whose event it is: a pointer's id, some pointer's, or a key's or a screen reader's. */
 function pointerOf(event: Event): number | "some" | null {
   const { pointerType, pointerId, detail } = event as Partial<globalThis.PointerEvent>;
@@ -53,7 +93,8 @@ function pointerOf(event: Event): number | "some" | null {
  * of a component. Each pointer and each key is remembered by itself, with the
  * control it is on, so two at once never answer for each other. A click that
  * none of them began (a screen reader's, a script's) counts as one that began
- * just now, unless something else is down on the same control.
+ * just now, unless something else is down on the same control, or its pointer
+ * went down on another one.
  */
 export function usePress() {
   const { t } = useTranslation("common");
@@ -150,7 +191,8 @@ export function usePress() {
    */
   const kept = (about: string, on: Node | null, event?: Event): boolean => {
     const { ended, others } = take(on, event);
-    if (ended.length > 0 ? ended.every((press) => press.about === about) : !others) return true;
+    const fresh = !others && !(event && beganElsewhere(on, event));
+    if (ended.length > 0 ? ended.every((press) => press.about === about) : fresh) return true;
     pushToast({ title: t("pressChanged"), variant: "info" });
     return false;
   };

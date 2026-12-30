@@ -153,6 +153,30 @@ describe("several presses at once", () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it("answers no card that took another's place under a finger", () => {
+    const view = render(<Merge key="a" commit="a" />);
+    fireEvent.pointerDown(button(), { pointerId: 7 });
+    view.rerender(<Merge key="b" commit="b" />);
+    fireEvent.pointerUp(button(), { pointerId: 7 });
+    clickOf(7);
+    expect(send).not.toHaveBeenCalled();
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    // A screen reader's click there has no pointer that went down.
+    fireEvent.click(button(), { detail: 0 });
+    expect(send.mock.calls).toEqual([["b"]]);
+  });
+
+  it("takes a click like a pointer's when no pointer went down anywhere", async () => {
+    render(<Merge commit="a" />);
+    // What the tests before this one put down is over.
+    vi.useFakeTimers();
+    window.dispatchEvent(new Event("focus"));
+    vi.advanceTimersByTime(1_000);
+    vi.useRealTimers();
+    clickOf(9);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it("forgets a touch that became a scroll, so a screen reader can answer the next question", async () => {
     const onConfirm = vi.fn();
     const dialog = (open: boolean, title: string) => (
