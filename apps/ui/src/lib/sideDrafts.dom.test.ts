@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DRAFT_MAX_AGE_MS } from "./drafts";
 import { isBusy } from "./platform/otaSafeApply";
-import { createSideDrafts, isSaidBy, queuedEdits } from "./sideDrafts";
+import { createSideDrafts, formDrafts, isSaidBy, queuedEdits } from "./sideDrafts";
 import { endRefusals, noteRefusal } from "./store/refusals";
 
 const PREFIX = "rein.test-side.v1.";
@@ -69,6 +69,38 @@ describe("side drafts", () => {
     // The other one has not heard of it yet.
     expect(two.take(["h", "t"])).toBe("typed, and more");
     expect(one.take(["h", "t"])).toBeNull();
+  });
+
+  it("are read as they are stored now where that is asked for, which tells of the change", () => {
+    const [one, two] = [store(), store()];
+    const told = vi.fn();
+    two.onElsewhere(told);
+    one.write(["h", "t"], "typed");
+    one.flush();
+    expect(two.read(["h", "t"])).toBe("typed");
+    expect(two.readNow(["h", "t"])).toBe("typed");
+    expect(told).not.toHaveBeenCalled();
+    one.write(["h", "t"], "typed, and more");
+    one.flush();
+    expect(two.read(["h", "t"])).toBe("typed");
+    expect(two.readNow(["h", "t"])).toBe("typed, and more");
+    expect(told).toHaveBeenCalledTimes(1);
+    one.write(["h", "t"], null);
+    expect(two.readNow(["h", "t"])).toBeNull();
+  });
+
+  it("give way to words typed elsewhere since, where they were only written again", () => {
+    let at = 0;
+    const clock = () => ++at;
+    const [one, two] = [store(clock), store(clock)];
+    one.write(["h", "t"], "typed");
+    one.flush();
+    expect(two.read(["h", "t"])).toBe("typed");
+    one.write(["h", "t"], "typed, and more");
+    two.write(["h", "t"], "typed", true);
+    two.flush();
+    one.flush();
+    expect(two.readNow(["h", "t"])).toBe("typed, and more");
   });
 
   it("are not given up by the window that has not stored its words when another takes them", () => {
@@ -154,6 +186,26 @@ describe("side drafts", () => {
     drafts.flush();
     expect(store().read(["h", "t"])).toBe("typed");
   });
+});
+
+describe("forms", () => {
+  it.each(["issue", "pr-line", "pr-edit"])(
+    "of a removed account are not stored, before this window has heard of it (%s)",
+    (form) => {
+      const [gone, other] = [
+        [form, "acct_1", "place"],
+        [form, "acct_2", "place"],
+      ];
+      formDrafts.write(gone, { text: "typed" });
+      formDrafts.write(other, { text: "typed" });
+      window.localStorage.setItem("rein.forge.removed-accounts.v1", JSON.stringify(["acct_1"]));
+      formDrafts.flush();
+      const stored = Object.keys(window.localStorage).filter((key) => key.includes(`.${form}.`));
+      expect(stored).toHaveLength(1);
+      expect(stored[0]).toContain("acct_2");
+      for (const parts of [gone, other]) formDrafts.write(parts, null);
+    },
+  );
 });
 
 describe("unsaved edits of queued messages", () => {

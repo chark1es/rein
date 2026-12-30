@@ -7,6 +7,7 @@ import {
   refreshDevices,
   resetDevicesStore,
 } from "@/features/devices/devicesStore";
+import { removedAccounts } from "@/features/forge/removedAccounts";
 import { draftForEnvelope } from "@/features/notifications/logic";
 import { NOTIFICATION_DEFAULTS } from "@/features/notifications/settings";
 import type {
@@ -1518,6 +1519,36 @@ describe("ReinClient", () => {
       }
       client.stop();
     }
+  });
+
+  it("notes an account's removal, and that the same computer lists it again later", async () => {
+    const accounts = [{ account_id: "acct_client" }];
+    const { client } = harness(
+      () =>
+        new FakeTransport((frame, reply) => {
+          if (frame.body.type === "forge_remove_account") reply({ type: "ack" });
+          else if (frame.body.type === "forge_list_accounts") {
+            reply({
+              type: "forge_accounts",
+              accounts,
+              capabilities: [],
+            } as unknown as ResponseBody);
+          } else return false;
+          return true;
+        }),
+    );
+    client.start();
+    await settle();
+    const clock = vi.spyOn(Date, "now");
+    const at = Date.now();
+    clock.mockReturnValue(at + 10);
+    await client.request({ type: "forge_remove_account", account_id: "acct_client" });
+    expect(removedAccounts()).toContain("acct_client");
+    clock.mockReturnValue(at + 20);
+    await client.request({ type: "forge_list_accounts" });
+    expect(removedAccounts()).not.toContain("acct_client");
+    clock.mockRestore();
+    client.stop();
   });
 
   // Checked by the type checker: a request missing from the table reads as `ack`.

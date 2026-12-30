@@ -23322,7 +23322,8 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   has a place of its own for it, so edits of two messages never meet, whichever window they are typed in. What is typed
   is stored after a short pause, and as soon as the window loses the focus. Another window with the same message open
   shows it then and goes on from it, and closes the edit when it was saved or given up there. Of words that two windows
-  store before either heard of the other's, the later ones stay.
+  store before either heard of the other's, the later ones stay. The answer to a save is settled on the edit as it is
+  stored then, so words typed in another window meanwhile stay, as a change of what was saved.
 - **An edit is over only when its message says those words.** The queue says that while the message waits, and
   the transcript once it started. So a Save whose answer was lost is noted with the edit. An older computer names no
   id for the message; there the saved words count only where somebody said them after the Save. Words the message does not
@@ -23612,8 +23613,10 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   the words that were on screen, a summary goes below the other window's, and a shortcut, or **Reset all**, leaves later
   choices as they are.
 - **A removed account is noted,** by its id. Whatever a window could not store yet for it is dropped once it hears of
-  that. A window asks whenever it stores such words, too, as it may not have heard yet. Added again, also under the
-  id it had, as on a computer restored from a copy, it is taken off that list.
+  that. A window asks whenever it stores such words, too, as it may not have heard yet. It is taken off that
+  list when it is added again, and when the computer it was removed on names it in a list that was asked for after the
+  removal: a computer restored from a copy has it under the id it had. An older answer, or another computer's, says
+  nothing of that.
 - **The latest thing opened stays in front.** An image link notes what is open at the press: the view, the
   panel, the preview, the draft, dialogs and menus. If something was opened by the time its image comes, the
   viewer stays closed. What was closed meanwhile does not count.

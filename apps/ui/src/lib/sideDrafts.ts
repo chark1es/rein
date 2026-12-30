@@ -24,8 +24,13 @@ type Entry<T> = { value: T; updatedAt: number };
 export type SideDrafts<T> = {
   /** The entry, the same object until it changes; null when there is none. */
   read: (parts: readonly string[]) => T | null;
-  /** Saves the entry; null removes it at once. */
-  write: (parts: readonly string[], value: T | null) => void;
+  /** The entry as it is stored now, also when its event is still on the way here. */
+  readNow: (parts: readonly string[]) => T | null;
+  /**
+   * Saves the entry; null removes it at once. With `isSameWords` it is no later one than
+   * the entry was: words typed in another window since go over it.
+   */
+  write: (parts: readonly string[], value: T | null, isSameWords?: boolean) => void;
   /** Every entry whose key starts with `parts`: the rest of its key, and its value. */
   list: (parts: readonly string[]) => { rest: string[]; value: T }[];
   /** Every entry of this device, with the whole of its key. */
@@ -194,6 +199,27 @@ export function createSideDrafts<T>(
     for (const listener of [...listeners, ...(isElsewhere ? elsewhere : [])]) listener(parts);
   }
 
+  /**
+   * An entry as it is stored now, whatever this window had read: another window can have
+   * later words, or have taken it, and the event of either be still on its way here. What
+   * waits here to be stored only gives way to later ones.
+   */
+  function storedNow(key: string): Entry<T> | null {
+    const own = entries.get(key) ?? null;
+    try {
+      const raw = browserStorage()?.getItem(key) ?? null;
+      const there = parseEntry(raw);
+      // The very same one, whichever order its fields are in.
+      const mine = parseEntry(JSON.stringify(own));
+      if (raw !== null && JSON.stringify(there) === JSON.stringify(mine)) return own;
+      if (!pending.has(key)) return raw === null ? null : (there ?? own);
+      return there && own && there.updatedAt > own.updatedAt ? there : own;
+    } catch {
+      // Storage does not say, so the words are not given up.
+      return own;
+    }
+  }
+
   function remove(key: string): void {
     if (!entries.delete(key)) return;
     pending.delete(key);
@@ -230,14 +256,28 @@ export function createSideDrafts<T>(
       load();
       return entries.get(keyOf(parts))?.value ?? null;
     },
-    write(parts, value) {
+    readNow(parts) {
+      load();
+      const key = keyOf(parts);
+      const own = entries.get(key) ?? null;
+      const now = storedNow(key);
+      if (now !== own) {
+        pending.delete(key);
+        if (now) entries.set(key, now);
+        else entries.delete(key);
+        changed(key, true);
+      }
+      return entries.get(key)?.value ?? null;
+    },
+    write(parts, value, isSameWords = false) {
       load();
       const key = keyOf(parts);
       if (value === null) {
         remove(key);
         return;
       }
-      entries.set(key, { value, updatedAt: now() });
+      const before = isSameWords ? entries.get(key) : undefined;
+      entries.set(key, { value, updatedAt: before?.updatedAt ?? now() });
       pending.add(key);
       dropOldest();
       if (timer !== null) clearTimeout(timer);
@@ -273,18 +313,7 @@ export function createSideDrafts<T>(
     take(parts) {
       load();
       const key = keyOf(parts);
-      const own = entries.get(key) ?? null;
-      let taken = own;
-      try {
-        // Another window's later words, or that it took the entry: the event of either may
-        // still be on its way here. What waits here to be stored only gives way to later ones.
-        const raw = browserStorage()?.getItem(key) ?? null;
-        const there = parseEntry(raw);
-        if (!pending.has(key)) taken = raw === null ? null : (there ?? own);
-        else if (there && own && there.updatedAt > own.updatedAt) taken = there;
-      } catch {
-        // Storage does not say, so the words are not given up.
-      }
+      const taken = storedNow(key);
       if (taken) entries.set(key, taken);
       remove(key);
       return taken?.value ?? null;
@@ -399,9 +428,9 @@ function oldPlace([host = "", thread = "", messageId]: readonly string[]): strin
 export const queuedEdits: SideDrafts<QueuedEdit> = {
   ...editStore,
   read: (parts) => editStore.read(parts) ?? editStore.read(oldPlace(parts) ?? parts),
-  write(parts, value) {
+  write(parts, value, isSameWords) {
     const old = oldPlace(parts);
-    editStore.write(parts, value);
+    editStore.write(parts, value, isSameWords);
     if (old) editStore.write(old, null);
   },
   list(parts) {
@@ -428,6 +457,9 @@ export function isSaidBy(
 /** What was typed in a form, by field; a field nobody typed in is not there. */
 export type FormDraft = Readonly<Record<string, string>>;
 
+/** The forms that name their account next: on an issue (`issueEdits.tsx`) and a pull request (`keptText.ts`). */
+const ACCOUNT_FORMS = new Set(["issue", "pr-line", "pr-edit"]);
+
 /**
  * Text typed in a form and not sent yet: by the form's name, then by what the
  * form is about (its repository, host and thread). A dialog that closes, or a
@@ -445,6 +477,5 @@ export const formDrafts = createSideDrafts<FormDraft>(
       : null,
   Date.now,
   formHostAt,
-  // What is typed on an issue names its account next (`issueEdits.tsx`).
-  ([form, account = ""]) => form === "issue" && removedAccounts().includes(account),
+  ([form = "", account = ""]) => ACCOUNT_FORMS.has(form) && removedAccounts().includes(account),
 );

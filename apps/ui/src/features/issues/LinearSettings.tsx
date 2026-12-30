@@ -6,7 +6,7 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { forgetAccountDrafts } from "@/features/forge/commentDrafts";
-import { noteAccountRemoved, noteAccountsAdded } from "@/features/forge/removedAccounts";
+import { noteAccountsAdded } from "@/features/forge/removedAccounts";
 import { useProjects } from "@/features/projects/store";
 import type { LinearAccount, LinearProjectTeam, LinearTeam, Project } from "@/gen";
 import { formatRelativeTime } from "@/lib/i18n/durations";
@@ -132,7 +132,6 @@ export function LinearSettings({
     setBusy(true);
     try {
       await api(request).removeLinear(account.account_id);
-      noteAccountRemoved(account.account_id);
       forgetAccountDrafts(account.account_id);
       load();
     } catch (cause) {

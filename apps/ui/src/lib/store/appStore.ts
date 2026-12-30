@@ -8952,6 +8952,8 @@ function persistHeld(
   // Another window is done with it: written again, it would come back and go twice.
   if (isAsked && entry.stored && there === "over") return false;
   if (there !== "over" && there !== "unread") takeNoted(entry, there);
+  // A daemon has it, which says more than that it waits or stopped, and is no refusal.
+  if (isHeldReplyAccepted(entry.host, entry.threadId, entry.clientMessageId)) return false;
   const stored = saveHeldReply(entry.host, entry.threadId, {
     clientMessageId: entry.clientMessageId,
     text: entry.text,

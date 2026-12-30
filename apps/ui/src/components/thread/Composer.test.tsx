@@ -4187,6 +4187,32 @@ describe("follow-up behaviour and queued messages", () => {
       act(() => void window.dispatchEvent(new StorageEvent("storage", { key, newValue })));
     };
 
+    it("keeps the words typed there while a Save waited here, unheard at its answer", async () => {
+      let answer: (ok: boolean) => void = () => undefined;
+      mock.editQueuedMessage.mockReturnValueOnce(
+        new Promise<boolean>((resolve) => {
+          answer = resolve;
+        }),
+      );
+      render(showQueued({}, two()));
+      const input = editNewest("saved here");
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      window.dispatchEvent(new Event("blur"));
+      const key = Object.keys(window.localStorage).find((each) => each.endsWith(".qm_two")) ?? "";
+      const value = { messageId: "qm_two", originalText: "second queued", text: "typed there" };
+      const updatedAt = Date.now() + 5;
+      window.localStorage.setItem(key, JSON.stringify({ value, updatedAt }));
+      await act(async () => answer(true));
+      expect(input.value).toBe("typed there");
+      expect(screen.getByRole("button", { name: "Save" })).toBeTruthy();
+      // They replace what was saved now, and are no later than they were.
+      window.dispatchEvent(new Event("blur"));
+      expect(JSON.parse(window.localStorage.getItem(key) ?? "null")).toMatchObject({
+        value: { originalText: "saved here", text: "typed there" },
+        updatedAt,
+      });
+    });
+
     it("shows the words typed there, and goes on from them", () => {
       render(showQueued({}, two()));
       const input = editNewest("typed here");
