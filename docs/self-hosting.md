@@ -629,6 +629,22 @@ is off gets no relay sessions (`host_disabled`), sends no phone alerts and takes
 no part in skill sync or peer discovery. Apply migration `0010_host_enabled.sql`
 by upgrading the relay: every existing host starts switched on.
 
+### Restoring a daemon backup or downgrading
+
+**Review directly paired devices after restoring a backup.** Direct pairings
+in the daemon's `devices.json` take effect on startup without asking the relay.
+An older copy can therefore let a device back in even if you removed it after
+the backup. Keep the computer isolated from remote clients while you review
+the list in Settings → Remote and remove any devices that should no longer
+have access.
+
+If a removal could not be saved in `devices.json`, the daemon records it in
+`devices.revoked`. Keep both files and their matching `.key` files together.
+Older daemons ignore `direct:` lines that remove a direct pairing while the
+same key keeps its account link. Before downgrading, let the current daemon
+finish saving pending removals. Fix any storage error shown in Settings →
+Remote and verify the device list again after restarting the current version.
+
 ## 5. Tests
 
 Hermetic unit and router tests:
