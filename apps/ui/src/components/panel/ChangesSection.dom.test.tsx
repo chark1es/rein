@@ -3,8 +3,10 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { RevertPlan } from "@/features/changes/store";
 import type { FsTurnFile, ThreadSummary, TurnId } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
+import { installPopupStubs } from "@/test/popups";
 import { ChangesSection } from "./ChangesSection";
 import type { PanelChanges } from "./usePanelChanges";
 
@@ -35,7 +37,11 @@ const created: FsTurnFile = {
   baseline: "unavailable",
 };
 
-function panel(files: FsTurnFile[], planRevert = vi.fn(() => null)): PanelChanges {
+function panel(
+  files: FsTurnFile[],
+  planRevert: PanelChanges["planRevert"] = vi.fn(() => null),
+  moved: string[] = [],
+): PanelChanges {
   return {
     turns: [{ id: "turn_1" as TurnId, label: "Turn 1" }],
     turnId: "turn_1" as TurnId,
@@ -52,6 +58,7 @@ function panel(files: FsTurnFile[], planRevert = vi.fn(() => null)): PanelChange
     added: 0,
     removed: 0,
     actionable: true,
+    moved: new Set(moved),
     planRevert,
     runRevert: async () => undefined,
     reload: () => undefined,
@@ -75,6 +82,7 @@ const revertAll = () =>
   [...container.querySelectorAll("button")].find((button) => button.textContent === "Revert all…");
 
 beforeAll(async () => {
+  installPopupStubs();
   await ensureNamespaces(["thread", "common"]);
 });
 
@@ -89,6 +97,32 @@ afterEach(() => {
 });
 
 describe("Changes Revert buttons", () => {
+  it("holds Revert for a file whose diff is of an earlier version, and says why", async () => {
+    const planRevert = vi.fn(() => null);
+    const other = { ...modified, path: "src/other.ts" };
+    await render(panel([modified, other], planRevert, [modified.path]));
+    const held = revertButton("edited.ts");
+    expect(held?.getAttribute("aria-disabled")).toBe("true");
+    expect(held?.getAttribute("aria-description")).toContain("Revert waits for the new diff");
+    act(() => held?.click());
+    expect(planRevert).not.toHaveBeenCalled();
+    expect(revertButton("other.ts")?.getAttribute("aria-disabled")).toBeNull();
+    expect(revertAll()?.disabled).toBe(false);
+  });
+
+  it("turns off Revert all while every file waits for its new diff", async () => {
+    await render(panel([modified], undefined, [modified.path]));
+    expect(revertAll()?.disabled).toBe(true);
+  });
+
+  it("says in the confirmation how many files are left out", async () => {
+    const other = { ...modified, path: "src/other.ts" };
+    const plan = { files: [other], moved: 1, scope: "all" } as unknown as RevertPlan;
+    await render(panel([modified, other], () => plan, [modified.path]));
+    await act(async () => revertAll()?.click());
+    expect(document.body.textContent).toContain("1 file is left out");
+  });
+
   it("turns off Revert for a file it cannot undo, says why, and keeps the rest", async () => {
     const planRevert = vi.fn(() => null);
     await render(panel([modified, created], planRevert));

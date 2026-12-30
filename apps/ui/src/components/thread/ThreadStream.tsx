@@ -37,7 +37,7 @@ import {
 import { cn } from "@/lib/utils";
 import { QueuedTurn } from "./QueuedTurn";
 import { ReadingAnchor } from "./readingAnchor";
-import { StreamFollow } from "./streamFollow";
+import { StreamFollow, scrollsByKey } from "./streamFollow";
 import { measuredOrViewport } from "./streamRect";
 import { ThreadAnnouncer } from "./ThreadAnnouncer";
 import { TurnBlock, turnSummaryProps } from "./TurnBlock";
@@ -514,6 +514,23 @@ export function ThreadStream({
     reading.release();
   }, [reading]);
   useEffect(() => stopPlacing, [stopPlacing]);
+  // So does a scroll of the reader's own: a wheel, a finger, a key, or a press on
+  // the scrollbar, which lands on the scroller itself and not on what is in it.
+  useEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const stop = (event: Event) => {
+      if (placing.current === 0) return;
+      if (event.type === "pointerdown" && event.target !== scroller) return;
+      if (event instanceof KeyboardEvent && !scrollsByKey(event)) return;
+      stopPlacing();
+    };
+    const moves = ["wheel", "touchmove", "pointerdown", "keydown"] as const;
+    for (const type of moves) scroller.addEventListener(type, stop, { passive: true });
+    return () => {
+      for (const type of moves) scroller.removeEventListener(type, stop);
+    };
+  }, [stopPlacing]);
 
   const goToTurn = useCallback(
     (next: number) => {
@@ -566,16 +583,24 @@ export function ThreadStream({
     if (previous && rows[0] && rows[0].key !== previous.firstKey && !follow.following) {
       const oldFirst = rows.findIndex((row) => row.key === previous.firstKey);
       const index = oldFirst > 0 ? rows.findIndex((row) => row.key === previous.key) : -1;
-      const place = (left: number) => {
+      const place = (left: number, put: number | null) => {
+        placing.current = 0;
         const start = virtualizer.measurementsCache[index]?.start;
         // Sent, End or Jump to latest since: the end is where they want to be.
         if (start === undefined || follow.following) return;
         const wanted = start - previous.inView;
+        // Measuring rows moves the view no further than to `wanted`. Anything else
+        // is the reader, also where no press on the scrollbar is reported.
+        const top = scroller.scrollTop;
+        if (put !== null && (top < Math.min(put, wanted) - 2 || top > Math.max(put, wanted) + 2)) {
+          return;
+        }
         if (Math.abs(scroller.scrollTop - wanted) > 1) virtualizer.scrollToOffset(wanted);
-        if (left > 0) placing.current = requestAnimationFrame(() => place(left - 1));
+        const now = scroller.scrollTop;
+        if (left > 0) placing.current = requestAnimationFrame(() => place(left - 1, now));
       };
       stopPlacing();
-      if (index >= 0) place(8);
+      if (index >= 0) place(8, null);
     }
     // The first row on screen, and how far into the view it starts.
     const offset = scroller.scrollTop;

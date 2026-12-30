@@ -1004,6 +1004,11 @@
   gap: 12px;
   margin-bottom: 8px;
 }
+/* A heading's actions are one group at its trailing edge, also when a phone
+   wraps them under it. */
+.q-form .q-group-head > :last-child:not(:first-child) {
+  margin-inline-start: auto;
+}
 /* A heading with a group of actions wraps on a phone rather than pushing the
    last action past the screen edge (longer labels in some languages). */
 @media (max-width: 639px) {

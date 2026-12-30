@@ -524,6 +524,16 @@ export function mayGoTo(host: string, client: object): boolean {
   return owner === hosts.ofClient(client);
 }
 
+/** The owner of the computer `machine` leads to now; null where nothing says. */
+export function computerOwner(machine: string): string | null {
+  return hosts?.ofComputer(machine) ?? null;
+}
+
+/** The way in to the computer in front; null where nothing says. */
+export function frontWay(): string | null {
+  return hosts?.front() ?? null;
+}
+
 /** The owner of the computer a connection is with now; null where nothing says. */
 export function clientOwner(client: object): string | null {
   return hosts?.ofClient(client) ?? null;

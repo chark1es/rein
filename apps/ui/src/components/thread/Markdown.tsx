@@ -1,3 +1,4 @@
+import "@/styles/codeBlock.css";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import {
   createContext,

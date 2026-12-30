@@ -65,10 +65,12 @@
     {
       "id": "lazy-styles",
       "modules": [
+        "src/styles/codeBlock.css",
         "src/styles/connect.css",
         "src/styles/conversation.css",
         "src/styles/draftAttachments.css",
         "src/styles/imageViewer.css",
+        "src/styles/importPanel.css",
         "src/styles/pages.css",
         "src/styles/panels.css",
         "src/styles/projectDialogs.css",

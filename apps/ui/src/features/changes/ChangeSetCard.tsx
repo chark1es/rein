@@ -14,6 +14,7 @@ import {
 } from "@/features/changes/store";
 import type { FsDiff } from "@/gen";
 import { frontMachine, getClient, getState, openInIde, useApp } from "@/lib/store/appStore";
+import { pageOwner } from "@/lib/store/pageOwner";
 import { latestRealTurn, type StreamTurn } from "@/lib/store/projection";
 
 function splitPath(path: string): { directory: string; name: string } {
@@ -46,7 +47,8 @@ export function ChangeSetCard({
   const changes = turn.changes;
   const first = changes?.files[0];
   const machine = useApp(frontMachine);
-  const key = changes && first ? turnDiffKey(machine, summary, changes.turn_id, first) : null;
+  const owner = useApp((state) => pageOwner(frontMachine(state)));
+  const key = changes && first ? turnDiffKey(owner, summary, changes.turn_id, first) : null;
   // `diff: null` is a read that failed, which is not the same as none yet.
   const [read, setRead] = useState<{ key: string; diff: FsDiff | null } | null>(() => {
     const kept = key ? recallTurnDiff(key) : null;

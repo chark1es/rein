@@ -52,6 +52,13 @@ export function keyIntent(
   }
 }
 
+const SCROLL_KEYS = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "]);
+
+/** Whether a key pressed inside the stream scrolls it. */
+export function scrollsByKey(event: Pick<KeyboardEvent, "key" | "target">): boolean {
+  return SCROLL_KEYS.has(event.key) && !isEditable(event.target);
+}
+
 /**
  * The control in `root` that opens or closes something in place, and whether
  * this press opens it. A button that opens a menu grows nothing.

@@ -10,6 +10,8 @@ import type { ForgePrSummary, GoalSupport, HarnessCommand, HarnessKind, HostId }
 import { setBounded } from "@/lib/boundedMap";
 import { i18n } from "@/lib/i18n";
 import { getClient, threadTarget } from "@/lib/store/appStore";
+import { splitThreadId } from "@/lib/store/machines";
+import { dropWithOwner, frontOwner, isRetired, ownedKey, pageOwner } from "@/lib/store/pageOwner";
 
 const COMMANDS_TTL_MS = 30_000;
 const PULLS_TTL_MS = 60_000;
@@ -30,19 +32,26 @@ export type HarnessCommandList = { commands: HarnessCommand[]; goals: GoalSuppor
 
 const commandCache = new Map<string, Cached<HarnessCommandList>>();
 const pullCache = new Map<string, Cached<ForgePrSummary[]>>();
+dropWithOwner(commandCache);
+dropWithOwner(pullCache);
 
 /** Harness command lists and pull request lists kept, per cache. */
 export const MENU_CACHE_MAX = 32;
 
+/** By computer too: two can have the same host name, and the same folder on it. */
 function commandKey(target: CommandTarget): string {
-  return JSON.stringify([
+  const { machine } = splitThreadId(target.threadId ?? "");
+  return ownedKey(
+    machine === null ? frontOwner() : pageOwner(machine),
     target.host,
     target.harness,
     target.agentId,
     target.workspace,
     target.threadId,
-  ]);
+  );
 }
+
+const pullKey = (workspace: string): string => ownedKey(frontOwner(), workspace);
 
 async function readCached<T>(
   cache: Map<string, Cached<T>>,
@@ -57,7 +66,7 @@ async function readCached<T>(
   setBounded(cache, key, { at: Date.now(), pending }, MENU_CACHE_MAX);
   try {
     const value = await pending;
-    setBounded(cache, key, { at: Date.now(), value }, MENU_CACHE_MAX);
+    if (!isRetired(key)) setBounded(cache, key, { at: Date.now(), value }, MENU_CACHE_MAX);
     return value;
   } catch (error) {
     cache.delete(key);
@@ -188,7 +197,7 @@ export function commandRows(
 
 /** The workspace's open pull requests, from the forge account its remote uses. */
 export async function loadWorkspacePulls(workspace: string): Promise<ForgePrSummary[]> {
-  return readCached(pullCache, workspace, PULLS_TTL_MS, async () => {
+  return readCached(pullCache, pullKey(workspace), PULLS_TTL_MS, async () => {
     const client = getClient();
     const detected = await client.request({ type: "forge_detect_repo", workspace });
     if (detected.type !== "forge_repos" || detected.repos.length === 0) return [];
@@ -211,30 +220,31 @@ export function useWorkspacePulls(
   workspace: string | null,
   enabled: boolean,
 ): SourceState<ForgePrSummary[]> & { error: string | null } {
+  const key = workspace ? pullKey(workspace) : null;
   const [state, setState] = useState<{
     key: string | null;
     items: ForgePrSummary[];
     error: string | null;
   }>(() => ({
-    key: workspace,
-    items: workspace ? (cachedValue(pullCache, workspace) ?? []) : [],
+    key,
+    items: key ? (cachedValue(pullCache, key) ?? []) : [],
     error: null,
   }));
   const [loading, setLoading] = useState(false);
   useEffect(() => {
-    if (!enabled || !workspace) return;
+    if (!enabled || !workspace || !key) return;
     let live = true;
-    const cached = cachedValue(pullCache, workspace);
-    if (cached) setState({ key: workspace, items: cached, error: null });
+    const cached = cachedValue(pullCache, key);
+    if (cached) setState({ key, items: cached, error: null });
     setLoading(cached === null);
     loadWorkspacePulls(workspace)
       .then((items) => {
-        if (live) setState({ key: workspace, items, error: null });
+        if (live) setState({ key, items, error: null });
       })
       .catch((error: unknown) => {
         if (live) {
           setState({
-            key: workspace,
+            key,
             items: [],
             error: error instanceof Error ? error.message : String(error),
           });
@@ -246,8 +256,8 @@ export function useWorkspacePulls(
     return () => {
       live = false;
     };
-  }, [enabled, workspace]);
-  const current = state.key === workspace;
+  }, [enabled, workspace, key]);
+  const current = state.key === key;
   return {
     items: current ? state.items : [],
     error: current ? state.error : null,

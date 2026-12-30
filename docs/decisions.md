@@ -22069,14 +22069,19 @@ That accident was also the only thing that kept the tab current.
    its count and then takes the list the daemon sends with the end of the turn.
 3. **What is shown stays until its replacement lands.** The etags in the list say which files moved, and only
    those diffs are read. "vs HEAD" reads all of them, because a commit moves every diff and no etag. A
-   refresh that fails leaves the screen as it is, and the next one retries. A diff does not say which
+   refresh that fails leaves the screen as it is, and the next one retries. That goes for a first read that
+   failed too: what went wrong stays until there is an answer. A commit changes no file, so with "vs HEAD" on
+   screen the daemon's word that git's state changed refreshes as well. A diff does not say which
    bytes it read, so a file changed after its list and changed back before the next would keep the wrong
    diff. One read while a turn runs is therefore read once more after the turn ends. A diff that carried
    the etags it was read at would need no such second read.
 4. **A refresh nobody asked for does not switch Revert off.** The plan is still frozen from the list on
    screen, for its own thread, turn and client, and the daemon still compares each file with the etag
-   shown, so a file that moved since is refused. A first load, or a reload after a revert, still
-   switches Revert off until it lands.
+   shown, so a file that moved since is refused. That is not enough while an older diff is still on screen:
+   the list's new etag would be accepted, and edits nobody was shown would be gone. So each diff keeps the
+   version it was read for. While the list has another one, because the new diff is on its way or could not be
+   read, Revert waits for that file, says why, and "Revert all" leaves it out and counts it. A first load,
+   or a reload after a revert, still switches Revert off until it lands.
 5. **A diff is read when it nears the view**, within one panel height, still four at a time. Until then the
    file keeps the room its line counts call for, and a long diff mounts 2,000 lines at a time, as in the
    IDE (`diffPages.ts`).
@@ -22087,6 +22092,9 @@ That accident was also the only thing that kept the tab current.
 7. **The Files tab watches its workspace while it is on screen.** A change reads the open folder it is in,
    300 ms apart at the least and three folders at a time; a closed folder is forgotten and read when it
    opens. The last six workspaces' trees are kept in memory, shown at once and read again behind.
+8. **How far a long diff was opened is kept beside the place in the list**, for that comparison and file.
+   With the first page alone, a place further down could not be reached again.
+9. **What is kept in memory belongs to a computer**, not to its machine key, and goes with it (ADR-321).
 
 ### Consequences
 
@@ -22094,6 +22102,8 @@ That accident was also the only thing that kept the tab current.
   the next refresh, not at once.
 - The browser's own find does not see a diff that was never near the view.
 - Between a change and its refresh, a revert can be refused because the file moved. Nothing is lost.
+- A file whose new diff could not be read cannot be reverted until the next refresh reads it: a tool call,
+  the connection coming back, or opening the tab.
 
 ## ADR-295: Nothing in the thread moves by itself, and focus goes where a person is writing
 
@@ -23376,7 +23386,10 @@ startup code names one text in seven.
 ### Consequences
 
 - Some rules of the composer and the pages remain in `quiet.css` away from the rest of their block.
-- A screen that uses a shared class has to import its sheet. `styles/screenSheets.test.ts` says which.
+- A screen that uses a class of a sheet that loads later has to import that sheet. `styles/screenSheets.test.ts`
+  says which, for every such sheet. At first it only looked at the five, and missed two components drawn on a
+  second screen: the import list on Welcome, and the head of a code block on the pages. A component drawn on
+  several screens imports a sheet of its own (`importPanel.css`, `codeBlock.css`), so it comes along anywhere.
 - A text that startup code needs goes in `threadShell`; `bundle:check` fails when it reads `thread`.
 
 ## ADR-321: What the app keeps names whose it is, and every late step checks that
@@ -23426,6 +23439,12 @@ deletes reads it again and decides.
   has to do. Newer daemons answer a repeat with the first
   answer and need no claim of their own, but an earlier one counts, since they do not know what they took before
   their update. Without IndexedDB only the stored copy is looked at, right before the send.
+- **What a page keeps in memory only names its computer too** (`pageOwner.ts`): folders, diffs, menus, project
+  lists, settings, import scans and the logs of agent updates. A machine key is no identity. `local` is also the
+  key of the computer paired directly, and the next one paired takes it over without a reload, often with the
+  same host name and paths. The key is one name for each computer, by what is pinned of it. When the account or
+  the computer goes, that name is retired: what is kept under it is dropped, and an answer that comes later is
+  not kept.
 - **The demo has storage of its own**, under a prefix for keys and a suffix for databases. A page decides at its
   start which session it is. Leaving removes the demo's storage. A real session that an older build's demo had
   written over is put back first, and its copy goes only once all of it is there.

@@ -18,7 +18,8 @@ vi.mock("@/features/ide/highlight", async (original) => {
   };
 });
 
-import { FileDiff } from "./FileDiff";
+import { ownedKey, pageOwner } from "@/lib/store/pageOwner";
+import { FileDiff, forgetOpenedDiffs } from "./FileDiff";
 
 await ensureNamespaces(["ide", "thread"]);
 
@@ -48,7 +49,10 @@ function show(value: FsDiff) {
   );
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  forgetOpenedDiffs();
+});
 
 describe("the Changes panel's file diff", () => {
   it("names a line-ending change instead of an empty collapsed hunk", () => {
@@ -166,6 +170,37 @@ describe("a long list of files in the Changes tab", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show more · 500 lines not shown" }));
     expect(rows()).toBe(LINE_PAGE + 500);
     expect(screen.queryByRole("button", { name: /Show more/ })).toBeNull();
+  });
+
+  it("opens a long diff as far as it was, for the same comparison only", () => {
+    const total = LINE_PAGE + 500;
+    const after = `${Array.from({ length: total }, (_, at) => `row ${at}`).join("\n")}\n`;
+    const of = (mode: string) => ownedKey(pageOwner("local"), "th_1", "turn_1", mode);
+    const file = (comparison: string, value: FsDiff | null = diff(null, after)) => (
+      <FileDiff
+        path="a.txt"
+        diff={value}
+        added={total}
+        removed={0}
+        created
+        loading={value === null ? "later" : false}
+        onOpen={open}
+        comparison={comparison}
+      />
+    );
+    const first = render(file(of("agent")));
+    const rows = () => first.container.ownerDocument.querySelectorAll(".q-ln").length;
+    fireEvent.click(screen.getByRole("button", { name: /Show more/ }));
+    expect(rows()).toBe(total);
+    // The panel closed and opened: the room is there before the diff is.
+    first.unmount();
+    const again = render(file(of("agent"), null));
+    const room = again.container.querySelector<HTMLElement>(".q-hunk-skel");
+    expect(Number.parseInt(room?.style.height ?? "", 10)).toBeGreaterThan(total * 18);
+    again.rerender(file(of("agent")));
+    expect(rows()).toBe(total);
+    again.rerender(file(of("head")));
+    expect(rows()).toBe(LINE_PAGE);
   });
 
   it("keeps a placeholder's room from the counts, without bars until it is read", () => {

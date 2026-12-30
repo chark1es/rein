@@ -18,6 +18,7 @@ import { setBounded } from "@/lib/boundedMap";
 import { fuzzyScore } from "@/lib/composerMenu";
 import { i18n } from "@/lib/i18n";
 import { getClient } from "@/lib/store/appStore";
+import { dropWithOwner, frontOwner, isRetired, ownedKey } from "@/lib/store/pageOwner";
 
 export type WorkspaceTarget = { host: HostId; workspace: string };
 
@@ -158,12 +159,14 @@ type CacheEntry = {
 };
 
 const cache = new Map<string, CacheEntry>();
+dropWithOwner(cache);
 
 /** Workspaces whose file index is kept; the least recently indexed goes first. */
 export const WORKSPACE_INDEXES_MAX = 8;
 
+/** By computer too: two can have the same host name, and the same folder on it. */
 function cacheKey(target: WorkspaceTarget): string {
-  return `${target.host}\u0000${target.workspace}`;
+  return ownedKey(frontOwner(), target.host, target.workspace);
 }
 
 /** Files already indexed for this workspace, for a flash-free first render. */
@@ -193,7 +196,9 @@ export async function loadWorkspaceFiles(
   );
   try {
     const index = await pending;
-    setBounded(cache, key, { index, at: Date.now(), pending: null }, WORKSPACE_INDEXES_MAX);
+    // Another computer came to the front meanwhile: the walk may have gone on there.
+    if (cacheKey(target) !== key) cache.delete(key);
+    else setBounded(cache, key, { index, at: Date.now(), pending: null }, WORKSPACE_INDEXES_MAX);
     return index;
   } catch (error) {
     cache.delete(key);
@@ -233,6 +238,7 @@ const MAX_FOUND = 2_000;
 
 /** What was found last, for a flash-free first render. */
 const lastFound = new Map<string, string[]>();
+dropWithOwner(lastFound);
 
 type Found = {
   /** The workspace this was found in. */
@@ -342,7 +348,7 @@ export function useFoundFiles(
         }
         answer((current, newest) => {
           const files = gather(current.files, needle, response);
-          setBounded(lastFound, key, files, WORKSPACE_INDEXES_MAX);
+          if (!isRetired(key)) setBounded(lastFound, key, files, WORKSPACE_INDEXES_MAX);
           if (!newest) return { ...current, files };
           return {
             key,
@@ -401,7 +407,7 @@ function useWalkedFiles(
   injected: WorkspaceFileLister | null,
 ): WorkspaceFilesState {
   const { host, workspace } = target;
-  const targetKey = `${host}\u0000${workspace}`;
+  const targetKey = cacheKey(target);
   // The state remembers which workspace produced it. A render for a different
   // target shows an empty list before the effect can run, instead of one frame
   // of another workspace's files.

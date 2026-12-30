@@ -374,11 +374,6 @@
   :is(.q-form-head, .q-group-head, .q-harness-head, .q-tbl-actions, .q-tbl-edit-row, .q-acts) {
   gap: 8px;
 }
-/* A heading's actions are one group at its trailing edge, also when a phone
-   wraps them under it. */
-.q-form .q-group-head > :last-child:not(:first-child) {
-  margin-inline-start: auto;
-}
 /* A borderless button that ends a line hangs its padding past the edge, so
    its label ends where the bordered buttons, switches and values do. */
 .q-form

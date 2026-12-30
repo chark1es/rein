@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { REDACTED, redactSecrets } from "./redact";
+import { holdsSecret, REDACTED, redactSecrets } from "./redact";
 
 /**
  * The same cases `rein-memory` refuses (crates/rein-memory/src/secrets.rs),
@@ -96,5 +96,31 @@ describe("redactSecrets", () => {
   it("redacts a long random-looking token", () => {
     const token = fake("Q", 40);
     expect(redactSecrets(`value ${token}`)).toBe(`value ${REDACTED}`);
+  });
+});
+
+describe("one long run of characters", () => {
+  // Each of these took the square of its length: 20 s to several minutes here, and
+  // a fraction of a second now. The limit is far from both.
+  it.each([
+    ["a hash", "0123456789abcdef"],
+    ["schemes", "a+"],
+    ["names of secrets", "token"],
+    ["the beginnings of tokens", "eyJ-"],
+  ])("of %s is looked through in one pass", { timeout: 5_000 }, (_name, part) => {
+    const run = part.repeat(200_000 / part.length);
+    expect(holdsSecret(run)).toBe(false);
+    expect(redactSecrets(run)).toBe(run);
+  });
+
+  it("still finds what stands beside or inside a longer one", () => {
+    const password = fake("p4", 10);
+    const hash = "0123456789abcdef".repeat(100);
+    expect(redactSecrets(`${hash} postgres://app:${password}@db`)).not.toContain(password);
+    expect(redactSecrets(`${"x".repeat(80)}://app:${password}@db`)).not.toContain(password);
+    expect(redactSecrets(`${hash}password${"_x".repeat(40)}=${password}`)).not.toContain(password);
+    const claims = `${fake("eyJ", 3_000)}.${fake("eyJ", 30)}.${fake("", 20)}`;
+    expect(holdsSecret(claims)).toBe(true);
+    expect(redactSecrets(claims)).not.toContain(fake("eyJ", 3_000));
   });
 });
