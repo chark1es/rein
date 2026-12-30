@@ -166,6 +166,7 @@ pub struct DaemonBuilder {
     catalog: Option<Arc<dyn HarnessCatalog>>,
     extra_harnesses: Vec<Arc<dyn Harness>>,
     journal: Option<Arc<dyn Journal>>,
+    pr_source: Option<Arc<dyn crate::pr_links::PrSource>>,
     options: ThreadManagerOptions,
     /// Only serve records the agents it starts and ends the ones a crashed
     /// predecessor left running (ADR-202); tests share one process.
@@ -221,6 +222,7 @@ impl DaemonBuilder {
             catalog: None,
             extra_harnesses: Vec::new(),
             journal: None,
+            pr_source: None,
             options: ThreadManagerOptions::default(),
             agent_ledger: false,
             secure: None,
@@ -373,6 +375,12 @@ impl DaemonBuilder {
     /// Replaces durable storage (tests use the in-memory SQLite journal).
     pub fn with_journal(mut self, journal: Arc<dyn Journal>) -> Self {
         self.journal = Some(journal);
+        self
+    }
+
+    /// Supply scripted forge reads while keeping the daemon's own watch registry and journal.
+    pub fn with_pr_source(mut self, source: Arc<dyn crate::pr_links::PrSource>) -> Self {
+        self.pr_source = Some(source);
         self
     }
 
@@ -833,7 +841,9 @@ impl DaemonBuilder {
         );
         let pr_links = crate::pr_links::PrLinkService::new(
             Arc::clone(&journal),
-            Arc::new(crate::pr_links::ForgePrSource::new(Arc::clone(&forge))),
+            self.pr_source.unwrap_or_else(|| {
+                Arc::new(crate::pr_links::ForgePrSource::new(Arc::clone(&forge)))
+            }),
             Arc::new(crate::pr_links::ThreadWakeSink::new(
                 Arc::clone(&manager),
                 Arc::clone(&oauth),
@@ -1834,6 +1844,11 @@ impl Daemon {
     /// Durable metering hub (tests and diagnostics).
     pub fn meter(&self) -> Arc<rein_meter::MeterHub> {
         Arc::clone(&self.meter)
+    }
+
+    /// Pull request links and watches (tests and diagnostics).
+    pub fn pr_links(&self) -> Arc<crate::pr_links::PrLinkService> {
+        Arc::clone(&self.pr_links)
     }
 
     /// Scheduled tasks (tests and diagnostics).
