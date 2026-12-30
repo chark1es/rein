@@ -100,6 +100,7 @@
     "checkStart": "Check on the earlier start",
     "savedStart": "An earlier start here may still be running: “{{prompt}}”. Start checks on it before anything new is sent.",
     "reconnectToStart": "Reconnect to start a thread.",
+    "otherComputer": "Another computer answers here now, so nothing was started. Your draft stays with the first one.",
     "noHostAvailable": "No online host is available.",
     "describeFirst": "Describe the task first.",
     "chatTitle": "New chat",
@@ -918,6 +919,7 @@
     "still": "It still can't be read. Nothing was changed, and it is kept.",
     "readable": "It can be read again now. It works normally after the next start of rein.",
     "readableOn": "It can be read again now. It works normally after the next start of rein on {{name}}.",
+    "readableOnHold": "It can be read again now. Its work stays on hold.",
     "open": "Open",
     "tooLarge": "It is larger than the {{limit}} this phone can save. Open rein on {{name}} and export it there.",
     "missing": "This conversation is not on the computer any more. It may have gone back to a backup."

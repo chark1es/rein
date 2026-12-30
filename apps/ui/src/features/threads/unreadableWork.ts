@@ -160,7 +160,12 @@ export type Tried = { to: "readable" } | { to: "still" } | { to: "unknown"; why:
  * it could: the conversation is in it from then on, and the count is lower. That
  * is done whether or not the dialog is still open.
  */
-export async function tryAgain(machine: MachineKey | null, id: ThreadId): Promise<Tried> {
+export async function tryAgain(
+  machine: MachineKey | null,
+  id: ThreadId,
+  /** Its work stays on hold also when its history can be read (`reason` `supervisor`). */
+  isOnHold = false,
+): Promise<Tried> {
   const app = clientFor(machine);
   if (!app) return { to: "unknown", why: i18n.t("dialogs:unreadable.gone") };
   // The run that is asked: one that starts meanwhile reads the conversation itself.
@@ -181,7 +186,7 @@ export async function tryAgain(machine: MachineKey | null, id: ThreadId): Promis
     }
     if (now !== "readable") return { to: "unknown", why: whyNot(error) };
   }
-  noteRepaired(boot, id);
+  noteRepaired(boot, id, isOnHold);
   forgetLoadError(machine, id);
   await retryThreadList(machine);
   return { to: "readable" };

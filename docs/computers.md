@@ -62,7 +62,8 @@ under its name. Two things can be done with each:
   losing the connection ends an export, and no file is saved. The phone apps take files up to 50 MiB: a
   larger conversation is exported in rein on the computer itself.
 - **Try again** reads the conversation once more, for example after the file was repaired. If that works,
-  it is back in the thread list and can be read at once. It works normally after the next start of rein
+  it is back in the thread list and can be read at once. One whose own work record is damaged stays on hold,
+  also after a restart. Any other works normally after the next start of rein
   on that computer: until then nothing in it runs or is sent, and a line over its message box says so in
   the app that repaired it. **Open** in the list shows it, also a subagent's, which the thread list does not
   have. If it does not work, nothing changes.

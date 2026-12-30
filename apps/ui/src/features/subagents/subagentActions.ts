@@ -83,16 +83,19 @@ export function useNativeTranscript(
     let cancelled = false;
     let timer: number | undefined;
     let current: NativeSubagentTranscript | null = null;
-    // Whose cursor `current` holds. Another client starts from the beginning.
+    // Whose cursor `current` holds. Another client starts from the beginning, and so
+    // does another computer behind the same one.
     let from: ReinClient | null = null;
+    let computer: number | undefined;
     const read = async () => {
       const { threadId: own, client } = threadTarget(threadId);
       if (!client) {
         setState((previous) => ({ ...previous, loading: false, error: null }));
         return;
       }
-      if (client !== from) current = null;
+      if (client !== from || client.computer !== computer) current = null;
       from = client;
+      computer = client.computer;
       try {
         const response = await client.request({
           type: "subagent",

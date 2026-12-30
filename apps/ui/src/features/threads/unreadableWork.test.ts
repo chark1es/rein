@@ -18,7 +18,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 }));
 
 import { getState, store } from "@/lib/store/appStore";
-import { useIsRepaired } from "./repaired";
+import { useRepaired } from "./repaired";
 import { handOver, readExport, rowsLeftOut, TooLarge, tryAgain } from "./unreadableWork";
 
 const thread: DamagedThread = {
@@ -176,7 +176,7 @@ describe("trying a conversation again", () => {
     const before = getState();
     store.setState({ ...before, focus: "local", daemonBootId: "first" });
     const isRepaired = (boot: string, id: string) =>
-      renderHook(() => useIsRepaired(boot, id)).result.current;
+      renderHook(() => useRepaired(boot, id)).result.current !== null;
     fake.request.mockResolvedValueOnce({ type: "ack" });
     await tryAgain("local", "t_kept");
     fake.request.mockRejectedValueOnce(refusal("conflict", "Restart rein to reload it."));
@@ -185,6 +185,20 @@ describe("trying a conversation again", () => {
     expect(isRepaired("first", "t_kept")).toBe(true);
     expect(isRepaired("second", "t_kept")).toBe(false);
     expect(isRepaired("first", "t_not")).toBe(false);
+  });
+
+  it("remembers that the work of one stays on hold, which no start changes", async () => {
+    const before = getState();
+    store.setState({ ...before, focus: "local", daemonBootId: "hold" });
+    fake.request.mockResolvedValue({ type: "ack" });
+    await tryAgain("local", "t_held", true);
+    await tryAgain("local", "t_free");
+    store.setState(before);
+    const repaired = (id: string) => renderHook(() => useRepaired("hold", id)).result.current;
+    expect([repaired("t_held"), repaired("t_free")]).toEqual([
+      { isOnHold: true },
+      { isOnHold: false },
+    ]);
   });
 
   it("says that it still cannot be read, and leaves the list alone", async () => {

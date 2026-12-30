@@ -101,6 +101,7 @@
     "checkStart": "Comprobar el inicio anterior",
     "savedStart": "Puede que un inicio anterior siga en marcha aquí: «{{prompt}}». Iniciar lo comprueba antes de enviar nada nuevo.",
     "reconnectToStart": "Vuelve a conectarte para iniciar un hilo.",
+    "otherComputer": "Ahora responde otro equipo, así que no se inició nada. Tu borrador se queda con el primero.",
     "noHostAvailable": "No hay ningún host en línea disponible.",
     "describeFirst": "Describe primero la tarea.",
     "chatTitle": "Nuevo chat",
@@ -940,6 +941,7 @@
     "still": "Sigue sin poder leerse. No se cambió nada y se conserva.",
     "readable": "Ya se puede leer de nuevo. Funcionará con normalidad tras el próximo inicio de rein.",
     "readableOn": "Ya se puede leer de nuevo. Funcionará con normalidad tras el próximo inicio de rein en {{name}}.",
+    "readableOnHold": "Ya se puede leer de nuevo. Su trabajo sigue en espera.",
     "open": "Abrir",
     "tooLarge": "Supera los {{limit}} que este teléfono puede guardar. Abre rein en {{name}} y expórtala allí.",
     "missing": "Esta conversación ya no está en el equipo. Puede que se haya restaurado una copia de seguridad."

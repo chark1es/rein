@@ -712,13 +712,16 @@ export class TerminalController {
     if (first?.sent && first.paste) this.pasteAbort = first.paste + PASTE_ABORT;
   }
 
+  /** Where the first paste that waits stands in the input, or -1. */
+  private pasteStart(): number {
+    return this.input.findIndex((item) => !item.seq && (item.pasted || item.chunks.length > 1));
+  }
+
   /** Ctrl+C cancels a paste at any stage, including a full send window. */
   private interruptPaste(): void {
     if (this.reading) this.clipboard.cancel();
     this.finishPaste(false);
-    const start = this.input.findIndex(
-      (item) => !item.seq && (item.pasted || item.chunks.length > 1),
-    );
+    const start = this.pasteStart();
     if (start < 0) return;
     this.cancelInputRetry();
     this.abortPartialPaste();
@@ -1241,8 +1244,16 @@ export class TerminalController {
     this.finishPaste(false);
     // Even a fresh attach on this connection discards the old viewer's
     // paste slot. Never send its tail, an abort or a queued Enter to the
-    // replacement. Keep input that has not started sending.
+    // replacement: another program may be asking there by now. That goes for a
+    // paste that waits, or is still read, as well. Keep the keys typed before one.
+    const start = this.pasteStart();
     if (this.input[0]?.sent) this.dropInput();
+    else if (start >= 0 || this.reading) {
+      if (this.reading) this.clipboard.cancel();
+      this.input = this.input.filter((item, index) => start < 0 || index < start || item.seq);
+      this.cancelInputRetry();
+      if (start >= 0) this.notSent();
+    }
     this.pasteAbort = null;
     this.tracker = null;
     this.pendingAttach = null;

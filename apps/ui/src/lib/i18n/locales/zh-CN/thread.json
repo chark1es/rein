@@ -509,6 +509,7 @@
     "continuing": "正在继续…"
   },
   "repaired": "你可以阅读这个对话。{{host}} 上的 rein 下次启动后，它才能再次接收消息。",
+  "repairedOnHold": "你可以阅读这个对话。它的工作在 {{host}} 上仍会搁置，因此无法接收消息。",
   "missingWorktree": {
     "title": "此线程的 worktree 已被移除。",
     "ready": "发送下一条消息时，会在同一文件夹中重新检出 {{branch}}。",

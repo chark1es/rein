@@ -31,6 +31,8 @@ const fake = vi.hoisted(() => {
     queueRevisions: false,
     // Which computer the connection reached, as the real client numbers them.
     computer: 1,
+    // How often that came back without the history this app had read (ADR-321).
+    historiesLost: 0,
     // Whether the daemon reads a thread's newest turns first (ADR-229).
     threadTail: false,
   };
@@ -919,13 +921,15 @@ describe("new-thread draft starts", () => {
       head_sha: "abc1234",
       thread: { type: "create_thread", prompt: input.prompt, worktree: true },
     });
-    expect(options).toEqual({ timeoutMs: WORKTREE_START_TIMEOUT_MS });
+    expect(options).toMatchObject({ timeoutMs: WORKTREE_START_TIMEOUT_MS });
   });
 
   it("gives a worktree start the daemon's fetch budget, not the 10 s default", async () => {
     fake.request.mockRejectedValueOnce(new ReinRequestError(protoError("internal", "no")));
     await startThread({ ...input, worktree: true, startFromOrigin: true });
-    expect(fake.request.mock.calls[0]?.[1]).toEqual({ timeoutMs: WORKTREE_START_TIMEOUT_MS });
+    expect(fake.request.mock.calls[0]?.[1]).toMatchObject({
+      timeoutMs: WORKTREE_START_TIMEOUT_MS,
+    });
     // Two minutes of ls-remote and two of fetch must fit.
     expect(WORKTREE_START_TIMEOUT_MS).toBeGreaterThan(240_000);
   });
@@ -1092,6 +1096,52 @@ describe("idempotent starts (ADR-062)", () => {
     expect(sent.map((body) => body.start_id)).toEqual(["start-drop", "start-drop"]);
     expect(Object.keys(getState().threads)).toEqual(["th_after_drop"]);
     expect(getState().pendingCreates).toEqual([]);
+  });
+
+  describe("on a computer that went back to a backup (ADR-321)", () => {
+    /** The answer is lost, and what comes back does not go on from what was read. */
+    const loseHistory = () => {
+      fake.request.mockImplementationOnce(async () => {
+        setConnection("offline");
+        throw new ReinRequestError(clientProto("internal", "closed"));
+      });
+    };
+    const creates = () =>
+      fake.request.mock.calls.filter(
+        ([body]) => (body as { type: string }).type === "create_thread",
+      );
+
+    beforeEach(() => {
+      fake.client.historiesLost = 2;
+      store.setState({ ...getState(), savedData: null, lastSyncAt: 1, loadingThreads: false });
+    });
+
+    it("does not ask again, and says that nobody knows", async () => {
+      loseHistory();
+      const started = startThread({ ...input, startId: "start-forgotten" });
+      await vi.waitFor(() => expect(creates()).toHaveLength(1));
+      fake.client.historiesLost += 1;
+      setConnection("online");
+      expect(await started).toMatchObject({ ok: false });
+      expect(creates()).toHaveLength(1);
+      expect(getState().pendingCreates).toEqual([]);
+      expect(lastToast()?.title).toBe("The thread may have started on start_host.");
+      expect(lastToast()?.description).not.toContain("Nothing is running");
+    });
+
+    it("finds its thread in the list where the gap was only too long", async () => {
+      loseHistory();
+      const started = startThread({ ...input, startId: "start-listed" });
+      await vi.waitFor(() => expect(creates()).toHaveLength(1));
+      fake.client.historiesLost += 1;
+      const { summary } = created("th_listed", "start-listed");
+      store.setState({ ...getState(), threads: { ...getState().threads, th_listed: summary } });
+      setConnection("online");
+      expect(await started).toEqual({ ok: true });
+      expect(creates()).toHaveLength(1);
+      expect(getState().pendingCreates).toEqual([]);
+      expect(getState().threads.th_listed).toBeDefined();
+    });
   });
 
   it("ends the start with the daemon's real refusal when it is asked again", async () => {
@@ -2057,6 +2107,8 @@ describe("queued messages", () => {
     };
     store.setState({
       ...getState(),
+      hosts: {},
+      localHostId: "queue_host",
       threads: { queue_thread: thread },
       threadSeqs: { ...getState().threadSeqs, queue_thread: 40 },
       queues: {
@@ -3143,7 +3195,11 @@ describe("the send outbox (ADR-093)", () => {
       threads: { [threadId]: threadSummary({ threadId, host: "outbox_host" }) },
       logs: { [threadId]: { ...createThreadLog(), loaded: true } },
       daemonMachineId: null,
+      // An earlier test's computer had another host.
+      hosts: {},
+      localHostId: "outbox_host",
     });
+    fake.client.historiesLost = 0;
     setConnection("online");
   });
 
@@ -3184,6 +3240,111 @@ describe("the send outbox (ADR-093)", () => {
     const id = sends()[0]?.client_message_id;
     expect(id).toBeTruthy();
     expect(pending()[0]).toMatchObject({ id: `item_client_${id}`, sending: false, waiting: false });
+  });
+
+  describe("a computer that went back to a backup (ADR-321)", () => {
+    /** The answer is lost, and the connection comes back with `lost` more histories gone. */
+    const loseAnswer = async (text: string, lost: number) => {
+      fake.request.mockImplementationOnce(async () => {
+        setConnection("offline");
+        throw dropped();
+      });
+      expect(await sendMessage(threadId, text)).toBe("queued");
+      fake.request.mockResolvedValue(accepted);
+      fake.client.historiesLost += lost;
+      setConnection("online");
+      await settle();
+    };
+
+    it("gets no message again whose id it may have lost, until the person asks", async () => {
+      // One lost before the first copy went says nothing of this message.
+      fake.client.historiesLost = 3;
+      await loseAnswer("into the lost history", 1);
+      expect(sends()).toHaveLength(1);
+      expect(pending()).toMatchObject([{ unsent: true, uncertain: true }]);
+
+      retryUnsentMessage(threadId, pending()[0]?.id ?? "");
+      await settle();
+      const [first, second] = sends();
+      expect(sends()).toHaveLength(2);
+      expect(second?.client_message_id).not.toBe(first?.client_message_id);
+    });
+
+    it("gets it again under its id where the history goes on", async () => {
+      fake.client.historiesLost = 3;
+      await loseAnswer("after an ordinary restart", 0);
+      const [first, second] = sends();
+      expect(second?.client_message_id).toBe(first?.client_message_id);
+      expect(pending()).toMatchObject([{ sending: false }]);
+    });
+
+    it("gets none from before the app was opened again either", async () => {
+      setHeldReplyStorageForTests(memoryStorage());
+      fake.request.mockImplementationOnce(async () => {
+        setConnection("offline");
+        throw dropped();
+      });
+      await sendMessage(threadId, "sent by an earlier run");
+      expect(heldReplies()).toEqual([expect.objectContaining({ maybeSent: true })]);
+      resetOutboxForTests();
+      store.setState({
+        ...getState(),
+        logs: { [threadId]: { ...createThreadLog(), loaded: true } },
+      });
+      // The new run's first subscribe went on from the saved cursor, and could not.
+      fake.client.historiesLost = 1;
+      fake.request.mockResolvedValue(accepted);
+      restoreHeldReplies();
+      setConnection("online");
+      await settle();
+      expect(sends()).toHaveLength(1);
+      expect(pending()).toMatchObject([{ unsent: true, uncertain: true }]);
+    });
+
+    it("is asked about right before a copy is written, too", async () => {
+      fake.request.mockImplementationOnce(async () => {
+        throw dropped();
+      });
+      vi.useFakeTimers();
+      expect(await sendMessage(threadId, "waits in the client")).toBe("queued");
+      let mayGo: (() => boolean) | undefined;
+      fake.request.mockImplementationOnce(async (_body: unknown, options?: unknown) => {
+        mayGo = (options as { isForDaemon: () => boolean }).isForDaemon;
+        return new Promise(() => undefined);
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(mayGo?.()).toBe(true);
+      fake.client.historiesLost += 1;
+      expect(mayGo?.()).toBe(false);
+    });
+  });
+
+  it("sends nothing to an older computer at another host, when nothing else tells them apart", async () => {
+    setConnection("offline");
+    await sendMessage(threadId, "for the first host");
+    // It names neither itself nor a journal, and is not the one the thread is on.
+    store.setState({ ...getState(), localHostId: "elsewhere" });
+    fake.request.mockResolvedValue(accepted);
+    setConnection("online");
+    await settle();
+    expect(sends()).toEqual([]);
+    expect(pending()).toMatchObject([{ unsent: true, uncertain: false }]);
+  });
+
+  it("says so when it cannot even be told which replies are kept", async () => {
+    vi.useFakeTimers();
+    setHeldReplyStorageForTests({
+      ...memoryStorage(),
+      get length(): number {
+        throw new Error("the disk is gone");
+      },
+    });
+    restoreHeldReplies();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(lastToast()?.title).toBe("Messages kept on this device can’t be read.");
+    // What is written from now on goes.
+    fake.request.mockResolvedValue(accepted);
+    expect(await sendMessage(threadId, "after the wait")).toBe("sent");
   });
 
   it("knows its own waiting message by its id, never by its words (ADR-325)", async () => {
