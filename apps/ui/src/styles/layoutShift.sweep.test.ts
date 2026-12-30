@@ -79,7 +79,14 @@ const HELD = 'button, [role="tab"], [role="switch"], h1, h2, h3, .q-row, .q-fiel
 
 type Shift = { what: string; from: string; to: string };
 
-/** Notes every layout shift that moved something in `HELD`, from the first paint on. */
+/**
+ * Notes every layout shift that moved something in `HELD`, from the first paint on.
+ *
+ * And every part taken off the screen because something in it began to wait:
+ * React hides what a Suspense boundary holds with `display: none !important`, so
+ * a page already being read would blink. A lazy part belongs in a boundary of its
+ * own, where nothing else goes with it.
+ */
 async function watchShifts(page: Page): Promise<void> {
   await page.addInitScript((held: string) => {
     const shifts: Shift[] = [];
@@ -109,6 +116,21 @@ async function watchShifts(page: Page): Promise<void> {
         }
       }
     }).observe({ type: "layout-shift", buffered: true });
+    new MutationObserver((changes) => {
+      for (const { target } of changes) {
+        // A popup that closes is taken away the same way, and is meant to be.
+        if (!(target instanceof HTMLElement) || target.closest("[popover]")) continue;
+        const { style } = target;
+        if (style.display !== "none" || style.getPropertyPriority("display") !== "important") {
+          continue;
+        }
+        shifts.push({
+          what: `${target.tagName.toLowerCase()}.${target.classList[0] ?? ""} (hidden while something in it loads)`,
+          from: "shown",
+          to: "hidden",
+        });
+      }
+    }).observe(document, { subtree: true, attributes: true, attributeFilter: ["style"] });
   }, HELD);
 }
 
