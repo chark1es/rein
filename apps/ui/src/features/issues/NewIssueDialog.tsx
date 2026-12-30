@@ -60,19 +60,26 @@ export type IssueTarget = {
 const FIELDS = ["title", "body", "labels", "assignees"] as const;
 type Field = (typeof FIELDS)[number];
 
+/** Names one send, so that its answer settles its own mark and no other's. */
+const newMark = () => `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
 /**
  * Files an issue on the tracker. The draft stays when the tracker refuses it,
  * while the dialog is closed and when the page is left, so nothing typed is lost
  * to a mistake (ADR-260). It belongs to one computer, as the projects do.
  *
+ * The draft also remembers where it was to go (`to`, by its name `toName`). Once
+ * that is not here any more, the person says where it goes instead.
+ *
  * An issue that was sent and not answered may be filed. The draft remembers that
- * (`asked`), and says so until it was filed, refused or emptied.
+ * (`asked`, which names the send), and says so until it was filed, refused or emptied.
  */
 export function NewIssueDialog({
   host,
   open,
   onOpenChange,
   targets,
+  settled,
   press,
   recheck,
   onCreated,
@@ -83,6 +90,8 @@ export function NewIssueDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   targets: IssueTarget[];
+  /** All of them are known. Until then one that is missing may only be late. */
+  settled: boolean;
   /** Asked when the issue is sent: what it goes through, or null while it may not be. */
   press: () => IssuePress | null;
   /**
@@ -102,40 +111,55 @@ export function NewIssueDialog({
   const [wasOpen, setWasOpen] = useState(false);
   const place = useMemo(() => ["new-issue", newThreadHost(host ?? ""), "draft"], [host]);
   const draft = useFormDraft(place);
-  const { title = "", body = "", labels = "", assignees = "", asked } = draft.typed;
-  const type = (field: Field, text: string) => {
-    // Kept under no computer it could be offered on another one.
-    if (host === null) return;
-    draft.type({ [field]: text === "" ? undefined : text });
-    const now = draft.read();
-    if (FIELDS.every((each) => now[each] === undefined)) draft.clear();
-  };
+  const { title = "", body = "", labels = "", assignees = "", asked, to, toName } = draft.typed;
   const hold = usePress();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const errorId = useId();
-  const known = targets.find((candidate) => candidate.key === seen?.key);
+  // What was typed goes where it was typed for, whatever is offered by now.
+  const wanted = to ?? seen?.key;
+  const known = targets.find((candidate) => candidate.key === wanted);
   if (open !== wasOpen) {
     setWasOpen(open);
-    if (open) setSeen(known ?? targets[0] ?? null);
+    if (open) setSeen(known ?? (to === undefined ? (targets[0] ?? null) : seen));
   } else if (open && seen === null && targets[0]) {
     setSeen(targets[0]);
   }
   const target = known ?? null;
+  /** The one that is gone, where this visit has seen it. */
+  const gone = target === null && seen?.key === wanted ? seen : null;
+  const changed = wanted !== undefined && target === null;
   // The project files somewhere else now, or was hidden or removed.
-  const instead =
-    seen === null || target
-      ? null
-      : (targets.find(
-          (candidate) =>
-            candidate.kind !== "forge" &&
-            seen.kind !== "forge" &&
-            candidate.projectId === seen.projectId,
-        ) ??
-        targets[0] ??
-        null);
-  const changed = seen !== null && target === null;
+  const instead = !changed
+    ? null
+    : (targets.find(
+        (candidate) =>
+          candidate.kind !== "forge" &&
+          gone !== null &&
+          gone.kind !== "forge" &&
+          candidate.projectId === gone.projectId,
+      ) ??
+      targets[0] ??
+      null);
   const kind = (target ?? seen)?.kind ?? "forge";
+  const hasWords = FIELDS.some((field) => draft.typed[field] !== undefined);
+  const type = (field: Field, text: string) => {
+    // Kept under no computer it could be offered on another one.
+    if (host === null) return;
+    const where = target ?? gone;
+    draft.type({
+      ...(to === undefined && where ? { to: where.key, toName: where.label } : {}),
+      [field]: text === "" ? undefined : text,
+    });
+    const now = draft.read();
+    if (FIELDS.every((each) => now[each] === undefined)) draft.clear();
+  };
+  /** Only the person sends what is typed somewhere else. */
+  const choose = (next: IssueTarget | null) => {
+    setSeen(next);
+    if (next && hasWords) draft.type({ to: next.key, toName: next.label });
+    setError(null);
+  };
   const jiraProject = open && target?.kind === "jira" ? target.projectId : null;
   const [types, setTypes] = useState<{ project: string; list: JiraIssueType[] } | null>(null);
   const [typeId, setTypeId] = useState("");
@@ -179,13 +203,25 @@ export function NewIssueDialog({
       labels: nameList(labels),
       assignees: nameList(assignees),
     };
+    // What this press sends. The dialog can be left and opened again while the
+    // mapping is read, and what is typed there since is not sent.
+    let sent = draft.read();
     let isSent = false;
+    const mark = newMark();
+    let earlier: string | undefined;
     /** The draft goes on its way; the answer may never come, also when the app is closed. */
     const sending = () => {
       isSent = true;
-      draft.type({ asked: "1" });
+      const now = draft.read();
+      if (FIELDS.every((field) => now[field] === undefined)) return;
+      earlier = now.asked;
+      draft.type({ asked: mark });
       formDrafts.flush();
-      return draft.read();
+      if (now === sent) sent = draft.read();
+    };
+    /** Takes this send's mark away, and leaves that of a later one. */
+    const settle = (next?: string) => {
+      if (draft.read().asked === mark) draft.type({ asked: next });
     };
     try {
       if (!(await recheck(target, go))) {
@@ -196,7 +232,7 @@ export function NewIssueDialog({
       // daemon compares it once more as it files, where it can (ADR-324).
       const compares = go.expects && target.capabilities.expected_destination === true;
       let row: IssueRow;
-      const sent = sending();
+      sending();
       if (target.kind === "forge") {
         const created = await go.issues.createForgeIssue(target.accountId, target.repo, issue);
         row = forgeIssueRow(target.accountId, created.summary);
@@ -227,7 +263,7 @@ export function NewIssueDialog({
       }
       // Typed on another visit meanwhile, it is another issue's.
       draft.clear(sent);
-      if (draft.read().asked !== undefined) draft.type({ asked: undefined });
+      settle();
       onOpenChange(false);
       onCreated(row, target.capabilities);
     } catch (cause) {
@@ -241,7 +277,8 @@ export function NewIssueDialog({
         onUnconfirmed();
         return;
       }
-      if (isSent) draft.type({ asked: undefined });
+      // An earlier send that nobody answered is as unknown as before.
+      settle(earlier);
       // Refused for its destination: say where it goes now. Nothing is sent again.
       const moved =
         target.kind !== "forge" &&
@@ -268,10 +305,7 @@ export function NewIssueDialog({
               value={target?.key ?? ""}
               placeholder={t("create.target")}
               options={targets.map((option) => ({ value: option.key, label: option.label }))}
-              onChange={(key) => {
-                setSeen(targets.find((option) => option.key === key) ?? null);
-                setError(null);
-              }}
+              onChange={(key) => choose(targets.find((option) => option.key === key) ?? null)}
               disabled={busy}
             />
           ) : null}
@@ -337,18 +371,15 @@ export function NewIssueDialog({
               onChange={(event) => type("assignees", event.target.value)}
             />
           </label>
-          {changed ? (
+          {changed && gone === null && !settled ? (
+            <p className="m-0 text-xs text-fg-3" role="status">
+              {t("create.checking")}
+            </p>
+          ) : changed ? (
             <p className="m-0 text-xs text-danger" role="alert">
-              {t("create.targetChanged")}{" "}
+              {gone ? t("create.targetChanged") : t("create.away", { target: toName ?? "" })}{" "}
               {instead ? (
-                <button
-                  type="button"
-                  className="q-link"
-                  onClick={() => {
-                    setSeen(instead);
-                    setError(null);
-                  }}
-                >
+                <button type="button" className="q-link" onClick={() => choose(instead)}>
                   {t("create.useTarget", { target: instead.label })}
                 </button>
               ) : null}

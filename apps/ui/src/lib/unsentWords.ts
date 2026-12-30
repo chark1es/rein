@@ -21,8 +21,8 @@ const SIDE_FORMS = new Set(["side-question", "side-reply"]);
 const joined = (texts: readonly string[]): string =>
   texts.filter((text) => text.trim() !== "").join("\n\n");
 
-/** A branch to merge into is picked, not written, and an issue that was sent only marked. */
-const NOT_WORDS = new Set(["base", "asked"]);
+/** A branch to merge into and where an issue goes are picked, not written; a sent issue is only marked. */
+const NOT_WORDS = new Set(["base", "asked", "to", "toName"]);
 const wordsIn = (form: FormDraft): string =>
   joined(Object.entries(form).flatMap(([field, text]) => (NOT_WORDS.has(field) ? [] : [text])));
 

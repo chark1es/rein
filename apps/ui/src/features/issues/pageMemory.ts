@@ -1,4 +1,4 @@
-import { type Owner, sameOwner } from "@/features/forge/pageMemory";
+import { mayNotRead, noteOwner, type Owner, sameOwner } from "@/features/forge/pageMemory";
 import { Recent } from "@/features/forge/recent";
 import { sameRepo } from "@/features/git-actions/logic";
 import type {
@@ -155,8 +155,30 @@ export class IssuesMemory {
     }));
   }
 
-  /** The tracker refused `source`: the issues read there go, as its rows do. */
+  /**
+   * One read of the issue kept under `key`. Refused, the issue goes as the answer
+   * comes: also when it was left by then, since another visit would start with it.
+   */
+  async reading<T>(
+    key: string,
+    read: Promise<T>,
+    isRefused: (cause: unknown) => boolean = mayNotRead,
+  ): Promise<T> {
+    try {
+      return await read;
+    } catch (cause) {
+      if (isRefused(cause)) this.details.delete(key);
+      throw cause;
+    }
+  }
+
+  /** The tracker refused `source`: its rows and the issues read there go, whoever still waits. */
   forgetSource(source: Source): void {
+    this.groups = this.groups.map((group) =>
+      group.accountId === source.accountId
+        ? { ...group, rows: group.rows.filter((row) => !isFrom(source, row.scope)) }
+        : group,
+    );
     for (const [key, kept] of this.details.newest()) {
       const scope = scopeOf(kept);
       if (key.endsWith(`:${source.accountId}`) && scope && isFrom(source, scope)) {
@@ -178,7 +200,7 @@ let memories = new WeakMap<ReinClient, IssuesMemory>();
 export function issuesMemory(client: ReinClient, owner: Owner): IssuesMemory {
   const known = memories.get(client);
   if (known && sameOwner(known.owner, owner)) {
-    if (owner.host !== null) known.owner = owner;
+    known.owner = noteOwner(known.owner, owner);
     return known;
   }
   const memory = new IssuesMemory(owner);

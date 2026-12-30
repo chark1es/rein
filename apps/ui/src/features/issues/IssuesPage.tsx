@@ -41,6 +41,7 @@ import { eachLimited, REMOTE_READS } from "@/features/forge/eachLimited";
 import { mayNotRead } from "@/features/forge/pageMemory";
 import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import { accountsForRepo, forgeLabel } from "@/features/forge/store";
+import { useVisit } from "@/features/forge/visit";
 import { wasRefused } from "@/features/forge/writeOnce";
 import { useProjects } from "@/features/projects/store";
 import type {
@@ -134,7 +135,12 @@ const readProjectAccounts = () =>
  * project was mapped anew, on another device. Rows under the old account's name
  * would open its own issue of the same number.
  */
-class MovedListing extends Error {}
+class MovedListing extends Error {
+  /** The computer refused to go on from the page before: only a new first page can. */
+  constructor(readonly isStale = false) {
+    super();
+  }
+}
 
 /** One page of a tracker that belongs to a project's own choice, not its remote. */
 async function readChosen(
@@ -147,15 +153,25 @@ async function readChosen(
   const check = (from: { account: string; at: string } | null, at: string) => {
     if (from && (from.account !== source.accountId || from.at !== at)) throw new MovedListing();
   };
+  // A place in a list is refused in any other list: that of another account or
+  // project, and that of an older daemon.
+  const refused = (cause: unknown): never => {
+    const isStale = source.cursor !== null && toProtoError(cause).code === "conflict";
+    throw isStale ? new MovedListing(true) : cause;
+  };
   if (source.kind === "jira") {
-    const page = await apis.jira.list(source.projectId, filter, source.cursor, query);
+    const page = await apis.jira
+      .list(source.projectId, filter, source.cursor, query)
+      .catch(refused);
     check(
       page.from && { account: page.from.account_id, at: page.from.jira_project_id },
       source.jiraProjectId,
     );
     return { ...page, rows: page.issues.map((issue) => jiraIssueRow(source.accountId, issue)) };
   }
-  const page = await apis.issues.listLinearIssues(source.projectId, filter, source.cursor, query);
+  const page = await apis.issues
+    .listLinearIssues(source.projectId, filter, source.cursor, query)
+    .catch(refused);
   check(page.from && { account: page.from.account_id, at: page.from.team_id }, source.teamId);
   return { ...page, rows: page.issues.map((issue) => linearIssueRow(source.accountId, issue)) };
 }
@@ -291,26 +307,12 @@ function filterSupported(groups: Group[], filter: ForgeIssueFilter): boolean {
  * what replaces them has arrived.
  */
 export function IssuesPage() {
-  // Accounts, projects and issues are one computer's: another in front starts
-  // afresh. So does a new client (a sign-in or a pairing may reach another
-  // daemon under the same name), and another daemon answering at the same
-  // address, which has its own host id.
-  const machine = useApp((state) => state.focus);
+  // Accounts, projects and issues are one computer's: another one starts afresh.
+  // So does a new client: a sign-in or a pairing may reach another daemon under
+  // the same name.
   const client = useSyncExternalStore(onClientChange, getClient, getClient);
-  const host = useApp((state) => state.localHostId) ?? null;
-  const [place, setPlace] = useState({ client, host, visit: 0 });
-  const replaced =
-    place.client !== client || (place.host !== null && host !== null && place.host !== host);
-  if (replaced || (host !== null && place.host !== host)) {
-    setPlace({ client, host, visit: replaced ? place.visit + 1 : place.visit });
-  }
-  return (
-    <ComputerIssues
-      key={`${machine ?? ""}:${place.visit}`}
-      client={client}
-      memory={issuesMemory(client, { machine, host })}
-    />
-  );
+  const { owner, key } = useVisit(client, true);
+  return <ComputerIssues key={key} client={client} memory={issuesMemory(client, owner)} />;
 }
 
 /** Whether the page is still where the app is: only its layout goes away, not the visit. */
@@ -476,6 +478,8 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
       apis.issues.projectTeams(),
       apis.jira.overview(),
     ]).then(([forge, linear, teams, jiraRead]) => {
+      // This device may not read the accounts any more, so neither what they read.
+      if (forge.status === "rejected" && mayNotRead(forge.reason)) memory.forgetRead();
       if (cancelled) return;
       const failed = [forge, linear, teams, jiraRead].some((read) => read.status === "rejected");
       if (failed && interrupted()) return;
@@ -625,16 +629,25 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
     [memory],
   );
   /**
-   * What follows from pages that failed: the issues of a refused source are
-   * forgotten, and a listing that moved has its mapping read again. True when the
-   * list is read again for that, so these pages are of no use.
+   * What was remembered of a refused source goes, also when nobody waits for these
+   * pages any more: another visit would start with it.
+   */
+  const forgetRefused = useCallback(
+    (pages: readonly { source: Source; cause?: unknown }[]) => {
+      for (const { source, cause } of pages) {
+        if (cause !== undefined && mayNotRead(cause)) memory.forgetSource(source);
+      }
+    },
+    [memory],
+  );
+  /**
+   * A listing that moved has its mapping read again. True when the list is read
+   * again for that, so these pages are of no use.
    */
   const settleFailed = useCallback(
     async (pages: readonly { source: Source; cause?: unknown }[]): Promise<boolean> => {
       const moved = new Set<"linear" | "jira">();
       for (const { source, cause } of pages) {
-        if (cause === undefined) continue;
-        if (mayNotRead(cause)) memory.forgetSource(source);
         if (cause instanceof MovedListing && source.kind !== "forge") moved.add(source.kind);
       }
       const news = await Promise.all(
@@ -642,7 +655,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
       );
       return news.includes(true);
     },
-    [memory, readMapping, apis],
+    [readMapping, apis],
   );
 
   // Build the account groups from visible projects, then read page one.
@@ -809,6 +822,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
       return results;
     };
     void readAll().then(async (results) => {
+      forgetRefused(results);
       if (superseded()) return;
       if (results.some((result) => result.error !== null) && interrupted()) return;
       if ((await settleFailed(results)) || superseded()) return;
@@ -887,6 +901,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
     search,
     refresh,
     apis,
+    forgetRefused,
     settleFailed,
   ]);
 
@@ -965,8 +980,15 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
           }
         }),
       );
+      forgetRefused(additions);
       if (token !== queryToken.current) return;
       if ((await settleFailed(additions)) || token !== queryToken.current) return;
+      if (additions.some(({ cause }) => cause instanceof MovedListing && cause.isStale)) {
+        // The same mapping, and still no way on from here: the list starts again at
+        // its first page, and reads as many as there were with the one asked for.
+        setRefresh((value) => value + 1);
+        return;
+      }
       // A page the connection cut off is no answer from the tracker: the rows
       // are read again once it is back.
       const cut = additions.some((addition) => addition.error !== null) && interrupted();
@@ -1008,7 +1030,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
         }),
       );
     },
-    [filter, search, interrupted, apis, settleFailed],
+    [filter, search, interrupted, apis, forgetRefused, settleFailed],
   );
 
   const toggleProject = (projectId: string) => {
@@ -1326,6 +1348,7 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
         open={creating}
         onOpenChange={setCreating}
         targets={issueTargets}
+        settled={accountsReady && reposReady}
         press={pressNew}
         recheck={recheckTarget}
         onCreated={(row, capabilities) => {
@@ -1749,15 +1772,19 @@ function IssueDetail({
   const edits = useIssueEdits({ host, row, tracker: saved, editable });
   const { savedElsewhere } = edits;
 
-  /** Not to be read any more, so neither from an earlier visit. */
+  /** Every read of it goes through here, so that a refused one is remembered nowhere. */
+  const reading = useCallback(
+    <T,>(read: Promise<T>) => memory.reading(detailKey, read),
+    [memory, detailKey],
+  );
+  /** Not to be read any more. */
   const forgetIssue = useCallback(() => {
-    memory.details.delete(detailKey);
     setForge(null);
     setLinear(null);
     setComments([]);
     setCommentsCursor(null);
     setLinearCommentsCursor(null);
-  }, [memory, detailKey]);
+  }, []);
   useEffect(() => {
     void again;
     void savedElsewhere;
@@ -1782,11 +1809,11 @@ function IssueDetail({
     };
     if (row.scope.tracker === "forge" && repo) {
       const commentPage = async (cursor: string | null) => {
-        const page = await reader.forgeIssueComments(row.accountId, repo, number, cursor);
+        const page = await reading(reader.forgeIssueComments(row.accountId, repo, number, cursor));
         return { comments: page.comments, next: page.next_cursor };
       };
       Promise.all([
-        reader.getForgeIssue(row.accountId, repo, number),
+        reading(reader.getForgeIssue(row.accountId, repo, number)),
         pages.reread(commentPage(null), commentPage),
       ])
         .then(([detail, page]) => {
@@ -1799,7 +1826,8 @@ function IssueDetail({
         })
         .catch(failed);
     } else {
-      const read = (cursor: string | null) => reader.getLinearIssue(row.accountId, row.id, cursor);
+      const read = (cursor: string | null) =>
+        reading(reader.getLinearIssue(row.accountId, row.id, cursor));
       const commentPage = async (from: ReturnType<typeof read>) => {
         const { issue } = await from;
         return { comments: issue.comments, next: issue.comments_next_cursor };
@@ -1832,6 +1860,7 @@ function IssueDetail({
     savedElsewhere,
     retries,
     interrupted,
+    reading,
     forgetIssue,
     pages,
     reader,
@@ -1968,7 +1997,7 @@ function IssueDetail({
     readMoreComments(async () => {
       if (!repo || !commentsCursor) return;
       await pages.more(
-        () => reader.forgeIssueComments(row.accountId, repo, number, commentsCursor),
+        () => reading(reader.forgeIssueComments(row.accountId, repo, number, commentsCursor)),
         (page) => {
           setComments((current) => joined(current, page.comments));
           setCommentsCursor(page.next_cursor);
@@ -1980,7 +2009,7 @@ function IssueDetail({
     readMoreComments(async () => {
       if (!linearCommentsCursor) return;
       await pages.more(
-        () => reader.getLinearIssue(row.accountId, row.id, linearCommentsCursor),
+        () => reading(reader.getLinearIssue(row.accountId, row.id, linearCommentsCursor)),
         ({ issue }) => {
           setLinear((current) =>
             current ? { ...current, comments: joined(current.comments, issue.comments) } : issue,

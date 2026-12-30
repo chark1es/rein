@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ForgeIssue, ForgeRepoRef, JiraIssue } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
+import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { type IssueMemory, issuesMemory } from "./pageMemory";
 
 const repo = (name: string): ForgeRepoRef => ({
@@ -48,5 +49,26 @@ describe("what the Issues page remembers", () => {
       hasMore: false,
     });
     expect(all.details.get("jira#1:acct_1")).toBeUndefined();
+  });
+
+  it("forgets an issue whose read is refused, whoever still waits for it", async () => {
+    const all = issuesMemory({} as ReinClient, { machine: null, host: null });
+    all.details.set("widget#1:acct_1", forge("widget"));
+    const failing = (cause: unknown) =>
+      all.reading("widget#1:acct_1", Promise.reject(cause)).catch(() => undefined);
+    await failing(new Error("the tracker did not answer"));
+    expect(all.details.get("widget#1:acct_1")).toBeDefined();
+    await failing(new ReinRequestError(protoError("not_found", "gone")));
+    expect(all.details.get("widget#1:acct_1")).toBeUndefined();
+  });
+
+  it("is one computer's, though another one has the same host name", () => {
+    const client = {} as ReinClient;
+    const here = { machine: null, host: "studio", computer: "journal:a" };
+    const all = issuesMemory(client, { machine: null, host: "studio", computer: null });
+    expect(issuesMemory(client, here)).toBe(all);
+    // While nothing says which one it is, it stays the one it was.
+    expect(issuesMemory(client, { machine: null, host: "studio", computer: null })).toBe(all);
+    expect(issuesMemory(client, { ...here, computer: "journal:b" })).not.toBe(all);
   });
 });

@@ -165,12 +165,14 @@ export function JiraIssueDetail({
    * its own issue for: when the project was mapped to another site meanwhile, this
    * account has another issue under it.
    */
-  const read = async (cursor: string | null) => {
+  const readHere = async (cursor: string | null) => {
     const result = await reader.read(row.accountId, row.id, cursor);
     const isHere = row.scope.tracker !== "jira" || result.issue.summary.site === row.scope.site;
     if (!isHere) throw new OtherSiteError(t("jira.otherSite"));
     return result;
   };
+  const read = (cursor: string | null) =>
+    memory ? memory.reading(detailKey, readHere(cursor), isNotOurs) : readHere(cursor);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the issue is read again when it is another one, or when another pane saved it
   useEffect(() => {
     let cancelled = false;
@@ -194,10 +196,7 @@ export function JiraIssueDetail({
       .catch((cause: unknown) => {
         if (cancelled) return;
         interrupted?.();
-        if (isNotOurs(cause)) {
-          memory?.details.delete(detailKey);
-          setIssue(null);
-        }
+        if (isNotOurs(cause)) setIssue(null);
         setError(issueError(cause));
         setLoading(false);
       });
@@ -324,7 +323,6 @@ export function JiraIssueDetail({
     } catch (cause) {
       if (isNotOurs(cause)) {
         // As when the issue itself is refused: nothing read before stays.
-        memory?.details.delete(detailKey);
         setIssue(null);
         setAnswers(false);
         setError(issueError(cause));
