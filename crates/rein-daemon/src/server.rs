@@ -8484,6 +8484,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_recorded_start_survives_engine_replacement_but_not_grant_removal() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let body: ClientRequest = serde_json::from_value(json!({
+            "type":"create_thread","host":"host_replay_test","harness":"codex",
+            "workspace_path":"/work","prompt":"start","model":"model","attachments":[],
+            "start_id":"recorded"
+        }))
+        .unwrap();
+        let key = [61; 32];
+        state
+            .devices
+            .insert_scoped("recorded", key, vec![body.required_scope()])
+            .unwrap();
+        conn.origin = SessionOrigin::secure(key);
+        let gate = reads::Gate::new(&conn, &body).unwrap();
+        let work = gate.work_permission(&body).unwrap();
+        conn.reads.cancel();
+        assert!(gate.check().is_err());
+        assert!(gate.permission().unwrap().check().is_err());
+        work.check().unwrap();
+        state.devices.remove_key(&key).1.unwrap();
+        assert!(work.check().is_err());
+    }
+
+    #[tokio::test]
     async fn old_thread_starts_also_wait_for_accepted_saves() {
         let (_data, state, _) = replay_fixture().await;
         let (mut conn, _rx) = replay_connection(&state, 4);

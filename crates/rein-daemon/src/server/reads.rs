@@ -424,6 +424,26 @@ impl Gate {
 
     // Local requests without an account have no revocable credentials.
     pub(super) fn permission(&self) -> Option<Permission> {
+        self.permission_for(false)
+    }
+
+    // An idempotent start runs once for all its callers (ADR-062). A new
+    // engine can join the start, but cannot receive the old engine's reply.
+    pub(super) fn work_permission(&self, body: &ClientRequest) -> Option<Permission> {
+        let create = match body {
+            ClientRequest::StartOnPullRequest { thread, .. } => thread.as_ref(),
+            other => other,
+        };
+        self.permission_for(matches!(
+            create,
+            ClientRequest::CreateThread {
+                start_id: Some(_),
+                ..
+            }
+        ))
+    }
+
+    fn permission_for(&self, durable_start: bool) -> Option<Permission> {
         if !self.origin.is_remote()
             && self.tx.paired.is_none()
             && matches!(self.account, handlers::forge::Account::None)
@@ -438,8 +458,9 @@ impl Gate {
         let account = self.account.clone();
         let paired = self.tx.paired.clone();
         Some(Permission::new(move || {
-            if !matches!(generation.has_changed(), Ok(false))
-                || paired.as_ref().is_some_and(|s| s.check_engine().is_err())
+            if !durable_start
+                && (!matches!(generation.has_changed(), Ok(false))
+                    || paired.as_ref().is_some_and(|s| s.check_engine().is_err()))
             {
                 return Err(ProtoError::plain(
                     ProtoErrorCode::Forbidden,
@@ -617,6 +638,7 @@ impl Connection {
         let viewer = self.viewer_id;
         let view = self.git_view.clone();
         let limit = self.frame_limit();
+        let permission = gate.work_permission(&body);
         // Reserve a settings ticket at admission, before any asynchronous work.
         enum Task {
             Worktree(handlers::worktrees::Deferred),
@@ -634,7 +656,7 @@ impl Connection {
                 _ = cancel.changed() => return,
                 permits = saved => permits,
             };
-            let result = checked_task(gate.permission(), async {
+            let result = checked_task(permission, async {
                 let workspace = gate.ready_workspace().await?;
                 match task {
                     Task::Worktree(deferred) => {
