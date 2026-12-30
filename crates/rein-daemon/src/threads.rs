@@ -2206,6 +2206,8 @@ struct ThreadRecord {
     /// (ADR-228). A usage limit reported now is about the work they stopped,
     /// so it never arms an automatic resume.
     stopped_since_turn: bool,
+    /// One background writer is retrying the person's Stop hold.
+    retrying_stop: bool,
     /// Approvals and questions whose session left the slot or whose turn
     /// settled (ADR-196): nothing can answer them any more. Each is resolved
     /// on every client by the record's next append, and stays here until an
@@ -2776,6 +2778,15 @@ impl SessionSlot {
     }
 }
 
+/// Journal work still owed after the harness has taken the prompt.
+/// A boundary retry must never put the user item back in the pending set.
+struct AcceptedWrite {
+    generation: u64,
+    attempt: u64,
+    rewind: Option<u64>,
+    boundary: Option<crate::journal::ProviderTurnRecord>,
+}
+
 /// What a delivery claim decided.
 enum DeliveryClaim {
     /// The prompt is this caller's to write on this generation, with
@@ -3059,12 +3070,11 @@ struct TurnDispatch {
     /// attempt starts or the turn ends without accepting them.
     write_attempt: AtomicU64,
     accepted_attempt: AtomicU64,
-    /// The attempt whose acceptance the journal has recorded.
-    ///
-    /// The harness accepting a prompt and the journal recording that are two
-    /// facts. Held output is released on the second: a completion is what lets a
-    /// switch hand the conversation over, and it must not be published before
-    /// the request it answers is durably the person's.
+    /// The journal knows the prompt reached the provider. Stop may
+    /// release its completion even if the boundary still needs a retry.
+    recorded_attempt: AtomicU64,
+    /// The attempt whose acceptance, handoff and boundary are all
+    /// recorded. This releases the held output in ordinary delivery.
     durable_attempt: AtomicU64,
     /// Wakes the pump when a write attempt settles: accepted, or failed.
     write_settled: tokio::sync::Notify,
@@ -3665,6 +3675,7 @@ impl TurnDispatch {
             on_the_wire: AtomicBool::new(false),
             write_attempt: AtomicU64::new(0),
             accepted_attempt: AtomicU64::new(0),
+            recorded_attempt: AtomicU64::new(0),
             durable_attempt: AtomicU64::new(0),
             write_settled: tokio::sync::Notify::new(),
             handoff_applied: AtomicBool::new(false),
@@ -5139,7 +5150,6 @@ impl ThreadRecord {
         now: DateTime<Utc>,
         previous: Option<&ThreadSummary>,
     ) -> Option<ThreadSummary> {
-        let tab = tab_for(&self.state, now, settings);
         let state = &self.state;
         let working = rein_core::working_with_grace(state, now, settings);
         let snoozed = is_snoozed(state, now);
@@ -5214,7 +5224,7 @@ impl ThreadRecord {
                     || self.default_levels_unknown(),
                 fast: self.meta.fast,
                 fast_available: self.meta.fast_available(),
-                tab: tab,
+                tab: tab_for(state, now, settings),
                 // True while the person's own placement is the newest thing that
                 // happened to the thread: a turn that starts or ends after it
                 // reports false, so notifiers can tell a move from a finish.
@@ -10720,6 +10730,7 @@ impl ThreadManager {
             native_orphans: Vec::new(),
             ended_crons: None,
             stopped_since_turn: false,
+            retrying_stop: false,
             dropped_approvals: Vec::new(),
             withdrawn_answers: VecDeque::new(),
             closed_tools: HashSet::new(),
@@ -11122,6 +11133,7 @@ impl ThreadManager {
             native_orphans: Vec::new(),
             ended_crons: None,
             stopped_since_turn: false,
+            retrying_stop: false,
             dropped_approvals: Vec::new(),
             withdrawn_answers: VecDeque::new(),
             closed_tools: HashSet::new(),
@@ -11799,6 +11811,7 @@ impl ThreadManager {
             native_orphans: Vec::new(),
             ended_crons: None,
             stopped_since_turn: false,
+            retrying_stop: false,
             dropped_approvals: Vec::new(),
             withdrawn_answers: VecDeque::new(),
             closed_tools: HashSet::new(),
@@ -12358,6 +12371,13 @@ impl ThreadManager {
             record.meta.resume_id = None;
             record.meta.agent_fingerprint = None;
         }
+        // Continue (including the automatic one on restart) must
+        // lose its target in the same transaction as the prompt.
+        let old_interrupted = record
+            .meta
+            .restart
+            .interrupted
+            .take_if(|mark| removed.contains(&mark.turn_id));
         record.meta.pending_rewind = Some(pending);
         // A suggestion predicted from the turns being cut is about a
         // conversation that no longer ends there (ADR-143).
@@ -12386,6 +12406,9 @@ impl ThreadManager {
             })
             .await
         {
+            if old_interrupted.is_some() {
+                record.meta.restart.interrupted = old_interrupted;
+            }
             record.meta.pending_rewind = old_pending;
             record.meta.resume_id = old_resume;
             record.meta.agent_fingerprint = old_fingerprint;
@@ -15875,41 +15898,71 @@ impl ThreadManager {
         observed: Option<&TurnId>,
     ) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        // The person's Stop: nothing rein would start on its own (a
-        // subagent's wake) starts here until they write again (ADR-225).
-        // Marked before the stop, so a wake that comes due while it lands
-        // is held back too, and taken back if the Stop is refused.
-        let previous = {
-            let mut record = handle.lock().await;
-            if stale_stop(&record, observed) {
-                return Ok(());
-            }
-            record.meta.restart.stopped_at.replace(self.now())
-        };
-        match self.request_stop(handle.clone(), None, observed).await {
-            Ok(true) => {}
-            // Another turn started between the two locks: leave it alone.
-            Ok(false) => {
-                handle.lock().await.meta.restart.stopped_at = previous;
-                return Ok(());
-            }
+        let mut record = handle.lock().await;
+        if stale_stop(&record, observed) {
+            return Ok(());
+        }
+        // Mark and target the turn under the same lock. A wake cannot
+        // slip in, and a stale Stop never marks the following turn.
+        let now = self.now();
+        let previous = record.meta.restart.stopped_at.replace(now);
+        match self.request_stop_locked(handle.clone(), record, None).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
             Err(error) => {
-                handle.lock().await.meta.restart.stopped_at = previous;
+                // A refused wait release. A new send or Stop may already
+                // have replaced this mark while we were away.
+                let mut record = handle.lock().await;
+                if record.meta.restart.stopped_at == Some(now) {
+                    record.meta.restart.stopped_at = previous;
+                }
                 return Err(error);
             }
         }
-        if previous.is_none() {
-            // Not every Stop writes the thread (one that lands while the
-            // turn is already stopping, say), and a restart must keep the
-            // mark.
-            let mut record = handle.lock().await;
-            if record.meta.restart.stopped_at.is_some()
-                && let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await
-            {
-                tracing::warn!(%thread_id, %error, "a Stop's mark was not saved");
+        // The cancel has already been requested. Keep the hold in force
+        // even if both the request's append and this save fail.
+        let mut record = handle.lock().await;
+        if record.meta.restart.stopped_at.is_some()
+            && let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await
+        {
+            if !record.retrying_stop {
+                record.retrying_stop = true;
+                self.retry_stop_hold(&handle);
             }
+            return Err(ManagerError::Internal(format!(
+                "Stop was requested, but the hold on automatic work could not be saved. The daemon will retry. Automatic work may resume after a restart. {error}"
+            )));
         }
         Ok(())
+    }
+
+    /// Only save the current row. A message that lifted the hold while
+    /// storage was unavailable must never have it put back by a retry.
+    fn retry_stop_hold(&self, handle: &ThreadHandle) {
+        let inner = Arc::downgrade(&self.inner);
+        let handle = Arc::downgrade(handle);
+        tokio::spawn(async move {
+            let mut delay = Duration::from_millis(50);
+            loop {
+                tokio::time::sleep(delay).await;
+                let (Some(inner), Some(handle)) = (inner.upgrade(), handle.upgrade()) else {
+                    return;
+                };
+                let mut record = handle.lock().await;
+                if inner.closed.load(Ordering::Relaxed)
+                    || record.closed
+                    || record.meta.restart.stopped_at.is_none()
+                    || inner
+                        .emit(&mut record, Vec::new(), Vec::new())
+                        .await
+                        .is_ok()
+                {
+                    record.retrying_stop = false;
+                    return;
+                }
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
+        });
     }
 
     /// Stops the running turn for rein itself (a parent agent cancelling its
@@ -15943,22 +15996,35 @@ impl ThreadManager {
         restart: Option<&TurnId>,
         observed: Option<&TurnId>,
     ) -> Result<bool, ManagerError> {
-        let mut record = handle.lock().await;
+        let record = handle.lock().await;
         if stale_stop(&record, observed) {
             return Ok(false);
         }
+        self.request_stop_locked(handle.clone(), record, restart)
+            .await?;
+        Ok(true)
+    }
+
+    /// Returns true when the Stop request itself saved the thread row.
+    /// A cancellation is still sent even when that append is refused.
+    async fn request_stop_locked(
+        &self,
+        handle: ThreadHandle,
+        mut record: record_lock::RecordGuard<'_>,
+        restart: Option<&TurnId>,
+    ) -> Result<bool, ManagerError> {
         if let Some(expected) = restart
             && record
                 .active
                 .as_ref()
                 .is_none_or(|active| &active.turn_id != expected)
         {
-            return Ok(true);
+            return Ok(false);
         }
         let Some(active) = record.active.as_ref() else {
             let thread_id = record.meta.thread_id.clone();
             drop(record);
-            return self.stop_waiting(&handle, &thread_id).await.map(|()| true);
+            return self.stop_waiting(&handle, &thread_id).await.map(|()| false);
         };
         let dispatch = active.dispatch.clone();
         if dispatch.stopping.swap(true, Ordering::SeqCst) {
@@ -15967,9 +16033,13 @@ impl ThreadManager {
             }
             if restart.is_none() && !record.meta.restart.queue_held {
                 record.meta.restart.queue_held = true;
-                self.inner.emit(&mut record, vec![], vec![]).await?;
+                if let Err(error) = self.inner.emit(&mut record, vec![], vec![]).await {
+                    tracing::warn!(%error, "could not publish the stopped queue");
+                    return Ok(false);
+                }
+                return Ok(true);
             }
-            return Ok(true);
+            return Ok(false);
         }
         let turn_id = active.turn_id.clone();
         let outcome = dispatch.stop();
@@ -15983,7 +16053,7 @@ impl ThreadManager {
         if outcome == StopOutcome::StoppedBeforeSend || !live {
             drop(record);
             self.finish_stopped_turn(handle, turn_id).await;
-            return Ok(true);
+            return Ok(false);
         }
         let manager = self.clone();
         let target = handle.clone();
@@ -16017,6 +16087,7 @@ impl ThreadManager {
         });
         if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
             tracing::warn!(%error, "could not publish Stop request");
+            return Ok(false);
         }
         Ok(true)
     }
@@ -21760,14 +21831,19 @@ impl Inner {
         }
         let mut words = Vec::new();
         let mut files = Vec::new();
-        for wire in self
+        // An older daemon could leave both the restart mark and
+        // pending item behind after a rewind. The outline folds cuts and
+        // late events before handing back any prompts, including steers.
+        let turn = self
             .journal
-            .read_wire_since(thread_id, 0)
+            .read_turns_for(thread_id, crate::journal::TurnRead::Outline)
             .await
             .map_err(unread)?
-        {
-            if let Event::ItemCompleted {
-                turn_id: of,
+            .into_iter()
+            .find(|turn| &turn.turn_id == turn_id)
+            .ok_or_else(|| ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()))?;
+        for item in turn.items {
+            if let crate::journal::JournaledItem::Item {
                 item:
                     Item::Message {
                         item_id,
@@ -21776,8 +21852,7 @@ impl Inner {
                         attachments,
                     },
                 ..
-            } = wire.event
-                && &of == turn_id
+            } = item
                 && pending.contains(&item_id)
             {
                 words.push(text);
@@ -22258,6 +22333,7 @@ impl Inner {
                 native_orphans: Vec::new(),
                 ended_crons: None,
                 stopped_since_turn: false,
+                retrying_stop: false,
                 dropped_approvals: Vec::new(),
                 withdrawn_answers: VecDeque::new(),
                 closed_tools: HashSet::new(),
@@ -25989,7 +26065,7 @@ impl Inner {
         drop(write_ticket);
         // Take the adapter's answer before another delivery can acquire
         // this session and replace the boundary it reports.
-        let mut boundary = sent
+        let boundary = sent
             .is_ok()
             .then(|| {
                 let provider = guard.provider_turn();
@@ -26013,6 +26089,11 @@ impl Inner {
                 {
                     source.delivered(prepared, Some(turn_id.clone()));
                 }
+                // Record the prompt first. A failure saving any other
+                // metadata (especially its native rewind boundary) must
+                // never leave a restart thinking it should send this again.
+                dispatch.accept_write(attempt);
+                self.mark_item_accepted(&handle, &dispatch, attempt).await;
                 // Remembered as the person wrote it: the memory block and a
                 // handoff are rein's, never part of what a suggestion repeats.
                 handle.lock().await.attachment_prompt =
@@ -26044,26 +26125,8 @@ impl Inner {
                     )
                     .await;
                 }
-                // Give the boundary its own write before acceptance. On
-                // failure, keep only this attempt's ids for the durability
-                // retry, never a stale copy of the whole thread row.
-                if let Some(provider) = &boundary
-                    && self
-                        .save_provider_boundary(&handle, &dispatch, generation, attempt, provider)
-                        .await
-                {
-                    boundary = None;
-                }
-                // The harness took the prompt: everything it reported during the
-                // write belongs to this turn. Its acceptance is recorded here,
-                // and its *durability* below, before any of it is published: a
-                // completion exposed before the acceptance is durable can be
-                // settled, switched and handed over while the journal still
-                // calls the person's prompt undelivered. The handoff would then
-                // contain the reply without the request that produced it.
                 {
                     let mut record = handle.lock().await;
-                    dispatch.accept_write(attempt);
                     if record.dispatch_for(&turn_id).is_some() && record.steer_ready() {
                         if let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await {
                             tracing::warn!(%error, "could not publish steer readiness");
@@ -26073,7 +26136,14 @@ impl Inner {
                 // It also ends a promoted claim, before the turn's held
                 // completion is released.
                 self.record_accepted_write(
-                    &handle, &dispatch, generation, attempt, rewind, boundary,
+                    &handle,
+                    &dispatch,
+                    AcceptedWrite {
+                        generation,
+                        attempt,
+                        rewind,
+                        boundary,
+                    },
                 )
                 .await;
                 #[cfg(test)]
@@ -26406,12 +26476,14 @@ impl Inner {
         &self,
         handle: &ThreadHandle,
         dispatch: &Arc<TurnDispatch>,
-        generation: u64,
-        attempt: u64,
-        rewind: Option<u64>,
-        mut boundary: Option<crate::journal::ProviderTurnRecord>,
+        write: AcceptedWrite,
     ) {
-        let prompt_item = dispatch.prompt_item_id();
+        let AcceptedWrite {
+            generation,
+            attempt,
+            rewind,
+            mut boundary,
+        } = write;
         let mut delay = ACCEPTED_WRITE_RETRY;
         loop {
             if dispatch.state() != DispatchState::Claimed || dispatch.write_attempt() != attempt {
@@ -26426,15 +26498,17 @@ impl Inner {
                 dispatch.note_write_settled();
                 return;
             }
-            if let Some(provider) = &boundary
+            let recorded = dispatch.recorded_attempt.load(Ordering::SeqCst) == attempt
+                || self.mark_item_accepted(handle, dispatch, attempt).await;
+            if recorded
+                && let Some(provider) = &boundary
                 && self
                     .save_provider_boundary(handle, dispatch, generation, attempt, provider)
                     .await
             {
                 boundary = None;
             }
-            let accepted =
-                boundary.is_none() && self.mark_item_accepted(handle, prompt_item.clone()).await;
+            let accepted = recorded && boundary.is_none();
             let cleared = if accepted && dispatch.handoff_applied() {
                 match dispatch.handoff_generation() {
                     Some(generation) => self.clear_handoff_pending(handle, generation).await,
@@ -26525,18 +26599,23 @@ impl Inner {
     ///
     /// Returns whether the journal now records the acceptance (or had nothing
     /// to record): the caller may mark the write durable only when it did.
-    async fn mark_item_accepted(&self, handle: &ThreadHandle, item_id: Option<String>) -> bool {
-        let Some(item_id) = item_id else {
-            return true;
-        };
-        let thread_id = handle.lock().await.meta.thread_id.clone();
-        match self.journal.mark_item_accepted(&thread_id, &item_id).await {
-            Ok(()) => true,
-            Err(error) => {
+    async fn mark_item_accepted(
+        &self,
+        handle: &ThreadHandle,
+        dispatch: &TurnDispatch,
+        attempt: u64,
+    ) -> bool {
+        if let Some(item_id) = dispatch.prompt_item_id() {
+            let thread_id = handle.lock().await.meta.thread_id.clone();
+            if let Err(error) = self.journal.mark_item_accepted(&thread_id, &item_id).await {
                 tracing::warn!(%error, "could not record an accepted user message");
-                false
+                return false;
             }
         }
+        dispatch
+            .recorded_attempt
+            .fetch_max(attempt, Ordering::SeqCst);
+        true
     }
 
     /// Ends a turn whose handoff history could not be read.
@@ -26794,20 +26873,14 @@ impl Inner {
             // Text gathered in this iteration, applied even when the manager
             // is closing (see the `closed` check below).
             let mut gathered: Option<Gathered> = None;
-            // Settle held output before anything read after it, so releasing it
-            // keeps the adapter's order. A dispatch that left `Claimed` (the
-            // write failed, the turn was stopped or settled) never accepted
-            // this attempt: drop what it held. A current attempt whose
-            // acceptance is durable gives its events back to the queue to apply
-            // in order. Acceptance alone is not enough: the completion gate and
-            // the promoted-write hold both re-hold output until the journal has
-            // the acceptance, so releasing earlier would release and re-hold the
-            // same events in an endless loop while SQLite is busy.
+            // A Stop can arrive after the adapter reported its only
+            // completion but before the journal accepted the boundary.
+            // Replay that attempt in order: the adapter may already have
+            // retired its turn id, so cancel will produce no second event.
+            // A failed or replaced attempt still loses its held output.
             if let Some((dispatch, attempt)) = held_owner.as_ref()
                 && !held.is_empty()
             {
-                let holding =
-                    dispatch.state() == DispatchState::Claimed && dispatch.holds_attempt(*attempt);
                 let active = {
                     let record = handle.lock().await;
                     record
@@ -26815,11 +26888,18 @@ impl Inner {
                         .as_ref()
                         .is_some_and(|active| Arc::ptr_eq(&active.dispatch, dispatch))
                 };
-                if !holding || !active {
+                let state = dispatch.state();
+                let stopped = state == DispatchState::ClaimedStopped
+                    && dispatch.write_accepted()
+                    && dispatch.write_attempt() == *attempt;
+                if !active
+                    || !dispatch.holds_attempt(*attempt)
+                    || (state != DispatchState::Claimed && !stopped)
+                {
                     held.clear();
                     held_counted = 0;
                     held_owner = None;
-                } else if dispatch.write_durable() {
+                } else if stopped || dispatch.write_durable() {
                     // The held events were read after anything already in
                     // `pending`, so they belong behind it, in their own order.
                     pending.extend(held.drain(..));
@@ -26956,6 +27036,17 @@ impl Inner {
             // that is not durable yet keeps both: releasing it here would hand
             // the accumulated events back to the top of the loop only to be
             // re-held, and a completion among them must wait for the journal.
+            // A Stop while the pump was reading must take the same
+            // path above before this later event can settle the turn.
+            if !buffered
+                && let Some((dispatch, _)) = held_owner.as_ref()
+                && !held.is_empty()
+                && dispatch.state() == DispatchState::ClaimedStopped
+                && dispatch.write_accepted()
+            {
+                lookahead = Some(event);
+                continue;
+            }
             if !buffered
                 && let Some((dispatch, attempt)) = held_owner.as_ref()
                 && !held.is_empty()
@@ -28191,6 +28282,23 @@ impl Inner {
                     .await;
                 }
                 HarnessEvent::TurnCompleted { status, usage } => {
+                    // A Stop can release a completion while the journal
+                    // still calls the prompt undelivered. End that turn as
+                    // interrupted. If only its rewind boundary is missing,
+                    // keep the provider's own result.
+                    let status = if status == TurnStatus::Completed
+                        && record.active.as_ref().is_some_and(|active| {
+                            let dispatch = &active.dispatch;
+                            dispatch.state() == DispatchState::ClaimedStopped
+                                && dispatch.write_accepted()
+                                && !dispatch.write_durable()
+                                && dispatch.recorded_attempt.load(Ordering::SeqCst)
+                                    != dispatch.write_attempt()
+                        }) {
+                        TurnStatus::Interrupted
+                    } else {
+                        status
+                    };
                     // The completion of a `/compact` rein sent for a refused
                     // prompt (ADR-245): the prompt goes again on this session,
                     // or the turn falls back to a fresh one.
@@ -33141,7 +33249,8 @@ mod tests {
     /// deterministic test. Everything except `append` is delegated.
     struct FlakyJournal {
         inner: Arc<dyn Journal>,
-        fail_next_boundary: std::sync::atomic::AtomicBool,
+        fail_boundaries: AtomicUsize,
+        boundary_failed: tokio::sync::Notify,
         fail_next_appends: std::sync::atomic::AtomicUsize,
         fail_next_reads: std::sync::atomic::AtomicUsize,
         skip_next_appends: std::sync::atomic::AtomicUsize,
@@ -33210,7 +33319,8 @@ mod tests {
         async fn in_memory() -> Arc<Self> {
             Arc::new(Self {
                 inner: Arc::new(SqliteJournal::in_memory().await.expect("journal")),
-                fail_next_boundary: std::sync::atomic::AtomicBool::new(false),
+                fail_boundaries: AtomicUsize::new(0),
+                boundary_failed: tokio::sync::Notify::new(),
                 fail_next_appends: std::sync::atomic::AtomicUsize::new(0),
                 fail_next_reads: std::sync::atomic::AtomicUsize::new(0),
                 skip_next_appends: std::sync::atomic::AtomicUsize::new(0),
@@ -33335,8 +33445,12 @@ mod tests {
             if matches!(
                 meta.provider_turns,
                 crate::journal::ProviderTurns::Accepted(..)
-            ) && self.fail_next_boundary.swap(false, Ordering::SeqCst)
+            ) && self
+                .fail_boundaries
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
             {
+                self.boundary_failed.notify_one();
                 return Err(crate::journal::JournalError::Io(std::io::Error::other(
                     "injected boundary failure",
                 )));
@@ -38446,6 +38560,60 @@ mod tests {
         );
         assert!(manager.inner.threads.lock().await.is_empty());
         manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_unsaved_stop_cancels_warns_and_retries_the_hold() {
+        let workspace = tempfile::tempdir().unwrap();
+        let host = HostId::new("host_test");
+        let journal = FlakyJournal::in_memory().await;
+        let (fake, cancels) = FakeHarness::with_events(running_script())
+            .with_ignored_interrupt()
+            .with_interrupt_count();
+        let manager = open_test_manager_with_journal(fake, host.clone(), journal.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host.clone(), workspace.path(), "work"))
+            .await
+            .unwrap();
+        let thread = &created.thread_id;
+        wait_for_running_turn(&mut events).await;
+        journal.fail_next_appends(usize::MAX);
+        let error = manager.interrupt(thread).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("hold on automatic work could not be saved")
+        );
+        assert!(wait_until(|| cancels.get() == 1).await);
+        assert!(manager.stopped_by_person(thread).await);
+        assert!(
+            journal.list_threads().await.unwrap()[0]
+                .restart
+                .stopped_at
+                .is_none()
+        );
+        // A repeat on the already stopping turn must still report the
+        // storage error. The adapter has no further event to send.
+        assert!(manager.interrupt(thread).await.is_err());
+        journal.fail_next_appends(0);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let row = journal.list_threads().await.unwrap().remove(0);
+                if row.restart.stopped_at.is_some() {
+                    assert!(row.restart.queue_held);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(cancels.get(), 1);
+        manager.shutdown().await;
+        let reopened = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+        assert!(reopened.stopped_by_person(thread).await);
+        reopened.shutdown().await;
     }
 
     /// ADR-225: the person's message ends their Stop's hold only in the append
@@ -60990,7 +61158,196 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_boundary_is_retried_before_acceptance_without_resending() {
+    async fn a_retried_side_question_cannot_send_an_edited_away_copy() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (fake, prompts) = FakeHarness::new().with_sent_prompts();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(fake, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "private"))
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let thread = &created.thread_id;
+        let turn = &created.turn_id;
+        let question = "explain";
+        // This is the empty side chat left by a refused first send.
+        let side = manager
+            .fork_thread_as(
+                thread,
+                turn,
+                Some(crate::threads::extras::side_chat_title(question)),
+            )
+            .await
+            .unwrap();
+        manager
+            .rewind_thread(thread, &user_item_id(turn), false)
+            .await
+            .unwrap();
+        assert!(matches!(
+            manager.start_side_chat(thread, Some(turn), question).await,
+            Err(ManagerError::Refused { .. })
+        ));
+        let copy = manager
+            .inner
+            .journal
+            .read_journaled_turns(&side.thread_id)
+            .await
+            .unwrap();
+        assert_eq!(copy.len(), 1);
+        assert_eq!(prompts.get().len(), 1);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rewinding_an_undelivered_turn_retires_continue_with_the_cut() {
+        let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        let host = HostId::new("host_test");
+        let workspace = tempfile::tempdir().unwrap();
+        let (fake, gate) = FakeHarness::new().with_start_gate();
+        let manager = open_test_manager_with_journal(fake, host.clone(), journal.clone()).await;
+        let created = manager
+            .create_thread(new_thread(host.clone(), workspace.path(), "take this back"))
+            .await
+            .unwrap();
+        let thread = &created.thread_id;
+        let turn = &created.turn_id;
+        let item = user_item_id(turn);
+        manager.shutdown().await;
+        drop(gate);
+
+        let manager =
+            open_test_manager_with_journal(FakeHarness::new(), host.clone(), journal.clone()).await;
+        let mark = manager
+            .thread_meta(thread)
+            .await
+            .unwrap()
+            .restart
+            .interrupted
+            .unwrap();
+        assert_eq!(&mark.turn_id, turn);
+        assert!(
+            journal
+                .pending_item_ids(thread)
+                .await
+                .unwrap()
+                .contains(&item)
+        );
+        manager.fail_next_append("edit refused");
+        assert!(manager.rewind_thread(thread, &item, false).await.is_err());
+        assert!(manager.restart_continuation(thread).await.is_some());
+        assert!(
+            journal.list_threads().await.unwrap()[0]
+                .restart
+                .interrupted
+                .is_some()
+        );
+        manager.rewind_thread(thread, &item, false).await.unwrap();
+        assert!(manager.restart_continuation(thread).await.is_none());
+        assert!(manager.continue_thread(thread, turn).await.is_err());
+        manager.shutdown().await;
+
+        let mut row = journal.list_threads().await.unwrap().remove(0);
+        assert!(row.restart.interrupted.is_none());
+        // A file an older daemon rewound still has both marks. Reading
+        // the surviving conversation must reject Continue on that file too.
+        row.restart.interrupted = Some(mark);
+        journal.upsert_thread(&row).await.unwrap();
+        let (fake, prompts) = FakeHarness::new().with_sent_prompts();
+        let restarted = open_test_manager_with_journal(fake, host, journal).await;
+        assert!(matches!(
+            restarted.continue_thread(thread, turn).await,
+            Err(ManagerError::Conflict(_))
+        ));
+        assert_eq!(restarted.continue_restarted_threads().await, 0);
+        assert!(prompts.get().is_empty());
+        restarted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_persistently_refused_boundary_never_makes_continue_resend_an_accepted_prompt() {
+        let journal = FlakyJournal::in_memory().await;
+        let host = HostId::new("host_test");
+        let manager = open_test_manager_with_journal(
+            FakeHarness::new().with_native_rewind(),
+            host.clone(),
+            journal.clone(),
+        )
+        .await;
+        let workspace = tempfile::tempdir().unwrap();
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host.clone(), workspace.path(), "A"))
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let thread = &created.thread_id;
+        journal.fail_boundaries.store(usize::MAX, Ordering::SeqCst);
+        let b = manager
+            .send_message(thread, "accepted once".into(), vec![])
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(5), journal.boundary_failed.notified())
+                .await
+                .unwrap();
+        }
+        assert!(journal.pending_item_ids(thread).await.unwrap().is_empty());
+        manager.shutdown().await;
+
+        let (fake, prompts) = FakeHarness::new().with_sent_prompts();
+        let restarted = open_test_manager_with_journal(fake, host, journal).await;
+        let mut events = restarted.subscribe();
+        restarted.continue_thread(thread, &b.turn_id).await.unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        assert_eq!(prompts.get(), vec![RESTART_CONTINUE_PROMPT.to_owned()]);
+        restarted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stop_releases_the_only_completion_while_the_boundary_keeps_failing() {
+        let journal = FlakyJournal::in_memory().await;
+        let host = HostId::new("host_test");
+        let fake = FakeHarness::new()
+            .with_kind(HarnessKind::Codex)
+            .with_ignored_interrupt();
+        let manager = open_test_manager_with_journal(fake, host.clone(), journal.clone()).await;
+        let workspace = tempfile::tempdir().unwrap();
+        let mut events = manager.subscribe();
+        journal.fail_boundaries.store(usize::MAX, Ordering::SeqCst);
+        let mut request = new_thread(host, workspace.path(), "done at the provider");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), journal.boundary_failed.notified())
+            .await
+            .unwrap();
+        let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+        let dispatch = handle
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .unwrap()
+            .dispatch
+            .clone();
+        assert!(wait_until(|| dispatch.held_holds() > 0).await);
+        manager.interrupt(&created.thread_id).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                settled_turn(&mut events, &created.turn_id)
+            )
+            .await
+            .unwrap(),
+            TurnStatus::Completed
+        );
+        assert!(handle.lock().await.active.is_none());
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_boundary_is_retried_before_completion_without_resending() {
         let journal = FlakyJournal::in_memory().await;
         let host = HostId::new("host_test");
         let (harness, prompts) = FakeHarness::new().with_native_rewind().with_sent_prompts();
@@ -61003,16 +61360,16 @@ mod tests {
             .unwrap();
         assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
 
-        journal.fail_next_boundary.store(true, Ordering::SeqCst);
-        let gate = journal.hold_next_accept();
+        journal.fail_boundaries.store(1, Ordering::SeqCst);
         let b = manager
             .send_message(&created.thread_id, "B".into(), vec![])
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), gate.reached.notified())
-            .await
-            .unwrap();
-        assert!(!journal.fail_next_boundary.load(Ordering::SeqCst));
+        assert_eq!(
+            settled_turn(&mut events, &b.turn_id).await,
+            TurnStatus::Completed
+        );
+        assert_eq!(journal.fail_boundaries.load(Ordering::SeqCst), 0);
         let boundary = journal
             .provider_turn(&created.thread_id, &b.turn_id)
             .await
@@ -61021,11 +61378,6 @@ mod tests {
         assert_eq!(
             boundary.last_message_id.as_deref(),
             Some("provider-message-1")
-        );
-        gate.resume.notify_one();
-        assert_eq!(
-            settled_turn(&mut events, &b.turn_id).await,
-            TurnStatus::Completed
         );
         assert_eq!(prompts.get().len(), 2);
         let edit = manager
@@ -70617,12 +70969,9 @@ mod tests {
         })
         .await
         .expect("a Stop left the turn running while its acceptance never landed");
-        // The provider already reported the turn, so the Stop may land on a
-        // completed turn or interrupt it; either way the turn ends.
-        assert!(
-            matches!(status, TurnStatus::Completed | TurnStatus::Interrupted),
-            "{status:?}"
-        );
+        // The journal still calls the prompt undelivered. Stop must
+        // end the turn without claiming that its reply is complete.
+        assert_eq!(status, TurnStatus::Interrupted);
         manager.shutdown().await;
     }
 

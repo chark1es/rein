@@ -600,7 +600,8 @@ the per-machine policy is Settings → Auto-resume.
 - **Otherwise it waits for Continue.** A strip above the composer says rein restarted while the turn
   ran, with **Continue**. For an agent that cannot resume, it says Continue sends the thread so far.
 - **Once.** Whoever continues first (rein, any device) wins; every other ask answers with that
-  continuation. A message the person sends instead clears it.
+  continuation. A message the person sends instead clears it. Editing away the interrupted turn
+  clears Continue too. A side question cannot retry from a turn that an edit removed.
 - **Queued messages wait for the continuation,** then run in order.
 - **Updates say turns pause.** Remote updates and **Restart to update** say the running turns pause
   and continue, instead of asking to stop them, when the machine continues them.

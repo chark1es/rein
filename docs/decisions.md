@@ -22389,8 +22389,10 @@ first write to an older row, move its inline map in the same transaction. Existi
 A provider can still hold turns an edit removed from the journal. Check for a pending rewind
 both when creating a fork and at its first start. If one is pending, give the fork the visible
 history as a handoff. A delivery clears only the edit it carried, before releasing its completion.
-If saving a provider boundary fails, retry the journal write while the attempt owns the turn.
-The provider receives the prompt once.
+Record the provider's acceptance before saving its rewind boundary. If the boundary write
+fails, retry that write while the attempt owns the turn. Continue can then tell that the
+provider already has the prompt. Stop can finish from a completion waiting on this write,
+even if the provider has retired the turn and will never send another completion.
 
 Compare summary inputs, including time-dependent fields, against the last published summary
 before copying the model catalogue and other large fields. Update that snapshot only after
