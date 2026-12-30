@@ -2807,7 +2807,11 @@ export function startConnection(): void {
   // render was made of.
   const isOther = primedView !== null && primedView !== (focus && cacheTargetFor(focus));
   primedView = null;
-  if (isOther) dropShownView();
+  if (isOther) {
+    dropShownView();
+    // Its hosts too: the other one can stay out of reach, and would go by their names.
+    setState({ ...getState(), hosts: {}, daemonHosts: [], localHostId: null });
+  }
   const state = getState();
   setState({
     ...state,

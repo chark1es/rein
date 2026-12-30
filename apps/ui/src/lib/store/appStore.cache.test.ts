@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ClientRequest, Event, QueuedMessage, ResponseBody, ThreadSummary } from "@/gen";
+import type {
+  ClientRequest,
+  Event,
+  HostSummary,
+  QueuedMessage,
+  ResponseBody,
+  ThreadSummary,
+} from "@/gen";
 import type { CursorSeed, EventEnvelope, ReadyInfo } from "@/lib/client/types";
 
 import { memoryBackend } from "./cache/backend";
@@ -434,6 +441,31 @@ describe("the first frame (ADR-297)", () => {
     await flush();
     expect(titles(app)).toEqual([]);
     expect(app.getState().savedData).toBeNull();
+  });
+
+  it("leaves nothing of its hosts to another computer that stays out of reach", async () => {
+    const cache = new ThreadCache(memoryBackend());
+    const first = { host_id: "host_a", name: "atlas", online: true } as HostSummary;
+    await cache.saveHost("machine:m_1", { ...SAVED_HOST, hosts: [first] });
+    await cache.saveHost("machine:m_2", {
+      ...SAVED_HOST,
+      hostKey: "journal:jrn_b@@machine:m_2",
+      journalId: "jrn_b",
+      machineId: "m_2",
+      hosts: [{ ...first, host_id: "host_b", name: "nova" }],
+      localHostId: "host_b",
+    });
+    const app = await import("./appStore");
+    app.setThreadCacheForTests(cache);
+    await app.primeSavedThreads();
+    expect(app.getState().localHostId).toBe("host_a");
+    fake.active.current = { machineId: "m_2" };
+    app.startConnection();
+    expect(Object.keys(app.getState().hosts)).toEqual([]);
+    expect(app.getState().localHostId).toBeNull();
+    await flush();
+    expect(Object.keys(app.getState().hosts)).toEqual(["host_b"]);
+    expect(app.getState().localHostId).toBe("host_b");
   });
 
   it("shows nothing saved for a computer with no identity yet", async () => {
