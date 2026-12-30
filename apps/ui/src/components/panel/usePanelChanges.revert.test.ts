@@ -293,7 +293,7 @@ it.each([true, false])(
     const paused = deferred<void>();
     mock.firstDelete = () => paused.promise;
     const running = result.current.runRevert(plan);
-    expect(mock.sent.at(-1)?.type).toBe("fs_delete");
+    await waitFor(() => expect(mock.sent.at(-1)?.type).toBe("fs_delete"));
     mock.state.focus = "B";
     mock.connected = connected;
     await act(async () => {

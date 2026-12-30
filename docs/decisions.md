@@ -22088,12 +22088,13 @@ That accident was also the only thing that kept the tab current.
    shown, so a file that moved since is refused. That is not enough while an older diff is still on screen:
    the list's new etag would be accepted, and edits nobody was shown would be gone. So Revert goes by one rule
    (`showsListed`), wherever the diff came from: the version it was made from has to be the listed one. A diff
-   that names none is shown and not reverted by. With an older daemon the version it was asked for stands in. While
-   they differ, because the new diff is on its way or could not be read, Revert waits for that file, says why,
+   that names none is shown and not reverted by. With an older daemon the version it was asked for stands in, for a
+   diff that was read here and not for one kept from before. While they differ, because the new diff is on its way or could not be read, Revert waits for that file, says why,
    and "Revert all" leaves it out and counts it. A file over the read limit is never shown: its one readable
    side would look like the whole change. The panel says so and draws no line, and Revert leaves the file as it
-   is, from the IDE as well. A first load, or a reload after a revert, still switches Revert off until it lands.
-5. **A diff is read when it nears the view**, within one panel height, still four at a time. Until then the
+   is, from the IDE as well and also one the turn created. A first load, or a reload after a revert, still switches Revert off until it lands.
+5. **A diff is read when it nears the view**, within one panel height, still four at a time over all that was asked
+   for: who scrolls on fast waits for a free place, and the newest go first. Until then the
    file keeps the room its line counts call for, and a long diff mounts 2,000 lines at a time, as in the
    IDE (`diffPages.ts`).
 6. **Turn diffs shown lately are kept in memory** (60, up to 4 million characters), shared by the Changes

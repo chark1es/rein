@@ -24,7 +24,7 @@ import {
   revertDeletes,
   shownAsNew,
 } from "@/features/changes/store";
-import type { ThreadSummary } from "@/gen";
+import type { FsDiff, ThreadSummary } from "@/gen";
 import { keptPart, useKeptScroll } from "@/hooks/use-kept-scroll";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
@@ -207,9 +207,7 @@ export function ChangesSection({
                 const why = block
                   ? blockLabel(block, t)
                   : moved.has(file.path)
-                    ? t(
-                        `changes.cannotRevert.${diffs[file.path]?.too_large ? "tooLarge" : "moved"}`,
-                      )
+                    ? heldLabel(diffs[file.path], t)
                     : null;
                 return (
                   <div key={file.path} style={{ display: "flex", alignItems: "center", gap: 2 }}>
@@ -361,6 +359,12 @@ function confirmBody(
     t("changes.confirm.keepsLater"),
     mode === "head" ? t("changes.confirm.headNote") : null,
   ]);
+}
+
+/** Why Revert waits for a file whose diff is not one of the listed version. */
+function heldLabel(diff: FsDiff | null | undefined, t: TFunction<["thread", "common"]>): string {
+  if (!diff) return t("changes.cannotRevert.unread");
+  return t(diff.too_large ? "changes.cannotRevert.tooLarge" : "changes.cannotRevert.moved");
 }
 
 function blockLabel(block: RevertBlock, t: TFunction<["thread", "common"]>): string {

@@ -5,6 +5,7 @@ import {
   CHANGES_SELECT_EVENT,
   type ChangesThread,
   canRevert,
+  DIFF_CONCURRENCY,
   type FileRevert,
   loadDiffsBounded,
   loadFileDiff,
@@ -416,7 +417,9 @@ export function usePanelChanges(
       .filter((file) => {
         const diff = kept.diffs[file.path];
         const asked = kept.versions[file.path] === versionOf(file);
-        return diff && !showsListed(diff, file, { etags, asked });
+        // Null could not be read; none yet is on its way, or is not near the view.
+        if (diff === undefined) return false;
+        return diff === null || !showsListed(diff, file, { etags, asked });
       })
       .map((file) => file.path);
     return paths.length === 0 ? NO_PATHS : new Set(paths);
@@ -435,6 +438,8 @@ export function usePanelChanges(
     failed: new Map<string, number>(),
     /** The versions that a list was read again for, each once. */
     chased: new Set<string>(),
+    /** The requests without an answer, over all runs of the effect below. */
+    open: new Set<Promise<void>>(),
   });
   /** Reads on their way, by comparison and version: a longer list joins them. */
   const reads = useRef(new Map<string, { work: string; diff: Promise<FsDiff | null> }>());
@@ -444,9 +449,15 @@ export function usePanelChanges(
       return;
     }
     if (have.current.scope !== scope) {
-      have.current = { scope, read: new Map(), failed: new Map(), chased: new Set() };
+      have.current = {
+        scope,
+        read: new Map(),
+        failed: new Map(),
+        chased: new Set(),
+        open: new Set(),
+      };
     }
-    const { read: done, failed, chased } = have.current;
+    const { read: done, failed, chased, open } = have.current;
     const files = new Map(listed.files.map((file) => [file.path, file]));
     for (const path of done.keys()) if (!files.has(path)) done.delete(path);
     // An etag names a file's bytes, but says nothing about HEAD's: a commit
@@ -470,12 +481,13 @@ export function usePanelChanges(
     );
     const keyOf = (file: FsTurnFile) =>
       mode === "agent" ? turnDiffKey(keeper, place, listed.turn_id, file) : null;
-    // A diff shown before stands in until the daemon's answer lands.
+    // A diff shown before stands in until the daemon's answer lands. It is of no
+    // version: what an older daemon made it from, nobody knows any more.
     const lately = stale.flatMap((path) => {
       const file = files.get(path);
       const key = file && keyOf(file);
       const diff = key ? recallTurnDiff(key)?.diff : null;
-      return file && diff ? [{ path, diff, version: versionOf(file) }] : [];
+      return file && diff ? [{ path, diff }] : [];
     });
     // Files that left the list go; every other diff stays until its new one lands.
     setKept((current) => {
@@ -495,7 +507,7 @@ export function usePanelChanges(
         ]),
         versions: Object.fromEntries([
           ...still.map((path) => [path, versions[path] ?? ""]),
-          ...fill.map(({ path, version }) => [path, version]),
+          ...fill.map(({ path }) => [path, ""]),
         ]),
       };
     });
@@ -510,23 +522,31 @@ export function usePanelChanges(
     const began = new Map<string, string>();
     void loadDiffsBounded(
       stale,
-      (path) => {
+      async (path) => {
         const file = files.get(path);
         const key = `${scope}\n${path}\n${file ? version(file) : ""}`;
-        const { work: since } = now.current;
-        began.set(path, since);
         const under = reads.current.get(key);
         // One that began before the agent's last step may be older than it.
-        if (under?.work === since) return under.diff;
+        if (under?.work === now.current.work) {
+          began.set(path, under.work);
+          return under.diff;
+        }
+        // Scrolling on starts this again, while what was asked before is still open.
+        while (!cancelled && open.size >= DIFF_CONCURRENCY) await Promise.race(open);
+        if (cancelled) return null;
+        const { work: since } = now.current;
+        began.set(path, since);
         const reading = {
           work: since,
           diff: loadFileDiff((request) => owner.client.request(request), place, path, against),
         };
         reads.current.set(key, reading);
         const over = () => {
+          open.delete(ended);
           if (reads.current.get(key) === reading) reads.current.delete(key);
         };
-        reading.diff.then(over, over);
+        const ended = reading.diff.then(over, over);
+        open.add(ended);
         return reading.diff;
       },
       (path, diff) => {
@@ -569,6 +589,8 @@ export function usePanelChanges(
         });
       },
       () => cancelled,
+      // Each at once: it joins its request, or stands in line for one in this order.
+      stale.length,
     ).then(() => {
       if (!cancelled) setDiffsLoading(false);
     });

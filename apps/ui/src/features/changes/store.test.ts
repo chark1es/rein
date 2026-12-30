@@ -213,11 +213,14 @@ describe("revertFile", () => {
     baseline: "absent",
   };
 
-  test("deletes a file the turn created, guarded by the listed etag, with no pre-read", async () => {
+  const createdDiff: FsDiff = { ...turnDiff, path: created.path, before: null, baseline: "absent" };
+
+  test("deletes a file the turn created, guarded by the listed etag", async () => {
     const seen: ClientRequest[] = [];
     const result = await revertFile(
       async (request) => {
         seen.push(request);
+        if (request.type === "fs_diff") return { type: "fs_diff", diff: createdDiff };
         return {
           type: "fs_deleted",
           result: { path: "tests/new.ts", trash_id: "t1", trashed_to: "/tmp" },
@@ -229,15 +232,32 @@ describe("revertFile", () => {
       null,
     );
     expect(result.outcome).toBe("deleted");
-    // The daemon's own check is the only one that counts: a client read
-    // first would leave a gap for another save and cannot hash a big file.
-    expect(seen.map((request) => request.type)).toEqual(["fs_delete"]);
-    expect(seen[0]).toMatchObject({
+    // The read says how large it is. The daemon's own check is the only one of the
+    // bytes: after the read there is a gap for another save.
+    expect(seen.map((request) => request.type)).toEqual(["fs_diff", "fs_delete"]);
+    expect(seen[1]).toMatchObject({
       type: "fs_delete",
       revert: turnDiff.against,
       path: "tests/new.ts",
       base_etag: "after",
     });
+  });
+
+  test("does not delete a created file that is too large to show", async () => {
+    const sent: string[] = [];
+    const result = await revertFile(
+      async (request) => {
+        sent.push(request.type);
+        return { type: "fs_diff", diff: { ...createdDiff, after: null, too_large: true } };
+      },
+      thread,
+      "turn_2",
+      created,
+      null,
+    );
+    expect(result.outcome).toBe("skipped");
+    expect(result.message).toContain("too large to show");
+    expect(sent).toEqual(["fs_diff"]);
   });
 
   test("never deletes an existing file too large to snapshot (null before_etag)", async () => {
@@ -337,6 +357,9 @@ describe("revertFile", () => {
     const result = await revertFile(
       async (request) => {
         seen.push(request);
+        if (request.type === "fs_diff") {
+          return { type: "fs_diff", diff: { ...createdDiff, after: null } };
+        }
         throw new ReinRequestError({ code: "not_found", message: "gone", hint: null });
       },
       thread,

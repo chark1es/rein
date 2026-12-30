@@ -156,7 +156,7 @@ export function showsListed(
   return file.after_etag === null && diff.after === null && !diff.binary;
 }
 
-/** How many diffs the Changes panel asks for at once. */
+/** How many diffs the Changes panel asks for at once, however fast somebody scrolls. */
 export const DIFF_CONCURRENCY = 4;
 
 /**
@@ -170,7 +170,7 @@ export async function loadDiffsBounded(
   load: (path: string) => Promise<FsDiff | null>,
   onDiff: (path: string, diff: FsDiff | null) => void,
   cancelled: () => boolean,
-  limit = DIFF_CONCURRENCY,
+  limit: number,
 ): Promise<void> {
   let next = 0;
   const worker = async () => {
@@ -295,7 +295,8 @@ async function deleteCreated(
  * created would read as new and be deleted. Whether the revert deletes is
  * the turn's own checkpoint fact (`baseline === "absent"`), never a diff's. Every write
  * and delete carries the etag the panel listed, so a file changed since is
- * left alone and reported.
+ * left alone and reported. So is one over the read limit, of which no lines were
+ * shown: the turn's diff is read for a delete as well, only to know its size.
  *
  * `shown` is a diff the panel already holds; it is reused only when it is
  * this turn's diff, and otherwise the turn's diff is fetched.
@@ -308,9 +309,8 @@ export async function revertFile(
   shown: FsDiff | null,
 ): Promise<FileRevert> {
   try {
-    if (file.baseline === "absent" && file.before_etag === null)
-      return await deleteCreated(request, thread, file, turnId);
-    if (file.baseline !== "present" || file.before_etag === null) {
+    const isCreated = file.baseline === "absent" && file.before_etag === null;
+    if (!isCreated && (file.baseline !== "present" || file.before_etag === null)) {
       // No pre-turn bytes and no proof the turn created the file: too large
       // to keep, a lost blob, or an older daemon that cannot say.
       return {
@@ -335,19 +335,20 @@ export async function revertFile(
         message: i18n.t("thread:changes.errors.noDiff"),
       };
     }
-    if (resolved.binary) {
-      return {
-        path: file.path,
-        outcome: "skipped",
-        message: i18n.t("thread:changes.errors.binary"),
-      };
-    }
     // Also where no diff was on screen: from the IDE, or one of all.
     if (resolved.too_large) {
       return {
         path: file.path,
         outcome: "skipped",
         message: i18n.t("thread:changes.errors.tooLarge"),
+      };
+    }
+    if (isCreated) return await deleteCreated(request, thread, file, turnId);
+    if (resolved.binary) {
+      return {
+        path: file.path,
+        outcome: "skipped",
+        message: i18n.t("thread:changes.errors.binary"),
       };
     }
     if (resolved.before === null || resolved.baseline === "unavailable") {
