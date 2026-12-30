@@ -23101,8 +23101,10 @@ deletes reads it again and decides.
 - **A waiting reply asks one database for each attempt to send it.** A discard, or an answer, is written there too,
   so one of the two comes first, whichever windows they are in. A daemon without message ids also needs the reply
   to be claimed there, so only one window has it. The claim outlives a crash and a sign-out, and stays for as long
-  as the reply does. If storage says nothing within five seconds, the reply is Not sent. A press that sends at once
-  asks nothing if its stored copy could be marked as on its way. Newer daemons answer a repeat with the first
+  as the reply does. If storage says nothing within five seconds, the reply is Not sent. A new reply that
+  goes at once asks nothing if its stored copy could be marked as on its way, nor does one that no storage ever took.
+  Retry keeps the reply's id, so it asks as well. Where no database answers it, the copy that says the reply left
+  has to do. Newer daemons answer a repeat with the first
   answer and need no claim of their own, but an earlier one counts, since they do not know what they took before
   their update. Without IndexedDB only the stored copy is looked at, right before the send.
 - **The demo has storage of its own**, under a prefix for keys and a suffix for databases. A page decides at its
