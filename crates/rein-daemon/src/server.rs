@@ -9491,6 +9491,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_commit_or_a_push_from_a_previous_session_refreshes_the_same_viewer() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let commit = ClientRequest::GitCommit {
+            thread_id: thread_id.clone(),
+            message: "done".into(),
+            include_unstaged: false,
+            paths: None,
+            expect: None,
+        };
+        let push = ClientRequest::GitPush {
+            thread_id,
+            set_upstream: true,
+            long_push: true,
+            expect: None,
+        };
+        let viewer = conn.viewer_id;
+        let gate = reads::Gate::new(&conn, &commit).unwrap();
+        assert_eq!(
+            reads::GitNotice::for_request(&commit).source(viewer, &gate, false),
+            u64::MAX
+        );
+        let gate = reads::Gate::new(&conn, &push).unwrap();
+        assert_eq!(
+            reads::GitNotice::for_request(&push).source(viewer, &gate, false),
+            viewer
+        );
+        let pending = reads::GitNotice::for_request(&push);
+        conn.reads.cancel();
+        assert_eq!(pending.source(viewer, &gate, false), u64::MAX);
+    }
+
+    #[tokio::test]
     async fn only_an_opted_in_viewer_hears_about_another_viewers_git_change() {
         let (_data, state, thread_id) = replay_fixture().await;
         let (mut connection, mut rx) = replay_connection(&state, 4);

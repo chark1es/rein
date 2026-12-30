@@ -22533,7 +22533,10 @@ A hello with `workspace_updates` lets a client request late Git badges with a
 listing id and opt into status invalidations. The client matches badges to
 the current listing in that workspace. A successful Git action sends other
 interested viewers a hint to read fresh status, with each thread's own setup
-state. Older clients continue to get the single listing and no extra frames.
+state. Commits include the initiating viewer so open HEAD diffs refresh.
+A replacement session on that viewer also needs the hint after a write.
+The checkout watcher follows the HEAD reflog where available to see terminal
+commits after a long hook. Older clients get the single listing and no extra frames.
 
 ### Consequences
 
