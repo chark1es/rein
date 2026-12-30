@@ -3194,6 +3194,29 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     }
   });
 
+  it("names the folders of an older daemon the same after each of its hellos", () => {
+    let owner = "once:first";
+    setKeptHosts({
+      ofThread: () => owner,
+      ofComputer: () => owner,
+      ofClient: () => null,
+      front: () => "local",
+      countOf: () => 1,
+      hasThread: () => true,
+      mayTake: () => true,
+      remember: () => undefined,
+    });
+    try {
+      const before = folderOwner();
+      owner = "once:second";
+      expect(folderOwner()).toBe(before);
+      owner = "journal:a";
+      expect(folderOwner()).not.toBe(before);
+    } finally {
+      resetKeptHostsForTests();
+    }
+  });
+
   it("asks before the page is left only when an edit cannot be kept", async () => {
     await edit("a.ts", "one\n", "one\n");
     expect(asks()).toBe(false);

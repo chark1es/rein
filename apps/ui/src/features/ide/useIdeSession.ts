@@ -426,7 +426,10 @@ export function ideCacheForTests(): IdeWorkspaceCache {
  */
 export function folderOwner(): string {
   const way = frontWay();
-  return (way === null ? null : computerOwner(way)) ?? frontPane();
+  const owner = way === null ? null : computerOwner(way);
+  // A daemon that says nothing of itself gets a new name with each hello, and what is
+  // typed there would be out of sight after every one.
+  return owner?.startsWith("once:") ? (way ?? owner) : (owner ?? frontPane());
 }
 /**
  * The key of a workspace in this page. Its owner, once a view says it, is one computer
