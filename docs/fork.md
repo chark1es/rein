@@ -15,8 +15,8 @@ waiting to run, is refused with a message to let it finish first.
 
 Copying a long conversation can take a few seconds over rein-connect. A second
 press while it runs makes no second fork, and the fork opens only if you are
-still where you pressed: if you opened something else meanwhile, it waits in
-the sidebar and a toast offers to open it.
+still where you pressed: if you opened something else or typed meanwhile, it
+waits in the sidebar and a toast offers to open it.
 
 A turn is offered only on the journal's evidence that it ended: it was copied
 from a finished conversation, or the daemon saw it start and saw it end (a

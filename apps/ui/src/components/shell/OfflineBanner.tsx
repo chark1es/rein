@@ -48,10 +48,10 @@ export function OfflineBanner({ beside = "surface" }: { beside?: "surface" | "th
   const { t } = useTranslation("shell");
   const reconnecting = useReconnectGrace(problem);
   const [open, setOpen] = useState(false);
-  /** The problem the person put away. */
+  /** The problem the person put away, until it is over or another takes its place. */
   const [hidden, setHidden] = useState<string | null>(null);
   const detailsId = useId();
-  if (!problem && hidden !== null) setHidden(null);
+  if (hidden !== null && problem?.reason !== hidden) setHidden(null);
 
   if (beside === "threads" && sidebarOpen && sidebarSpeaksFor(problem, status)) return null;
   if (!problem || reconnecting || problem.reason === hidden) return null;

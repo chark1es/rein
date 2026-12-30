@@ -8,7 +8,14 @@ import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { foldMcpApproval, unfoldMcpApprovals } from "./approvals";
 import { McpApprovalCard } from "./McpApprovalCard";
-import { applyMcpEvent, resetMcpStore, setMcpRequesterForTests } from "./store";
+import {
+  applyMcpEvent,
+  getMcpState,
+  loadMcpApprovals,
+  resetMcpStore,
+  respondMcpApproval,
+  setMcpRequesterForTests,
+} from "./store";
 
 await ensureNamespaces(["library", "shell"]);
 
@@ -140,37 +147,102 @@ describe("a request nobody can answer", () => {
   });
 });
 
+describe("answers that fail", () => {
+  const refuse = new Map<string, () => void>();
+  const queue = () => getMcpState().approvals.map((approval) => approval.approval_id);
+  const resolved = (id: string) =>
+    applyMcpEvent({ type: "mcp_share_approval_resolved", approval_id: id, decision: "deny" });
+
+  beforeEach(() => {
+    refuse.clear();
+    setMcpRequesterForTests((body) => {
+      if (body.type !== "respond_approval") {
+        return Promise.resolve({ type: "mcp_approvals", approvals: [] } as never);
+      }
+      return new Promise((_resolve, reject) => {
+        refuse.set(body.approval_id, () => reject(new Error("not now")));
+      });
+    });
+    arrive(request("a", "read_file", 60_000), request("b", "write_file"), request("c", "ls"));
+  });
+
+  it("puts back each request, whichever answers were on their way together", async () => {
+    const first = respondMcpApproval("a", "approve");
+    const second = respondMcpApproval("b", "approve");
+    expect(queue()).toEqual(["c"]);
+    refuse.get("a")?.();
+    expect(await first).toBe(false);
+    expect(queue()).toEqual(["a", "c"]);
+    refuse.get("b")?.();
+    expect(await second).toBe(false);
+    expect(queue()).toEqual(["a", "b", "c"]);
+  });
+
+  it("brings back nothing else that left the queue meanwhile", async () => {
+    const answer = respondMcpApproval("b", "approve");
+    resolved("c");
+    refuse.get("b")?.();
+    await answer;
+    expect(queue()).toEqual(["a", "b"]);
+  });
+
+  it.each([
+    ["was answered elsewhere", () => resolved("a")],
+    ["ran out", () => vi.advanceTimersByTime(61_000)],
+    ["is no longer listed by the computer", () => loadMcpApprovals()],
+  ])("leaves out a request that %s meanwhile", async (_what, happens) => {
+    const answer = respondMcpApproval("a", "approve");
+    await happens();
+    refuse.get("a")?.();
+    expect(await answer).toBe(false);
+    expect(queue()).not.toContain("a");
+  });
+});
+
 describe("announcing a request", () => {
   const line = () => document.querySelector("[data-mcp-approval-live]") as HTMLElement;
   const later = () => act(() => vi.advanceTimersByTime(150));
 
-  it("says each one as it arrives, in a line that was there before it", () => {
+  const resolve = (id: string) =>
+    act(() =>
+      applyMcpEvent({ type: "mcp_share_approval_resolved", approval_id: id, decision: "deny" }),
+    );
+
+  it("says a request as its card appears, in a line that was there before it", () => {
     render(<McpApprovalAnnouncer />);
     const live = line();
     expect(live.getAttribute("aria-live")).toBe("polite");
     expect(live.textContent).toBe("");
-    arrive(request("one", "read_file"));
+    arrive(request("one", "read_file"), request("two", "read_file"));
     later();
     expect(line()).toBe(live);
     expect(live.textContent).toBe("Shared tool approval: atlas wants to run github__read_file");
     // The same tool again reads the same, so the line is emptied in between.
-    arrive(request("two", "read_file"));
+    resolve("one");
     expect(live.textContent).toBe("");
     later();
     expect(live.textContent).toContain("github__read_file");
   });
 
-  it("says nothing again for one it already said", () => {
-    render(<McpApprovalAnnouncer />);
-    arrive(request("one", "read_file"), request("two", "write_file"));
+  it("names the request the card shows, and the next once that one can be answered", () => {
+    render(
+      <>
+        <McpApprovalCard />
+        <McpApprovalAnnouncer />
+      </>,
+    );
+    arrive(request("one", "read_file"), request("two", "write_file"), request("three", "ls"));
     later();
-    act(() =>
-      applyMcpEvent({ type: "mcp_share_approval_resolved", approval_id: "two", decision: "deny" }),
-    );
+    expect(screen.getByText("github__read_file")).toBeTruthy();
+    expect(line().textContent).toContain("github__read_file");
+    // One further back that goes changes nothing for the first.
+    resolve("three");
+    expect(line().textContent).toContain("github__read_file");
+    act(() => foldMcpApproval("one"));
+    later();
+    expect(screen.getByText("github__write_file")).toBeTruthy();
     expect(line().textContent).toContain("github__write_file");
-    act(() =>
-      applyMcpEvent({ type: "mcp_share_approval_resolved", approval_id: "one", decision: "deny" }),
-    );
+    resolve("two");
     expect(line().textContent).toBe("");
   });
 });

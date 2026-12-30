@@ -244,6 +244,8 @@ export async function loadMcpApprovals(): Promise<void> {
       throw new Error(`The daemon answered \`${response.type}\`, not the pending approvals.`);
     }
     hub.set({ approvals: sortApprovals(response.approvals) });
+    const waiting = new Set(response.approvals.map((approval) => approval.approval_id));
+    for (const [id, answer] of answering) if (!waiting.has(id)) answer.settled = true;
   } catch (error) {
     if (!hub.inFront()) return;
     // The inbox must not block on a nicety; the event stream will repair it.
@@ -256,17 +258,23 @@ export async function loadMcpApprovals(): Promise<void> {
   }
 }
 
+/** The answers on their way, and whether the computer has since said that request is over. */
+const answering = new Map<string, { settled: boolean }>();
+
 /**
  * Approves or denies one shared tool call.
  *
- * The card disappears immediately; a rejection restores it so the owner never
- * believes a call ran when it did not.
+ * The card disappears immediately; a rejection puts that one request back in
+ * the queue as it is by then, so the owner never believes a call ran when it
+ * did not. One that was answered elsewhere or ran out meanwhile stays away.
  */
 export async function respondMcpApproval(
   approvalId: string,
   decision: "approve" | "deny" | "cancel",
 ): Promise<boolean> {
-  const before = state.approvals;
+  const asked = state.approvals.find((approval) => approval.approval_id === approvalId);
+  const answer = { settled: false };
+  answering.set(approvalId, answer);
   const hub = thisHub();
   hub.set({
     approvals: state.approvals.filter((approval) => approval.approval_id !== approvalId),
@@ -278,13 +286,18 @@ export async function respondMcpApproval(
     const proto = toProtoError(error);
     // Restored only while the same computer is in front: its cards are not
     // another computer's to show.
-    hub.set({ approvals: before });
+    if (asked && !answer.settled && pendingMcpApprovals([asked]).length > 0) {
+      const others = state.approvals.filter((approval) => approval.approval_id !== approvalId);
+      hub.set({ approvals: sortApprovals([...others, asked]) });
+    }
     pushToast({
       title: i18n.t("shell:mcp.answerFailed"),
       description: joinSentences([proto.message, i18n.t("shell:mcp.callBlocked"), proto.hint]),
       variant: "error",
     });
     return false;
+  } finally {
+    if (answering.get(approvalId) === answer) answering.delete(approvalId);
   }
 }
 
@@ -385,6 +398,8 @@ export function applyMcpEvent(event: Event): void {
     return;
   }
   if (event.type === "mcp_share_approval_resolved") {
+    const answer = answering.get(event.approval_id);
+    if (answer) answer.settled = true;
     set({
       approvals: state.approvals.filter((approval) => approval.approval_id !== event.approval_id),
     });

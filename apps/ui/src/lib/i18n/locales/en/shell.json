@@ -37,6 +37,7 @@
     "theHost": "the host",
     "mayNotHaveSent": "This may not have reached {{host}}.",
     "mayNotHaveSentHint": "The thread updates here if it did. Try again if nothing changes.",
+    "openThread": "Open thread",
     "settle": "Settling failed on {{host}}.",
     "pin": "Pinning failed on {{host}}.",
     "unpin": "Unpinning failed on {{host}}.",

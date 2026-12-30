@@ -224,6 +224,31 @@ function lineOf(key: MachineKey | null, threadId: ThreadId): string {
   return key === null ? threadId : scopedThreadId(key, threadId);
 }
 
+/**
+ * When a thread joined `groupId` on its own computer, or null while it is not in
+ * it. Asked there when its row does not say so here: the row comes apart from
+ * the answer to the join, and another device may have moved the thread since.
+ */
+async function joinedAt(
+  key: MachineKey,
+  threadId: ThreadId,
+  groupId: string,
+): Promise<string | null> {
+  const slice = sliceIn(key, getState());
+  let group = slice?.threads[threadId]?.group;
+  if (group?.id !== groupId) {
+    const answer = await clientFor(key)?.request({
+      type: "get_thread",
+      thread_id: threadId,
+      since_seq: slice?.threadSeqs[threadId] ?? 0,
+      tail_turns: 1,
+      skip_summaries: true,
+    });
+    group = answer?.summary.group;
+  }
+  return group?.id === groupId ? group.joined_at : null;
+}
+
 /** A thread as it reads in `group` (in none with `null`), joined at `at` if it was not in it. */
 function joining(group: ThreadGroup | null, at: string): PatchPlan["changes"][number]["change"] {
   return (thread) => {
@@ -375,7 +400,8 @@ export function newestJoin(group: MergedGroup, key: MachineKey, state: AppState)
  * Takes every thread out of a group, on every computer with a member. A
  * computer this device cannot reach now is asked when it is back, for the
  * members it had then. A member whose join is still on its way has no time to
- * go by yet: once the join is answered, it is taken out by itself.
+ * go by yet: once the join is answered, a second request goes by the time of
+ * that one. Neither touches a thread that is in another group by then.
  */
 export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
   const state = getState();
@@ -415,8 +441,13 @@ export async function ungroupThreadGroup(group: MergedGroup): Promise<boolean> {
         // Not one whose join was refused: it may still be in another group.
         const listed = sliceIn(key, getState())?.threads[threadId]?.group?.id;
         const joined = taken.get(lineOf(key, threadId)) === group.id || listed === group.id;
-        if (!joined) continue;
-        await client?.request({ type: "set_thread_group", thread_id: threadId, group: null });
+        const at = joined ? await joinedAt(key, threadId, group.id) : null;
+        if (at === null) continue;
+        await client?.request({
+          type: "ungroup_threads",
+          group_id: group.id,
+          joined_before: at,
+        });
         setBounded(taken, lineOf(key, threadId), null, TAKEN_MAX);
       }
       return true;

@@ -22173,8 +22173,13 @@ early, through one overlay for the whole list.
 - **Nothing shows early where it could be a lie.** The computer must be online, and a settle, archive or
   snooze the daemon may refuse waits for the answer. A settle that shows early gives way if the agent
   starts to work, and anything that hides a thread gives way the moment the thread newly needs the person.
-- **"Settle and next" moves on at the press.** A refusal comes back to the thread, unless the person has
-  gone somewhere else, a new-thread draft included. A lost answer is not a refusal.
+- **"Settle and next" moves on at the press.** A refusal comes back to the thread only while the person has
+  done nothing since: no key, press or dictated word, and nothing else opened. The next thread's box has the
+  focus by then, so going back in the middle of a sentence would put the rest of it, and the Enter, in the
+  other thread. Otherwise they stay, and the notice of the refusal offers to open the thread. A lost answer
+  is not a refusal: what the request answered decides, never what the list shows by then. Whatever else moves
+  the person when an answer comes (send and next, a fork or a side chat that is ready) leaves them where they
+  are writing too.
 - **Undo comes with the action.** It shows the old place at once and sends its requests after the action's
   own answer. A patch over a field an earlier patch still holds is not judged until that one ends, so an
   Undo never reads as done before the action it undoes was seen.
@@ -22182,7 +22187,9 @@ early, through one overlay for the whole list.
   keys picked at the press, so the order they land in does not matter. Joining a group still goes one by
   one, because a group lists its threads in the order they joined.
 - **An ungroup goes by the daemon's join times only.** A join still on its way shows with this device's
-  time, which must never be the cutoff: that thread is taken out by itself once its join is answered.
+  time, which must never be the cutoff. Once that join is answered, a second ungroup goes by the time its
+  computer gave it, read from there if the row does not say it yet. An ungroup names the group, so a thread
+  that another device moved to another group meanwhile stays there.
 
 ### Consequences
 
