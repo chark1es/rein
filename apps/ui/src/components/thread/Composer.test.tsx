@@ -243,7 +243,7 @@ vi.mock("@/features/attachments/use-attachments", () => ({
   useAttachmentDrafts: (...args: Parameters<typeof mock.attachments>) => mock.attachments(...args),
   readTray: () => {
     const files = mock.restoredAttachments;
-    return { keys: files.map((_, index) => `att-${index}`), attachments: [...files] };
+    return { keys: files.map((_, index) => `restored-${index}`), attachments: [...files] };
   },
   takeFiles: (_tray: string, keys: string[]) => {
     if (keys.length > 0) mock.clearTray();
@@ -1214,6 +1214,25 @@ describe("Composer drafts and history", () => {
       writeThreadDraft(HOST, THREAD, "from another tab");
       expect(inBox()).toBe(false);
       await answer("failed");
+    });
+
+    it("is not in the box any more once its picture was drawn on again", async () => {
+      const picture = {
+        id: "blob_plain",
+        name: "shot.png",
+        mime: "image/png",
+        size: 3,
+        path: "/srv/shot.png",
+        local_path: "",
+      };
+      mock.restoredAttachments.push(picture);
+      renderComposer();
+      const { inBox, answer } = await press("look at this");
+      expect(inBox()).toBe(true);
+      // The chip keeps its place and its key; its file is another.
+      mock.restoredAttachments[0] = { ...picture, id: "blob_drawn_on" };
+      expect(inBox()).toBe(false);
+      await answer("kept");
     });
 
     it("leaves the newer words alone", async () => {

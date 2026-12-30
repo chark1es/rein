@@ -463,5 +463,12 @@ export function CodeEditor({
     if (callbacks.current.takesFocus?.(pathRef.current)) view.current?.focus();
   }, [key, openNonce]);
 
-  return <div ref={host} className="h-full min-h-0 overflow-hidden" data-ide-editor="" />;
+  return (
+    <div
+      ref={host}
+      className="h-full min-h-0 overflow-hidden"
+      data-ide-editor=""
+      data-kept-words=""
+    />
+  );
 }

@@ -482,15 +482,7 @@ impl Harness for ClaudeCodeHarness {
         {
             spec.prompt_suggestions = None;
         }
-        if !spec.workspace.is_dir() {
-            return Err(HarnessError::Spawn {
-                harness: self.kind(),
-                message: format!(
-                    "workspace {} is not a directory on this host",
-                    spec.workspace.display()
-                ),
-            });
-        }
+        crate::agent_process::check_workspace(self.kind(), &spec.workspace).await?;
 
         // A CLI stopped between its `init` and saving the first prompt leaves
         // a transcript with no message. Claude can neither resume that id nor
@@ -504,49 +496,58 @@ impl Harness for ClaudeCodeHarness {
             });
         }
 
-        let mcp_token = spec
-            .env_overrides
-            .get(ENV_MCP_AUTH_TOKEN)
-            .or_else(|| spec.env_overrides.get(ENV_MCP_BEARER_TOKEN))
-            .map(String::as_str);
-        // Without a token the hub answers 401 and Claude Code falls back to
-        // OAuth discovery, which reports a misleading registration error and
-        // leaves the session without rein's tools. The session still starts.
-        if mcp_token.is_none()
-            && spec
+        // Private files and project settings can be on a network mount.
+        let (mut spec, mcp_config, instructions, settings) = crate::agent_process::prepare(self.kind(), move || {
+            let mcp_token = spec
+                .env_overrides
+                .get(ENV_MCP_AUTH_TOKEN)
+                .or_else(|| spec.env_overrides.get(ENV_MCP_BEARER_TOKEN))
+                .map(String::as_str);
+            // Without a token the hub answers 401 and Claude Code falls back to
+            // OAuth discovery, which reports a misleading registration error and
+            // leaves the session without rein's tools. The session still starts.
+            if mcp_token.is_none()
+                && spec
+                    .mcp_endpoint
+                    .as_deref()
+                    .is_some_and(|endpoint| !endpoint.trim().is_empty())
+            {
+                tracing::warn!(
+                    target: "rein_harness::claude",
+                    "Claude Code was given rein's MCP endpoint without a token; rein's tools will be unavailable"
+                );
+            }
+            // Configs a crashed daemon left behind hold a live bearer token.
+            private_files::sweep_if_due();
+            let mcp_config = spec
                 .mcp_endpoint
                 .as_deref()
-                .is_some_and(|endpoint| !endpoint.trim().is_empty())
-        {
-            tracing::warn!(
-                target: "rein_harness::claude",
-                "Claude Code was given rein's MCP endpoint without a token; rein's tools will be unavailable"
+                .filter(|endpoint| !endpoint.trim().is_empty())
+                .map(|endpoint| write_mcp_config(endpoint, mcp_token))
+                .transpose()?;
+            // The person's instruction layers and rein core (ADR-242) ride the
+            // CLI's appended system prompt. Memory never does: the CLI freezes
+            // that prompt per conversation, so notes go with the messages
+            // (ADR-243). It is read from a 0600 file that lives as long as the
+            // session, never from argv, where `ps` could read it. A file that
+            // cannot be written starts Claude without it; the session answers
+            // `false` from `instruction_channel_applied` and the daemon sends the
+            // block with the first message instead.
+            let instructions = prepare_session_instructions(
+                &compose_session_instructions(
+                    spec.stable_instructions
+                        .as_ref()
+                        .map(|stable| stable.text.as_str()),
+                ),
+                None,
             );
-        }
-        // Configs a crashed daemon left behind hold a live bearer token.
-        private_files::sweep_if_due();
-        let mcp_config = spec
-            .mcp_endpoint
-            .as_deref()
-            .filter(|endpoint| !endpoint.trim().is_empty())
-            .map(|endpoint| write_mcp_config(endpoint, mcp_token))
-            .transpose()?;
-        // The person's instruction layers and rein core (ADR-242) ride the
-        // CLI's appended system prompt. Memory never does: the CLI freezes
-        // that prompt per conversation, so notes go with the messages
-        // (ADR-243). It is read from a 0600 file that lives as long as the
-        // session, never from argv, where `ps` could read it. A file that
-        // cannot be written starts Claude without it; the session answers
-        // `false` from `instruction_channel_applied` and the daemon sends the
-        // block with the first message instead.
-        let instructions = prepare_session_instructions(
-            &compose_session_instructions(
-                spec.stable_instructions
-                    .as_ref()
-                    .map(|stable| stable.text.as_str()),
-            ),
-            None,
-        );
+            let settings = if spec.foreign {
+                transcript::config_home(&spec).and_then(|config| language_servers::left_out(&config))
+            } else {
+                None
+            };
+            Ok::<_, HarnessError>((spec, mcp_config, instructions, settings))
+        }).await??;
         // The snapshot switch (ADR-243) goes only to a CLI that knows it, and
         // only with an appended file: without one, the conversation would
         // lose rein core entirely instead of replaying its recorded prompt.
@@ -578,10 +579,7 @@ impl Harness for ClaudeCodeHarness {
             mcp_config.as_ref().map(|config| config.path()),
             instructions.as_ref().map(|file| file.path()),
         ));
-        if spec.foreign
-            && let Some(settings) = transcript::config_home(&spec)
-                .and_then(|config| language_servers::left_out(&config))
-        {
+        if let Some(settings) = settings {
             command.arg("--settings").arg(settings);
         }
 
@@ -600,11 +598,14 @@ impl Harness for ClaudeCodeHarness {
         // Last: the administrator's value wins over the session's own.
         program.apply_env(&mut command);
 
-        let mut child =
-            crate::agent_process::spawn(command).map_err(|error| HarnessError::Spawn {
-                harness: self.kind(),
-                message: format!("failed to spawn {}: {error}", install.path.display()),
-            })?;
+        let mut child = crate::agent_process::on_worker(self.kind(), move || {
+            crate::agent_process::spawn(command)
+        })
+        .await?
+        .map_err(|error| HarnessError::Spawn {
+            harness: self.kind(),
+            message: format!("failed to spawn {}: {error}", install.path.display()),
+        })?;
         let pid = child.id().ok_or_else(|| HarnessError::Spawn {
             harness: self.kind(),
             message: "claude exited before it reported a process id".into(),

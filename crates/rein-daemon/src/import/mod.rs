@@ -11,12 +11,13 @@
 
 mod claude;
 mod codex;
+mod input;
+mod names;
 mod record;
 mod session;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,7 +28,9 @@ use rein_protocol::{
 };
 use tokio::sync::{Mutex, broadcast};
 
+use self::input::Budget;
 use crate::journal::Journal;
+use crate::process_tree::Cancel;
 use crate::projects::ProjectService;
 use crate::threads::{ImportedThreadMessage, NewImportedThread, ThreadManager};
 
@@ -43,7 +46,7 @@ pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Kept text and metadata may not exceed this per conversation.
 pub const MAX_KEPT_BYTES: usize = 32 * 1024 * 1024;
 
-/// Records in one transcript before it is skipped entirely.
+/// Message records in one transcript before it is skipped entirely.
 pub const MAX_RECORDS: usize = 100_000;
 
 /// Most messages kept from one conversation.
@@ -55,13 +58,53 @@ const RECOMMENDED_AGE_DAYS: i64 = 30;
 /// How many conversations a recommended project needs.
 const RECOMMENDED_CONVERSATIONS: u32 = 3;
 
+/// Remember a bounded number of failed attempts, only to give other
+/// transcripts priority on the next attempt. Never treat a failure as a claim.
+const MAX_DEFERRED: usize = 2_000;
+
 /// A candidate transcript on disk.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Candidate {
     source: ImportSource,
     path: PathBuf,
     size: u64,
     mtime: DateTime<Utc>,
+}
+
+/// Oldest attempt first. An unchanged failure moves to the back on
+/// every retry. Revisions absent from this list take priority.
+#[derive(Clone, Default)]
+struct RetryOrder(VecDeque<Candidate>);
+
+impl RetryOrder {
+    fn defer(&mut self, candidate: Candidate) {
+        if self.0.len() == MAX_DEFERRED {
+            self.0.pop_front();
+        }
+        self.0.push_back(candidate);
+    }
+
+    fn order(&self, candidates: &mut [Candidate]) {
+        if self.0.is_empty() {
+            return;
+        }
+        // Later occurrences replace earlier attempts at the same revision.
+        let last: HashMap<_, _> = self
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, file)| (file, i))
+            .collect();
+        // If even the retry history fills up, continue after the last
+        // attempt instead of letting evicted newer files start over.
+        if last.len() == MAX_DEFERRED
+            && let Some(last) = self.0.back()
+            && let Some(index) = candidates.iter().position(|candidate| candidate == last)
+        {
+            candidates.rotate_left(index + 1);
+        }
+        candidates.sort_by_cached_key(|file| last.get(file).copied());
+    }
 }
 
 /// What a cheap head read of a transcript tells us before parsing it.
@@ -95,6 +138,9 @@ pub(crate) struct Peek {
 pub(crate) enum SkipReason {
     /// The file could not be opened or read.
     Unreadable,
+    MissingDecoder,
+    BadStream,
+    ByteLimit,
     /// No record named a working directory.
     NoWorkingDirectory,
     /// The conversation has no visible message.
@@ -114,11 +160,18 @@ impl SkipReason {
 
     fn message(self) -> &'static str {
         match self {
+            Self::MissingDecoder => {
+                "Reading compressed Codex history requires zstd on this computer."
+            }
+            Self::BadStream => "a compressed Codex transcript could not be decoded",
+            Self::ByteLimit => "a transcript exceeded the 4 GiB file or project limit",
             Self::Unreadable => "a transcript could not be read",
             Self::NoWorkingDirectory => "a transcript named no working folder",
             Self::Empty => "an empty conversation was skipped",
             Self::OnlyCommands => "a conversation with only commands was skipped",
-            Self::TooManyRecords => "a transcript had more than 100,000 records",
+            Self::TooManyRecords => {
+                "a transcript exceeded 100,000 message records or 1,000,000 lines"
+            }
             Self::TooMuchText => {
                 "a conversation needed more text than an import keeps (32 MiB kept, 48 MiB per record)"
             }
@@ -216,6 +269,12 @@ impl History {
     /// released and later messages are ignored, so one oversized conversation
     /// cannot grow memory toward the size of its file.
     pub(crate) fn push(&mut self, message: KeptMessage) {
+        let request = message.role == MessageRole::User;
+        self.push_message(message, request);
+    }
+
+    /// Some user-role messages are commands or setup, not requests.
+    fn push_message(&mut self, message: KeptMessage, request: bool) {
         if self.overflow {
             return;
         }
@@ -223,7 +282,7 @@ impl History {
         if self.first_at.is_none() {
             self.first_at = Some(message.at);
         }
-        if message.role == MessageRole::User && self.first_user.is_none() {
+        if request && self.first_user.is_none() {
             self.first_position = Some(self.total);
             self.first_user = Some(message.clone());
         }
@@ -348,6 +407,7 @@ fn truncate_on_char(mut text: String, bytes: usize) -> String {
     }
     text.truncate(cut);
     text.push('…');
+    text.shrink_to_fit();
     text
 }
 
@@ -557,10 +617,9 @@ fn imported_key(source: ImportSource, session_id: Option<&str>, path: &Path, siz
 /// One accepted transcript in a project group.
 #[derive(Clone, Debug)]
 struct ConversationFile {
-    source: ImportSource,
-    path: PathBuf,
-    size: u64,
+    candidate: Candidate,
     already_imported: bool,
+    codex_names: Option<Arc<names::CodexNames>>,
     /// The checkout this conversation belongs to, when it differed from the
     /// folder the conversation ran in.
     project_path: Option<String>,
@@ -591,13 +650,13 @@ enum Admission {
 impl Group {
     /// Counts one not-yet-imported transcript against the per-project limits.
     fn admit(&mut self, size: u64) -> Admission {
-        self.attempts = self.attempts.saturating_add(1);
-        if self.attempts > MAX_CONVERSATIONS_PER_PROJECT {
+        if self.attempts >= MAX_CONVERSATIONS_PER_PROJECT {
             return Admission::TooMany;
         }
         if self.bytes.saturating_add(size) > MAX_PROJECT_BYTES {
             return Admission::TooLarge;
         }
+        self.attempts += 1;
         self.bytes = self.bytes.saturating_add(size);
         Admission::Accepted
     }
@@ -631,6 +690,7 @@ pub struct ImportService {
 }
 
 struct ImportState {
+    retry_last: Arc<RetryOrder>,
     progress: Option<ImportProgress>,
     running: bool,
 }
@@ -697,6 +757,7 @@ impl ImportService {
             state: Arc::new(Mutex::new(ImportState {
                 progress: None,
                 running: false,
+                retry_last: Arc::default(),
             })),
             single: Mutex::new(()),
         }
@@ -738,6 +799,7 @@ impl ImportService {
         };
         let imported = ImportedSources {
             owned: owned_keys(self.journal.as_ref()).await,
+            retry_last: Arc::clone(&self.state.lock().await.retry_last),
             ..imported
         };
         let registered: HashSet<PathBuf> = self
@@ -751,8 +813,17 @@ impl ImportService {
         let claude_home = self.claude_home.clone();
         let codex_home = self.codex_home.clone();
         let home_warnings = self.home_warnings.clone();
+        let heads = Heads::default();
+        let _stop = StopOnDrop(heads.cancel.clone());
         let result = tokio::task::spawn_blocking(move || {
-            scan_blocking(&home, &claude_home, &codex_home, &imported, &registered)
+            scan_blocking(
+                &home,
+                &claude_home,
+                &codex_home,
+                &imported,
+                &registered,
+                heads,
+            )
         })
         .await;
         match result {
@@ -844,7 +915,6 @@ impl ImportService {
             progress: progress.clone(),
         });
         let service = ImportRunner {
-            journal: Arc::clone(&self.journal),
             projects: Arc::clone(&self.projects),
             threads: Arc::clone(&self.threads),
             host: self.host.clone(),
@@ -874,7 +944,6 @@ async fn owned_keys(journal: &dyn Journal) -> HashSet<String> {
 }
 
 struct ImportRunner {
-    journal: Arc<dyn Journal>,
     projects: Arc<ProjectService>,
     threads: Arc<ThreadManager>,
     host: HostId,
@@ -891,6 +960,7 @@ struct ImportRunner {
 impl ImportRunner {
     async fn run(self, groups: Vec<Group>, progress: ImportProgress) {
         let mut progress = progress;
+        let mut retry_last = Arc::clone(&self.state.lock().await.retry_last);
         progress.warnings.extend(self.warnings.iter().cloned());
         let registered = self
             .projects
@@ -912,6 +982,7 @@ impl ImportRunner {
             {
                 progress.warnings.push(warning);
             }
+            let mut remaining = MAX_PROJECT_BYTES;
             for file in group.files {
                 if file.already_imported {
                     progress.conversations_done += 1;
@@ -919,7 +990,20 @@ impl ImportRunner {
                     self.publish(&progress).await;
                     continue;
                 }
-                let result = self.import_one(&file).await;
+                let before = remaining;
+                let result = if before == 0 {
+                    Err(ImportFailure::Skipped(SkipReason::ByteLimit))
+                } else {
+                    self.import_one(&file, &mut remaining).await
+                };
+                // A usable head can hide a bad tail or a late owned id. A
+                // retry still reads at most one batch, but these revisions
+                // no longer fill it ahead of files we have never tried.
+                if !matches!(result, Ok(Imported::Created))
+                    && (remaining > 0 || before == MAX_PROJECT_BYTES)
+                {
+                    Arc::make_mut(&mut retry_last).defer(file.candidate);
+                }
                 progress.conversations_done += 1;
                 match result {
                     Ok(Imported::Created) => progress.imported += 1,
@@ -943,6 +1027,7 @@ impl ImportRunner {
             progress.projects_done += 1;
             self.publish(&progress).await;
         }
+        self.state.lock().await.retry_last = retry_last;
         progress.running = false;
         progress.current_project = None;
         progress.finished_at = Some(Utc::now());
@@ -952,18 +1037,15 @@ impl ImportRunner {
     }
 
     /// Parses and creates one thread.
-    async fn import_one(&self, file: &ConversationFile) -> Result<Imported, ImportFailure> {
-        let Some(request) = prepare(file, &self.host, &self.home).await? else {
+    async fn import_one(
+        &self,
+        file: &ConversationFile,
+        remaining: &mut u64,
+    ) -> Result<Imported, ImportFailure> {
+        let Some(request) = prepare(file, &self.host, &self.home, remaining).await? else {
             return Ok(Imported::Nothing);
         };
-        // The whole file can name another conversation than its head did, and
-        // a thread may have picked it up since the scan.
-        if owned_keys(self.journal.as_ref())
-            .await
-            .contains(&request.source_key)
-        {
-            return Ok(Imported::AlreadyClaimed);
-        }
+        // The journal checks the parsed session under the claim's write lock.
         self.threads
             .import_thread(request)
             .await
@@ -1013,13 +1095,14 @@ async fn prepare(
     file: &ConversationFile,
     host: &HostId,
     home: &Path,
+    remaining: &mut u64,
 ) -> Result<Option<NewImportedThread>, ImportFailure> {
     // Parsing streams a whole transcript from disk. It runs off the async
     // runtime, the same way a discovery scan does, so a long conversation
     // cannot hold a worker thread that other requests need.
-    let path = file.path.clone();
-    let source = file.source;
-    let parsed = match parse_off_runtime(source, path).await {
+    let path = file.candidate.path.clone();
+    let source = file.candidate.source;
+    let parsed = match parse_off_runtime(source, path, remaining, file.codex_names.clone()).await {
         Ok(parsed) => parsed,
         Err(failure) => return Err(failure),
     };
@@ -1061,12 +1144,12 @@ async fn prepare(
     let claim_key = imported_key(
         parsed.source,
         parsed.session_id.as_deref(),
-        &file.path,
-        file.size,
+        &file.candidate.path,
+        file.candidate.size,
     );
     Ok(Some(NewImportedThread {
         host: host.clone(),
-        harness: file.source.harness(),
+        harness: file.candidate.source.harness(),
         workspace_path: parsed.cwd.display().to_string(),
         project_path: file.project_path.clone(),
         model: parsed.model.unwrap_or_default(),
@@ -1085,6 +1168,16 @@ async fn prepare(
     }))
 }
 
+/// Dropping an async task does not stop its blocking reader. Check the
+/// flag before each buffer refill and before opening another transcript.
+struct StopOnDrop(Cancel);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Parses one transcript on the blocking pool.
 ///
 /// The parsers use ordinary blocking file I/O. Running them inline would stall
@@ -1093,15 +1186,32 @@ async fn prepare(
 async fn parse_off_runtime(
     source: ImportSource,
     path: PathBuf,
+    remaining: &mut u64,
+    codex_names: Option<Arc<names::CodexNames>>,
 ) -> Result<ParsedConversation, ImportFailure> {
-    let parsed = tokio::task::spawn_blocking(move || match source {
-        ImportSource::ClaudeCode => claude::parse(&path),
-        ImportSource::Codex => codex::parse(&path),
+    let budget = Budget::new(*remaining);
+    let _stop = StopOnDrop(budget.cancel.clone());
+    let parsed = tokio::task::spawn_blocking(move || {
+        let result = match source {
+            ImportSource::ClaudeCode => claude::parse_with_budget(&path, &budget),
+            ImportSource::Codex => codex::parse_with_budget(&path, &budget).map(|mut parsed| {
+                if let Some(title) = codex_names
+                    .as_ref()
+                    .and_then(|names| names.get(parsed.session_id.as_deref()))
+                {
+                    parsed.title = title.to_owned();
+                }
+                parsed
+            }),
+        };
+        (result, budget.remaining.get())
     })
     .await;
     match parsed {
-        Ok(Ok(conversation)) => Ok(conversation),
-        Ok(Err(reason)) => Err(ImportFailure::Skipped(reason)),
+        Ok((result, left)) => {
+            *remaining = left;
+            result.map_err(ImportFailure::Skipped)
+        }
         Err(error) => {
             tracing::warn!(%error, "a transcript parser did not finish");
             Err(ImportFailure::Failed)
@@ -1126,6 +1236,8 @@ fn canonical(path: &str) -> PathBuf {
 /// The source conversations this daemon already imported.
 #[derive(Default)]
 pub(crate) struct ImportedSources {
+    /// Ordering hints only. A changed file regains its normal priority.
+    retry_last: Arc<RetryOrder>,
     /// Every claimed source key.
     keys: HashSet<String>,
     /// Every claim stored for each transcript path, oldest first.
@@ -1250,11 +1362,13 @@ fn scan_blocking(
     codex_home: &Path,
     imported: &ImportedSources,
     registered: &HashSet<PathBuf>,
+    mut heads: Heads,
 ) -> ScanOutcome {
     let mut warnings = Vec::new();
-    let candidates = discover_all(claude_home, codex_home, &mut warnings);
+    let mut candidates = discover_all(claude_home, codex_home, &mut warnings, &heads.cancel);
+    imported.retry_last.order(&mut candidates);
+    let codex_names = Arc::new(names::CodexNames::new(codex_home));
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
-    let mut identities: HashMap<PathBuf, Option<GitGroup>> = HashMap::new();
     // Claude keeps one folder per working directory, so once a project's quota
     // is full its other transcripts are not read at all. The folder maps to the
     // group whose quota filled, so an already-imported transcript in it is
@@ -1263,6 +1377,9 @@ fn scan_blocking(
     #[cfg(test)]
     let mut peeks = 0u64;
     for candidate in candidates {
+        if heads.cancel.is_cancelled() {
+            break;
+        }
         let folder = candidate
             .path
             .parent()
@@ -1276,10 +1393,9 @@ fn scan_blocking(
                 && let Some(group) = groups.get_mut(key)
             {
                 group.files.push(ConversationFile {
-                    source: candidate.source,
-                    path: candidate.path,
-                    size: candidate.size,
+                    candidate,
                     already_imported: true,
+                    codex_names: None,
                     project_path: None,
                 });
             }
@@ -1289,9 +1405,9 @@ fn scan_blocking(
         {
             peeks += 1;
         }
-        let located = match examine(&candidate, home, imported, &mut identities) {
+        let located = match examine(&candidate, home, imported, &mut heads) {
             Examined::Located(located) => *located,
-            Examined::Hidden => continue,
+            Examined::Hidden | Examined::Commands => continue,
             Examined::Unusable(warning) => {
                 warnings.push(warning);
                 continue;
@@ -1334,7 +1450,7 @@ fn scan_blocking(
                     if !group.limited_count {
                         group.limited_count = true;
                         warnings.push(format!(
-                            "{} has more than {MAX_CONVERSATIONS_PER_PROJECT} conversations; only the newest are offered.",
+                            "{} has more than {MAX_CONVERSATIONS_PER_PROJECT} conversations; only one batch is offered.",
                             group.name
                         ));
                     }
@@ -1359,10 +1475,10 @@ fn scan_blocking(
             }
         }
         group.files.push(ConversationFile {
-            source: candidate.source,
-            path: candidate.path,
-            size: candidate.size,
             already_imported,
+            codex_names: (candidate.source == ImportSource::Codex)
+                .then(|| Arc::clone(&codex_names)),
+            candidate,
             project_path,
         });
     }
@@ -1418,11 +1534,23 @@ fn discover_all(
     claude_home: &Path,
     codex_home: &Path,
     warnings: &mut Vec<String>,
+    cancel: &Cancel,
 ) -> Vec<Candidate> {
     let mut candidates = scan_sources(warnings, |source, warnings| match source {
-        ImportSource::ClaudeCode => discover(claude_home.join("projects"), source, false, warnings),
-        ImportSource::Codex => discover(codex_home.join("sessions"), source, true, warnings),
+        ImportSource::ClaudeCode => discover(
+            claude_home.join("projects"),
+            source,
+            false,
+            warnings,
+            cancel,
+        ),
+        ImportSource::Codex => {
+            discover(codex_home.join("sessions"), source, true, warnings, cancel)
+        }
     });
+    if cancel.is_cancelled() {
+        return Vec::new();
+    }
     candidates.retain(|candidate| {
         if candidate.size > MAX_FILE_BYTES {
             warnings.push("A transcript larger than 4 GiB was skipped.".to_owned());
@@ -1485,8 +1613,18 @@ enum Examined {
     Located(Box<Located>),
     /// Nothing to offer, and nothing the person needs to hear about.
     Hidden,
+    Commands,
     /// Not importable, and why.
     Unusable(String),
+}
+
+/// Shared only within one scan. If zstd is absent, make one failed
+/// process launch, even for an archive containing many rollouts.
+#[derive(Default)]
+struct Heads {
+    identities: HashMap<PathBuf, Option<GitGroup>>,
+    cancel: Cancel,
+    missing_decoder: bool,
 }
 
 /// Reads one transcript's head and decides whether it may be offered at all.
@@ -1494,14 +1632,34 @@ fn examine(
     candidate: &Candidate,
     home: &Path,
     imported: &ImportedSources,
-    identities: &mut HashMap<PathBuf, Option<GitGroup>>,
+    heads: &mut Heads,
 ) -> Examined {
-    let peek = match candidate.source {
-        ImportSource::ClaudeCode => claude::peek(&candidate.path),
-        ImportSource::Codex => codex::peek(&candidate.path),
+    let bytes = Budget {
+        remaining: MAX_FILE_BYTES.into(),
+        cancel: heads.cancel.clone(),
     };
-    let Some(peek) = peek else {
-        return Examined::Unusable(format!("Could not read {}.", candidate.path.display()));
+    let peek = match candidate.source {
+        ImportSource::ClaudeCode => claude::peek(&candidate.path, &bytes),
+        ImportSource::Codex if heads.missing_decoder && input::compressed(&candidate.path) => {
+            Err(SkipReason::MissingDecoder)
+        }
+        ImportSource::Codex => codex::peek(&candidate.path, &bytes),
+    };
+    let peek = match peek {
+        Ok(peek) => peek,
+        Err(SkipReason::Empty) => return Examined::Hidden,
+        Err(SkipReason::OnlyCommands) => return Examined::Commands,
+        Err(reason @ SkipReason::MissingDecoder) => {
+            heads.missing_decoder = true;
+            return Examined::Unusable(reason.message().to_owned());
+        }
+        Err(reason) => {
+            return Examined::Unusable(format!(
+                "{} ({})",
+                reason.message(),
+                candidate.path.display()
+            ));
+        }
     };
     // A session that only wrote setup metadata has no conversation to offer,
     // and must not use up the project's quota.
@@ -1514,7 +1672,8 @@ fn examine(
             peek.cwd.display()
         ));
     }
-    let identity = identities
+    let identity = heads
+        .identities
         .entry(peek.cwd.clone())
         .or_insert_with(|| git_group(&peek.cwd));
     let (key, path, name, git, project_path) = match identity {
@@ -1555,6 +1714,26 @@ fn examine(
     }))
 }
 
+/// Check between entries, including failed entries, before asking the
+/// filesystem for another one. Both source walks share the same flag.
+fn directory_entries(
+    path: impl AsRef<Path>,
+    cancel: &Cancel,
+) -> std::io::Result<impl Iterator<Item = std::fs::DirEntry>> {
+    if cancel.is_cancelled() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    let mut entries = std::fs::read_dir(path)?;
+    Ok(std::iter::from_fn(move || {
+        if cancel.is_cancelled() {
+            None
+        } else {
+            entries.next()
+        }
+    })
+    .flatten())
+}
+
 /// Lists transcripts under one harness root.
 ///
 /// Claude keeps `projects/<project>/*.jsonl`; Codex keeps
@@ -1564,43 +1743,44 @@ fn discover(
     source: ImportSource,
     codex: bool,
     warnings: &mut Vec<String>,
+    cancel: &Cancel,
 ) -> Vec<Candidate> {
     let mut candidates = Vec::new();
-    if !root.is_dir() {
+    if cancel.is_cancelled() || !root.is_dir() {
         return candidates;
     }
     if codex {
-        let Ok(years) = std::fs::read_dir(&root) else {
+        let Ok(years) = directory_entries(&root, cancel) else {
             warnings.push(format!("Could not read {}.", root.display()));
             return candidates;
         };
-        for year in years.flatten() {
+        for year in years {
             if !year.path().is_dir() {
                 continue;
             }
-            let Ok(months) = std::fs::read_dir(year.path()) else {
+            let Ok(months) = directory_entries(year.path(), cancel) else {
                 continue;
             };
-            for month in months.flatten() {
+            for month in months {
                 if !month.path().is_dir() {
                     continue;
                 }
-                let Ok(days) = std::fs::read_dir(month.path()) else {
+                let Ok(days) = directory_entries(month.path(), cancel) else {
                     continue;
                 };
-                for day in days.flatten() {
-                    collect_files(&day.path(), source, true, &mut candidates);
+                for day in days {
+                    collect_files(&day.path(), source, true, &mut candidates, cancel);
                 }
             }
         }
     } else {
-        let Ok(projects) = std::fs::read_dir(&root) else {
+        let Ok(projects) = directory_entries(&root, cancel) else {
             warnings.push(format!("Could not read {}.", root.display()));
             return candidates;
         };
-        for project in projects.flatten() {
+        for project in projects {
             if project.path().is_dir() {
-                collect_files(&project.path(), source, false, &mut candidates);
+                collect_files(&project.path(), source, false, &mut candidates, cancel);
             }
         }
     }
@@ -1612,18 +1792,20 @@ fn collect_files(
     source: ImportSource,
     rollout_only: bool,
     out: &mut Vec<Candidate>,
+    cancel: &Cancel,
 ) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
+    let Ok(entries) = directory_entries(directory, cancel) else {
         return;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.ends_with(".jsonl") {
-            continue;
-        }
-        if rollout_only && !name.starts_with("rollout-") {
+        if rollout_only {
+            if !name.starts_with("rollout-") || codex::rollout_stem(&name).is_none() {
+                continue;
+            }
+        } else if !name.ends_with(".jsonl") {
             continue;
         }
         let Ok(metadata) = std::fs::metadata(&path) else {
@@ -1644,12 +1826,6 @@ fn collect_files(
             mtime,
         });
     }
-}
-
-/// Opens a transcript for streaming, or reports it unreadable.
-pub(crate) fn open_reader(path: &Path) -> Result<BufReader<File>, SkipReason> {
-    let file = File::open(path).map_err(|_| SkipReason::Unreadable)?;
-    Ok(BufReader::new(file))
 }
 
 /// A record count that skips a transcript past the limit.
@@ -1680,6 +1856,28 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_discovery_stops_both_open_directory_walks() {
+        let home = tempfile::tempdir().unwrap();
+        let claude = home.path().join("projects/api");
+        let codex = home.path().join("sessions/2026/11/20");
+        for dir in [&claude, &codex] {
+            std::fs::create_dir_all(dir).unwrap();
+            for file in ["rollout-a.jsonl", "rollout-b.jsonl"] {
+                std::fs::write(dir.join(file), "{}").unwrap();
+            }
+        }
+        let heads = Heads::default();
+        let mut projects = directory_entries(&claude, &heads.cancel).unwrap();
+        let mut sessions = directory_entries(&codex, &heads.cancel).unwrap();
+        assert!(projects.next().is_some());
+        assert!(sessions.next().is_some());
+        drop(StopOnDrop(heads.cancel.clone()));
+        assert!(projects.next().is_none());
+        assert!(sessions.next().is_none());
+        assert!(directory_entries(&codex, &heads.cancel).is_err());
+    }
+
+    #[test]
     fn independent_walks_overlap_but_warnings_stay_in_source_order() {
         let (done, wait) = std::sync::mpsc::channel();
         let wait = std::sync::Mutex::new(wait);
@@ -1701,6 +1899,37 @@ mod tests {
             Vec::new()
         });
         assert_eq!(warnings, ["Claude", "Codex"]);
+    }
+
+    #[test]
+    fn retries_rotate_past_a_full_batch_and_a_full_attempt_history() {
+        let batch = MAX_CONVERSATIONS_PER_PROJECT as usize;
+        for count in [batch + 1, MAX_DEFERRED + batch + 1] {
+            let candidates = (0..count)
+                .map(|n| Candidate {
+                    path: PathBuf::from(format!("{n}.jsonl")),
+                    source: ImportSource::ClaudeCode,
+                    mtime: Utc::now(),
+                    size: 10,
+                })
+                .collect::<Vec<_>>();
+            let mut attempts = RetryOrder::default();
+            let mut tried = HashSet::new();
+            for _ in 0..count.div_ceil(batch) {
+                let mut scan = candidates.clone();
+                attempts.order(&mut scan);
+                for file in scan.into_iter().take(batch) {
+                    tried.insert(file.path.clone());
+                    attempts.defer(file);
+                }
+            }
+            assert_eq!(tried.len(), count);
+            assert!(attempts.0.len() <= MAX_DEFERRED);
+            let mut scan = candidates.clone();
+            attempts.order(&mut scan);
+            // The next retry starts with the least recently tried file.
+            assert_eq!(scan[0], candidates[batch * count.div_ceil(batch) % count]);
+        }
     }
 
     #[test]
@@ -2053,6 +2282,7 @@ mod tests {
             &home_path.join(".codex"),
             &imported,
             &HashSet::new(),
+            Heads::default(),
         );
         assert_eq!(outcome.scan.projects.len(), 1);
         assert_eq!(
@@ -2205,6 +2435,7 @@ mod tests {
             &home.path().join(".codex"),
             &imported,
             &HashSet::new(),
+            Heads::default(),
         );
         assert_eq!(outcome.scan.projects.len(), 1);
         assert_eq!(outcome.scan.projects[0].conversations, 2);
@@ -2272,6 +2503,7 @@ mod tests {
             &home.path().join(".codex"),
             &imported,
             &HashSet::new(),
+            Heads::default(),
         );
         assert_eq!(outcome.scan.projects.len(), 1);
         assert_eq!(outcome.scan.projects[0].conversations, 1);
@@ -2396,10 +2628,10 @@ mod tests {
             *heartbeat_mark.lock().expect("mark") = Some(Instant::now());
         });
         let parse_path = path.clone();
-        let parse =
-            tokio::spawn(
-                async move { parse_off_runtime(ImportSource::ClaudeCode, parse_path).await },
-            );
+        let parse = tokio::spawn(async move {
+            let mut remaining = MAX_PROJECT_BYTES;
+            parse_off_runtime(ImportSource::ClaudeCode, parse_path, &mut remaining, None).await
+        });
 
         let parsed = tokio::time::timeout(Duration::from_secs(20), parse)
             .await
@@ -2449,6 +2681,7 @@ mod tests {
                 &home.path().join(".codex"),
                 &imported,
                 &HashSet::new(),
+                Heads::default(),
             );
             outcome
                 .scan
@@ -2495,6 +2728,7 @@ mod tests {
             &home_path.join(".codex"),
             &ImportedSources::default(),
             &HashSet::new(),
+            Heads::default(),
         );
         assert_eq!(outcome.scan.projects.len(), 1);
         assert_eq!(
@@ -2526,6 +2760,7 @@ mod tests {
             &home_path.join(".codex"),
             &imported,
             &HashSet::new(),
+            Heads::default(),
         );
         assert_eq!(outcome.scan.projects[0].conversations, 101);
         assert_eq!(outcome.scan.projects[0].importable, 100);
@@ -2582,6 +2817,7 @@ mod tests {
             &home_path.join(".codex"),
             &imported,
             &HashSet::new(),
+            Heads::default(),
         );
         assert_eq!(
             outcome.peeks,

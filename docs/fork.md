@@ -152,6 +152,8 @@ and the session that answered keeps using the copy without being sent the
 history again. The handoff belongs to the next session: a restart, or that
 session dying, starts with the fork's history including the turn that output
 answered. A restart never tries to fork the source again.
+If Claude Code reports a new conversation after `/clear`, rein saves that
+conversation for the next restart and leaves the original copy alone.
 
 A native fork copies the provider's conversation. A [portable handoff](provider-switch.md#what-the-next-session-receives)
 carries visible messages and compact tool outcomes. Earlier attachments and raw tool state stay out, though the

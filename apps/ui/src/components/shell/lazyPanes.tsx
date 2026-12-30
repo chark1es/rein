@@ -31,9 +31,9 @@ import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
 import { closeGroupDialog, useGroupDialog } from "@/features/threads/groupDialogs";
 import { askToRunSetup, useSetupAsked } from "@/features/worktrees/worktreeSetup";
 import { useIsPhone } from "@/hooks/use-media-query";
-import { ensureNamespaces, type Namespace } from "@/lib/i18n";
+import { type Namespace, namespaceLoads } from "@/lib/i18n";
 import { useBackLayer } from "@/lib/platform/backStack";
-import { loadAhead } from "@/lib/platform/staleChunks";
+import { followImport, reloadPage } from "@/lib/platform/staleChunks";
 import { closeNewThread } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { RegionBoundary } from "./ErrorBoundaries";
@@ -100,40 +100,40 @@ export function lazyPane<P>(
   namespaces: readonly Namespace[] = [],
 ): LazyPane<P> {
   let ready: ComponentType<P> | null = null;
-  let inFlight: Promise<ComponentType<P>> | null = null;
-  // Somebody waits for the code that is on its way.
-  let wanted = false;
+  /** The load on its way, and whether somebody waits for it by now. */
+  let inFlight: { code: Promise<ComponentType<P>>; wanted: boolean } | null = null;
+  const start = () => {
+    const attempt = { wanted: false };
+    const code = (async () => load())();
+    const texts = namespaceLoads(namespaces);
+    for (const part of [code, ...texts]) followImport(part, () => attempt.wanted);
+    const all = (async () => {
+      let loaded: ComponentType<P> | undefined;
+      try {
+        [loaded] = await Promise.all([code, ...texts]);
+      } catch (error) {
+        throw new PaneLoadError(error);
+      }
+      // Vite resolves a failed import to nothing once a reload is under way.
+      if (!loaded) throw new PaneLoadError(undefined);
+      ready = loaded;
+      return loaded;
+    })();
+    const started = Object.assign(attempt, { code: all });
+    all.catch(() => {
+      if (inFlight === started) inFlight = null;
+    });
+    return started;
+  };
   const imported = (): Promise<ComponentType<P>> => {
     if (ready) return Promise.resolve(ready);
-    if (!inFlight) {
-      const attempt = (async () => {
-        let loaded: ComponentType<P> | undefined;
-        try {
-          const [component] = await Promise.all([load(), ensureNamespaces(namespaces)]);
-          loaded = component;
-        } catch (error) {
-          throw new PaneLoadError(error);
-        }
-        // Vite resolves a failed import to nothing once a reload is under way.
-        if (!loaded) throw new PaneLoadError(undefined);
-        ready = loaded;
-        return loaded;
-      })();
-      inFlight = attempt;
-      attempt.catch(() => {
-        if (inFlight !== attempt) return;
-        inFlight = null;
-        // After whoever loaded ahead has looked at it.
-        queueMicrotask(() => {
-          if (inFlight === null) wanted = false;
-        });
-      });
-    }
-    return inFlight;
+    inFlight ??= start();
+    return inFlight.code;
   };
   const demanded = (): Promise<ComponentType<P>> => {
-    wanted = true;
-    return imported();
+    const code = imported();
+    if (inFlight) inFlight.wanted = true;
+    return code;
   };
   let pending: LazyExoticComponent<ComponentType<P>> = lazy(async () => ({
     default: await demanded(),
@@ -157,7 +157,7 @@ export function lazyPane<P>(
       pending = lazy(async () => ({ default: await demanded() }));
     },
     preload: async () => {
-      if (!ready) await loadAhead(imported(), () => wanted);
+      await imported();
     },
   };
 }
@@ -457,7 +457,7 @@ export function returnFocusIfLost(opener: HTMLElement | null): number | undefine
 }
 
 /** Reloads the page; replaced in tests. */
-export const pageReload = { run: () => window.location.reload() };
+export const pageReload = { run: () => reloadPage() };
 
 type BoundaryProps = {
   /** What fills the screen's place when its code did not load. */
@@ -500,7 +500,11 @@ export class PaneLoadBoundary extends Component<BoundaryProps, BoundaryState> {
     this.props.retry().then(
       () =>
         this.setState((state) => ({ error: null, attempt: state.attempt + 1, retrying: false })),
-      () => pageReload.run(),
+      () => {
+        pageReload.run();
+        // The person may have stayed: Retry works again.
+        this.setState({ retrying: false });
+      },
     );
   };
 

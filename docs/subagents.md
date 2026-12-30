@@ -442,7 +442,8 @@ answers for them:
   failed turn.
 - **Tracking.** The adapter reads the CLI's `task_started`, `task_progress`,
   `task_updated` and `task_notification` frames into `NativeSubagent` views.
-  The daemon journals each change as `native_subagent_updated` on the parent
+  When Claude supplies run IDs, late progress or results from an earlier run
+  leave a resumed task alone. The daemon journals each change as `native_subagent_updated` on the parent
   thread, so past subagents are listed after a reload or a restart.
 - **Stopping.** `SubagentRequest::StopNativeSubagent { thread_id, task_id }`
   sends Claude's `stop_task`; the subagent's open prompts are withdrawn and its

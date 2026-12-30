@@ -2152,6 +2152,8 @@ function PrDetail({
     const current = () => read === diffRead.current && lands(from);
     // As many pages as are on screen, so a refresh leaves nobody at the top.
     const depth = shownDiff.current.value?.page.page ?? 1;
+    // One computer for all of them, whichever is in front by the next one.
+    const reader = api();
     setDiffReading(true);
     setDiffLoading(false);
     void (async () => {
@@ -2159,7 +2161,7 @@ function PrDetail({
         let files: ForgeFileDiff[] = [];
         let last: ForgeDiffPage | null = null;
         do {
-          const next: ForgeDiffPage = await api().getDiff(
+          const next: ForgeDiffPage = await reader.getDiff(
             repo,
             number,
             (last?.page ?? 0) + 1,

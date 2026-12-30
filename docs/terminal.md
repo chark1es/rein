@@ -62,7 +62,8 @@ applies to the next character you type or arrow you tap, so `Ctrl` then `c` inte
 - `path:line` (also `path(line,column)` and Python's `File "path", line n`) opens the file in the IDE
   at that line, when the file is in the thread's workspace. Paths are read against the workspace, not
   the folder you have changed to, and files Git ignores are not linked. A full path under a workspace
-  whose name has spaces is read whole, without quotes too. The phone has no IDE, so it
+  whose name has spaces is read whole, without quotes too. Signs such as `#`, `?`, `%` and brackets are
+  part of a name. The phone has no IDE, so it
   links no files.
 - Select output and choose **Add to chat** to put it in the thread's draft as a code block. In the IDE,
   where the composer is not on screen, a short notice says so.

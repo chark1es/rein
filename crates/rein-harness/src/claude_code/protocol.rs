@@ -19,7 +19,7 @@
 //! never panic the session (ADR-023).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, TimeZone, Utc};
 use rein_protocol::{
@@ -256,6 +256,29 @@ pub fn parse_control_response(line: &str) -> Option<ControlReply> {
     })
 }
 
+/// Run ids are opaque. Only a new start supersedes the previous start.
+#[derive(Debug, Default)]
+struct TaskRuns {
+    session: Option<String>,
+    current: Option<String>,
+    replaced: HashSet<String>,
+}
+
+impl TaskRuns {
+    fn accept(&mut self, run: &str, started: bool) -> bool {
+        if self.replaced.contains(run) {
+            return false;
+        }
+        if started
+            && self.current.as_deref() != Some(run)
+            && let Some(previous) = self.current.replace(run.to_owned())
+        {
+            self.replaced.insert(previous);
+        }
+        true
+    }
+}
+
 /// The stream-json parser.
 ///
 /// One parser belongs to one long-lived `claude` process. Feed it each stdout
@@ -264,6 +287,8 @@ pub fn parse_control_response(line: &str) -> Option<ControlReply> {
 /// touched paths, the last [`TurnReport`]) is available through the getters.
 #[derive(Debug)]
 pub struct ClaudeStreamParser {
+    task_runs: HashMap<String, TaskRuns>,
+    retired_sessions: HashSet<String>,
     session_id: Option<String>,
     model: Option<String>,
     tools: Vec<String>,
@@ -509,6 +534,8 @@ impl ClaudeStreamParser {
     pub fn new() -> Self {
         Self {
             steer_echo: None,
+            task_runs: HashMap::new(),
+            retired_sessions: HashSet::new(),
             session_id: None,
             model: None,
             tools: Vec::new(),
@@ -711,6 +738,58 @@ impl ClaudeStreamParser {
             return Vec::new();
         };
         let line = decoded.as_ref();
+        // The roster and subagent card consume the same frame. Reject a
+        // previous run before either can drop a live task or its approvals.
+        let mut prune_runs = false;
+        if let Frame::System(system) = &frame {
+            match system.subtype.as_str() {
+                "task_started" | "task_progress" | "task_updated" | "task_notification" => {
+                    if let Some(id) = system.task_id.as_ref().and_then(Value::as_str) {
+                        let started = system.subtype == "task_started";
+                        // A task survives a root switch. Its original session
+                        // can still finish it until a new start takes its id.
+                        if let Some(session) = system.session_id.as_deref()
+                            && self.session_id.as_deref().is_some_and(|own| own != session)
+                            && (started
+                                || self
+                                    .task_runs
+                                    .get(id)
+                                    .and_then(|runs| runs.session.as_deref())
+                                    != Some(session))
+                        {
+                            return Vec::new();
+                        }
+                        let runs = self.task_runs.entry(id.to_owned()).or_default();
+                        if started && runs.session != self.session_id {
+                            *runs = TaskRuns {
+                                session: self.session_id.clone(),
+                                ..TaskRuns::default()
+                            };
+                        }
+                        if let Some(run) = system
+                            .run_id
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            .filter(|run| !run.is_empty())
+                            && !runs.accept(run, started)
+                        {
+                            return Vec::new();
+                        }
+                    }
+                    prune_runs = true;
+                }
+                "background_tasks_changed" => {
+                    if let (Some(session), Some(own)) = (&system.session_id, &self.session_id)
+                        && session != own
+                        && !self.retired_sessions.contains(session)
+                    {
+                        return Vec::new();
+                    }
+                    prune_runs = true;
+                }
+                _ => {}
+            }
+        }
 
         // Root output with no turn open is a turn Claude started by itself
         // (a finished background task, a Monitor line, a due wake-up). It is
@@ -795,8 +874,22 @@ impl ClaudeStreamParser {
                 }
             }
         }
-        events.extend(self.background.observe_line(line));
+        // An inventory replaces only its session's commands. A previous
+        // session may still retire a command, but cannot add one or close
+        // a task whose id has since been reused.
+        events.extend(self.background.observe_line(line, |session, id| {
+            let current = self.session_id.as_deref();
+            let owner = self
+                .task_runs
+                .get(id)
+                .and_then(|run| run.session.as_deref());
+            session.or(current) == owner.or(current)
+        }));
         events.extend(self.subagents.observe_line(line, Utc::now()));
+        if prune_runs {
+            self.task_runs
+                .retain(|id, _| self.background.knows_task(id) || self.subagents.knows(id));
+        }
         events
     }
 
@@ -928,9 +1021,35 @@ impl ClaudeStreamParser {
     }
 
     fn on_system(&mut self, frame: SystemFrame) -> Vec<HarnessEvent> {
-        if let Some(session_id) = frame.session_id {
-            self.subagents.set_session(&session_id);
-            self.session_id = Some(session_id);
+        let mut events = Vec::new();
+        // Status, task and child frames can still name the previous session.
+        // Only a root init announces a change of conversation.
+        if frame.subtype == "init" {
+            if frame.agent_id.is_some() || frame.parent_tool_use_id.is_some() {
+                return events;
+            }
+            if let Some(id) = frame.session_id {
+                if !crate::native_session_id(&id) || self.retired_sessions.contains(&id) {
+                    return events;
+                }
+                if self.session_id.as_ref() != Some(&id) {
+                    if let Some(previous) = self.session_id.replace(id.clone()) {
+                        // Inventory can introduce a command without a start.
+                        for task in self.background.task_ids() {
+                            self.task_runs
+                                .entry(task.clone())
+                                .or_default()
+                                .session
+                                .get_or_insert_with(|| previous.clone());
+                        }
+                        self.retired_sessions.insert(previous);
+                        events.push(HarnessEvent::SessionChanged {
+                            session_id: id.clone(),
+                        });
+                    }
+                    self.subagents.set_session(&id);
+                }
+            }
         }
         if let Some(model) = frame.model {
             self.model = Some(model);
@@ -949,7 +1068,6 @@ impl ClaudeStreamParser {
             frame.subtype.as_str(),
             "status" | "thinking_tokens" | "compact_boundary"
         );
-        let mut events = Vec::new();
         match frame.subtype.as_str() {
             "init" => {
                 if let Some(version) = frame.claude_code_version.as_deref() {
@@ -2392,6 +2510,12 @@ struct PromptSuggestionFrame {
 
 #[derive(Debug, Default, Deserialize)]
 struct SystemFrame {
+    #[serde(default)]
+    parent_tool_use_id: Option<Value>,
+    #[serde(default)]
+    task_id: Option<Value>,
+    #[serde(default)]
+    run_id: Option<Value>,
     #[serde(default)]
     subtype: String,
     #[serde(default)]

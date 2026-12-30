@@ -25,6 +25,17 @@ vi.mock("@/components/thread/ThreadPane", () => new Promise(() => undefined));
 vi.mock("@/features/mcp/McpPage", () => ({ McpPage: () => <p>servers page</p> }));
 vi.mock("@/features/skills/SkillsPage", () => ({ SkillsPage: () => <p>skills page</p> }));
 
+/** Set by a test whose texts do not arrive. */
+const texts = vi.hoisted(() => ({ load: null as (() => Promise<void>[]) | null }));
+vi.mock("@/lib/i18n", async (original) => {
+  const actual = await original<typeof import("@/lib/i18n")>();
+  return {
+    ...actual,
+    namespaceLoads: (names: Parameters<typeof actual.namespaceLoads>[0]) =>
+      texts.load?.() ?? actual.namespaceLoads(names),
+  };
+});
+
 import "@/lib/i18n";
 import {
   ThreadLoadClockProvider,
@@ -34,6 +45,7 @@ import {
 import { closeSideChatAsk, openSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { openMoveThread } from "@/features/threads/extras";
 import { askToRunSetup } from "@/features/worktrees/worktreeSetup";
+import { recoverFromStaleChunks } from "@/lib/platform/staleChunks";
 import {
   LibraryPage,
   LoadedPane,
@@ -332,6 +344,38 @@ describe("Retry on a screen that did not load", () => {
     mount(async () => undefined);
     fireEvent.click(await screen.findByRole("button", { name: "retry" }));
     await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+  });
+
+  it("reloads for no text of a screen that was only fetched ahead", async () => {
+    // Its code fails first, its texts later, each telling the window as Vite does.
+    const reload = vi.fn();
+    const host = {
+      addEventListener: window.addEventListener.bind(window),
+      removeEventListener: window.removeEventListener.bind(window),
+      sessionStorage: window.sessionStorage,
+      location: { reload },
+    };
+    window.sessionStorage.clear();
+    const stop = recoverFromStaleChunks(host);
+    const fail = async (after: number) => {
+      await new Promise((resolve) => setTimeout(resolve, after));
+      const error = new Error("404");
+      window.dispatchEvent(
+        Object.assign(new Event("vite:preloadError", { cancelable: true }), { payload: error }),
+      );
+      throw error;
+    };
+    texts.load = () => [fail(20)];
+    const pane = lazyPane(() => fail(0) as Promise<never>, ["ide"]);
+    await expect(pane.preload()).rejects.toThrow("404");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(reload).not.toHaveBeenCalled();
+    // Opened, the same is worth one.
+    await expect(pane.retry()).rejects.toThrow("404");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(reload).toHaveBeenCalledTimes(1);
+    texts.load = null;
+    stop();
   });
 
   it("leaves any other failure to the boundary above", async () => {

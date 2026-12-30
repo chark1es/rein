@@ -1002,7 +1002,13 @@ async fn secure_mcp_handler(State(state): State<AppState>, ws: WebSocketUpgrade)
 }
 
 /// Unauthenticated liveness response.
-pub async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
+pub async fn healthz(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    if query.get("probe").is_some_and(|probe| probe == "1") {
+        return Json(json!({ "status": "ok", "version": crate::version() }));
+    }
     let threads = state.manager.list_threads(&Default::default()).await.len();
     let active_turns = state.manager.active_turn_count().await;
     let running_installs = state.harness_versions.machine_installs().in_flight();
@@ -3055,6 +3061,8 @@ impl Connection {
                             local_servers: true,
                             home_widgets: true,
                             local_speech: true,
+                            local_speech_partials: true,
+                            local_speech_guard: true,
                             project_folders: true,
                             voice_words: true,
                             browser_agent: true,
@@ -4327,19 +4335,27 @@ impl Connection {
         limits: ReplayLimits,
     ) -> Result<ResponseBody, ProtoError> {
         let manager = &self.state.manager;
+        // Queue behind a replay on this connection before reserving a
+        // reader. Never wait for either while excluding appends.
+        let gate = if since_seq.is_some() {
+            Some(self.replay_gate.write().await)
+        } else {
+            None
+        };
+        let journal_error = |error: crate::journal::JournalError| {
+            crate::threads::ManagerError::Internal(error.to_string()).into_proto()
+        };
+        let read = manager
+            .subscription_journal()
+            .reserve_head()
+            .await
+            .map_err(journal_error)?;
+        let guard = manager.lock_append().await;
+        let head = read.await.map_err(journal_error)?;
         let Some(since) = since_seq else {
-            // The append lock is held until the connection is live: an event
-            // appended after the head is read cannot land before `ready` and
-            // be skipped. This arm reads one row, so the hold is short.
-            let guard = manager.lock_append().await;
-            let head = manager.journal_head().await;
-            let replay_through = match head {
-                Ok(head) => head,
-                Err(error) => {
-                    drop(guard);
-                    return Err(error.into_proto());
-                }
-            };
+            // Keep the lane until live so an append cannot fall between
+            // the head and ready. The reader is already free.
+            let replay_through = head;
             #[cfg(test)]
             if let Some(pause) = &limits.pause {
                 pause.head_fixed.notify_one();
@@ -4356,14 +4372,7 @@ impl Connection {
             });
         };
 
-        // Taken before the head: a live event above it cannot be forwarded
-        // until the replay below it is queued.
-        let gate = self.replay_gate.write().await;
-        let head = {
-            let _append = manager.lock_append().await;
-            manager.journal_head().await
-        };
-        let head = head.map_err(crate::threads::ManagerError::into_proto)?;
+        drop(guard);
         #[cfg(test)]
         if let Some(pause) = &limits.pause {
             pause.head_fixed.notify_one();
@@ -6969,6 +6978,25 @@ mod tests {
         (data, state, thread.thread_id)
     }
 
+    #[tokio::test]
+    async fn ssh_probe_never_waits_for_a_thread_record() {
+        let (_data, state, thread) = replay_fixture().await;
+        let held = state.manager.hold_thread_record(&thread).await.unwrap();
+        let Json(probe) = within(
+            "SSH probe",
+            healthz(
+                State(state.clone()),
+                Query(HashMap::from([("probe".into(), "1".into())])),
+            ),
+        )
+        .await;
+        assert_eq!(probe, json!({"status":"ok", "version":crate::version()}));
+        drop(held);
+        let Json(diagnostics) = healthz(State(state), Query(HashMap::new())).await;
+        assert_eq!(diagnostics["threads"], 1);
+        assert!(diagnostics["active_turns"].is_number());
+    }
+
     /// A new thread on [`replay_fixture`]'s host.
     fn replay_thread(workspace: &std::path::Path, prompt: &str) -> crate::threads::NewThread {
         use rein_protocol::{HarnessKind, HostId, RuntimeMode};
@@ -7201,7 +7229,7 @@ mod tests {
             "the message waits"
         );
         tokio::time::timeout(Duration::from_secs(3), async {
-            let Json(health) = healthz(State(state.clone())).await;
+            let Json(health) = healthz(State(state.clone()), Query(HashMap::new())).await;
             assert_eq!(health["threads"], 1);
             let mut socket = LiveSocket::open(&state).await;
             socket.send(
@@ -9500,6 +9528,41 @@ mod tests {
             panic!("the connection closed before frame {seq}");
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn waiting_subscriptions_leave_the_append_lane_free() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            readers.push(
+                state
+                    .manager
+                    .subscription_journal()
+                    .reserve_head()
+                    .await
+                    .unwrap(),
+            );
+        }
+        let (live, _live_rx) = replay_connection(&state, 256);
+        let (replay, _replay_rx) = replay_connection(&state, 256);
+        let mut live = std::pin::pin!(live.subscribe(None, true));
+        let mut replay = std::pin::pin!(replay.subscribe(Some(0), true));
+        assert!(futures::poll!(&mut live).is_pending());
+        assert!(futures::poll!(&mut replay).is_pending());
+        let seq = within(
+            "append with every reader busy",
+            state
+                .manager
+                .append_wire_only(&thread_id, filler(&thread_id, 1, 8)),
+        )
+        .await
+        .unwrap();
+        drop(readers);
+        // The query starts after reservation, not when subscribe was called.
+        for answer in [live.await.unwrap(), replay.await.unwrap()] {
+            assert!(boundary(&answer).0 >= seq);
+        }
     }
 
     #[tokio::test]
