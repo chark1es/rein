@@ -22217,8 +22217,15 @@ early, through one overlay for the whole list.
   is not a refusal: what the request answered decides, never what the list shows by then. Whatever else moves
   the person when an answer comes (send and next, a fork or a side chat that is ready) leaves them where they
   are writing too. Nothing moves on under a new-thread draft that lies over the thread: that would close it.
+- **A double click on Settle, Un-settle or Wake in the list is one click,** though the next row has moved up under
+  the pointer (`holdSecondClick`). Clicking quickly down the list has to stay fast, so only what nobody can have
+  meant is held back: a second click in the same place within 300 ms, which is less than it takes to see the new
+  row and press for it. If a third comes as soon, the person is clicking on, and every click counts until they stop:
+  a run faster than that costs one click in all, and a slower one none. The second half of a slower double click
+  cannot be told from a click on the next row; the notice then counts two, and one Undo restores both.
 - **Undo comes with the action.** It shows the old place at once and sends its requests after the action's
-  own answer. Ctrl/Cmd+Z is for it only while no key was pressed and nothing typed since the action, however late the
+  own answer. The latest action is the one pressed last, also when a slower one from before it ends later: that
+  one's notice comes once the later one's has gone. Ctrl/Cmd+Z is for it only while no key was pressed and nothing typed since the action, however late the
   notice comes. A patch over a field an earlier patch still holds is not judged until that one ends, so an
   Undo never reads as done before the action it undoes was seen.
 - **Bulk actions show together,** with at most four requests waiting on each computer. Pins carry order
@@ -22227,13 +22234,17 @@ early, through one overlay for the whole list.
 - **An ungroup goes by the daemon's join times only.** A join still on its way shows with this device's
   time, which must never be the cutoff. Once that join is answered, a second ungroup names that thread alone
   (`thread_ids`) and goes by the time its computer gave the join, read from there if the row does not say it
-  yet. A later cutoff for the whole group would take out what other devices added in between. If the second one
-  fails, what is kept for the retry has the thread and its time too. A daemon that does not read `thread_ids`
+  yet. A later cutoff for the whole group would take out what other devices added in between. If either request
+  fails, what is kept for the retry has the thread too, with the time of its join or, where that is not known, the
+  time by which the join had been answered, on that computer's clock. A daemon that does not read `thread_ids`
   (no `hello.ungroup_members`) is not asked: the thread stays in the group, in sight. An ungroup names the group,
   so a thread that another device moved to another group meanwhile stays there. Taking one thread out goes the
   same way: it names the group on screen at the press. An older daemon, which has no such request, is first asked
   which group the thread is in; its row here may be late. A thread that left its group and came back goes by the
   later join.
+- **A change of a group is for the computers it had at the press.** They are asked one after the other, and one
+  paired directly can be replaced by another under the same key before its turn, which may have the same group.
+  That one is not asked; the change waits for the first, under its own name.
 
 ### Consequences
 
@@ -23841,8 +23852,10 @@ hold, buttons that did nothing.
   button works as before: whoever aims at it has the shaded edge right above it.
 - **A double click is one answer.** When the first press takes its button away, the next request can stand in the
   same place before the second one comes down. `usePress` remembers the last press that counted outside any one
-  card, and lets nothing begun within 600 ms at that place act on another button. The chords have the same
-  pause between two requests.
+  card, and lets nothing begun within 600 ms at that place act on another button.
+- **Nobody has read a request in its first moment.** Another device can answer one, or it can run out, just as it is
+  pressed, and the next takes its place. A press that begins within 600 ms of a card's appearance is not for it and
+  says so (`usePress({ asks: true })`), and a chord does nothing for as long after one card replaced another.
 - **An answer is decided when its press begins** (`usePress`, ADR-301), also when its card has given way to
   another by the release. The approval's card, a question's choices, a guest's message, a shared tool's card and
   the phone's sheet use it, and so do the other answers: a waiting device, an outside agent's sign-in, an app's
