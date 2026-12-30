@@ -61948,6 +61948,55 @@ mod tests {
         manager.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn narrowing_access_reports_what_the_running_prompt_still_has() {
+        for (kind, deferred) in [
+            (HarnessKind::Codex, false),
+            (HarnessKind::ClaudeCode, false),
+            (HarnessKind::ClaudeCode, true),
+            (HarnessKind::Acp, true),
+            (HarnessKind::Acp, false),
+            (HarnessKind::Antigravity, false),
+            (HarnessKind::Opencode, false),
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let mut harness = FakeHarness::with_events(running_script()).with_kind(kind);
+            if kind == HarnessKind::Acp {
+                harness = harness.with_instance("demo");
+            }
+            if deferred {
+                harness = harness.with_unswitchable_settings();
+            }
+            let host = HostId::new("host_test");
+            let manager = open_test_manager(harness, host.clone()).await;
+            let mut events = manager.subscribe();
+            let mut request = new_thread(host, workspace.path(), "first");
+            request.harness = kind;
+            request.runtime_mode = RuntimeMode::FullAccess;
+            if kind == HarnessKind::Acp {
+                request.agent_id = Some("demo".into());
+            }
+            let created = manager.create_thread(request).await.unwrap();
+            wait_for_running_turn(&mut events).await;
+            let summary = manager
+                .set_thread_runtime_mode(&created.thread_id, RuntimeMode::ApprovalRequired)
+                .await
+                .unwrap();
+            assert_eq!(summary.runtime_mode, RuntimeMode::ApprovalRequired);
+            let running = if deferred || kind == HarnessKind::Codex {
+                RuntimeMode::FullAccess
+            } else {
+                RuntimeMode::ApprovalRequired
+            };
+            assert_eq!(
+                summary.turn_runtime_mode,
+                Some(running),
+                "{kind:?}, deferred={deferred}"
+            );
+            manager.shutdown().await;
+        }
+    }
+
     /// A mode change during a capped turn belongs to the person's next turn.
     ///
     /// The live session is mid-way through an approval-required turn that an
