@@ -348,7 +348,9 @@ impl ForgeService {
         for read in 1..=SETTLE_READS {
             let pr = self.get_pr_quiet(Some(account), repo, pin.number).await?;
             let now = &pr.summary;
-            let why = if now.state != ForgePrState::Open {
+            let why = if now.reviews_incomplete == Some(true) {
+                "has reviews that could not all be read".to_owned()
+            } else if now.state != ForgePrState::Open {
                 "is not open and ready any more".to_owned()
             } else if now.base_branch != base_branch {
                 format!("merges into {} now, not {base_branch}", now.base_branch)

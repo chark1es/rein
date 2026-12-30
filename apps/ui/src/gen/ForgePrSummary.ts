@@ -69,6 +69,10 @@ checks: ForgeChecksState,
  */
 review: ForgeReviewState, 
 /**
+ * Some reviews could not be read. The verdict is not final.
+ */
+reviews_incomplete?: boolean, 
+/**
  * Whether the PR is a draft.
  */
 draft: boolean, };

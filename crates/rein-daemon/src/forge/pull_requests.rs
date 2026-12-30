@@ -398,6 +398,11 @@ mod tests {
     #[tokio::test]
     async fn a_merge_uses_the_connected_account_and_is_audited_once() {
         let (data, service, server, repo) = service().await;
+        Mock::given(method("GET"))
+            .and(path(format!("{PULL}/reviews")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
         Mock::given(method("PUT"))
             .and(path(format!("{PULL}/merge")))
             .and(body_partial_json(

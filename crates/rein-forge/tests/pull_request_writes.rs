@@ -67,6 +67,13 @@ fn ok(body: Value) -> ResponseTemplate {
 async fn server_with(extra: Value) -> MockServer {
     let server = MockServer::start().await;
     mount(&server, "GET", &format!("{BASE}/pulls/42"), ok(pull(extra))).await;
+    mount(
+        &server,
+        "GET",
+        &format!("{BASE}/pulls/42/reviews"),
+        ok(json!([])),
+    )
+    .await;
     server
 }
 
@@ -408,6 +415,13 @@ async fn a_push_during_the_merge_is_reported_as_nothing_merged() {
 async fn a_lost_merge_answer_is_checked_before_it_is_reported() {
     // GitHub merged, then failed to answer.
     let server = MockServer::start().await;
+    mount(
+        &server,
+        "GET",
+        &format!("{BASE}/pulls/42/reviews"),
+        ok(json!([])),
+    )
+    .await;
     Mock::given(method("GET"))
         .and(path(format!("{BASE}/pulls/42")))
         .respond_with(ok(pull(json!({}))))
@@ -589,4 +603,23 @@ async fn another_forge_refuses_clearly_and_sends_nothing() {
             .expect("requests")
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn unreadable_reviews_prevent_a_merge_even_when_github_reports_clean() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "GET",
+        &format!("{BASE}/pulls/42"),
+        ok(pull(json!({}))),
+    )
+    .await;
+    let (client, repo) = github(&server);
+    let error = client
+        .merge_pr(&repo, 42, &merge(HEAD, Some(MergeMethod::Squash)))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("reviews"), "{error}");
+    assert_eq!(writes(&server).await, 0);
 }

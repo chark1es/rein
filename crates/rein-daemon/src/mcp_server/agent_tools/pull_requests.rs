@@ -791,6 +791,11 @@ fn overview(pr: &ForgePullRequest, body_offset: usize, body_weight: usize) -> Va
         "merged_at": summary.merged_at,
         "body": body.text,
     });
+    if summary.reviews_incomplete == Some(true) {
+        value["reviews_incomplete"] = json!(true);
+        value["review"] = json!("unknown");
+        value["review_notice"] = json!("Some reviews were unavailable. Read again before merging.");
+    }
     if let Some(shown) = more_labels {
         value["labels_omitted"] = json!(pr.labels.len() - shown);
     }
