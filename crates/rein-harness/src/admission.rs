@@ -6,8 +6,8 @@
 //! would settle the turn while the provider still holds the steer, and the
 //! steer would then run as a turn rein does not own. Each answer becomes a
 //! [`HarnessEvent::SteerReceipt`] placed ahead of the completion it affects.
-//! A turn that ends any other way (a Stop, a failure) declines every steer
-//! still unread, so the daemon puts it back at the queue front.
+//! With a persistent inbox a Stop or failure is not a refusal. The daemon
+//! keeps an unanswered steer visible as a possible delivery.
 use crate::HarnessEvent;
 use rein_protocol::{TurnStatus, Usage};
 use std::collections::HashSet;
@@ -22,11 +22,21 @@ pub(crate) struct Admission {
     known: HashSet<String>,
     /// The steers this session declined, so a late echo of one opens nothing.
     declined: HashSet<String>,
+    persistent_inbox: bool,
     held: Option<HarnessEvent>,
     carried: Usage,
 }
 
 impl Admission {
+    /// An inbox can still take a write after the execution ends. Only
+    /// an explicit cancellation is a negative receipt.
+    pub(crate) fn persistent_inbox() -> Self {
+        Self {
+            persistent_inbox: true,
+            ..Self::default()
+        }
+    }
+
     /// Registers a steer before its write: the receipt can be read before
     /// the write returns.
     pub(crate) fn begin(&mut self, id: String, tag: String) {
@@ -66,17 +76,19 @@ impl Admission {
         }
     }
 
-    /// The transport closed: nothing pending can be read any more. Declines
-    /// every unread steer and releases a held completion behind them.
+    /// The transport closed. Release any held completion after the receipts.
     pub(crate) fn close(&mut self) -> Vec<HarnessEvent> {
-        let mut events = self.decline_all();
+        let mut events = self.finish_pending();
         events.extend(self.release());
         events
     }
 
-    fn decline_all(&mut self) -> Vec<HarnessEvent> {
+    fn finish_pending(&mut self) -> Vec<HarnessEvent> {
         let mut events = Vec::new();
         for (id, tag) in std::mem::take(&mut self.pending) {
+            if self.persistent_inbox {
+                continue;
+            }
             self.declined.insert(id);
             events.push(HarnessEvent::SteerReceipt {
                 steer_id: tag,
@@ -147,12 +159,11 @@ impl Admission {
             self.held = Some(events.remove(index));
             return;
         }
-        // A Stop or a failure ended the turn before the provider read these:
-        // they are declined, never left as a possible delivery.
+        // A Stop or failure ended the execution without an inbox receipt.
         if let Some(HarnessEvent::TurnCompleted { usage: held, .. }) = self.held.take() {
             usage.merge(&held);
         }
-        let declined = self.decline_all();
+        let declined = self.finish_pending();
         events.splice(index..index, declined);
     }
 }

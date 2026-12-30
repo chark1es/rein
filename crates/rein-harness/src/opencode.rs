@@ -800,7 +800,7 @@ impl HarnessSession for OpenCodeSession {
             std::task::Poll::Pending => write.await,
         };
         // The first poll can wait for a connection. A Stop can overtake
-        // the POST even after an unread steer was declined by the stream.
+        // the POST even after the stream released the held end.
         // The session still has the write lock, so this cannot stop a later
         // prompt. Never submit the steer twice, even on a lost reply.
         if self.stops.load(Ordering::SeqCst) != stops
@@ -988,7 +988,7 @@ impl HarnessSession for OpenCodeSession {
             async move {
                 interrupt_requested.store(true, Ordering::SeqCst);
                 // The execution already ended and only an unread steer held
-                // its end: a Stop declines the steer and settles the turn.
+                // its end. Settle without inventing a cancellation receipt.
                 let released = {
                     let mut parser = lock(&parser);
                     stops.fetch_add(1, Ordering::SeqCst);
@@ -2923,18 +2923,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_interrupted_execution_declines_an_unread_steer() {
+    async fn an_interrupted_execution_cannot_prove_the_inbox_refused_a_steer() {
         let mut session = test_session("http://127.0.0.1:9".into());
         pending_steer(&mut session).await;
         let mut parser = lock(&session.parser);
         let stopped = parser.push_value(
             &json!({"type":"session.execution.interrupted","data":{"sessionID":"ses_test"}}),
         );
-        assert_eq!(
-            stopped[0],
-            receipt(false),
-            "a Stop declines the unread steer"
-        );
+        assert!(!stopped.contains(&receipt(false)));
         assert!(completes(&stopped));
     }
 
@@ -2967,7 +2963,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stop_after_the_held_end_declines_the_steer_and_settles() {
+    async fn a_stop_releases_the_held_end_without_claiming_the_steer_was_refused() {
         let mut session = test_session("http://127.0.0.1:9".into());
         let (tx, mut rx) = mpsc::channel(8);
         session.completion = Some(tx.downgrade());
@@ -2980,7 +2976,6 @@ mod tests {
         session.base_url = url;
         let handle = session.interrupt_handle().unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(3), handle.interrupt()).await;
-        assert_eq!(rx.recv().await, Some(receipt(false)));
         assert!(matches!(
             rx.recv().await,
             Some(HarnessEvent::TurnCompleted { .. })

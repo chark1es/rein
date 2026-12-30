@@ -6177,10 +6177,15 @@ impl ThreadRecord {
     ///
     /// Returns whether it was still waiting for its receipt.
     fn requeue_unread_steer(&mut self, message_id: &QueuedMessageId) -> bool {
-        self.requeue_unread_steer_at(message_id, 0)
+        self.requeue_unread_steer_at(message_id, 0, false)
     }
 
-    fn requeue_unread_steer_at(&mut self, message_id: &QueuedMessageId, index: usize) -> bool {
+    fn requeue_unread_steer_at(
+        &mut self,
+        message_id: &QueuedMessageId,
+        index: usize,
+        uncertain: bool,
+    ) -> bool {
         let Some(at) = self.awaiting_steers.iter().position(|id| id == message_id) else {
             return false;
         };
@@ -6189,7 +6194,8 @@ impl ThreadRecord {
         let Some(position) = self.claim_position(message_id) else {
             return false;
         };
-        let claim = self.meta.claimed.remove(position);
+        let mut claim = self.meta.claimed.remove(position);
+        claim.message.message.delivery_unknown |= uncertain;
         self.drop_queued_row(message_id);
         restore_queue_item(self, index, claim.message);
         self.note_queue_change();
@@ -6209,7 +6215,10 @@ impl ThreadRecord {
             .collect();
         let mut front = 0;
         for id in waiting {
-            if self.requeue_unread_steer_at(&id, front) {
+            // OpenCode can accept a POST even after Stop. Only its explicit
+            // inbox cancellation (handled above) permits automatic resend.
+            let uncertain = self.meta.harness == HarnessKind::Opencode;
+            if self.requeue_unread_steer_at(&id, front, uncertain) {
                 front += 1;
             }
         }
@@ -22771,7 +22780,7 @@ impl Inner {
         // inside this settlement's own append: waiting for a restart would hide
         // the row while the UI offers an edit the daemon refuses.
         record.settle_promoted_claim(turn_id);
-        // Steers the provider never answered did not reach this turn.
+        // An unanswered steer may still be in a persistent inbox.
         record.requeue_unread_steers(&self.in_flight_claim_ids());
 
         let now = self.now();
@@ -55689,16 +55698,29 @@ mod tests {
         rein_harness::EventInjector,
         tempfile::TempDir,
     ) {
+        pending_steer_for(HarnessKind::Codex).await
+    }
+
+    async fn pending_steer_for(
+        kind: HarnessKind,
+    ) -> (
+        ThreadManager,
+        broadcast::Receiver<WireEvent>,
+        CreatedThread,
+        rein_harness::SteerCount,
+        rein_harness::EventInjector,
+        tempfile::TempDir,
+    ) {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (harness, steers) = FakeHarness::with_events(running_script())
-            .with_kind(HarnessKind::Codex)
+            .with_kind(kind)
             .with_steer_count();
         let (harness, injector) = harness.with_pending_steers().with_event_injector();
         let host = HostId::new("host_test");
         let manager = open_test_manager(harness, host.clone()).await;
         let mut events = manager.subscribe();
         let mut request = new_thread(host, workspace.path(), "first");
-        request.harness = HarnessKind::Codex;
+        request.harness = kind;
         let created = manager.create_thread(request).await.expect("create");
         wait_for_running_turn(&mut events).await;
         (manager, events, created, steers, injector, workspace)
@@ -55883,6 +55905,19 @@ mod tests {
         );
         let summary = manager.thread_summary(&created.thread_id).await.unwrap();
         assert_eq!(summary.active_turn_id, Some(created.turn_id.clone()));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stopping_opencode_does_not_make_an_unanswered_steer_sendable_again() {
+        let (manager, mut events, created, _steers, _injector, _workspace) =
+            pending_steer_for(HarnessKind::Opencode).await;
+        steer_now(&manager, &created, "go left").await;
+        manager.interrupt(&created.thread_id).await.unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
+        let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+        assert_eq!(queued_texts(&page), ["go left"]);
+        assert!(page.queued[0].delivery_unknown && !page.queued[0].steerable);
         manager.shutdown().await;
     }
 

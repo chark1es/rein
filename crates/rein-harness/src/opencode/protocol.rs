@@ -275,7 +275,7 @@ impl OpenCodeParser {
             forms: HashMap::new(),
             declined_forms: Vec::new(),
             declining: HashMap::new(),
-            admission: Default::default(),
+            admission: crate::admission::Admission::persistent_inbox(),
             pending_limit: None,
             progress: crate::progress::ProgressThrottle::default(),
             windows: HashMap::new(),
