@@ -382,7 +382,30 @@ sweepOrSkip("layout shifts", () => {
         await context.addInitScript((tag) => localStorage.setItem("rein.locale", tag), locale);
         const page = await context.newPage();
         await page.goto(`${app.base}/t/thr_w?mock=1`);
-        await settle(page, FOOTER);
+        const boxes = (selector: string) =>
+          page.evaluate(
+            (wanted) =>
+              [...document.querySelectorAll<HTMLElement>(wanted)]
+                .filter((node) => node.checkVisibility())
+                .map((node) => {
+                  const { x, y, width, height } = node.getBoundingClientRect();
+                  return [x, y, width, height].map((edge) => Math.round(edge * 10) / 10).join(" ");
+                }),
+            selector,
+          );
+        /** The control is there, and nothing beside it is still to come. */
+        const still = async () => {
+          await page.locator(TRIGGER).waitFor({ timeout: 15_000 });
+          let last = "";
+          for (let same = 0, tries = 0; same < 6; tries++) {
+            if (tries > 80) throw new Error(`${where}: the composer never held still`);
+            await page.waitForTimeout(100);
+            const now = (await boxes(FOOTER)).join();
+            same = now === last ? same + 1 : 0;
+            last = now;
+          }
+        };
+        await still();
         const phone = width < 640;
         if (phone) {
           // Text that takes two lines puts the controls in a row of their own.
@@ -410,17 +433,6 @@ sweepOrSkip("layout shifts", () => {
               ? new Promise((_, reject) => { window.__refuse = () => reject(new Error("no")); })
               : request(body, ...rest);`,
         );
-        const boxes = (selector: string) =>
-          page.evaluate(
-            (wanted) =>
-              [...document.querySelectorAll<HTMLElement>(wanted)]
-                .filter((node) => node.checkVisibility())
-                .map((node) => {
-                  const { x, y, width, height } = node.getBoundingClientRect();
-                  return [x, y, width, height].map((edge) => Math.round(edge * 10) / 10).join(" ");
-                }),
-            selector,
-          );
         const MODES = '[role="menuitemradio"]';
         const openMenu = async () => {
           await page.locator(TRIGGER).click();
@@ -432,7 +444,7 @@ sweepOrSkip("layout shifts", () => {
           await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
           await page.waitForTimeout(100);
         };
-        await page.waitForTimeout(200);
+        await still();
         const resting = { trigger: await boxes(TRIGGER), footer: await boxes(FOOTER) };
         const words = await page.locator(TRIGGER).textContent();
         // Or it compares nothing.
