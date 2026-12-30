@@ -372,15 +372,18 @@ function sameAgainst(a: DiffAgainst, b: DiffAgainst): boolean {
 /**
  * What one confirmation reverts, frozen when the dialog opens: the thread
  * (so its host and workspace), the turn, and each file with the etags the
- * person reviewed. A reload or turn switch while the dialog is open changes
- * the panel, never the plan, and the daemon refuses any file whose bytes no
- * longer match.
+ * person reviewed. Those are the ones the diff on screen was read for: a file
+ * whose diff is still of an earlier version is not in it. A reload or turn switch
+ * while the dialog is open changes the panel, never the plan, and the daemon
+ * refuses any file whose bytes no longer match.
  */
 export type RevertPlan = {
   owner: MachineRef;
   thread: ChangesThread;
   turnId: TurnId;
   files: FsTurnFile[];
+  /** Files left out because the diff on screen is of an earlier version. */
+  moved: number;
   scope: "all" | "file";
 };
 

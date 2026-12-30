@@ -92,6 +92,8 @@ export function ChangesSection({
   // note then says to update rein, not to turn on Labs, which can't help.
   const needUpdate = files.filter((file) => revertBlock(file) === "update").length;
   const noCopy = blocked - needUpdate;
+  const { moved } = changes;
+  const ready = files.some((file) => canRevert(file) && !moved.has(file.path));
   const turnLabel = pickedLabel(turns, turnId, t("changes.noTurns"));
   // The confirmation holds a frozen plan, so it reverts exactly what it
   // describes even if the list reloads or another turn is picked meanwhile.
@@ -197,6 +199,11 @@ export function ChangesSection({
               {files.map((file) => {
                 const { directory, name } = splitPath(file.path);
                 const block = revertBlock(file);
+                const why = block
+                  ? blockLabel(block, t)
+                  : moved.has(file.path)
+                    ? t("changes.cannotRevert.moved")
+                    : null;
                 return (
                   <div key={file.path} style={{ display: "flex", alignItems: "center", gap: 2 }}>
                     <Tip lazy silent label={file.path}>
@@ -219,11 +226,7 @@ export function ChangesSection({
                         </span>
                       </button>
                     </Tip>
-                    <Tip
-                      label={
-                        block ? blockLabel(block, t) : t("changes.revertFile", { name: file.path })
-                      }
-                    >
+                    <Tip label={why ?? t("changes.revertFile", { name: file.path })}>
                       <button
                         type="button"
                         className="q-ibtn"
@@ -231,10 +234,10 @@ export function ChangesSection({
                         disabled={!changes.actionable}
                         // aria-disabled, not disabled: the reason stays
                         // reachable as a tooltip.
-                        aria-disabled={block ? true : undefined}
-                        aria-description={block ? blockLabel(block, t) : undefined}
+                        aria-disabled={why ? true : undefined}
+                        aria-description={why ?? undefined}
                         onClick={() => {
-                          if (!block) askToRevert(file.path);
+                          if (!why) askToRevert(file.path);
                         }}
                       >
                         <RotateCcwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -284,7 +287,7 @@ export function ChangesSection({
         <button
           type="button"
           className="q-btn ghost q-inline-start"
-          disabled={revertable === 0 || !changes.actionable}
+          disabled={!ready || !changes.actionable}
           onClick={() => askToRevert()}
         >
           {t("changes.revertAll")}
@@ -345,6 +348,7 @@ function confirmBody(
     plan.scope !== "file" && deletes > 0
       ? t("changes.confirm.allDeletes", { count: deletes })
       : null,
+    plan.moved > 0 ? t("changes.confirm.leavesMoved", { count: plan.moved }) : null,
     t("changes.confirm.discardsLater"),
     t("changes.confirm.keepsLater"),
     mode === "head" ? t("changes.confirm.headNote") : null,

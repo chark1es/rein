@@ -266,6 +266,9 @@
       "allDeletes_one": "{{count, number}} de ellos se creó en este turno y se elimina.",
       "allDeletes_many": "{{count, number}} de ellos se crearon en este turno y se eliminan.",
       "allDeletes_other": "{{count, number}} de ellos se crearon en este turno y se eliminan.",
+      "leavesMoved_one": "{{count, number}} archivo queda fuera: cambió después de leer su diff.",
+      "leavesMoved_many": "{{count, number}} archivos quedan fuera: cambiaron después de leer sus diffs.",
+      "leavesMoved_other": "{{count, number}} archivos quedan fuera: cambiaron después de leer sus diffs.",
       "headNote": "Comparar con HEAD solo cambia la vista: Revertir sigue devolviendo cada archivo a como estaba antes de este turno.",
       "keepsLater": "Un archivo que cambió después de cargar esta lista no se toca.",
       "discardsLater": "Eso también descarta todas las ediciones hechas desde entonces en estos archivos que ya están en esta lista, incluidas las de turnos posteriores y las tuyas."
@@ -317,6 +320,7 @@
       "close": "Cerrar cambios y subagentes"
     },
     "cannotRevert": {
+      "moved": "Este archivo cambió después de leer el diff que se muestra aquí. Revertir espera al nuevo diff.",
       "update": "Actualiza rein en este ordenador para revertir archivos desde aquí.",
       "noCopy": "rein no tiene una copia de este archivo de antes del turno, así que Revertir no puede deshacerlo. Los archivos que creó un turno solo se pueden revertir con Labs › Rebobinar archivos con Editar desde aquí, en un worktree de rein.",
       "none": "Revertir no puede deshacer estos archivos: rein no tiene una copia de antes del turno. Se pueden revertir los archivos modificados que rein vio antes de que el turno los cambiara. Los archivos que creó un turno necesitan Labs › Rebobinar archivos con Editar desde aquí, en un worktree de rein.",

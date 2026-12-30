@@ -69,6 +69,12 @@ export type PanelChanges = {
    */
   actionable: boolean;
   /**
+   * Files whose diff on screen is of another version than the list: the new diff
+   * is on its way, or could not be read. Revert waits for it, since it would
+   * discard edits nobody was shown.
+   */
+  moved: ReadonlySet<string>;
+  /**
    * Freezes what a confirmation shows (one file, or every listed file Revert
    * can act on) so the revert runs on exactly that, whatever the panel loads
    * meanwhile. `null` while the panel is not actionable or no file qualifies.
@@ -82,6 +88,7 @@ export type PanelChanges = {
 export const REFRESH_MS = 2_000;
 
 const NO_DIFFS: Record<string, FsDiff | null> = {};
+const NO_VERSIONS: Record<string, string> = {};
 const NO_PATHS: ReadonlySet<string> = new Set();
 
 /**
@@ -101,6 +108,11 @@ function workDone(turns: readonly StreamTurn[] | undefined): string {
 
 function isRunning(work: string): boolean {
   return work.split("|")[1] === "running";
+}
+
+/** The version of a file the list names. */
+function versionOf(file: FsTurnFile): string {
+  return JSON.stringify([file.before_etag, file.after_etag, file.baseline]);
 }
 
 /** The same diff read again, which then draws nothing. */
@@ -367,8 +379,17 @@ export function usePanelChanges(
 
   // The diffs on screen belong to one comparison: its thread, turn and mode.
   const scope = JSON.stringify([machine, threadId, host, workspace, turnId, mode]);
-  const [kept, setKept] = useState({ scope: "", diffs: NO_DIFFS });
+  /** `versions`: what each of these diffs was read for, by {@link versionOf}. */
+  const [kept, setKept] = useState({ scope: "", diffs: NO_DIFFS, versions: NO_VERSIONS });
   const diffs = kept.scope === scope ? kept.diffs : NO_DIFFS;
+  // Where no diff is drawn (the IDE), the list is what the person sees.
+  const moved = useMemo(() => {
+    const files = wantedKey === "none" || kept.scope !== scope ? [] : (listed?.files ?? []);
+    const paths = files
+      .filter((file) => kept.diffs[file.path] && kept.versions[file.path] !== versionOf(file))
+      .map((file) => file.path);
+    return paths.length === 0 ? NO_PATHS : new Set(paths);
+  }, [wantedKey, kept, scope, listed]);
   /**
    * Per path, the version of the file its diff was read for. A diff does not say
    * which bytes it read: while an agent works, a file can change after its list
@@ -397,12 +418,7 @@ export function usePanelChanges(
     // An etag names a file's bytes, but says nothing about HEAD's: a commit
     // moves every diff against it, so those are read again with each list.
     const version = (file: FsTurnFile) =>
-      JSON.stringify([
-        file.before_etag,
-        file.after_etag,
-        file.baseline,
-        mode === "head" ? round : null,
-      ]);
+      mode === "head" ? `${versionOf(file)}\n${round}` : versionOf(file);
     const drawn =
       wantedKey === "all"
         ? listed.files
@@ -424,20 +440,28 @@ export function usePanelChanges(
       const file = files.get(path);
       const key = file && keyOf(file);
       const diff = key ? recallTurnDiff(key)?.diff : null;
-      return diff ? [[path, diff] as const] : [];
+      return file && diff ? [{ path, diff, version: versionOf(file) }] : [];
     });
     // Files that left the list go; every other diff stays until its new one lands.
     setKept((current) => {
-      const shown = current.scope === scope ? current.diffs : NO_DIFFS;
+      const { diffs: shown, versions } =
+        current.scope === scope ? current : { diffs: NO_DIFFS, versions: NO_VERSIONS };
       const paths = Object.keys(shown);
       const still = paths.filter((path) => files.has(path));
-      const fill = lately.filter(([path]) => !shown[path]);
+      const fill = lately.filter(({ path }) => !shown[path]);
       if (current.scope === scope && still.length === paths.length && fill.length === 0) {
         return current;
       }
       return {
         scope,
-        diffs: Object.fromEntries([...still.map((path) => [path, shown[path] ?? null]), ...fill]),
+        diffs: Object.fromEntries([
+          ...still.map((path) => [path, shown[path] ?? null]),
+          ...fill.map(({ path, diff }) => [path, diff]),
+        ]),
+        versions: Object.fromEntries([
+          ...still.map((path) => [path, versions[path] ?? ""]),
+          ...fill.map(({ path, version }) => [path, version]),
+        ]),
       };
     });
     if (stale.length === 0) {
@@ -479,12 +503,19 @@ export function usePanelChanges(
           const key = keyOf(file);
           if (key) rememberTurnDiff(key, diff, passing);
         } else failed.set(path, round);
+        const readFor = file ? versionOf(file) : "";
         setKept((current) => {
           if (current.scope !== scope) return current;
-          // A failed read never takes away a diff that is on screen.
+          // A failed read never takes away a diff that is on screen, which then
+          // stays the one of the version it was read for.
           if (!diff && path in current.diffs) return current;
-          if (sameDiff(current.diffs[path], diff)) return current;
-          return { scope, diffs: { ...current.diffs, [path]: diff } };
+          const isSame = sameDiff(current.diffs[path], diff);
+          if (isSame && current.versions[path] === readFor) return current;
+          return {
+            scope,
+            diffs: isSame ? current.diffs : { ...current.diffs, [path]: diff },
+            versions: { ...current.versions, [path]: readFor },
+          };
         });
       },
       () => cancelled,
@@ -531,7 +562,8 @@ export function usePanelChanges(
   );
 
   // A refresh nobody asked for does not switch Revert off: the plan is what the
-  // list says, and the daemon refuses a file whose bytes moved since.
+  // list says, and the daemon refuses a file whose bytes moved since. Only a file
+  // whose diff is behind the list waits for the new diff (`moved`).
   const loading = reading === "load";
   const actionable = listed !== null && !loading;
   const listedFor = loaded?.thread;
@@ -548,19 +580,21 @@ export function usePanelChanges(
         return null;
       // Only files Revert can act on: the count the person confirms is the
       // count that will change.
-      const files = listed.files.filter(
+      const able = listed.files.filter(
         (file) => canRevert(file) && (path === undefined || file.path === path),
       );
+      const files = able.filter((file) => !moved.has(file.path));
       if (files.length === 0) return null;
       return {
         owner,
         thread: listedFor,
         turnId: listed.turn_id,
         files,
+        moved: able.length - files.length,
         scope: path === undefined ? "all" : "file",
       };
     },
-    [actionable, listed, listedFor, owner],
+    [actionable, listed, listedFor, owner, moved],
   );
 
   // The diff cache belongs to the live panel. Fetch the plan's own turn
@@ -609,6 +643,7 @@ export function usePanelChanges(
     added,
     removed,
     actionable,
+    moved,
     planRevert,
     runRevert,
     reload,

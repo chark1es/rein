@@ -22064,8 +22064,11 @@ That accident was also the only thing that kept the tab current.
    the etags it was read at would need no such second read.
 4. **A refresh nobody asked for does not switch Revert off.** The plan is still frozen from the list on
    screen, for its own thread, turn and client, and the daemon still compares each file with the etag
-   shown, so a file that moved since is refused. A first load, or a reload after a revert, still
-   switches Revert off until it lands.
+   shown, so a file that moved since is refused. That is not enough while an older diff is still on screen:
+   the list's new etag would be accepted, and edits nobody was shown would be gone. So each diff keeps the
+   version it was read for. While the list has another one, because the new diff is on its way or could not be
+   read, Revert waits for that file, says why, and "Revert all" leaves it out and counts it. A first load,
+   or a reload after a revert, still switches Revert off until it lands.
 5. **A diff is read when it nears the view**, within one panel height, still four at a time. Until then the
    file keeps the room its line counts call for, and a long diff mounts 2,000 lines at a time, as in the
    IDE (`diffPages.ts`).
@@ -22083,6 +22086,8 @@ That accident was also the only thing that kept the tab current.
   the next refresh, not at once.
 - The browser's own find does not see a diff that was never near the view.
 - Between a change and its refresh, a revert can be refused because the file moved. Nothing is lost.
+- A file whose new diff could not be read cannot be reverted until the next refresh reads it: a tool call,
+  the connection coming back, or opening the tab.
 
 ## ADR-295: Nothing in the thread moves by itself, and focus goes where a person is writing
 
@@ -23307,7 +23312,6 @@ startup code names one text in seven.
 
 - Some rules of the composer and the pages remain in `quiet.css` away from the rest of their block.
 - A screen that uses a shared class has to import its sheet. `styles/screenSheets.test.ts` says which.
-- A text that startup code needs goes in `threadShell`; `bundle:check` fails when it reads `thread`.
 
 ## ADR-321: What the app keeps names whose it is, and every late step checks that
 
