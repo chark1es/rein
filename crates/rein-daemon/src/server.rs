@@ -9079,6 +9079,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pending_device_poll_and_account_list_leave_stop_free() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (mut conn, mut rx) = replay_connection(&state, 4);
+        let (_, held) = conn.reads.order(reads::Kind::ForgeChange);
+        let poll = ClientRequest::ForgeDeviceFlowPoll {
+            flow_id: "no-such-flow".into(),
+        };
+        for (id, body) in [(1, poll), (2, ClientRequest::ForgeListAccounts)] {
+            let text = serde_json::to_string(&ClientFrame { id, body }).unwrap();
+            assert!(within("dispatch", conn.handle_text(&text)).await.is_none());
+        }
+        let stop = ClientFrame {
+            id: 3,
+            body: ClientRequest::Interrupt {
+                thread_id,
+                turn_id: None,
+            },
+        };
+        let text = serde_json::to_string(&stop).unwrap();
+        assert!(within("Stop", conn.handle_text(&text)).await.is_some());
+        assert!(rx.try_recv().is_err());
+        drop(held);
+        for expected in [1, 2] {
+            let Some(Outbound::Reply { text, .. }) = within("account reply", rx.recv()).await
+            else {
+                panic!("missing account reply")
+            };
+            let ServerFrame::Response { id, result } = serde_json::from_str(&text).unwrap() else {
+                panic!("{text}")
+            };
+            assert_eq!(id, expected);
+            assert_eq!(result.is_ok(), id == 2);
+        }
+    }
+
+    #[tokio::test]
     async fn stalled_forge_changes_leave_stop_free_and_recheck_accounts_before_dispatch() {
         let (_data, mut state, thread_id) = replay_fixture().await;
         let (server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;

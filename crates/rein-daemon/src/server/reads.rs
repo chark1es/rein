@@ -256,11 +256,28 @@ impl<'a> Job<'a> {
             ForgeHandPrToAgent { target, .. } => {
                 (Kind::ForgeChange, target.as_ref().map(|t| &t.host))
             }
-            ForgeRerunChecks { .. } | ForgeCreateIssue { .. } | ForgeUpdateIssue { .. } => {
-                (Kind::ForgeChange, None)
-            }
-            LinearCreateIssue { .. } | LinearCommentIssue { .. } => (Kind::LinearChange, None),
-            JiraCreateIssue { .. }
+            ForgeListAccounts
+            | ForgeAddAccount { .. }
+            | ForgeDeviceFlowStart { .. }
+            | ForgeDeviceFlowPoll { .. }
+            | ForgeImportCli { .. }
+            | ForgeRemoveAccount { .. }
+            | ForgeRerunChecks { .. }
+            | ForgeCreateIssue { .. }
+            | ForgeUpdateIssue { .. } => (Kind::ForgeChange, None),
+            LinearListAccounts
+            | LinearConnect { .. }
+            | LinearRemoveAccount { .. }
+            | LinearProjectTeams
+            | LinearSetProjectTeam { .. }
+            | LinearCreateIssue { .. }
+            | LinearCommentIssue { .. } => (Kind::LinearChange, None),
+            JiraListAccounts
+            | JiraConnect { .. }
+            | JiraRemoveAccount { .. }
+            | JiraProjectBindings
+            | JiraSetProjectBinding { .. }
+            | JiraCreateIssue { .. }
             | JiraUpdateIssue { .. }
             | JiraTransitionIssue { .. }
             | JiraCommentIssue { .. } => (Kind::JiraChange, None),
@@ -872,6 +889,17 @@ impl Gate {
 // Streams, interactive input and their queues always belong to the viewer.
 fn durable_write(body: &ClientRequest) -> bool {
     use ClientRequest::*;
+    // These lists follow earlier account changes but belong to the viewer.
+    if matches!(
+        body,
+        ForgeListAccounts
+            | LinearListAccounts
+            | LinearProjectTeams
+            | JiraListAccounts
+            | JiraProjectBindings
+    ) {
+        return false;
+    }
     matches!(
         body,
         FsWrite { .. }

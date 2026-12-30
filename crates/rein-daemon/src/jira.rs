@@ -85,6 +85,7 @@ impl JiraService {
         let site = normalize_site(site)?;
         let email = email.trim();
         let viewer = self.build(&site, email, api_token)?.viewer().await?;
+        crate::server::check_effect().map_err(|e| ForgeError::Conflict(e.message))?;
         let mut accounts = self
             .accounts
             .write()
@@ -182,6 +183,7 @@ impl JiraService {
             }),
             None => None,
         };
+        crate::server::check_effect().map_err(|e| ForgeError::Conflict(e.message))?;
         self.change_bindings(|bindings| {
             bindings.retain(|known| known.project_id != project_id);
             bindings.extend(binding.clone());

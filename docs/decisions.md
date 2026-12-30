@@ -22570,10 +22570,12 @@ waiting and before replying. An account-backed read verifies its account
 generation when publishing. Link changes keep their arrival order. Lists
 wait only for preceding changes, so one slow list never delays another.
 Forge, Linear and Jira changes have separate queues within the same
-connection budgets and leave Stop and typing free. If a publication check
+connection budgets and leave Stop and typing free. Account setup and
+account listings follow that service's queue. A connection must still have
+permission to save credentials after validation. If a publication check
 withholds the result of a dispatched write, the client learns the outcome
-is uncertain. Disconnect and engine
-replacement cancel outstanding reads and writes waiting for dispatch.
+is uncertain. Disconnect and engine replacement cancel outstanding reads
+and writes waiting for dispatch.
 The socket reader signals closure before the ordered lane drains. Once a
 write passes its dispatch check, losing the session cannot interrupt it halfway.
 A stack merge can finish retargeting its dependents. Device, scope and
