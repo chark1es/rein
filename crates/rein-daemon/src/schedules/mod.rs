@@ -1519,9 +1519,8 @@ impl ScheduleService {
     }
 
     fn reset_admission_wait(&self, id: &ScheduleTaskId) {
-        if lock(&self.inner.admission_retry).remove(id).is_some() {
-            lock(&self.inner.retries).remove(id);
-        }
+        lock(&self.inner.admission_retry).remove(id);
+        lock(&self.inner.retries).remove(id);
     }
 
     fn defer_admission(&self, id: &ScheduleTaskId) {
@@ -2501,12 +2500,15 @@ impl ScheduleService {
         // a Once slot. Do not publish this copy before the receipt guard,
         // history and clock have committed, including on a history retry.
         let mut refunded = None;
+        let mut retry_revision = None;
         if run.outcome == ScheduleRunOutcome::Failed
             && task.once_consumed
             && let Some(key) = launch
         {
             let mut candidate = task.clone();
-            if dispatch::refund_failed(self.inner.journal.as_ref(), &mut candidate, key).await? {
+            retry_revision =
+                dispatch::refund_failed(self.inner.journal.as_ref(), &mut candidate, key).await?;
+            if retry_revision.is_some() {
                 refunded = Some(candidate);
             }
         }
@@ -2521,7 +2523,7 @@ impl ScheduleService {
             .await?;
         if let Some(saved) = refunded {
             *task = saved;
-            if task.enabled {
+            if task.enabled && retry_revision == Some(task.updated_at) {
                 self.defer_admission(&task.task_id);
                 return Ok(());
             }

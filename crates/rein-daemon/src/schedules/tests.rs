@@ -3989,6 +3989,26 @@ async fn a_paused_wakeup_recovers_its_slot_when_the_failure_is_saved() {
 }
 
 #[tokio::test]
+async fn retrying_history_after_an_edit_refunds_without_delaying_the_new_prompt() {
+    let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
+    let thread = a_finished_thread(&f).await;
+    let task = wakeup_for(&f, &thread, 10).await;
+    f.manager.fail_next_append("prompt refused");
+    f.service.fail_next_commit();
+    assert!(f.service.run_now(&task.task_id).await.is_err());
+    let mut edit = task.draft();
+    edit.prompt = "corrected before history".into();
+    f.service.update(&task.task_id, edit).await.unwrap();
+    f.clock.advance(backoff_for(1));
+    f.service.flush_pending(f.clock.now()).await;
+    let saved = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
+    assert_eq!(saved.next_run_at, task.next_run_at);
+    assert!(!saved.once_consumed);
+    assert!(!lock(&f.service.inner.admission_retry).contains_key(&task.task_id));
+    assert!(!lock(&f.service.inner.retries).contains_key(&task.task_id));
+}
+
+#[tokio::test]
 async fn a_saved_revision_drops_the_old_admission_delay_and_failure_count() {
     let f = fixture(
         FakeHarness::new(),
