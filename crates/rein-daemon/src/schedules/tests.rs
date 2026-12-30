@@ -5416,11 +5416,9 @@ async fn a_rename_that_cancels_the_append_gives_back_the_once_slot() {
     let saved = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
     assert!(!saved.once_consumed);
     assert_eq!(saved.next_run_at, task.next_run_at);
-    // Calling execute directly bypassed the runner that releases its
-    // in-memory starting slot. Reopen on the refunded durable state.
-    let restarted = reopen_dispatch(&f).await;
-    restarted.run_due_settled().await;
-    let runs = restarted.runs(&task.task_id).await.unwrap();
+    assert!(!f.service.starting_run());
+    f.service.run_due_settled().await;
+    let runs = f.service.runs(&task.task_id).await.unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
 }

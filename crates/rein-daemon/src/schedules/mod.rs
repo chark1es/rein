@@ -19,8 +19,7 @@
 //! flight) and reserves it before a harness is asked to start. A second
 //! delivery for the same task is recorded as a skip, and a slot picked by the
 //! clock before a pause is refused rather than dispatched. A Once slot is
-//! spent, by its own identity, when it is admitted: a pause, a retry or a
-//! restart between admission and the run's own write cannot arm it again.
+//! reserved on admission. Only a matching unaccepted launch can return it.
 //!
 //! # One writer per task
 //!
@@ -1608,11 +1607,14 @@ impl ScheduleService {
         }
         // A skip would spend a one-shot wake. Leave the original slot
         // armed while the target or a prior run cannot be inspected.
-        if self.held(&task, &*self.inner.started_threads.lock().await) {
-            return Err(AdmissionError::Held);
-        }
         {
+            let previous = self.inner.started_threads.lock().await;
+            // Reservation::drop publishes an interruption under this
+            // lock. Admission must see either its reservation or its hold.
             let mut in_flight = lock(&self.inner.in_flight);
+            if self.held(&task, &previous) {
+                return Err(AdmissionError::Held);
+            }
             if !in_flight.insert(task_id.clone()) {
                 if trigger == Trigger::Scheduled
                     && lock(&self.inner.starting).get(task_id) == slot.as_ref()
@@ -2837,6 +2839,7 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         // A panic or cancelled future may have happened on either side
         // of acceptance. Only the durable receipt can tell which.
+        let mut in_flight = lock(&self.inner.in_flight);
         if !self.finished && !self.inner.closed.load(Ordering::SeqCst) {
             lock(&self.inner.held_launches).insert(
                 self.task_id.clone(),
@@ -2847,7 +2850,8 @@ impl Drop for Reservation {
             );
         }
         lock(&self.inner.starting).remove(&self.task_id);
-        lock(&self.inner.in_flight).remove(&self.task_id);
+        in_flight.remove(&self.task_id);
+        drop(in_flight);
         self.inner.wake.notify_one();
     }
 }
