@@ -9,7 +9,7 @@
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
-use grep_matcher::{LineTerminator, Matcher as _};
+use grep_matcher::{ByteSet, LineMatchKind, Match, Matcher, NoCaptures, NoError};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, SearcherBuilder, Sink, SinkMatch};
 use rein_protocol::FsSearchMatch;
@@ -80,16 +80,71 @@ pub fn spawn(
     Ok(rx)
 }
 
-fn matcher(options: &SearchOptions) -> Result<RegexMatcher, FsError> {
+/// The query's matcher. The searcher hands an anchored pattern one line at a
+/// time and takes off its "\n"; this takes off a "\r" as well, so `$` finds the
+/// end of a line in files with either ending. A pattern without anchors is
+/// looked for in the whole buffer, which is much faster.
+struct LineMatcher {
+    inner: RegexMatcher,
+    regex: bool,
+}
+
+impl LineMatcher {
+    fn text<'a>(&self, haystack: &'a [u8]) -> &'a [u8] {
+        if self.regex {
+            haystack.strip_suffix(b"\r").unwrap_or(haystack)
+        } else {
+            haystack
+        }
+    }
+}
+
+impl Matcher for LineMatcher {
+    type Captures = NoCaptures;
+    type Error = NoError;
+
+    fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<Match>, NoError> {
+        let text = self.text(haystack);
+        if at > text.len() {
+            return Ok(None);
+        }
+        self.inner.find_at(text, at)
+    }
+
+    fn new_captures(&self) -> Result<NoCaptures, NoError> {
+        Ok(NoCaptures::new())
+    }
+
+    fn shortest_match_at(&self, haystack: &[u8], at: usize) -> Result<Option<usize>, NoError> {
+        let text = self.text(haystack);
+        if at > text.len() {
+            return Ok(None);
+        }
+        self.inner.shortest_match_at(text, at)
+    }
+
+    fn non_matching_bytes(&self) -> Option<&ByteSet> {
+        self.inner.non_matching_bytes()
+    }
+
+    fn find_candidate_line(&self, haystack: &[u8]) -> Result<Option<LineMatchKind>, NoError> {
+        self.inner.find_candidate_line(haystack)
+    }
+}
+
+fn matcher(options: &SearchOptions) -> Result<LineMatcher, FsError> {
     RegexMatcherBuilder::new()
         .case_insensitive(!options.case_sensitive)
         .fixed_strings(!options.regex)
-        // The searcher strips line endings before matching. Setting the
-        // matcher terminator would reject an explicit optional carriage
-        // return in a portable expression such as foo\r?$.
+        // `.` never matches a carriage return. A line terminator of the matcher's
+        // own would refuse a portable pattern such as foo\r?$.
         .crlf(options.regex)
         .line_terminator(None)
         .build(&options.query)
+        .map(|inner| LineMatcher {
+            inner,
+            regex: options.regex,
+        })
         .map_err(|error| FsError::Invalid(format!("invalid search pattern: {error}")))
 }
 
@@ -111,7 +166,7 @@ pub(super) fn walker(root: &Path) -> ignore::WalkBuilder {
 fn run(
     id: &str,
     options: &SearchOptions,
-    matcher: &RegexMatcher,
+    matcher: &LineMatcher,
     tx: &mpsc::Sender<rein_protocol::FsSearchBatch>,
 ) -> usize {
     let Ok(root) = super::PickerRoot::open(options.workspace.clone()) else {
@@ -139,11 +194,6 @@ fn run(
     }
 
     let mut searcher = SearcherBuilder::new()
-        .line_terminator(if options.regex {
-            LineTerminator::crlf()
-        } else {
-            LineTerminator::byte(b'\n')
-        })
         .line_number(true)
         .binary_detection(BinaryDetection::quit(b'\0'))
         .heap_limit(Some(HEAP_LIMIT))
@@ -250,7 +300,7 @@ fn run(
 struct MatchSink<'a> {
     cancelled: Option<&'a mpsc::Sender<rein_protocol::FsSearchBatch>>,
     relative: String,
-    matcher: &'a RegexMatcher,
+    matcher: &'a LineMatcher,
     matches: Vec<FsSearchMatch>,
     /// How many matches this file may still add before the search is full.
     budget: usize,
@@ -261,7 +311,7 @@ impl Sink for MatchSink<'_> {
 
     fn matched(
         &mut self,
-        searcher: &grep_searcher::Searcher,
+        _searcher: &grep_searcher::Searcher,
         mat: &SinkMatch<'_>,
     ) -> Result<bool, Self::Error> {
         if self.cancelled.is_some_and(mpsc::Sender::is_closed) {
@@ -272,14 +322,7 @@ impl Sink for MatchSink<'_> {
             return Ok(self.matches.len() < self.budget);
         };
         let line = text.trim_end_matches(['\n', '\r']);
-        let (start, end) = self.locate(
-            if searcher.line_terminator().is_crlf() {
-                text.strip_suffix("\r\n").unwrap_or(text)
-            } else {
-                text
-            },
-            line.len(),
-        );
+        let (start, end) = self.locate(text, line.len());
         self.matches.push(FsSearchMatch {
             path: self.relative.clone(),
             line_number: mat.line_number().unwrap_or(1).min(u32::MAX as u64) as u32,
@@ -496,6 +539,10 @@ mod tests {
             assert!(hit.preview.ends_with("1;"));
         }
         assert!(find("1;.$").is_empty());
+        // Without an anchor the whole buffer is searched at once.
+        assert!(find("1;.").is_empty());
+        // An empty line has nothing but its ending, and a full one is none.
+        assert!(find("^$").is_empty());
         assert_eq!(find(r"1;\r?$"), hits);
         assert_eq!(
             collect(spawn("literal", options(dir.path(), "1;\r", 20)).unwrap())
