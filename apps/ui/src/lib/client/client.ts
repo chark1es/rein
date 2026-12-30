@@ -292,8 +292,6 @@ type ResponseOfTable<T extends ClientRequest["type"]> = T extends keyof AnswerTy
   ? Extract<ResponseBody, { type: AnswerTypes[T] }>
   : ResponseOfOthers<T>;
 
-/** Revert needs a daemon that verifies the turn and refuses redirected paths. */
-
 /** The MCP editor's add-only and guarded-update requests (`hello.mcp_edits`). */
 function isMcpEdit(body: ClientRequest): boolean {
   return body.type === "mcp" && (body.request.type === "create" || body.request.type === "update");
