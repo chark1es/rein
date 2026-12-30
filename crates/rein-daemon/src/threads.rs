@@ -61141,6 +61141,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_retried_side_question_cannot_send_an_edited_away_copy() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (fake, prompts) = FakeHarness::new().with_sent_prompts();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(fake, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "private"))
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let thread = &created.thread_id;
+        let turn = &created.turn_id;
+        let question = "explain";
+        // This is the empty side chat left by a refused first send.
+        let side = manager
+            .fork_thread_as(
+                thread,
+                turn,
+                Some(crate::threads::extras::side_chat_title(question)),
+            )
+            .await
+            .unwrap();
+        manager
+            .rewind_thread(thread, &user_item_id(turn), false)
+            .await
+            .unwrap();
+        assert!(matches!(
+            manager.start_side_chat(thread, Some(turn), question).await,
+            Err(ManagerError::Refused { .. })
+        ));
+        let copy = manager
+            .inner
+            .journal
+            .read_journaled_turns(&side.thread_id)
+            .await
+            .unwrap();
+        assert_eq!(copy.len(), 1);
+        assert_eq!(prompts.get().len(), 1);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn rewinding_an_undelivered_turn_retires_continue_with_the_cut() {
         let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
         let host = HostId::new("host_test");
