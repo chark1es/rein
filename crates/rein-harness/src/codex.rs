@@ -548,6 +548,9 @@ struct SharedState {
     /// Steers sent while a capacity retry waited, for its replacement turn
     /// (ADR-212).
     held_steers: capacity::HeldSteers,
+    /// Ordinary turn/steer replies only say the input arrived. A user item
+    /// with the same client id proves the turn actually took it.
+    steer_echoes: HashMap<String, (String, Arc<AtomicBool>)>,
     /// The native turn `send` started, which holds the person's message: the
     /// rewind boundary, even after capacity retries added later turns.
     sent_turn: Option<String>,
@@ -560,6 +563,33 @@ struct SharedState {
 }
 
 impl SharedState {
+    fn steer_echo(&mut self, frame: &Value) -> Option<HarnessEvent> {
+        if !matches!(
+            frame["method"].as_str(),
+            Some("item/started" | "item/completed")
+        ) {
+            return None;
+        }
+        let params = &frame["params"];
+        let item = &params["item"];
+        if item["type"] != "userMessage"
+            || params["threadId"].as_str()? != self.session_id.as_deref()?
+        {
+            return None;
+        }
+        let id = item["clientUserMessageId"].as_str()?;
+        let (turn, echoed) = self.steer_echoes.get(id)?;
+        if params["turnId"].as_str()? != turn || self.turn_id.as_ref() != Some(turn) {
+            return None;
+        }
+        echoed.store(true, Ordering::Release);
+        self.steer_echoes.remove(id);
+        Some(HarnessEvent::SteerReceipt {
+            steer_id: id.to_owned(),
+            accepted: true,
+        })
+    }
+
     fn new() -> Self {
         Self {
             session_id: None,
@@ -576,6 +606,7 @@ impl SharedState {
             retry_params: None,
             capacity_wake: None,
             held_steers: capacity::HeldSteers::default(),
+            steer_echoes: HashMap::new(),
             sent_turn: None,
             instructions_due: false,
             instruction_guard: None,
@@ -1460,10 +1491,33 @@ impl HarnessSession for CodexSession {
             }
         }
         if let Some(input) = input {
-            return self
-                .steer(input)
-                .await
-                .map(|()| crate::SteerWrite::Delivered);
+            // Register before writing. An item can precede even the RPC
+            // reply, and item/completed commonly repeats item/started.
+            let echoed = Arc::new(AtomicBool::new(false));
+            let (thread, turn) = {
+                let mut state = lock(&self.shared);
+                let (Some(thread), Some(turn)) = (state.session_id.clone(), state.turn_id.clone())
+                else {
+                    return Err(HarnessError::NotSent {
+                        harness: self.kind,
+                        message: "codex has no running turn".into(),
+                    });
+                };
+                state
+                    .steer_echoes
+                    .insert(steer_id.to_owned(), (turn.clone(), echoed.clone()));
+                (thread, turn)
+            };
+            let (method, mut params) =
+                steer_request(&thread, &turn, &input.text, &input.attachments);
+            params["clientUserMessageId"] = Value::String(steer_id.to_owned());
+            if let Err(error) = self.request(method, params).await {
+                lock(&self.shared).steer_echoes.remove(steer_id);
+                if !echoed.load(Ordering::Acquire) {
+                    return Err(error);
+                }
+            }
+            return Ok(crate::SteerWrite::Pending);
         }
         // A replacement that started while this one was held takes it now.
         if let Some(stdin_tx) = self.stdin_tx.clone() {
@@ -2049,6 +2103,11 @@ fn spawn_stdout_reader(
                     }
                     subagents::Route::Parent(views) => {
                         let mut events = parser.push_value(&value);
+                        if matches!(method, "item/started" | "item/completed")
+                            && value["params"]["item"]["type"] == "userMessage"
+                        {
+                            events.extend(lock(&shared).steer_echo(&value));
+                        }
                         events.extend(views);
                         if let Some(Some(turn)) = &root_completion
                             && !ended_turns.contains(turn)
@@ -2108,6 +2167,9 @@ fn spawn_stdout_reader(
                     let mut declined = Vec::new();
                     let mut hold = false;
                     let mut replacement_started = false;
+                    if root_completion.is_some() {
+                        state.steer_echoes.clear();
+                    }
                     if let Some((_, _, wake)) = &continuation {
                         // Between the attempts the turn is starting, as in
                         // `send`: a Stop now ends the wait, and the
@@ -4380,6 +4442,56 @@ done
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn only_a_matching_user_message_can_confirm_an_ordinary_steer_once() {
+        let mut state = SharedState::new();
+        state.session_id = Some("thread".into());
+        state.turn_id = Some("turn".into());
+        let flag = Arc::new(AtomicBool::new(false));
+        state
+            .steer_echoes
+            .insert("tag".into(), ("turn".into(), flag.clone()));
+        let item = |method: &str, turn: &str, tag: &str| json!({"method":method,"params":{"threadId":"thread","turnId":turn,"item":{"type":"userMessage","clientUserMessageId":tag}}});
+        assert!(
+            state
+                .steer_echo(&item("item/started", "other", "tag"))
+                .is_none()
+        );
+        assert!(
+            state
+                .steer_echo(&item("item/started", "turn", "other"))
+                .is_none()
+        );
+        assert!(matches!(
+            state.steer_echo(&item("item/started", "turn", "tag")),
+            Some(HarnessEvent::SteerReceipt { accepted: true, .. })
+        ));
+        assert!(flag.load(Ordering::Acquire));
+        assert!(
+            state
+                .steer_echo(&item("item/completed", "turn", "tag"))
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_rpc_success_without_a_user_item_keeps_the_steer_pending() {
+        let mut fake = Fake::with_first(
+            "start turn-1",
+            RETRY_RUNS,
+            "completed turn-1",
+            Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(fake.steer("follow-up", "qm_1").await, SteerWrite::Pending);
+        let events = fake.until_completed().await;
+        assert!(receipts(&events).is_empty());
+        assert_eq!(
+            fake.frames("turn/steer")[0]["params"]["clientUserMessageId"],
+            "qm_1"
+        );
     }
 
     /// One failed attempt, one empty-input retry that works: the person

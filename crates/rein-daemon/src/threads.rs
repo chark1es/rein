@@ -6237,9 +6237,13 @@ impl ThreadRecord {
             .collect();
         let mut front = 0;
         for id in waiting {
-            // OpenCode can accept a POST even after Stop. Only its explicit
-            // inbox cancellation (handled above) permits automatic resend.
-            let uncertain = self.meta.harness == HarnessKind::Opencode;
+            // OpenCode can accept a POST even after Stop. Codex builds
+            // without client IDs may also have recorded a steer silently.
+            // Only an explicit negative receipt permits automatic resend.
+            let uncertain = matches!(
+                self.meta.harness,
+                HarnessKind::Opencode | HarnessKind::Codex
+            );
             if self.requeue_unread_steer_at(&id, front, uncertain) {
                 front += 1;
             }
@@ -57507,32 +57511,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stopping_opencode_does_not_make_an_unanswered_steer_sendable_again() {
-        let (manager, mut events, created, _steers, _injector, _workspace) =
-            pending_steer_for(HarnessKind::Opencode).await;
-        steer_now(&manager, &created, "go left").await;
-        manager.interrupt(&created.thread_id).await.unwrap();
-        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
-        let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
-        assert_eq!(queued_texts(&page), ["go left"]);
-        assert!(page.queued[0].delivery_unknown && !page.queued[0].steerable);
+    async fn stopping_without_a_receipt_does_not_make_an_ambiguous_steer_sendable_again() {
+        for kind in [HarnessKind::Opencode, HarnessKind::Codex] {
+            let (manager, mut events, created, _steers, _injector, _workspace) =
+                pending_steer_for(kind).await;
+            steer_now(&manager, &created, "go left").await;
+            manager.interrupt(&created.thread_id).await.unwrap();
+            assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
+            let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+            assert_eq!(queued_texts(&page), ["go left"]);
+            assert!(page.queued[0].delivery_unknown && !page.queued[0].steerable);
 
-        // A new message lifts the Stop hold. Only that message can run.
-        let next = manager
-            .send_message(&created.thread_id, "go right".into(), Vec::new())
-            .await
-            .unwrap();
-        assert!(next.queued_message_id.is_none());
-        let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
-        assert_eq!(queued_texts(&page), ["go left"]);
-        assert!(page.queued[0].delivery_unknown);
-        manager.shutdown().await;
+            // A new message lifts the Stop hold. Only that message can run.
+            let next = manager
+                .send_message(&created.thread_id, "go right".into(), Vec::new())
+                .await
+                .unwrap();
+            assert!(next.queued_message_id.is_none());
+            let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+            assert_eq!(queued_texts(&page), ["go left"]);
+            assert!(page.queued[0].delivery_unknown);
+            manager.shutdown().await;
+        }
     }
 
     #[tokio::test]
     async fn a_stop_puts_an_unread_steer_back_at_the_front_of_the_held_queue() {
         let (manager, mut events, created, _steers, _injector, _workspace) =
-            pending_steer_thread().await;
+            pending_steer_for(HarnessKind::ClaudeCode).await;
         manager
             .send_message(&created.thread_id, "still queued".into(), Vec::new())
             .await
