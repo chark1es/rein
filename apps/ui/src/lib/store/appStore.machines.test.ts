@@ -1185,6 +1185,7 @@ describe("every computer at once (ADR-115)", () => {
   });
 
   it("opens a side chat named by a notification on its own computer", async () => {
+    const { openThreadOrSideChat } = await import("@/features/sideChats/navigation");
     const sideChats = await import("@/features/sideChats/sideChatStore");
     const side = { ...thread("t_side", "host_laptop"), side_chat_of: "t_1" };
     const laptop = clientNamed("laptop");
@@ -1192,7 +1193,7 @@ describe("every computer at once (ADR-115)", () => {
       listener({ seq: 20, event: { type: "thread_upserted", ...side } } as EventEnvelope);
     await settle();
 
-    sideChats.openThreadOrSideChat(scopedThreadId(LAPTOP, "t_side"));
+    openThreadOrSideChat(scopedThreadId(LAPTOP, "t_side"));
     const state = store.getState();
     expect(state.focus).toBe(LAPTOP);
     expect(state.ui.route.kind).toBe("thread");

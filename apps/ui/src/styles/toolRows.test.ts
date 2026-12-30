@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
  * Chromium against this stylesheet), so the meta is capped and ellipsised.
  */
 describe("tool rows", () => {
-  const css = readFileSync(new URL("./quiet.css", import.meta.url), "utf8");
+  const css = readFileSync(new URL("./toolRows.css", import.meta.url), "utf8");
 
   function rule(selector: string): string {
     const start = css.indexOf(selector);

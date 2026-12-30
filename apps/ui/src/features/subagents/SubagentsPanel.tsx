@@ -1,3 +1,5 @@
+import "@/styles/subagents.css";
+
 import {
   CheckIcon,
   ChevronRightIcon,
@@ -10,13 +12,14 @@ import {
   ScrollTextIcon,
   SquareIcon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { LoadingState } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { NativeSubagent, SubagentState, SubagentView, ThreadSummary } from "@/gen";
+import { useKeptScroll } from "@/hooks/use-kept-scroll";
 import { glyphForAgentState } from "@/lib/agent";
 import {
   harnessLabel,
@@ -27,7 +30,7 @@ import {
 } from "@/lib/entities";
 import { formatTokens } from "@/lib/format";
 import { formatNumber, i18n } from "@/lib/i18n";
-import { useApp } from "@/lib/store/appStore";
+import { frontMachine, useApp } from "@/lib/store/appStore";
 import { modeLabel } from "@/lib/threadControls";
 import { cn } from "@/lib/utils";
 
@@ -653,6 +656,10 @@ export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
   // The row whose transcript fills the tab, T3 Code's side thread (ADR-156).
   const [reading, setReading] = useState<string | null>(null);
   const now = useNow(active.length > 0);
+  const machine = useApp(frontMachine);
+  const body = useRef<HTMLDivElement>(null);
+  // The list's place; a transcript shown in its stead scrolls by itself.
+  useKeptScroll(body, reading ? null : JSON.stringify(["subagents", machine, thread.thread_id]));
 
   const listRead = useSubagentStore((state) => state.byThread[thread.thread_id]?.loaded ?? false);
   useEffect(() => {
@@ -714,7 +721,7 @@ export function SubagentsPanel({ thread }: { thread: ThreadSummary }) {
           {t("subagents.delegate")}
         </button>
       </div>
-      <div className="q-rp-body q-scroll">
+      <div ref={body} className="q-rp-body q-scroll">
         {readingRow?.source.kind === "native" ? (
           <NativeTranscript
             thread={thread}

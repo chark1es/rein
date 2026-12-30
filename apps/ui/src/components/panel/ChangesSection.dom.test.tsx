@@ -46,6 +46,8 @@ function panel(files: FsTurnFile[], planRevert = vi.fn(() => null)): PanelChange
     diffs: {},
     loading: false,
     diffsLoading: false,
+    near: new Set(),
+    showNear: () => undefined,
     error: null,
     added: 0,
     removed: 0,

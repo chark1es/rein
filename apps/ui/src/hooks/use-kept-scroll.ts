@@ -1,0 +1,131 @@
+import { type RefObject, useLayoutEffect } from "react";
+
+/**
+ * Where the reader was in a panel that unmounts when another tab or thread is
+ * shown. The place is a direct child of the scroller that names itself with
+ * `data-scroll-key` and how far into it the view starts, so content that
+ * changed above it meanwhile moves nothing; without one it is a plain offset.
+ */
+type KeptPlace = { top: number; child: string | null; into: number };
+
+const PLACES_MAX = 60;
+const places = new Map<string, KeptPlace>();
+/** How long content that arrives late may still be waited for. */
+const RESTORE_MS = 10_000;
+
+/** What a reader does to scroll; a place still being restored then gives way. */
+const READER_EVENTS = ["wheel", "touchmove", "pointerdown", "keydown"] as const;
+
+function remember(key: string, place: KeptPlace): void {
+  places.delete(key);
+  if (place.top <= 0) return;
+  places.set(key, place);
+  const oldest = places.keys().next().value;
+  if (places.size > PLACES_MAX && oldest !== undefined) places.delete(oldest);
+}
+
+/** Forgets every place; tests share this module. */
+export function forgetKeptScroll(): void {
+  places.clear();
+}
+
+/** A child's top edge in the scroller's content, in px. */
+function topOf(scroller: HTMLElement, child: Element): number {
+  return (
+    child.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop
+  );
+}
+
+function placeOf(scroller: HTMLElement): KeptPlace {
+  const top = scroller.scrollTop;
+  let found: { child: string; into: number } | null = null;
+  for (const child of scroller.children) {
+    const name = child instanceof HTMLElement ? child.dataset.scrollKey : undefined;
+    if (name === undefined) continue;
+    const into = top - topOf(scroller, child);
+    if (into < -1) break;
+    found = { child: name, into };
+  }
+  return { top, child: found?.child ?? null, into: found?.into ?? 0 };
+}
+
+/** Where `place` is now, or null while the part it names is not there. */
+function offsetOf(scroller: HTMLElement, place: KeptPlace): number | null {
+  if (place.child === null) return place.top;
+  for (const child of scroller.children) {
+    if (child instanceof HTMLElement && child.dataset.scrollKey === place.child) {
+      return topOf(scroller, child) + place.into;
+    }
+  }
+  return null;
+}
+
+/**
+ * Keeps the scroll place of `ref`'s element under `key`, for as long as the app
+ * runs. It is put back before the first paint, and again while content that
+ * loads late is still arriving. The moment the reader scrolls, that stops:
+ * where they go wins over where they were. A null key keeps nothing.
+ */
+export function useKeptScroll(ref: RefObject<HTMLElement | null>, key: string | null): void {
+  useLayoutEffect(() => {
+    const scroller = ref.current;
+    if (!scroller || key === null) return;
+    let pending = places.get(key) ?? null;
+    /** Where a restore put the view; a scroll event from there is not the reader's. */
+    let put: number | null = null;
+    let expiry: ReturnType<typeof setTimeout> | undefined;
+    const sizes =
+      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => restore());
+    const parts = new MutationObserver(() => {
+      watchParts();
+      restore();
+    });
+    const watchParts = () => {
+      if (!pending || !sizes) return;
+      sizes.disconnect();
+      for (const child of scroller.children) sizes.observe(child);
+    };
+    const stop = () => {
+      pending = null;
+      sizes?.disconnect();
+      parts.disconnect();
+      clearTimeout(expiry);
+      for (const event of READER_EVENTS) scroller.removeEventListener(event, stop);
+    };
+    const restore = () => {
+      if (!pending) return;
+      const to = offsetOf(scroller, pending);
+      if (to === null) return;
+      if (Math.abs(scroller.scrollTop - to) > 1) scroller.scrollTop = to;
+      put = scroller.scrollTop;
+      // A plain offset is done once reached. A named part is held a while
+      // longer, since what is above it may still be loading.
+      if (pending.child === null && put >= to - 1) stop();
+    };
+    const onScroll = () => {
+      if (put !== null && Math.abs(scroller.scrollTop - put) <= 1) return;
+      put = null;
+      // Before anything was put back, a new element only reports its top.
+      if (pending && scroller.scrollTop <= 0) return;
+      if (pending) stop();
+      remember(key, placeOf(scroller));
+    };
+    if (pending) {
+      for (const event of READER_EVENTS) {
+        scroller.addEventListener(event, stop, { passive: true });
+      }
+      parts.observe(scroller, { childList: true });
+      expiry = setTimeout(stop, RESTORE_MS);
+      watchParts();
+      restore();
+    } else if (scroller.scrollTop > 0) {
+      // The same element shows something else now, which starts at its top.
+      scroller.scrollTop = 0;
+    }
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      stop();
+      scroller.removeEventListener("scroll", onScroll);
+    };
+  }, [ref, key]);
+}

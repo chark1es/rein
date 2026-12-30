@@ -11,7 +11,7 @@ import { ShieldCheckIcon } from "lucide-react";
 import { useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
-import { pendingMcpApprovals, respondMcpApproval, useMcp } from "@/features/mcp/store";
+import { pendingMcpApprovals, respondMcpApproval, useMcp } from "@/features/mcp/inventory";
 import { formatRelativeTime } from "@/lib/i18n";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { sshAvailable } from "@/lib/platform/sshShell";

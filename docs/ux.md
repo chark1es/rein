@@ -117,8 +117,13 @@ The command palette (⌘K) is an overlay, not a route. Deep links use `rein://` 
   changed) and deletes only paths a checkpoint proves absent. Files it cannot undo keep a
   disabled Revert button with the reason, and Revert all covers only the files that qualify. It
   refuses linked paths, changed bytes and computers without `guarded_revert`. See ADR-222), **Files** (the thread's workspace tree), **Preview** (one HTML file, sandboxed), and
-  **Subagents** (tree and details). Closed by default; open/closed state, width and last tab are
-  remembered in `localStorage`. It never holds a second thread, app navigation, or the terminal.
+  **Subagents** (tree and details). While an agent works, Changes reads its list again when a tool
+  call or the turn ends, at most every two seconds and only while it is on screen. The diffs shown
+  stay until the new ones land, and only files that changed are read
+  ([ADR-294](decisions.md#adr-294-the-changes-and-files-tabs-refresh-on-purpose-and-keep-what-they-show)). Closed by default; open/closed state, width and last tab are
+  remembered in `localStorage`. Changes, Files and Subagents keep their scroll place per thread while
+  the app runs; a reader who scrolls before the content is back goes where they scroll. The Files tree
+  follows files that are made and deleted while it is on screen. It never holds a second thread, app navigation, or the terminal.
 - **Terminal** stays a bottom drawer under the composer (<code>⌘`</code>), not a panel tab.
 - **IDE.** ⌘E switches the main area to the IDE for the selected thread's project: tabs, the
   `Edit | Diff` segment with one source picker (Uncommitted, Turn, Branch, Commits), the base or
@@ -753,7 +758,7 @@ Every error can expand to: correlation ID, time, object IDs (host/thread/server)
 ## 9. Accessibility and motion behaviour
 
 - **Landmarks and skip links.** Sidebar = `navigation` with `aria-label` (“Threads”), main area = `main`, right panel = `complementary`. A skip link goes to the composer; another goes to the approval card when one exists.
-- **Focus management.** Opening a thread moves focus to the thread header; opening a dialog traps focus and returns it to the trigger; closing a sheet returns focus to the row. Approvals take focus only when the user navigates to them, never by stealing focus mid-typing.
+- **Focus management.** Opening a thread moves focus to the thread header; opening a dialog traps focus and returns it to the trigger; closing a sheet returns focus to the row. Closing the right panel while it holds the focus returns it to where it was before it entered the panel, or to the message box when that is gone. Opening a file from the panel, a message or a diff focuses the editor once the file is there, unless the person moved on meanwhile. Neither happens on a touch screen, where it would raise the keyboard. Approvals take focus only when the user navigates to them, never by stealing focus mid-typing.
 - **Live regions.** Turn state changes (“Claude Code is waiting for approval on atlas”), section count changes and connection loss use `role="status"` / `aria-live="polite"`. Only a lost connection mid-write may use `assertive`. Never announce streaming tokens.
 - **Orbs.** `role="img"`, `aria-label="Claude Code on atlas: working"`; the adjacent state word is the accessible source of truth, so a decorative orb can be `aria-hidden` when the word is already in the row. State changes update the word; the canvas itself is not focusable.
 - **Blobatars.** `title` is always the human label (“atlas”, “Claude Code”, “Reproduce CI failure”). When a text label is adjacent, mark the avatar `aria-hidden` to avoid duplicate announcements. Never encode meaning only in the face.
