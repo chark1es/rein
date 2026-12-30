@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import {
   applyCompletion,
+  type ComposerTrigger,
+  continueMention,
   detectComposerTrigger,
   fileReference,
   fitPopover,
@@ -511,5 +513,89 @@ describe("rankEntities", () => {
       "Fix login redirect",
       "Billing retries",
     ]);
+  });
+});
+
+describe("text that only looks like a trigger", () => {
+  const at = (value: string) => detectComposerTrigger(value, value.length);
+
+  it("opens nothing in inline code, and opens again after it", () => {
+    expect(at("use `@Input")).toBeNull();
+    expect(at('use `@"some file')).toBeNull();
+    expect(at("`x` and ``a ` @na")).toBeNull();
+    expect(at("use `@Input` on @src")).toMatchObject({ kind: "file", query: "src" });
+  });
+
+  it("is not turned off by a stray backtick", () => {
+    expect(at("a ` b @src")).toMatchObject({ query: "src" });
+    expect(at("don`t @src")).toMatchObject({ query: "src" });
+    expect(at("an `open line\n@src")).toMatchObject({ query: "src" });
+  });
+
+  it("opens nothing in a fenced block until it is closed", () => {
+    expect(at("```c\n#include")).toBeNull();
+    expect(at("~~~\n```\n@name")).toBeNull();
+    expect(at("```\n@name\n```\n@src")).toMatchObject({ query: "src" });
+    expect(at("````\n```\n@name")).toBeNull();
+  });
+
+  it("leaves a finished reference to a line alone", () => {
+    for (const reference of ["@app.ts:42", "@app.ts:42.", "@src/app.ts:4:2)", "@src/Makefile:7,"]) {
+      expect(at(`see ${reference}`), reference).toBeNull();
+    }
+    expect(at("@app.ts")).not.toBeNull();
+    expect(at("@qwen2.5:7")).not.toBeNull();
+  });
+
+  it("reads a first word that is a path as text, wherever the caret is", () => {
+    expect(detectComposerTrigger("/etc/hosts", 10)).toBeNull();
+    expect(detectComposerTrigger("/etc/hosts", 3)).toBeNull();
+    expect(at("// a comment")).toBeNull();
+    expect(at("/review")).toMatchObject({ kind: "command", query: "review" });
+    // A path after the command is its argument.
+    expect(detectComposerTrigger("/review src/a.ts", 4)).toMatchObject({ kind: "command" });
+  });
+});
+
+describe("a mention that goes on past a space", () => {
+  const open: ComposerTrigger = { kind: "file", query: "docs/Release", start: 4, end: 17 };
+  const value = "see @docs/Release No";
+
+  it("goes on while a name has these words, up to the caret", () => {
+    expect(continueMention(value, value.length, open, () => true)).toEqual({
+      kind: "file",
+      query: "docs/Release No",
+      start: 4,
+      end: value.length,
+    });
+    expect(continueMention(value, value.length, open, () => false)).toBeNull();
+  });
+
+  it("ends at a line break, inside a word, and without an open mention", () => {
+    const yes = () => true;
+    expect(continueMention("see @docs/Release\nNo", 20, open, yes)).toBeNull();
+    expect(continueMention(value, value.length - 1, open, yes)).toBeNull();
+    expect(continueMention(value, value.length, null, yes)).toBeNull();
+    // `meet @ 5`: nothing was typed before the space.
+    expect(continueMention("see @ 5", 7, { ...open, query: "" }, yes)).toBeNull();
+  });
+});
+
+describe("spellings of one name", () => {
+  const composed = "docs/デザイン.md";
+  const stored = composed.normalize("NFD");
+
+  it("finds a name however its marks are stored, and returns it as it is", () => {
+    expect(stored).not.toBe(composed);
+    expect(rankFilePaths([stored], "デザ")).toEqual([stored]);
+    expect(rankFilePaths([composed], "デザ".normalize("NFD"))).toEqual([composed]);
+    expect(rankEntities([{ label: "스킬".normalize("NFD") }], "스킬", 5)).toHaveLength(1);
+    // Voiced and plain kana are two letters.
+    expect(rankFilePaths(["ガ.md"], "カ")).toEqual([]);
+  });
+
+  it("puts the name spelled as typed first", () => {
+    expect(rankFilePaths(["resume.md", "résumé.md"], "résumé")[0]).toBe("résumé.md");
+    expect(rankFilePaths(["résumé.md", "resume.md"], "resume")[0]).toBe("resume.md");
   });
 });

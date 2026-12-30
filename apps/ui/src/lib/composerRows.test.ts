@@ -9,6 +9,7 @@ import {
   composerRows,
   EMPTY_QUERY_FILES,
   FILES_WITH_OTHERS,
+  mentionGoesOn,
 } from "@/lib/composerRows";
 
 const labels: ComposerRowLabels = {
@@ -256,5 +257,26 @@ describe("the # menu", () => {
         },
       });
     }
+  });
+});
+
+describe("mentionGoesOn", () => {
+  const known = sources({
+    files: ["docs/Release Notes.md", "src/app.ts"],
+    threads: [thread("t1", "Fix login on Safari")],
+  });
+
+  it("follows a file from the start of a folder or file name, and a title from its start", () => {
+    expect(mentionGoesOn("docs/release n", known)).toBe(true);
+    expect(mentionGoesOn("./docs/Release ", known)).toBe(true);
+    expect(mentionGoesOn("Release Notes", known)).toBe(true);
+    expect(mentionGoesOn("fix login", known)).toBe(true);
+  });
+
+  it("takes the prompt's own words for what they are", () => {
+    expect(mentionGoesOn("src/app.ts and", known)).toBe(false);
+    expect(mentionGoesOn("lease Notes", known)).toBe(false);
+    expect(mentionGoesOn("login on", known)).toBe(false);
+    expect(mentionGoesOn("docs/Release Notes.md ", known)).toBe(false);
   });
 });
