@@ -182,6 +182,8 @@ describe("the computer a waiting reply is for", () => {
     page.connect(null);
     await settled();
     expect(page.sent()).toEqual([]);
+    // Nor is it on the new one's thread of the same id, where Retry would take it over.
+    expect(page.rows()).toEqual([]);
     // It is offered as the first one's, and not as the new one's.
     expect(page.app.undeliveredReplies("local")).toEqual([]);
     expect(page.app.undeliveredReplies("paired:key_a", "paired:key_a")).toMatchObject([
@@ -193,6 +195,7 @@ describe("the computer a waiting reply is for", () => {
     later.connect(null);
     await settled();
     expect(later.sent()).toEqual([]);
+    expect(later.rows()).toEqual([]);
     const [kept] = Object.keys(localStorage).filter((key) => key.startsWith(HELD));
     expect(localStorage.getItem(kept ?? "")).toContain("for the first computer");
   });

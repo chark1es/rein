@@ -9839,7 +9839,15 @@ function withHeldRows(
   machine: MachineKey | null,
   logs: Record<ThreadId, ThreadLog>,
 ): Record<ThreadId, ThreadLog> {
-  const held = [...outbox, ...unsent.values()].filter((entry) => entry.machine === machine);
+  const key = machine ?? getState().focus;
+  const target = key === null ? null : cacheTargetFor(key);
+  // A direct pairing has one key whichever computer it is with. What was written for the
+  // one before is offered apart (`undeliveredReplies`), never on a thread of this one.
+  const isOther = ({ identity }: OutboxEntry) =>
+    target !== null && identity.target !== null && identity.target !== target;
+  const held = [...outbox, ...unsent.values()].filter(
+    (entry) => entry.machine === machine && !isOther(entry),
+  );
   if (held.length === 0) return logs;
   // Oldest first, in the order the replies were written.
   held.sort((a, b) => a.order - b.order);
