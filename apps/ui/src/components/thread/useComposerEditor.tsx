@@ -63,7 +63,7 @@ import {
 import { HARNESS_LABELS, harnessLabel } from "@/lib/entities";
 import { projectName } from "@/lib/grouping";
 import { useActiveLocale } from "@/lib/i18n";
-import { chordFromEvent, isApplePlatform, matchCommand } from "@/lib/keybindings";
+import { chordFromEvent, isAltGraph, isApplePlatform, matchCommand } from "@/lib/keybindings";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { KEYBOARD_CHANGE_EVENT } from "@/lib/platform/keyboardInset";
 import { isImeKey, isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
@@ -779,6 +779,8 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     // An IME's Enter confirms the composition, never sends. Safari reports the
     // confirming key after compositionend, with keyCode 229 and no flag.
     if (isImeKey(event)) return;
+    // AltGr can arrive as Ctrl+Alt, or as no modifier at all: it types.
+    const altGraph = isAltGraph(event);
     const element = event.currentTarget;
     const current = latest.current;
     // A held key goes on typing, deleting and moving, but a send, a stash or a
@@ -792,7 +794,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     // While the picker is open its arrows and accept keys belong to it, not to
     // history recall or send. With a modifier they are other keys: they select
     // text, send, or move on, as with the menu closed.
-    const plain = !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
+    const plain = !altGraph && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
     if (menu) {
       if (plain && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
         event.preventDefault();
@@ -842,7 +844,7 @@ export function useComposerEditor(options: ComposerEditorOptions) {
     if (event.key === "Enter") {
       const mod = event.metaKey || event.ctrlKey;
       // Alt+Enter is no send chord (rein's own with Alt are taken above).
-      if (event.altKey) return;
+      if (event.altKey || altGraph) return;
       if (command === "approval.approve" && untouched()) return;
       if (current.enterAlwaysSends) {
         if (!event.shiftKey) submit(false);

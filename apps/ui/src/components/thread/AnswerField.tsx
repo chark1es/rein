@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 
 import { useMultilineEnter } from "@/lib/chatSettings";
+import { isAltGraph } from "@/lib/keybindings";
 import { isImeKey, isSoftwareKeyboardEnter } from "@/lib/softwareKeyboard";
 
 /** Where CSS sizes the field to its text (`.q-ask-q-in`), nothing is measured. */
@@ -77,7 +78,8 @@ export function AnswerField({
           event.stopPropagation();
           return;
         }
-        if (event.key !== "Enter" || event.shiftKey || event.altKey || isImeKey(event)) return;
+        if (event.key !== "Enter" || event.shiftKey || event.altKey) return;
+        if (isAltGraph(event) || isImeKey(event)) return;
         if (!mod && (multiline || isSoftwareKeyboardEnter(event))) return;
         event.preventDefault();
         if (!disabled) onSend();

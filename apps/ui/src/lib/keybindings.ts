@@ -656,10 +656,24 @@ export function physicalKey(event: KeyPress): string | null {
   return key.length > 0 && key !== "unidentified" && key !== "dead" ? key : null;
 }
 
+/** What tells AltGr from the Ctrl and Alt it may be reported as. */
+type AltGraphPress = { getModifierState?: (key: "AltGraph") => boolean };
+
+/**
+ * Whether AltGr is held, which types a character on many layouts and is never
+ * part of a shortcut: Windows reports it as Ctrl+Alt. A Mac has none, and
+ * Firefox answers for its Option key there.
+ */
+export function isAltGraph(event: AltGraphPress, apple = isApplePlatform): boolean {
+  return !apple && (event.getModifierState?.("AltGraph") ?? false);
+}
+
 export function chordFromEvent(
-  event: Pick<KeyboardEvent, "code" | "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey">,
+  event: Pick<KeyboardEvent, "code" | "key" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey"> &
+    AltGraphPress,
   keyOf: (event: KeyPress) => string | null = eventKey,
 ): Chord | null {
+  if (isAltGraph(event)) return null;
   const key = keyOf(event);
   if (!key) return null;
   // Option/Alt alone is only meaningful for a command that opted in; no other

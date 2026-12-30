@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, createEvent, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { closeThreadFind, getThreadFind } from "@/features/threadFind/store";
 import {
@@ -123,6 +123,18 @@ describe("mod+b", () => {
     expect(getState().ui.layout.sidebarOpen).toBe(false);
     fireEvent.keyDown(field, { ...modB, keyCode: 229 });
     expect(getState().ui.layout.sidebarOpen).toBe(false);
+  });
+
+  it("leaves what AltGr types alone, which Windows reports with Ctrl", () => {
+    setSidebar(false);
+    const { getByLabelText } = render(<Shortcuts />);
+    const press = createEvent.keyDown(getByLabelText("composer"), modB);
+    Object.defineProperty(press, "getModifierState", {
+      value: (key: string) => key === "AltGraph",
+    });
+    fireEvent(getByLabelText("composer"), press);
+    expect(getState().ui.layout.sidebarOpen).toBe(false);
+    expect(press.defaultPrevented).toBe(false);
   });
 
   it("leaves a key the terminal already handled alone", () => {

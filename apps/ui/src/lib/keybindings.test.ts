@@ -11,6 +11,7 @@ import {
   commandForBinding,
   eventKey,
   formatChord,
+  isAltGraph,
   matchCommand,
   parseChord,
   physicalKey,
@@ -383,5 +384,28 @@ describe("shortcuts in the hosted web app (ADR-098)", () => {
     expect(keys.bindingFor("thread.new")).toBe("mod+shift+alt+n");
     expect(keys.rebind("thread.new", "mod+shift+alt+n")).toEqual({ ok: true });
     expect(keys.isCustomized("thread.new")).toBe(false);
+  });
+});
+
+describe("AltGr", () => {
+  const press = {
+    code: "Enter",
+    key: "Enter",
+    metaKey: false,
+    ctrlKey: true,
+    shiftKey: false,
+    altKey: true,
+    getModifierState: (key: string) => key === "AltGraph",
+  };
+
+  it("makes no chord of the Ctrl and Alt it is reported as; the two keys themselves do", () => {
+    expect(chordFromEvent(press)).toBeNull();
+    const pressed = chordFromEvent({ ...press, getModifierState: () => false });
+    expect(pressed && matchCommand(pressed)).toBe("composer.startInBackground");
+  });
+
+  it("is not a Mac's Option key, which Firefox reports the same way", () => {
+    expect(isAltGraph(press, true)).toBe(false);
+    expect(isAltGraph(press, false)).toBe(true);
   });
 });

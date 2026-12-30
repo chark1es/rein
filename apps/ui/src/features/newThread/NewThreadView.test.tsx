@@ -4346,6 +4346,24 @@ describe("NewThreadView drafts", () => {
       expect(textarea().value).toBe("first task");
     });
 
+    it("starts nothing on AltGr+Enter, which Windows reports as Ctrl+Alt+Enter", async () => {
+      await ready();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      const press = createEvent.keyDown(textarea(), {
+        key: "Enter",
+        code: "Enter",
+        ctrlKey: true,
+        altKey: true,
+      });
+      Object.defineProperty(press, "getModifierState", {
+        value: (key: string) => key === "AltGraph",
+      });
+      fireEvent(textarea(), press);
+      await act(async () => undefined);
+      expect(mock.createThread).not.toHaveBeenCalled();
+      expect(textarea().value).toBe("first task");
+    });
+
     it("puts a refused background start's chips back, and mixes none with a chip added since", async () => {
       resetReferenceMemory();
       const key = referencesKey("new-thread", "host_a", DEFAULT_NEW_THREAD_WORKSPACE);

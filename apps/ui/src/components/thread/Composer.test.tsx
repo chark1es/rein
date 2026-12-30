@@ -5519,6 +5519,22 @@ describe("Enter and Shift+Enter like T3 Code", () => {
     expect(mock.sendMessage).not.toHaveBeenCalled();
   });
 
+  it("sends nothing on AltGr+Enter, however AltGr is reported", async () => {
+    renderComposer(idle);
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "first line" } });
+    for (const held of [{ ctrlKey: true, altKey: true }, {}]) {
+      const press = createEvent.keyDown(input, { key: "Enter", code: "Enter", ...held });
+      Object.defineProperty(press, "getModifierState", {
+        value: (key: string) => key === "AltGraph",
+      });
+      fireEvent(input, press);
+      expect(press.defaultPrevented).toBe(false);
+    }
+    await settleSends();
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
   it("never sends a blank box", async () => {
     renderComposer(idle);
     const input = textarea();
