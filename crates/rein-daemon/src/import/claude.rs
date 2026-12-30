@@ -10,7 +10,7 @@
 //! block is treated as that markup only when the element is complete, so a
 //! prompt that merely begins with `<task-notification` stays a prompt.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use rein_protocol::{ImportSource, MessageRole};
@@ -29,25 +29,24 @@ use super::{
 pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
     let mut records = RecordReader::new(head.open(path)?);
     let mut budget = RecordBudget::default();
-    let mut cwd: Option<PathBuf> = None;
+    let mut cwd = super::HeadFolder::default();
     let mut session_id: Option<String> = None;
     let mut has_visible = false;
     let mut commands = false;
     let mut titles = Titles::default();
     // A copy's filename can be unrelated to its identity. Only use that
     // fallback after a bounded read establishes that no record has an id.
-    while budget.need_head(has_visible) || session_id.is_none() {
+    while budget.need_head(has_visible) || session_id.is_none() || cwd.usable.is_none() {
         let Some(record) = budget.next::<TranscriptRecord>(&mut records)? else {
             break;
         };
-        if cwd.is_none()
-            && let Some(value) = record
-                .cwd
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
+        if let Some(value) = record
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
         {
-            cwd = Some(PathBuf::from(value));
+            cwd.observe(value);
         }
         if session_id.is_none() {
             session_id = record
@@ -68,13 +67,14 @@ pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
             }
         }
     }
-    let cwd = cwd.ok_or(SkipReason::NoWorkingDirectory)?;
+    let (cwd, first_missing) = cwd.finish()?;
     if commands && !has_visible {
         return Err(SkipReason::OnlyCommands);
     }
     let named_session = session_id.is_some();
     Ok(Peek {
         cwd,
+        first_missing,
         session_id: session_id.or_else(|| file_session(path)),
         named_session,
         has_visible,
@@ -514,6 +514,7 @@ fn file_time(path: &Path) -> DateTime<Utc> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::PathBuf;
 
     fn write_transcript(lines: &[serde_json::Value]) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("temp dir");

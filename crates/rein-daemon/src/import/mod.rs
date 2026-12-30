@@ -140,11 +140,43 @@ impl RetryOrder {
 /// Keep progress independently for each project still on disk.
 type RetryHistory = HashMap<String, RetryOrder>;
 
+/// Keep reading within the normal record and byte limits until a folder
+/// can locate the conversation. Keep the first failure for the Downloads
+/// exclusion and for the warning when no usable folder turns up.
+#[derive(Default)]
+struct HeadFolder {
+    usable: Option<PathBuf>,
+    missing: Option<PathBuf>,
+}
+
+impl HeadFolder {
+    fn observe(&mut self, value: &str) {
+        let path = Path::new(value);
+        if self.usable.is_some() || self.missing.as_deref() == Some(path) {
+            return;
+        }
+        if path.is_dir() {
+            self.usable = Some(path.to_owned());
+        } else if self.missing.is_none() {
+            self.missing = Some(path.to_owned());
+        }
+    }
+
+    fn finish(self) -> Result<(PathBuf, Option<PathBuf>), SkipReason> {
+        let cwd = self
+            .usable
+            .or_else(|| self.missing.clone())
+            .ok_or(SkipReason::NoWorkingDirectory)?;
+        Ok((cwd, self.missing))
+    }
+}
+
 /// What a cheap head read of a transcript tells us before parsing it.
 #[derive(Clone, Debug)]
 pub(crate) struct Peek {
     /// Working directory the conversation ran in.
     pub cwd: PathBuf,
+    first_missing: Option<PathBuf>,
     /// Harness-native session id, when the record names one.
     ///
     /// A harness that names a transcript by its file falls back to the file
@@ -684,7 +716,7 @@ impl ProjectLocation {
     }
 }
 
-const FOLDER_WARNING: &str = "A working folder was unavailable. Its messages were kept, but rein could not verify that they belonged to the same project.";
+const FOLDER_WARNING: &str = "A working folder could not be resolved. Its messages are kept, but rein could not verify that they belonged to the same project.";
 
 /// Keep the last usable working folder. A removed directory cannot
 /// establish a new project or erase evidence of an earlier checkout.
@@ -693,42 +725,48 @@ struct WorkingFolder {
     current: Option<PathBuf>,
     // Once established, a checkout remains evidence even if a later
     // visit finds its working directory gone.
-    verified_root: Option<PathBuf>,
+    verified_root: Option<Checkout>,
     skipped: bool,
-    // Adjacent records often repeat the same unavailable path.
-    missing: Option<PathBuf>,
+    // Adjacent records often repeat the same unavailable path or plain subfolder.
+    ignored: Option<PathBuf>,
 }
 
 impl WorkingFolder {
     fn observe(&mut self, value: &str) -> Result<(), SkipReason> {
         let next = Path::new(value);
-        if self.missing.as_deref() == Some(next) {
+        if self.ignored.as_deref() == Some(next) {
             return Ok(());
         }
-        self.missing = None;
+        self.ignored = None;
         if let Some(previous) = self.current.as_deref() {
             if previous == next {
                 return Ok(());
             }
             let Ok(folder) = checkout(next) else {
                 self.skipped = true;
-                self.missing = Some(next.to_owned());
+                self.ignored = Some(next.to_owned());
                 return Ok(());
             };
-            if let Some(root) = &self.verified_root {
-                if *root != folder.path {
-                    return Err(SkipReason::DifferentProject);
-                }
-            } else {
-                match checkout(previous) {
-                    Ok(old) if old.path != folder.path => return Err(SkipReason::DifferentProject),
-                    Ok(_) => {}
+            if self.verified_root.is_none() {
+                self.verified_root = Some(match checkout(previous) {
+                    Ok(old) => old,
                     // A rewind can start with records from a deleted folder.
-                    // The first usable directory establishes the checkout.
-                    Err(SkipReason::UnresolvedFolder) => self.skipped = true,
+                    Err(SkipReason::UnresolvedFolder) => {
+                        self.skipped = true;
+                        folder.clone()
+                    }
                     Err(error) => return Err(error),
+                });
+            }
+            let root = self.verified_root.as_ref().expect("established above");
+            if root.path != folder.path {
+                // A plain folder has no Git root to group its children.
+                // Keep its original workspace, even across sibling visits.
+                if !root.git && !folder.git && folder.path.starts_with(&root.path) {
+                    self.ignored = Some(next.to_owned());
+                    return Ok(());
                 }
-                self.verified_root = Some(folder.path);
+                return Err(SkipReason::DifferentProject);
             }
         }
         self.current = Some(next.to_owned());
@@ -1642,6 +1680,9 @@ fn scan_blocking(
         if located.claim.is_none() && imported.owned.contains(&located.head_key) {
             continue;
         }
+        if located.peek.first_missing.is_some() {
+            warnings.push(FOLDER_WARNING.to_owned());
+        }
         let already_imported = located.claim.is_some();
         let Located {
             key,
@@ -1909,7 +1950,13 @@ fn examine(
             candidate.path.display()
         ));
     }
-    if !peek.has_visible || is_under_downloads(&peek.cwd, home) {
+    if !peek.has_visible
+        || is_under_downloads(&peek.cwd, home)
+        || peek
+            .first_missing
+            .as_deref()
+            .is_some_and(|p| is_under_downloads(p, home))
+    {
         return Examined::Hidden;
     }
     let identity = heads
