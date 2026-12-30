@@ -272,6 +272,10 @@ impl BackgroundTracker {
         changed.then(|| self.snapshot())
     }
 
+    pub(super) fn task_ids(&self) -> impl Iterator<Item = &String> {
+        self.tasks.keys()
+    }
+
     pub(super) fn knows_task(&self, id: &str) -> bool {
         self.tasks.contains_key(id) || self.workflows.contains_key(id)
     }

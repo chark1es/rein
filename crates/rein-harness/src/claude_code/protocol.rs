@@ -259,6 +259,7 @@ pub fn parse_control_response(line: &str) -> Option<ControlReply> {
 /// Run ids are opaque. Only a new start supersedes the previous start.
 #[derive(Debug, Default)]
 struct TaskRuns {
+    session: Option<String>,
     current: Option<String>,
     replaced: HashSet<String>,
 }
@@ -743,28 +744,48 @@ impl ClaudeStreamParser {
         if let Frame::System(system) = &frame {
             match system.subtype.as_str() {
                 "task_started" | "task_progress" | "task_updated" | "task_notification" => {
+                    if let Some(id) = system.task_id.as_ref().and_then(Value::as_str) {
+                        let started = system.subtype == "task_started";
+                        // A task survives a root switch. Its original session
+                        // can still finish it until a new start takes its id.
+                        if let Some(session) = system.session_id.as_deref()
+                            && self.session_id.as_deref().is_some_and(|own| own != session)
+                            && (started
+                                || self
+                                    .task_runs
+                                    .get(id)
+                                    .and_then(|runs| runs.session.as_deref())
+                                    != Some(session))
+                        {
+                            return Vec::new();
+                        }
+                        let runs = self.task_runs.entry(id.to_owned()).or_default();
+                        if started && runs.session != self.session_id {
+                            *runs = TaskRuns {
+                                session: self.session_id.clone(),
+                                ..TaskRuns::default()
+                            };
+                        }
+                        if let Some(run) = system
+                            .run_id
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            .filter(|run| !run.is_empty())
+                            && !runs.accept(run, started)
+                        {
+                            return Vec::new();
+                        }
+                    }
+                    prune_runs = true;
+                }
+                "background_tasks_changed" => {
                     if let (Some(session), Some(own)) = (&system.session_id, &self.session_id)
                         && session != own
                     {
                         return Vec::new();
                     }
-                    if let Some(id) = system.task_id.as_ref().and_then(Value::as_str)
-                        && let Some(run) = system
-                            .run_id
-                            .as_ref()
-                            .and_then(Value::as_str)
-                            .filter(|run| !run.is_empty())
-                        && !self
-                            .task_runs
-                            .entry(id.to_owned())
-                            .or_default()
-                            .accept(run, system.subtype == "task_started")
-                    {
-                        return Vec::new();
-                    }
                     prune_runs = true;
                 }
-                "background_tasks_changed" => prune_runs = true,
                 _ => {}
             }
         }
@@ -1002,8 +1023,15 @@ impl ClaudeStreamParser {
                 }
                 if self.session_id.as_ref() != Some(&id) {
                     if let Some(previous) = self.session_id.replace(id.clone()) {
+                        // Inventory can introduce a command without a start.
+                        for task in self.background.task_ids() {
+                            self.task_runs
+                                .entry(task.clone())
+                                .or_default()
+                                .session
+                                .get_or_insert_with(|| previous.clone());
+                        }
                         self.retired_sessions.insert(previous);
-                        self.task_runs.clear();
                         events.push(HarnessEvent::SessionChanged {
                             session_id: id.clone(),
                         });

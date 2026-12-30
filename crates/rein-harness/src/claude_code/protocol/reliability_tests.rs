@@ -1055,3 +1055,32 @@ fn only_explicitly_replaced_runs_are_stale() {
         assert!(events.iter().any(|event| matches!(event, HarnessEvent::NativeSubagent { subagent } if subagent.summary.as_deref() == Some(result))));
     }
 }
+
+#[test]
+fn a_switched_session_still_settles_the_original_sessions_tasks() {
+    let mut parser = ClaudeStreamParser::new();
+    let task = |session: &str, id: &str, subtype: &str| {
+        serde_json::json!({
+            "type":"system","session_id":session,"subtype":subtype,"task_id":id,
+            "task_type":"local_agent","is_backgrounded":true,"status":"completed"
+        })
+        .to_string()
+    };
+    parser.push_line(r#"{"type":"system","subtype":"init","session_id":"one"}"#);
+    parser.push_line(&task("one", "old", "task_started"));
+    parser.push_line(&task("one", "reused", "task_started"));
+    parser.push_line(r#"{"type":"system","subtype":"init","session_id":"two"}"#);
+    parser.push_line(&task("two", "reused", "task_started"));
+    assert!(
+        parser
+            .push_line(&task("one", "reused", "task_notification"))
+            .is_empty()
+    );
+    let events = parser.push_line(&task("one", "old", "task_notification"));
+    assert!(events.iter().any(|event| matches!(event, HarnessEvent::BackgroundWork { tasks, .. } if tasks.len() == 1 && tasks[0].task_id == "reused")));
+    assert!(events.iter().any(|event| matches!(event, HarnessEvent::NativeSubagent { subagent } if subagent.status.is_terminal() && subagent.session_id.as_deref() == Some("one"))));
+    let events = parser.push_line(&task("two", "reused", "task_notification"));
+    assert!(events.iter().any(
+        |event| matches!(event, HarnessEvent::BackgroundWork { tasks, .. } if tasks.is_empty())
+    ));
+}
