@@ -143,6 +143,7 @@ pub(crate) enum SkipReason {
     ByteLimit,
     /// No record named a working directory.
     NoWorkingDirectory,
+    DifferentProject,
     /// The conversation has no visible message.
     Empty,
     /// Claude only ran commands and no model reply followed.
@@ -166,6 +167,7 @@ impl SkipReason {
             Self::BadStream => "a compressed Codex transcript could not be decoded",
             Self::ByteLimit => "a transcript exceeded the 4 GiB file or project limit",
             Self::Unreadable => "a transcript could not be read",
+            Self::DifferentProject => "a conversation did not belong to the selected project",
             Self::NoWorkingDirectory => "a transcript named no working folder",
             Self::Empty => "an empty conversation was skipped",
             Self::OnlyCommands => "a conversation with only commands was skipped",
@@ -614,15 +616,56 @@ fn imported_key(source: ImportSource, session_id: Option<&str>, path: &Path, siz
     }
 }
 
+/// The selected checkout matters even when two clones share a GitHub key.
+#[derive(Clone, Debug)]
+struct ProjectLocation {
+    key: String,
+    root: PathBuf,
+}
+
+impl ProjectLocation {
+    /// Check the working folder and return its sidebar grouping, if different.
+    fn verify(&self, cwd: &Path, home: &Path) -> Result<Option<String>, SkipReason> {
+        if !cwd.is_dir() || is_under_downloads(cwd, home) {
+            return Err(SkipReason::DifferentProject);
+        }
+        let (key, root) = match git_group(cwd) {
+            Some(git) => (git.key, git.path),
+            None => (format!("path:{}", cwd.display()), cwd.to_path_buf()),
+        };
+        if key != self.key || root != self.root {
+            return Err(SkipReason::DifferentProject);
+        }
+        Ok(
+            (cwd != root && normalise_path(cwd) != normalise_path(&root))
+                .then(|| root.display().to_string()),
+        )
+    }
+}
+
+/// Check changes as the records stream past so A → B → A cannot hide B.
+/// Moving among subdirectories or linked worktrees of one checkout is fine.
+fn observe_cwd(current: &mut Option<PathBuf>, value: &str) -> Result<(), SkipReason> {
+    let next = Path::new(value);
+    if let Some(previous) = current.as_deref() {
+        if previous == next {
+            return Ok(());
+        }
+        if !matches!((git_group(previous), git_group(next)), (Some(a), Some(b)) if a == b) {
+            return Err(SkipReason::DifferentProject);
+        }
+    }
+    *current = Some(next.to_path_buf());
+    Ok(())
+}
+
 /// One accepted transcript in a project group.
 #[derive(Clone, Debug)]
 struct ConversationFile {
     candidate: Candidate,
     already_imported: bool,
     codex_names: Option<Arc<names::CodexNames>>,
-    /// The checkout this conversation belongs to, when it differed from the
-    /// folder the conversation ran in.
-    project_path: Option<String>,
+    project: ProjectLocation,
 }
 
 /// A project group while scanning.
@@ -1106,11 +1149,14 @@ async fn prepare(
         Ok(parsed) => parsed,
         Err(failure) => return Err(failure),
     };
-    // The head named one folder; the full parser may have found another.
-    // Whatever it picked still has to stay out of `~/Downloads`.
-    if is_under_downloads(&parsed.cwd, home) {
-        return Ok(None);
-    }
+    // A replacement file may name a different checkout than discovery did.
+    let cwd = parsed.cwd.clone();
+    let home = home.to_path_buf();
+    let project = file.project.clone();
+    let project_path = tokio::task::spawn_blocking(move || project.verify(&cwd, &home))
+        .await
+        .map_err(|_| ImportFailure::Failed)?
+        .map_err(ImportFailure::Skipped)?;
     let title = rein_forge::redact(parsed.title.trim());
     let mut messages = parsed
         .messages
@@ -1151,7 +1197,7 @@ async fn prepare(
         host: host.clone(),
         harness: file.candidate.source.harness(),
         workspace_path: parsed.cwd.display().to_string(),
-        project_path: file.project_path.clone(),
+        project_path,
         model: parsed.model.unwrap_or_default(),
         title: if title.trim().is_empty() {
             "Imported thread".to_owned()
@@ -1396,7 +1442,10 @@ fn scan_blocking(
                     candidate,
                     already_imported: true,
                     codex_names: None,
-                    project_path: None,
+                    project: ProjectLocation {
+                        key: key.clone(),
+                        root: group.path.clone(),
+                    },
                 });
             }
             continue;
@@ -1424,9 +1473,12 @@ fn scan_blocking(
             path,
             name,
             git,
-            project_path,
             ..
         } = located;
+        let project = ProjectLocation {
+            key: key.clone(),
+            root: path.clone(),
+        };
         let group_key = key.clone();
         let group = groups.entry(key).or_insert_with(|| Group {
             key: group_key.clone(),
@@ -1479,7 +1531,7 @@ fn scan_blocking(
             codex_names: (candidate.source == ImportSource::Codex)
                 .then(|| Arc::clone(&codex_names)),
             candidate,
-            project_path,
+            project,
         });
     }
     let now = Utc::now();
@@ -1600,8 +1652,6 @@ struct Located {
     path: PathBuf,
     name: String,
     git: bool,
-    /// The project's folder, when the conversation ran in another one.
-    project_path: Option<String>,
     /// The identity the head gives the conversation.
     head_key: String,
     /// The claim that already imported it.
@@ -1676,21 +1726,13 @@ fn examine(
         .identities
         .entry(peek.cwd.clone())
         .or_insert_with(|| git_group(&peek.cwd));
-    let (key, path, name, git, project_path) = match identity {
-        Some(git) => (
-            git.key.clone(),
-            git.path.clone(),
-            git.name.clone(),
-            true,
-            (git.path != peek.cwd && normalise_path(&git.path) != normalise_path(&peek.cwd))
-                .then(|| git.path.display().to_string()),
-        ),
+    let (key, path, name, git) = match identity {
+        Some(git) => (git.key.clone(), git.path.clone(), git.name.clone(), true),
         None => (
             format!("path:{}", peek.cwd.display()),
             peek.cwd.clone(),
             folder_name(&peek.cwd),
             false,
-            None,
         ),
     };
     let head_key = imported_key(
@@ -1708,7 +1750,6 @@ fn examine(
         path,
         name,
         git,
-        project_path,
         head_key,
         claim,
     }))

@@ -500,7 +500,7 @@ impl RolloutParser {
             self.last_seen = Some(self.last_seen.map_or(at, |seen| seen.max(at)));
         }
         if let Some(value) = record.cwd() {
-            self.cwd = Some(PathBuf::from(value));
+            super::observe_cwd(&mut self.cwd, value)?;
         }
         // A fork rollout repeats `session_meta`; the first id names the
         // conversation, exactly as `peek` and the discovery scan read it. An

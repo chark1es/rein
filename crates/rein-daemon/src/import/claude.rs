@@ -264,7 +264,7 @@ pub(super) fn parse_with_budget(
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            cwd = Some(PathBuf::from(value));
+            super::observe_cwd(&mut cwd, value)?;
         }
         // The first id names the conversation. A transcript concatenated from
         // two sessions keeps the first, exactly as `peek` and the discovery

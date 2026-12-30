@@ -314,6 +314,35 @@ async fn overlapping_imports_of_one_conversation_make_one_thread() {
 }
 
 #[tokio::test]
+async fn a_batch_rejects_other_projects_even_in_the_middle_of_a_transcript() {
+    let fixture = Fixture::new().await;
+    let elsewhere = fixture.home.join("other");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let folder = fixture.home.join(".claude/projects/api");
+    for id in ["ends-elsewhere", "returns"] {
+        let mut records = vec![
+            serde_json::json!({"type":"user","cwd":fixture.workspace,"sessionId":id,
+                "message":{"content":"Help"}}),
+            serde_json::json!({"type":"assistant","cwd":elsewhere,
+                "message":{"content":"Another project"}}),
+        ];
+        if id == "returns" {
+            records.push(serde_json::json!({"type":"progress","cwd":fixture.workspace}));
+        }
+        write(&folder.join(format!("{id}.jsonl")), &records, 10);
+    }
+    let rollout = fixture.codex(Some("moved"), "Help", 20);
+    let body = std::fs::read_to_string(&rollout).unwrap();
+    let last = serde_json::json!({"type":"turn_context","payload":{"cwd":elsewhere}});
+    std::fs::write(rollout, format!("{body}{last}\n")).unwrap();
+    fixture.import_project().await;
+    assert_eq!(fixture.threads().await, 0);
+    assert!(fixture.import.claims().await.unwrap().keys.is_empty());
+    assert_eq!(fixture.import.status().await.unwrap().skipped, 3);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_named_import_cannot_be_redirected_to_another_session_or_project() {
     let fixture = Fixture::new().await;
     let other = fixture.home.join("other");

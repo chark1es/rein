@@ -203,7 +203,10 @@ impl Lookup {
                     candidate,
                     already_imported: located.claim.is_some(),
                     codex_names,
-                    project_path: located.project_path,
+                    project: ProjectLocation {
+                        key: located.key,
+                        root: located.path,
+                    },
                 },
                 head_key: located.head_key,
                 check_id: named.is_some() || located.peek.named_session,
@@ -453,9 +456,10 @@ impl ImportService {
             return Ok(existing(thread_id));
         }
         let mut remaining = MAX_PROJECT_BYTES;
-        let mut request = prepare(&found.file, &self.host, &self.home, &mut remaining)
+        let request = prepare(&found.file, &self.host, &self.home, &mut remaining)
             .await
             .map_err(|failure| match failure {
+                ImportFailure::Skipped(SkipReason::DifferentProject) => changed_session(),
                 ImportFailure::Skipped(reason) => nothing_to_import(reason.message()),
                 ImportFailure::Failed => nothing_to_import("its transcript could not be read"),
             })?
@@ -463,28 +467,6 @@ impl ImportService {
         if found.check_id && request.resume_id != found.session.session_id {
             return Err(changed_session());
         }
-        // A later record can name a different folder. Resolve linked
-        // worktrees just as discovery does before registering any project.
-        let cwd = PathBuf::from(&request.workspace_path);
-        let project = found.project.clone();
-        request.project_path = tokio::task::spawn_blocking(move || {
-            if !cwd.is_dir() {
-                return Err(changed_session());
-            }
-            let (key, root) = match git_group(&cwd) {
-                Some(git) => (git.key, git.path),
-                None => (format!("path:{}", cwd.display()), cwd.clone()),
-            };
-            if key != project.key || root != Path::new(&project.path) {
-                return Err(changed_session());
-            }
-            Ok(
-                (cwd != root && normalise_path(&cwd) != normalise_path(&root))
-                    .then(|| root.display().to_string()),
-            )
-        })
-        .await
-        .map_err(internal)??;
         // The full parse can find a session id the head did not show.
         let key = request.source_key.clone();
         let imported = self.claims().await?;
