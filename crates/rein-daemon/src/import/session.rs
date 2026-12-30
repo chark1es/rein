@@ -433,7 +433,13 @@ impl ImportService {
         if let Some(thread_id) = imported.threads.get(&key) {
             return Ok(existing(thread_id));
         }
-        if self.owned().await?.contains(&key) {
+        if let Some(id) = request.resume_id.as_deref()
+            && self
+                .journal
+                .owns_session(request.source, id)
+                .await
+                .map_err(internal)?
+        {
             return Err(runs_in_rein());
         }
         let mut warnings = Vec::new();

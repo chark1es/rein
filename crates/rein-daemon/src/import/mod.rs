@@ -974,9 +974,15 @@ impl ImportRunner {
         };
         // The whole file can name another conversation than its head did, and
         // a thread may have picked it up since the scan.
-        if owned_keys(self.journal.as_ref())
-            .await
-            .contains(&request.source_key)
+        if let Some(id) = request.resume_id.as_deref()
+            && self
+                .journal
+                .owns_session(request.source, id)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, "could not check conversation ownership");
+                    ImportFailure::Failed
+                })?
         {
             return Ok(Imported::AlreadyClaimed);
         }

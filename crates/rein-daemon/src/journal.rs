@@ -1526,6 +1526,19 @@ pub trait Journal: Send + Sync {
             .collect())
     }
 
+    /// Recheck the exact native identity found while parsing one transcript.
+    async fn owns_session(
+        &self,
+        source: rein_protocol::ImportSource,
+        id: &str,
+    ) -> Result<bool, JournalError> {
+        Ok(self
+            .owned_sessions()
+            .await?
+            .iter()
+            .any(|(harness, owned)| *harness == source.harness() && owned == id))
+    }
+
     /// Appends domain events plus their projected wire events in one call.
     ///
     /// The metadata upsert happens before the append so resume ids and usage
@@ -2549,6 +2562,9 @@ pub struct SqliteJournal {
     /// read.
     #[cfg(test)]
     instance: u64,
+    /// Full ownership scans during an import, for the batch-size test.
+    #[cfg(test)]
+    pub(crate) ownership_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Reads of a thread's whole log (`read_wire_since(_, 0)`), for tests
     /// that prove a path no longer needs one.
     #[cfg(test)]
@@ -2629,6 +2645,8 @@ impl SqliteJournal {
             after_commit: Default::default(),
             #[cfg(test)]
             instance: page_hook::next_instance(),
+            #[cfg(test)]
+            ownership_reads: Default::default(),
             #[cfg(test)]
             whole_reads: Default::default(),
             #[cfg(test)]
@@ -3101,6 +3119,13 @@ impl SqliteJournal {
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_daemon_schedule_runs_task
              ON daemon_schedule_runs (task_id, run_id)",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_daemon_active_session
+             ON daemon_threads (harness, resume_id) WHERE resume_id IS NOT NULL",
         )
         .execute(&self.pool)
         .await?;
@@ -4387,6 +4412,9 @@ impl Journal for SqliteJournal {
     }
 
     async fn owned_sessions(&self) -> Result<Vec<(HarnessKind, String)>, JournalError> {
+        #[cfg(test)]
+        self.ownership_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // One statement sees both sides of a concurrent switch consistently.
         let rows = sqlx::query_as::<_, (String, String)>(
             "SELECT harness, resume_id FROM daemon_threads
@@ -4398,6 +4426,22 @@ impl Journal for SqliteJournal {
         rows.into_iter()
             .map(|(kind, id)| Ok((decode_enum(&kind, "session harness")?, id)))
             .collect()
+    }
+
+    async fn owns_session(
+        &self,
+        source: rein_protocol::ImportSource,
+        id: &str,
+    ) -> Result<bool, JournalError> {
+        // The active index and retired primary key are read in one snapshot.
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM daemon_threads WHERE harness = ?1 AND resume_id = ?2)
+                 OR EXISTS(SELECT 1 FROM daemon_retired_sessions WHERE harness = ?1 AND resume_id = ?2)",
+        )
+        .bind(source.as_str())
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
