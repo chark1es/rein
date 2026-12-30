@@ -4682,6 +4682,31 @@ describe("Thread goals (ADR-144)", () => {
     });
   });
 
+  it.each([
+    ["/goal ship it", "thread_goal"],
+    ["/compact", "compact_thread"],
+  ])("sends a recalled %s and gives back the draft it was recalled over", async (command, type) => {
+    mock.state.logs[THREAD] = log([command]);
+    mock.request.mockImplementation(async (request: { type: string }) => {
+      if (request.type === "thread_goal") return { type: "thread_goal", goal: null };
+      if (request.type === "compact_thread") return { type: "compact_started", owner: "rein" };
+      return { type: "harness_commands", commands: [], goals: { driver: "rein", pause: true } };
+    });
+    renderComposer({ harness: "codex" });
+    const input = textarea();
+    typeInto(input, "half a thought");
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(input.value).toBe(command);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(mock.request).toHaveBeenCalledWith(expect.objectContaining({ type })),
+    );
+    await waitFor(() => expect(input.value).toBe("half a thought"));
+    flushDrafts();
+    expect(readThreadDraft(HOST, THREAD)).toBe("half a thought");
+  });
+
   it("sends an old computer's /goal as a message and keeps words typed during the lookup", async () => {
     // GPT P0 (round 2): the fallback send clears only the draft it sent.
     let answerList: (value: unknown) => void = () => {};

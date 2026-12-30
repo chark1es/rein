@@ -1009,6 +1009,33 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const preservedDraft = box.history.current.draft;
     /** Where in history this send started; a newer recall replaces the restore. */
     const submittedHistoryIndex = box.history.current.index;
+    /**
+     * Empties the box of what was sent, once it has gone. If this tab typed
+     * again, or another tab saved newer text, that text stays in the box and in
+     * storage. A held reply (`queued`) goes like a sent one: the outbox keeps
+     * its words, on this device across a reload too, so the draft is not a
+     * second copy that could be sent again.
+     */
+    const leaveBox = () => {
+      const cleared = recalled
+        ? false
+        : clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
+      // The pane may show another thread by now, whose box is its own, or a
+      // queued message opened while the send waited (its unsaved edit came
+      // back with the queue): the draft is read again at its end.
+      if (!showsDraftOf(submittedHost, submittedThread)) return;
+      const { index } = box.history.current;
+      if (recalled && index >= 0 && index === submittedHistoryIndex) {
+        // The recalled prompt was sent; the text from before recall is still
+        // unsent. A newer recall stays on screen instead.
+        box.show(preservedDraft);
+      } else if (cleared) {
+        revision.current = null;
+        if (index >= 0) box.keepDraft("");
+        else box.show("");
+      }
+      requestAnimationFrame(autosize);
+    };
     // `/goal …` sets or changes the thread's goal where goals work (ADR-144).
     // Only the draft that was sent is cleared, so words typed while the
     // computer answers stay.
@@ -1035,12 +1062,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         async () => (await loadHarnessCommandList(commandTarget)).goals,
       );
       if (goal === "done") {
-        const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
-        if (cleared && showsDraftOf(submittedHost, submittedThread)) {
-          revision.current = null;
-          box.show("");
-          requestAnimationFrame(autosize);
-        }
+        leaveBox();
       }
       if (goal !== "none") return;
     }
@@ -1053,12 +1075,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       flushDrafts();
       const owner = await compactThread(summary.thread_id, compactFocus || null);
       if (owner !== null) {
-        const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
-        if (cleared && showsDraftOf(submittedHost, submittedThread)) {
-          revision.current = null;
-          box.show("");
-          requestAnimationFrame(autosize);
-        }
+        leaveBox();
       }
       return;
     }
@@ -1080,12 +1097,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         },
       );
       if (side === "asked") {
-        const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
-        if (cleared && showsDraftOf(submittedHost, submittedThread)) {
-          revision.current = null;
-          box.show("");
-          requestAnimationFrame(autosize);
-        }
+        leaveBox();
       }
       if (side !== "none") return;
     }
@@ -1191,46 +1203,13 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       });
       return;
     }
-    // Clear only the draft that was sent. If this tab typed again, or another
-    // tab saved newer text, that text stays in the box and in storage.
-    // A held reply (`queued`) clears like a sent one: the outbox keeps its
-    // words, on this device across a reload too, so the draft is not a
-    // second copy that could be sent again.
-    const cleared = recalled
-      ? false
-      : clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
     // The sent files leave their tray (and storage) whichever thread is on
     // screen now, so a reload cannot offer them as an unsent draft. Files
     // added while the send waited stay.
     discardSent(submission.keys, submission.attachments);
     // The chips that went with it leave too; one added meanwhile stays.
     removeSentReferences(refsKey, sentReferences);
-    // The pane may have switched threads while the send waited. The new
-    // thread's box belongs to that thread, so leave its text and files alone.
-    const stillShowing =
-      shownThread.current.host === submittedHost &&
-      shownThread.current.threadId === submittedThread;
-    if (!stillShowing) return;
-    // A recall the person made while the send waited is their newer intent:
-    // its text (and its recall) stays on screen instead of the draft recall
-    // had preserved.
-    const stillRecalled =
-      recalled &&
-      box.history.current.index >= 0 &&
-      box.history.current.index === submittedHistoryIndex;
-    // A queued message opened while the send waited (its unsaved edit came
-    // back with the queue) keeps the box: the draft is read again at its end.
-    const showsDraft = showsDraftOf(submittedHost, submittedThread);
-    if (showsDraft && stillRecalled) {
-      // Put the preserved draft back: the recalled prompt was sent, but the
-      // unsent text from before recall is still unsent.
-      box.show(preservedDraft);
-    } else if (showsDraft && cleared) {
-      revision.current = null;
-      if (box.history.current.index >= 0) box.keepDraft("");
-      else box.show("");
-    }
-    requestAnimationFrame(autosize);
+    leaveBox();
     if (advance && isOpenThread(submittedThread)) advance();
   };
 
