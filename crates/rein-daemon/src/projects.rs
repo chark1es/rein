@@ -897,12 +897,17 @@ impl ProjectService {
         Ok(())
     }
 
+    /// Lexical only. Use the same key before admitting a possibly blocking lookup.
+    pub(crate) fn browse_path(&self, path: Option<&str>) -> Result<PathBuf, ProtoError> {
+        match path.filter(|path| !path.trim().is_empty()) {
+            Some(path) => self.expand(path),
+            None => Ok(self.home.clone()),
+        }
+    }
+
     /// Lists the folders inside one directory.
     pub fn browse(&self, path: Option<&str>) -> Result<DirectoryListing, ProtoError> {
-        let path = match path.filter(|path| !path.trim().is_empty()) {
-            Some(path) => self.expand(path)?,
-            None => self.home.clone(),
-        };
+        let path = self.browse_path(path)?;
         let path = canonical(&path).map_err(|error| {
             invalid(
                 format!("cannot open {}: {error}", path.display()),

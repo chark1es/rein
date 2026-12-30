@@ -1,11 +1,12 @@
 //! Bounded work admitted after the handshake, scope and host checks.
 use super::*;
+mod shared;
 
 // A timed-out syscall may still be in the kernel. Bound those workers
 // across connections and keep them out of Tokio's shutdown path.
-static FILES: Semaphore = Semaphore::const_new(8);
-static FOLDERS: Semaphore = Semaphore::const_new(4);
-static ROOTS: Semaphore = Semaphore::const_new(8);
+static FILES: shared::Pool<rein_protocol::FsFileContent> = shared::Pool::new(8);
+static FOLDERS: shared::Pool<rein_protocol::DirectoryListing> = shared::Pool::new(4);
+static ROOTS: shared::Pool<Root> = shared::Pool::new(8);
 pub(super) const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 pub(super) fn read_timeout() -> ProtoError {
@@ -59,12 +60,22 @@ async fn file(
             path,
             bytes_base64,
             max_bytes,
-        } => bounded_read(&FILES, move || {
-            fs.read_with(&workspace, &path, bytes_base64, max_bytes, frame_limit)
-                .map_err(FsError::into_proto)
-        })
-        .await
-        .map(|file| ResponseBody::FsFile { file }),
+        } => FILES
+            .read(
+                shared::Key {
+                    service: Arc::as_ptr(&fs) as usize,
+                    root: Root::from(&workspace),
+                    file: Some((path.clone(), bytes_base64, max_bytes, frame_limit)),
+                },
+                move || {
+                    fs.read_with(&workspace, &path, bytes_base64, max_bytes, frame_limit)
+                        .map_err(FsError::into_proto)
+                },
+            )
+            .await
+            .map(|file| ResponseBody::FsFile {
+                file: Arc::unwrap_or_clone(file),
+            }),
         ClientRequest::FsWrite {
             host: _,
             workspace,
@@ -250,13 +261,14 @@ async fn real_root(workspace: String) -> Root {
     // On saturation assume overlap with every other operation.
     tokio::time::timeout(
         READ_WAIT,
-        bounded_read(&ROOTS, move || {
+        ROOTS.read(shared::Key::folder(0, Root::from(&workspace)), move || {
             Ok(std::fs::canonicalize(workspace).unwrap_or_default())
         }),
     )
     .await
     .ok()
     .and_then(Result::ok)
+    .map(Arc::unwrap_or_clone)
     .unwrap_or_default()
 }
 
@@ -903,9 +915,14 @@ impl Connection {
                             unreachable!()
                         };
                         let projects = state.projects.clone();
-                        bounded_read(&FOLDERS, move || projects.browse(path.as_deref()))
+                        let root = projects.browse_path(path.as_deref())?;
+                        let key = shared::Key::folder(Arc::as_ptr(&projects) as usize, root);
+                        FOLDERS
+                            .read(key, move || projects.browse(path.as_deref()))
                             .await
-                            .map(|listing| ResponseBody::Directories { listing })
+                            .map(|listing| ResponseBody::Directories {
+                                listing: Arc::unwrap_or_clone(listing),
+                            })
                     }
                     Kind::Review | Kind::Listing => {
                         if let ClientRequest::FsList {
