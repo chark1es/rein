@@ -90,7 +90,7 @@ impl FileList {
                 return None;
             }
             let Ok(entry) = entry else { continue };
-            let Some(path) = entry.path().to_str() else {
+            let Some(path) = entry.path().strip_prefix(root).ok().and_then(Path::to_str) else {
                 continue;
             };
             if cfg!(unix) && path.contains('\\') {
@@ -397,6 +397,16 @@ mod tests {
         let found = FileList::walk(root).find("invoice", 50);
         assert_eq!(found.paths, vec![".config/Invoice.toml", deep]);
         assert!(!found.truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_in_the_workspace_is_not_part_of_the_relative_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(r"a\b");
+        write(&root, "src/main.rs");
+        write(&root, r"src/bad\name.rs");
+        assert_eq!(FileList::walk(&root).find("", 20).paths, ["src/main.rs"]);
     }
 
     #[cfg(unix)]

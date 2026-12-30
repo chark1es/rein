@@ -84,7 +84,11 @@ fn matcher(options: &SearchOptions) -> Result<RegexMatcher, FsError> {
     RegexMatcherBuilder::new()
         .case_insensitive(!options.case_sensitive)
         .fixed_strings(!options.regex)
+        // The searcher strips line endings before matching. Setting the
+        // matcher terminator would reject an explicit optional carriage
+        // return in a portable expression such as foo\r?$.
         .crlf(options.regex)
+        .line_terminator(None)
         .build(&options.query)
         .map_err(|error| FsError::Invalid(format!("invalid search pattern: {error}")))
 }
@@ -492,6 +496,7 @@ mod tests {
             assert!(hit.preview.ends_with("1;"));
         }
         assert!(find("1;.$").is_empty());
+        assert_eq!(find(r"1;\r?$"), hits);
         assert_eq!(
             collect(spawn("literal", options(dir.path(), "1;\r", 20)).unwrap())
                 .0
