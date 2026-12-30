@@ -849,8 +849,10 @@ When GitHub cannot return all the reviews, the title, diff and checks can
 still be read. The list row or the pull request's summary carries
 `reviews_incomplete: true`. A known request for changes can still be shown.
 The verdict stays unknown until the reviews can be read in full. A watch
-keeps its last complete read and tries again. Merging, enabling auto-merge
-and joining the merge queue require a complete review read.
+keeps its last complete read and tries again. On an open PR this pauses
+check notifications too. If the next read still lacks reviews, rein warns
+once in the thread. A merge or close still reaches the agent. Merging,
+enabling auto-merge and joining the merge queue require a complete review read.
 
 The app shows such a verdict as **Review unknown** in the list, never as
 approved or as nothing, and says so beside the reviewers. The **Approved**

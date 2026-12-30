@@ -2089,7 +2089,6 @@ impl PrLinkService {
                         }
                         watched.outages = 0;
                         watched.retry_at = None;
-                        watch.seen.review_gap = false;
                         watch.generation = next_generation.fetch_add(1, Ordering::Relaxed);
                         // A merged or closed PR will never change in a way the
                         // watch reports: it ends now rather than being polled
@@ -2639,9 +2638,10 @@ impl PrLinkService {
                     let notify = self
                         .lock_watches()
                         .prs
-                        .get(key)
-                        .and_then(|pr| pr.watchers.get(thread.as_str()))
-                        .is_some_and(|watch| current(watch) && !watch.seen.review_gap);
+                        .get_mut(key)
+                        .and_then(|pr| pr.watchers.get_mut(thread.as_str()))
+                        .filter(|watch| current(watch) && !watch.seen.review_gap)
+                        .is_some_and(|watch| std::mem::replace(&mut watch.missed_reviews, true));
                     if !notify {
                         continue;
                     }
@@ -3361,6 +3361,8 @@ struct ThreadWatch {
     /// something untold, so its news still waits.
     held: bool,
     failed_reads: u32,
+    /// One incomplete review read is silent. A second warrants a notice.
+    missed_reviews: bool,
     /// Consecutive wakes that never reached the thread.
     failed_wakes: u32,
     /// Bumped whenever the daemon applies or resets this watcher's snapshot.
@@ -3406,7 +3408,9 @@ impl ThreadWatch {
         }
     }
 
-    fn note_ci(&mut self, snapshot: &PrSnapshot) {
+    fn note_read(&mut self, snapshot: &PrSnapshot) {
+        self.missed_reviews = false;
+        self.seen.review_gap = false;
         let mut latest = snapshot.ci.clone();
         if self.latest_head == snapshot.summary.head_sha
             && let (Some(previous), Some(current)) = (&self.latest_ci, &mut latest)
@@ -3510,7 +3514,7 @@ impl ThreadWatch {
         tells_agent: bool,
         now: DateTime<Utc>,
     ) -> bool {
-        self.note_ci(&snapshot);
+        self.note_read(&snapshot);
         if !tells_agent && self.held {
             self.seed_pending(&snapshot, now);
         }
@@ -3759,11 +3763,10 @@ impl WatchedPr {
                 );
                 continue;
             }
-            watch.seen.review_gap = false;
             if watch.latest_head != snapshot.summary.head_sha {
                 watch.seen.pass_notice = None;
             }
-            watch.note_ci(&snapshot);
+            watch.note_read(&snapshot);
             watch.failed_reads = 0;
             // The last wake is still on its way. Should it fail, the next
             // read has to see everything since before it.
@@ -6803,9 +6806,13 @@ pub(crate) mod tests {
                 }],
             );
         });
-        *sink.fail_notice.lock().unwrap() = true;
         service.poll_once().await;
         assert!(sink.notices.lock().unwrap().is_empty());
+        *sink.fail_notice.lock().unwrap() = true;
+        service.poll_once().await;
+        assert!(!*sink.fail_notice.lock().unwrap(), "the second read warned");
+        assert!(sink.notices.lock().unwrap().is_empty());
+        service.clear_pause(&repo(), 7);
         service.poll_once().await;
         service.clear_pause(&repo(), 7);
         service.poll_once().await;
@@ -6819,6 +6826,11 @@ pub(crate) mod tests {
         service.clear_pause(&repo(), 7);
         service.poll_once().await;
         assert_eq!(sink.wakes().len(), 1);
+        source.set(|state| state.pr.summary.reviews_incomplete = Some(true));
+        service.poll_once().await;
+        assert_eq!(sink.notices.lock().unwrap().len(), 1);
+        service.poll_once().await;
+        assert_eq!(sink.notices.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

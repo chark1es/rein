@@ -22618,8 +22618,8 @@ every push, including on Windows. Hooks see the ID as the source ref.
    and queue entry while keeping the other permitted actions available.
    Stack preflight checks the selected layers before the first merge,
    including layers that are behind their temporary base. Incomplete
-   reviews pause the watch. A single thread notice explains why, without
-   starting an agent turn.
+   reviews pause the watch on open pull requests. After a second incomplete
+   read, one thread notice explains why without starting an agent turn.
 6. **Where it goes is on screen, too.** The commit and the whole push address
    stand beside every button that pushes. A branch the daemon knows no
    destination for is not pushed, and no detected remote stands in for it. A
