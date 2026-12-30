@@ -22348,7 +22348,8 @@ the loaded pages and the scroll position. Turning a phone started the page again
   the client that was asked, since the next visit would start with it. That goes for a read that only a press began, too.
   Where a page is still open, that page then reads again and says for itself what may stay. Refusals are told apart by
   repository and account. On the Issues page a refused listing closes the issue that is open from it. The choice of
-  another account for a project closes it as well, and takes the rows of the account before away at once.
+  another account for a project closes it as well, and takes the rows of the account before away at once, also when it
+  is made in another window: what is remembered is held against the choices of now before it is shown.
 - **Whatever is remembered goes by one path when a read of it ends after its page.** The page that asked drops the
   answer. A refusal takes the kept copy along and tells what is on screen by then, which drops what it shows and reads
   again (`onLateEra`, `onLatePart`, `onLateSource`, `onLateIssue`). Reads beside a page's own ones do the same: of a

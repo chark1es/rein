@@ -289,6 +289,28 @@ function withoutRows(groups: Group[], isGone: (row: IssueRow) => boolean): Group
 const isListed = (source: Source, row: IssueRow): boolean =>
   row.accountId === source.accountId && isFrom(source, row.scope);
 
+/**
+ * Whether a project on the page still reads the repository of `row` with its account.
+ * One without a choice may use any; nothing is said of a repository no project has.
+ */
+function isChosen(
+  row: IssueRow,
+  repos: Record<string, ForgeRepoRef>,
+  hidden: ReadonlySet<string>,
+  choices: Record<string, string>,
+): boolean {
+  const { scope } = row;
+  if (scope.tracker !== "forge") return true;
+  const readers = Object.keys(repos).filter((id) => {
+    const repo = repos[id];
+    return repo !== undefined && !hidden.has(id) && sameRepo(repo, scope.repo);
+  });
+  return (
+    readers.length === 0 ||
+    readers.some((id) => choices[id] === undefined || choices[id] === row.accountId)
+  );
+}
+
 const NO_LINKS: ReadonlySet<string> = new Set();
 
 /** Whether a filter means the same thing to every tracker currently shown. */
@@ -403,10 +425,13 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
   // no menu it could not serve.
   const [savedFilters, setSavedFilters] = useState<SavedIssueFilter[] | null>(memory.savedFilters);
   const [creating, setCreating] = useState(false);
-  // Rows of the last visit are there at once, and read again behind it.
-  const [groups, setGroups] = useState<Group[]>(memory.groups);
+  // Rows of the last visit are there at once, and read again behind it. Not those of
+  // an account that was replaced since, in another window: they would be changed as it.
+  const [groups, setGroups] = useState<Group[]>(() =>
+    withoutRows(memory.groups, (row) => !isChosen(row, repos, hidden, accountChoices)),
+  );
   // The read the groups are from; 0 until every tracker was read once.
-  const [landed, setLanded] = useState(memory.groups.length > 0 ? REMEMBERED : 0);
+  const [landed, setLanded] = useState(groups.length > 0 ? REMEMBERED : 0);
   // The read that last put rows on screen, which may be only part of one:
   // Linear and Jira land before the git remotes are known.
   const [rowsSession, setRowsSession] = useState(0);
@@ -432,7 +457,9 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
   const [selected, setSelected] = useState<{
     row: IssueRow;
     capabilities: ForgeIssueCapabilities;
-  } | null>(memory.open);
+  } | null>(() =>
+    memory.open && isChosen(memory.open.row, repos, hidden, accountChoices) ? memory.open : null,
+  );
   // A phone shows the list or the issue, one screen at a time. Both stay
   // mounted, so going back keeps the list's place and a comment draft.
   const [reading, setReading] = useState(memory.open?.reading ?? false);
@@ -484,6 +511,22 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
       memory.onLateSource.delete(hear);
     };
   }, [memory]);
+
+  // Another window chose an account: this page goes on with it, as the next visit would.
+  const listed = useLatest({ repos, hidden });
+  useEffect(() => {
+    const hear = ({ key }: StorageEvent) => {
+      if (key !== PROJECT_ACCOUNTS) return;
+      const choices = readProjectAccounts();
+      const { repos, hidden } = listed.current;
+      const isGone = (row: IssueRow) => !isChosen(row, repos, hidden, choices);
+      setAccountChoices(choices);
+      setGroups((current) => withoutRows(current, isGone));
+      setSelected((now) => (now && isGone(now.row) ? null : now));
+    };
+    window.addEventListener("storage", hear);
+    return () => window.removeEventListener("storage", hear);
+  }, []);
 
   // Choosing the filter or search already applied is not a new query: it
   // must leave the list alone instead of blanking it with no effect to rerun.
@@ -1866,9 +1909,17 @@ function IssueDetail({
         const page = await reading(reader.forgeIssueComments(row.accountId, repo, number, cursor));
         return { comments: page.comments, next: page.next_cursor };
       };
+      // Two requests at once, and only the first failure ends them both: a refusal that
+      // comes after one in passing is heard all the same.
+      const heard = <T,>(read: Promise<T>): Promise<T> => {
+        read.catch((cause: unknown) => {
+          if (mayNotRead(cause)) failed(cause);
+        });
+        return read;
+      };
       Promise.all([
-        reading(reader.getForgeIssue(row.accountId, repo, number)),
-        pages.reread(commentPage(null), commentPage),
+        heard(reading(reader.getForgeIssue(row.accountId, repo, number))),
+        heard(pages.reread(commentPage(null), commentPage)),
       ])
         .then(([detail, page]) => {
           if (cancelled) return;

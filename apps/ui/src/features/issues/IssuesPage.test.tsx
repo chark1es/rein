@@ -3635,6 +3635,68 @@ describe("a second visit", () => {
     await waitFor(() => expect(requestsOfType("forge_get_issue")).toHaveLength(before + 3));
   });
 
+  it("takes an issue off the screen whose comments are refused after its own read failed", async () => {
+    await openIssue();
+    cleanup();
+    const refuse = refuseLater("forge_list_issue_comments");
+    const served = mock.request.getMockImplementation() ?? mock.defaultRequest;
+    mock.request.mockImplementation(async (request: ClientRequest) => {
+      if (request.type === "forge_get_issue") throw new Error("The tracker is busy.");
+      return served(request);
+    });
+    render(<IssuesPage />);
+    fireEvent.click(screen.getByRole("button", { name: /Dark mode flickers/ }));
+    // A failure in passing leaves what was read before.
+    expect(await screen.findByText(/The tracker is busy/)).toBeTruthy();
+    expect(screen.getByText("The list flashes.")).toBeTruthy();
+    await refuse();
+    expect(screen.queryByText("The list flashes.")).toBeNull();
+    expect(screen.getByText(/No access/)).toBeTruthy();
+  });
+
+  /** What another window stores as the project's account. */
+  const chosenElsewhere = (accountId: string) => {
+    const key = "rein:issues:project-accounts";
+    window.localStorage.setItem(key, JSON.stringify({ proj_1: accountId }));
+    return key;
+  };
+
+  it("shows nothing of an account that another window replaced since, rows or open issue", async () => {
+    resetTracker({ accounts: [account(), account({ account_id: "acct_2", username: "bob" })] });
+    await openIssue();
+    // The same visit, so that the open issue is remembered as well.
+    mock.state.ui.route = { kind: "placeholder", surface: "issues" };
+    cleanup();
+    chosenElsewhere("acct_2");
+    const go = hold("forge_list_issues");
+    render(<IssuesPage />);
+    expect(screen.queryByText("#12")).toBeNull();
+    expect(screen.queryByText("The list flashes.")).toBeNull();
+    await waitFor(() =>
+      expect(requestsOfType("forge_list_issues").at(-1)).toMatchObject({ account_id: "acct_2" }),
+    );
+    await go();
+    fireEvent.click(await screen.findByRole("button", { name: /Dark mode flickers/ }));
+    await waitFor(() =>
+      expect(requestsOfType("forge_get_issue").at(-1)).toMatchObject({ account_id: "acct_2" }),
+    );
+  });
+
+  it("goes on with the account that another window chooses while the page is open", async () => {
+    resetTracker({ accounts: [account(), account({ account_id: "acct_2", username: "bob" })] });
+    await openIssue();
+    hold("forge_list_issues");
+    const key = chosenElsewhere("acct_2");
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key }));
+    });
+    expect(screen.queryByText("#12")).toBeNull();
+    expect(screen.queryByLabelText("Issue title")).toBeNull();
+    await waitFor(() =>
+      expect(requestsOfType("forge_list_issues").at(-1)).toMatchObject({ account_id: "acct_2" }),
+    );
+  });
+
   it("takes the rows off the screen that the visit before is refused, and asks again", async () => {
     render(<IssuesPage />);
     await screen.findByText("#12");
