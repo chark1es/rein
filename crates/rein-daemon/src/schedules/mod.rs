@@ -599,6 +599,7 @@ impl ScheduleService {
         task.updated_at = revision(existing.updated_at, now);
 
         self.inner.journal.upsert_schedule(&task).await?;
+        self.reset_admission_wait(task_id);
         self.inner
             .tasks
             .lock()
@@ -678,6 +679,7 @@ impl ScheduleService {
             task.next_run_at = None;
         }
         self.inner.journal.upsert_schedule(&task).await?;
+        self.reset_admission_wait(task_id);
         self.inner
             .tasks
             .lock()
@@ -716,6 +718,7 @@ impl ScheduleService {
         task.webhook_path_set = true;
         task.updated_at = revision(task.updated_at, self.inner.clock.now());
         self.inner.journal.upsert_schedule(&task).await?;
+        self.reset_admission_wait(task_id);
         self.inner
             .tasks
             .lock()
@@ -1362,6 +1365,24 @@ impl ScheduleService {
         lock.lock_owned().await
     }
 
+    fn reset_admission_wait(&self, id: &ScheduleTaskId) {
+        if lock(&self.inner.admission_retry).remove(id).is_some() {
+            lock(&self.inner.retries).remove(id);
+        }
+    }
+
+    fn defer_admission(&self, id: &ScheduleTaskId) {
+        let failures = {
+            let mut retries = lock(&self.inner.retries);
+            let count = retries.entry(id.clone()).or_default();
+            *count = count.saturating_add(1);
+            *count
+        };
+        // The clock slot (and hence its dispatch key) stays unchanged.
+        lock(&self.inner.admission_retry)
+            .insert(id.clone(), self.inner.clock.now() + backoff_for(failures));
+    }
+
     /// Atomically rechecks eligibility and reserves a task for one trigger.
     async fn admit(
         &self,
@@ -1525,19 +1546,8 @@ impl ScheduleService {
         if let Err(error) = self.persist_intent(&task, &intent, &launch).await {
             lock(&self.inner.in_flight).remove(task_id);
             tracing::warn!(%task_id,%error,"could not persist the dispatch intent");
-            let failures = {
-                let mut retries = lock(&self.inner.retries);
-                let count = retries.entry(task_id.clone()).or_insert(0);
-                *count = count.saturating_add(1);
-                *count
-            };
             if matches!(trigger, Trigger::Scheduled) {
-                // Keep the actual due instant on disk. Only the runner's
-                // retry deadline moves when an admission write fails.
-                lock(&self.inner.admission_retry).insert(
-                    task_id.clone(),
-                    self.inner.clock.now() + backoff_for(failures),
-                );
+                self.defer_admission(task_id);
             }
             return Err(AdmissionError::Pending);
         }
@@ -2122,7 +2132,7 @@ impl ScheduleService {
                 .await
                 .insert(task.task_id.clone(), task.clone());
         }
-        if let Err(error) = self.commit(&mut run, &task, launch.as_deref()).await {
+        if let Err(error) = self.commit(&mut run, &mut task, launch.as_deref()).await {
             let reason = format!("The run could not be saved: {error}");
             self.enqueue_retry(task_id.clone(), run, now, &reason, pausing, launch);
             if pausing.is_none() {
@@ -2132,7 +2142,6 @@ impl ScheduleService {
             }
             return Err(ScheduleServiceError::Internal(reason));
         }
-        lock(&self.inner.retries).remove(task_id);
         task.last_run = Some(run.clone());
         if run.outcome == ScheduleRunOutcome::Started
             && let Some(thread_id) = run.thread_id.clone()
@@ -2232,10 +2241,9 @@ impl ScheduleService {
                 task.enabled = false;
                 task.updated_at = revision(task.updated_at, now);
             }
-            match self.commit(&mut run, &task, launch.as_deref()).await {
+            match self.commit(&mut run, &mut task, launch.as_deref()).await {
                 Ok(()) => {
                     lock(&self.inner.pending).remove(&task_id);
-                    lock(&self.inner.retries).remove(&task_id);
                     let mut live = task;
                     live.last_run = Some(run.clone());
                     if run.outcome == ScheduleRunOutcome::Started
@@ -2282,7 +2290,7 @@ impl ScheduleService {
     async fn commit(
         &self,
         run: &mut ScheduleRun,
-        task: &ScheduleTask,
+        task: &mut ScheduleTask,
         launch: Option<&str>,
     ) -> Result<(), JournalError> {
         #[cfg(test)]
@@ -2291,10 +2299,36 @@ impl ScheduleService {
                 "test: the journal commit failed".into(),
             )));
         }
+        // Only the failed prompt's own unaccepted launch can give back
+        // a Once slot. Do not publish this copy before the receipt guard,
+        // history and clock have committed, including on a history retry.
+        let mut refunded = None;
+        if run.outcome == ScheduleRunOutcome::Failed
+            && task.once_consumed
+            && task.enabled
+            && let Some(key) = launch
+        {
+            let mut candidate = task.clone();
+            if dispatch::refund_failed(self.inner.journal.as_ref(), &mut candidate, key).await? {
+                refunded = Some(candidate);
+            }
+        }
         self.inner
             .journal
-            .commit_schedule_run(run, task, HISTORY_LIMIT, launch)
-            .await
+            .commit_schedule_run(
+                run,
+                refunded.as_ref().unwrap_or(task),
+                HISTORY_LIMIT,
+                launch,
+            )
+            .await?;
+        if let Some(saved) = refunded {
+            *task = saved;
+            self.defer_admission(&task.task_id);
+        } else {
+            lock(&self.inner.retries).remove(&task.task_id);
+        }
+        Ok(())
     }
 
     /// Writes one task row, with a test-only failure hook.

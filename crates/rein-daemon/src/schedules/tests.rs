@@ -3900,6 +3900,108 @@ async fn a_paused_once_task_cannot_run_the_same_slot_twice() {
 }
 
 #[tokio::test]
+async fn a_refused_prompt_append_returns_the_first_due_time_even_for_run_now() {
+    for manual in [false, true] {
+        let f = fixture(
+            FakeHarness::new(),
+            Arc::new(ManualClock::at("2026-10-24T12:00:00Z".parse().unwrap())),
+        )
+        .await;
+        let task = if manual {
+            let id = a_finished_thread(&f).await;
+            wakeup_for(&f, &id, 10).await
+        } else {
+            let task = f
+                .service
+                .create(draft(
+                    &f.workspace_path,
+                    once_at_half_past_two(),
+                    ScheduleDestination::NewThread,
+                ))
+                .await
+                .unwrap();
+            f.clock.advance(chrono::Duration::minutes(12 * 60 + 31));
+            task
+        };
+        let pool = f.journal.sql_pool().unwrap();
+        sqlx::query("CREATE TRIGGER refuse_prompt BEFORE UPDATE OF launch_state ON daemon_schedules
+            WHEN NEW.launch_state='accepted' BEGIN SELECT RAISE(ABORT, 'prompt append failed'); END")
+            .execute(pool).await.unwrap();
+        if manual {
+            assert!(f.service.run_now(&task.task_id).await.is_err());
+        } else {
+            f.service.run_due_settled().await;
+        }
+        sqlx::query("DROP TRIGGER refuse_prompt")
+            .execute(pool)
+            .await
+            .unwrap();
+        let saved = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
+        assert!(!saved.once_consumed);
+        assert_eq!(saved.next_run_at, task.next_run_at);
+        assert_eq!(
+            f.service.next_due().await,
+            Some(
+                task.next_run_at
+                    .unwrap()
+                    .max(f.clock.now() + backoff_for(1))
+            )
+        );
+        f.service.run_due_settled().await;
+        let runs = f.service.runs(&task.task_id).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].outcome, ScheduleRunOutcome::Failed);
+        f.clock.advance(chrono::Duration::minutes(11));
+        f.service.run_due_settled().await;
+        let runs = f.service.runs(&task.task_id).await.unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+        assert_eq!(runs[0].scheduled_for, task.next_run_at);
+    }
+}
+
+#[tokio::test]
+async fn a_saved_revision_drops_the_old_admission_delay_and_failure_count() {
+    let f = fixture(
+        FakeHarness::new(),
+        Arc::new(ManualClock::at("2026-10-24T12:00:00Z".parse().unwrap())),
+    )
+    .await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            every_minute(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .unwrap();
+    f.clock.advance(chrono::Duration::minutes(1));
+    for attempt in 1..=4 {
+        f.service.fail_next_upsert();
+        f.service.run_due_settled().await;
+        assert_eq!(
+            f.service.next_due().await,
+            Some(f.clock.now() + backoff_for(attempt))
+        );
+        if attempt < 4 {
+            f.clock.advance(backoff_for(attempt));
+        }
+    }
+    let mut edited = task.draft();
+    edited.name = "updated".into();
+    let updated = f.service.update(&task.task_id, edited).await.unwrap();
+    assert_eq!(f.service.next_due().await, updated.next_run_at);
+    f.clock.advance(chrono::Duration::minutes(1));
+    f.service.fail_next_upsert();
+    f.service.run_due_settled().await;
+    assert_eq!(
+        f.service.next_due().await,
+        Some(f.clock.now() + backoff_for(1))
+    );
+}
+
+#[tokio::test]
 async fn a_once_slot_whose_marker_cannot_be_written_runs_only_after_it_is_durable() {
     let clock = Arc::new(ManualClock::at(
         "2026-10-24T12:00:00Z"
