@@ -193,7 +193,8 @@ function reachable(key: MachineKey | null, state: AppState = getState()): boolea
  * Puts threads (merged-list ids) in `group`, or takes them out with `null`.
  * A thread whose computer does not list groups (switched off, or a daemon
  * from before them) is never asked; each thread is asked on its own, so one
- * failure does not stop the rest.
+ * failure does not stop the rest. A thread leaves the group it shows now, and
+ * no other (`leaveGroup`).
  */
 export async function setThreadsGroup(
   ids: readonly string[],
@@ -202,7 +203,12 @@ export async function setThreadsGroup(
   const problems: Problem[] = [];
   let ok = true;
   const now = Date.now();
-  const asked = ids.map((id) => ({ ...threadTarget(id), id }));
+  const asked = ids.map((id) => ({
+    ...threadTarget(id),
+    id,
+    // Read at the press: what is on screen then is what it is taken out of.
+    from: group === null ? groupLeft(id) : null,
+  }));
   // Every row moves now (ADR-296), though a group lists its threads in the
   // order they joined, so the requests still go one by one, each in its own
   // thread's line from now on.
@@ -216,12 +222,14 @@ export async function setThreadsGroup(
   await inTurnOneByOne(
     asked,
     ({ key, threadId }) => [lineOf(key, threadId)],
-    async ({ key, threadId, client }, index) => {
+    async ({ key, threadId, client, from }, index) => {
       let answer: Answer = "refused";
+      let hasLeft = true;
       if (client && groupsOnMachine(key)) {
         taken.delete(lineOf(key, threadId));
         try {
-          await client.request({ type: "set_thread_group", thread_id: threadId, group });
+          if (group === null) hasLeft = from !== null && (await leaveGroup(key, threadId, from));
+          else await client.request({ type: "set_thread_group", thread_id: threadId, group });
           answer = "accepted";
           setBounded(taken, lineOf(key, threadId), group?.id ?? null, TAKEN_MAX);
         } catch (caught) {
@@ -229,7 +237,8 @@ export async function setThreadsGroup(
           problems.push({ error: caught, key });
         }
       }
-      endPatch(patches[index] ?? null, answer);
+      // Not in that group any more: its row shows at once where it is instead.
+      endPatch(patches[index] ?? null, hasLeft ? answer : "refused");
       if (answer !== "accepted") ok = false;
     },
   );
@@ -255,7 +264,7 @@ function lineOf(key: MachineKey | null, threadId: ThreadId): string {
  * the answer to the join, and another device may have moved the thread since.
  */
 async function joinedAt(
-  key: MachineKey,
+  key: MachineKey | null,
   threadId: ThreadId,
   groupId: string,
 ): Promise<string | null> {
@@ -272,6 +281,40 @@ async function joinedAt(
     group = answer?.summary.group;
   }
   return group?.id === groupId ? group.joined_at : null;
+}
+
+/** The group a thread is taken out of, and when it joined it where its computer has said so. */
+type Leaving = { id: string; joinedAt: string | null };
+
+/** What "out of its group" means for a thread (a merged-list id) now, or null for none. */
+function groupLeft(id: string): Leaving | null {
+  const { key, threadId } = threadTarget(id);
+  const listed = sliceIn(key, getState())?.threads[threadId]?.group;
+  const groupId = groupOfRow(id) ?? listed?.id;
+  if (!groupId) return null;
+  return { id: groupId, joinedAt: listed?.id === groupId ? listed.joined_at : null };
+}
+
+/**
+ * Takes a thread out of the group it was in at the press, and out of no other:
+ * while the request waited for an earlier press, another device may have moved
+ * it, or that press was refused. An older daemon cannot be asked for that, so its
+ * thread is looked at right before. Answers whether it was still in that group.
+ */
+async function leaveGroup(
+  key: MachineKey | null,
+  threadId: ThreadId,
+  from: Leaving,
+): Promise<boolean> {
+  const named = sliceIn(key, getState())?.ungroupMembers === true;
+  const at = (named ? from.joinedAt : null) ?? (await joinedAt(key, threadId, from.id));
+  if (at === null) return false;
+  await clientFor(key)?.request(
+    named
+      ? { type: "ungroup_threads", group_id: from.id, joined_before: at, thread_ids: [threadId] }
+      : { type: "set_thread_group", thread_id: threadId, group: null },
+  );
+  return true;
 }
 
 /** A thread as it reads in `group` (in none with `null`), joined at `at` if it was not in it. */
