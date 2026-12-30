@@ -483,3 +483,39 @@ async fn startup_includes_redacted_stderr_before_a_slow_exit() {
     assert!(err.contains("invalid setting token=[redacted]"), "{err}");
     assert!(!err.contains(&credential));
 }
+
+#[tokio::test]
+async fn repeated_private_request_opens_once_and_resolution_withdraws_it() {
+    #[derive(Debug)]
+    struct Cards(tokio::sync::mpsc::UnboundedSender<()>);
+    #[async_trait]
+    impl crate::PrivateQuestions for Cards {
+        async fn ask(
+            &self,
+            _: Vec<String>,
+            mut cancelled: tokio::sync::watch::Receiver<()>,
+        ) -> Option<Vec<String>> {
+            let _ = cancelled.changed().await;
+            self.0.send(()).unwrap();
+            None
+        }
+    }
+
+    let mut session = peer(
+        r#"
+      printf '{"id":%s,"result":{"turn":{"id":"turn"}}}\n' "$id"
+      echo '{"method":"turn/started","params":{"threadId":"root","turn":{"id":"turn"}}}'
+      for i in 1 2; do
+        echo '{"id":"ask","method":"item/tool/requestUserInput","params":{"threadId":"root","turnId":"turn","questions":[{"id":"p","question":"PIN?","isSecret":true}]}}'
+      done
+      echo '{"method":"serverRequest/resolved","params":{"threadId":"root","requestId":"ask"}}'"#,
+    )
+    .await;
+    let (tx, mut withdrawn) = tokio::sync::mpsc::unbounded_channel();
+    session.private_questions(Arc::new(Cards(tx)));
+    session.send(input()).await.unwrap();
+    assert_eq!(timeout(BOUND, withdrawn.recv()).await.unwrap(), Some(()));
+    session.shutdown().await.unwrap();
+    drop(session);
+    assert_eq!(timeout(BOUND, withdrawn.recv()).await.unwrap(), None);
+}
