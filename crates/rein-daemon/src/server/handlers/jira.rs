@@ -31,6 +31,61 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
     )
 }
 
+pub(super) async fn read(
+    state: &crate::server::AppState,
+    request: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    let jira = &state.jira;
+    match request {
+        ClientRequest::JiraListProjects { account_id } => jira
+            .projects(&account_id)
+            .await
+            .map(|(projects, has_more)| ResponseBody::JiraProjects { projects, has_more })
+            .map_err(into_proto),
+        ClientRequest::JiraListIssueTypes { project_id } => jira
+            .issue_types(&project_id)
+            .await
+            .map(|types| ResponseBody::JiraIssueTypes { types })
+            .map_err(into_proto),
+        ClientRequest::JiraListIssues {
+            project_id,
+            filter,
+            cursor,
+            query,
+        } => {
+            let read_only = !state
+                .projects
+                .list()
+                .await
+                .iter()
+                .any(|p| p.id == project_id);
+            jira.list_issues(&project_id, filter, cursor.as_deref(), query.as_deref())
+                .await
+                .map(|page| ResponseBody::JiraIssues {
+                    issues: page.issues,
+                    next_cursor: page.next_cursor,
+                    read_only,
+                })
+                .map_err(into_proto)
+        }
+        ClientRequest::JiraGetIssue {
+            account_id,
+            issue_id,
+            comments_after,
+        } => {
+            let issue = jira
+                .get_issue(&account_id, &issue_id, comments_after.as_deref())
+                .await
+                .map_err(into_proto)?;
+            let projects = state.projects.list().await;
+            let read_only = !jira.owned(&projects, &account_id, &issue.summary.jira_project_id);
+            Ok(ResponseBody::JiraIssue { issue, read_only })
+        }
+
+        other => Err(crate::server::not_implemented(&other)),
+    }
+}
+
 /// Handles one Jira request.
 pub(super) async fn handle(
     conn: &Connection,
@@ -61,11 +116,6 @@ pub(super) async fn handle(
             conn.audit("jira.removed", Some("jira"), Some(&account_id), json!({}));
             Ok(ResponseBody::Ack)
         }
-        ClientRequest::JiraListProjects { account_id } => jira
-            .projects(&account_id)
-            .await
-            .map(|(projects, has_more)| ResponseBody::JiraProjects { projects, has_more })
-            .map_err(into_proto),
         ClientRequest::JiraProjectBindings => Ok(ResponseBody::JiraProjectBindings {
             bindings: jira.bindings(),
         }),
@@ -86,40 +136,6 @@ pub(super) async fn handle(
             Ok(ResponseBody::JiraProjectBindings {
                 bindings: jira.bindings(),
             })
-        }
-        ClientRequest::JiraListIssueTypes { project_id } => jira
-            .issue_types(&project_id)
-            .await
-            .map(|types| ResponseBody::JiraIssueTypes { types })
-            .map_err(into_proto),
-        ClientRequest::JiraListIssues {
-            project_id,
-            filter,
-            cursor,
-            query,
-        } => {
-            let read_only = check_project(conn, &project_id).await.is_err();
-            jira.list_issues(&project_id, filter, cursor.as_deref(), query.as_deref())
-                .await
-                .map(|page| ResponseBody::JiraIssues {
-                    issues: page.issues,
-                    next_cursor: page.next_cursor,
-                    read_only,
-                })
-                .map_err(into_proto)
-        }
-        ClientRequest::JiraGetIssue {
-            account_id,
-            issue_id,
-            comments_after,
-        } => {
-            let issue = jira
-                .get_issue(&account_id, &issue_id, comments_after.as_deref())
-                .await
-                .map_err(into_proto)?;
-            let projects = conn.state.projects.list().await;
-            let read_only = !jira.owned(&projects, &account_id, &issue.summary.jira_project_id);
-            Ok(ResponseBody::JiraIssue { issue, read_only })
         }
         ClientRequest::JiraCreateIssue {
             project_id,

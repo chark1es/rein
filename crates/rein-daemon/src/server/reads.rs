@@ -376,7 +376,7 @@ pub(super) struct Gate {
     thread: Option<rein_protocol::ThreadId>,
     generation: watch::Receiver<()>,
     tx: ReplySender,
-    account: Option<rein_protocol::ForgeAccount>,
+    account: handlers::forge::Account,
 }
 
 impl Gate {
@@ -427,15 +427,7 @@ impl Gate {
             ));
         }
         crate::remote::authorize_scope(&self.state.devices, &self.origin, self.scope)?;
-        if let Some(a) = &self.account {
-            drop(
-                self.state
-                    .forge
-                    .current_account(a)
-                    .map_err(|e| e.into_proto())?,
-            );
-        }
-        Ok(())
+        self.account.publish(&self.state, |result| result)
     }
 
     pub(super) async fn ready(&self) -> Result<(), ProtoError> {
@@ -456,8 +448,16 @@ impl Gate {
             room.send(self.tx.reply(error_frame(id, e)));
             return Err(());
         }
-        room.send(self.tx.reply(text));
-        Ok(())
+        self.account.publish(&self.state, |result| match result {
+            Ok(()) => {
+                room.send(self.tx.reply(text));
+                Ok(())
+            }
+            Err(error) => {
+                room.send(self.tx.reply(error_frame(id, error)));
+                Err(())
+            }
+        })
     }
 }
 
@@ -700,23 +700,17 @@ impl Connection {
                     room.send(tx.reply(error_frame(id, error)));
                     return;
                 }
-                let _account = match gate
-                    .account
-                    .as_ref()
-                    .map(|a| state.forge.current_account(a))
-                    .transpose()
-                {
-                    Ok(guard) => guard,
-                    Err(error) => {
-                        room.send(tx.reply(error_frame(id, error.into_proto())));
+                gate.account.publish(&state, |result| {
+                    if let Err(error) = result {
+                        room.send(tx.reply(error_frame(id, error)));
                         return;
                     }
-                };
-                room.send(Outbound::Reply {
-                    text,
-                    paired: tx.paired.clone().map(Box::new),
-                    bulk: matches!(kind, Kind::History),
-                    written: Some(written),
+                    room.send(Outbound::Reply {
+                        text,
+                        paired: tx.paired.clone().map(Box::new),
+                        bulk: matches!(kind, Kind::History),
+                        written: Some(written),
+                    });
                 });
             }
             drop((access, done));
