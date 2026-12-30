@@ -38,6 +38,7 @@ mod tests;
 /// Transcript heads one lookup reads. A project import stops at its own quota;
 /// a lookup has none, so an old conversation can still be named.
 const MAX_HEADS: usize = 2_000;
+const DEFERRED_WARNING: &str = "A newer saved conversation could not be checked.";
 
 /// The project a saved conversation belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,7 +130,7 @@ impl Lookup {
         &self,
         project_key: &str,
         named: Option<&str>,
-        lookup: bool,
+        stop_on_deferred: bool,
         warnings: &mut Vec<String>,
         mut visit: impl FnMut(FoundSession, bool) -> ControlFlow<()>,
     ) -> Walk {
@@ -141,7 +142,7 @@ impl Lookup {
         let mut heads = Heads {
             cache: self.cache.clone(),
             cancel: self.cancel.clone(),
-            lookup,
+            lookup: true,
             #[cfg(test)]
             search_spent: self.search_spent,
             ..Heads::default()
@@ -168,7 +169,10 @@ impl Lookup {
                         continue;
                     }
                     walk.deferred = true;
-                    break;
+                    if stop_on_deferred {
+                        break;
+                    }
+                    continue;
                 }
                 Examined::Hidden => continue,
                 Examined::Commands => {
@@ -275,6 +279,10 @@ impl Lookup {
         warnings.extend(walk.unusable.into_iter().map(|(_, warning)| warning));
         warnings.sort();
         warnings.dedup();
+        if walk.deferred {
+            // The agent sees only the first few warnings.
+            warnings.insert(0, DEFERRED_WARNING.to_owned());
+        }
         Some(SessionPage {
             project: walk.project?,
             sessions,
@@ -312,7 +320,7 @@ impl Lookup {
         if walk.deferred {
             return Err(ProtoError::new(
                 ProtoErrorCode::Conflict,
-                "A newer saved conversation could not be checked.",
+                DEFERRED_WARNING,
                 "Scan again or specify the exact session id.",
             ));
         }

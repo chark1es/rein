@@ -69,7 +69,7 @@ impl RecordBudget {
         visible: bool,
         named: bool,
     ) -> Result<Option<T>, super::SkipReason> {
-        // A single import still needs to read through setup before
+        // The session list and single import read through setup before
         // charging for a search beyond a missing working directory.
         if folder.usable.is_some() || (budget.lookup && !visible && folder.missing.is_empty()) {
             return self.next_bounded(records, visible && named);

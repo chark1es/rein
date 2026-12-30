@@ -1477,6 +1477,13 @@ async fn a_spent_folder_search_never_selects_an_older_conversation() {
     let error = lookup.find(&f.key(), None, &f.caller).unwrap_err();
     assert_eq!(error.code, ProtoErrorCode::Conflict);
     assert!(error.message.contains("newer"));
+    // The picker must continue through setup, warn, and still withhold
+    // an older copy of the unchecked conversation.
+    f.claude("copy", Some("other"), "Stale", 40);
+    let page = lookup.page(&f.key(), 0, 10).unwrap();
+    assert_eq!(ids(&page), ["latest", "older"]);
+    assert!(page.warnings.contains(&error.message));
+    lookup.cache = cache::HeadCache::default();
     let found = lookup.find(&f.key(), Some("latest"), &f.caller).unwrap();
     assert_eq!(found.session.session_id.as_deref(), Some("latest"));
     f.manager.shutdown().await;

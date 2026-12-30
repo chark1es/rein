@@ -1933,7 +1933,7 @@ struct Located {
 /// What reading a transcript's head found.
 enum Examined {
     Located(Box<Located>),
-    /// A single import could not establish the project. Only a native
+    /// A session lookup could not establish the project. Only a native
     /// session id can rule this file out for a named lookup.
     Deferred(Option<String>),
     /// Nothing to offer, and nothing the person needs to hear about.
@@ -1989,20 +1989,10 @@ fn examine(
             ImportSource::Codex => codex::peek(&candidate.path, &bytes),
         });
     heads.search_spent += allowance - bytes.search.get();
-    if heads.lookup && bytes.deferred.get() {
-        return Examined::Deferred(
-            peek.ok()
-                .filter(|p| p.named_session)
-                .and_then(|p| p.session_id),
-        );
-    }
     // Claude sidechains share the main transcript's id. An invisible
     // copy must not reserve it. Codex rewinds supersede even on failure.
-    if candidate.source == ImportSource::ClaudeCode
-        && peek.as_ref().is_ok_and(|head| !head.has_visible)
-    {
-        return Examined::Hidden;
-    }
+    let invisible = candidate.source == ImportSource::ClaudeCode
+        && peek.as_ref().is_ok_and(|head| !head.has_visible);
     // Use the native filename only to withhold older revisions when a
     // damaged rewind cannot even supply its header. Never claim by that name.
     let session = peek
@@ -2010,11 +2000,21 @@ fn examine(
         .ok()
         .and_then(|head| head.session_id.as_deref())
         .or_else(|| candidate.rewind_session());
-    if let Some(id) = session
-        && !heads
-            .seen
-            .insert((candidate.source, blake3::hash(id.as_bytes())))
-    {
+    // A deferred preview still withholds older copies from the list.
+    let hidden = invisible
+        || session.is_some_and(|id| {
+            !heads
+                .seen
+                .insert((candidate.source, blake3::hash(id.as_bytes())))
+        });
+    if heads.lookup && bytes.deferred.get() {
+        return Examined::Deferred(
+            peek.ok()
+                .filter(|p| p.named_session)
+                .and_then(|p| p.session_id),
+        );
+    }
+    if hidden {
         return Examined::Hidden;
     }
     let peek = match peek {
