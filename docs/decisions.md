@@ -22538,7 +22538,10 @@ workspaces to keep this feature running.
    It is for every button that sends, approves, merges or deletes. Each pointer
    and key is kept by itself with the control it is on, so two at once never
    answer for each other. A click nothing began, such as a screen reader's,
-   counts only while nothing is down on that control. A row chosen by dragging
+   counts only while nothing is down on that control. A pointer known to have
+   gone down on something else counts for nothing: a touch clicks what is under
+   it when it is let go, which can be the button of a card that has taken
+   another's place. A row chosen by dragging
    from the menu's button is decided when the pointer comes onto it. Lost
    pointer capture ends nothing: a touch loses it before its click, and the
    release or the cancel that always follows ends the press.
