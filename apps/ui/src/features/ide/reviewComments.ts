@@ -495,6 +495,14 @@ function changedElsewhere(
     edits = rest;
     emit();
   }
+  // Typed on in that window, a copy that nobody changed here goes on with it.
+  if (kind === "edit" && value?.kind === "edit" && id in edits && !writtenHere.has(id)) {
+    // One that was only opened here is not a copy.
+    if (edits[id] === commentsNow([{ id }])[0]?.text) return false;
+    edits = { ...edits, [id]: value.text };
+    emit();
+    return true;
+  }
   if (kind === "draft" && !value) {
     const [, , path = "", scope = ""] = parts;
     const place = { computer: hostKey, threadId: threadId as ThreadId, path: path || null, scope };
