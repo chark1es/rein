@@ -11,39 +11,23 @@
  */
 import { useSyncExternalStore } from "react";
 
+import { sharedKey, textsIn } from "@/lib/sharedKey";
+
 const KEY = "rein.machines.removed";
 
-function storage(): Storage | null {
-  try {
-    return typeof window === "undefined" ? null : window.localStorage;
-  } catch {
-    return null;
-  }
-}
+const shared = sharedKey<ReadonlySet<string>>({
+  key: KEY,
+  parse: (stored) => new Set(textsIn(stored)),
+  format: (ids) => (ids.size === 0 ? null : JSON.stringify([...ids])),
+});
 
-function read(): ReadonlySet<string> {
-  try {
-    const raw = storage()?.getItem(KEY);
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    return new Set(
-      Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string") : [],
-    );
-  } catch {
-    return new Set();
-  }
-}
-
-let removed = read();
+let removed = shared.read();
 const listeners = new Set<() => void>();
 
-function write(next: ReadonlySet<string>): void {
-  removed = next;
-  try {
-    if (next.size === 0) storage()?.removeItem(KEY);
-    else storage()?.setItem(KEY, JSON.stringify([...next]));
-  } catch {
-    // A locked-down webview keeps the answer for this page load.
-  }
+/** A locked-down webview keeps the answer for this page load. */
+function change(next: (latest: ReadonlySet<string>) => ReadonlySet<string>): void {
+  shared.change(next);
+  removed = shared.read();
   for (const listener of [...listeners]) listener();
 }
 
@@ -59,20 +43,24 @@ export function isRemovedHere(machineId: string): boolean {
 /** Stops connecting to `machineId` on this device. */
 export function removeMachineHere(machineId: string): void {
   if (removed.has(machineId)) return;
-  write(new Set([...removed, machineId]));
+  change((latest) => new Set([...latest, machineId]));
 }
 
 /** Connects to `machineId` again on this device. */
 export function addMachineBack(machineId: string): void {
   if (!removed.has(machineId)) return;
-  const next = new Set(removed);
-  next.delete(machineId);
-  write(next);
+  change((latest) => new Set([...latest].filter((id) => id !== machineId)));
 }
 
 /** Forgets every removal (sign-out). */
 export function clearRemovedMachines(): void {
-  if (removed.size > 0) write(new Set());
+  // Also what another window removed, or this one could not read.
+  try {
+    window.localStorage.removeItem(KEY);
+  } catch {
+    // This page forgets them all the same.
+  }
+  if (removed.size > 0) change(() => new Set());
 }
 
 export function onRemovedMachinesChange(listener: () => void): () => void {
@@ -86,5 +74,6 @@ export function useRemovedMachines(): ReadonlySet<string> {
 
 /** Test hook: re-reads the stored list. */
 export function rereadRemovedMachinesForTests(): void {
-  removed = read();
+  shared.reset();
+  removed = shared.read();
 }

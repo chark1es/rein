@@ -54,6 +54,7 @@ import { pushToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
 import {
+  changeDismissals,
   headline,
   hideLoad,
   type LoadDismissal,
@@ -64,7 +65,6 @@ import {
   loadTargets,
   pruneDismissals,
   readDismissals,
-  writeDismissals,
 } from "./hostLoadLogic";
 import { formatSize, showsCpu, useHostLoads } from "./hostLoadStore";
 
@@ -132,14 +132,14 @@ function useShown(): Shown | null {
     const kept = pruneDismissals(dismissals, loads, now);
     if (kept.length !== dismissals.length) {
       setDismissals(kept);
-      writeDismissals(kept);
+      changeDismissals((stored) => pruneDismissals(stored, loads, now));
     }
   }, [dismissals, loads, now]);
   const hide = useCallback(
     (how: LoadHide) => {
-      const next = hideLoad(dismissals, targets, how, Date.now());
-      setDismissals(next);
-      writeDismissals(next);
+      const at = Date.now();
+      setDismissals(hideLoad(dismissals, targets, how, at));
+      changeDismissals((stored) => hideLoad(stored, targets, how, at));
     },
     [dismissals, targets],
   );

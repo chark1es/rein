@@ -93,14 +93,7 @@ export function parseViews(raw: string | null): SavedPrView[] {
 const listeners = new Set<() => void>();
 const setting = storedSetting<SavedPrView[]>({
   key: VIEWS_KEY,
-  read: () => {
-    try {
-      return parseViews(window.localStorage.getItem(VIEWS_KEY));
-    } catch {
-      return [];
-    }
-  },
-  write: (value) => window.localStorage.setItem(VIEWS_KEY, JSON.stringify(value)),
+  parse: parseViews,
   onChange: () => {
     for (const listener of listeners) listener();
   },

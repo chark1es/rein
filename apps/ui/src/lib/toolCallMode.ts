@@ -14,6 +14,7 @@
  */
 import { useSyncExternalStore } from "react";
 
+import { recordIn } from "@/lib/sharedKey";
 import type { MessageItem, TurnItem, TurnStatusOrRunning } from "@/lib/store/projection";
 import { storedSetting } from "@/lib/storedSetting";
 
@@ -64,20 +65,11 @@ export function readToolCallMode(store: StorageLike | null = storage()): ToolCal
   }
 }
 
-function readThreadOverrides(store: StorageLike | null = storage()): Map<string, ToolCallMode> {
+/** A damaged value only loses the overrides. */
+function parseThreadOverrides(stored: string | null): Map<string, ToolCallMode> {
   const overrides = new Map<string, ToolCallMode>();
-  if (!store) return overrides;
-  try {
-    const raw = store.getItem(THREAD_TOOL_CALL_MODES_KEY);
-    if (!raw) return overrides;
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      for (const [threadId, mode] of Object.entries(parsed)) {
-        if (isToolCallMode(mode)) overrides.set(threadId, mode);
-      }
-    }
-  } catch {
-    // A damaged value only loses the overrides.
+  for (const [threadId, mode] of Object.entries(recordIn(stored))) {
+    if (isToolCallMode(mode)) overrides.set(threadId, mode);
   }
   return overrides;
 }
@@ -92,8 +84,8 @@ function notify(): void {
 // what is stored now, so another tab's thread choices stay.
 const storedMode = storedSetting<ToolCallMode>({
   key: TOOL_CALL_MODE_KEY,
-  read: () => readToolCallMode(),
-  write: (value) => storage()?.setItem(TOOL_CALL_MODE_KEY, value),
+  parse: (stored) => (isToolCallMode(stored) ? stored : readToolCallMode()),
+  format: (value) => value,
   onChange: () => {
     deviceMode = storedMode.get();
     notify();
@@ -101,9 +93,8 @@ const storedMode = storedSetting<ToolCallMode>({
 });
 const storedThreadModes = storedSetting<Map<string, ToolCallMode>>({
   key: THREAD_TOOL_CALL_MODES_KEY,
-  read: () => readThreadOverrides(),
-  write: (value) =>
-    storage()?.setItem(THREAD_TOOL_CALL_MODES_KEY, JSON.stringify(Object.fromEntries(value))),
+  parse: parseThreadOverrides,
+  format: (value) => JSON.stringify(Object.fromEntries(value)),
   onChange: () => {
     threadModes = storedThreadModes.get();
     notify();

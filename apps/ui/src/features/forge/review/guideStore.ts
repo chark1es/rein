@@ -74,14 +74,7 @@ const notify = () => {
 
 const setting = storedSetting<Guides>({
   key: GUIDES_KEY,
-  read: () => {
-    try {
-      return parseGuides(window.localStorage.getItem(GUIDES_KEY));
-    } catch {
-      return {};
-    }
-  },
-  write: (value) => window.localStorage.setItem(GUIDES_KEY, JSON.stringify(value)),
+  parse: parseGuides,
   onChange: notify,
 });
 

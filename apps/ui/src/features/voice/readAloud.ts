@@ -42,9 +42,9 @@ function subscribe(listener: () => void): () => void {
 
 const prefs = storedSetting<ReadAloudPrefs>({
   key: KEY,
-  read: () => {
+  parse: (text) => {
     try {
-      const stored = JSON.parse(window.localStorage.getItem(KEY) ?? "null") as Partial<
+      const stored = JSON.parse(text ?? "null") as Partial<
         Record<keyof ReadAloudPrefs, unknown>
       > | null;
       return {
@@ -55,7 +55,6 @@ const prefs = storedSetting<ReadAloudPrefs>({
       return DEFAULTS;
     }
   },
-  write: (value) => window.localStorage.setItem(KEY, JSON.stringify(value)),
   onChange: changed,
 });
 

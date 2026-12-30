@@ -6,22 +6,24 @@
  * another tab's change: tab A rebinds a shortcut, tab B rebinds another, and
  * B's write (without A's) is what the next load reads. Here every change
  * starts from the value stored now, and another tab's write reaches this one
- * through the `storage` event.
+ * through the `storage` event. Where storage does not say what it holds, nothing is
+ * written over it (`sharedKey.ts`).
  */
 
-import { browserStorage, freeSpareBytes } from "./spareBytes";
+import { sharedKey } from "./sharedKey";
 
 export type StoredSetting<T> = {
   /** The value this tab shows. */
   get(): T;
   /**
    * Changes the value, starting from what is stored now (unless this tab
-   * holds a change storage refused), writes it and tells `onChange`.
+   * holds a change storage refused), writes it and tells `onChange`. `change` can
+   * run again, on what is stored, when storage did not say what that is.
    */
   update(change: (latest: T) => T): T;
   /**
-   * The same, all or nothing: a change storage refuses is not made here
-   * either, and the answer is false. For words a person must not believe kept.
+   * The same, all or nothing: a change storage refuses, or does not say what it is
+   * a change to, is not made here either, and the answer is false. For words a person must not believe kept.
    */
   save(change: (latest: T) => T): boolean;
   /** Whether what this tab shows is stored; not after a change was refused. */
@@ -36,80 +38,52 @@ export type StoredSetting<T> = {
 };
 
 export function storedSetting<T>(options: {
-  /** The `localStorage` key, for telling its `storage` events apart. */
+  /** The `localStorage` key. */
   key: string;
-  /** Reads the stored value, falling back to defaults; never throws. */
-  read: () => T;
-  /** Stores a value; may throw when storage refuses it. */
-  write: (value: T) => void;
+  /** Reads the stored text, null for none, falling back to defaults; never throws. */
+  parse: (stored: string | null) => T;
+  /** The text to store; JSON unless given. */
+  format?: (value: T) => string;
   /** Runs after every change of the value this tab shows. */
   onChange: () => void;
 }): StoredSetting<T> {
-  const { key, read, write, onChange } = options;
-  let value = read();
-  // A change storage refused still applies for this session; until a write
-  // succeeds it is the newest value, not the stored one.
-  let unsaved = false;
-
-  const reload = () => {
-    value = read();
-    unsaved = false;
+  const { key, parse, format, onChange } = options;
+  const shared = sharedKey<T>({ key, parse, ...(format ? { format } : {}) });
+  let value = shared.read();
+  const show = () => {
+    value = shared.read();
     onChange();
   };
 
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("storage", (event) => {
-      if (event.key === key || event.key === null) reload();
+      if (event.key !== key && event.key !== null) return;
+      shared.follow();
+      show();
     });
   }
 
   return {
     get: () => value,
     update(change) {
-      value = change(unsaved ? value : read());
-      try {
-        writeFreeingSpares(write, value);
-        unsaved = false;
-      } catch {
-        unsaved = true;
-      }
-      onChange();
+      shared.change(change);
+      show();
       return value;
     },
     save(change) {
-      const next = change(unsaved ? value : read());
-      try {
-        writeFreeingSpares(write, next);
-      } catch {
-        return false;
-      }
-      value = next;
-      unsaved = false;
-      onChange();
+      if (!shared.save(change)) return false;
+      show();
       return true;
     },
-    isStored: () => !unsaved,
+    isStored: shared.isStored,
     sync() {
-      if (unsaved) return;
-      const stored = read();
-      if (JSON.stringify(stored) === JSON.stringify(value)) return;
-      value = stored;
-      onChange();
+      const stored = shared.read();
+      if (stored === value || JSON.stringify(stored) === JSON.stringify(value)) return;
+      show();
     },
-    reload,
+    reload() {
+      shared.reset();
+      show();
+    },
   };
-}
-
-/**
- * Writes a setting; when the quota refuses it, the spare file copies kept
- * with attachment trays are given up and the write tried once more: a
- * setting outranks a copy of a file the daemon already has.
- */
-function writeFreeingSpares<T>(write: (value: T) => void, value: T): void {
-  try {
-    write(value);
-  } catch (error) {
-    if (!freeSpareBytes(browserStorage())) throw error;
-    write(value);
-  }
 }

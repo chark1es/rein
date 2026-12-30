@@ -67,6 +67,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { formatList, formatNumber } from "@/lib/i18n";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { goUp } from "@/lib/platform/goBack";
+import { changeKey, readKey, recordIn, textsIn } from "@/lib/sharedKey";
 import type { FormDraft } from "@/lib/sideDrafts";
 import {
   currentConnectionReady,
@@ -77,7 +78,6 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { frontThreadId } from "@/lib/store/machines";
-
 import { joined, useCommentPages } from "./commentPages";
 import {
   type IssueField,
@@ -121,41 +121,10 @@ import { useReadAgain, useTrackerReads } from "./useTrackerReads";
 const HIDDEN_PROJECTS = "rein:issues:hidden-projects";
 const PROJECT_ACCOUNTS = "rein:issues:project-accounts";
 
-function readHidden(): Set<string> {
-  if (typeof window === "undefined") return new Set();
-  try {
-    const raw = window.localStorage.getItem(HIDDEN_PROJECTS);
-    return new Set(raw ? (JSON.parse(raw) as string[]) : []);
-  } catch {
-    return new Set();
-  }
-}
+const readHidden = () => new Set(textsIn(readKey(HIDDEN_PROJECTS) ?? null));
 
-function writeHidden(hidden: Set<string>): void {
-  try {
-    window.localStorage.setItem(HIDDEN_PROJECTS, JSON.stringify([...hidden]));
-  } catch {
-    // A blocked storage still leaves the toggle working for this session.
-  }
-}
-
-function readProjectAccounts(): Record<string, string> {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = window.localStorage.getItem(PROJECT_ACCOUNTS);
-    return raw ? (JSON.parse(raw) as Record<string, string>) : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeProjectAccounts(choices: Record<string, string>): void {
-  try {
-    window.localStorage.setItem(PROJECT_ACCOUNTS, JSON.stringify(choices));
-  } catch {
-    // A blocked storage still leaves the choice working for this session.
-  }
-}
+const readProjectAccounts = () =>
+  recordIn(readKey(PROJECT_ACCOUNTS) ?? null) as Record<string, string>;
 
 /** One page of a tracker that belongs to a project's own choice, not its remote. */
 async function readChosen(
@@ -937,23 +906,24 @@ function ComputerIssues({ client, memory: current }: { client: ReinClient; memor
   );
 
   const toggleProject = (projectId: string) => {
-    setHidden((current) => {
-      const next = new Set(current);
-      if (next.has(projectId)) next.delete(projectId);
-      else next.add(projectId);
-      writeHidden(next);
-      return next;
-    });
+    const isHidden = !hidden.has(projectId);
+    const change = (current: Iterable<string>) => {
+      const others = [...current].filter((id) => id !== projectId);
+      return isHidden ? [...others, projectId] : others;
+    };
+    setHidden((current) => new Set(change(current)));
+    // A blocked storage still leaves the toggle working for this session.
+    changeKey(HIDDEN_PROJECTS, (stored) => JSON.stringify(change(textsIn(stored))));
   };
 
   const filters = ISSUE_FILTERS.filter((key) => filterSupported(groups, key));
   const threadId = selectedThreadId;
   const chooseAccount = (projectId: string, accountId: string) => {
-    setAccountChoices((current) => {
-      const next = { ...current, [projectId]: accountId };
-      writeProjectAccounts(next);
-      return next;
-    });
+    setAccountChoices((current) => ({ ...current, [projectId]: accountId }));
+    // A blocked storage still leaves the choice working for this session.
+    changeKey(PROJECT_ACCOUNTS, (stored) =>
+      JSON.stringify({ ...recordIn(stored), [projectId]: accountId }),
+    );
   };
   // Bitbucket Cloud's tracker was removed by Atlassian; each such project
   // says so instead of sending a request that cannot work.

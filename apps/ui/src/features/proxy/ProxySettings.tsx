@@ -49,6 +49,7 @@ import type {
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatList, formatNumber, i18n } from "@/lib/i18n";
 import { formatRelativeTime } from "@/lib/i18n/durations";
+import { changeKey, readKey, recordIn } from "@/lib/sharedKey";
 import { sliceFor, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import {
@@ -85,15 +86,7 @@ type ProbeRow = { label: string; value: string; ok: boolean | "neutral"; hint?: 
 /** profile id → `detected_at` of the probe whose results were hidden, on this device. */
 const PROBE_HIDDEN_KEY = "rein.proxyProbeHidden";
 
-function readHiddenProbes(): Record<string, string> {
-  try {
-    const raw = window.localStorage.getItem(PROBE_HIDDEN_KEY);
-    const parsed: unknown = raw ? JSON.parse(raw) : {};
-    return parsed && typeof parsed === "object" ? (parsed as Record<string, string>) : {};
-  } catch {
-    return {};
-  }
-}
+const hiddenProbesIn = (stored: string | null) => recordIn(stored) as Record<string, string>;
 
 /**
  * Whether this profile's probe results are hidden. Hiding is tied to the probe
@@ -104,19 +97,16 @@ function useProbeHidden(
   detectedAt: string | null,
 ): [boolean, (hidden: boolean) => void] {
   const [hiddenAt, setHiddenAt] = useState<string | null>(
-    () => readHiddenProbes()[profileId] ?? null,
+    () => hiddenProbesIn(readKey(PROBE_HIDDEN_KEY) ?? null)[profileId] ?? null,
   );
   const set = (hidden: boolean) => {
     const next = hidden ? detectedAt : null;
     setHiddenAt(next);
-    try {
-      const all = readHiddenProbes();
-      if (next) all[profileId] = next;
-      else delete all[profileId];
-      window.localStorage.setItem(PROBE_HIDDEN_KEY, JSON.stringify(all));
-    } catch {
-      // Non-fatal: the choice still applies until the page reloads.
-    }
+    // Not stored, the choice still applies until the page reloads.
+    changeKey(PROBE_HIDDEN_KEY, (stored) => {
+      const { [profileId]: _before, ...others } = hiddenProbesIn(stored);
+      return JSON.stringify(next ? { ...others, [profileId]: next } : others);
+    });
   };
   return [detectedAt !== null && hiddenAt === detectedAt, set];
 }

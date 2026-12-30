@@ -10,6 +10,7 @@
  * connection is checked against (`key:<key>`). Those are its {@link Proofs}.
  */
 import { keptEntries, splitHost } from "../keptHost";
+import { changeKey, readKey, recordIn } from "../sharedKey";
 import { LOCAL_MACHINE } from "./machines";
 
 export const KEPT_COMPUTERS_KEY = "rein.kept.computers";
@@ -44,35 +45,34 @@ const texts = (value: unknown): value is string[] =>
 
 let known: { raw: string | null; computers: Computers } = { raw: null, computers: {} };
 
-/** Read each time: another window may have written it. Parsed once for each text. */
+/**
+ * Read each time: another window may have written it. Parsed once for each text. Where
+ * storage does not say, what it said last.
+ */
 function read(): Computers {
-  try {
-    const raw = window.localStorage.getItem(KEPT_COMPUTERS_KEY);
-    if (raw === known.raw) return known.computers;
-    const parsed = JSON.parse(raw ?? "null") as Computers | null;
-    const computers = Object.fromEntries(
-      Object.entries(parsed ?? {}).filter(
-        ([, each]) =>
-          texts(each?.proofs) &&
-          texts(each.hosts) &&
-          typeof each.way === "string" &&
-          typeof each.name === "string" &&
-          typeof each.at === "number",
-      ),
-    );
-    known = { raw, computers };
-    return computers;
-  } catch {
-    return {};
-  }
+  const raw = readKey(KEPT_COMPUTERS_KEY);
+  if (raw === undefined || raw === known.raw) return known.computers;
+  const computers = Object.fromEntries(
+    Object.entries(recordIn(raw) as Computers).filter(
+      ([, each]) =>
+        texts(each?.proofs) &&
+        texts(each.hosts) &&
+        typeof each.way === "string" &&
+        typeof each.name === "string" &&
+        typeof each.at === "number",
+    ),
+  );
+  known = { raw, computers };
+  return computers;
 }
 
+/**
+ * Stores what was made of the computers just read, and nothing where those are not the
+ * ones that are stored. Then it is noted at the next hello; until then only a refusal
+ * of it is not matched.
+ */
 function write(next: Computers): void {
-  try {
-    window.localStorage.setItem(KEPT_COMPUTERS_KEY, JSON.stringify(next));
-  } catch {
-    // Noted at the next hello. Until then only a refusal of it is not matched.
-  }
+  changeKey(KEPT_COMPUTERS_KEY, (raw) => (raw === known.raw ? JSON.stringify(next) : raw));
 }
 
 /** Every computer known by its words, by owner. */

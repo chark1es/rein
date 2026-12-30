@@ -23205,7 +23205,11 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   wait a round trip. The cost is that a message sent before a refusal came back runs in the old mode, which may
   be the looser one. That was so before; now the control at least never said otherwise.
 - **A line comment is saved or it is not.** `storedSetting` has `save` beside `update`: a change storage
-  refuses is not made in memory either. The editor stays open and says why. Where storage is blocked for good,
+  refuses is not made in memory either. The editor stays open and says why. A read the browser refuses counts as
+  that too: it says nothing about what is stored, and taken for an empty key it had one new comment replace every
+  other review. Whatever changes a part of what one key holds goes through `sharedKey.ts`, which writes nothing then.
+  Choices that are not all or nothing apply for the session, and go on top of the stored ones once those can be read.
+  Where storage is blocked for good,
   nobody could review at all, so **Keep until reload** takes the comment anyway, and a browser tab asks before
   it is left. That question now covers everything of a started review that is not stored.
 - **The latest thing opened stays in front.** An image link notes what is open at the press: the view, the

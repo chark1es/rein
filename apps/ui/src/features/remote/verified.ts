@@ -21,6 +21,8 @@
  * - The demo (ADR-069) never writes it.
  */
 
+import { changeKey, readKey } from "@/lib/sharedKey";
+
 const VERIFIED_KEY = "rein.remote.verified";
 
 export type VerifiedMachines = {
@@ -38,13 +40,7 @@ function storage(): Storage | null {
   }
 }
 
-function read(): VerifiedMachines | null {
-  let raw: string | null;
-  try {
-    raw = storage()?.getItem(VERIFIED_KEY) ?? null;
-  } catch {
-    return null;
-  }
+function parse(raw: string | null): VerifiedMachines | null {
   if (raw === null) return null;
   // A record that does not parse was still begun: it stays empty, never
   // seeded again, so a damaged value can only block, not allow.
@@ -84,8 +80,15 @@ export function onVerifiedChange(listener: Listener): () => void {
 
 /** The set, or null when it was never begun on this device. */
 export function verifiedMachines(): VerifiedMachines | null {
+  // Not known is not "never begun": it is asked again the next time.
   if (current === undefined) current = read();
-  return current;
+  return current ?? null;
+}
+
+/** The set in storage, or undefined where storage does not say. */
+function read(): VerifiedMachines | null | undefined {
+  const raw = readKey(VERIFIED_KEY);
+  return raw === undefined ? undefined : parse(raw);
 }
 
 /**
@@ -96,7 +99,8 @@ export function verifiedMachines(): VerifiedMachines | null {
  */
 function fresh(): VerifiedMachines | null {
   const stored = read();
-  if (stored !== null) current = stored;
+  if (stored) current = stored;
+  else if (stored === null) current ??= null;
   return current ?? null;
 }
 
@@ -105,19 +109,20 @@ function fresh(): VerifiedMachines | null {
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (event) => {
     if (event.key !== VERIFIED_KEY && event.key !== null) return;
-    current = read();
+    const stored = read();
+    if (stored === undefined) return;
+    current = stored;
     for (const listener of [...listeners]) listener(current);
   });
 }
 
-function write(next: VerifiedMachines): void {
-  current = next;
-  try {
-    storage()?.setItem(VERIFIED_KEY, JSON.stringify(next));
-  } catch {
-    // A locked-down webview keeps the set for this page load.
-  }
-  for (const listener of [...listeners]) listener(next);
+/** Stores the set as `next` makes it. A locked-down webview keeps it for this page load. */
+function change(next: (now: VerifiedMachines | null) => VerifiedMachines): void {
+  const now = fresh();
+  const made = next(now);
+  current = made;
+  changeKey(VERIFIED_KEY, (stored) => JSON.stringify(next(parse(stored) ?? now)));
+  for (const listener of [...listeners]) listener(made);
 }
 
 /** Whether `machineId` is allowed for `deviceId`, with exactly this daemon key. */
@@ -137,9 +142,10 @@ export function isVerified(
  * from that device's key, not this one's.
  */
 export function addVerified(deviceId: string, machineId: string, daemonNoiseKey: string): void {
-  const now = fresh();
-  const machines = now?.deviceId === deviceId ? now.machines : {};
-  write({ deviceId, machines: { ...machines, [machineId]: daemonNoiseKey } });
+  change((now) => {
+    const machines = now?.deviceId === deviceId ? now.machines : {};
+    return { deviceId, machines: { ...machines, [machineId]: daemonNoiseKey } };
+  });
 }
 
 /**
@@ -150,27 +156,37 @@ export function addVerified(deviceId: string, machineId: string, daemonNoiseKey:
  * claimed a computer) after this tab last looked.
  */
 export function seedVerified(deviceId: string, machines: Record<string, string>): void {
-  if (fresh() !== null) return;
-  write({ deviceId, machines });
+  // Nor where storage does not say whether it was begun: the next read may.
+  if (fresh() !== null || current === undefined) return;
+  change(() => ({ deviceId, machines }));
 }
 
 /** Drop the code comparison for a computer that left the account. */
 export function forgetVerifiedMachine(machineId: string): void {
-  const current = fresh();
-  if (!current?.machines[machineId]) return;
-  const { [machineId]: _removed, ...machines } = current.machines;
-  write({ ...current, machines });
+  if (!fresh()?.machines[machineId]) return;
+  change((now) => {
+    const { [machineId]: _removed, ...machines } = now?.machines ?? {};
+    return { deviceId: now?.deviceId ?? null, machines };
+  });
 }
 
 /** This device was revoked: connect dropped every link it held. Still begun. */
 export function clearVerified(): void {
-  write({ deviceId: null, machines: {} });
+  const empty: VerifiedMachines = { deviceId: null, machines: {} };
+  // Whatever it holds, and also where storage does not say.
+  try {
+    storage()?.setItem(VERIFIED_KEY, JSON.stringify(empty));
+  } catch {
+    // This page load holds none all the same.
+  }
+  current = empty;
+  for (const listener of [...listeners]) listener(empty);
 }
 
 /** Forgets what this page load holds, so the next read is from storage (tests). */
 export function reloadVerified(): VerifiedMachines | null {
   current = read();
-  return current;
+  return current ?? null;
 }
 
 /** As on a device that never ran this: nothing stored, nothing begun (tests). */

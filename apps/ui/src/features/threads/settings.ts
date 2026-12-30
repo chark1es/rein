@@ -13,6 +13,7 @@ import { useSyncExternalStore } from "react";
 import type { RuntimeMode } from "@/gen";
 import type { ShelfSection } from "@/lib/inbox";
 import { isRuntimeMode } from "@/lib/runtimeMode";
+import { storedSetting } from "@/lib/storedSetting";
 
 export type ThreadSettings = {
   /** Permission mode a new thread starts on. */
@@ -71,33 +72,30 @@ export function coerceThreadSettings(value: unknown): ThreadSettings {
   };
 }
 
-function read(fallback?: ThreadSettings): ThreadSettings {
+function parse(raw: string | null): ThreadSettings {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return coerceThreadSettings(null);
-    return coerceThreadSettings(JSON.parse(raw) as unknown);
+    return coerceThreadSettings(JSON.parse(raw ?? "null") as unknown);
   } catch {
-    return fallback ?? coerceThreadSettings(null);
+    return coerceThreadSettings(null);
   }
 }
 
-let current: ThreadSettings = typeof window === "undefined" ? coerceThreadSettings(null) : read();
-
 const listeners = new Set<() => void>();
 
-// A second window can save a default before its storage event gets here.
-// Merge against the latest copy, unless this window has an unsaved change.
-let unsaved = false;
+// Another window's change is kept, and reaches this one (`storedSetting`).
+const stored = storedSetting<ThreadSettings>({
+  key: STORAGE_KEY,
+  parse,
+  onChange: () => {
+    current = stored.get();
+    for (const listener of listeners) listener();
+  },
+});
+
+let current: ThreadSettings = stored.get();
+
 function update(patch: Partial<ThreadSettings>): void {
-  current = { ...(unsaved ? current : read(current)), ...patch };
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(current));
-    unsaved = false;
-  } catch {
-    // Non-fatal: the choice still applies for this session.
-    unsaved = true;
-  }
-  for (const listener of listeners) listener();
+  stored.update((latest) => ({ ...latest, ...patch }));
 }
 
 export function getThreadSettings(): ThreadSettings {
@@ -124,17 +122,9 @@ export function toggleSection(section: ShelfSection): void {
   update({ openSections: { ...current.openSections, [section]: !current.openSections[section] } });
 }
 
-/** Read the latest value even when several storage events are queued. */
+/** Reads the stored settings again (tests). */
 export function reloadThreadSettings(): void {
-  current = read(current);
-  unsaved = false;
-  for (const listener of listeners) listener();
-}
-
-if (typeof window !== "undefined") {
-  window.addEventListener("storage", (event) => {
-    if (event.key === STORAGE_KEY || event.key === null) reloadThreadSettings();
-  });
+  stored.reload();
 }
 
 export function useThreadSettings(): ThreadSettings {

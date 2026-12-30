@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { isHostedWeb } from "@/lib/platform/hosted";
+import { recordIn } from "@/lib/sharedKey";
 import { storedSetting } from "@/lib/storedSetting";
 
 /**
@@ -741,18 +742,6 @@ const STORAGE_KEY = "rein.keybindings";
 
 type Overrides = Partial<Record<CommandId, string>>;
 
-/** The saved bindings as they are, those of a newer version included. */
-function readSaved(): Record<string, unknown> {
-  try {
-    const parsed: unknown = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "null");
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
-}
-
 /** The saved bindings this version knows: another tab may run a newer one. */
 function known(saved: Record<string, unknown>): Overrides {
   const out: Overrides = {};
@@ -769,11 +758,11 @@ const listeners = new Set<() => void>();
 
 // Saved bindings are kept current across tabs (`storedSetting`): a rebind
 // starts from what is stored now, so another tab's rebinds stay. They are kept
-// raw, so an entry this version cannot read goes back as it was.
+// raw, those of a newer version included, so an entry this one cannot read goes
+// back as it was.
 const storedOverrides = storedSetting<Record<string, unknown>>({
   key: STORAGE_KEY,
-  read: () => (typeof window === "undefined" ? {} : readSaved()),
-  write: (value) => window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value)),
+  parse: recordIn,
   onChange: () => {
     overrides = known(storedOverrides.get());
     version += 1;

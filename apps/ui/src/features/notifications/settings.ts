@@ -42,9 +42,8 @@ function coerce(value: unknown): NotificationSettings {
   };
 }
 
-function read(): NotificationSettings {
+function parse(raw: string | null): NotificationSettings {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return { ...NOTIFICATION_DEFAULTS };
     return coerce(JSON.parse(raw) as unknown);
   } catch {
@@ -57,8 +56,7 @@ const listeners = new Set<() => void>();
 // Another tab's change is kept, and reaches this one (`storedSetting`).
 const stored = storedSetting<NotificationSettings>({
   key: STORAGE_KEY,
-  read: () => (typeof window === "undefined" ? { ...NOTIFICATION_DEFAULTS } : read()),
-  write: (value) => window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value)),
+  parse,
   onChange: () => {
     current = stored.get();
     for (const listener of listeners) listener();
