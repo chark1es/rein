@@ -236,7 +236,8 @@ describe("ThreadControls", () => {
       // The busy mark stands in for the icon: one mark, never one more.
       expect(trigger()?.querySelectorAll("svg")).toHaveLength(1);
       expect(trigger()?.querySelector("svg.q-spin.s14")).not.toBeNull();
-      expect(announced()).toContain("Changing to Plan…");
+      // The focus is back on the control: its name is read, and nothing says it again.
+      expect(announced().filter(Boolean)).toEqual([]);
       press(permissionTrigger());
       const checked = (name: string) =>
         screen.getByRole("menuitemradio", { name }).getAttribute("aria-checked");
@@ -258,6 +259,18 @@ describe("ThreadControls", () => {
       // It is over: another device's change is no reason to show it again.
       rerender(<ThreadControls summary={own} />);
       expect(named()).toBe("Permissions: Full access");
+    });
+
+    it("is read out where the phone's one row has no control to name it", () => {
+      mock.actions.setThreadRuntimeMode.mockReturnValueOnce(new Promise<boolean>(() => {}));
+      render(<ThreadControls summary={summary({ thread_id: "th_row" })} permission="hidden" />);
+      expect(announced()).toEqual([""]);
+      act(() => {
+        window.dispatchEvent(new CustomEvent("rein:permissions"));
+      });
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "Plan" }));
+      expect(trigger()?.getAttribute("aria-hidden")).toBe("true");
+      expect(announced()).toEqual(["Changing to Plan…"]);
     });
 
     it("goes when the computer refuses it, and when the thread said it first", async () => {

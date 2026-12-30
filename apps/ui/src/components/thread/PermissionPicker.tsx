@@ -154,11 +154,13 @@ export function PermissionPicker({
         )}
         {showLabel ? <span className="truncate">{modeLabel(value)}</span> : null}
       </MenuTrigger>
-      {pending === undefined ? null : (
+      {/* The closing menu puts the focus on its trigger, whose name says it. One
+          out of sight has no name to read, and the focus goes elsewhere. */}
+      {hiddenTrigger ? (
         <span className="sr-only" aria-live="polite">
           {changing}
         </span>
-      )}
+      ) : null}
       <MenuContent
         side={side}
         align={align}
