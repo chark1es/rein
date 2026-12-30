@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { useRef, useState } from "react";
+import { StrictMode, useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ensureNamespaces } from "@/lib/i18n";
 
@@ -179,6 +179,36 @@ describe("a dictation the host failed to transcribe", () => {
     );
     expect(lastToastAction().label).toBe("Voice settings");
     expect(failedRecordingScope()).toBeNull();
+  });
+
+  it.each(["a", "b"] as const)("returns from Voice settings to draft %s", (thread) => {
+    const view = render(<ThreadComposer thread="a" />);
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    const recording = new Blob(["audio"]);
+    act(() =>
+      mocks.started[0]?.onFailure({
+        ...hostFailure(recording),
+        message: "The speech setting changed.",
+        conflict: true,
+      }),
+    );
+    const action = lastToastAction();
+    expect(action.label).toBe("Voice settings");
+    act(() => action.onClick());
+    view.unmount();
+    expect(failedRecordingScope()).toBe("host/a");
+    render(
+      <StrictMode>
+        <ThreadComposer thread={thread} />
+      </StrictMode>,
+    );
+    if (thread === "a") {
+      fireEvent.click(screen.getByRole("button", { name: "Send the recording again" }));
+      expect(mocks.retried[0]?.recording).toBe(recording);
+    } else {
+      expect(failedRecordingScope()).toBeNull();
+      expect(mocks.retried).toHaveLength(0);
+    }
   });
 
   it("is dropped when the person moves to another thread", () => {

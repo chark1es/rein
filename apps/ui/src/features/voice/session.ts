@@ -72,7 +72,13 @@ export type DictationFailure =
    * connection, a provider or server error); `null` when sending it again
    * cannot help (it was empty, too large, or the settings or key are wrong).
    */
-  | { kind: "host"; message: string; hint: string | null; recording: Blob | null }
+  | {
+      kind: "host";
+      message: string;
+      hint: string | null;
+      recording: Blob | null;
+      conflict?: boolean;
+    }
   /** The recording is larger than the host transcribes; nothing is kept. */
   | { kind: "tooLarge" }
   | { kind: "unreadable" }
@@ -475,6 +481,7 @@ async function transcribeOnHost(
       message: proto.message,
       hint: proto.hint ?? null,
       recording: transientTranscribeError(proto) ? recording : null,
+      ...(proto.code === "conflict" ? { conflict: true } : {}),
     });
   }
 }

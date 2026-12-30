@@ -34,16 +34,24 @@ struct TestDaemon {
 }
 
 impl TestDaemon {
-    async fn stop(mut self) {
+    async fn stop(self) {
+        self.shutdown().await;
+    }
+
+    async fn shutdown(mut self) -> tempfile::TempDir {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
         let _ = self.task.await;
+        self._dir
     }
 }
 
 async fn boot() -> TestDaemon {
-    let dir = tempfile::tempdir().expect("tempdir");
+    boot_in(tempfile::tempdir().expect("tempdir")).await
+}
+
+async fn boot_in(dir: tempfile::TempDir) -> TestDaemon {
     let config = Config {
         data_dir: dir.path().to_path_buf(),
         bind: "127.0.0.1:0".parse().expect("bind"),
@@ -646,7 +654,7 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "text": "ship it"
         })))
-        .expect(1)
+        .expect(2)
         .mount(&provider)
         .await;
 
@@ -720,12 +728,12 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
     assert!(settings.enabled());
 
     // A recording begun under a local choice must not follow a later
-    // settings change. The provider expects only the ordinary request below.
+    // settings change. The provider sees neither this nor the stale choice below.
     let upload = client
         .upload("dictation.webm", Some("audio/webm"), &audio)
         .await;
     let local = client.commit(&upload, &content_hash(&audio)).await.unwrap();
-    client
+    let conflict = client
         .request(ClientRequest::TranscribeAudio {
             speech_epoch: None,
             local_only: true,
@@ -734,6 +742,9 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
         })
         .await
         .expect_err("no local model is ready");
+    assert_eq!(conflict.code, ProtoErrorCode::Conflict);
+    assert!(conflict.message.contains("No audio went to a generator"));
+    assert!(!conflict.message.contains("stayed on this host"));
     assert!(provider.received_requests().await.unwrap().is_empty());
 
     // The device starts a new recording with the current destination.
@@ -746,40 +757,71 @@ async fn a_dictation_recording_is_transcribed_on_the_host_and_then_deleted() {
     else {
         panic!("expected speech settings")
     };
-    let upload = client
-        .upload("dictation.webm", Some("audio/webm"), &audio)
-        .await;
-    let blob = client
-        .commit(&upload, &content_hash(&audio))
-        .await
-        .expect("commit again");
+    // The daemon restarts between recording and upload. The same destination
+    // still matches, and a client too old to send an epoch also works.
+    drop(client);
+    let daemon = boot_in(daemon.shutdown().await).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    let epoch = view.speech_epoch.expect("recording choice");
+    for speech_epoch in [Some(epoch.clone()), None] {
+        let upload = client
+            .upload("dictation.webm", Some("audio/webm"), &audio)
+            .await;
+        let blob = client.commit(&upload, &content_hash(&audio)).await.unwrap();
+        let answer = client
+            .request(ClientRequest::TranscribeAudio {
+                speech_epoch,
+                local_only: false,
+                blob: blob.id.clone(),
+                path: None,
+            })
+            .await
+            .expect("transcribe");
+        assert_eq!(
+            answer,
+            ResponseBody::Transcription {
+                text: "ship it".into()
+            }
+        );
+        let gone = client
+            .request(ClientRequest::GetBlob {
+                id: blob.id,
+                range: None,
+                thumbnail: false,
+            })
+            .await
+            .expect_err("deleted");
+        assert_eq!(gone.code, ProtoErrorCode::NotFound);
+    }
 
-    let answer = client
-        .request(ClientRequest::TranscribeAudio {
-            speech_epoch: view.speech_epoch,
-            local_only: false,
-            blob: blob.id.clone(),
-            path: None,
-        })
-        .await
-        .expect("transcribe");
-    assert_eq!(
-        answer,
-        ResponseBody::Transcription {
-            text: "ship it".into()
-        }
-    );
-
-    // The recording is gone once its text is back.
-    let gone = client
-        .request(ClientRequest::GetBlob {
-            id: blob.id.clone(),
-            range: None,
-            thumbnail: false,
-        })
-        .await
-        .expect_err("deleted");
-    assert_eq!(gone.code, ProtoErrorCode::NotFound);
+    // A previously selected, now cleared local model makes both old
+    // recordings uncertain. Neither may go to the same generator.
+    drop(client);
+    let dir = daemon.shutdown().await;
+    let speech = dir.path().join("local-speech");
+    std::fs::create_dir_all(&speech).unwrap();
+    std::fs::write(speech.join("settings.json"), r#"{"model":null}"#).unwrap();
+    let daemon = boot_in(dir).await;
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    for speech_epoch in [Some(epoch), None] {
+        let upload = client
+            .upload("dictation.webm", Some("audio/webm"), &audio)
+            .await;
+        let blob = client.commit(&upload, &content_hash(&audio)).await.unwrap();
+        let error = client
+            .request(ClientRequest::TranscribeAudio {
+                speech_epoch,
+                local_only: false,
+                blob: blob.id,
+                path: None,
+            })
+            .await
+            .expect_err("a fresh choice is required");
+        assert_eq!(error.code, ProtoErrorCode::Conflict);
+        assert!(error.hint.unwrap().contains("Settings → Voice"));
+    }
     daemon.stop().await;
 }
 

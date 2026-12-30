@@ -44,9 +44,7 @@ pub enum DictationError {
     #[error("{0}")]
     NotConfigured(String),
     /// The recording cannot be tied to the current speech setting.
-    #[error(
-        "the dictation choice changed or could not be verified. The recording stayed on this host"
-    )]
+    #[error("The speech setting changed or could not be verified. No audio went to a generator.")]
     ChoiceChanged,
     /// A retry is safe only after restoring the original generator and endpoint.
     #[error("The dictation service or its address changed. The recording was not sent.")]
@@ -88,8 +86,8 @@ impl DictationError {
                 "Restore the original service and address in Settings, then try again.",
             ),
             Self::ChoiceChanged => (
-                ProtoErrorCode::Unsupported,
-                "Check Settings → Voice and record again with an up-to-date app.",
+                ProtoErrorCode::Conflict,
+                "Choose a local speech model in Settings → Voice, then try again.",
             ),
             Self::InvalidAudio(_) => (
                 ProtoErrorCode::InvalidRequest,
@@ -277,6 +275,18 @@ impl super::Store {
     }
 }
 
+/// Keep destination tags stable across daemon restarts without exposing
+/// the configured URL to clients that cannot list generators.
+pub(super) fn destination_key(dir: &std::path::Path) -> anyhow::Result<[u8; 32]> {
+    let path = dir.join("dictation-destination.secret");
+    if let Some(key) = crate::atomic_file::read_secret_json(&path)? {
+        return Ok(key);
+    }
+    let key: [u8; 32] = rand::random();
+    rein_transport::keys::write_secret_file(&path, &serde_json::to_vec(&key)?)?;
+    Ok(key)
+}
+
 // The app needs to recognise a destination, never to learn its URL. Restoring
 // the same generator and URL permits retry. Changing only the model is fine.
 fn destination_tag(key: &[u8; 32], generator: &StoredGenerator) -> String {
@@ -307,7 +317,7 @@ impl TextGenerationService {
             audio,
             mime,
             None,
-            self.dictation_destination().await,
+            Some(&self.dictation_destination().await),
             || true,
         )
         .await
@@ -320,7 +330,7 @@ impl TextGenerationService {
         audio: &[u8],
         mime: &str,
         hint: Option<&str>,
-        destination: String,
+        destination: Option<&str>,
         allowed: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<String, DictationError> {
         self.transcribe_within(audio, mime, hint, TRANSCRIBE_TIMEOUT, destination, allowed)
@@ -336,7 +346,7 @@ impl TextGenerationService {
         mime: &str,
         hint: Option<&str>,
         budget: Duration,
-        destination: String,
+        destination: Option<&str>,
         allowed: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<String, DictationError> {
         let deadline = tokio::time::Instant::now() + budget;
@@ -360,13 +370,15 @@ impl TextGenerationService {
         let (settings, generator, key) = {
             let store = self.store.lock().await;
             let Some(generator) = store.destination() else {
-                return Err(if destination.is_empty() {
+                return Err(if destination.is_none_or(str::is_empty) {
                     DictationError::Off
                 } else {
                     DictationError::DestinationChanged
                 });
             };
-            if destination_tag(&self.destination_key, generator) != destination {
+            if destination.is_some_and(|expected| {
+                destination_tag(&self.destination_key, generator) != expected
+            }) {
                 return Err(DictationError::DestinationChanged);
             }
             let key = self
@@ -571,7 +583,7 @@ mod tests {
     async fn a_recording_cannot_follow_a_generator_or_url_change() {
         let old = wiremock::MockServer::start().await;
         let new = wiremock::MockServer::start().await;
-        let (_dir, service) = service();
+        let (dir, service) = service();
         let kind = TextGeneratorKind::OpenAiCompatible;
         let one = add_generator(&service, kind, &old.uri(), None).await;
         let two = add_generator(&service, kind, &new.uri(), None).await;
@@ -580,13 +592,15 @@ mod tests {
             .await
             .unwrap();
         let start = service.dictation_destination().await;
+        drop(service);
+        let service = TextGenerationService::open_in(dir.path(), false).unwrap();
+        assert_eq!(service.dictation_destination().await, start);
         service
             .set_dictation_settings(settings(&two, "first"))
             .await
             .unwrap();
         let audio = webm_bytes();
-        let retry =
-            || service.transcribe_hinted(&audio, "video/webm", None, start.clone(), || true);
+        let retry = || service.transcribe_hinted(&audio, "video/webm", None, Some(&start), || true);
         assert!(matches!(
             retry().await,
             Err(DictationError::DestinationChanged)
@@ -636,7 +650,7 @@ mod tests {
                 &webm_bytes(),
                 "video/webm",
                 None,
-                service.dictation_destination().await,
+                Some(&service.dictation_destination().await),
                 move || {
                     if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
                         store.try_lock().unwrap().generators[0].base_url =
@@ -676,7 +690,7 @@ mod tests {
                 &webm_bytes(),
                 "video/webm",
                 None,
-                service.dictation_destination().await,
+                Some(&service.dictation_destination().await),
                 move || checks.fetch_add(1, Ordering::SeqCst) == 0,
             )
             .await;
@@ -944,7 +958,7 @@ mod tests {
                 "video/webm",
                 None,
                 Duration::from_millis(500),
-                service.dictation_destination().await,
+                Some(&service.dictation_destination().await),
                 || true,
             )
             .await;
