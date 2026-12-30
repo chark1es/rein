@@ -278,6 +278,9 @@ function ShellLayout() {
       preloadDialogs.newThread();
       preloadDialogs.addProject();
       preloadDialogs.phonePanel();
+      // The code font too: arriving on the first screen that shows a path, it
+      // would redraw words already being read at another width (ADR-299).
+      void document.fonts?.load('12px "Geist Mono Variable"').catch(() => undefined);
     };
     // Then the two panels one key away on the desktop: larger, so they wait for
     // a second quiet moment, and a phone or a data saver loads them on demand.
