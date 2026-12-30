@@ -84,6 +84,7 @@ import { meetThread, setKeptHosts } from "@/lib/keptHost";
 import { messageTooLong, tooLongError } from "@/lib/messageSize";
 import { trimMessage } from "@/lib/messageText";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
+import { typedCount } from "@/lib/personInput";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { localDaemonShell } from "@/lib/platform/localDaemonShell";
 import { hasLocalDaemon, isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
@@ -143,7 +144,7 @@ import {
   type UndoThreadState,
   undoLatestThreadAction,
 } from "@/lib/threadUndo";
-import { dismissToast, pushToast, type ToastId } from "@/lib/toast";
+import { dismissToast, pushToast, type ToastAction, type ToastId } from "@/lib/toast";
 import type { Pass } from "./cache/fence";
 import {
   accountMark,
@@ -6379,6 +6380,13 @@ export type ThreadActionKind =
  */
 type ActionReport = (message: string, unclear?: boolean) => void;
 
+/**
+ * Hears that a thread was refused, just before the notice that says so, and
+ * may give that notice something to press. A lost answer is not a refusal
+ * (ADR-210), and never comes here.
+ */
+export type OnRefused = (threadId: ThreadId) => ToastAction | undefined;
+
 /** The host a thread runs on, or the words for "the host" when it is gone. */
 function threadHost(threadId: ThreadId): string {
   return summaryOf(threadId)?.host ?? i18n.t("shell:threadActions.theHost");
@@ -6434,6 +6442,7 @@ type SendHow = {
    * collects every thread's reason and says them once.
    */
   report?: ActionReport;
+  onRefused?: OnRefused | undefined;
   /** Holds the request, though not its place in line, until this resolves. */
   gate?: Promise<void>;
   /** Other threads the same request changes: a drop's neighbours. */
@@ -6487,7 +6496,7 @@ function placeThread(
   const fixed = fixedThreadId(threadId);
   const pressedAt = how.step?.pressedAt ?? Date.now();
   const ask = async () => {
-    const answer = await askThread(fixed, label, body, how.report);
+    const answer = await askThread(fixed, label, body, how);
     if (answer === "accepted" && PLACES_PIN.has(label)) {
       setBounded(pinsPlaced, fixed, pressedAt, PINS_PLACED_MAX);
     }
@@ -6513,7 +6522,7 @@ async function askThread(
   threadId: ThreadId,
   label: ThreadActionKind,
   body: ThreadActionBody,
-  report?: ActionReport,
+  { report, onRefused }: Pick<SendHow, "report" | "onRefused"> = {},
 ): Promise<Answer> {
   const placement =
     (body.type === "set_thread_tab" && isPlacementMove(body.tab)) ||
@@ -6526,9 +6535,23 @@ async function askThread(
   // is in flight is marked on that computer too, under its own id, and
   // cleared there whichever computer is in front by then.
   const { key, threadId: own, client: app } = threadTarget(threadId);
-  if (!app) {
-    report?.(i18n.t("shell:bulk.notConnected"));
+  const refuse = (why: string): Answer => {
+    const action = onRefused?.(threadId);
+    if (report) report(why);
+    else {
+      pushToast({
+        variant: "error",
+        title: i18n.t(`shell:threadActions.${label}`, { host: threadHost(threadId) }),
+        description: why,
+        // Its own notice: the same words about another thread must not keep this button.
+        ...(action ? { action, id: `refused ${threadId}` } : {}),
+      });
+    }
     return "refused";
+  };
+  if (!app) {
+    // Said only where somebody waits for it: the list shows the rest.
+    return report || onRefused ? refuse(i18n.t("shell:bulk.notConnected")) : "refused";
   }
   const request = { ...body, thread_id: own };
   setPendingAction(key, own, label);
@@ -6564,16 +6587,7 @@ async function askThread(
       });
       return "unclear";
     }
-    if (report) {
-      report(proto.hint ?? proto.message);
-      return "refused";
-    }
-    pushToast({
-      variant: "error",
-      title: i18n.t(`shell:threadActions.${label}`, { host: threadHost(threadId) }),
-      description: proto.hint ?? proto.message,
-    });
-    return "refused";
+    return refuse(proto.hint ?? proto.message);
   } finally {
     setPendingAction(key, own, undefined, label);
   }
@@ -7412,8 +7426,8 @@ export function togglePin(threadId: ThreadId): void {
 }
 
 /** Settles a thread and offers Undo, which puts it back where it was. */
-export async function settleThread(threadId: ThreadId): Promise<boolean> {
-  return accepted(runUndoable(settlePlan(threadId), () => sendSettle(threadId)));
+export async function settleThread(threadId: ThreadId, onRefused?: OnRefused): Promise<boolean> {
+  return accepted(runUndoable(settlePlan(threadId), () => sendSettle(threadId, { onRefused })));
 }
 
 /**
@@ -7422,8 +7436,11 @@ export async function settleThread(threadId: ThreadId): Promise<boolean> {
  * notice that recounts with every row. Resolves to the threads the daemon
  * accepted the settle for; their projections arrive separately.
  */
-export async function settleThreads(threadIds: readonly ThreadId[]): Promise<Set<ThreadId>> {
-  return runBulkThreadAction("settle", threadIds);
+export async function settleThreads(
+  threadIds: readonly ThreadId[],
+  onRefused?: OnRefused,
+): Promise<Set<ThreadId>> {
+  return runBulkThreadAction("settle", threadIds, { onRefused });
 }
 
 /**
@@ -7440,7 +7457,7 @@ export async function settleThreads(threadIds: readonly ThreadId[]): Promise<Set
 export async function runBulkThreadAction(
   action: BulkThreadAction,
   threadIds: readonly ThreadId[],
-  options: { until?: string } = {},
+  options: { until?: string; onRefused?: OnRefused | undefined } = {},
 ): Promise<Set<ThreadId>> {
   const state = getState();
   // Every target fixed to its computer before anything is sent: a queued
@@ -7480,8 +7497,13 @@ export async function runBulkThreadAction(
     });
   }
   if (outcome.failed.length > 0) {
+    // By the ids as given, like the answer.
+    const offered = outcome.failed
+      .map(({ id }) => options.onRefused?.(asked.get(id) ?? id))
+      .find((offer) => offer !== undefined);
     pushToast({
       variant: "error",
+      ...(offered ? { action: offered, id: `refused ${targets.join(" ")}` } : {}),
       title: i18n.t(`shell:bulk.failed_${action}`, {
         count: targets.length,
         done: outcome.done.length,
@@ -7569,16 +7591,18 @@ export async function unsettleThread(threadId: ThreadId): Promise<boolean> {
 }
 
 /** Archives a thread and says where it went, with an Undo that restores it (ADR-274). */
-export async function archiveThread(threadId: ThreadId): Promise<boolean> {
+export async function archiveThread(threadId: ThreadId, onRefused?: OnRefused): Promise<boolean> {
   const fixed = fixedThreadId(threadId);
   return accepted(
     runUndoable(archivePlan(threadId), () => {
       dropOutdatedUndos(threadId, "archive");
       const claim = claimThreadUndo("archive", threadId);
-      const sent = placeThread(threadId, "archive", {
-        type: "archive_thread",
-        thread_id: threadId,
-      });
+      const sent = placeThread(
+        threadId,
+        "archive",
+        { type: "archive_thread", thread_id: threadId },
+        { onRefused },
+      );
       const undo = () =>
         accepted(
           showEarly(unarchivePlan(fixed), () =>
@@ -10519,20 +10543,22 @@ const forksInFlight = new Set<string>();
 
 /**
  * Where the person is: the computer in front, the route, and the new-thread
- * draft they have open over it (the start screen's own follows the route). A
- * result that arrives late compares it with the mark taken when the action
- * started.
+ * draft they have open over it (the start screen's own follows the route),
+ * and how much they have typed: a message box keeps the focus when the thread
+ * changes under it. A result that arrives late compares it with the mark taken
+ * when the action started.
  */
 export function screenMark(state: AppState = getState()): string {
   const { route, newThreadOpen, newThreadPreset } = state.ui;
   const draft = newThreadOpen && newThreadPreset?.auto !== true ? (newThreadPreset ?? true) : null;
-  return JSON.stringify([state.focus ?? null, route, draft]);
+  return JSON.stringify([state.focus ?? null, route, draft, typedCount()]);
 }
 
 /**
  * Opens what a slow action made, if the person is still where they started
- * it. Otherwise it waits in the list, and a toast offers to open it: a late
- * result never pulls the person out of what they opened meanwhile.
+ * it and wrote nothing since. Otherwise it waits in the list, and a toast
+ * offers to open it: a late result never pulls the person out of what they
+ * opened, or are writing, meanwhile.
  */
 export function openWhereStarted(
   mark: string,

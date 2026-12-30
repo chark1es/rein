@@ -22172,8 +22172,13 @@ early, through one overlay for the whole list.
 - **Nothing shows early where it could be a lie.** The computer must be online, and a settle, archive or
   snooze the daemon may refuse waits for the answer. A settle that shows early gives way if the agent
   starts to work, and anything that hides a thread gives way the moment the thread newly needs the person.
-- **"Settle and next" moves on at the press.** A refusal comes back to the thread, unless the person has
-  gone somewhere else, a new-thread draft included. A lost answer is not a refusal.
+- **"Settle and next" moves on at the press.** A refusal comes back to the thread only while the person has
+  done nothing since: no key, press or dictated word, and nothing else opened. The next thread's box has the
+  focus by then, so going back in the middle of a sentence would put the rest of it, and the Enter, in the
+  other thread. Otherwise they stay, and the notice of the refusal offers to open the thread. A lost answer
+  is not a refusal: what the request answered decides, never what the list shows by then. Whatever else moves
+  the person when an answer comes (send and next, a fork or a side chat that is ready) leaves them where they
+  are writing too.
 - **Undo comes with the action.** It shows the old place at once and sends its requests after the action's
   own answer. A patch over a field an earlier patch still holds is not judged until that one ends, so an
   Undo never reads as done before the action it undoes was seen.

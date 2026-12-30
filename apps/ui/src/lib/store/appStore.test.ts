@@ -713,6 +713,17 @@ describe("forkThread", () => {
     expect(getState().ui.route).toEqual({ kind: "thread", threadId: "thread_fork" });
   });
 
+  it("never opens the fork under words being written, and offers it", async () => {
+    navigate({ kind: "thread", threadId: "thread_source" });
+    const release = holdFork();
+    const forking = forkThread("thread_source", "turn_1");
+    window.dispatchEvent(new Event("input"));
+    release();
+    expect(await forking).toBe(true);
+    expect(getState().ui.route).toEqual({ kind: "thread", threadId: "thread_source" });
+    expect(lastToast()?.title).toBe("Fork ready");
+  });
+
   it("makes one fork for a double press", async () => {
     navigate({ kind: "thread", threadId: "thread_source" });
     const release = holdFork();

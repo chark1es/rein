@@ -393,11 +393,14 @@ terminal.
 - **Send and go to next.** In a thread with no turn running, `⌘↵` (`Ctrl+Enter`) sends and opens
   the next thread in the sidebar's order; after the last thread it opens a new draft in the same
   project (or a new chat after a chat). When the send key is already `⌘↵` (Settings → **Enter inserts a new line**), add `⇧`. While a turn runs, `⌘↵` keeps its meaning: the opposite of `↵`
-  (queue instead of steer, or steer instead of queue). On a phone the send stays on the thread.
+  (queue instead of steer, or steer instead of queue). On a phone the send stays on the thread, and
+  so does whoever writes on before the message has gone.
 - **Settle and go to next.** Settling the thread on screen, by the shortcut, the thread menu, the
   row's Settle action, a sweep or the palette, opens the next thread once the daemon has settled
   it. Next means the rows after it as the sidebar shows them, then the rows above it, skipping
-  settled and snoozed threads; with nothing left it opens a new draft. A failed settle stays put.
+  settled and snoozed threads; with nothing left it opens a new draft. If the computer refuses,
+  rein goes back to the thread, unless you pressed a key or anything else meanwhile: then you stay,
+  and the notice offers **Open thread**. A lost answer never takes you back.
   On a phone the settled thread stays on screen; it does not move on.
 - **Return to a thread.** `⌘⌥R` (`Ctrl+Alt+R` on Windows and Linux) switches to the last
   thread you visited across connected computers. Press it again to switch back. The command

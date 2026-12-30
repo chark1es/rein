@@ -244,6 +244,18 @@ describe("planForward", () => {
   });
 });
 
+describe("send and go to next", () => {
+  it("stays with whoever writes on while the send is on its way", () => {
+    seed([], "a1");
+    const go = planSendAndNext("a1");
+    document.body.dispatchEvent(new Event("input", { bubbles: true }));
+    go?.();
+    expect(routeId()).toBe("a1");
+    planSendAndNext("a1")?.();
+    expect(routeId()).toBe("a2");
+  });
+});
+
 describe("settle then next", () => {
   it("moves to the next thread once the settle lands (the Settle shortcut)", async () => {
     seed([], "a1");

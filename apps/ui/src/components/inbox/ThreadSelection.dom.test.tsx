@@ -236,7 +236,7 @@ describe("picking threads in the sidebar (ADR-146)", () => {
       fireEvent.click(screen.getByRole("menuitem", { name: "Settle" }));
     });
     // In the list's order, whatever order they were picked in.
-    expect(actions.settleThreads).toHaveBeenCalledWith(["p1", "a1", "a3"]);
+    expect(actions.settleThreads.mock.calls.map(([ids]) => ids)).toEqual([["p1", "a1", "a3"]]);
     expect(picked()).toEqual([]);
   });
 
@@ -320,7 +320,7 @@ describe("the phone's Select mode (ADR-146)", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Settle" }));
     });
-    expect(actions.settleThreads).toHaveBeenCalledWith(["p1", "a1"]);
+    expect(actions.settleThreads.mock.calls.map(([ids]) => ids)).toEqual([["p1", "a1"]]);
     expect(screen.queryByRole("toolbar")).toBeNull();
     expect(screen.getByRole("navigation")).toBeTruthy();
   });
