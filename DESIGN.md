@@ -287,7 +287,7 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
 
 - On the host map a line springs to its new shape when a computer connects, drops or is switched off, and a pulse runs along it only while something is being asked over it (ADR-232). Layout changes and reduced motion just place it.
 - One authored moment: **resolving an approval**. The card fades and drops 6 px over 180 ms, then collapses to a one-line receipt with Undo. Nothing else on the screen moves.
-- Live motion is limited to the orb (1.4 s orbit), the streaming caret (1 s blink), the skeleton pulse (1.6 s, opacity only), and a running tool call's word sweep (a 4.5 rem highlight crossing the label in 30 steps over 2.2 s). The orb means the agent; a tool call never uses it.
+- Live motion is limited to the orb (1.4 s orbit), the streaming caret (1 s blink), the skeleton pulse (1.6 s, opacity only), a running tool call's word sweep (a 4.5 rem highlight crossing the label in 30 steps over 2.2 s), and a title being written, which fades to half and back (1.1 s each way, opacity only). The orb means the agent; a tool call never uses it.
 - Skeletons appear only after 180 ms, so a fast load never flashes, and take the shape of the rows they stand in for. A loading region never shows a sentence such as "Loading…"; its name is a visually hidden label (ADR-072).
 - `prefers-reduced-motion: reduce` sets every duration to 1 ms and stops all animation. Orbs show a static frame with the particle at 50°, the caret stays solid, skeletons sit at 70% opacity, and a running tool call's words sit still while its meta says "running". Information never depends on motion.
 

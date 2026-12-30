@@ -10936,7 +10936,7 @@ expose this computer to the host).
 
 ## ADR-143: Suggested next prompt comes from the harness's own cached request
 
-**Status:** Accepted
+**Status:** Accepted. Amended by ADR-295 (one line of ghost text, and a pill that floats)
 
 T3 Code shows a predicted next message in the empty composer after a Claude or Codex turn, taken
 with Tab or Right Arrow and dismissed with Escape. People asked for the same in rein.
@@ -13679,6 +13679,7 @@ keep the desktop banner and loading toast.
 
 **Status:** Accepted (2026-12-16). Amends ADR-122 (the phone pass) for the thread composer.
 Amended by ADR-180 (Stop in Send's place on every screen; the header has no Stop).
+Amended by ADR-295 (an offered suggestion no longer expands the row).
 
 **Problem.** "Make the text bar (when texting in a thread) look and function similar to T3 Code."
 The phone's thread composer was a row of loose buttons (attach, microphone, enhance) beside a
@@ -22079,3 +22080,62 @@ That accident was also the only thing that kept the tab current.
   the next refresh, not at once.
 - The browser's own find does not see a diff that was never near the view.
 - Between a change and its refresh, a revert can be refused because the file moved. Nothing is lost.
+
+## ADR-295: Nothing in the thread moves by itself, and focus goes where a person is writing
+
+**Status:** accepted. Extends ADR-110, ADR-114, ADR-149, ADR-215 and ADR-258.
+
+### Context
+
+A review of T3 Code's interface work against rein found small movements nobody asked for. The last
+lines of a reply jumped when it ended, because the live line went and the actions and the receipt
+came. A sent message rose a few pixels when it was confirmed. Rows overlapped for a frame when one
+above them grew. A scrollbar drag was undone while a reply streamed, a tool call opened at the end
+left the pointer, and Find pulled the reader back on each flush. Each had its own cause, and each
+could come back with the next line of chrome under a reply.
+
+Typing also went nowhere after opening a thread. The UX guide said that focus moves to the thread's
+header, which the code never did.
+
+### Decision
+
+- **What comes later has its room from the start.** A reply has its foot from the first word, with
+  the live line in it. The receipt has a slot of one line whether or not it says anything. Heights
+  that belong to the same place in time are the same number in the stylesheet, and a Chromium test
+  compares positions.
+- **A suggested prompt takes no room.** It comes by itself a moment after a reply (ADR-143), and on a
+  phone it made the composer 72 px taller. It now stays on the box's one line, with an ellipsis, on a
+  phone and a desktop: this amends ADR-143 (two lines of ghost text, the pill on its own line) and
+  ADR-165 (a suggestion laid out as the words it would become). The phone's **Use suggestion** floats
+  over the last 36 px of the thread, which are empty at its end; under a card or beside a stashed
+  prompt, which has a row already, it stays in the dock. A long suggestion is read in full once it is
+  taken, which sends nothing, or in the box's title on a desktop.
+- **The virtualizer writes positions itself, as `top`.** `directDomUpdates` moves the rows below a
+  growing one in the resize observer's own frame. Its default is a 3D transform, which gives each row
+  a compositor layer and its text greyscale edges on Windows and Linux, so rein uses `position`.
+  Each row is an isolated stacking context, as the transform made it before.
+- **Following stops on evidence that the reader moved.** After each pin the stream notes where it
+  left the scroller. A place above that, while the end has not moved up, can only be the reader's,
+  so it no longer matters that a stream pins more often than a pin settles. A row the reader opens
+  is growth they asked for, and is not followed.
+- **Finished blocks are kept as `react-markdown`'s own elements,** not as HTML or a syntax tree. The
+  output is then the same by construction. Math blocks are left out: their formulas load separately.
+- **Focus follows a person's own action.** The composer takes it when a press or a key in the last
+  1.5 seconds opened the thread, or when a character is typed with focus nowhere, on devices whose
+  main pointer is fine. Everything that uses the keyboard keeps it. The approve and deny shortcuts
+  work from a composer nothing was written in, since the person may not have put focus there. Once it
+  has held words or a queued message they stop at the composer until another thread is opened, also
+  when it is empty again: approving a command by mistake costs more than a second key press.
+- **A terminal panel is mounted only for the thread it was opened on.** A hidden panel asks the
+  daemon for nothing, so it can never start a shell. Terminals already outlive their panel (ADR-258).
+
+### Consequences
+
+A little empty space shows under a reply while it streams, and under a thread that has nothing to say
+at its end. A turn that ends in a changes card, a notice or an error still grows, since that is new.
+
+Someone who opens a thread with `↵` from the list goes on in the composer. `⌘F6` leads back to the
+list.
+
+A turn is still one row, so a turn with hundreds of replies mounts all of them. Splitting it needs a
+profile first: saved places, Find, the timeline and the turn shortcuts all count rows as turns.

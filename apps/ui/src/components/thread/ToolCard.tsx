@@ -112,6 +112,22 @@ function elapsedOf(toolCall: ToolCall): number | null {
     : null;
 }
 
+/**
+ * The highlight that crosses a running row's words: a copy of them, drawn by
+ * the stylesheet from `data-text`, behind a window that moves (quiet.css).
+ */
+function Shine({ words }: { words: Array<{ className: string; text: string }> }) {
+  return (
+    <span className="q-tool-shine" aria-hidden>
+      <span className="q-tool-shine-words">
+        {words.map((word) => (
+          <span key={word.className} className={word.className} data-text={word.text} />
+        ))}
+      </span>
+    </span>
+  );
+}
+
 /** What the tool does, as a small line icon. It never moves. */
 function KindIcon({ name }: { name: string }) {
   const Icon = KIND_ICON[toolKind(name)];
@@ -326,6 +342,7 @@ export const ToolCard = memo(function ToolCard({
   const detailId = useId();
   const failed = isFailed(toolCall);
   const summary = toolSummary(toolCall);
+  const label = toolLabel(toolCall.name);
   // An agent's save to memory reads as what it did, with Undo (ADR-240).
   if (save) return <MemorySavedRow save={save} />;
   return (
@@ -344,8 +361,16 @@ export const ToolCard = memo(function ToolCard({
           <KindIcon name={toolCall.name} />
         </span>
         <span className="lbl">
-          <span className="verb">{toolLabel(toolCall.name)}</span>
+          <span className="verb">{label}</span>
           {summary ? <span className="tgt">{summary}</span> : null}
+          {toolCall.status === "running" ? (
+            <Shine
+              words={[
+                { className: "verb", text: label },
+                ...(summary ? [{ className: "tgt", text: summary }] : []),
+              ]}
+            />
+          ) : null}
         </span>
         <ToolMeta toolCall={toolCall} />
         <ChevronRightIcon className="q-icon s14 chev" strokeWidth={1.5} aria-hidden />
@@ -445,6 +470,8 @@ export const ToolGroup = memo(function ToolGroup({
     if (calls[index]?.status === "running") running = calls[index];
   }
   const failed = calls.filter(isFailed).length;
+  const count = t("tool.calls", { count: calls.length });
+  const kinds = breakdown(calls);
   return (
     <div className="q-tools">
       <button
@@ -459,8 +486,16 @@ export const ToolGroup = memo(function ToolGroup({
           <KindIcon name={running?.name ?? mostUsed(calls)} />
         </span>
         <span className="lbl">
-          <span className="cnt">{t("tool.calls", { count: calls.length })}</span>
-          <span className="tgt kinds">{breakdown(calls)}</span>
+          <span className="cnt">{count}</span>
+          <span className="tgt kinds">{kinds}</span>
+          {running ? (
+            <Shine
+              words={[
+                { className: "cnt", text: count },
+                { className: "tgt kinds", text: kinds },
+              ]}
+            />
+          ) : null}
         </span>
         <span className="m">
           {running
