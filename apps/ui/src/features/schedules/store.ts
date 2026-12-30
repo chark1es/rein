@@ -179,6 +179,7 @@ export function createSchedulesStore(clientOf: () => ReinClient) {
     draft: ScheduleDraft,
     expected?: string,
     client = clientOf(),
+    onConflict?: () => Promise<void>,
   ): Promise<ScheduleTask | null> {
     set({ saving: true, saveError: null });
     try {
@@ -196,6 +197,7 @@ export function createSchedulesStore(clientOf: () => ReinClient) {
       set({ saving: false });
       return response.task;
     } catch (error) {
+      if (toProtoError(error).code === "conflict") await onConflict?.();
       set({ saving: false, saveError: describe(error) });
       return null;
     }
@@ -206,6 +208,10 @@ export function createSchedulesStore(clientOf: () => ReinClient) {
    * when the editor opened: it is read once more first, since another device
    * may have paused it. `merge` says what to send for it, or null to send
    * nothing yet. A task that is gone is sent as it is, and the daemon says so.
+   *
+   * The save names the version it was merged with, so one that changed between
+   * the two is refused (ADR-313). It is read again then, and `merge` asked once
+   * more to say what is different. Nothing is sent until the person saves again.
    */
   async function saveSchedule(
     taskId: ScheduleTaskId,
@@ -229,7 +235,12 @@ export function createSchedulesStore(clientOf: () => ReinClient) {
       set({ saving: false });
       return null;
     }
-    return updateSchedule(taskId, draft, seen?.updated_at, client);
+    return updateSchedule(taskId, draft, seen?.updated_at, client, async () => {
+      const response = await sendTo(client, { type: "list_schedules" }).catch(() => null);
+      if (response?.type !== "schedules") return;
+      set({ tasks: response.tasks });
+      merge(response.tasks.find((task) => task.task_id === taskId) ?? null);
+    });
   }
 
   /** Deletes a task and its history. */

@@ -106,9 +106,21 @@ export class JiraApi extends IssueApi {
     return { issue: response.issue, readOnly: response.read_only };
   }
 
-  async create(projectId: string, issue: NewIssue, issueType: string | null): Promise<JiraIssue> {
+  /** `expected` is the project that was on screen; the daemon refuses another one (ADR-324). */
+  async create(
+    projectId: string,
+    issue: NewIssue,
+    issueType: string | null,
+    expected?: JiraProjectChoice,
+  ): Promise<JiraIssue> {
     const response = await this.call(
-      { type: "jira_create_issue", project_id: projectId, issue, issue_type: issueType },
+      {
+        type: "jira_create_issue",
+        project_id: projectId,
+        issue,
+        issue_type: issueType,
+        ...(expected ? { expected } : {}),
+      },
       "jira_issue",
     );
     return response.issue;

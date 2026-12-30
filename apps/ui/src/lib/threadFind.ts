@@ -16,6 +16,8 @@ import type { StreamTurn, TurnItem } from "@/lib/store/projection";
 export type FindMatch = {
   /** The stream row (turn index) to scroll to. */
   row: number;
+  /** The turn on that row: an agent may name its messages alike in every turn. */
+  turn: string;
   /** The `data-find-item` key of the element holding the match. */
   key: string;
   /** Which occurrence within that element (0-based). */
@@ -106,7 +108,8 @@ export function findMatches(
       const toolCallId = item.kind === "tool" ? item.toolCall.tool_call_id : null;
       const key = toolCallId === null ? item.itemId : toolFindKey(toolCallId);
       for (let occurrence = 0; occurrence < count; occurrence += 1) {
-        matches.push(toolCallId ? { row, key, occurrence, toolCallId } : { row, key, occurrence });
+        const match = { row, turn: turn.id, key, occurrence };
+        matches.push(toolCallId ? { ...match, toolCallId } : match);
       }
     }
   });
@@ -118,7 +121,74 @@ export function findMatches(
  * join above it.
  */
 export function matchId(match: FindMatch): string {
-  return `${match.key}\u0000${match.occurrence}`;
+  return `${match.turn}\u0000${match.key}\u0000${match.occurrence}`;
+}
+
+/** The message a search result quoted, which Find opens on (ADR-314). */
+export type FindTarget = {
+  turnId: string;
+  itemId: string;
+  /** The daemon's excerpt, which holds the occurrence the person chose. */
+  quote: string;
+  /** Folded texts to look for in that message, the best first. */
+  terms: readonly string[];
+};
+
+/**
+ * Where the quoted message is among `turns`, or null while it is not there.
+ * Never another message with the same words. A person's message has a row of
+ * its own that names its turn, except one queued behind another turn: only its
+ * item says which one it is.
+ */
+export function findTarget(
+  turns: readonly StreamTurn[],
+  target: FindTarget,
+): { row: number; text: string } | null {
+  for (let row = turns.length - 1; row >= 0; row -= 1) {
+    const turn = turns[row] as StreamTurn;
+    const cue = turn.id.startsWith("cue:");
+    const named = cue
+      ? turn.forkTurnId === undefined || turn.forkTurnId === target.turnId
+      : turn.id === target.turnId;
+    if (!named) continue;
+    const item = turn.items.find(
+      (candidate) => candidate.kind === "message" && candidate.itemId === target.itemId,
+    );
+    if (item?.kind === "message") return { row, text: item.text };
+  }
+  return null;
+}
+
+/**
+ * Which occurrence of `needle` (folded) in `text` the daemon's `quote` holds:
+ * the first at or after where the quote starts. The quote has its white space
+ * run together and an ellipsis where it was cut.
+ */
+export function quotedOccurrence(text: string, needle: string, quote: string): number {
+  if (!needle) return 0;
+  const folded = fold(text);
+  const quoted = fold(quote).replace(/^…|…$/g, "").replace(/\s+/g, " ").trim();
+  const from = folded.replace(/\s+/g, " ").trimStart().indexOf(quoted);
+  if (from <= 0) return 0;
+  // Back from the text with its white space run together to the text itself.
+  let start = folded.length - folded.trimStart().length;
+  for (let passed = 0; passed < from; passed += 1) {
+    start += Math.max(1, spaceAt(folded, start));
+  }
+  let occurrence = 0;
+  let at = folded.indexOf(needle);
+  while (at >= 0 && at < start) {
+    occurrence += 1;
+    at = folded.indexOf(needle, at + needle.length);
+  }
+  return at < 0 ? 0 : occurrence;
+}
+
+/** How many white space characters stand together at `at`. */
+function spaceAt(text: string, at: number): number {
+  let end = at;
+  while (end < text.length && /\s/.test(text[end] as string)) end += 1;
+  return end - at;
 }
 
 /** The match after (1) or before (-1) `index`, wrapping around. */

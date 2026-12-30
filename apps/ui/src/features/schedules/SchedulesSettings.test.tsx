@@ -744,6 +744,66 @@ describe("scheduled tasks settings", () => {
       expect(screen.queryByLabelText("Prompt")).toBeNull();
     });
 
+    /** The versions the saves named, from a daemon that compares them or does not. */
+    async function openAt(compares: boolean) {
+      vi.spyOn(getClient(), "scheduleRevision", "get").mockReturnValue(compares);
+      const v = (updated_at: string, patch: Partial<ScheduleTask> = {}) =>
+        task({ updated_at, ...patch });
+      const computer = {
+        tasks: [v("v1")],
+        named: [] as unknown[],
+        /** What another device does between the read and the save. */
+        between: null as (() => void) | null,
+      };
+      setSchedulesRequesterForTests(async (request) => {
+        if (request.type === "list_schedules") return { type: "schedules", tasks: computer.tasks };
+        if (request.type !== "update_schedule") return { type: "ack" };
+        computer.named.push(request.expected_updated_at);
+        computer.between?.();
+        computer.between = null;
+        const now = computer.tasks[0] as ScheduleTask;
+        const { expected_updated_at: expected } = request;
+        if (expected !== undefined && expected !== now.updated_at) {
+          throw new ReinRequestError(protoError("conflict", "This task changed."));
+        }
+        return { type: "schedule_task", task: { ...now, ...request.task } as ScheduleTask };
+      });
+      render(<SchedulesSettings />);
+      await screen.findByText("Nightly review");
+      await edit("Nightly review");
+      return { computer, v };
+    }
+
+    it("names the version it was merged with, to a daemon that compares it (ADR-313)", async () => {
+      const { computer, v } = await openAt(true);
+      type("Prompt", "Mine.");
+      computer.tasks = [v("v2", { enabled: false })];
+      await press("Save task");
+      expect(computer.named).toEqual(["v2"]);
+    });
+
+    it("names none to an older daemon", async () => {
+      const { computer } = await openAt(false);
+      type("Prompt", "Mine.");
+      await press("Save task");
+      expect(computer.named).toEqual([undefined]);
+    });
+
+    it("says what changed between the read and the save, and saves only on another press", async () => {
+      const { computer, v } = await openAt(true);
+      type("Prompt", "Mine.");
+      computer.between = () => {
+        computer.tasks = [v("v2", { prompt: "Theirs." })];
+      };
+      await press("Save task");
+      expect(computer.named).toEqual(["v1"]);
+      expect(screen.getByRole("alert").textContent).toContain("Prompt");
+      expect(field("Prompt").value).toBe("Mine.");
+      await press("Save task");
+      expect(computer.named).toEqual(["v1", "v2"]);
+      expect(screen.queryByLabelText("Prompt")).toBeNull();
+    });
+
     it("stays when the save of the one before it comes back", async () => {
       const computer = await open([task(), other]);
       let answer = () => {};

@@ -773,6 +773,75 @@ describe("each computer's folders (ADR-134)", () => {
     expect(result.current.listing).toBeNull();
   });
 
+  describe("a folder's name as it was typed", () => {
+    function later<T>() {
+      let resolve: (value: T) => void = () => undefined;
+      const promise = new Promise<T>((done) => {
+        resolve = done;
+      });
+      return { promise, resolve };
+    }
+    const field = () => screen.getByLabelText("Folder path") as HTMLInputElement;
+    const add = () => screen.getByRole("button", { name: /^Add/ }) as HTMLButtonElement;
+    const asked = () => projectsStore.browseDirectories.mock.calls.map(([path]) => path);
+    async function open() {
+      projectsStore.browseDirectories.mockImplementation(async (path) =>
+        listing(path === "~" || path === null ? "/home/me" : path),
+      );
+      render(<AddProjectDialog />);
+      await waitFor(() => expect(add().disabled).toBe(false));
+      projectsStore.browseDirectories.mockClear();
+    }
+    const type = (value: string) => fireEvent.change(field(), { target: { value } });
+
+    it("goes to the computer with its spaces, on Enter and on leaving the field", async () => {
+      await open();
+      type("/work/app ");
+      fireEvent.keyDown(field(), { key: "Enter" });
+      await waitFor(() => expect(asked()).toEqual(["/work/app "]));
+      await waitFor(() => expect(add().disabled).toBe(false));
+      // On screen already: leaving the field asks nothing more.
+      fireEvent.blur(field());
+      expect(asked()).toHaveLength(1);
+      type("/work/ app");
+      fireEvent.blur(field());
+      await waitFor(() => expect(asked()).toEqual(["/work/app ", "/work/ app"]));
+    });
+
+    it("opens the home folder for an empty field", async () => {
+      await open();
+      type("  ");
+      fireEvent.keyDown(field(), { key: "Enter" });
+      await waitFor(() => expect(asked()).toEqual(["~"]));
+    });
+
+    it("adds nothing while the folder is read, or when it could not be", async () => {
+      await open();
+      const answer = later<unknown>();
+      projectsStore.browseDirectories.mockReturnValueOnce(answer.promise);
+      type("/work/gone");
+      fireEvent.blur(field());
+      expect(add().disabled).toBe(true);
+      fireEvent.click(add());
+      await act(async () => answer.resolve({ error: "No such folder." }));
+      expect(screen.getByText("No such folder.")).toBeTruthy();
+      expect(field().value).toBe("/work/gone");
+      expect(add().disabled).toBe(true);
+      expect(projectsStore.addProject).not.toHaveBeenCalled();
+    });
+
+    it("keeps what is typed when an earlier folder's answer lands", async () => {
+      await open();
+      const answer = later<unknown>();
+      projectsStore.browseDirectories.mockReturnValueOnce(answer.promise);
+      type("/work/one");
+      fireEvent.keyDown(field(), { key: "Enter" });
+      type("/work/two");
+      await act(async () => answer.resolve(listing("/work/one")));
+      expect(field().value).toBe("/work/two");
+    });
+  });
+
   it("translates Windows paths before browsing a WSL host (ADR-179)", async () => {
     appState.hosts = { host_box: { name: "Ubuntu", platform: "wsl:Ubuntu" } };
     projectsStore.browseDirectories.mockImplementation(async (path) =>

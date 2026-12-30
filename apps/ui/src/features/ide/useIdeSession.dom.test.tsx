@@ -48,6 +48,8 @@ type Request = {
 
 const state = vi.hoisted(() => ({
   requests: [] as Request[],
+  /** The daemon lists branches in pages. */
+  pages: false,
   /** The next request of this type waits for `promise` before it answers. */
   holds: [] as Array<{ type: string; promise: Promise<void> }>,
   /** The next request of this type fails after being recorded. */
@@ -95,6 +97,9 @@ const state = vi.hoisted(() => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({
+    get searchDetails() {
+      return state.pages;
+    },
     onSessionEnd: (listener: () => void) => {
       state.ends.add(listener);
       return () => state.ends.delete(listener);
@@ -479,6 +484,22 @@ describe("the wider review lists stay current", () => {
 
     expect(state.requests.filter((request) => request.type === "fs_branches")).toHaveLength(2);
     expect(latest?.state.diffBranches?.branches).toContain("feature/just-fetched");
+  });
+
+  it("leaves the branches to the picker of a daemon that lists them in pages (ADR-314)", async () => {
+    state.pages = true;
+    try {
+      await mount();
+      await waitFor(() => latest?.active?.path === "a.ts");
+      await act(async () => {
+        await latest?.selectDiffSource("branch");
+      });
+      await waitFor(() => latest?.state.diff?.against?.kind === "base");
+      expect(state.requests.filter((request) => request.type === "fs_branches")).toEqual([]);
+      expect(latest?.state.branchesLoading).toBe(false);
+    } finally {
+      state.pages = false;
+    }
   });
 
   it("re-reads the commit list on entry and on an explicit refresh", async () => {

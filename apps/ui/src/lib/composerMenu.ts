@@ -499,6 +499,20 @@ export function rankFilePaths(
   return scored.slice(0, limit).map((entry) => entry.path);
 }
 
+/**
+ * The ranked files with the ones in `held` where they were, for a list that
+ * grows while the person is choosing in it (ADR-325): what is new comes after.
+ */
+export function keepPlaces(
+  held: readonly string[],
+  ranked: readonly string[],
+  limit: number,
+): string[] {
+  const kept = new Set(held);
+  const room = Math.max(limit, held.length);
+  return [...held, ...ranked.filter((path) => !kept.has(path))].slice(0, room);
+}
+
 /** The `@` reference for a path, quoting paths that contain spaces. */
 export function fileReference(path: string): string {
   return /\s/.test(path) ? `@"${path.replace(/"/g, '\\"')}"` : `@${path}`;
