@@ -22126,9 +22126,9 @@ header, which the code never did.
 - **Focus follows a person's own action.** The composer takes it when a press or a key in the last
   1.5 seconds opened the thread, or when a character is typed with focus nowhere, on devices whose
   main pointer is fine. Everything that uses the keyboard keeps it. The approve and deny shortcuts
-  work from a composer nothing was written in, since the person may not have put focus there. Once it
-  has held words or a queued message they stop at the composer until another thread is opened, also
-  when it is empty again: approving a command by mistake costs more than a second key press.
+  never act from the composer or any other text field: approving a command by mistake costs more than
+  a second key press. An approval that arrives takes back a focus only rein had set (ADR-310, which
+  replaced the first rule here: that an unused composer let them through).
 - **A terminal panel is mounted only for the thread it was opened on.** A hidden panel asks the
   daemon for nothing, so it can never start a shell. Terminals already outlive their panel (ADR-258).
 
@@ -22264,6 +22264,89 @@ order until all have caught up was left out: rows are named relative to the comp
 can name the wrong thread after a switch, and letting go of it on a touch moves the rows under the finger.
 Settling and snoozing while a computer is offline still fail; queueing them would be a new promise.
 
+## ADR-298: Pull requests and Issues show what they last read, and act only on what they read now
+
+**Status:** Accepted (2026-12-29). Extends ADR-266 (nothing is done to a state nobody confirmed) and ADR-260
+(what Back closes).
+
+**Problem.** Both pages kept everything in component state. Each visit began with placeholders, then read the
+accounts, then every workspace's remotes one after another, and only then the list. Opening a row replaced a title
+that was already on screen with bars. A refresh or a reconnect emptied loaded tabs, and closing a pull request lost
+the loaded pages and the scroll position. Turning a phone started the page again.
+
+### Decision
+
+- **One bounded memory per client** (`features/forge/pageMemory.ts`, `features/issues/pageMemory.ts`). It is a
+  `WeakMap` by client, so a sign-in, a pairing or another computer starts empty and the old copy goes with its
+  client. The computer's key and its daemon's host id are compared as well. Rows and details are keyed by account.
+  For pull requests it holds 12 lists of up to 500 rows, 20 pull requests and 3 million characters of patches. For
+  issues it holds the last listing, up to 300 rows per tracker, and 20 issues.
+- **It is cleared when access may have changed:** the account list or a capability differs, the person picks another
+  account, or the list or a pull request is answered with `unauthorized`, `forbidden` or `not_found`. A refusal
+  clears everything of that repository and account, whichever of the two reads it was, and what was asked for before
+  it lands nowhere. A refused comment, check, commit or diff read clears that part only: a token can lack the scope
+  for one of them.
+- **Every part has a stamp, and one function decides** (`features/forge/reads.ts`). The header, the account's actions,
+  the diff, checks, comments, discussion tools and the thread or folder a hand-over goes to each carry the client,
+  account, pull request, refusal count, round, head and base they were read with. What is remembered, or comes from a
+  row, has no stamp. `mayAct` has a rule per action that names the parts it needs, and compares their stamps with the
+  page's and with the header's. An action that decides over a commit also needs its parts to be from the same round, and
+  no part, and nothing the forge's list or an event has said since, to name another head.
+- **What was captured at the press is what is sent.** A button asks the rule when it is drawn, and `press` asks it again
+  when it is sent. `press` is the only way to a write: it hands out an API that holds on to one client, with the stamp of
+  that moment, and the answer counts only where that stamp still does. The Issues page has the same
+  (`features/issues/press.ts`), and so have the rows of the list, which ask again once they know the full commit. An open
+  question is taken back when its action is held. `everyAction.test.ts` lists every request that changes something and
+  fails for one that is not on the list, or goes round the press. Viewed marks and drafted line comments change only this
+  device, so they are asked about when they are drawn and not again.
+- **A diff counts only for a commit that was known when it was asked for.** The answer does not name one. The page asks
+  with the row's commit and base at once, and again if the pull request then names another commit or base. Files of
+  another commit or base stay on screen meanwhile, so the page does not jump, but nothing is decided over them. If
+  their replacement cannot be read, they go.
+- **Only a press reads ahead.** `ForgeGetPr` puts the pull request on the daemon's checks poll for 30 minutes, and no
+  request a client can send reads one without that. A press starts the read, one at a time, and the page takes it over
+  if it began less than 10 seconds before. A write to that pull request discards it.
+- **A new issue goes where the person saw it go.** Linear and Jira are asked for a project, and the daemon picks the
+  team or project mapped by then. The dialog accepts only a mapping read on this visit, reads it once more when it
+  sends, and asks when it is another one. It never changes the target by itself.
+- **Typed words belong to their exact place, or to a list** (`features/forge/discussion/keptText.ts`). An unfinished line
+  comment, a change to a drafted one, and an edit of the title, description or a comment are form drafts (ADR-260), keyed
+  by account, repository, pull request, commit, path, side and line, or by what is edited. A checksum of the line is kept
+  with it, never the code. It is shown on its line only where commit, numbers and checksum all match, and otherwise in
+  **Text you have not sent**. A refusal shows that list without paths. An entry goes when its text entered the review,
+  when the forge confirmed it or already has it, when the person discards it, or with the account. A submitted review
+  clears the comments and the summary it sent, and leaves what was written since. Replies stay in the comment store of
+  ADR-260, which has the same rules and also follows words on their way. Only newer words of the person replace older
+  ones: a late refusal or a late lookup does not, and it does not bring back what went with an account.
+- **A drafted review belongs to the account that wrote it.** Reviews started before this change do not say whose they
+  are. They are kept, and the page asks before it shows one: the person says that it is from this account, or leaves it.
+- **The list stays mounted under the pull request.** It is not read while hidden. When the pull request closes, it reads
+  as many pages as it had and replaces them at once.
+- **The open pull request or issue is kept for a change of layout only.** The page remembers it while the route is still
+  its own. A visit from elsewhere starts at the list.
+
+### Consequences
+
+- A remembered row can be out of date for as long as the read takes. The page says **Refreshing…** when that takes
+  more than a moment.
+- Closing a pull request after several **Load more** presses costs one request per loaded page.
+- A mapping that changes between that last read and the daemon's write still wins. Closing that gap needs the expected
+  team in the request.
+- Unfinished text follows the side drafts' limits (ADR-260): 30 days, and the newest 100 form drafts. Someone who leaves
+  more than 100 forms unfinished loses the oldest.
+- Removing an account also removes the older reviews at its forge when they can only be its own: no other account at
+  that address, and no second computer known on this device. Otherwise they stay until somebody says whose they are.
+- A push that an event or the list reports holds Merge, reviews and re-runs until the page has read the new commit.
+- A refresh to newer commits holds Merge and Approve until the diff has arrived, where before they were offered as soon
+  as the pull request had been read.
+- Issues are not read ahead: the row fills the pane's header, and the read starts with the press.
+
+**Rejected.** Saving the copy on the device (private code would outlive the session, and rows would be older); showing
+actions on remembered rows and relying on the daemon's head check (it protects a merge, not a close or a comment
+made on a state that has changed); a flag per case (a review found six holes, one for each way the flags could disagree); moving an unfinished comment
+to the line that looks the same after a push (it would be about code its author never saw); reading a
+pull request when the pointer rests on its row (each glance at a list would add polls); blanking the files on every refresh (it loses the reader's place).
+
 ## ADR-299: Nothing on screen moves by itself
 
 **Status:** accepted. Extends ADR-072, ADR-102, ADR-114 and ADR-131, and replaces where ADR-092's desktop
@@ -22332,6 +22415,80 @@ Buttons and the header's state are a little wider at rest than the words they sh
 translation is long. A floating card covers part of the page until it is answered or dismissed. On a
 system with classic scrollbars, centred pages lose a bar's width on both sides. WebKit reports no layout
 shifts, so macOS and iOS are covered only by what they share with Chromium.
+
+## ADR-300: A send writes only its own provider boundary
+
+**Status:** accepted. Extends ADR-124.
+
+### Context
+
+A provider can name the exact message or turn where a conversation should resume after an edit.
+The journal stored each boundary separately, but loaded every one at startup and encoded them
+all again when appending even a single piece of streamed text. A cold row cache also caused a
+complete rewrite.
+
+### Decision
+
+Keep the boundaries in SQLite. An accepted prompt upserts one, a rewind or context handoff
+removes the discarded turns, and only an explicit replacement can clear the set. Stage each
+change on a copy for one transaction with its thread row and any events, marks and receipt.
+Read the requested turn by key and check its session before offering a native rewind. On the
+first write to an older row, move its inline map in the same transaction. Existing keyed rows win.
+
+A provider can still hold turns an edit removed from the journal. Check for a pending rewind
+both when creating a fork and at its first start. If one is pending, give the fork the visible
+history as a handoff. A delivery clears only the edit it carried, before releasing its completion.
+Record the provider's acceptance before saving its rewind boundary. If the boundary write
+fails, retry that write while the attempt owns the turn. Continue can then tell that the
+provider already has the prompt. Stop can finish from a completion waiting on this write,
+even if the provider has retired the turn and will never send another completion.
+
+Compare summary inputs, including time-dependent fields, against the last published summary
+before copying the model catalogue and other large fields. Update that snapshot only after
+the write and the publication it authorises succeed.
+
+Store the event kind, turn, prompt and rewind keys with the wire sequence in a separate table.
+Insert, update and delete triggers keep it in step with all writers, including earlier daemons. The
+existing thread and sequence index gives the order. Older events are projected on demand
+until background upkeep catches up. This lets a tail read, a fork or a reconnect decide which
+events to load without parsing discarded tool output.
+
+### Consequences
+
+Each wire event costs one small additional row. The manager keeps one summary per published
+thread. A native rewind and a provider-specific prompt suggestion each need a keyed read.
+A missing boundary still means a handoff. An interrupted write can invalidate the thread
+row cache without ever reconstructing or replacing provider history from memory.
+
+## ADR-304: The shells bound the wait for a usable first screen
+
+**Status** Accepted. Extends ADR-120, ADR-221 and ADR-261.
+
+### Context
+
+A Linux link helper can wait forever. A login shell can take seconds to repeat the answer
+the desktop already has. On a phone, the native window can appear before the page has any
+content, and a broken interface update may never draw at all.
+
+### Decision
+
+- Linux registers link schemes on its own thread after scheduling bootstrap. The listener for
+  incoming links stays in setup. A link opened very early may still reach a previous handler.
+- On desktop a saved environment for the same shell is usable immediately unless shell capture
+  was disabled. Drop temporary AppImage paths before saving and when reading earlier files.
+  Refresh once with the longer deadline. A change to any effective override may restart a ready,
+  idle sidecar. A busy daemon keeps its environment until the next start.
+- One wall-clock watcher serves every desktop window running rein and all SSH forwards. A clock
+  adjustment can cause an extra connection check. Embedded browser pages receive no wake event.
+- The phone starts in the system appearance. A page that has painted its first screen can release
+  the native cover early with `ui_drawn`. Each shell independently limits the wait to 1.5 seconds.
+  A slow page may still show loading placeholders. OTA probation still requires the thread code
+  and the full quiet period before `ota_mark_healthy`.
+- Touch feedback uses the system controls. Both new commands are optional for older interfaces
+  and shells. The native changes require a new store build and OTA fingerprint.
+- iOS keyboard motion stays in debug builds until the device checks in [mobile.md](mobile.md) cover
+  interactive dismissal and floating keyboards. The existing inset and viewport rules remain
+  the fallback and own the settled layout.
 
 ## ADR-306: Rewritten files keep the lines that survived
 
@@ -22418,3 +22575,67 @@ covered only a browser tab, and not a process that is killed.
   memory. The computers' generations are there for them to use.
 - Undo history does not survive a reload; a phone still does not apply an update over an unsaved edit.
 - An older daemon that names no journal and is signed out keeps no work here, and the tab asks.
+
+## ADR-310: Writing a message never loses, changes or sends something by accident
+
+**Status:** accepted. Extends ADR-119, ADR-180, ADR-260 and ADR-282.
+
+### Context
+
+A review of T3 Code's fixes against rein found small ways to lose words, or to send them early. Most
+had one cause: something that ended later acted on what the box held by then, not on what it was
+started for. A chip added for the second question left with the first. Words dictated for a new prompt
+landed in a queued message opened meanwhile. A guest's next message went with the answer to the last.
+Others came from keys read too loosely: any Enter with Alt, any arrow while a menu was open.
+
+### Decision
+
+- **The approve and deny shortcuts never act while the focus is in a text field, empty or not.** They
+  act only on the approval whose card is on screen and takes an answer now, and never with a draft, a
+  dialog, a sheet, a menu or the find bar over the thread. `hooks/approvalShortcut.ts` decides that
+  for the whole app, so no field guards itself, and the card itself says how it is answered. What
+  that takes loads with the card: without one there is nothing to press for. ADR-295 let an unused
+  message box pass them on, which needed a perfect account of everything the box had ever held,
+  across remounts, drafts and find bars. Two reviews each found new ways past it.
+- **An approval gets rein's own focus back.** If it arrives while the caret is in the message box only
+  because rein put it there, and nothing was pressed or written since, the box lets go. `Esc` does the
+  same for somebody who was writing.
+- **What a press starts belongs to the text it was pressed on,** and to its computer, which is named
+  before anything waits. A send carries the chips there when its file check ends, as before, until
+  the draft is written again, even with the same words, or with some that are erased again. From then a chip added belongs to the next
+  message. A `/goal` that has to go as a message goes with nothing beside it. A recording is for the draft or the queued message that had the box. If another text
+  has it when the words arrive, they join the thread's draft. Dropping them loses speech, and T3
+  Code's owner per target needs a place to show words for a text that is closed.
+- **One save of a queued message at a time, per thread.** The claim lives outside the composer, so
+  leaving and coming back cannot save twice. Newer words stay in the box.
+- **Typed words that an answer leaves out go to the message box.** Every way to answer goes through
+  `answerApproval`, which notes the words the answer carried. Once the approval is resolved the
+  others are handed back. A lost reply decides nothing, so until then they stay on the card. A plan's
+  feedback is not handed back after **Approve plan**: it was about a plan that is settled. Denied
+  from the keyboard, a plan takes its feedback along as **Keep planning** does.
+- **A menu owns plain keys only.** With a modifier, arrows select text, Tab moves on and Enter is a
+  send chord. `Alt+Enter` sends nothing anywhere.
+- **Text that only looks like a trigger opens nothing:** Markdown code, a finished `file:line`, a
+  first word with a second slash. A stray backtick does not count as code. An open mention goes on
+  past a space only while a known name has those words, so prose closes it.
+- **Undo is the browser's first.** rein remembers each draft's edits in memory and steps in only when
+  the key changed nothing. Replacing the native undo would have meant owning every platform's
+  grouping, menus and input methods. A history whose last text is not the box's is not used, which is
+  also what keeps a sent message from coming back. It holds words that were deleted, so leaving the
+  account forgets it, and removing a computer forgets the edits of that computer's drafts. While a
+  computer refuses this device they are kept and out of reach (ADR-297). Drafts themselves stay, as
+  before.
+- **AltGr is never part of a shortcut.** Windows reports it as Ctrl+Alt, so AltGr+Enter was Start in
+  background. Firefox there says AltGr for the two keys themselves as well, so an Alt key seen going
+  down decides. A Mac is left out, because Firefox answers the same question for its Option key.
+- **A copy that failed says so.** Without the clipboard API, or refused by it, the browser's copy
+  command is tried first.
+
+### Consequences
+
+`Ctrl+Enter` with a mention menu open now sends the half-typed mention as text. Curly and straight
+apostrophes are one character wherever rein searches, since they share one folding.
+
+A message, a new thread, recall and a review's summary go through `trimMessage`
+(`lib/messageText.ts`), which keeps the first line's indentation. A guest's message and the forges'
+own trimming of a review are the daemon's, and still trim whole.

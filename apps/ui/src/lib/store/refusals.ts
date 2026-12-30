@@ -55,6 +55,11 @@ export function setKeptDataTarget(resolve: (computer: MachineKey) => string): vo
   targetOf = resolve;
 }
 
+/** The target `computer`'s data is kept under, as the ways to forget it name it. */
+export function keptDataTarget(computer: MachineKey): string {
+  return targetOf(computer);
+}
+
 function parse(raw: string): Refusals {
   try {
     const parsed = JSON.parse(raw) as Record<string, Partial<Refusal> | null> | null;

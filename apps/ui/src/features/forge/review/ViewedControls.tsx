@@ -4,14 +4,27 @@ import { useTranslation } from "react-i18next";
 import { Checkbox } from "@/components/ui/checkbox";
 import type { ForgeFileDiff } from "@/gen";
 import { formatNumber } from "@/lib/i18n";
-import type { ViewedFiles } from "./viewedFiles";
+import type { ViewedFiles, ViewedState } from "./viewedFiles";
 import "./review.css";
 
 /** The end of a file's header: whether it was viewed, and folding it. */
-export function FileViewed({ file, viewed }: { file: ForgeFileDiff; viewed: ViewedFiles }) {
+export function FileViewed({
+  file,
+  state,
+  folded,
+  disabled = false,
+  onSet,
+  onOpen,
+}: {
+  file: ForgeFileDiff;
+  state: ViewedState;
+  folded: boolean;
+  /** These lines are being replaced by a newer commit's. */
+  disabled?: boolean;
+  onSet: ViewedFiles["set"];
+  onOpen: ViewedFiles["setOpen"];
+}) {
   const { t } = useTranslation("pullRequests");
-  const state = viewed.state(file);
-  const folded = viewed.folded(file);
   const Fold = folded ? ChevronRightIcon : ChevronDownIcon;
   return (
     <span className="q-pr-viewed">
@@ -22,15 +35,16 @@ export function FileViewed({ file, viewed }: { file: ForgeFileDiff; viewed: View
           className="q-ibtn"
           aria-expanded={!folded}
           aria-label={t(folded ? "viewed.show" : "viewed.hide", { path: file.path })}
-          onClick={() => viewed.setOpen(file.path, folded)}
+          onClick={() => onOpen(file.path, folded)}
         >
           <Fold className="q-icon s14" strokeWidth={1.5} aria-hidden />
         </button>
       ) : null}
       <Checkbox
         checked={state === "viewed"}
+        disabled={disabled}
         aria-label={t("viewed.mark", { path: file.path })}
-        onCheckedChange={(checked) => viewed.set(file, checked === true)}
+        onCheckedChange={(checked) => onSet(file, checked === true)}
       />
       <span aria-hidden>{t("viewed.label")}</span>
     </span>

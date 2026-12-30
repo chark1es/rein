@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { recordEdit, stepEdit } from "@/features/composer/draftUndo";
+
 import { endRefusals, keptDataAccess, noteRefusal, REFUSED_KEEP_MS } from "../refusals";
 import { memoryBackend } from "./backend";
 import {
@@ -160,5 +162,47 @@ describe("forgetRemovedMachines", () => {
     forgetRemovedMachines(["m_1"]);
     expect(savedThreadsEpoch(scope)).toBe(epoch);
     expect(await cache.loadHost("journal:jrn_a")).not.toBeNull();
+  });
+});
+
+describe("a draft's edits, which hold words that were deleted", () => {
+  /** Edits a draft of `computer`; answers whether they can still be undone. */
+  const edited = (computer: string) => {
+    const draft = { key: computer, host: `host of ${computer}`, computer };
+    recordEdit(draft, { text: "a secret", caret: 0 }, { text: "", caret: 0 });
+    return () => {
+      const step = stepEdit(draft, "", "undo");
+      if (step) stepEdit(draft, step.text, "redo");
+      return step !== null;
+    };
+  };
+
+  it("go with the account, also where this browser saves no threads", async () => {
+    let there = edited("machine:m_1");
+    await forgetSavedThreads();
+    expect(there()).toBe(false);
+    replaceSavedThreads(null);
+    there = edited("machine:m_1");
+    await forgetSavedThreads();
+    expect(there()).toBe(false);
+  });
+
+  it("go with their computer, removed here or elsewhere, and with no other", async () => {
+    const [first, second, third] = [edited("machine:m_1"), edited("machine:m_2"), edited("local")];
+    await forgetSavedTarget("machine:m_1");
+    expect([first(), second(), third()]).toEqual([false, true, true]);
+    forgetRemovedMachines(["m_2", "m_3"]);
+    expect([second(), third()]).toEqual([true, true]);
+    forgetRemovedMachines(["m_3"]);
+    expect([second(), third()]).toEqual([false, true]);
+  });
+
+  it("stay when it only refuses this device", async () => {
+    const there = edited("machine:m_1");
+    noteRefusal("machine:m_1", { name: "atlas", host: "host of machine:m_1" });
+    await forgetLongRefused();
+    expect(there()).toBe(false);
+    endRefusals(() => true);
+    expect(there()).toBe(true);
   });
 });

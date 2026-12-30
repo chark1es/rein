@@ -24,6 +24,7 @@ import {
   SETTLED_TAIL_PAGE,
   sortInboxByReturn,
 } from "@/lib/inbox";
+import { haptic } from "@/lib/platform/haptic";
 import { dropInFlight, dropThread, threadArrangeSupported, useApp } from "@/lib/store/appStore";
 import { shownThreads } from "@/lib/store/pendingPatches";
 import {
@@ -319,6 +320,7 @@ function ArrangementSheet() {
       if (!current.started) {
         if (Math.abs(moved.clientY - current.startY) < DRAG_DISTANCE) return;
         current.started = true;
+        if (moved.pointerType === "touch") haptic("impact");
         current.exit?.capture();
         current.rows = measure(scroller);
         current.sourceRow =

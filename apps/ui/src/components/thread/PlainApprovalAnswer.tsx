@@ -7,7 +7,7 @@ import {
   useApprovalUnreachable,
 } from "@/features/subagents/subagentStore";
 import type { ThreadSummary } from "@/gen";
-import { respondApproval } from "@/lib/store/appStore";
+import { answerApproval } from "@/lib/answerApproval";
 import type { ApprovalItem } from "@/lib/store/projection";
 
 import { PlainQuestionFields, RetryRow } from "./lazyAnswers";
@@ -36,8 +36,7 @@ export function PlainApprovalAnswer({
   const unreachable = useApprovalUnreachable(thread.thread_id, approval);
   const draft = useQuestionDraft(approval, thread.thread_id);
   const answer = (decision: "approve" | "deny", optionId?: string) => {
-    const sent = respondApproval(thread.thread_id, approval.approvalId, decision, optionId);
-    if (optionId === undefined) draft.leave(sent);
+    void answerApproval(thread.thread_id, approval.approvalId, decision, optionId);
     onDone();
   };
   const isQuestion = approval.approvalKind === "question";

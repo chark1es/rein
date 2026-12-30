@@ -44,6 +44,56 @@ describe("MessageCopyButton", () => {
     fireEvent.click(screen.getByRole("button", { name: "Copy message" }));
     await act(async () => undefined);
     expect(screen.getByRole("button", { name: "Copy message" })).toBeTruthy();
+    expect(pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ variant: "error", title: "Couldn’t copy" }),
+    );
+  });
+
+  describe("on a page without the clipboard API", () => {
+    beforeEach(() => vi.mocked(pushToast).mockClear());
+    afterEach(() => {
+      delete (document as { execCommand?: unknown }).execCommand;
+    });
+
+    /** `execCommand`, which copies only with a field selected, as Safari's does. */
+    function browserCommand(answer: boolean) {
+      const copied = vi.fn();
+      Object.defineProperty(document, "execCommand", {
+        configurable: true,
+        value: () => {
+          if (document.activeElement?.tagName !== "TEXTAREA") return false;
+          const event = new Event("copy", { bubbles: true, cancelable: true });
+          Object.defineProperty(event, "clipboardData", { value: { setData: copied } });
+          if (answer) document.dispatchEvent(event);
+          return answer;
+        },
+      });
+      return copied;
+    }
+
+    it("copies with the browser's own command, and gives the focus back", async () => {
+      vi.stubGlobal("navigator", { userAgent: "test", clipboard: undefined });
+      const copied = browserCommand(true);
+      render(<MessageCopyButton text={"exact\n  text"} />);
+      const button = screen.getByRole("button", { name: "Copy message" });
+      button.focus();
+      fireEvent.click(button);
+      expect(copied).toHaveBeenCalledWith("text/plain", "exact\n  text");
+      expect(document.activeElement).toBe(button);
+      expect(document.querySelector("textarea")).toBeNull();
+      await waitFor(() => expect(screen.getByRole("button", { name: "Copied" })).toBeTruthy());
+      expect(pushToast).not.toHaveBeenCalled();
+    });
+
+    it("says so when that fails too", async () => {
+      vi.stubGlobal("navigator", { userAgent: "test", clipboard: undefined });
+      browserCommand(false);
+      render(<MessageCopyButton text="x" />);
+      fireEvent.click(screen.getByRole("button", { name: "Copy message" }));
+      await waitFor(() => expect(pushToast).toHaveBeenCalledTimes(1));
+      expect(screen.queryByRole("button", { name: "Copied" })).toBeNull();
+      expect(document.querySelector("textarea")).toBeNull();
+    });
   });
 });
 

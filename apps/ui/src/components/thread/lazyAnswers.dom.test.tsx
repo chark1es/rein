@@ -35,7 +35,6 @@ function draft(): QuestionDraft & { written: string[] } {
     written,
     feedback: "",
     setFeedback: () => {},
-    leave: () => {},
     questions: [
       {
         id: "q1",
@@ -80,7 +79,6 @@ describe("approval answers without their chunk", () => {
     const oneTap: QuestionDraft = {
       feedback: "",
       setFeedback: () => {},
-      leave: () => {},
       questions: [
         {
           id: "q1",

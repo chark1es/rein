@@ -67,3 +67,44 @@
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+/* Over the page's end, so what is read again, or could not be, moves nothing. */
+.q-pr-float {
+  position: absolute;
+  z-index: 2;
+  bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+  left: 50%;
+  translate: -50% 0;
+  max-width: min(560px, calc(100% - 32px));
+  margin: 0;
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg-raised);
+  color: var(--fg-2);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+/* Only once it takes a moment: most reads end before anyone looks. */
+.q-pr-refreshing {
+  opacity: 0;
+  pointer-events: none;
+  animation: q-pr-appear 120ms var(--ease-enter) 700ms forwards;
+}
+@keyframes q-pr-appear {
+  to {
+    opacity: 1;
+  }
+}
+/* A count's room is there before the count is. */
+.q-pr-count {
+  min-width: 2ch;
+  text-align: start;
+}
+/* A bar in a line of text, for a word that is not known yet. */
+.q-pr-blank {
+  display: inline-block;
+  vertical-align: middle;
+}
+.q-pr-page:focus {
+  outline: none;
+}

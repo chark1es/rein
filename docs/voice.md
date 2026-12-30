@@ -18,6 +18,13 @@ text model, that provider receives the transcript.
   switching its host or folder) or closing the draft. The microphone is
   released at once, and a recording already uploaded is deleted from the host. A transcript never
   lands in a draft you are not looking at.
+- Opening or closing a queued message for editing does not stop a recording. The words were for the
+  text that had the box then, so they join the thread's draft, never the message in the box now.
+  A recording sent again with **Try again** or the microphone still belongs to that text.
+- `Esc` in a dialog over the composer closes that dialog, and the recording goes on. The words take
+  the caret to the box only if you are not using another field by then.
+- Words get a space on either side where they would run together, but not in Japanese, Chinese or
+  Thai text, nor before a comma that is already there.
 - The host going offline does not stop a recording: it is made on this device, and the host is
   needed only once you stop. If it is still away then, the recording is kept, as below.
 - The screen stays on while the microphone listens, so a phone's auto-lock does not cut you off

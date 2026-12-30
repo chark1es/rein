@@ -11,12 +11,15 @@ import {
 } from "@/features/localSpeech/store";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { titleWithShortcut } from "@/lib/keybindings";
+import { OPEN_LAYER } from "@/lib/openLayer";
+import { isImeKey } from "@/lib/softwareKeyboard";
 import { navigate, pushToast } from "@/lib/store/appStore";
 import type { ToastId } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
 import {
   dropFailedRecording,
+  failedRecordingDraft,
   failedRecordingScope,
   getHostDictationState,
   hostDictationReady,
@@ -162,9 +165,15 @@ function elapsedLabel(ms: number): string {
  * retried after the toast has gone. Moving to another draft, closing the
  * composer or leaving the account drops it; a settings or key problem
  * keeps nothing and points at Voice settings.
+ *
+ * Opening or closing a queued message (`draft`) puts another text in the same
+ * box: a recording goes on, and its words go to `onElsewhere` rather than into
+ * a message they were not spoken for (ADR-310).
  */
 export function DictationButton({
   scope,
+  draft = null,
+  onElsewhere,
   project = null,
   target,
   onChange,
@@ -179,6 +188,10 @@ export function DictationButton({
    * recording started for the old one.
    */
   scope: string;
+  /** Which text of that scope has the box: a queued message's id, or null for its draft. */
+  draft?: string | null;
+  /** Takes words spoken for a `draft` that no longer has the box. */
+  onElsewhere?: (words: string) => void;
   /** Where the words are for: its host's and project's spellings apply (ADR-282). */
   project?: DictationProject | null;
   /** The text box the transcript goes into. */
@@ -201,12 +214,19 @@ export function DictationButton({
   const session = useRef<DictationSession | null>(null);
   /** The scope the running session was started for. */
   const sessionScope = useRef<string | null>(null);
+  /** The `draft` it was started for. */
+  const sessionDraft = useRef<string | null>(null);
+  const button = useRef<HTMLButtonElement | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   // Read during render: a callback arriving between a scope change and the
   // effect that discards it still sees the new scope and drops its text.
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const onElsewhereRef = useRef(onElsewhere);
+  onElsewhereRef.current = onElsewhere;
   const projectRef = useRef(project);
   projectRef.current = project;
 
@@ -223,9 +243,17 @@ export function DictationButton({
 
   const insert = useCallback(
     (text: string) => {
-      const sameDraft = sessionScope.current === scopeRef.current;
+      const sameScope = sessionScope.current === scopeRef.current;
+      const sameDraft = sessionDraft.current === draftRef.current;
       end();
-      if (!sameDraft) return;
+      if (!sameScope) return;
+      const box = target.current;
+      // The focus is the mic's, the box's or nobody's: the button gave it up
+      // when it was disabled to transcribe. Anywhere else, the person moved on.
+      const focusFree = () => {
+        const active = document.activeElement;
+        return active === null || active === document.body || active === button.current;
+      };
       if (!text.trim()) {
         // Silence, or the wrong microphone: say so instead of just stopping.
         pushToast({
@@ -233,14 +261,23 @@ export function DictationButton({
           title: i18n.t("composer:dictation.nothingHeard"),
           description: i18n.t("composer:dictation.nothingHeardHint"),
         });
+        if (document.activeElement === button.current) box?.focus();
         return;
       }
-      const box = target.current;
+      if (!sameDraft && onElsewhereRef.current) {
+        onElsewhereRef.current(text.trim());
+        return;
+      }
       if (!box) return;
       const next = insertTranscript(box.value, box.selectionStart, box.selectionEnd, text);
       onChangeRef.current(next.value);
       requestAnimationFrame(() => {
-        box.focus();
+        // The words may have been typed over by now, or another field is in use.
+        if (box.value !== next.value) return;
+        if (document.activeElement !== box) {
+          if (!focusFree()) return;
+          box.focus();
+        }
         box.setSelectionRange(next.caret, next.caret);
       });
     },
@@ -260,9 +297,10 @@ export function DictationButton({
           description: i18n.t("composer:dictation.cut.hint"),
         }),
       onFailure: (failure: DictationFailure) => {
+        const failedDraft = sessionDraft.current;
         end();
         const recording = "recording" in failure ? failure.recording : null;
-        const id = recording ? keepFailedRecording(recording, startedScope) : null;
+        const id = recording ? keepFailedRecording(recording, startedScope, failedDraft) : null;
         if (id === null) {
           reportFailure(failure);
           return;
@@ -278,16 +316,19 @@ export function DictationButton({
 
   /**
    * Sends the kept recording for `retryScope` (recording `id`, when the
-   * press came from its toast) again, if this draft still shows.
+   * press came from its toast) again, if this scope still shows. Its words are for
+   * the text it was spoken for, whatever has the box by now.
    */
   const retry = useCallback(
     (retryScope: string, id?: number) => {
       // Gone (the composer closed), busy, or showing another draft: nothing
       // to put the text in.
       if (!mounted.current || session.current || retryScope !== scopeRef.current) return;
+      const spokenFor = failedRecordingDraft();
       const recording = takeFailedRecording(retryScope, id);
       if (!recording) return;
       sessionScope.current = retryScope;
+      sessionDraft.current = spokenFor;
       setPhase("transcribing");
       const words = projectRef.current;
       session.current = polishDictation(
@@ -330,6 +371,7 @@ export function DictationButton({
     const language =
       (typeof navigator !== "undefined" && navigator.language) || i18n.language || "en";
     sessionScope.current = scope;
+    sessionDraft.current = draftRef.current;
     // A new recording replaces one kept for another draft.
     dropFailedRecording();
     // The microphone would hear a reply being read aloud.
@@ -361,11 +403,14 @@ export function DictationButton({
     return () => window.removeEventListener(DICTATE_EVENT, handler);
   }, [active, toggle]);
 
-  // Esc discards before anything else sees it (a sheet, the edit bar).
+  // Esc discards before anything else sees it (a sheet, the edit bar), but not
+  // the Esc of an input method, or of a dialog or menu open over the box.
   useEffect(() => {
     if (!phase) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.isComposing) return;
+      if (event.key !== "Escape" || isImeKey(event)) return;
+      const layers = document.querySelectorAll(OPEN_LAYER);
+      if ([...layers].some((layer) => !layer.contains(button.current))) return;
       event.preventDefault();
       event.stopPropagation();
       discard();
@@ -436,6 +481,7 @@ export function DictationButton({
         }
       >
         <button
+          ref={button}
           type="button"
           className={cn("q-ibtn", listening && "text-accent-tx", className)}
           disabled={(disabled && !phase) || transcribing}

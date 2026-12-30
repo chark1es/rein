@@ -39,9 +39,11 @@ import type {
   ForgePrLifecycleAction,
   ForgePrSummary,
 } from "@/gen";
+import { useLatest } from "@/hooks/use-latest";
 import { formatList } from "@/lib/i18n";
 import { pushToast } from "@/lib/store/appStore";
-import { usePrApi } from "../route/usePrRoute";
+import type { Press } from "../reads";
+import { ActButton } from "../SwapLabel";
 import { asksFirst, autoMerge, defaultMethod, type PrPrimary, prActionPlan } from "./plan";
 import { usePrLifecycle } from "./usePrLifecycle";
 
@@ -59,9 +61,10 @@ export function PrActions({
   summary,
   accountId,
   signal,
+  about = "",
   elsewhere,
   held = false,
-  begin,
+  press,
   end,
   onChanged,
   onHeadMoved,
@@ -72,12 +75,17 @@ export function PrActions({
   accountId: string | null;
   /** Changes when the page reloads or its checks do. */
   signal: string;
+  /** The commit, base and round on screen: what is offered was read for these. */
+  about?: string;
   /** Actions the page offers in another place, left out here. */
   elsewhere?: ReadonlySet<ForgePrActionKind>;
   /** Nothing may be done now: something else is on its way, or the state is not known. */
   held?: boolean;
-  /** Claims the pull request for one action; false while it has another. */
-  begin?: (action: ForgePrActionKind) => boolean;
+  /**
+   * Asked when an action is sent: what it goes through, having claimed the pull
+   * request for it. Null while it may not be done, or another one is on its way.
+   */
+  press: (action: ForgePrActionKind) => Pick<Press, "api"> | null;
   /** The action ended, whether or not this page is still there; `cause` when it failed. */
   end?: (action: ForgePrActionKind, cause?: unknown) => void;
   /** The pull request changed; the page should read it again. */
@@ -88,8 +96,13 @@ export function PrActions({
 }) {
   const { t } = useTranslation("pullRequests");
   const { repo, number } = summary;
-  const api = usePrApi();
-  const { lifecycle, error, reload } = usePrLifecycle(repo, number, accountId, signal);
+  const { lifecycle, current, error, reload } = usePrLifecycle(
+    repo,
+    number,
+    accountId,
+    signal,
+    about,
+  );
   const [picked, setPicked] = useState<ForgeLifecycleMergeMethod | null>(null);
   const [busy, setBusy] = useState<ForgePrActionKind | null>(null);
   // The question stays set while its dialog closes, so the words do not blank.
@@ -109,6 +122,14 @@ export function PrActions({
     updated.current = false;
   }, [movedTo, onHeadMoved]);
 
+  const locked = busy !== null || moved || held || !current;
+  // Whatever holds the buttons takes an open question back, too. It is asked
+  // again from the buttons, about what is on screen by then.
+  const lock = useLatest({ locked, shown });
+  useEffect(() => {
+    if (locked) setAsking(false);
+  }, [locked]);
+
   if (error !== null) {
     return (
       <Tip label={error} type="description">
@@ -123,14 +144,23 @@ export function PrActions({
   const { primary, menu } = prActionPlan(lifecycle, elsewhere);
   const method =
     picked && lifecycle.merge_methods.includes(picked) ? picked : defaultMethod(lifecycle);
-  const locked = busy !== null || moved || held;
 
   const perform = async ({ action, head }: Asked) => {
-    if (begin && !begin(action.type)) return;
+    const now = lock.current;
+    const held = now.locked || (now.shown !== null && now.shown !== head);
+    const go = held ? null : press(action.type);
+    if (!go) {
+      pushToast({
+        title: t("lifecycle.failed"),
+        description: t("notReadYet"),
+        variant: "error",
+      });
+      return;
+    }
     setBusy(action.type);
     let failure: unknown;
     try {
-      const outcome = await api().applyPrLifecycle(repo, number, accountId, head, action);
+      const outcome = await go.api.applyPrLifecycle(repo, number, accountId, head, action);
       if (action.type === "update_branch") updated.current = true;
       pushToast({ title: doneText(outcome), variant: "success" });
       onChanged(action.type);
@@ -205,7 +235,6 @@ export function PrActions({
             className="q-ibtn"
             aria-label={t("lifecycle.more")}
             aria-busy={busy !== null || undefined}
-            disabled={locked}
           >
             <EllipsisIcon className="q-icon" strokeWidth={1.5} aria-hidden />
           </MenuTrigger>
@@ -218,6 +247,8 @@ export function PrActions({
                     key={item.id}
                     icon={ICONS[item.action.type]}
                     destructive={item.action.type === "delete_branch"}
+                    // The menu's button keeps the focus while an action runs.
+                    disabled={locked}
                     onSelect={() => start(item.action)}
                   >
                     {label(item.action)}
@@ -230,7 +261,7 @@ export function PrActions({
       ) : null}
       {asked ? (
         <ActionQuestion
-          open={asking}
+          open={asking && !locked}
           asked={asked}
           summary={summary}
           lifecycle={lifecycle}
@@ -313,29 +344,27 @@ function PrimaryControl({
   }
   if (primary.kind === "mark_ready") {
     return (
-      <button
-        type="button"
+      <ActButton
         className="q-btn secondary"
         disabled={locked}
         onClick={() => onStart({ type: "mark_ready" })}
       >
         {icon(<CheckCheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         {t("lifecycle.mark_ready")}
-      </button>
+      </ActButton>
     );
   }
   if (primary.kind === "join_merge_queue" || primary.kind === "disable_auto_merge") {
     const { kind } = primary;
     return (
-      <button
-        type="button"
+      <ActButton
         className="q-btn secondary"
         disabled={locked}
         onClick={() => onStart({ type: kind })}
       >
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         {t(`lifecycle.${kind}`)}
-      </button>
+      </ActButton>
     );
   }
 
@@ -347,18 +376,18 @@ function PrimaryControl({
   };
   if (primary.methods.length < 2) {
     return (
-      <button type="button" className="q-btn secondary" disabled={locked} onClick={start}>
+      <ActButton className="q-btn secondary" disabled={locked} onClick={start}>
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         {text}
-      </button>
+      </ActButton>
     );
   }
   return (
     <fieldset className="q-git-split" aria-label={t("lifecycle.group")}>
-      <button type="button" className="q-btn q-git-part main" disabled={locked} onClick={start}>
+      <ActButton className="q-btn q-git-part main" disabled={locked} onClick={start}>
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         <span className="q-clabel">{text}</span>
-      </button>
+      </ActButton>
       <Menu>
         <MenuTrigger
           className="q-btn q-git-part menu"

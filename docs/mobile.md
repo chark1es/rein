@@ -20,6 +20,12 @@ showing switches that would do nothing; the desktop app and the browser send the
 Tauri notification plugin and the Web Notification API. Wiring the same choices to Android and
 iOS needs the notification plugin and its platform permission flow, which is a later pass.
 
+The launch screen, window and WebView start on Quiet's light or dark ground, following the
+system. The page applies the saved theme. Android keeps the starting window and iOS covers the
+WebView until the first screen has painted (inbox rows, an empty state or another screen), for
+at most 1.5 seconds even if the page fails. The iOS cover absorbs taps until it is gone. This
+signal is independent of the longer health check for interface updates (ADR-304).
+
 The phone opens on its thread list every time, the way T3 Code's app does (ADR-083). There is no
 setup screen in front of it:
 
@@ -474,7 +480,9 @@ Hosts) → Relay → `demo.example.com` → Use.
   pull request or issue shown in place of its list, a thread selection or the QR scanner. One that
   refuses to close still takes the press. With nothing open it returns to the screen before, or goes to
   the screen above when an alert or a link opened this one. It answers false only at the root, or while
-  this device waits for approval, and the shell then leaves the app. The iPhone and iPad app calls the
+  this device waits for approval. Android 8 to 11 then move the task to the background, as Android 12
+  and later do by default. A change of display density, layout direction or navigation device also
+  keeps the same activity. The iPhone and iPad app calls the
   same function for a swipe from the left edge (`lib/platform/edgeSwipe.ts`).
   A new full-screen layer that is not one of the shared popups registers with `useBackLayer`; an
   on-screen back control uses `goUp` or `leavePage`, never `navigate`; a new route gets its place in
@@ -487,7 +495,19 @@ Hosts) → Relay → `demo.example.com` → Use.
   that ask where the typing is use `data-typing`, not `:focus-within`: iOS blurs the field before a tapped
   button hears its click. On Android `MainActivity` ends its content above the keyboard itself, because
   edge to edge `adjustResize` no longer does and older WebViews say nothing; the page then has nothing to
-  take off.
+  take off. Android keeps the header still. The composer shares a WebView with the header, so a
+  native translation would move both. Animating the composer alone needs timing in the page.
+  Debug builds on iOS trial motion with the keyboard (ADR-304). iOS reports the height and timing
+  of a docked keyboard so the thread can lay out once and move its dock and stream by transform. The
+  viewport takes over again on touch, rotation or after the change. With reduced motion or no
+  timing information the existing inset handling stands. Before enabling this in store builds,
+  check a cancelled and a completed interactive dismissal, rapid reopen, an iPad floating and split
+  keyboard, an external keyboard and its toolbar, rotation, the thread header and tail, and tapping
+  Send as the keyboard closes.
+- **Touch feedback.** A long press that opens a thread menu, a row lifted in Arrange threads
+  and an edge swipe that reaches the back threshold each get one light tap. Code comparison
+  pairing signals success on approval or an error on timeout. The app uses the system feedback
+  setting. Older shells without the optional `haptic` command remain quiet.
 - **Optional hardware.** The manifest declares the camera and the microphone optional, or Google
   Play hides the app from tablets and Chromebooks without them: pairing also works by link or code,
   and dictation is optional. `camera.any` replaces the scanner plugin's own entry, which requires it.

@@ -1,0 +1,10 @@
+/* A label that swaps while its button works stays centred in the widest one's
+   width, so the buttons beside it keep their place. */
+.q-swap-label {
+  justify-items: center;
+}
+.q-swap-label > .q-swap-i {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}

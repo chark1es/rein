@@ -11,6 +11,7 @@
 
 import { endRefusals, expiredTargets, targetExpired } from "../refusals";
 import { IMAGES, indexedDbBackend } from "./backend";
+import { tellThreadsForgotten } from "./forgotten";
 import {
   DESKTOP_IMAGE_LIMITS,
   ImageCache,
@@ -205,6 +206,7 @@ export function savedThreadsEpoch({ target, hostKey }: SaveScope = {}): number {
  */
 export async function forgetSavedThreads(): Promise<void> {
   epoch += 1;
+  tellThreadsForgotten(() => true);
   markForgotten();
   endRefusals((target) => target.startsWith("machine:"));
   const work = forgetAllWork();
@@ -234,6 +236,7 @@ export async function forgetSavedTarget(target: string): Promise<void> {
   reached.delete(target);
   endRefusals((refused) => refused === target);
   const work = forgetWorkOf(target, connected ?? null);
+  tellThreadsForgotten((forgotten) => forgotten === target);
   const cache = savedThreads();
   try {
     await cache?.clearTarget(target);
@@ -283,26 +286,25 @@ export async function forgetSavedHost(hostKey: string): Promise<void> {
  */
 export function forgetRemovedMachines(machineIds: Iterable<string>): void {
   const keep = new Set(machineIds);
-  endRefusals(
-    (target) => target.startsWith("machine:") && !keep.has(target.slice("machine:".length)),
-  );
+  const gone = (target: string) =>
+    target.startsWith("machine:") && !keep.has(target.slice("machine:".length));
+  endRefusals(gone);
   // The account's answer, not the person's: unsaved words stay (`keptWork.ts`).
-  void dropWorkOrigins(
-    (target) => target.startsWith("machine:") && !keep.has(target.slice("machine:".length)),
-  );
+  void dropWorkOrigins(gone);
+  tellThreadsForgotten(gone);
   const cache = savedThreads();
   if (!cache) return;
   // A connected computer left the account: nothing it shows may be written
   // back, now or by a save already queued (rule A).
   for (const [target, hostKey] of reached) {
-    if (!target.startsWith("machine:") || keep.has(target.slice("machine:".length))) continue;
+    if (!gone(target)) continue;
     forget(targetEpochs, target);
     forget(hostEpochs, hostKey);
     reached.delete(target);
   }
   void cache
-    .keepMachines(keep, (gone) => {
-      for (const hostKey of gone) forget(hostEpochs, hostKey);
+    .keepMachines(keep, (hosts) => {
+      for (const hostKey of hosts) forget(hostEpochs, hostKey);
     })
     .catch(() => undefined);
 }

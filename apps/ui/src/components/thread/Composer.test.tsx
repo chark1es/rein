@@ -118,6 +118,7 @@ const mock = vi.hoisted(() => {
     discarded,
     prepare,
     tray,
+    loadEarlierUntil: vi.fn(async (_threadId: string) => undefined),
     /** What the daemon answers a request other than a file listing. */
     request: vi.fn(async (_request: { type: string }): Promise<unknown> => {
       throw new Error("Tests inject a workspace file lister.");
@@ -202,6 +203,7 @@ vi.mock("@/lib/store/appStore", () => ({
   onClientChange: () => () => undefined,
   sendMessage: mock.sendMessage,
   editQueuedMessage: mock.editQueuedMessage,
+  loadEarlierUntil: mock.loadEarlierUntil,
   setUi: () => undefined,
   interruptThread: mock.interruptThread,
   forceStopTurn: mock.forceStopTurn,
@@ -297,21 +299,34 @@ vi.mock("@/features/sideChats/composerSideChat", async (importOriginal) => {
 vi.mock("@/features/voice/DictationButton", () => ({
   DictationButton: ({
     target,
+    draft,
     onChange,
+    onElsewhere,
   }: {
     target: { current: HTMLTextAreaElement | null };
+    draft: string | null;
     onChange: (value: string) => void;
+    onElsewhere: (words: string) => void;
   }) => (
-    <button
-      type="button"
-      aria-label="Test dictation"
-      onClick={() => onChange(`${target.current?.value ?? ""} spoken words`)}
-    />
+    <>
+      <button
+        type="button"
+        aria-label="Test dictation"
+        data-draft={draft ?? ""}
+        onClick={() => onChange(`${target.current?.value ?? ""} spoken words`)}
+      />
+      <button
+        type="button"
+        aria-label="Test late dictation"
+        onClick={() => onElsewhere("late words")}
+      />
+    </>
   ),
 }));
 
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import { quoteBlock } from "@/features/composer/cite";
+import { forgetDraftEdits } from "@/features/composer/draftUndo";
 import { resetMenuSourceCaches } from "@/features/composer/menuSources";
 import {
   clearWorkspaceFilesCache,
@@ -332,6 +347,7 @@ import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { pushStash, readStashes, resetStashMemory, stashKey } from "@/lib/promptStash";
 import { approvalDrafts, queuedEdits } from "@/lib/sideDrafts";
 import { Composer } from "./Composer";
+import { resetEditSaves } from "./queuedEditSave";
 
 // The thread loader's own production list, not a hand-written superset.
 await ensureNamespaces(PANE_NAMESPACES.threadPane);
@@ -574,6 +590,10 @@ beforeEach(() => {
   mock.state.threads = {};
   resetMenuSourceCaches();
   resetPendingSends();
+  resetEditSaves();
+  forgetDraftEdits();
+  mock.loadEarlierUntil.mockReset();
+  mock.loadEarlierUntil.mockResolvedValue(undefined);
   mock.front.key = null;
   resetReferenceMemory();
   resetStashMemory();
@@ -850,6 +870,15 @@ describe("pasting", () => {
     expect(mock.refuseFiles).not.toHaveBeenCalled();
   });
 
+  it("takes the words and the picture of a copied chat message", () => {
+    renderComposer();
+    // Not prevented: the browser puts the caption in the box.
+    expect(paste("Look at this", '<p>Look at this</p><img src="https://x.example/a.png">')).toBe(
+      true,
+    );
+    expect(mock.addFiles).toHaveBeenCalledTimes(1);
+  });
+
   it("says so for a thread that is still being created out of reach", () => {
     mock.state.connection.status = "offline";
     renderComposer({ thread_id: "local-start" });
@@ -882,6 +911,19 @@ describe("words typed for a question that ended", () => {
     );
     expect(textarea().value).toBe("a draft\ndark green");
     expect(readThreadDraft(HOST, THREAD)).toBe("a draft\ndark green");
+    expect(approvalDrafts.read(key)).toBeNull();
+  });
+
+  it("join the draft when it was answered here without them", () => {
+    writeThreadDraft(HOST, THREAD, "a draft");
+    approvalDrafts.write(key, {
+      answers: [{ picked: [], text: "dark green" }],
+      feedback: "",
+      carried: { answers: [""], feedback: "" },
+    });
+    resolved(false);
+    renderComposer();
+    expect(textarea().value).toBe("a draft\ndark green");
     expect(approvalDrafts.read(key)).toBeNull();
   });
 
@@ -2053,6 +2095,71 @@ describe("Composer @ file picker", () => {
     expect(mock.sendMessage).not.toHaveBeenCalled();
   });
 
+  it("keeps its hands off keys with a modifier: they select, send or move on", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "@read");
+    await waitFor(() => expect(option(/README\.md/)).not.toBeNull(), { timeout: 1_000 });
+    for (const chord of [
+      { key: "ArrowUp", shiftKey: true },
+      { key: "ArrowDown", ctrlKey: true },
+      { key: "Tab", ctrlKey: true },
+      { key: "Tab", altKey: true },
+      { key: "Tab", metaKey: true },
+    ]) {
+      const press = createEvent.keyDown(input, chord);
+      fireEvent(input, press);
+      expect(press.defaultPrevented, JSON.stringify(chord)).toBe(false);
+    }
+    expect(input.value).toBe("@read");
+
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter", ctrlKey: true });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenCalledWith(THREAD, "@read", [], expect.anything()),
+    );
+  });
+
+  it("sends with Cmd/Ctrl+Enter from an empty file menu when Enter is multiline", async () => {
+    setMultilineEnter(true);
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "ask @zzzz");
+    expect(await screen.findByRole("listbox", { name: "Mention" })).toBeTruthy();
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter", ctrlKey: true });
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+  });
+
+  it("goes on past a space in a file's name, and lets go of the prompt's own words", async () => {
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "open @src/with");
+    await waitFor(() => expect(option(/src\/with space\.ts/)).not.toBeNull(), { timeout: 1_000 });
+    typeInto(input, "open @src/with sp");
+    expect(option(/src\/with space\.ts/)).not.toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    runAnimationFrames();
+    expect(input.value).toBe('open @"src/with space.ts" ');
+
+    typeInto(input, "open @docs/ux.md");
+    await waitFor(() => expect(option(/docs\/ux\.md/)).not.toBeNull(), { timeout: 1_000 });
+    typeInto(input, "open @docs/ux.md and");
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("sends a message that is a path, whose slash is no command", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "/tmp/build.sh");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(mock.sendMessage).toHaveBeenCalledWith(THREAD, "/tmp/build.sh", [], expect.anything()),
+    );
+  });
+
   it("closes on Escape, leaves the typed text, then normal keys work again", async () => {
     mock.sendMessage.mockResolvedValue("sent");
     renderComposer();
@@ -3209,6 +3316,50 @@ describe("follow-up behaviour and queued messages", () => {
     expect(screen.getByRole("button", { name: "Save" })).toBeTruthy();
   });
 
+  it("saves once until the answer, whichever button or key asks, then again", async () => {
+    let answer: (ok: boolean) => void = () => undefined;
+    mock.editQueuedMessage.mockReturnValueOnce(
+      new Promise<boolean>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
+    const input = textarea();
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    fireEvent.change(input, { target: { value: "version A" } });
+    const save = () => screen.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    fireEvent.click(save());
+    expect(save().disabled).toBe(true);
+    fireEvent.change(input, { target: { value: "version B" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await settleSends();
+    expect(mock.editQueuedMessage).toHaveBeenCalledTimes(1);
+
+    await act(async () => answer(true));
+    expect(input.value).toBe("version B");
+    expect(save().disabled).toBe(false);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(mock.editQueuedMessage).toHaveBeenLastCalledWith(THREAD, "qm_one", "version B", []),
+    );
+  });
+
+  it("puts words dictated for the draft there, not in the queued message opened since", () => {
+    writeThreadDraft(HOST, THREAD, "a draft");
+    render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
+    const input = textarea();
+    const mic = () => screen.getByRole("button", { name: "Test dictation" });
+    expect(mic().dataset.draft).toBe("");
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
+    expect(mic().dataset.draft).toBe("qm_one");
+    fireEvent.click(screen.getByRole("button", { name: "Test late dictation" }));
+    expect(input.value).toBe("queued words");
+    expect(readThreadDraft(HOST, THREAD)).toBe("a draft\nlate words");
+    expect(mock.toastAddedToDraft).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps an open edit when an older summary arrives", () => {
     mock.state.queues = {
       ...mock.state.queues,
@@ -3815,6 +3966,71 @@ describe("Composer harness commands, references and stash (ADR-119)", () => {
     expect(sent).not.toContain("Removed meanwhile");
     // What went is what leaves: nothing is left looking unsent or sent wrongly.
     await waitFor(() => expect(readReferences(key)).toEqual([]));
+  });
+
+  it("leaves a chip added with the next message's words to that message", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    const key = referencesKey("thread", HOST, THREAD);
+    const chip = (threadId: string, title: string) => ({
+      kind: "thread" as const,
+      threadId,
+      host: HOST,
+      title,
+    });
+    writeReferences(key, [chip("thr_first", "Of the first")]);
+    let release: () => void = () => undefined;
+    mock.prepare.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    renderComposer();
+    const input = textarea();
+    typeInto(input, "First question");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(mock.prepare.calls).toHaveLength(1));
+
+    // Not even the same words, typed again, are the message on its way.
+    typeInto(input, "First question, and");
+    typeInto(input, "First question");
+    const next = chip("thr_second", "Of the second");
+    act(() => writeReferences(key, [...readReferences(key), next]));
+    await act(async () => release());
+
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    const sent = mock.sendMessage.mock.calls[0]?.[1] ?? "";
+    expect(sent).toContain("First question");
+    expect(sent).toContain("Of the first");
+    expect(sent).not.toContain("Of the second");
+    await waitFor(() => expect(readReferences(key)).toEqual([next]));
+    expect(input.value).toBe("First question");
+  });
+
+  it("counts words typed and erased during the check as the next message's", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    const key = referencesKey("thread", HOST, THREAD);
+    const chip = (threadId: string, title: string) => ({
+      kind: "thread" as const,
+      threadId,
+      host: HOST,
+      title,
+    });
+    writeReferences(key, [chip("thr_first", "Of the first")]);
+    let release: () => void = () => undefined;
+    mock.prepare.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    renderComposer();
+    // Chips alone: the draft has no words, before and after.
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() => expect(mock.prepare.calls).toHaveLength(1));
+    typeInto(textarea(), "And");
+    typeInto(textarea(), "");
+    const next = chip("thr_second", "Of the second");
+    act(() => writeReferences(key, [...readReferences(key), next]));
+    await act(async () => release());
+
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    expect(mock.sendMessage.mock.calls[0]?.[1]).not.toContain("Of the second");
+    await waitFor(() => expect(readReferences(key)).toEqual([next]));
   });
 
   it("leaves the start-in-background chord alone in a thread", async () => {
@@ -4440,6 +4656,84 @@ describe("Thread goals (ADR-144)", () => {
     );
     await waitFor(() => expect(input.value).toBe(""));
     expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  describe("pressed on one computer, answered with another in front", () => {
+    /** Presses Enter on `/goal ship it`, then moves on while the computer is asked. */
+    async function pressAndMoveOn(goals: { driver: "rein"; pause: boolean } | null) {
+      let answerList: (value: unknown) => void = () => undefined;
+      mock.request.mockImplementation(async (request: { type: string }) => {
+        if (request.type === "thread_goal") return { type: "thread_goal", goal: null };
+        return new Promise((resolve) => {
+          answerList = resolve;
+        });
+      });
+      mock.sendMessage.mockResolvedValue("sent");
+      mock.front.key = "machine_a";
+      renderComposer({ harness: "codex" });
+      typeInto(textarea(), "/goal ship it");
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      mock.front.key = "machine_b";
+      mock.restoredAttachments.push({
+        id: "late",
+        name: "late.png",
+        mime: "image/png",
+        size: 1,
+        local_path: "",
+      });
+      act(() =>
+        writeReferences(referencesKey("thread", HOST, THREAD), [
+          { kind: "thread", threadId: "thr_late", host: HOST, title: "Late chip" },
+        ]),
+      );
+      await act(async () => answerList({ type: "harness_commands", commands: [], goals }));
+      await settleSends();
+    }
+
+    it("sets the goal on the first", async () => {
+      await pressAndMoveOn({ driver: "rein", pause: true });
+      expect(mock.request).toHaveBeenLastCalledWith(
+        expect.objectContaining({ type: "thread_goal", thread_id: `${THREAD}@@machine_a` }),
+      );
+      expect(mock.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it("sends the words there where goals do not work, and nothing added since", async () => {
+      await pressAndMoveOn(null);
+      expect(mock.sendMessage).toHaveBeenCalledTimes(1);
+      expect(mock.sendMessage.mock.calls[0]?.slice(0, 3)).toEqual([
+        `${THREAD}@@machine_a`,
+        "/goal ship it",
+        [],
+      ]);
+      expect(readReferences(referencesKey("thread", HOST, THREAD))).toHaveLength(1);
+      expect(mock.discarded.flatMap(({ keys }) => keys)).toEqual([]);
+    });
+  });
+
+  it.each([
+    ["/goal ship it", "thread_goal"],
+    ["/compact", "compact_thread"],
+  ])("sends a recalled %s and gives back the draft it was recalled over", async (command, type) => {
+    mock.state.logs[THREAD] = log([command]);
+    mock.request.mockImplementation(async (request: { type: string }) => {
+      if (request.type === "thread_goal") return { type: "thread_goal", goal: null };
+      if (request.type === "compact_thread") return { type: "compact_started", owner: "rein" };
+      return { type: "harness_commands", commands: [], goals: { driver: "rein", pause: true } };
+    });
+    renderComposer({ harness: "codex" });
+    const input = textarea();
+    typeInto(input, "half a thought");
+    input.setSelectionRange(0, 0);
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(input.value).toBe(command);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(mock.request).toHaveBeenCalledWith(expect.objectContaining({ type })),
+    );
+    await waitFor(() => expect(input.value).toBe("half a thought"));
+    flushDrafts();
+    expect(readThreadDraft(HOST, THREAD)).toBe("half a thought");
   });
 
   it("sends an old computer's /goal as a message and keeps words typed during the lookup", async () => {
@@ -5382,6 +5676,37 @@ describe("Enter and Shift+Enter like T3 Code", () => {
     );
   });
 
+  it("sends nothing on Alt+Enter, whatever Enter does", async () => {
+    for (const multiline of [false, true]) {
+      setMultilineEnter(multiline);
+      renderComposer(idle);
+      const input = textarea();
+      fireEvent.change(input, { target: { value: "first line" } });
+      const press = createEvent.keyDown(input, { key: "Enter", code: "Enter", altKey: true });
+      fireEvent(input, press);
+      expect(press.defaultPrevented).toBe(false);
+      cleanup();
+    }
+    await settleSends();
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing on AltGr+Enter, however AltGr is reported", async () => {
+    renderComposer(idle);
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "first line" } });
+    for (const held of [{ ctrlKey: true, altKey: true }, {}]) {
+      const press = createEvent.keyDown(input, { key: "Enter", code: "Enter", ...held });
+      Object.defineProperty(press, "getModifierState", {
+        value: (key: string) => key === "AltGraph",
+      });
+      fireEvent(input, press);
+      expect(press.defaultPrevented).toBe(false);
+    }
+    await settleSends();
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
   it("never sends a blank box", async () => {
     renderComposer(idle);
     const input = textarea();
@@ -5537,130 +5862,6 @@ describe("a key held down in the composer", () => {
   });
 });
 
-describe("the approve and deny shortcuts from the composer", () => {
-  const approve = { key: "Enter", code: "Enter", ctrlKey: true };
-  const deny = { key: "Backspace", code: "Backspace", ctrlKey: true };
-
-  /** Whether a key pressed on `target` gets to the page's shortcuts. */
-  function reachesPage(target: Element, chord: typeof approve): boolean {
-    let reached = false;
-    const page = (event: KeyboardEvent) => {
-      reached = !event.defaultPrevented;
-    };
-    window.addEventListener("keydown", page);
-    try {
-      fireEvent.keyDown(target, chord);
-    } finally {
-      window.removeEventListener("keydown", page);
-    }
-    return reached;
-  }
-
-  it("work from a box nothing was written in, since focus may be there unasked", () => {
-    renderComposer({ agent_state: "awaiting_approval" });
-    expect(reachesPage(textarea(), approve)).toBe(true);
-    expect(reachesPage(textarea(), deny)).toBe(true);
-  });
-
-  it("never answer for someone who is writing, or has just deleted what they wrote", () => {
-    const view = renderComposer({ agent_state: "awaiting_approval" });
-    typeInto(textarea(), "words");
-    expect(reachesPage(textarea(), deny)).toBe(false);
-    typeInto(textarea(), "");
-    expect(reachesPage(textarea(), deny)).toBe(false);
-    expect(reachesPage(textarea(), approve)).toBe(false);
-    // Deleting is still the browser's to do.
-    expect(fireEvent.keyDown(textarea(), deny)).toBe(true);
-    // Another thread's box is another box, once a click on its row took the
-    // focus out of this one and opening it put the focus back in.
-    const row = document.body.appendChild(document.createElement("button"));
-    row.focus();
-    view.rerender(
-      <WorkspaceFilesContext.Provider value={fileLister}>
-        <Composer
-          summary={{ ...summary, thread_id: "thread_other", agent_state: "awaiting_approval" }}
-        />
-      </WorkspaceFilesContext.Provider>,
-    );
-    row.remove();
-    textarea().focus();
-    expect(reachesPage(textarea(), approve)).toBe(true);
-    expect(reachesPage(textarea(), deny)).toBe(true);
-  });
-
-  it("answer an approval that comes up in a thread a click just opened", () => {
-    // jsdom's main pointer is fine, as a desktop's: opening takes the focus.
-    const row = document.body.appendChild(document.createElement("button"));
-    const thread = (over: Partial<ThreadSummary>) => (
-      <WorkspaceFilesContext.Provider value={fileLister}>
-        <Composer summary={{ ...summary, ...over }} />
-      </WorkspaceFilesContext.Provider>
-    );
-    const view = render(thread({ agent_state: "idle" }));
-    typeInto(textarea(), "for the first thread");
-    fireEvent.pointerDown(row);
-    row.focus();
-    fireEvent.click(row);
-    view.rerender(thread({ thread_id: "thread_other", agent_state: "thinking" }));
-    expect(document.activeElement).toBe(textarea());
-    view.rerender(thread({ thread_id: "thread_other", agent_state: "awaiting_approval" }));
-    expect(reachesPage(textarea(), approve)).toBe(true);
-    row.remove();
-  });
-
-  it("never answer in a thread that was moved on to with the focus still in the box", () => {
-    const view = renderComposer({ agent_state: "idle" });
-    textarea().focus();
-    view.rerender(
-      <WorkspaceFilesContext.Provider value={fileLister}>
-        <Composer
-          summary={{ ...summary, thread_id: "thread_other", agent_state: "awaiting_approval" }}
-        />
-      </WorkspaceFilesContext.Provider>,
-    );
-    expect(document.activeElement).toBe(textarea());
-    expect(reachesPage(textarea(), approve)).toBe(false);
-  });
-
-  it("never answer from a box a saved draft was in", () => {
-    writeThreadDraft(HOST, THREAD, "a draft");
-    renderComposer({ agent_state: "awaiting_approval" });
-    typeInto(textarea(), "");
-    expect(reachesPage(textarea(), approve)).toBe(false);
-  });
-
-  it.each(["", "wait for the build"])(
-    "never answer while a queued message (%j) is edited, emptied or closed again",
-    (words) => {
-      const message = {
-        message_id: "qm_one",
-        text: words,
-        attachments: [],
-        queued_at: "2026-01-01T00:00:00.000Z",
-        steerable: true,
-        delivery_unknown: false,
-      };
-      mock.state.queues = {
-        ...mock.state.queues,
-        [THREAD]: { queued: [message], total: 1, revision: 1 },
-      };
-      renderComposer({ agent_state: "awaiting_approval", queued_count: 1 });
-      act(() => {
-        window.dispatchEvent(
-          new CustomEvent("rein:edit-queued", { detail: { threadId: THREAD, message } }),
-        );
-      });
-      typeInto(textarea(), "");
-      expect(reachesPage(textarea(), approve)).toBe(false);
-      expect(reachesPage(textarea(), deny)).toBe(false);
-      const cancel = screen.getByRole("button", { name: "Cancel" });
-      expect(reachesPage(cancel, approve)).toBe(false);
-      fireEvent.click(cancel);
-      expect(reachesPage(textarea(), approve)).toBe(false);
-    },
-  );
-});
-
 describe("the box when its thread or its text changes", () => {
   it("never shows one thread's draft in another, not even for a frame", async () => {
     writeThreadDraft(HOST, THREAD, "words of the first");
@@ -5738,5 +5939,132 @@ describe("the box when its thread or its text changes", () => {
     } finally {
       measured.mockRestore();
     }
+  });
+});
+
+describe("undo after the box was gone", () => {
+  /** Presses undo or redo; the browser itself has nothing to undo in a new box. */
+  const press = async (input: HTMLTextAreaElement, init: { shiftKey?: boolean } = {}) => {
+    fireEvent.keyDown(input, { key: "z", code: "KeyZ", ctrlKey: true, ...init });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    runAnimationFrames();
+  };
+
+  it("brings back a deleted paragraph after another page, and redoes it", async () => {
+    renderComposer();
+    typeInto(textarea(), "one\n\ntwo");
+    typeInto(textarea(), "one");
+    cleanup();
+    renderComposer();
+    const input = textarea();
+    input.focus();
+    expect(input.value).toBe("one");
+    await press(input);
+    expect(input.value).toBe("one\n\ntwo");
+    expect(readThreadDraft(HOST, THREAD)).toBe("one\n\ntwo");
+    await press(input, { shiftKey: true });
+    expect(input.value).toBe("one");
+  });
+
+  it("leaves the browser's own undo alone", async () => {
+    renderComposer();
+    const input = textarea();
+    input.focus();
+    typeInto(input, "one two");
+    typeInto(input, "one");
+    fireEvent.keyDown(input, { key: "z", code: "KeyZ", ctrlKey: true });
+    // The browser undoes as the key's default action.
+    fireEvent.input(input, { target: { value: "one tw" }, inputType: "historyUndo" });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(input.value).toBe("one tw");
+  });
+
+  it("never brings back what was sent, nor another thread's words", async () => {
+    mock.sendMessage.mockResolvedValue("sent");
+    const view = renderComposer();
+    const input = textarea();
+    input.focus();
+    typeInto(input, "to send");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(input.value).toBe(""));
+    await press(input);
+    expect(input.value).toBe("");
+
+    typeInto(input, "words of the first");
+    view.rerender(
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={{ ...summary, thread_id: "thread_other" }} />
+      </WorkspaceFilesContext.Provider>,
+    );
+    await press(input);
+    expect(input.value).toBe("");
+  });
+});
+
+describe("prompts older than the messages loaded", () => {
+  /** The thread's newest page holds one prompt, with older messages to load. */
+  const newestPage = () => {
+    mock.state.logs = { [THREAD]: { ...log(["newest"]), earlier: 40 } };
+  };
+  const up = (input: HTMLTextAreaElement) => fireEvent.keyDown(input, { key: "ArrowUp" });
+
+  async function recallPastTheEnd() {
+    newestPage();
+    let land: () => void = () => undefined;
+    mock.loadEarlierUntil.mockImplementation(async () => {
+      await new Promise<void>((resolve) => {
+        land = resolve;
+      });
+      mock.state.logs = { [THREAD]: log(["oldest", "older", "newest"]) };
+      return undefined;
+    });
+    renderComposer();
+    const input = textarea();
+    input.focus();
+    up(input);
+    runAnimationFrames();
+    expect(input.value).toBe("newest");
+    up(input);
+    up(input);
+    expect(mock.loadEarlierUntil).toHaveBeenCalledTimes(1);
+    return {
+      input,
+      land: () =>
+        act(async () => {
+          land();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }),
+    };
+  }
+
+  it("load on ArrowUp, and the walk goes on from the same prompt", async () => {
+    const { input, land } = await recallPastTheEnd();
+    await land();
+    runAnimationFrames();
+    expect(input.value).toBe("older");
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(input.value).toBe("newest");
+  });
+
+  it("never land over words typed meanwhile", async () => {
+    const { input, land } = await recallPastTheEnd();
+    typeInto(input, "something new");
+    await land();
+    expect(input.value).toBe("something new");
+  });
+
+  it("ask for nothing in a thread that is loaded whole", () => {
+    mock.state.logs = { [THREAD]: log(["only"]) };
+    renderComposer();
+    const input = textarea();
+    up(input);
+    runAnimationFrames();
+    up(input);
+    expect(input.value).toBe("only");
+    expect(mock.loadEarlierUntil).not.toHaveBeenCalled();
   });
 });

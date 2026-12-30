@@ -77,6 +77,7 @@ import { useBackLayer } from "@/lib/platform/backStack";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
 import { goUp, leavePage } from "@/lib/platform/goBack";
+import { usePhoneDrawn } from "@/lib/platform/phoneDrawn";
 import {
   type AppState,
   closeAddProject,
@@ -390,6 +391,8 @@ function ShellLayout() {
     ) : route.kind === "placeholder" ? (
       <ShownSurface surface={route.surface} path={route.path} />
     ) : null;
+  // The phone inbox reports for itself once its rows or empty state show.
+  usePhoneDrawn(!isPhone || !!ownWait || drafting || away || route.kind !== "inbox");
   const ide = layout.view === "ide" && !isPhone && !away && (isThread || route.kind === "ide");
   const preview = useApp((state) => state.ui.preview);
   const previewExpanded = useApp((state) => state.ui.previewExpanded);

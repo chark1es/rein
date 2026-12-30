@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { subagentStore } from "@/features/subagents/subagentStore";
 import type { HostSummary, SubagentView, ThreadSummary } from "@/gen";
+import { wordsLeftOut } from "@/lib/answerApproval";
 import { setMultilineEnter } from "@/lib/chatSettings";
 import { approvalDrafts } from "@/lib/sideDrafts";
 import { getState, store } from "@/lib/store/appStore";
@@ -148,6 +149,12 @@ describe("an approval's own options (ADR-253)", () => {
   });
 });
 
+/** What the message box gets once the approval is resolved. */
+const leftOut = (approvalId: string) => {
+  const draft = approvalDrafts.read([thread.host, thread.thread_id, approvalId]);
+  return draft && wordsLeftOut(draft, false);
+};
+
 describe("an answer not sent yet (ADR-260)", () => {
   const question: ApprovalItem = {
     kind: "approval",
@@ -216,30 +223,29 @@ describe("an answer not sent yet (ADR-260)", () => {
     expect(respondApproval).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the chord that deletes words from the page's Deny shortcut", () => {
-    seed(question);
-    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
-    const page = vi.fn();
-    window.addEventListener("keydown", page);
-    try {
-      const chord = { key: "Backspace", code: "Backspace", ctrlKey: true };
-      fireEvent.keyDown(field(), chord);
-      expect(page).toHaveBeenCalledTimes(1);
-      fireEvent.change(field(), { target: { value: "dark green" } });
-      // Not prevented either: the browser still deletes the word.
-      expect(fireEvent.keyDown(field(), chord)).toBe(true);
-      expect(page).toHaveBeenCalledTimes(1);
-    } finally {
-      window.removeEventListener("keydown", page);
-    }
-  });
-
-  it("is not handed back after Skip", () => {
+  it("goes to the message box once a Skip is answered", () => {
     seed(question);
     render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
     fireEvent.change(field(), { target: { value: "dark green" } });
     fireEvent.click(screen.getByRole("button", { name: "Skip" }));
-    expect(approvalDrafts.read([thread.host, thread.thread_id, "d1"])?.left).toBe(true);
+    expect(leftOut("d1")).toBe("dark green");
+  });
+
+  it("keeps only the words its answer left out", () => {
+    seed(question);
+    render(<ApprovalCard threadId={thread.thread_id} shortcuts={false} />);
+    const second = screen.getByRole("textbox", { name: "Answer to: And the border?" });
+    fireEvent.change(field(), { target: { value: "dark green" } });
+    fireEvent.change(second, { target: { value: "none" } });
+    fireEvent.click(screen.getAllByRole("button", { name: /^Blue/ })[0] as HTMLElement);
+    fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+    expect(respondApproval).toHaveBeenLastCalledWith(
+      thread.thread_id,
+      "d1",
+      "approve",
+      JSON.stringify({ "Which color do you prefer?": "Blue", second: "none" }),
+    );
+    expect(leftOut("d1")).toBe("dark green");
   });
 
   it("is handed back after a Skip that did not go, also with the card gone", async () => {
@@ -339,6 +345,16 @@ describe.each(["card", "phone sheet"])("typed words for a one-tap question, on t
     write("dark green");
     fireEvent.click(screen.getByRole("button", { name: /^Blue/ }));
     answered("Blue");
+    // They were not sent: the message box gets them once this is answered.
+    expect(leftOut("w1")).toBe("dark green");
+  });
+
+  it("hands back nothing that was sent", () => {
+    show();
+    write("dark green");
+    fireEvent.click(send() as HTMLElement);
+    answered("dark green");
+    expect(leftOut("w1")).toBe("");
   });
 
   it("sends on a hardware Enter; Shift+Enter adds a line", () => {

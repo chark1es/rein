@@ -40,6 +40,7 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Saving a streaming thread | `apps/ui/src/lib/store/cache/threadCache.test.ts` | A save redacts more than the turns that changed, or its byte count differs from the saved JSON. |
 | Saving the thread list | `threadCache.test.ts` (`saving a list`), `appStore.cache.test.ts` (`saving a live view`) | A list save encodes a summary that did not change, its byte count differs from the saved JSON, or the timed save writes a log whose turn is still running. |
 | Per-update store work | `appStore.cache.test.ts` (`works the followed set out again…`), `features/notifications/tabTitle.test.ts` | A store update that leaves the logs alone works out the followed thread set again, or one that leaves the thread map alone recounts unread threads for the tab title. |
+| Pull request files | `apps/ui/src/features/forge/PullRequestsPage.test.tsx` (`reads no patch again…`), `apps/ui/src/features/forge/discussion/discussion.test.tsx` (`a long diff`) | A change to an unrelated thread, or marking a file as viewed, parses a patch again, or a file of 10,000 lines mounts more than one page of them. |
 | Fork lookup | `apps/ui/src/lib/fork.test.ts` | Finding the newest forkable turn reads each row more than a fixed number of times. |
 | Secure transport tick | `apps/ui/src/lib/client/secure.test.ts` | A quiet connection ticks faster than every 250 ms (500 ms hidden), or traffic does not bring the 50 ms tick back. |
 | Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget (524 KB gzip) and `forbiddenInStartup` module-ID / startup-i18n / per-screen namespace guards in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the 524 KB gzip budget, a forbidden heavy module or lazy locale catalogue leaks into the static startup graph, a startup module references a non-startup i18n namespace, a lazy screen reads a namespace its loader does not await, or the report could not find the files it names. |
@@ -77,13 +78,20 @@ otherwise load it lazily (see below).
   transcripts.
 - **A long thread opens at its newest turns (ADR-229).** The client asks for the newest 20 turns,
   or 6 on a slow link, with `get_thread` and `tail_turns` when the daemon advertises `hello.thread_tail`.
-  The daemon cuts where no turn was running, so each turn arrives whole, and
-  says where older events end (`earlier`). A quiet line at the top of the thread reads the 20
-  turns before when it scrolls into view, and the store puts them in front of what is shown. So
-  opening a thread costs what is on screen, not the thread's age: a 2,000-turn thread opens from
-  one page instead of hundreds. The newest turns always include any card still waiting for an
-  answer, and the compaction that folds streamed pieces holds the journal's writer for tens of
-  milliseconds per batch. An older daemon sends the whole thread, as before.
+  To find the cut, the daemon reads small event headers without parsing discarded tool
+  output (ADR-300). Background upkeep fills these in for older journals. Until then the
+  daemon reads missing headers from the stored events. It cuts where no turn was running,
+  so each turn arrives whole, and says where older events end (`earlier`). A quiet line at the
+  top of the thread reads the previous 20 turns when it scrolls into view. The store puts them
+  in front of what is shown. So opening a thread costs what is on screen, not the thread's age.
+  The newest turns always include any card still waiting for an
+  answer. An older daemon sends the whole thread, as before.
+- **The journal can serve reads during a write.** Recall, pull request links and discovery of
+  replies ready for compaction use a separate reader on disk. Each compaction batch checks
+  the cursor again on the writer before deleting any streamed pieces. A fork reads the
+  retained replies, including late updates to earlier turns. An edit reads prompt order and
+  earlier cuts and loads the selected message with its attachments. While an edit is waiting
+  to reach the provider, forks start with the history still visible in rein.
 - **A search far back takes few round trips.** Find reads older pages until its text turns up, and
   each page asks for twice as many turns as the last (20, 40, 80, then 160). On a slow link the pages
   stay at 20, so a changed query does not wait behind a long answer.
@@ -107,6 +115,11 @@ otherwise load it lazily (see below).
   thread's change redraws one row and a selection change redraws two. The inbox reads the merged
   rows (`mergedRows`), not `elsewhere`, so another computer streaming into its open threads does not
   redraw the sidebar at all.
+- **Pull requests and Issues draw before they read (ADR-298).** Both pages keep a bounded copy of what they
+  showed last, in memory and per computer, and read it again behind it. Workspace remotes are read four at a
+  time, and a resumed connection reads nothing. In a pull request's Files tab each file is memoised, parses its
+  patch only while unfolded and mounts 2,000 lines at a time. The page reads threads through a selector
+  (`features/forge/prThreads.ts`), so an agent working elsewhere does not redraw it.
 - **Saving costs what changed.** The saved list is sized from each summary's remembered size, so a
   save encodes only the summaries that changed and never the whole list. A thread whose turn is
   still running is saved when the turn ends, or when the app is put away, a computer switched or the
@@ -232,10 +245,12 @@ otherwise load it lazily (see below).
 - **The daemon writes in batches.** Streamed text is gathered for up to 50 ms before it is
   journaled, so a reply costs a few commits a second; the journal runs in write-ahead-log mode
   and does not wait for the disk on every commit; a thread row and its summary are written only
-  when they change; summaries a newer one replaced are compacted (ADR-124); and once a reply's
-  whole text is journaled, its streamed pieces are folded down to the first (ADR-229). A finished tool call keeps its first
-  and last row, and an agent that reports the same running call again writes nothing (ADR-263). The tick checks a
-  settled, idle thread every 4 seconds instead of four times a second.
+  when they change. A stream batch compares summary inputs before copying the model list, and
+  leaves earlier provider turns in the journal (ADR-300). Replaced summaries are compacted
+  (ADR-124). Once a reply's whole text is journaled, its streamed pieces are folded down to
+  the first (ADR-229). A finished tool call keeps its first and last row, and an agent that
+  reports the same running call again writes nothing (ADR-263). The tick checks a settled,
+  idle thread every 4 seconds instead of four times a second.
 - **A start does not replay the past (ADR-263).** The background pass stores the state each long
   thread's lifecycle log folds to, and a start reads that and the events after it. The log itself
   is kept whole: a stored state that is missing, damaged, behind another version of the rules or

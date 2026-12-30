@@ -22,6 +22,13 @@ export function tauriInternals(): TauriInternals | null {
     : null;
 }
 
+/** The iPhone or iPad app. An iPad may name itself a Mac, which has no touch screen. */
+export function isIosApp(): boolean {
+  if (!tauriInternals()) return false;
+  const { userAgent, maxTouchPoints } = window.navigator;
+  return /iPhone|iPad|iPod/.test(userAgent) || (/Macintosh/.test(userAgent) && maxTouchPoints > 1);
+}
+
 /** This page's webview label, as the shell set it, or null. */
 function windowLabel(): string | null {
   const shell = (

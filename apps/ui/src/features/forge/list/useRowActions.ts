@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import type { ForgePrState, ForgePrSummary } from "@/gen";
 import { pushToast } from "@/lib/store/appStore";
+import type { Press } from "../reads";
 import { prKey } from "../review/fingerprint";
 import { frontApi } from "../route/request";
 import type { ForgeApi } from "../store";
@@ -19,7 +20,11 @@ export type RowMark =
   | { state: "failed"; action: RowAction; message: string };
 
 /** The account that acts, and the computer it is on. */
-type Actor = { accountId: string | null; openApi: () => ForgeApi };
+type Actor = {
+  accountId: string | null;
+  /** What the rows' actions go through, or null once they are not the ones decided over. */
+  press: () => Pick<Press, "api"> | null;
+};
 
 /** A result belongs to the account that got it. */
 const markKey = (pr: ForgePrSummary, accountId: string | null) =>
@@ -36,6 +41,10 @@ export function useRowActions({
   rows,
   accountId,
   openApi = frontApi,
+  guard = () => {
+    const at = { api: openApi() };
+    return () => at;
+  },
   onChanged,
 }: {
   /** The rows as shown, so a run covers what the person sees. */
@@ -44,6 +53,8 @@ export function useRowActions({
   accountId: string | null;
   /** Opens the computer that account is on. */
   openApi?: () => ForgeApi;
+  /** Captures what the rows were read with; what it gives is asked before each one is sent. */
+  guard?: () => () => Pick<Press, "api"> | null;
   onChanged: (pr: ForgePrSummary, state: ForgePrState) => void;
 }) {
   const { t } = useTranslation("pullRequests");
@@ -53,7 +64,7 @@ export function useRowActions({
   const [asking, setAsking] = useState(false);
   // What the question was asked for. The page may move to another account or
   // computer before it is answered.
-  const askedFor = useRef<Actor>({ accountId, openApi });
+  const askedFor = useRef<Actor>({ accountId, press: () => null });
   const [marks, setMarks] = useState<Record<string, RowMark>>({});
   const [busy, setBusy] = useState(false);
   const working = useRef(false);
@@ -84,24 +95,21 @@ export function useRowActions({
     (prs: ForgePrSummary[]) => {
       setRun(null);
       if (prs.length === 0 || working.current) return;
-      askedFor.current = { accountId, openApi };
+      askedFor.current = { accountId, press: guard() };
       setAsked(prs);
       setAsking(true);
     },
-    [accountId, openApi],
+    [accountId, guard],
   );
 
   const perform = async (
     prs: ForgePrSummary[],
     action: RowAction,
-    { accountId: actor, openApi: open }: Actor = { accountId, openApi },
+    { accountId: actor, press }: Actor = { accountId, press: guard() },
   ) => {
     if (actor === null || working.current) return;
     working.current = true;
     setBusy(true);
-    // Another computer can come to the front while this runs. The rest must
-    // still go where the person confirmed them.
-    const api = open();
     for (const pr of prs) mark(markKey(pr, actor), { state: "waiting" });
     let failed = 0;
     // One at a time: a burst of writes is what forges throttle first.
@@ -109,9 +117,10 @@ export function useRowActions({
       const key = markKey(pr, actor);
       mark(key, { state: "working" });
       try {
-        await actFromRow(api, pr, actor, action);
+        await actFromRow(press, pr, actor, action);
         mark(key, null);
-        onChanged(pr, STATE_AFTER[action]);
+        // The rows on screen may be another account's by the time it answered.
+        if (press()) onChanged(pr, STATE_AFTER[action]);
       } catch (cause) {
         failed += 1;
         mark(key, {

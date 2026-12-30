@@ -143,6 +143,15 @@ describe("requests through a picked computer", () => {
     expect(laptop.request).not.toHaveBeenCalled();
   });
 
+  it("are not sent through a client that took the place of the one they began with", async () => {
+    const api = computerApi(OFFICE, "Office");
+    const paired = fakeClient([account]);
+    mock.clients[OFFICE] = paired;
+    await expect(api.comment(repo, 7, "Hi")).rejects.toBeInstanceOf(RouteOfflineError);
+    expect(paired.request).not.toHaveBeenCalled();
+    expect(office.request).not.toHaveBeenCalled();
+  });
+
   it("hold a write back from a connection that only looks open", async () => {
     office.getSnapshot = () => ({ status: "degraded" });
     await expect(computerApi(OFFICE, "Office").comment(repo, 7, "Hi")).rejects.toBeInstanceOf(
@@ -229,11 +238,9 @@ function Harness({ access }: { access: Access }) {
   return (
     <>
       <p data-testid="route">{`${route.name}|${route.away}|${accountId}`}</p>
-      <RoutePicker route={route} repo={repo} onChosen={() => {}} />
+      <RoutePicker route={route} repo={repo} />
       <AccountPicker route={route} repo={repo} />
-      {route.offers.length > 0 ? (
-        <RouteOffer route={route} repo={repo} onChosen={() => {}} />
-      ) : null}
+      {route.offers.length > 0 ? <RouteOffer route={route} repo={repo} /> : null}
       <RouteNote route={route} />
     </>
   );

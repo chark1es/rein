@@ -91,6 +91,7 @@ import { useSnoozePresets } from "@/features/threads/lifecycleSettings";
 import type { ThreadSummary } from "@/gen";
 import { useMessageSearch } from "@/hooks/use-message-search";
 import { glyphForThread, isTurnRunning } from "@/lib/agent";
+import { answerApproval } from "@/lib/answerApproval";
 import { harnessLabel } from "@/lib/entities";
 import { latestForkableTurn } from "@/lib/fork";
 import { hostEnabled } from "@/lib/host-switch";
@@ -116,7 +117,6 @@ import {
   openNewThread,
   openShortcuts,
   openThread,
-  respondApproval,
   setPanelTab,
   setThreadAutoSettle,
   snoozeThread,
@@ -459,7 +459,7 @@ export function CommandPalette() {
                 icon: <ShieldCheckIcon aria-hidden />,
                 command: "approval.approve",
                 onSelect: () =>
-                  close(() => void respondApproval(current.thread_id, approvalId, "approve")),
+                  close(() => void answerApproval(current.thread_id, approvalId, "approve")),
               }),
               paletteRow({
                 key: "deny",
@@ -468,7 +468,7 @@ export function CommandPalette() {
                 icon: <XIcon aria-hidden />,
                 command: "approval.deny",
                 onSelect: () =>
-                  close(() => void respondApproval(current.thread_id, approvalId, "deny")),
+                  close(() => void answerApproval(current.thread_id, approvalId, "deny")),
               }),
             ]
           : []),

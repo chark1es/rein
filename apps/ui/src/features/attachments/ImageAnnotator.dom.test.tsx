@@ -93,3 +93,19 @@ describe("saving a drawing", () => {
     expect(onClose).toHaveBeenCalled();
   });
 });
+
+it("says so when the image itself does not open", () => {
+  const original = new File(["<html>"], "shot.png", { type: "image/png" });
+  render(
+    <ImageAnnotator
+      itemKey="att-1"
+      original={original}
+      initialMarks={[]}
+      annotated={false}
+      onClose={vi.fn()}
+    />,
+  );
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.error(document.querySelector("img[draggable=false]") as HTMLImageElement);
+  expect(screen.getByRole("alert").textContent).toMatch(/can’t be opened here/);
+});

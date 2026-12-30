@@ -1,7 +1,9 @@
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 
-import type { ForgeDraftReviewVerdict, ForgeFileDiff, ForgeLineComment } from "@/gen";
+import type { ForgeDraftReviewVerdict, ForgeFileDiff, ForgeLineComment, ForgeRepoRef } from "@/gen";
 import { storedSetting } from "@/lib/storedSetting";
+import { sameCommit } from "../reads";
+import { prKey } from "../review/key";
 import { type PatchRow, parsePatch } from "../store";
 
 /**
@@ -28,6 +30,26 @@ export type DraftReview = {
 };
 
 type DraftReviews = Record<string, DraftReview>;
+
+/**
+ * Names one account's review of a pull request (`prKey`). A review kept under
+ * the pull request alone is from before this, and may be any account's.
+ */
+export const reviewKey = (account: string | null | undefined, pull: string): string =>
+  JSON.stringify([account ?? "", pull]);
+const isOwned = (key: string) => key.startsWith("[");
+const ownerOf = (key: string): string | null =>
+  isOwned(key) ? ((JSON.parse(key) as string[])[0] ?? null) : null;
+
+/** Both reviews' words: nothing is chosen between them. */
+function joined(a: DraftReview, b: DraftReview): DraftReview {
+  const known = new Set(a.comments.map(({ id }) => id));
+  return {
+    at: Math.max(a.at, b.at),
+    summary: [a.summary, b.summary].filter((text) => text.trim() !== "").join("\n\n"),
+    comments: [...a.comments, ...b.comments.filter(({ id }) => !known.has(id))],
+  };
+}
 
 export const REVIEWS_KEY = "rein.pr-reviews.v1";
 /** Started reviews kept; the ones touched longest ago go first. */
@@ -103,6 +125,73 @@ function change(key: string, next: (review: DraftReview) => DraftReview): void {
   });
 }
 
+/**
+ * Drops the reviews an account started: without it nothing can submit them.
+ * `only` names its forge when no other account there is known on this device:
+ * then a review that does not say whose it is was this account's, too.
+ */
+export function forgetReviews(
+  account: string,
+  only: Pick<ForgeRepoRef, "forge" | "base_url"> | null = null,
+): void {
+  const there = only && prKey({ ...only, owner: "", repo: "" }, 0).slice(0, -"/#0".length);
+  const gone = (key: string) =>
+    isOwned(key) ? ownerOf(key) === account : there !== null && key.startsWith(there);
+  if (!Object.keys(setting.get()).some(gone)) return;
+  setting.update((latest) =>
+    Object.fromEntries(Object.entries(latest).filter(([key]) => !gone(key))),
+  );
+}
+
+/** Whether `pull` is `number` of `repo`, or for no number any of its pull requests. */
+function pullIn(repo: ForgeRepoRef, number: number | null): (pull: string) => boolean {
+  if (number !== null) return (pull) => pull === prKey(repo, number);
+  const start = prKey(repo, 0).slice(0, -1);
+  return (pull) => pull.startsWith(start);
+}
+
+/** The reviews this account started in a repository, or on one pull request of it. */
+export function reviewsIn(account: string | null, repo: ForgeRepoRef, number: number | null) {
+  const inside = pullIn(repo, number);
+  return Object.entries(setting.get())
+    .filter(([key]) => {
+      if (!isOwned(key)) return false;
+      const [owner, pull = ""] = JSON.parse(key) as string[];
+      return owner === (account ?? "") && inside(pull);
+    })
+    .map(([key, review]) => ({
+      key,
+      review,
+      remove: (id: string) =>
+        change(key, (before) => ({
+          ...before,
+          comments: before.comments.filter((item) => item.id !== id),
+        })),
+      clearSummary: () => change(key, (before) => ({ ...before, summary: "" })),
+    }));
+}
+
+/**
+ * Reviews from before they were kept by account. Nobody is shown their words
+ * until the person says that they are this account's (`claim`).
+ */
+export function unclaimedReviews(repo: ForgeRepoRef, number: number | null) {
+  const inside = pullIn(repo, number);
+  return Object.keys(setting.get())
+    .filter((key) => !isOwned(key) && inside(key))
+    .map((key) => ({
+      key,
+      claim: (account: string) =>
+        setting.update(({ [key]: found, ...rest }) => {
+          if (!found) return rest;
+          const own = reviewKey(account, key);
+          const mine = rest[own];
+          return { ...rest, [own]: mine ? joined(mine, found) : found };
+        }),
+    }));
+}
+export const onReviews = subscribe;
+
 function subscribe(listener: () => void) {
   listeners.add(listener);
   return () => {
@@ -110,24 +199,31 @@ function subscribe(listener: () => void) {
   };
 }
 
-export type ReviewDraft = {
-  review: DraftReview;
+/** What a line of the diff does with the comments on it. */
+export type DraftLines = {
   add: (comment: Omit<DraftComment, "id">) => void;
   edit: (id: string, body: string) => void;
   remove: (id: string) => void;
-  setSummary: (summary: string) => void;
-  clear: () => void;
 };
 
-/** The review started on the pull request that `key` names (see `prKey`). */
-export function useDraftReview(key: string): ReviewDraft {
+export type ReviewDraft = DraftLines & {
+  review: DraftReview;
+  /** The same functions as one object that stays while the pull request does. */
+  lines: DraftLines;
+  setSummary: (summary: string) => void;
+  /** The forge has these words. Anything written or changed since is not among them. */
+  submitted: (sent: DraftReview) => void;
+};
+
+/** The review `account` started on the pull request that `pull` names (see `prKey`). */
+export function useDraftReview(pull: string, account?: string | null): ReviewDraft {
+  const key = reviewKey(account, pull);
   const review = useSyncExternalStore(
     subscribe,
     useCallback(() => setting.get()[key] ?? EMPTY, [key]),
   );
-  return useMemo(
+  const lines = useMemo<DraftLines>(
     () => ({
-      review,
       add: (comment) =>
         change(key, (before) => ({
           ...before,
@@ -143,16 +239,45 @@ export function useDraftReview(key: string): ReviewDraft {
           ...before,
           comments: before.comments.filter((item) => item.id !== id),
         })),
-      setSummary: (summary) => change(key, (before) => ({ ...before, summary })),
-      clear: () => change(key, () => EMPTY),
     }),
-    [key, review],
+    [key],
+  );
+  return useMemo(
+    () => ({
+      review,
+      ...lines,
+      lines,
+      setSummary: (summary) => change(key, (before) => ({ ...before, summary })),
+      submitted: (sent) =>
+        change(key, (before) => ({
+          ...before,
+          summary: before.summary === sent.summary ? "" : before.summary,
+          comments: before.comments.filter(
+            (item) => !sent.comments.some(({ id, body }) => id === item.id && body === item.body),
+          ),
+        })),
+    }),
+    [key, review, lines],
   );
 }
 
-/** Whether a drafted comment is about this row. */
+const parsed = new WeakMap<ForgeFileDiff, PatchRow[]>();
+
+/** A file's lines, read once: whether a comment still has its line is asked with every key typed. */
+export function rowsOf(file: ForgeFileDiff): PatchRow[] {
+  const known = parsed.get(file) ?? parsePatch(file.patch);
+  parsed.set(file, known);
+  return known;
+}
+
+/** Whether a drafted comment has this row's numbers, whatever the row says. */
 export function isAt(draft: DraftComment, row: PatchRow): boolean {
   return row.kind !== "hunk" && row.oldLine === draft.oldLine && row.newLine === draft.newLine;
+}
+
+/** Whether it is about this row of `head`: the line it was written on, or one that says the same. */
+export function sitsOn(draft: DraftComment, row: PatchRow, head: string | null): boolean {
+  return isAt(draft, row) && (sameCommit(draft.head, head) || row.text === draft.line);
 }
 
 /**
@@ -170,7 +295,7 @@ export function placeOf(
   if (draft.head === head) return "placed";
   const file = files.find((candidate) => candidate.path === draft.path);
   if (!file) return more ? "unknown" : "moved";
-  return parsePatch(file.patch).some((row) => isAt(draft, row) && row.text === draft.line)
+  return rowsOf(file).some((row) => isAt(draft, row) && row.text === draft.line)
     ? "placed"
     : "moved";
 }
@@ -181,7 +306,8 @@ export function asLineComment(draft: DraftComment): ForgeLineComment {
     previous_path: draft.previousPath,
     old_line: draft.oldLine,
     new_line: draft.newLine,
-    body: draft.body.trim(),
+    // Spaces that start a line are Markdown: they can make it code.
+    body: draft.body,
   };
 }
 

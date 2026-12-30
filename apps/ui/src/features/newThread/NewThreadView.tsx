@@ -25,7 +25,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { CompactPicker } from "@/components/thread/CompactPicker";
-import { composerMessage } from "@/components/thread/composerMessage";
+import { chipsToSend, composerMessage } from "@/components/thread/composerMessage";
 import { PermissionPicker } from "@/components/thread/PermissionPicker";
 import { useComposerBox, useComposerEditor } from "@/components/thread/useComposerEditor";
 import { FileDropOverlay, useFileDrop } from "@/components/thread/useFileDrop";
@@ -131,6 +131,7 @@ import { HARNESS_LABELS } from "@/lib/entities";
 import { projectName } from "@/lib/grouping";
 import { hostEnabled } from "@/lib/host-switch";
 import { shortcutText, titleWithShortcut } from "@/lib/keybindings";
+import { trimMessage } from "@/lib/messageText";
 import {
   detectedHarnesses,
   HARNESS_DEFAULT_MODEL,
@@ -1092,6 +1093,11 @@ export function NewThreadView() {
         chat ? null : workspacePath,
       );
     },
+    undo: {
+      key: JSON.stringify(["new", boundHost, workspace]),
+      host: boundHost,
+      computer: preset?.machine ?? getState().focus ?? LOCAL_MACHINE,
+    },
     menusEnabled: !offline && Boolean(boundHost),
     isPhone,
     listId: "new-thread-menu",
@@ -1350,6 +1356,8 @@ export function NewThreadView() {
     if (preparing.current) return;
     preparing.current = true;
     const moves = slotMoves(slotOf(draft));
+    const pressedReferences = readSlot(slotOf(draft)).draft.references;
+    const pressedMark = drafts.slots.mark(slotOf(draft));
     let sent: Awaited<ReturnType<typeof attachments.prepareSubmit>>;
     let worktreeRequest: WorktreeRequest | null = null;
     try {
@@ -1377,7 +1385,12 @@ export function NewThreadView() {
     // The slot's chips as they are now, not as the press rendered them: one
     // added during the check goes with this start (and leaves the draft with
     // it), one removed during it stays out. No chip looks sent without being sent.
-    const sentReferences = [...readSlot(slotOf(draft)).draft.references];
+    // Words typed since the press begin another task, and so does a chip added.
+    const sentReferences = chipsToSend(
+      pressedReferences,
+      readSlot(slotOf(draft)).draft.references,
+      drafts.slots.mark(slotOf(draft)) !== pressedMark,
+    );
     if (!typed.trim() && sent.attachments.length === 0 && sentReferences.length === 0) return;
     const origin = options.fromOrigin ?? fromOrigin;
     const input: PendingDraftStart["input"] = {
@@ -1406,7 +1419,7 @@ export function NewThreadView() {
               isNativeList(catalogs[catalogKey(harness, harness === "acp" ? agentId : null)]),
             ),
       // Chips go along as plain lines after the text (ADR-119).
-      prompt: composerMessage(typed.trim(), sentReferences).trim(),
+      prompt: trimMessage(composerMessage(trimMessage(typed), sentReferences)),
       attachments: sent.attachments,
       runtimeMode,
       reasoningEffort: effortPicked ? reasoningEffort : null,

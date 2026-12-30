@@ -2,7 +2,7 @@
 import { fireEvent } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { focusIfNowhere, focusOnOpen, PERSON_MS, typeInto } from "./autofocus";
+import { focusIfNowhere, focusOnOpen, giveFocusBack, PERSON_MS, typeInto } from "./autofocus";
 
 let clock = 1_000_000;
 let frames: FrameRequestCallback[] = [];
@@ -197,4 +197,47 @@ it("takes back a focus that went with what held it, and no other", () => {
   find("#search").focus();
   focusIfNowhere(box());
   expect(document.activeElement).toBe(find("#search"));
+});
+
+describe("an approval that arrives", () => {
+  const open = (options?: { beside?: boolean }) => undo.push(focusOnOpen(box, options));
+
+  it("gets the keyboard back from a box only rein put the caret in", () => {
+    click("#row");
+    open();
+    expect(document.activeElement).toBe(box());
+    giveFocusBack();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it.each<[string, () => void]>([
+    ["typed", () => fireEvent.keyDown(box(), { key: "a" })],
+    ["clicked into it", () => click("#box")],
+    [
+      "wrote something without a key",
+      () => {
+        box().value = "a draft, dictated";
+      },
+    ],
+  ])("leaves the caret with somebody who %s", (_, act) => {
+    click("#row");
+    open();
+    clock += 1;
+    act();
+    giveFocusBack();
+    expect(document.activeElement).toBe(box());
+  });
+
+  it("leaves a focus that was never rein's own", () => {
+    click("#box");
+    giveFocusBack();
+    expect(document.activeElement).toBe(box());
+  });
+
+  it("keeps the caret out of the box when its card is there first", () => {
+    find(".q-ask").setAttribute("data-approval-answerable", "ap");
+    click("#row");
+    open();
+    expect(document.activeElement).not.toBe(box());
+  });
 });

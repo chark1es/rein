@@ -81,6 +81,7 @@ import { i18n, translateNamespace } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { isArchived, isLegacySummary, isSettled, partitionThreads } from "@/lib/inbox";
 import { messageTooLong, tooLongError } from "@/lib/messageSize";
+import { trimMessage } from "@/lib/messageText";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
@@ -8711,7 +8712,7 @@ export async function sendMessage(
   attachments: Attachment[] = [],
   options: SendOptions = {},
 ): Promise<SendResult> {
-  const body = text.trim();
+  const body = trimMessage(text);
   if (!body && attachments.length === 0) return "failed";
   // Over the daemon's frame limit it would only be refused: say so, keep the draft.
   if (messageTooLong(body)) {

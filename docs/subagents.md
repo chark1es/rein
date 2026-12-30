@@ -207,7 +207,8 @@ Subagent sa_… (Review the diff) in child thread th_… [completed]:
   automatic ends the hold, so a message from an outside agent with a grant, or
   the parent agent's own follow-up when the parent is itself a subagent, counts
   too. A schedule or PR watch firing there does not count. Stop does not stop the children themselves;
-  cancel them from the parent's card.
+  cancel them from the parent's card. If rein cannot save the hold, it still requests the stop,
+  warns you that automatic work may resume after a restart and retries the save.
 - The child's answer sits between rein's two fence lines. A line of the child's
   own that copies one of them is indented with `> `, so the fence ends only
   where rein ends it; what is inside can still say anything, so the parent is
@@ -470,7 +471,10 @@ start (in the thread's own mode, accept-edits or full access included), and
 is kept on this device until the card is answered, so closing the phone's sheet,
 opening another thread or a reload loses nothing; tapping a suggestion keeps your
 own words, and unpicking it brings them back. If the turn ends before anyone
-answers, your words join the thread's draft (ADR-260). A subagent's question or
+answers, your words join the thread's draft (ADR-260), and so do typed words
+that your answer left out, after **Skip** or a suggestion you picked instead,
+from the card, a shortcut or the command palette (ADR-310). They stay on the card
+until the answer is certain, also when its reply is lost. A subagent's question or
 plan asks on the parent's card, naming the subagent. OpenCode's questions use
 the same card ([opencode.md](opencode.md#questions)).
 

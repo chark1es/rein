@@ -4,7 +4,8 @@ const PLAIN = /^\p{ASCII}*$/u;
 /**
  * Lowercase, with accents dropped from Latin letters, so "configuracion"
  * finds "Configuración". Other scripts keep their marks: Japanese voiced
- * kana (が) must not match their plain form (か).
+ * kana (が) must not match their plain form (か). A phone types ’ where code
+ * and older text have ', so the two are one.
  */
 export function fold(text: string): string {
   if (PLAIN.test(text)) return text.toLowerCase();
@@ -12,6 +13,7 @@ export function fold(text: string): string {
     .toLowerCase()
     .normalize("NFD")
     .replace(/(?<=\p{Script=Latin})\p{M}+/gu, "")
+    .replace(/[\u2018\u2019]/g, "'")
     .normalize("NFC");
 }
 

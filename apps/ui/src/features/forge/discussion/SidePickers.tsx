@@ -96,6 +96,7 @@ export function ReviewerPicker({
           trigger={t("discussion.changeReviewers")}
           current={tools.requested_reviewers.map(reviewerChoice)}
           searches
+          held={!discussion.can({ type: "set_reviewers" })}
           load={async (query) => {
             const found = await api().prChoices(repo, number, accountId, "reviewers", query);
             return {
@@ -145,6 +146,7 @@ export function LabelPicker({
       trigger={t("discussion.changeLabels")}
       current={labels.map(labelChoice)}
       searches={repo.forge === "gitlab"}
+      held={!discussion.can({ type: "set_labels" })}
       load={async (query) => {
         const found = await api().prChoices(repo, number, accountId, "labels", query);
         return {
