@@ -57,6 +57,9 @@ describe("terminal web links", () => {
 
 describe("file positions in output", () => {
   it.each([
+    ["can't read src/a.ts:12 because it isn't there", "src/a.ts", 12, "src/a.ts:12"],
+    ["can't read 'my file.ts':12", "my file.ts", 12, "'my file.ts':12"],
+    ["src/can't.ts:12", "src/can't.ts", 12, "src/can't.ts:12"],
     ["src/a.ts:12:5 - error TS2322", "src/a.ts", 12, "src/a.ts:12:5"],
     ["  --> crates/rein-vt/src/lib.rs:7:9", "crates/rein-vt/src/lib.rs", 7, null],
     ["    at run (/repo/src/a.ts:3:14)", "/repo/src/a.ts", 3, "/repo/src/a.ts:3:14"],
