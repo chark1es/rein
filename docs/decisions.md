@@ -23587,24 +23587,39 @@ while a message waits behind the person's work.
 ### Decision
 
 Use GitHub's checked test merge when its parents match the PR and it has a
-rollup. Keep the head as the PR identity. Recheck the pairing before each
-suite request. A watch also uses its existing Actions read to count unfinished
-runs without jobs. Only the advisory pass needs that evidence. A missing
+rollup. Keep the head as the PR identity. Resolve the target again after
+paging checks, since the first rollup can appear without a push. Recheck
+the pairing before each suite request. A watch also uses its existing
+Actions read to count unfinished runs without jobs. Drop those temporary
+rows when the runs disappear. Only the advisory pass needs that evidence. A missing
 activity page preserves the watcher's comment history. Terminal detail
 suffices on its own. A recent pending observation can bridge an unread start
 only for the same account, PR and head.
 
 Combine ready messages for one thread under the same grant family, client and
-ceiling. Wait at most 200 ms for other reads. Keep the individual watch
-generations through acknowledgement and rollback. Store each part of a queued
-message with its PR, watch start time, head and finality. Check these under
-the thread lock before delivery. A queued final message leaves a receipt in
-the watch journal until the queue releases it. Receipts never poll.
-A person's edit removes the automatic guards.
+ceiling. Wait at most 200 ms for other reads. Poll independent PRs while a
+delivery waits, including on the next tick. Apply a throttle to all watches
+of that account before releasing its read lock.
 
-With Keep Awake enabled, a fresh observation of queued or running CI on a
-watched PR counts as work for two polling intervals. Completion and unwatch
-release it sooner. This extends ADR-262 and leaves its one-minute grace intact.
+Stage the previous baseline, the latest activity and a dispatch identifier
+before sending. The same SQLite transaction that accepts a turn or queue
+row consumes that identifier and advances every participating watch. On
+rollback the previous baseline remains for a retry. A committed receipt
+also takes precedence over any earlier snapshot still being written. Save
+the identifiers of reported approvals across a restart. A queued final
+notice gets a separate receipt until the queue releases it. Older daemons
+never see these receipts as live watches.
+
+Before delivery check each part under the thread lock against its watch
+and account, including the account creation time for final notices. Check
+CI against the latest observed head, base, checked commit and revision of
+the jobs and approvals. A push leaves remarks in the queue. A person's edit
+removes the automatic guards.
+
+With Keep Awake enabled, a watched build counts as work for four minutes
+after its jobs last changed. Cap one continuous build at thirty minutes
+on mains power or five minutes on battery or an unknown supply. Completion
+and unwatch release it sooner. ADR-262's one-minute grace still applies.
 
 ### Consequences
 

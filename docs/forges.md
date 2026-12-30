@@ -1548,11 +1548,16 @@ wrote them, not the user.
 
 When several PRs change together, the agent gets one message per thread
 and grant, including its permission ceiling. The first result waits up to
-200 ms for the others. A queued update still belongs to that watch and
-commit. Stopping or replacing a watch, changing the linked account or
-observing a push retires the affected update. A queued final notice can
-still run after the watch ends on its own. Editing a queued message makes
-it yours and keeps it out of this automatic cleanup.
+200 ms for the others. Other threads can still get news while one waits.
+Stopping or replacing a watch or removing its account retires the affected
+update, including any private remarks. A push or a change to the tested
+merge or its checks retires old CI results. Reviews and comments in that
+message can still reach the agent.
+
+Accepting the message and recording what the watch reported happen together.
+A queued merge or close survives a restart even though its watch has ended.
+Editing a queued message makes it yours and keeps it out of this automatic
+cleanup.
 
 A merge or close needs only the PR detail. If comments temporarily fail
 on an open PR, rein continues checking CI and keeps the last known remarks.
@@ -1584,7 +1589,7 @@ seen-failure state: a second thread watching the same PR, or a thread watching
 again, never replaces another watcher's baseline, so it can neither hide a
 change that watcher has not heard nor repeat one it has. A new watch starts
 from the current snapshot, and it never clears a rate-limit pause the poller
-recorded for that PR. While that pause is in effect a watch request spends no
+recorded for that account. While that pause is in effect a watch request spends no
 requests: the first poll after the pause takes a new watch's baseline, and tells
 a thread that watched before what changed since its last message. A re-watch read
 that a poll overtakes is discarded, so a body from before a failure can never move the baseline back and cause the same failure to be
@@ -1607,7 +1612,7 @@ access, no such PR), or when the thread is settled or archived. Refused reads
 end it with a message that says why. An outage never ends a watch: while the
 forge cannot be reached or answers with a server error, reads are spaced out to
 about ten minutes, and the first good one reports what changed. A tenth comment-only wake that cannot be delivered is retried like a
-terminal one rather than dropped. A rate limit only pauses the watch until the
+terminal one rather than dropped. A rate limit pauses the account's watches until the
 forge's `retry-after` or the reset of an exhausted quota. When GitHub
 throttles with quota left, its primary reset does not apply. Without a retry
 time rein waits two minutes, doubling up to ten minutes on repeated limits.
@@ -1621,8 +1626,9 @@ A failed check read (see "Checks, logs, re-run and commits") is a failed read:
 the watcher keeps its baseline, so a partial list can neither wake "the
 required checks passed" nor make an old failure look new on the next read. A
 read with no reported checks for the same commit keeps the known checks and
-failure state, even when the forge layer adds expected rows. Only a real
-check report can trigger "the remaining checks finished".
+failure state, even when the forge layer adds expected rows. A temporary row
+for a queued workflow with no jobs disappears if the run is cancelled. Only a
+real check report can trigger "the remaining checks finished".
 
 The watch reads the forge through the service's read paths without asking the
 30-second checks poller to take on the PR. That poller belongs to the screens
