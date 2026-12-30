@@ -323,7 +323,7 @@ impl ScheduleService {
         clock: Arc<dyn Clock>,
     ) -> Result<Self, ScheduleServiceError> {
         let mut stored = journal.list_schedules().await?;
-        let recovered = dispatch::recover(journal.as_ref(), &mut stored).await?;
+        let mut recovered = dispatch::recover(journal.as_ref(), &mut stored).await?;
         // The histories are read once: the upgrade check below needs the run a
         // task was disarmed by, and the overlap check needs the last thread that
         // actually ran, even when a later skip is the newest entry.
@@ -407,6 +407,28 @@ impl ScheduleService {
             }
         }
         started_threads.extend(recovered.previous);
+        // A missing thread is no proof its work ended. A damaged row has
+        // the manager's own live hold, which can clear after repair.
+        for task in &stored {
+            let id = &task.task_id;
+            let previous = recovered
+                .accepted
+                .get(id)
+                .and_then(|saved| saved.run.thread_id.as_ref())
+                .or_else(|| started_threads.get(id));
+            for target in task
+                .thread_id
+                .iter()
+                .chain(previous.filter(|prior| task.thread_id.as_ref() != Some(*prior)))
+            {
+                if !manager.quarantined(target)
+                    && !matches!(manager.lookup_thread(target).await, Ok(Some(_)))
+                {
+                    tracing::error!(task=%id,thread=%target,"scheduled thread is missing. Holding until repair");
+                    recovered.held.insert(id.clone());
+                }
+            }
+        }
         let mut wakeups = HashMap::new();
         for task in &stored {
             note_wakeup(&mut wakeups, task);
@@ -885,21 +907,26 @@ impl ScheduleService {
         // of any clock slot. Resume only the stored, unaccepted request.
         let resumed = std::mem::take(&mut *lock(&self.inner.resumed));
         for (id, (launch, intent)) in resumed {
+            let Some(task) = self.task(&id).await else {
+                lock(&self.inner.in_flight).remove(&id);
+                continue;
+            };
+            if (!task.enabled && intent.trigger != Trigger::Manual)
+                || task.updated_at != intent.task.updated_at
+            {
+                lock(&self.inner.in_flight).remove(&id);
+                continue;
+            }
+            if self.held(&task, &*self.inner.started_threads.lock().await) {
+                lock(&self.inner.resumed).insert(id, (launch, intent));
+                continue;
+            }
             let reservation = Reservation {
                 inner: self.inner.clone(),
                 task_id: id.clone(),
                 launch,
                 once_spent: None,
             };
-            let Some(task) = self.task(&id).await else {
-                continue;
-            };
-            if !task.enabled
-                || task.updated_at != intent.task.updated_at
-                || self.held(&task, &*self.inner.started_threads.lock().await)
-            {
-                continue;
-            }
             let Ok(place) = self.inner.start_places.clone().acquire_owned().await else {
                 break;
             };
@@ -2038,7 +2065,16 @@ impl ScheduleService {
                 match self.advance(&task, after) {
                     Ok(next) => task.next_run_at = next,
                     Err(error) => {
-                        return Err(self.defer(task, now, error.to_string()).await);
+                        // The clock can jump after the admission check. The
+                        // accepted prompt still needs its history and receipt
+                        // retired in the same write as the pause.
+                        task.enabled = false;
+                        task.next_run_at = None;
+                        task.updated_at = revision(task.updated_at, now);
+                        run.detail = Some(match run.detail.take() {
+                            Some(detail) => format!("{detail} {error}"),
+                            None => error.to_string(),
+                        });
                     }
                 }
             }
@@ -2243,53 +2279,6 @@ impl ScheduleService {
             )));
         }
         dispatch::admit(self.inner.journal.as_ref(), task, intent, launch).await
-    }
-
-    /// Moves a task whose schedule cannot produce an instant to a backoff.
-    ///
-    /// This is only for a stored schedule that cannot be computed (an invalid
-    /// zone, say): the runner still needs a future instant so it cannot
-    /// hot-loop. A failed journal write keeps the real next slot instead and
-    /// retries only the write.
-    async fn defer(
-        &self,
-        mut task: ScheduleTask,
-        now: DateTime<Utc>,
-        reason: String,
-    ) -> ScheduleServiceError {
-        let failures = {
-            let mut retries = lock(&self.inner.retries);
-            let failures = retries.entry(task.task_id.clone()).or_insert(0);
-            *failures = failures.saturating_add(1);
-            *failures
-        };
-        tracing::warn!(
-            task = %task.task_id,
-            failures,
-            %reason,
-            "a scheduled run has no next time; backing off"
-        );
-        if task.schedule.once_slot(&task.timezone).is_some() {
-            // The run already started a thread. Re-arming the same once slot
-            // would start a second thread for it.
-            task.once_consumed_slot = task.schedule.once_slot(&task.timezone);
-            task.once_consumed = task.once_consumed_slot.is_some();
-            task.next_run_at = None;
-        } else {
-            task.next_run_at = Some(now + backoff_for(failures));
-        }
-        self.inner
-            .tasks
-            .lock()
-            .await
-            .insert(task.task_id.clone(), task.clone());
-        if let Err(error) = self.inner.journal.upsert_schedule(&task).await {
-            tracing::warn!(task = %task.task_id, %error, "could not persist the backoff");
-        }
-        self.inner.announce(ScheduleEvent::Upserted {
-            task: Box::new(task),
-        });
-        ScheduleServiceError::Internal(reason)
     }
 
     /// The next instant after `now` for a task's schedule.

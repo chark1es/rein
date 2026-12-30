@@ -4997,6 +4997,7 @@ async fn an_unaccepted_manual_request_survives_without_spending_the_clock_slot()
         ))
         .await
         .unwrap();
+    let task = f.service.set_enabled(&task.task_id, false).await.unwrap();
     let (_, reservation) = f
         .service
         .admit(&task.task_id, Trigger::Manual, None)

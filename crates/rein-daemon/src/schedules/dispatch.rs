@@ -109,7 +109,7 @@ fn reconcile(task: &ScheduleTask, saved: Stored) -> Option<Action> {
     match (state?.as_str(), receipt) {
         ("admitted", None)
             if intent.trigger != Trigger::Scheduled
-                && task.enabled
+                && (task.enabled || intent.trigger == Trigger::Manual)
                 && task.updated_at == intent.task.updated_at =>
         {
             if task.draft() != intent.task.draft()
@@ -165,12 +165,30 @@ pub(super) async fn recover(
     };
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let mut rows = HashMap::new();
-    for row in sqlx::query("SELECT task_id,launch,launch_state,launch_json,launch_receipt,previous_thread_id FROM daemon_schedules").fetch_all(&mut *tx).await?{
-        rows.insert(row.try_get::<String,_>("task_id")?,row);
+    for row in sqlx::query(
+        "SELECT task_id, launch, launch_state, launch_json, launch_receipt, previous_thread_id,
+        next_run_at, tuning_json
+        FROM daemon_schedules",
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    {
+        rows.insert(row.try_get::<String, _>("task_id")?, row);
     }
     for task in tasks {
         let id = task.task_id.clone();
         let action = rows.remove(id.as_str()).and_then(|row| {
+            if row
+                .try_get::<Option<&str>, _>("next_run_at")
+                .ok()?
+                .is_some()
+                && task.next_run_at.is_none()
+            {
+                return None;
+            }
+            if let Some(tuning) = row.try_get::<Option<&str>, _>("tuning_json").ok()? {
+                serde_json::from_str::<crate::journal::ScheduleTuning>(tuning).ok()?;
+            }
             let stored = Stored {
                 launch: row.try_get("launch").ok()?,
                 launch_state: row.try_get("launch_state").ok()?,

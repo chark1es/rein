@@ -7454,7 +7454,7 @@ async fn trim_schedule_runs(
 /// and another model may not take them, so they count only while it is the
 /// same (ADR-250).
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
-struct ScheduleTuning {
+pub(crate) struct ScheduleTuning {
     harness: HarnessKind,
     agent_id: Option<String>,
     model: String,

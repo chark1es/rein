@@ -1472,8 +1472,9 @@ impl HarnessSession for CodexSession {
                 message: "session is shut down".into(),
             });
         }
-        let mut input = Some(input);
-        {
+        // Choose the native turn and register the receipt under the same
+        // lock as the capacity check. A replacement cannot slip between.
+        let ordinary = {
             let mut state = lock(&self.shared);
             if state.capacity_wake.is_some() || !state.held_steers.is_empty() {
                 if state.held_steers.is_closed() {
@@ -1482,20 +1483,12 @@ impl HarnessSession for CodexSession {
                         message: "codex app-server closed".into(),
                     });
                 }
-                if let Some(input) = input.take() {
-                    state.held_steers.push(capacity::HeldSteer {
-                        tag: steer_id.to_owned(),
-                        input,
-                    });
-                }
-            }
-        }
-        if let Some(input) = input {
-            // Register before writing. An item can precede even the RPC
-            // reply, and item/completed commonly repeats item/started.
-            let echoed = Arc::new(AtomicBool::new(false));
-            let (thread, turn) = {
-                let mut state = lock(&self.shared);
+                state.held_steers.push(capacity::HeldSteer {
+                    tag: steer_id.to_owned(),
+                    input,
+                });
+                None
+            } else {
                 let (Some(thread), Some(turn)) = (state.session_id.clone(), state.turn_id.clone())
                 else {
                     return Err(HarnessError::NotSent {
@@ -1503,11 +1496,14 @@ impl HarnessSession for CodexSession {
                         message: "codex has no running turn".into(),
                     });
                 };
+                let echoed = Arc::new(AtomicBool::new(false));
                 state
                     .steer_echoes
                     .insert(steer_id.to_owned(), (turn.clone(), echoed.clone()));
-                (thread, turn)
-            };
+                Some((thread, turn, input, echoed))
+            }
+        };
+        if let Some((thread, turn, input, echoed)) = ordinary {
             let (method, mut params) =
                 steer_request(&thread, &turn, &input.text, &input.attachments);
             params["clientUserMessageId"] = Value::String(steer_id.to_owned());

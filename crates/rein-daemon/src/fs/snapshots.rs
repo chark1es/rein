@@ -203,12 +203,21 @@ struct SlowCheckout {
 
 impl SlowCheckouts {
     fn skip(&mut self, path: &Path, now: std::time::Instant) -> bool {
-        if self.0.get(path).is_some_and(|entry| {
-            now.saturating_duration_since(entry.at) >= std::time::Duration::from_secs(120)
-        }) {
+        let Some(entry) = self.0.get_mut(path) else {
+            return false;
+        };
+        if now.saturating_duration_since(entry.at) < std::time::Duration::from_secs(120) {
+            return entry.repeated;
+        }
+        if entry.repeated {
+            // One foreground probe. Other threads sharing this checkout
+            // still skip while it runs. A stale warm-up cannot clear it.
+            entry.at = now;
+            entry.warming = Arc::new(());
+        } else {
             self.0.remove(path);
         }
-        self.0.get(path).is_some_and(|entry| entry.repeated)
+        false
     }
 
     fn timed_out(&mut self, path: &Path, now: std::time::Instant) -> Arc<()> {
@@ -2300,7 +2309,9 @@ mod tests {
         slow.timed_out(&ws, now);
         slow.warmed(&ws, &epoch);
         assert!(slow.skip(&ws, now));
-        assert!(!slow.skip(&ws, now + std::time::Duration::from_secs(121)));
+        let retry = now + std::time::Duration::from_secs(121);
+        assert!(!slow.skip(&ws, retry));
+        assert!(slow.skip(&ws, retry), "only one probe enters");
     }
 
     #[tokio::test]
