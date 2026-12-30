@@ -201,7 +201,7 @@ pub struct ContextReading {
 
 /// The fence and receipt metadata live in the same transaction as their thread.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(try_from = "StoredMoves")]
 pub struct ThreadMoves {
     /// Public source state. Never reset a fence on a decoding error.
     pub outgoing: Option<rein_protocol::ComputerMove>,
@@ -209,6 +209,58 @@ pub struct ThreadMoves {
     pub confirming: bool,
     /// Destination project, independent of later moves of this thread.
     pub project: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct StoredMoves {
+    outgoing: Option<rein_protocol::ComputerMove>,
+    confirming: Option<bool>,
+    project: Option<String>,
+}
+
+impl TryFrom<StoredMoves> for ThreadMoves {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredMoves) -> Result<Self, Self::Error> {
+        if stored.outgoing.is_some() && stored.confirming.is_none() {
+            return Err("missing move confirmation fence");
+        }
+        let confirming = stored.confirming.unwrap_or(false);
+        if confirming
+            && !stored
+                .outgoing
+                .as_ref()
+                .is_some_and(|attempt| attempt.phase == rein_protocol::MovePhase::Departing)
+        {
+            return Err("only a departing move can await confirmation");
+        }
+        Ok(Self {
+            outgoing: stored.outgoing,
+            confirming,
+            project: stored.project,
+        })
+    }
+}
+
+#[test]
+fn a_move_fence_cannot_be_inferred_from_partial_data() {
+    let mut row = serde_json::json!({"outgoing": {
+        "id":"attempt","computer":"host_a","name":"A","project_id":"p","phase":{"state":"departing"}
+    }});
+    let decode = |row: &serde_json::Value| serde_json::from_value::<ThreadMoves>(row.clone());
+    assert!(decode(&row).is_err());
+    for confirming in [false, true] {
+        row["confirming"] = confirming.into();
+        assert_eq!(decode(&row).unwrap().confirming, confirming);
+    }
+    row["outgoing"]["phase"]["state"] = "pending".into();
+    assert!(decode(&row).is_err());
+    row["outgoing"] = serde_json::Value::Null;
+    assert!(decode(&row).is_err());
+    assert_eq!(
+        decode(&serde_json::json!({})).unwrap(),
+        ThreadMoves::default()
+    );
 }
 
 /// Everything the daemon needs to rebuild a thread row without replaying it.
