@@ -22,6 +22,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 import { OPEN_LAYER } from "@/lib/openLayer";
 import { getState, store } from "@/lib/store/appStore";
 import { type ApprovalItem, createThreadLog, type ThreadLog } from "@/lib/store/projection";
+import { coverApproval, installApprovalInSight } from "@/test/inSight";
 import { installPopupStubs } from "@/test/popups";
 
 await ensureNamespaces([...DIALOG_NAMESPACES.commandPalette, "composer"]);
@@ -86,7 +87,10 @@ const row = (name: RegExp) =>
 const APPROVE = /^Approve/;
 const DENY = /^Deny/;
 
-beforeAll(installPopupStubs);
+beforeAll(() => {
+  installPopupStubs();
+  installApprovalInSight();
+});
 afterEach(() => {
   cleanup();
   answerApproval.mockClear();
@@ -173,6 +177,16 @@ describe("Approve and Deny in the palette", () => {
       ),
     );
     palette(true);
+    await loaded();
+    expect(row(APPROVE)).toBeUndefined();
+  });
+
+  it("are not offered for a card whose text a notice covers", async () => {
+    seed(item("a", "command"));
+    render(page(<div id="notice" />));
+    coverApproval(document.querySelector("#notice"));
+    palette(true);
+    coverApproval(null);
     await loaded();
     expect(row(APPROVE)).toBeUndefined();
   });

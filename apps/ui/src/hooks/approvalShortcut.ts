@@ -3,8 +3,9 @@
  * decides it: no field guards itself against them.
  *
  * They never act while the focus is in a text field, empty or not: there the
- * same keys send and delete words. They act on the approval whose card is on
- * screen and takes an answer now, with nothing open over its thread.
+ * same keys send and delete words, nor on any control that could have a use for
+ * them. They act on the approval whose card can be read and takes an answer now,
+ * with nothing open over its thread.
  */
 
 import { getThreadFind } from "@/features/threadFind/store";
@@ -44,14 +45,53 @@ export function offerAnswer(
   };
 }
 
-/** The card of the open thread's approval that takes an answer now, if it can be seen. */
-function answerableCard(approvalId: string): boolean {
-  return [...document.querySelectorAll<HTMLElement>("[data-approval-answerable]")].some(
-    (card) =>
-      card.dataset.approvalAnswerable === approvalId &&
-      !card.closest("[inert], [hidden]") &&
-      (typeof card.checkVisibility !== "function" ||
-        card.checkVisibility({ checkVisibilityCSS: true })),
+/** How much of what is asked has to show: about two lines. */
+const SEEN_PX = 40;
+
+/**
+ * Whether what `card` asks can be read where it is: the points of the part that
+ * is not scrolled or cut away belong to it, and to nothing that lies over it. It
+ * asks the browser what is there, not which kinds of notices there are (ADR-322).
+ * A browser that cannot say makes it unseen; the card's own buttons still work.
+ */
+function canBeRead(card: HTMLElement): boolean {
+  const asks = card.querySelector<HTMLElement>("[data-approval-asks]");
+  if (!asks || typeof document.elementFromPoint !== "function") return false;
+  let { left, top, right, bottom } = asks.getBoundingClientRect();
+  const height = bottom - top;
+  const cut = (box: { left: number; top: number; right: number; bottom: number }) => {
+    left = Math.max(left, box.left);
+    top = Math.max(top, box.top);
+    right = Math.min(right, box.right);
+    bottom = Math.min(bottom, box.bottom);
+  };
+  cut({ left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight });
+  for (let at = asks.parentElement; at; at = at.parentElement) {
+    if (/auto|scroll|hidden|clip/.test(getComputedStyle(at).overflow))
+      cut(at.getBoundingClientRect());
+  }
+  if (right - left < 1 || bottom - top < Math.max(1, Math.min(height, SEEN_PX))) return false;
+  // Inside the rounded corners.
+  const [inX, inY] = [Math.min(8, (right - left) / 4), Math.min(6, (bottom - top) / 4)];
+  const [xs, ys] = [
+    [left + inX, (left + right) / 2, right - inX],
+    [top + inY, (top + bottom) / 2, bottom - inY],
+  ];
+  return ys.every((y) => xs.every((x) => asks.contains(document.elementFromPoint(x, y))));
+}
+
+/** The card of the open thread's approval that takes an answer now, if it can be read. */
+function answerableCard(approvalId: string): HTMLElement | null {
+  const cards = [...document.querySelectorAll<HTMLElement>("[data-approval-answerable]")];
+  return (
+    cards.find(
+      (card) =>
+        card.dataset.approvalAnswerable === approvalId &&
+        !card.closest("[inert], [hidden]") &&
+        (typeof card.checkVisibility !== "function" ||
+          card.checkVisibility({ checkVisibilityCSS: true })) &&
+        canBeRead(card),
+    ) ?? null
   );
 }
 
@@ -82,27 +122,26 @@ function covered(threadId: string): boolean {
 }
 
 /**
- * Where only requests and notices are: whatever stands over the message box, or
- * floats over the page. A new kind of card is covered by being there.
+ * Where the focus may rest while a chord is for the approval, besides its card
+ * and the page itself: controls that only show more of what is there, so that
+ * the chord can mean nothing to them. Add one only when that is true of it. Every
+ * other button may send, answer or approve something of its own, and nobody can
+ * list those (ADR-322).
  */
-const ASKS = ".q-dock-above > *, .q-ask, .q-notice-float, [data-sonner-toaster]";
-/** What a card anywhere else is made of. */
-const CARD = "section, article, form";
+const RESTS =
+  '.q-stream [aria-expanded]:not([aria-haspopup]), .q-stream .q-tool-detail, [role="tab"]';
 
-/**
- * Whether the focus is in a request, a card or a notice that is not `approvalId`'s
- * own. Its keys are for that one, whatever kind it is. Elsewhere (the transcript,
- * the panel) a part of the page is one when it has a primary button of its own.
- */
-function inAnotherRequest(approvalId: string): boolean {
+/** Whether a chord pressed now can only be meant for the approval on `card`. */
+function meansCard(card: HTMLElement): boolean {
   const at = focused();
-  const isOwn = (card: HTMLElement) => card.dataset.approvalAnswerable === approvalId;
-  const own = at?.closest<HTMLElement>("[data-approval-answerable]");
-  if (!at || (own && isOwn(own))) return false;
-  if (at.closest(ASKS)) return true;
-  const card = at.closest(CARD);
-  if (!card?.querySelector(".q-btn.primary")) return false;
-  return ![...card.querySelectorAll<HTMLElement>("[data-approval-answerable]")].some(isOwn);
+  // `contains` both ways: in the card, or on a part of the page that has it.
+  return (
+    at === null ||
+    at === document.body ||
+    card.contains(at) ||
+    at.contains(card) ||
+    at.matches(RESTS)
+  );
 }
 
 /**
@@ -111,7 +150,8 @@ function inAnotherRequest(approvalId: string): boolean {
  */
 export function approvalOnScreen(threadId: string): string | null {
   const approvalId = answerableApprovalIn(getState().logs[threadId]);
-  return approvalId && !beneath(threadId) && answerableCard(approvalId) ? approvalId : null;
+  if (!approvalId || beneath(threadId) || !answerableCard(approvalId)) return null;
+  return approvalId;
 }
 
 /** The approval in `threadId` the shortcuts may answer right now, and how; or null. */
@@ -119,8 +159,9 @@ export function approvalForShortcut(
   threadId: string,
 ): { approvalId: string; answer: (decision: "approve" | "deny") => void } | null {
   const approvalId = answerableApprovalIn(getState().logs[threadId]);
-  if (!approvalId || inTextField() || inAnotherRequest(approvalId)) return null;
-  if (covered(threadId) || !answerableCard(approvalId)) return null;
+  if (!approvalId || inTextField() || covered(threadId)) return null;
+  const card = answerableCard(approvalId);
+  if (!card || !meansCard(card)) return null;
   const answer = answers.get(approvalId);
   return answer ? { approvalId, answer } : null;
 }

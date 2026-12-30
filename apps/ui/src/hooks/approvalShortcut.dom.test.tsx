@@ -29,6 +29,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 import { approvalDrafts } from "@/lib/sideDrafts";
 import { getState, store } from "@/lib/store/appStore";
 import { type ApprovalItem, createThreadLog, type ThreadLog } from "@/lib/store/projection";
+import { coverApproval, installApprovalInSight } from "@/test/inSight";
 import { installPopupStubs } from "@/test/popups";
 import { useKeyboardShortcuts } from "./use-keyboard-shortcuts";
 
@@ -102,6 +103,12 @@ function Page({ box = "one" }: { box?: string }) {
         <textarea key={box} aria-label="message" />
         <button type="button">Remove chip</button>
       </fieldset>
+      <div className="q-stream">
+        <button type="button" aria-expanded={false}>
+          Tool call
+        </button>
+        <button type="button">Copy reply</button>
+      </div>
       <input aria-label="find" />
       {/* biome-ignore lint/a11y/useSemanticElements: the code editor's field is a div, as this one */}
       <div role="textbox" tabIndex={0} aria-label="editor" />
@@ -117,7 +124,10 @@ const message = () => screen.getByLabelText<HTMLTextAreaElement>("message");
 const press = (chord: typeof approve) =>
   fireEvent.keyDown(document.activeElement ?? document.body, chord);
 
-beforeAll(installPopupStubs);
+beforeAll(() => {
+  installPopupStubs();
+  installApprovalInSight();
+});
 beforeEach(() => answerApproval.mockClear());
 afterEach(() => {
   cleanup();
@@ -129,15 +139,57 @@ afterEach(() => {
 });
 
 describe("the approve and deny shortcuts", () => {
-  it("answer the approval on screen, from nowhere or from a button", () => {
+  it("answer the approval on screen, from nowhere, from its card or from what only unfolds", () => {
     seed(item("command"));
     render(<Page />);
     press(approve);
     expect(answerApproval).toHaveBeenLastCalledWith("t1", "ap", "approve");
-    screen.getByRole("button", { name: "Remove chip" }).focus();
+    screen.getByRole("button", { name: "Tool call" }).focus();
     press(deny);
     expect(answerApproval).toHaveBeenLastCalledWith("t1", "ap", "deny");
-    expect(answerApproval).toHaveBeenCalledTimes(2);
+    screen.getByRole("button", { name: /^Deny/ }).focus();
+    press(deny);
+    expect(answerApproval).toHaveBeenCalledTimes(3);
+  });
+
+  it("do nothing from any other button, whatever it is made of", () => {
+    seed(item("command"));
+    render(
+      <>
+        <Page />
+        <aside>
+          <form>
+            <button type="submit">Send</button>
+          </form>
+          <button type="button" aria-haspopup="menu" aria-expanded={false}>
+            More
+          </button>
+        </aside>
+      </>,
+    );
+    for (const name of ["Send", "More", "Remove chip", "Copy reply"]) {
+      screen.getByRole("button", { name }).focus();
+      press(approve);
+      press(deny);
+      expect(answerApproval, name).not.toHaveBeenCalled();
+    }
+  });
+
+  it("do nothing while something lies over the command, or the browser cannot say", () => {
+    seed(item("command"));
+    render(<Page />);
+    const notice = document.body.appendChild(document.createElement("div"));
+    coverApproval(notice);
+    press(approve);
+    expect(answerApproval).not.toHaveBeenCalled();
+    coverApproval(null);
+    const ask = document.elementFromPoint;
+    Reflect.deleteProperty(document, "elementFromPoint");
+    press(approve);
+    expect(answerApproval).not.toHaveBeenCalled();
+    document.elementFromPoint = ask;
+    press(approve);
+    expect(answerApproval).toHaveBeenCalledTimes(1);
   });
 
   it.each(["message", "find", "editor", "shell"])(
