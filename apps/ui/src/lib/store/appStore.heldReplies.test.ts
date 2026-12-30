@@ -251,6 +251,28 @@ describe("the computer a waiting reply is for", () => {
     ]);
   });
 
+  it("is named on its row also where storage says only after the hello that there is one", async () => {
+    fake.pinned.current = null;
+    keep({ identity: { target: null, hostKey: "journal:jrn_a" }, status: "gaveUp" });
+    const getItem = Storage.prototype.getItem;
+    const busy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+    ) {
+      if (key.startsWith(HELD)) throw new Error("the disk is busy");
+      return getItem.call(this, key);
+    });
+    const other = await openWindow();
+    other.connect("jrn_b");
+    await settled();
+    expect(other.rows()).toEqual([]);
+    busy.mockRestore();
+    const why = expect.stringContaining("another computer");
+    await vi.waitFor(() => expect(other.rows()).toMatchObject([{ unsent: true, why }]), {
+      timeout: 4_000,
+    });
+  });
+
   it("is not taken for the same one where the daemon is too old to say which it is", async () => {
     fake.pinned.current = null;
     keep({ identity: { target: null, hostKey: null } });
