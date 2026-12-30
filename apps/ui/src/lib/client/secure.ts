@@ -214,6 +214,8 @@ export type RemoteTransportConfig = {
   machineId: string;
   /** Storage key for the resume ticket, so machines do not share tickets. */
   sessionKey?: string;
+  /** Asked right before a ticket is kept under `sessionKey`; false keeps none. */
+  keepTicket?: (() => boolean) | null;
   /**
    * The machine's latest candidate paths. Read on every re-dial, so an
    * address the daemon republished (a new DHCP lease, Wi-Fi to Ethernet)
@@ -2183,6 +2185,7 @@ export class SecureTransport implements Transport {
   }
 
   private persistSession(session: StoredSession): void {
+    if (this.options.remote?.keepTicket?.() === false) return;
     void writeJson(this.sessionKey, session);
   }
 }

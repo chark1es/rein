@@ -147,6 +147,7 @@ import {
   resetConnectSession,
   setConnectClient,
 } from "./session";
+import { clearTicketMachines, ticketMachineIds } from "./sessionTickets";
 import {
   noteMachineSwitch,
   noteMachines,
@@ -976,13 +977,15 @@ async function consumePendingDeepLinks(): Promise<void> {
 
 /**
  * Connect machines whose resume tickets were issued to the current key, also
- * before the account was read: the ones dialed from the last launch's record,
- * and the ones removed here since.
+ * before the account was read: the ones this device keeps a ticket for, the
+ * ones dialed from the last launch's record, and the ones removed here since.
  */
 function knownMachineIds(): string[] {
   const state = remoteStore.getState();
   const ids = new Set([...state.machines, ...state.linkedMachines].map((machine) => machine.id));
-  for (const id of [...savedMachineIds(), ...removedMachines()]) ids.add(id);
+  for (const id of [...ticketMachineIds(), ...savedMachineIds(), ...removedMachines()]) {
+    ids.add(id);
+  }
   const active = readActiveRemote();
   if (active) ids.add(active.machineId);
   return [...ids];
@@ -2181,6 +2184,7 @@ function endLocalSession(): void {
   // A recording kept for dictation's Try again was said in this account.
   dropFailedRecording();
   forgetMachineSessions(knownMachineIds());
+  clearTicketMachines();
   claimedMachines.clear();
   resetConnectSession();
   clearActiveRemote();

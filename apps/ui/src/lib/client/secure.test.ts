@@ -2181,6 +2181,30 @@ describe("secure transport and the stored ticket", () => {
     });
   });
 
+  it("keeps no ticket once its account left this device (ADR-297)", async () => {
+    await withSockets(async () => {
+      let signedIn = true;
+      start({
+        remote: {
+          ...remote([{ kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" }], "test.left"),
+          keepTicket: () => signedIn,
+        },
+      });
+      await waitFor(() => cores.length === 1);
+      const ticket = (cores[0] as FakeCore).callbacks.ticket as (token: string) => void;
+      ticket("55".repeat(32));
+      await flush();
+      expect(secrets.store.get("test.left")).toContain("55".repeat(32));
+
+      // Signed out in another tab, which took the ticket; the session goes on here.
+      signedIn = false;
+      secrets.store.delete("test.left");
+      ticket("66".repeat(32));
+      await flush();
+      expect(secrets.store.has("test.left")).toBe(false);
+    });
+  });
+
   it("lets the engine's own close decide when it ends the session inside path_closed", async () => {
     await withSockets(async () => {
       secrets.store.set(

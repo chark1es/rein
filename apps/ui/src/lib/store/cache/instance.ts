@@ -53,7 +53,8 @@ function markForgotten(): void {
   }
 }
 
-function forgottenElsewhere(): boolean {
+/** Whether another tab signed this device out since this one was loaded or signed out itself. */
+export function signedOutElsewhere(): boolean {
   const mark = forgottenMark();
   return mark !== null && mark !== knownMark;
 }
@@ -185,7 +186,7 @@ async function forgetImagesOf(hostKey: string): Promise<void> {
  * equals nothing: no save of this tab passes its check again.
  */
 export function savedThreadsEpoch({ target, hostKey }: SaveScope = {}): number {
-  if (forgottenElsewhere()) return Number.NaN;
+  if (signedOutElsewhere()) return Number.NaN;
   return (
     epoch +
     (target ? (targetEpochs.get(target) ?? 0) : 0) +
