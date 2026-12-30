@@ -20,7 +20,7 @@ import {
   setSignedOutElsewhere,
   targetExpired,
 } from "../refusals";
-import { IMAGES, indexedDbBackend } from "./backend";
+import { closeDatabasesWhile, guarded, IMAGES, indexedDbBackend } from "./backend";
 import type { Pass } from "./fence";
 import { tellThreadsForgotten } from "./forgotten";
 import {
@@ -79,6 +79,19 @@ export function signedOutElsewhere(): boolean {
 }
 setSignedOutElsewhere(signedOutElsewhere);
 
+/** Somebody signed in here after that. The databases stay closed until the page is loaded again. */
+let isOver = false;
+
+/**
+ * Whether this page is left over from a session that another tab ended. What the
+ * databases hold is the next one's then, also once that is this page's own: what it
+ * knows of them, and its connections' leave to write, is from before.
+ */
+export function isLeftOver(): boolean {
+  return isOver || signedOutElsewhere();
+}
+closeDatabasesWhile(isLeftOver);
+
 /** The last sign-out this tab knows of: what it keeps for the account is kept under it. */
 export function accountMark(): string | null {
   return knownMark;
@@ -122,7 +135,7 @@ export function reachSaved(target: string | null, hostKey: string): Pass | null 
 export function savedThreads(): ThreadCache | null {
   if (threadCache === undefined) {
     const backend = indexedDbBackend();
-    threadCache = backend ? new ThreadCache(backend) : null;
+    threadCache = backend ? new ThreadCache(guarded(backend)) : null;
     // The app asks for its saved threads as it starts.
     if (backend) startKeptWork();
     if (threadCache) followHosts(threadCache);
@@ -168,7 +181,7 @@ function savedImages(): ImageCache | null {
     const phone =
       typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
     imageCache = backend
-      ? new ImageCache(backend, phone ? PHONE_IMAGE_LIMITS : DESKTOP_IMAGE_LIMITS)
+      ? new ImageCache(guarded(backend), phone ? PHONE_IMAGE_LIMITS : DESKTOP_IMAGE_LIMITS)
       : null;
     // Threads can go without this build seeing it (an older one signed out):
     // what they left is dropped before anything is read.
@@ -246,6 +259,8 @@ export async function saveImage(
 export async function forgetSavedThreads(): Promise<void> {
   tellThreadsForgotten(() => true);
   markForgotten();
+  // They are emptied, and this page starts anew with them.
+  isOver = false;
   endRefusals((target) => target.startsWith("machine:"));
   const work = forgetAllWork();
   // Both start now, whoever waits for this; the images not only through hosts
@@ -273,9 +288,11 @@ export function leaveSavedThreads(): void {
 
 /**
  * Somebody signs in in this tab: what is stored is this tab's again, also when
- * another one had signed it out. What it kept a pass for before stays refused.
+ * another one had signed it out. The databases only once the page is loaded again
+ * ({@link isLeftOver}).
  */
 export function joinStoredAccount(): void {
+  isOver ||= signedOutElsewhere();
   knownMark = forgottenMark();
 }
 
@@ -334,7 +351,8 @@ export async function leaveReplacedPairing(target: string): Promise<void> {
 export async function forgetLongRefused(): Promise<void> {
   // What is stored is the next session's once another tab signed this device out.
   if (signedOutElsewhere() || expiredTargets().length === 0) return;
-  // Asked again as each runs: another tab may just have been accepted.
+  // Asked again as each runs: another tab may just have been accepted. One that waits
+  // past a sign-out in another tab finds the databases closed.
   const origins = dropWorkOrigins((target) => targetExpired(target));
   await savedThreads()
     ?.leaveTargets((target) => targetExpired(target))

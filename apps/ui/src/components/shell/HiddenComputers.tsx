@@ -1,5 +1,12 @@
 import { KeyRoundIcon } from "lucide-react";
-import { type ComponentProps, useEffect, useMemo, useReducer, useState } from "react";
+import {
+  type ComponentProps,
+  useEffect,
+  useMemo,
+  useReducer,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
 
 import { LazyModalOverlay, unsentDialog } from "@/components/shell/lazyDialogs";
@@ -25,11 +32,11 @@ import {
   undeliveredReplies,
   useApp,
 } from "@/lib/store/appStore";
-import { hereSince } from "@/lib/store/cache/instance";
+import { hereSince, signedOutElsewhere } from "@/lib/store/cache/instance";
 import { useUnsentWork } from "@/lib/store/cache/keptWork";
 import { keptComputers, ownersOf } from "@/lib/store/keptComputers";
 import { LOCAL_MACHINE } from "@/lib/store/machines";
-import { keptDataAccess, type Refusal, useRefusals } from "@/lib/store/refusals";
+import { keptDataAccess, onRefusalsChange, type Refusal, useRefusals } from "@/lib/store/refusals";
 import type { Unsent, UnsentDialog } from "./UnsentDialog";
 
 /** What was written for one computer, besides its replies, and is out of reach. */
@@ -181,10 +188,15 @@ function useUnsureHosts(): readonly UnsureHost[] {
  * The one in front is named by the connection notice already, so here it
  * stands only for such words. It sits after the thread list, with the other
  * late notices (ADR-299).
+ *
+ * None in a window whose session another one ended: the words kept here are the next
+ * session's by then, and this one's refusals say nothing of them.
  */
 export function HiddenComputers() {
   const refusals = useRefusals();
   const unsure = useUnsureHosts();
+  const isOver = useSyncExternalStore(onRefusalsChange, signedOutElsewhere, signedOutElsewhere);
+  if (isOver) return null;
   return (
     <>
       {Object.entries(refusals).map(([target, refusal]) => (

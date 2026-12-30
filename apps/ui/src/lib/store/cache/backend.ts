@@ -128,6 +128,51 @@ function storageError(kind: string): Error {
   return new Error(`thread cache: ${kind}`);
 }
 
+let isClosed: () => boolean = () => false;
+
+/** `instance.ts` says since when this page may not use what is stored ({@link guarded}). */
+export function closeDatabasesWhile(ask: () => boolean): void {
+  isClosed = ask;
+}
+
+/** Whether what is stored is another session's, which another window began (ADR-321). */
+export const areDatabasesClosed = (): boolean => isClosed();
+
+/**
+ * A backend that answers nothing and changes nothing once the databases are closed to
+ * this page. It asks as each call starts and again with the rows in hand, a change
+ * inside its own transaction: what was asked for can have waited for its turn since. A
+ * `reset` goes through: a page empties a database only as it ends its own session.
+ */
+export function guarded(backend: CacheBackend): CacheBackend {
+  const ask = () => {
+    if (isClosed()) throw storageError("signed out in another window");
+  };
+  const read = async <T>(rows: () => Promise<T>): Promise<T> => {
+    ask();
+    const found = await rows();
+    ask();
+    return found;
+  };
+  return {
+    get: <T extends CacheRow>(store: CacheStoreName, key: string) =>
+      read(() => backend.get<T>(store, key)),
+    getAll: <T extends CacheRow>(store: CacheStoreName) => read(() => backend.getAll<T>(store)),
+    put: (store, row) => read(() => backend.put(store, row)),
+    delete: (store, key) => read(() => backend.delete(store, key)),
+    change: (index, decide, also, rows) =>
+      read(() =>
+        backend.change(
+          index,
+          (found, others) => (isClosed() ? null : decide(found, others)),
+          also,
+          rows,
+        ),
+      ),
+    reset: (store, row, stays) => backend.reset(store, row, stays),
+  };
+}
+
 /** The IndexedDB database that holds saved threads. Never holds a secret. */
 export const THREAD_CACHE_DB = "rein-thread-cache";
 /** The one that holds chat images (ADR-297). */

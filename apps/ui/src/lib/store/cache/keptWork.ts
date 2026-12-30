@@ -27,7 +27,14 @@ import { textPrint } from "@/lib/textPrint";
 import { storedReplyIds } from "../heldReplies";
 import { LOCAL_MACHINE, type MachineKey, sshIdOf } from "../machines";
 import { keptDataAccess, onRefusalsChange, targetExpired } from "../refusals";
-import { type CacheBackend, type CacheRow, indexedDbBackend, WORK } from "./backend";
+import {
+  areDatabasesClosed,
+  type CacheBackend,
+  type CacheRow,
+  guarded,
+  indexedDbBackend,
+  WORK,
+} from "./backend";
 import {
   allows,
   type Began,
@@ -174,7 +181,15 @@ const isExpired = (row: { updatedAt: number }) => Date.now() - row.updatedAt > D
 // The database, and the other windows
 // ---------------------------------------------------------------------------
 
-type Database = { backend: CacheBackend; fence: Fence };
+type Database = {
+  backend: CacheBackend;
+  /**
+   * For {@link ReplyClaim}s alone, also in a window left over from a session that ended:
+   * the reply stays on the device, and what became of it here keeps others from sending it.
+   */
+  forClaims: CacheBackend;
+  fence: Fence;
+};
 
 let database: Database | null | undefined;
 let queue: Promise<unknown> = Promise.resolve();
@@ -197,8 +212,9 @@ function rowsChanged(): void {
 
 function openDatabase(): Database | null {
   if (database !== undefined) return database;
-  const backend = indexedDbBackend(undefined, WORK);
-  database = backend && { backend, fence: new Fence(backend, "workIndex") };
+  const forClaims = indexedDbBackend(undefined, WORK);
+  const backend = forClaims && guarded(forClaims);
+  database = backend && { backend, forClaims, fence: new Fence(backend, "workIndex") };
   if (database && typeof window !== "undefined") {
     void dropExpired();
     setInterval(() => void dropExpired(), KEPT_WORK_EXPIRY_MS);
@@ -598,7 +614,9 @@ export function useUnsentWork(target: string): {
         (found) => {
           if (live) setUnsent(found.filter(({ text }) => text.trim() !== ""));
         },
-        () => undefined,
+        () => {
+          if (live && areDatabasesClosed()) setUnsent([]);
+        },
       );
     };
     windows();
@@ -610,6 +628,7 @@ export function useUnsentWork(target: string): {
     };
   }, [target]);
   const discard = useCallback(({ id, revision }: UnsentWork) => {
+    if (areDatabasesClosed()) return;
     for (const store of stores) store.discarded(id);
     void inTurn(({ backend }) =>
       backend.change("workIndex", (rows) => {
@@ -652,9 +671,9 @@ export type ReplyLeave = "mine" | "taken" | "over";
  */
 export async function mayReplyGo(id: string, isOnce: boolean): Promise<ReplyLeave> {
   const answer: { leave?: ReplyLeave } = {};
-  await inTurn(async ({ backend, fence }) => {
+  await inTurn(async ({ forClaims, fence }) => {
     const account = await fence.take([]);
-    return backend.change("workIndex", (rows) => {
+    return forClaims.change("workIndex", (rows) => {
       const claim = claims(rows).find((row) => row.key === claimKey(id));
       if (claim) answer.leave = claim.over ? "over" : claim.takenBy === page ? "mine" : "taken";
       else if (!isOnce) answer.leave = "mine";
@@ -683,8 +702,8 @@ export async function endReply(id: string, how: "discarded" | "accepted"): Promi
     over: true,
     ...(how === "accepted" ? { accepted: true } : {}),
   };
-  await inTurn(({ backend }) =>
-    backend.change("workIndex", (rows) => {
+  await inTurn(({ forClaims }) =>
+    forClaims.change("workIndex", (rows) => {
       // A window that did not hear of the answer discards its row: a daemon has it still.
       const there = claims(rows).find(({ key }) => key === row.key);
       if (there?.accepted && !row.accepted) return null;
@@ -695,7 +714,7 @@ export async function endReply(id: string, how: "discarded" | "accepted"): Promi
 
 /** Whether {@link endReply} was called for it. False where storage does not say. */
 export function isReplyOver(id: string): Promise<boolean> {
-  return inTurn(({ backend }) => backend.get<ReplyClaim>("workIndex", claimKey(id))).then(
+  return inTurn(({ forClaims }) => forClaims.get<ReplyClaim>("workIndex", claimKey(id))).then(
     (claim) => claim?.over === true,
     () => false,
   );
@@ -712,8 +731,8 @@ export async function unclaimReply(id: string): Promise<void> {
 }
 
 async function dropClaim(id: string, isIt: (claim: ReplyClaim) => boolean): Promise<void> {
-  await inTurn(({ backend }) =>
-    backend.change("workIndex", (rows) => {
+  await inTurn(({ forClaims }) =>
+    forClaims.change("workIndex", (rows) => {
       const claim = claims(rows).find((row) => row.key === claimKey(id));
       return claim && isIt(claim) ? { drop: [{ store: "workIndex", key: claim.key }] } : null;
     }),
@@ -1199,7 +1218,7 @@ export function createKeptWork<T>(
         try {
           return await readAll(owner, parts);
         } catch {
-          if (openDatabase() === null) return [];
+          if (openDatabase() === null || areDatabasesClosed()) return [];
           await new Promise((resolve) => setTimeout(resolve, wait));
         }
       }
