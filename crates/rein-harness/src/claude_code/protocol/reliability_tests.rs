@@ -1084,3 +1084,30 @@ fn a_switched_session_still_settles_the_original_sessions_tasks() {
         |event| matches!(event, HarnessEvent::BackgroundWork { tasks, .. } if tasks.is_empty())
     ));
 }
+
+#[test]
+fn each_sessions_inventory_can_retire_only_its_own_commands() {
+    let mut parser = ClaudeStreamParser::new();
+    let inventory = |session: &str, ids: &[&str]| {
+        let tasks: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"task_type":"local_bash","task_id":id}))
+            .collect();
+        serde_json::json!({"type":"system","subtype":"background_tasks_changed","session_id":session,"tasks":tasks}).to_string()
+    };
+    parser.push_line(r#"{"type":"system","subtype":"init","session_id":"one"}"#);
+    parser.push_line(&inventory("one", &["old", "reused"]));
+    parser.push_line(r#"{"type":"system","subtype":"init","session_id":"two"}"#);
+    parser.push_line(r#"{"type":"system","subtype":"task_started","session_id":"two","task_type":"local_bash","task_id":"reused"}"#);
+    let events = parser.push_line(&inventory("two", &["new", "reused"]));
+    assert!(events.iter().any(
+        |event| matches!(event, HarnessEvent::BackgroundWork { tasks, .. } if tasks.len() == 3)
+    ));
+    let events = parser.push_line(&inventory("one", &[]));
+    assert!(events.iter().any(|event| matches!(event, HarnessEvent::BackgroundWork { tasks, .. } if tasks.len() == 2 && tasks.iter().all(|task| task.task_id != "old"))));
+    assert!(parser.push_line(&inventory("one", &["old"])).is_empty());
+    let events = parser.push_line(&inventory("two", &[]));
+    assert!(events.iter().any(
+        |event| matches!(event, HarnessEvent::BackgroundWork { tasks, .. } if tasks.is_empty())
+    ));
+}

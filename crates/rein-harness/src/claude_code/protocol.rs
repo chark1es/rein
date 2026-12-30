@@ -781,6 +781,7 @@ impl ClaudeStreamParser {
                 "background_tasks_changed" => {
                     if let (Some(session), Some(own)) = (&system.session_id, &self.session_id)
                         && session != own
+                        && !self.retired_sessions.contains(session)
                     {
                         return Vec::new();
                     }
@@ -873,7 +874,17 @@ impl ClaudeStreamParser {
                 }
             }
         }
-        events.extend(self.background.observe_line(line));
+        // An inventory replaces only its session's commands. A previous
+        // session may still retire a command, but cannot add one or close
+        // a task whose id has since been reused.
+        events.extend(self.background.observe_line(line, |session, id| {
+            let current = self.session_id.as_deref();
+            let owner = self
+                .task_runs
+                .get(id)
+                .and_then(|run| run.session.as_deref());
+            session.or(current) == owner.or(current)
+        }));
         events.extend(self.subagents.observe_line(line, Utc::now()));
         if prune_runs {
             self.task_runs

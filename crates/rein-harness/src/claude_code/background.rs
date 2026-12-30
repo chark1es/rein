@@ -255,13 +255,19 @@ impl BackgroundTracker {
 
     /// Reads one stdout line for background facts. Returns the new roster
     /// when it changed.
-    pub(crate) fn observe_line(&mut self, line: &str) -> Option<HarnessEvent> {
+    pub(crate) fn observe_line(
+        &mut self,
+        line: &str,
+        owns_command: impl Fn(Option<&str>, &str) -> bool,
+    ) -> Option<HarnessEvent> {
         if !self.may_carry_fact(line) {
             return None;
         }
         let frame: Value = serde_json::from_str(line).ok()?;
         let changed = match frame.get("type").and_then(Value::as_str) {
-            Some("system") => self.on_system(&frame),
+            Some("system") => {
+                self.on_system(&frame, |id| owns_command(frame["session_id"].as_str(), id))
+            }
             Some("assistant") => {
                 self.on_assistant(&frame);
                 false
@@ -339,7 +345,7 @@ impl BackgroundTracker {
             || !self.cron_delete_calls.is_empty()
     }
 
-    fn on_system(&mut self, frame: &Value) -> bool {
+    fn on_system(&mut self, frame: &Value, owns: impl Fn(&str) -> bool) -> bool {
         match frame.get("subtype").and_then(Value::as_str) {
             Some("task_started") => {
                 let Some(task_id) = string_field(frame, "task_id") else {
@@ -413,7 +419,9 @@ impl BackgroundTracker {
                     let Some(task_id) = string_field(entry, "task_id") else {
                         continue;
                     };
-                    if entry.get("task_type").and_then(Value::as_str) != Some(COMMAND_TASK_TYPE) {
+                    if !owns(&task_id)
+                        || entry.get("task_type").and_then(Value::as_str) != Some(COMMAND_TASK_TYPE)
+                    {
                         continue;
                     }
                     let previous = self.tasks.get(&task_id);
@@ -430,8 +438,8 @@ impl BackgroundTracker {
                     );
                 }
                 let before = self.tasks.clone();
-                self.tasks.retain(|_, task| {
-                    !matches!(task.kind, WaitTaskKind::Command | WaitTaskKind::Monitor)
+                self.tasks.retain(|id, task| {
+                    !owns(id) || !matches!(task.kind, WaitTaskKind::Command | WaitTaskKind::Monitor)
                 });
                 for (task_id, task) in commands.into_iter().take(MAX_TASKS) {
                     self.tasks.insert(task_id, task);
@@ -1216,7 +1224,7 @@ mod tests {
         let mut tracker = BackgroundTracker::default();
         tracker.note_prompt_echo();
         assert_eq!(tracker.turn(), Some(TurnOwner::Rein));
-        tracker.observe_line(&tool_use("toolu_wake", "ScheduleWakeup"));
+        tracker.observe_line(&tool_use("toolu_wake", "ScheduleWakeup"), |_, _| true);
         let stop = serde_json::json!({
             "type": "user",
             "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_wake"}]},
@@ -1224,7 +1232,7 @@ mod tests {
         })
         .to_string();
         // Nothing was scheduled, so nothing changed.
-        assert!(tracker.observe_line(&stop).is_none());
+        assert!(tracker.observe_line(&stop, |_, _| true).is_none());
         assert_eq!(tracker.wakeup_at, None);
     }
 }
