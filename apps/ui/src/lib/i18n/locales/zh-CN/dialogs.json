@@ -222,6 +222,7 @@
     },
     "noCommitYet": "尚无提交",
     "before": "之前：{{place}}",
+    "fetchesFrom": "获取地址：{{url}}",
     "now": "现在：{{place}}",
     "noDestination": {
       "several": "此工作区有多个远程仓库，rein 不会猜测推送目标：其中没有 origin，或者所选的远程仓库有多个地址。请在终端中选择一个，然后刷新：",

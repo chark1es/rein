@@ -227,6 +227,7 @@
     },
     "noCommitYet": "no commit yet",
     "before": "Before: {{place}}",
+    "fetchesFrom": "Fetches from {{url}}",
     "now": "Now: {{place}}",
     "noDestination": {
       "several": "This workspace has several remotes, and rein does not guess where a push goes: none is origin, or the chosen one has more than one address. Choose one in a terminal, then refresh:",

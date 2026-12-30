@@ -222,6 +222,7 @@
     },
     "noCommitYet": "コミットなし",
     "before": "以前: {{place}}",
+    "fetchesFrom": "取得元: {{url}}",
     "now": "現在: {{place}}",
     "noDestination": {
       "several": "このワークスペースには複数のリモートがあり、rein はプッシュ先を推測しません。origin がないか、選ばれたリモートに複数のアドレスがあります。ターミナルで選んでから、更新してください:",

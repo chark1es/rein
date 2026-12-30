@@ -22649,7 +22649,7 @@ every push, including on Windows. Hooks see the ID as the source ref.
    generated message then wait, and the person goes back to the staged files or
    takes everything on purpose. The same goes for a file that is not among
    the changes just now, where the others cannot be named: it can be back by the
-   time Git looks. The header's button takes every file, so it opens the panel
+   time Git looks, among the staged files alone as well. The header's button takes every file, so it opens the panel
    for as long as anything is left out, changed just now or not.
 10. **A lost answer is no look.** After a push, a commit or an opened pull
    request nobody confirmed, the status is read again like a hint: another
@@ -23457,7 +23457,9 @@ leaving it untouched can lose a person's earlier selection of hunks.
 Compare the captured branch, tip and applicable remote with the confirmation.
 Status includes the redacted fetch address when it differs from the push
 address. Pull requires that separate confirmation before fetching, so an
-older client can only pull from a remote with one shared address.
+older client can only pull from a remote with one shared address. The button's
+tip and its menu show that address before the press. A refusal shows the
+daemon's own words with what changed: only they say how to inspect a kept index.
 Check again at the write, including the first attempt. Push one explicit object
 to the named branch. Never repeat a real push after an uncertain result.
 Record the original commit with a transaction-specific reflog action. Enable

@@ -69,7 +69,7 @@ import {
   unreadAction,
   unreadMenu,
 } from "./logic";
-import { placeText } from "./place";
+import { fetchText, placeText } from "./place";
 import {
   askGitQuestion,
   carryExclusions,
@@ -123,6 +123,13 @@ const notRepositories = new Map<string, true>();
 
 /** A failure stays up long enough to read what finished and what did not. */
 const FAILURE_TOAST_MS = 15_000;
+
+/**
+ * The daemon's own words, and what is different now where that is known. Both: only
+ * the daemon can say how to look at the staging it kept.
+ */
+const withRefusal = (error: string, refusal: { text: string | null } | null): string =>
+  refusal?.text ? joinSentences([sentence(error), refusal.text]) : error;
 
 /** Ends a message from git or the forge as a sentence, so a note can follow it. */
 function sentence(text: string): string {
@@ -476,7 +483,7 @@ function ThreadGitActions({
             ? t("git.pushUnconfirmed")
             : finishedNote(outcome.done, outcome.step === "commit" ? null : outcome.step);
           if (outcome.uncertain) void refresh(true);
-          const error = refusal?.text ?? shown(outcome.error);
+          const error = withRefusal(shown(outcome.error), refusal);
           const question = {
             kind: "message",
             action,
@@ -610,7 +617,7 @@ function ThreadGitActions({
       const refusal = isConflict(cause) ? await whyRefused(pin, step === "pulling") : null;
       pushToast({
         title: t(step === "pulling" ? "gitButton.failed.pull" : "gitButton.failed.branch"),
-        description: refusal?.text ?? shown(describeError(cause)),
+        description: withRefusal(shown(describeError(cause)), refusal),
         variant: "error",
         ttlMs: FAILURE_TOAST_MS,
         ...(refusal ? { action: lookAction({ kind: "look", from }) } : {}),
@@ -774,7 +781,15 @@ function ThreadGitActions({
   const idleReason =
     phase !== null ? null : paused ? t("gitButton.hint.approval") : hintText(quick);
   /** What it takes along and where that goes, before anybody presses. */
-  const place = status && quick.kind === "run" && phase === null ? placeText(t, status) : null;
+  const fetches = status && fetchText(t, status);
+  const place =
+    !status || phase !== null
+      ? null
+      : quick.kind === "run"
+        ? placeText(t, status)
+        : quick.kind === "pull"
+          ? fetches
+          : null;
 
   const button = showButton ? (
     <fieldset
@@ -837,7 +852,11 @@ function ThreadGitActions({
                 )
               }
               disabled={item.disabledReason !== null}
-              {...(item.disabledReason ? { description: reasonText(item.disabledReason) } : {})}
+              {...(item.disabledReason
+                ? { description: reasonText(item.disabledReason) }
+                : item.id === "pull" && fetches
+                  ? { description: fetches }
+                  : {})}
               {...press.item(JSON.stringify([item, asked]), () => onMenuItem(item))}
             >
               {item.id === "pr" && intoRepo
