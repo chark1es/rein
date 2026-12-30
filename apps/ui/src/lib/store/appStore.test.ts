@@ -31,8 +31,8 @@ const fake = vi.hoisted(() => {
     queueRevisions: false,
     // Which computer the connection reached, as the real client numbers them.
     computer: 1,
-    // How often that came back without the history this app had read (ADR-321).
-    historiesLost: 0,
+    // Which run of its daemon answers (ADR-321).
+    history: "run_1",
     // Whether the daemon reads a thread's newest turns first (ADR-229).
     threadTail: false,
   };
@@ -1098,9 +1098,8 @@ describe("idempotent starts (ADR-062)", () => {
     expect(getState().pendingCreates).toEqual([]);
   });
 
-  describe("on a computer that went back to a backup (ADR-321)", () => {
-    /** The answer is lost, and what comes back does not go on from what was read. */
-    const loseHistory = () => {
+  describe("once another run of the daemon answers (ADR-321)", () => {
+    const loseAnswer = () => {
       fake.request.mockImplementationOnce(async () => {
         setConnection("offline");
         throw new ReinRequestError(clientProto("internal", "closed"));
@@ -1112,15 +1111,15 @@ describe("idempotent starts (ADR-062)", () => {
       );
 
     beforeEach(() => {
-      fake.client.historiesLost = 2;
+      fake.client.history = "run_1";
       store.setState({ ...getState(), savedData: null, lastSyncAt: 1, loadingThreads: false });
     });
 
     it("does not ask again, and says that nobody knows", async () => {
-      loseHistory();
+      loseAnswer();
       const started = startThread({ ...input, startId: "start-forgotten" });
       await vi.waitFor(() => expect(creates()).toHaveLength(1));
-      fake.client.historiesLost += 1;
+      fake.client.history = "run_2";
       setConnection("online");
       expect(await started).toMatchObject({ ok: false });
       expect(creates()).toHaveLength(1);
@@ -1129,11 +1128,11 @@ describe("idempotent starts (ADR-062)", () => {
       expect(lastToast()?.description).not.toContain("Nothing is running");
     });
 
-    it("finds its thread in the list where the gap was only too long", async () => {
-      loseHistory();
+    it("finds its thread in the list, as after most restarts", async () => {
+      loseAnswer();
       const started = startThread({ ...input, startId: "start-listed" });
       await vi.waitFor(() => expect(creates()).toHaveLength(1));
-      fake.client.historiesLost += 1;
+      fake.client.history = "run_2";
       const { summary } = created("th_listed", "start-listed");
       store.setState({ ...getState(), threads: { ...getState().threads, th_listed: summary } });
       setConnection("online");
@@ -1141,6 +1140,17 @@ describe("idempotent starts (ADR-062)", () => {
       expect(creates()).toHaveLength(1);
       expect(getState().pendingCreates).toEqual([]);
       expect(getState().threads.th_listed).toBeDefined();
+    });
+
+    it("sends one that was saved with its draft only to the run that got it", async () => {
+      const saved = { ...input, startId: "start-saved" };
+      expect(await startThread({ ...saved, sentTo: "run_0" })).toMatchObject({ ok: false });
+      expect(creates()).toEqual([]);
+      expect(lastToast()?.title).toBe("The thread may have started on start_host.");
+
+      fake.request.mockImplementationOnce(async () => created("th_saved", "start-saved"));
+      expect(await startThread({ ...saved, sentTo: "run_1" })).toEqual({ ok: true });
+      expect(creates()).toHaveLength(1);
     });
   });
 
@@ -3238,7 +3248,7 @@ describe("the send outbox (ADR-093)", () => {
       hosts: {},
       localHostId: "outbox_host",
     });
-    fake.client.historiesLost = 0;
+    fake.client.history = "run_1";
     setConnection("online");
   });
 
@@ -3281,24 +3291,22 @@ describe("the send outbox (ADR-093)", () => {
     expect(pending()[0]).toMatchObject({ id: `item_client_${id}`, sending: false, waiting: false });
   });
 
-  describe("a computer that went back to a backup (ADR-321)", () => {
-    /** The answer is lost, and the connection comes back with `lost` more histories gone. */
-    const loseAnswer = async (text: string, lost: number) => {
+  describe("once another run of the daemon answers (ADR-321)", () => {
+    /** The answer is lost, and `run` is there as the connection comes back. */
+    const loseAnswer = async (text: string, run: string) => {
       fake.request.mockImplementationOnce(async () => {
         setConnection("offline");
         throw dropped();
       });
       expect(await sendMessage(threadId, text)).toBe("queued");
       fake.request.mockResolvedValue(accepted);
-      fake.client.historiesLost += lost;
+      fake.client.history = run;
       setConnection("online");
       await settle();
     };
 
-    it("gets no message again whose id it may have lost, until the person asks", async () => {
-      // One lost before the first copy went says nothing of this message.
-      fake.client.historiesLost = 3;
-      await loseAnswer("into the lost history", 1);
+    it("sends it no message that may have arrived, until the person asks", async () => {
+      await loseAnswer("for the run before", "run_2");
       expect(sends()).toHaveLength(1);
       expect(pending()).toMatchObject([{ unsent: true, uncertain: true }]);
 
@@ -3309,35 +3317,48 @@ describe("the send outbox (ADR-093)", () => {
       expect(second?.client_message_id).not.toBe(first?.client_message_id);
     });
 
-    it("gets it again under its id where the history goes on", async () => {
-      fake.client.historiesLost = 3;
-      await loseAnswer("after an ordinary restart", 0);
+    it("sends the same run the same message under its id", async () => {
+      await loseAnswer("after a short drop", "run_1");
       const [first, second] = sends();
       expect(second?.client_message_id).toBe(first?.client_message_id);
       expect(pending()).toMatchObject([{ sending: false }]);
     });
 
-    it("gets none from before the app was opened again either", async () => {
+    it("sends it one that never left", async () => {
+      setConnection("offline");
+      await sendMessage(threadId, "written while it was away");
+      fake.request.mockResolvedValue(accepted);
+      fake.client.history = "run_2";
+      setConnection("online");
+      await settle();
+      expect(sends().map((body) => body.text)).toEqual(["written while it was away"]);
+    });
+
+    it.each([
+      ["run_1", 2],
+      ["run_2", 1],
+    ])("goes by it also after the app was opened again (%s)", async (run, copies) => {
       setHeldReplyStorageForTests(memoryStorage());
       fake.request.mockImplementationOnce(async () => {
         setConnection("offline");
         throw dropped();
       });
-      await sendMessage(threadId, "sent by an earlier run");
-      expect(heldReplies()).toEqual([expect.objectContaining({ maybeSent: true })]);
+      await sendMessage(threadId, "sent by an earlier page");
+      expect(heldReplies()).toEqual([
+        expect.objectContaining({ maybeSent: true, sentTo: "run_1" }),
+      ]);
       resetOutboxForTests();
       store.setState({
         ...getState(),
         logs: { [threadId]: { ...createThreadLog(), loaded: true } },
       });
-      // The new run's first subscribe went on from the saved cursor, and could not.
-      fake.client.historiesLost = 1;
+      fake.client.history = run;
       fake.request.mockResolvedValue(accepted);
       restoreHeldReplies();
       setConnection("online");
       await settle();
-      expect(sends()).toHaveLength(1);
-      expect(pending()).toMatchObject([{ unsent: true, uncertain: true }]);
+      expect(sends()).toHaveLength(copies);
+      if (copies === 1) expect(pending()).toMatchObject([{ unsent: true, uncertain: true }]);
     });
 
     it("is asked about right before a copy is written, too", async () => {
@@ -3353,7 +3374,7 @@ describe("the send outbox (ADR-093)", () => {
       });
       await vi.advanceTimersByTimeAsync(5_000);
       expect(mayGo?.()).toBe(true);
-      fake.client.historiesLost += 1;
+      fake.client.history = "run_2";
       expect(mayGo?.()).toBe(false);
     });
   });

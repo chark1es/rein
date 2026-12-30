@@ -16,7 +16,7 @@
     "failed": "Couldn't start the thread on {{host}}.",
     "nothingRunning": "Nothing is running.",
     "unknown": "The thread may have started on {{host}}.",
-    "unknownHint": "That computer went back to an earlier state and no longer knows. Your draft is still here: look at its threads before you start it again.",
+    "unknownHint": "The connection was lost before the answer came, and rein there can no longer tell. Your draft is still here: look at its threads before you start it again.",
     "stillStarting": "Still starting on {{host}}.",
     "stillStartingHint": "Getting the branch can take a few minutes. The thread opens here when it's ready; there's no need to start it again.",
     "stillStartingOfflineHint": "The connection dropped while it started. rein asks the server again when it reconnects; there's no need to start it again.",

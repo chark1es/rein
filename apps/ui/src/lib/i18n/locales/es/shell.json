@@ -16,7 +16,7 @@
     "failed": "No se pudo iniciar el hilo en {{host}}.",
     "nothingRunning": "No hay nada en ejecución.",
     "unknown": "Puede que el hilo se haya iniciado en {{host}}.",
-    "unknownHint": "Ese equipo volvió a un estado anterior y ya no lo sabe. Tu borrador sigue aquí: mira sus hilos antes de iniciarlo de nuevo.",
+    "unknownHint": "La conexión se perdió antes de la respuesta y rein ya no puede saberlo allí. Tu borrador sigue aquí: mira sus hilos antes de iniciarlo de nuevo.",
     "stillStarting": "Todavía se está iniciando en {{host}}.",
     "stillStartingHint": "Obtener la rama puede tardar unos minutos. El hilo se abrirá aquí cuando esté listo; no hace falta iniciarlo de nuevo.",
     "stillStartingOfflineHint": "La conexión se cortó mientras se iniciaba. rein volverá a preguntar al servidor cuando se reconecte; no hace falta iniciarlo de nuevo.",

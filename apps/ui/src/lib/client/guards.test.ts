@@ -51,6 +51,8 @@ class Socket implements Transport {
   constructor(
     private readonly hello: Offers,
     private readonly answers = true,
+    /** The end of its history, as its subscribe says it; null for no answer. */
+    private readonly head: number | null = 0,
   ) {}
 
   connect(handlers: TransportHandlers): void {
@@ -77,8 +79,9 @@ class Socket implements Transport {
         daemon_timezone: "UTC",
         ...this.hello,
       });
-    } else if (body.type === "subscribe") reply({ type: "subscribed", replay_through: 0 });
-    else {
+    } else if (body.type === "subscribe") {
+      if (this.head !== null) reply({ type: "subscribed", replay_through: this.head });
+    } else {
       this.asked.push(body.type === "once" ? body.request : body);
       if (this.answers) reply({ type: "ack" });
     }
@@ -150,10 +153,10 @@ describe("a request belongs to the computer it was made for", () => {
     const again = new Socket(at("jrn_a", { daemon_boot_id: "two", daemon_machine_id: "m_1" }));
     const client = through(first, again);
     await pass();
-    const cut = client.request(message);
+    const cut = client.request(search);
     await pass();
     first.drop();
-    const waiting = client.request(search);
+    const waiting = client.request(message);
     await pass(20);
     await expect(cut).resolves.toEqual({ type: "ack" });
     await expect(waiting).resolves.toEqual({ type: "ack" });
@@ -190,30 +193,36 @@ describe("a request belongs to the computer it was made for", () => {
     client.stop();
   });
 
-  it("is not sent again to a history that may not know its id", async () => {
-    // A restored copy: the same journal, from before what this device read of it.
-    const copy = new Socket(at("jrn_a", { daemon_boot_id: "two", resume_boot_ids: true }));
-    const send = copy.send.bind(copy);
-    copy.send = (data) => {
-      const { id, body } = JSON.parse(String(data)) as ClientFrame;
-      if (body.type !== "subscribe") return send(data);
-      const Ok = { type: "subscribed", replay_through: 90, snapshot_required: true };
-      (copy as unknown as { handlers: TransportHandlers }).handlers.onMessage(
-        JSON.stringify({ kind: "response", id, result: { Ok } }),
-      );
-    };
-    const first = new Socket(at("jrn_a", { daemon_boot_id: "one" }), false);
-    const client = through(first, copy);
+  const run = (daemon_boot_id: string) => at("jrn_a", { daemon_boot_id });
+  it.each<[string, boolean, [Offers, number], [Offers, number | null]]>([
+    ["the same run", true, [run("one"), 90], [run("one"), 90]],
+    // It can stand on a backup from the very place this client had read to.
+    ["another run, though it goes on from the cursor", false, [run("one"), 90], [run("two"), 90]],
+    ["one without a name for its run", true, [at("jrn_a"), 90], [at("jrn_a"), 95]],
+    ["the same that is behind the cursor", false, [at("jrn_a"), 90], [at("jrn_a"), 40]],
+    ["the same that does not say where it is", false, [at("jrn_a"), 90], [at("jrn_a"), null]],
+    ["an older one that names no journal either", false, [NEWEST, 90], [NEWEST, 90]],
+  ])("of a message: the second copy may go to %s: %s", async (_, mayGo, one, two) => {
+    const first = new Socket(one[0], false, one[1]);
+    const second = new Socket(two[0], true, two[1]);
+    const client = through(first, second);
     await pass();
-    const cut = caught(client.request(message));
+    const before = client.history;
+    const cut = client.request(message).then(
+      () => "answered",
+      (error: unknown) => (outcomeUnknown(error) ? "unknown" : error),
+    );
     const read = client.request(search);
     await pass();
     first.drop();
-    await pass(20);
-    expect(outcomeUnknown(await cut)).toBe(true);
+    // A subscribe that is not answered is waited for so long.
+    await pass(6_100);
+    expect(await cut).toBe(mayGo ? "answered" : "unknown");
+    // Who asks anew goes by the same.
+    expect(client.history === before).toBe(mayGo);
     // A read is not harmed by a second time.
     await expect(read).resolves.toEqual({ type: "ack" });
-    expect(copy.asked.map((body) => body.type)).toEqual(["search_threads"]);
+    expect(second.asked.filter((body) => body.type === "send_message")).toHaveLength(mayGo ? 1 : 0);
     client.stop();
   });
 });

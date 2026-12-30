@@ -1605,13 +1605,8 @@ export class ReinClient {
   private knownComputer = 0;
   /** The last hello the listeners know, for {@link knownComputer}. */
   private knownHello: Offers = {};
-  /**
-   * How often a daemon came back without the history this client had read from it: the
-   * ids it took before are in there. {@link request} sends nothing with an id again
-   * past such a loss. Who asks anew after a lost answer notes the number before the
-   * first copy, and holds to the same.
-   */
-  historiesLost = 0;
+  /** Another one each time a daemon whose run says nothing may not be the one before. */
+  private lostMark = "";
   terminalPaste = false;
   terminalPasteAck = false;
   workspaceUpdatesSupported = false;
@@ -2501,10 +2496,8 @@ export class ReinClient {
     // the resend is written) cannot say the action never arrived: the outcome
     // stays unknown and this error is what the caller gets.
     let written: ReinRequestError | null = null;
-    // The daemon process the cut-off copies went to.
-    let writtenTo: string | null = null;
-    // How many histories were lost here when the first copy went.
-    const lostBefore = this.historiesLost;
+    // The run of the daemon that the cut-off copies went to.
+    let writtenTo = "";
     for (;;) {
       if (options.pipelineAfterHello) {
         // It says who answers, also when it is sent again.
@@ -2538,7 +2531,7 @@ export class ReinClient {
           resendable() &&
           deadline - Date.now() > 0
         ) {
-          if (written === null) writtenTo = this.daemonBootIdNow;
+          if (written === null) writtenTo = this.history;
           written ??= error;
           try {
             await this.untilHandshaken(Math.max(1, deadline - Date.now()));
@@ -2550,13 +2543,10 @@ export class ReinClient {
           // (an older build after an update was rolled back) leaves the
           // outcome unknown instead of risking a second copy.
           if (!resendable()) throw written;
-          // A daemon that restarted since forgot which actions it ran: the
-          // copy may have landed before the restart, so a resend could run it
-          // twice. The outcome stays unknown instead.
-          if (actionId !== undefined && this.daemonBootIdNow !== writtenTo) throw written;
-          // So did one that went back to a backup, or a copy of its disk: the ids of
-          // messages and starts are in the history it lost.
-          if (this.historiesLost !== lostBefore && !isRepeatableRead(body)) throw written;
+          // A daemon that was started again forgot which actions it ran, and may stand
+          // on a restored backup, without the ids of messages and starts. The copy may
+          // have landed before, so another one could run it twice.
+          if (this.history !== writtenTo && !isRepeatableRead(body)) throw written;
           continue;
         }
         throw error;
@@ -2571,6 +2561,16 @@ export class ReinClient {
    */
   get computer(): number {
     return this.knownComputer;
+  }
+
+  /**
+   * Which run of the daemon answers. Only that very run is sure to know an id it was sent:
+   * another one can stand on a restored backup, and nothing it says of its history tells
+   * a message that went after the backup from one that never came. Who asks anew after a
+   * lost answer notes this as the first copy goes, and sends another only to the same.
+   */
+  get history(): string {
+    return `${this.daemonBootIdNow ?? ""}:${this.lostMark}`;
   }
 
   /** The number of the computer that said `hello`. */
@@ -3091,6 +3091,8 @@ export class ReinClient {
       this.longPushSupported = hello.long_push ?? false;
       this.idempotentActionsSupported = hello.idempotent_actions ?? false;
       this.daemonBootIdNow = hello.daemon_boot_id ?? null;
+      // An older one names neither its run nor its journal: it can be another each time.
+      if (!hello.daemon_boot_id && !hello.journal_id) this.lostMark = newActionId();
 
       this.everReady = true;
       // Sequence numbers only mean something inside one journal. A daemon
@@ -3254,7 +3256,11 @@ export class ReinClient {
         // replays the same range. Reads and lists still work meanwhile.
         // A late answer can say the daemon skipped the gap after ready has
         // already fired. Rebuild now if this resume is still unconfirmed.
-        if (live() && this.subscribeSince !== null) this.snapshotPending = true;
+        if (live() && this.subscribeSince !== null) {
+          this.snapshotPending = true;
+          // Nor did one whose run says nothing confirm that it goes on from there.
+          if (this.daemonBootIdNow === null) this.lostMark = newActionId();
+        }
       }
       // The subscribe also ends when its socket closes. Then there is no
       // session: waiting requests stay for the next socket's handshake.
@@ -3838,7 +3844,6 @@ export class ReinClient {
   private applySubscribeResult(result: Extract<ServerFrame, { kind: "response" }>["result"]): void {
     if ("Ok" in result) {
       const answer = result.Ok;
-      const issuedBy = this.cursorBootId;
       if (answer.type === "subscribed" || answer.type === "ack") {
         // From here on the cursors move with what this run of the daemon sends.
         this.cursorBootId = this.daemonBootIdNow;
@@ -3860,11 +3865,9 @@ export class ReinClient {
           this.subscribeSince = null;
           this.skippedReplay = true;
           this.snapshotPending = true;
-          if (behind) this.historyReplaced = true;
-          // Another run that does not go on from the cursor: only too long a gap, or a
-          // history without what was read.
-          if (behind || (issuedBy !== null && issuedBy !== this.daemonBootIdNow)) {
-            this.historiesLost += 1;
+          if (behind) {
+            this.historyReplaced = true;
+            this.lostMark = newActionId();
           }
         }
         this.finishSubscribe(answer.replay_through ?? null, true);

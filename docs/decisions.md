@@ -5836,8 +5836,8 @@ shows a second copy that could be sent again.
 
 The resend rule tracks every attempt: each attempt that may have arrived
 records whether its daemon deduplicated. A reply is sent again under its id
-only if the daemon reached now deduplicates and every such attempt went to a
-deduplicating daemon; an older daemon may have appended it under an id of its
+only if the daemon reached now deduplicates, every such attempt went to a
+deduplicating daemon, and it is still the same run of it (ADR-321); an older daemon may have appended it under an id of its
 own that no later daemon can recognise.
 
 Rejected: a receipts table written after the append (a crash between the two
@@ -23614,12 +23614,16 @@ deletes reads it again and decides.
   every request but the hello, the subscribe and the list asked for along with them. One that may have gone has an
   unknown outcome, any other was not sent. What another computer is, one rule says (`reached.ts`): another
   rein-connect machine or another journal, and without journals another host id. A restart, an update, a sign-in and
-  another host name change nothing. A copied disk names the same journal. Where it says that it does not go on from
-  what this device read, nothing with an id is sent to it again, as the ids are in the history it lacks. That holds
-  beyond one request: a waiting reply and a start note how many histories the connection had lost before their first
-  copy (`historiesLost`). A reply then stays as May have been delivered, and a start looks for its thread in the list
-  and else says that nobody knows. A gap that was only too long looks the same, so a few more replies ask the person.
-  Work of more than one request passes the computer it began with to each (`client.computer`).
+  another host name change nothing. Work of more than one request passes the computer it began with to each (`client.computer`).
+- **What may have arrived goes again only to the same run of the daemon.** Another run can stand on a restored backup,
+  or on a copied disk, without the id. No answer to the subscribe rules that out: a backup from the very place this
+  device had read to goes on from there. So `ReinClient.history` names the run, known with the hello and before
+  anything is sent, and a request with an id, a waiting reply (also one of an earlier page) and a start (also one saved
+  with its draft) keep the name their first copy went to. With another run a reply stays as May have been delivered,
+  unless the thread shows it by then, and a start looks for its thread in the list and else says that nobody knows.
+  A plain restart looks the same, so what was on its way during one asks the person where it used to be sent again. A
+  daemon that does not name its run counts as another one when it is behind this device's cursor or does not answer
+  the subscribe in time, and one that names no journal either, with every connection.
 - **A connection says which computer it is.** Its threads, images and unsaved edits are saved under the journal its
   hello named and the owner of that computer (ADR-323). Two computers restored from one disk name the same journal.
   They share nothing, and removing one leaves the other's. What a released version saved, by the journal alone, goes
@@ -24324,7 +24328,7 @@ itself.
   occurrence in the quote. Until then no match is current, and none is chosen instead of a message that is gone.
   Another query, a step by hand, a rewind or another thread ends the jump. A thread that was read again from a later
   end after a gap does not: the old end is among the older pages. Where the message breaks the quoted words
-  over lines, Find looks for the longest part it has whole.
+  over lines, Find looks for its longest word there.
 - **What a person chooses among stays where it is.** While a list still fills, the best match may come first. From the
   first move of the highlight or the pointer the files on screen keep their places and new ones join after them. Under a
   highlighted thread, project or model nothing joins the files above it. What joined is held too, once it is chosen from. We did not freeze the list from the start:
