@@ -3191,8 +3191,9 @@ and drops the last speed during it); nothing for 5 minutes stops it.
 **Cancel.** Git runs in its own process group (on Windows, `taskkill /T`), so
 `cancel_project_clone` also stops the transport helper and index-pack.
 The daemon removes only its own marked Git metadata when it is the sole
-entry and still has the initial unborn layout (ADR-314), and an empty
-directory it created. Files already checked out may
+entry and still matches the initial Git files (ADR-314), and an empty
+directory it created. Verification has five seconds. If it runs out of time,
+or a shutdown cuts it short, keep the folder and its record for a retry. Files already checked out may
 include someone’s work. If they remain, the cancelled snapshot carries an
 error and the app shows the folder and suggests cloning elsewhere. The
 request answers within about three seconds. A still-running reply is
@@ -3209,10 +3210,15 @@ cannot be opened as a project or reused as a finished clone. The same
 applies to a destination recorded by an older daemon without an owner id,
 since those versions wrote no marker. Only success clears the marker.
 A recorded success lets the next open retry clearing that same marker,
-and registration checks the directory identity again. A retry
-may reclaim a partial folder only when its marker matches the saved id,
-it holds only the initial Git metadata and no running clone owns it. Other
-files stay in place. Startup drops records for folders known to be gone.
+and registration checks the directory identity again. A retry reclaims only
+an otherwise empty folder whose marked `.git` matches a fresh local Git
+initialization with the same templates, saved id and requested origin URL.
+Compare the bytes of HEAD, config, description, info/exclude and each hook.
+Allow Git's temporary unborn HEAD and format number, the optional standard fetch refspec and the pack
+files of a download that was cut off, which nothing can point into yet. A clone that
+failed or was cancelled is checked the same way before its files go.
+Keep anything else and try the alternate name or ask for a different destination
+if the person chose this one. Startup drops records for folders known to be gone.
 
 **The managed folder.** Clones without an explicit parent go into one folder,
 `~/rein` unless the person sets another (`get_project_settings`,
@@ -4680,10 +4686,13 @@ it on the main project from `alice:feature` into `acme/parent:main`.
   an upstream on the same remote (`origin/main` to `origin/feature`, as before) and never moves
   one off another remote, which had moved the push target under the chain's own pin.
 - **Readiness is the push repository's.** With `pushurl`, the push remote's refs mirror the fetch
-  repository; the status marks them `counts_unknown`, and the client never reads them as behind:
-  the daemon's push probe decides. Unknown is never safe: while the forge has not answered, a
-  request to another repository is off, the dialog will not open one, and every push asks first
-  until the fork's own default branch is known.
+  repository. With fork routing on, the status marks them `counts_unknown` and the
+  client leaves the decision to the daemon's push probe. Until the forge names the
+  fork's default branch, every push asks first and a request to another repository
+  stays off. With either setting, `fetches_elsewhere` identifies a remote that fetches
+  and pushes to different forge repositories. Only Create PR uses this flag, to ask
+  about a possible push before the daemon checks the remote. The app also asks when
+  an older daemon reports only `counts_unknown`.
 - **The base is a parent the forge confirms.** Local configuration cannot prove a fork: an
   `upstream` may be unrelated, a branch's remote may be a collaborator's fork, and with `pushurl`
   the remote's `HEAD` is the fetch repository's default, not the fork's. The status therefore
@@ -4714,9 +4723,10 @@ it on the main project from `alice:feature` into `acme/parent:main`.
   differs from the push repository. The push precedence and upstream rules above are git-compat
   fixes and apply either way. Three council rounds left races specific to split remotes; those
   are the follow-ups below, and fixing them is the condition for leaving Labs.
-- **Unknown counts need two forge repositories.** `counts_unknown` is set only when the push
-  remote's fetch and push URLs both name forge repositories and they differ; split https/ssh
-  URLs, an unknown host or a mirror path are not a fork, and marking them made every push ask.
+- **Compare repositories, not transports.** Different HTTPS and SSH URLs for the same
+  repository, an unknown host or a mirror path do not establish a split. Status uses
+  the addresses it already pinned. When a rewrite hides the forge, the passive
+  status read gets the configured fetch URL with the branch settings.
 
 Follow-ups before it leaves Labs:
 
@@ -4724,9 +4734,6 @@ Follow-ups before it leaves Labs:
   `refs/remotes/origin/main` to the fork's commit, so the parent's count reads
   zero and **Create PR** greys out. Compare against a fetch-only parent ref or
   ask the forge for the comparison.
-- **Create PR** can push the fork's default branch without the confirmation:
-  the guard only looks at chains with an explicit push step, and the open
-  pushes first. Confirm once the push probe says a write is needed.
 - An open pull request plus new local commits on a split remote shows
   **View PR** and offers no push.
 - Without a confirmed parent, the base on a split remote is the fetch
@@ -9154,7 +9161,11 @@ was already connected. The `~` home folder was read once and kept across compute
   `host:port` when the URL names a port other than its scheme's usual one (two servers on one
   name are two forges). The host is always lower case; the path is lower-cased only on the
   hosted forges known to ignore its case (github.com, gitlab.com, bitbucket.org, codeberg.org),
-  since a self-hosted server may serve `Team/API` and `team/api` as two repositories. No
+  since a self-hosted server may serve `Team/API` and `team/api` as two repositories.
+  For a home-relative SSH path on other hosts, grouping and clone reuse prefix the key
+  with a digest of the login. An omitted login gets its own digest because SSH chooses
+  the account. The conventional `git`, `gitea`, `forgejo` and `gogs` logins keep the HTTPS key.
+  Memory keeps its existing host/path spelling so saved fork splits still apply. No
   `git` process runs; an older daemon sends none. Every project the daemon returns carries it (an
   add, a rename, a finished clone and a clone that reopened a folder), so a new checkout joins its
   group without a list. The sidebar groups folders by `repo:<repo>`, and
@@ -15170,7 +15181,10 @@ down was gone, and nothing read them back:
    parser as the live `session.execution.*` it stands for, so steer admission (ADR-183) and limit
    handling are the same. If the turn streamed no text, the reply saved after the turn's start comes
    first. Permissions are routed as `permission.asked`, so a subagent's names it. A subagent no
-   longer running is finished from its own `idle`. Shapes were checked against OpenCode 2.6.4's
+   longer running is finished from its own `idle`. Each session reads independently, so an
+   unreadable subagent history cannot discard the parent’s ending. Cancelling a pending steer
+   during a gap preserves the missing start of the next block until a full copy or the block’s end.
+   Shapes were checked against OpenCode 2.6.4's
    OpenAPI document, and t3code reads the same endpoints from 2.0.
 4. **Never guess an end.** A turn settles only from an `idle` newer than the turn's start: the
    prompt's send time, or the `session.execution.started` time. An idle session with no such end is
@@ -15183,7 +15197,10 @@ down was gone, and nothing read them back:
    is still open, and is not listed. A failed read changes nothing.
 5. **Idle is a reason to look, not an end.** `session.idle` or `session.status idle` after a
    started execution whose end never arrived triggers the same catch-up after a short wait. Idle
-   carries no outcome, and it may arrive before the end.
+   carries no outcome, and it may arrive before the end. During a confirmed idle session’s
+   history read, a steer stays with Rein’s queue, including while an earlier steer’s receipt
+   is being checked against the inbox. Dropping the read or finding the session active
+   releases that guard. A later execution has its own admission state.
 6. **Only the execution ends a turn.** A failed step adds its usage and keeps its error. A failed
    compaction keeps its error and is logged. An `execution.failed` without an error reports the
    kept one.
@@ -19521,8 +19538,12 @@ staging.
 
 - **A new branch is one request, offered where it is needed.** `GitCreateBranch` runs `checkout
   --no-track -b` at `HEAD` and answers with the status. The client pins the rest of the chain to that
-  status, as ADR-077 has it, so nothing after the switch can reach the branch it left. The local
-  default branch is not reset when its unpushed commits go along: moving a branch someone else may
+  status, as ADR-077 has it, so nothing after the switch can reach the branch it left.
+  If checkout changes the file list, stop for review before committing or pushing.
+  Each list cut at 100 paths includes a digest of all its paths and change kinds,
+  including old names of staged renames. A cut list from an older daemon without
+  a digest still needs review. The local default branch is not reset when its
+  unpushed commits go along: moving a branch someone else may
   use is not the button's call, and the dialog says that both have them.
 - **The daemon names the branch.** `suggested_branch` in the status is the branch prefix and the
   thread's title with a free suffix, read only on the default branch. The client knows neither the
@@ -20831,8 +20852,8 @@ events close together the second was a skip, so the one that mattered could be t
    skipped, takes the waiting row's place and id, so an edited prompt is the one that runs. A row that may
    already have been delivered does not count, since it never starts by itself.
 3. **A held queue keeps ADR-251's rule**: the run joins it, a later one reuses its row, and nothing
-   starts. The match is by task first, so an edited prompt no longer adds a second row, and then by the
-   same text and files, as before.
+   starts. Match a scheduled run only by task id. Only automatic messages without a task can
+   share a row by matching text and files.
 4. **The run carries its model, effort and speed, and the thread takes them when its turn starts.** They
    used to be set just before the send. On a live session that acts on the turn it is running, so a
    waiting run would have moved the person's own turn, and the messages ahead of it, to the task's
@@ -21509,6 +21530,11 @@ for setup, open a preview when an action launches, and name branches by kind of 
   thread exists, so Stop, settle, shutdown and restart work as for any slow start. The hold is an
   object that releases when dropped, and the wait ends after 10 minutes: setup can delay a thread,
   never strand it. Async stays the default, as before.
+- **Stop follows the turn that owns the preparation.** A turn restoring a checkout cancels
+  its Git process group and waits for the existing ownership-checked rollback. The branch and
+  any files that cannot safely be removed stay. Once the thread owns the checkout, its
+  setup goes on, whichever turn is stopped: nothing would run it later, and a corrected message waits for it and
+  finds a complete checkout. A single step is stopped in its own terminal.
 - **The page opens where the person is.** The device that launched the action waits for the port in
   the thread's own server list (ADR-158) and opens it as a clicked `localhost` link. An automatic run
   opens it only where that thread is on screen, and never an address outside the computer.
@@ -22091,12 +22117,15 @@ That accident was also the only thing that kept the tab current.
    (`showsListed`), wherever the diff came from: the version it was made from has to be the listed one. A diff
    that names none is shown and not reverted by. With an older daemon the version it was asked for stands in, for a
    diff that was read here and not for one kept from before. While they differ, because the new diff is on its way or could not be read, Revert waits for that file, says why,
-   and "Revert all" leaves it out and counts it. A file over the read limit is never shown: its one readable
+   and "Revert all" leaves it out and counts it. A file whose changes were not near the view yet is in it, and the
+   question before a revert says how many of those there are. Beside the IDE, a file counts as shown once its
+   text or its diff was on screen there for this thread and folder. A file over the read limit is never shown: its one readable
    side would look like the whole change. The panel says so and draws no line, and Revert leaves the file as it
    is, from the IDE as well and also one the turn created. It is asked for once more with the next list, as it can
    have grown only for a moment. A first load, or a reload after a revert, still switches Revert off until it lands.
 5. **A diff is read when it nears the view**, within one panel height, still four at a time on one connection, over all
-   comparisons: who scrolls on fast waits for a free place, and the newest go first. Until then the
+   comparisons: who scrolls on fast waits for a free place, and the newest go first. A request without an answer
+   gives its place up after three seconds, so that a folder that hangs holds back no other. Until then the
    file keeps the room its line counts call for, and a long diff mounts 2,000 lines at a time, as in the
    IDE (`diffPages.ts`).
 6. **Turn diffs shown lately are kept in memory** (60, up to 4 million characters), shared by the Changes
@@ -22217,8 +22246,15 @@ early, through one overlay for the whole list.
   is not a refusal: what the request answered decides, never what the list shows by then. Whatever else moves
   the person when an answer comes (send and next, a fork or a side chat that is ready) leaves them where they
   are writing too. Nothing moves on under a new-thread draft that lies over the thread: that would close it.
+- **A double click on Settle, Un-settle or Wake in the list is one click,** though the next row has moved up under
+  the pointer (`holdSecondClick`). Clicking quickly down the list has to stay fast, so only what nobody can have
+  meant is held back: a second click in the same place within 300 ms, which is less than it takes to see the new
+  row and press for it. If a third comes as soon, the person is clicking on, and every click counts until they stop:
+  a run faster than that costs one click in all, and a slower one none. The second half of a slower double click
+  cannot be told from a click on the next row; the notice then counts two, and one Undo restores both.
 - **Undo comes with the action.** It shows the old place at once and sends its requests after the action's
-  own answer. Ctrl/Cmd+Z is for it only while no key was pressed and nothing typed since the action, however late the
+  own answer. The latest action is the one pressed last, also when a slower one from before it ends later: that
+  one's notice comes once the later one's has gone. Ctrl/Cmd+Z is for it only while no key was pressed and nothing typed since the action, however late the
   notice comes. A patch over a field an earlier patch still holds is not judged until that one ends, so an
   Undo never reads as done before the action it undoes was seen.
 - **Bulk actions show together,** with at most four requests waiting on each computer. Pins carry order
@@ -22227,13 +22263,17 @@ early, through one overlay for the whole list.
 - **An ungroup goes by the daemon's join times only.** A join still on its way shows with this device's
   time, which must never be the cutoff. Once that join is answered, a second ungroup names that thread alone
   (`thread_ids`) and goes by the time its computer gave the join, read from there if the row does not say it
-  yet. A later cutoff for the whole group would take out what other devices added in between. If the second one
-  fails, what is kept for the retry has the thread and its time too. A daemon that does not read `thread_ids`
+  yet. That is asked before anything else, so that the retry of a failed request has the time of this very join.
+  Where it could not be asked, the thread stays in the group, in sight: by then another device may have put it back.
+  A later cutoff for the whole group would take out what other devices added in between. A daemon that does not read `thread_ids`
   (no `hello.ungroup_members`) is not asked: the thread stays in the group, in sight. An ungroup names the group,
   so a thread that another device moved to another group meanwhile stays there. Taking one thread out goes the
   same way: it names the group on screen at the press. An older daemon, which has no such request, is first asked
   which group the thread is in; its row here may be late. A thread that left its group and came back goes by the
   later join.
+- **A change of a group is for the computers it had at the press.** They are asked one after the other, and one
+  paired directly can be replaced by another under the same key before its turn, which may have the same group.
+  That one is not asked; the change waits for the first, under its own name.
 
 ### Consequences
 
@@ -22391,7 +22431,9 @@ the loaded pages and the scroll position. Turning a phone started the page again
   where that one cannot be chosen any more, the dialog says so and waits for the person to pick another.
 - **A lost answer is not a refusal, on either page.** One rule tells them apart (`wasRefused` in `writeOnce.ts`):
   only an answer that turns the change down, or a request that never left, says that nothing changed. After anything
-  else the page says that it is not confirmed and reads again. A new issue says that it may already be filed, also when
+  else the page says that it is not confirmed and reads again. A conflict while filing can come from an older
+  daemon reading the issue back. Keep the warning unless the compared destination changed.
+  A new issue says that it may already be filed, also when
   the page or the app was left meanwhile. Its text is a form draft of the computer (ADR-260). Each send marks it with a
   name of its own, so an answer settles only its own mark, and only the words it was sent with. A hand-over that was not
   answered offers the agent's thread.
@@ -22582,14 +22624,21 @@ Each page carries the cursor for continuing where it left off.
 
 Queued work checks the device's permission, engine and thread again after
 waiting and before replying. An account-backed read verifies its account
-generation when publishing. Link changes keep their arrival order. Lists
-wait only for preceding changes, so one slow list never delays another.
-Forge, Linear and Jira changes have separate queues within the same
-connection budgets and leave Stop and typing free. Account setup and
-account listings follow that service's queue. A connection must still have
+generation when publishing. Link changes keep their arrival order. Link
+lists wait only for preceding link changes. Within a connection, edits to
+one issue, pull request or device flow keep their order. A stack change
+reserves each named layer. A project switch waits for earlier filings.
+Account changes keep their order with each other and precede later uses.
+Removal can interrupt work already using that account. Each further
+write checks the account again. Independent changes share the
+connection's existing budget and leave Stop and typing free. Account and
+mapping lists return the current snapshot, so a caller that needs to see
+a change requests the list after its answer. A connection must still have
 permission to save credentials after validation. If a publication check
 withholds the result of a dispatched write, the client learns the outcome
-is uncertain. Disconnect and engine replacement cancel outstanding reads
+is uncertain. Publish a new forge account only after its metadata is saved.
+Account removal releases registry locks before deleting the credential on
+a blocking worker. Disconnect and engine replacement cancel outstanding reads
 and writes waiting for dispatch.
 The socket reader signals closure before the ordered lane drains. Once a
 write passes its dispatch check, losing the session cannot interrupt it halfway.
@@ -22713,6 +22762,8 @@ twice or overwrite the only copy of a prompt. Failing the whole start leaves eve
 
 Keep unreadable recovery rows in place. Reserve their thread and start IDs but create no live
 handle. A move receipt for such a destination leaves the sender waiting for confirmation.
+An unreadable thread ID gets a temporary hold for its readable start and workspace.
+Never guess the original ID or use the temporary key to start work.
 A damaged lifecycle snapshot still falls back to replay. A log that cannot be replayed isolates
 its thread before recovery writes anything. A failed database query still fails startup.
 
@@ -22726,6 +22777,8 @@ their snapshots even while one thread needs repair.
 Read supervisor ownership before releasing parked prompts, restoring PR watches or taking
 the snapshot protection list. Store the request ID separately from each supervisor record.
 An unreadable older record with no independent key blocks keyed retries by its parent.
+If the independent identities disagree with the saved delegation, hold both sets
+of identities until repair. Only a missing legacy column value permits backfill.
 PR watch replacement preserves unreadable rows. A failed initial read cannot authorize
 a replacement of existing watches. Report an unknown count when a watch cannot be decoded.
 An explicit stop or unlink deletes the exact key in the same transaction as the snapshot.
@@ -22784,8 +22837,11 @@ replacement beside its destination, flush the file with its mode, rename and flu
 directory. This applies in both directions. Shutdown can interrupt rollback between files.
 The next attempt skips completed paths and rechecks the others before writing.
 Live rollback after an apply or commit failure visits only paths actually
-replaced or removed. Remove skipped paths from the durable journal before
-continuing, so a restart leaves those files alone too. Verify the staged mode
+replaced or removed. Record plans separately from applied changes. Flush
+staging names before starting the renames. Replacing a path consumes its
+stage and deleting one moves it to its stage. A skipped path does neither,
+even if its content exactly matches the checkpoint. Record the outcome
+before removing the stages, including during recovery. Verify the staged mode
 where the drive supports it. Probe the nearest existing destination folder
 once per device, since a linked worktree can be on a different drive from
 its repository. If the probe finds synthetic modes, record that the mode
@@ -23022,11 +23078,21 @@ cannot show a completed question the program is still waiting on.
 - With `hello.terminal_paste_ack`, use 10 for a single frame or 12 for the last. The daemon
   returns `PtyPasteResult` (kind 12) on that stream and sequence, with one byte, 1 for accepted
   into the queue or 0 for refused. Only this viewer's following typing waits, from the gesture
-  through the clipboard read and confirmation. An empty clipboard releases it. Drop it on
+  through the clipboard read and confirmation. An empty clipboard releases it. Where the browser refuses
+  the read, wait 1.5 seconds more for its own paste event, which some webviews deliver late. A paste event
+  after a pointer or menu gesture is another paste, from the press on: the typing is not for that one, and a
+  refused read waits no longer. After a refusal that holds for every paste event, as a native menu can send
+  nothing else: with typing held, paste the text alone and drop the typing. A read that succeeds all the same is still the first paste. Drop the typing on
   cancellation, ten seconds without a clipboard result, refusal, loss of the viewer or 20 seconds
-  without confirmation. Ctrl+C discards held typing and interrupts without waiting for either
+  without confirmation. A paste event within 1.5 seconds of a cancelled paste does not say whether it is that
+  one or a new one from a menu: offer it in a notice and paste nothing unasked. The offer
+  ends when its terminal is hidden or cut off, and with the next key or paste there. Ctrl+C discards held typing and interrupts without waiting for either
   result. If the send window is full, remove the queued paste and its following keys and abort
   any unfinished reservation before sending the interrupt. A complete paste cannot be retracted.
+  Accepted into the queue is not written: with the viewer, the daemon drops what still waits there. So when a
+  viewer is lost, the app also drops the typing that has not gone out yet behind a paste, and says so. A paste counts
+  however old it is while no typing got out behind it (what the terminal reports by itself is none), as it waits for as long as the program reads nothing, and
+  else for 30 seconds.
   Older daemons receive the previous format, at most one unmarked frame if they cannot assemble parts.
 - Remove control characters except tabs and line breaks before xterm adds brackets. Repeat the
   check on the assembled bytes in the daemon, keeping only an outer bracket pair. Older apps
@@ -23072,10 +23138,21 @@ conversation. Keep the existing line, retained text and message limits.
 Charge decoded bytes, including rewind history, to the 4 GiB project budget.
 Check each predecessor's session id and declared base again when reading
 its prefix. If an inherited working folder is gone, keep its messages with
-a warning when the current checkout can be verified. Discovery looks for a
-replacement for a missing initial folder within the first 200 lines. Cache
-the preview until a missing folder returns, the chosen folder disappears or
-the transcript changes. Outside Git, keep the first usable folder as the
+a warning when the current checkout can be verified. If the initial folder
+is gone, share 256 MiB of decoded bytes per scan across both formats for
+folder searches beyond the first 200 lines. Start with the newest files.
+On exhaustion use the original preview without caching it. On the next scan
+give the interrupted file a full allowance, or move on if it already used
+one by itself. Keep examining previews in order so newer copies still win.
+When listing or selecting a project's conversations, read through setup
+that names no folder even after the search allowance runs out. An unfinished
+search adds a warning to the list. Stop a single import if that search
+could still match the requested conversation.
+Cache completed previews until a missing folder returns, the chosen folder
+disappears or the transcript changes. Allow one minute for the picker or a
+batch start to respond. Run at most two full scans at a time on dedicated
+threads and cancel discovery when the request ends.
+Outside Git, keep the first usable folder as the
 project when visiting its descendants.
 A nested Git checkout is still a different project. Check the Downloads
 exclusion before treating any visit as a subfolder of the project.
@@ -23184,7 +23261,7 @@ covered only a browser tab, and not a process that is killed.
 | Stored by both with the same words, as when its lines moved | the first one's row | takes that row for its own |
 | Its edit is opened, and nothing typed | nothing | nothing. If B changes the comment, the open edit in A shows the new words |
 | Its edit is typed | a row for the edit, and the comment's month starts anew | nothing. A copy of A's edit that B had read, and nobody typed in there, goes on with it. An edit of B's own is not stored beside A's: B asks before it is left |
-| Its edit is saved | the comment's row, by its revision | shows the new words. An open edit stays only with words typed in B that are not stored. If nothing told it, its next claim says that the comment changed, and it reads the comment and its edit then. So it does where A only gave the edit up. A new place in the file that B could not store does not count as B's own words, and is found again. Words that B saved and could not store do, until just those are stored, whatever is typed in the next edit |
+| Its edit is saved | the comment's row, by its revision | shows the new words. An open edit stays only with words typed in B that are not stored. If nothing told it, its next claim says that the comment changed, and it reads the comment and its edit then. So it does where A only gave the edit up. A new place in the file that B could not store does not count as B's own words, and is found again. Words that B saved over ones it had not seen are joined with those: one comment, with what each window saved |
 | Claimed (Send to agent) | a mark: A has it, renewed every few seconds | hides the comment, unless its edit is open here. Can neither claim nor change it |
 | Claimed by both at once | the mark of the first one | is told that it is taken |
 | A's claim gets no answer | nothing, or a mark that A can use | nothing changes |
@@ -23202,7 +23279,8 @@ covered only a browser tab, and not a process that is killed.
 A file's edit has no claim. Where one window closes or saves the same edit, another that still has it open and
 unsaved stores it again. What is done with a file, one step after another, is for the computer it was begun on: with
 another one in front, or another pairing in its place, the next step is refused, and that computer's tabs are its own.
-A computer goes by its lasting name there: a sign-out leaves the tabs of this device's own computer open.
+A computer goes by its lasting name there: a sign-out leaves the tabs of this device's own computer open. What is
+unsaved in them is stored again at that computer's next hello, in every folder and thread and not only the one shown.
 Words that were undone while a save of others was out come back as unsaved, whatever the file holds: nobody heard
 whether the save landed, so a save then asks.
 
@@ -23240,11 +23318,27 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   has it when the words arrive, they join the thread's draft. Dropping them loses speech, and T3
   Code's owner per target needs a place to show words for a text that is closed.
 - **One save of a queued message at a time, per thread.** The claim lives outside the composer, so
-  leaving and coming back cannot save twice. Newer words stay in the box. Two windows share one place for an unsaved
-  edit: one of another message that is there is stashed, never written over or deleted. Of the same message the
-  later words count, and Cancel deletes only what its own box wrote or read there. What became of the edit is read from
+  leaving and coming back cannot save twice. Newer words stay in the box. What became of the edit is read from
   what is kept of it, under the place named at the press, never from the box: that can be closed by the time of the
   answer, and whichever box shows the thread then is told.
+- **An unsaved edit belongs to its queued message, not to a window,** as a draft belongs to its thread. Each message
+  has a place of its own for it, so edits of two messages never meet, whichever window they are typed in. What is typed
+  is stored after a short pause, and as soon as the window loses the focus. Another window with the same message open
+  shows it then and goes on from it, and closes the edit when it was saved or given up there. Of words that two windows
+  store before either heard of the other's, the later ones stay. The answer to a save is settled on the edit as it is
+  stored then, so words typed in another window meanwhile stay, as a change of what was saved. Opening another
+  message puts aside what is stored then, and Cancel gives up only words that were on screen: others show first.
+- **An edit is over only when its message says those words.** The queue says that while the message waits, and
+  the transcript once it started. So a Save whose answer was lost is noted with the edit. An older computer names no
+  id for the message; there the saved words count only where somebody said them after the Save. Words the message does not
+  say, also the ones from before typed again, are handed back: as the draft, which is stored at once, or in the stash
+  beside one. Where nothing tells what the message said, as when it was removed, they are handed back too.
+- **The window that has the edit open hands it back.** One that only shows the thread waits a second longer and takes
+  what is left then, for the typing goes on in the other. Where the message was gone before the thread was opened, it
+  does not wait. Whichever does it takes the edit as it is stored at that
+  moment, never as it had read it. So one window hands it back, unless another had words that were not stored yet: it
+  hands those back as well, and both texts are there. A prompt recalled over the edit is on screen alone, so it is
+  handed back too, and stays in the box.
 - **Typed words that an answer leaves out go to the message box.** Every way to answer goes through
   `answerApproval`, which notes the words the answer carried. Once the approval is resolved the
   others are handed back. A lost reply decides nothing, so until then they stay on the card. A plan's
@@ -23313,7 +23407,8 @@ turn, because every place rein keeps is a row, and a turn is one row.
   replies, the hold ends the same way, with a notice of its own. A stored copy that cannot be read at the moment of a send is not
   taken for one that never left, by a press on Retry neither: another window may have noted there that it went. One that is gone once
   it can be read was settled by another window, and is not written back. What ended a reply is noted beside it: one that
-  a daemon has never goes again by a Retry in a window that did not hear of it, also when another one discards its row, and
+  a daemon has never goes again by a Retry in a window that did not hear of it, also when another one discards its row (without
+  a database, a note in place of the stored copy says so for a week), and
   one that was only discarded does. The copy is
   not written over, and a daemon that takes repeats twice gets nothing until it can be read. After two minutes the
   reply is May have been delivered, and only Send again sends it. Where the
@@ -23333,8 +23428,19 @@ turn, because every place rein keeps is a row, and a turn is one row.
 - **An answered question keeps its answer as it was read,** labels and typed words, in its place in the turn.
   The raw answer names suggestions by opaque ids and is not kept. The saved copy goes through the same
   redaction as the question. Nothing of a permission or a withdrawn question is kept.
-  If Codex marks any question in a batch `isSecret`, Rein declines the batch before opening
-  a card and directs the agent to `request_secret` (ADR-151).
+  If Codex marks any question in a batch `isSecret`, the whole batch uses the turn’s private
+  card (ADR-151), even with MCP tools off. The card masks the secret fields and shows
+  ordinary fields as plain text with suggestions as hints. Codex receives only file paths,
+  one per field.
+  Only a request naming the active root thread and turn can open this card. Child agents
+  must ask separately through their own tools. Withdrawal or the end of the turn closes
+  the card. A malformed or unavailable card sends no answers.
+  Older Codex questions stored no privacy mark and had no structured question list. On
+  replay and export the daemon withholds these answers, including plain answers from
+  other agents with the same shape. The app also hides them on cache load. A choice
+  from the original card stays visible. New ordinary answers carry `public_answer`, but for those given to an
+  agent on another computer, whose rein may be older. The owner can
+  [remove old answers from the journal](private-answers.md).
 - **What Find opens is not the person's choice.** It is not remembered, and closing a row closes it under the
   match until the next step.
 - **One region reads the thread out,** from the log. Virtual rows cannot: they are not there while the reader
@@ -23372,6 +23478,8 @@ page one.
   touched here follows the saved task while the form is open. When both sides changed the same thing,
   nothing is sent until the person has been told and saves again, and a further change asks again.
   A value that arrives, also as the answer to another field's save, never replaces words being typed.
+- **A save that would replace a change made elsewhere asks first,** and its warning names each field. It asks again
+  until every field that it would replace now was named: a yes counts only for what was on screen.
 - **An answer belongs to the opening it was sent from.** Each opening of an editor is a session. A late
   save closes only its own, and only if nothing was written since; otherwise the words stay as a
   change to what was saved.
@@ -23505,8 +23613,15 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   Where storage is blocked for good,
   nobody could review at all, so **Keep until reload** takes the comment anyway, and a browser tab asks before
   it is left. That question now covers everything of a started review that is not stored. A changed comment that
-  waits for storage is a draft of its own once another window has submitted or removed the comment it changed. A
-  comment or summary that is discarded while storage refuses goes only as it was then: words another window gave it since stay.
+  waits for storage is a draft of its own once another window has submitted or removed the comment it changed, or gave it
+  other words. A change made late undoes nothing that another window chose or wrote since the press: a discard takes only
+  the words that were on screen, a summary goes below the other window's, and a shortcut, or **Reset all**, leaves later
+  choices as they are.
+- **A removed account is noted,** by its id. Whatever a window could not store yet for it is dropped once it hears of
+  that. A window asks whenever it stores such words, too, as it may not have heard yet. It is taken off that
+  list when it is added again, and when the computer it was removed on names it in a list that was asked for after the
+  removal: a computer restored from a copy has it under the id it had. An older answer, or another computer's, says
+  nothing of that.
 - **The latest thing opened stays in front.** An image link notes what is open at the press: the view, the
   panel, the preview, the draft, dialogs and menus. If something was opened by the time its image comes, the
   viewer stays closed. What was closed meanwhile does not count.
@@ -23545,7 +23660,9 @@ leaving it untouched can lose a person's earlier selection of hunks.
 Compare the captured branch, tip and applicable remote with the confirmation.
 When a dialog or an automatic chain asks for commit or pull request text,
 check that target before and after reading Git input. If it moved, discard
-the input before calling the model. Older apps can omit the target.
+the input before calling the model. Generate stays off without a branch
+to check. A held Generate press must still describe the same selection
+or pull request base on release. Older apps can omit the target.
 Status includes the redacted fetch address when it differs from the push
 address. Pull requires that separate confirmation before fetching, so an
 older client can only pull from a remote with one shared address. The button's
@@ -23556,7 +23673,9 @@ to the named branch. Never repeat a real push after an uncertain result.
 Record the original commit with a transaction-specific reflog action. Enable
 reflogs for that command even where logging is off. A hook can amend the
 commit, so a match on its parent alone is insufficient. The app pins any
-subsequent push to the original ID.
+subsequent push to the original ID. If Git times out during commit, look
+for that transaction before recovering the index. Report a recorded commit
+as usual, and an unverified result as uncertain.
 Pre-push hooks get the cancellable 30-minute safety ceiling for long writes.
 A forge request after a push retains its own time allowance. Closing the
 app after dispatch does not cancel either step. Revoking access still does.
@@ -23564,7 +23683,9 @@ app after dispatch does not cancel either step. Revoking access still does.
 For a staged-only selection, name the files the panel warned would be taken
 whole. Refuse other selected files with unstaged changes before and after
 reading the input for a commit message, before staging and before committing
-by name. Older clients omit this check.
+by name. Older clients omit this check. The app sends a named staged-only
+selection only when the current connection offers `staged_selections`.
+A daemon can check a branch without knowing how to check these files.
 
 Keep the original index before a staged-only commit too. A rejecting hook
 can reset it even when rein never ran add. Offer inspection if that index
@@ -23709,12 +23830,18 @@ deletes reads it again and decides.
   transaction, so nothing that waited since before the sign-out reads, writes or deletes either. The list of what was
   not sent shows nothing there. A sign-in in that window opens the rest of the storage at once, and loads the page
   again for the databases, asking first where words would be lost. Until then nothing is stored there, and it says so.
+  Removing a computer or replacing the pairing in such a window changes nothing: it asks to load the window again
+  first, since what is stored could not go along.
   The claims on waiting replies stay open to it: they name a reply and nobody, and keep it from being sent twice.
 - **A switched-off computer is disconnected, and its threads and unsent work stay.** Only Remove on this device
   deletes them.
 - **A waiting reply carries the pinned key and the journal it was written for.** Anywhere else it stays as Not
   sent. On a pinned pairing, not knowing counts as a no, so a reply an older build kept without either is offered
-  too, unless the daemon's own id matches. Retry is for the computer the person looks at.
+  too, unless the daemon's own id matches. Retry is for the computer the person looks at. Where another journal took
+  the place of the one it was written for, at a plain address, its row says that, and where a
+  Retry or Send again would go, whatever stopped it. A daemon
+  too old to name its journal cannot be told from another one of the same host name there: a reply that waited
+  does not go by itself then, and says that rein has to be updated on it. What the person sends again goes at that press.
 - **A waiting reply asks one database for each attempt to send it.** A discard, or an answer, is written there too,
   so one of the two comes first, whichever windows they are in. A daemon without message ids also needs the reply
   to be claimed there, so only one window has it. The claim outlives a crash and a sign-out, and stays for as long
@@ -23723,7 +23850,13 @@ deletes reads it again and decides.
   Retry keeps the reply's id, so it asks as well. Where no database answers it, the copy that says the reply left
   has to do. Newer daemons answer a repeat with the first
   answer and need no claim of their own, but an earlier one counts, since they do not know what they took before
-  their update. Without IndexedDB only the stored copy is looked at, right before the send.
+  their update. Without IndexedDB only the stored copy is looked at, right before the send. A reply that ran out of
+  time while the browser refused to write its copy is noted there as stopped, so the next start does not send it.
+  Where the database takes no note either, that start sends it.
+  To a daemon without message ids no reply goes by itself whose copy still says that it never left, nor one that still
+  stands so in the list an older build reads, since such a build would send it once more: it is Not sent, and says that
+  this device stores nothing. Where that list cannot be read, also at a second look, it counts as standing there. None
+  of this holds for a Retry, nor for a reply that no storage ever took.
 - **What a page keeps in memory only names its computer too** (`pageOwner.ts`): folders, diffs, menus, project
   lists, settings, import scans and the logs of agent updates. A machine key is no identity. `local` is also the
   key of the computer paired directly, and the next one paired takes it over without a reload, often with the
@@ -23737,6 +23870,11 @@ deletes reads it again and decides.
   opened for: approving, withdrawing and running go there, whichever computer is in front by then. It closes when
   another computer answers on that connection. An import of skills, or a choice of folders to manage, is only for the
   computer that was scanned; for another one in front the dialog scans again. `ownedState.sweep.test.ts` refuses new keys of a bare thread, host or folder.
+- **A dialog or a row belongs to the computer it was opened for** (`openedOn.ts`, `useOpenedOn`): the connection, and the
+  number of the computer that it led to by then. When another one comes to the front, or answers at the same address, a
+  question closes and a notice says why. A dialog with typed words stays, says so, and sends nothing more. The lists of
+  MCP servers and skills, and what Settings shows of a `rein.json`, start empty and are read again there. Work of several
+  requests ends with the step that would have gone to the other one.
 - **The demo has storage of its own**, under a prefix for keys and a suffix for databases. A page decides at its
   start which session it is. Leaving removes the demo's storage. A real session that an older build's demo had
   written over is put back first, and its copy goes only once all of it is there.
@@ -23841,8 +23979,12 @@ hold, buttons that did nothing.
   button works as before: whoever aims at it has the shaded edge right above it.
 - **A double click is one answer.** When the first press takes its button away, the next request can stand in the
   same place before the second one comes down. `usePress` remembers the last press that counted outside any one
-  card, and lets nothing begun within 600 ms at that place act on another button. The chords have the same
-  pause between two requests.
+  card, and lets nothing begun within 600 ms at that place act on another button.
+- **Nobody has read a request in its first moment.** Another device can answer one, or it can run out, just as it is
+  pressed, and the next takes its place. A press that begins within 600 ms of a card's appearance is not for it and
+  says so (`usePress({ asks: true })`). In a list of requests the same goes for a row that moved, since what stands
+  above it changed: waiting devices, pairings, outside agents' sign-ins, guests' messages and workflows' questions.
+  A chord does nothing for as long after one card replaced another.
 - **An answer is decided when its press begins** (`usePress`, ADR-301), also when its card has given way to
   another by the release. The approval's card, a question's choices, a guest's message, a shared tool's card and
   the phone's sheet use it, and so do the other answers: a waiting device, an outside agent's sign-in, an app's
@@ -23941,11 +24083,17 @@ gives itself. That is made from the host's name. Two computers named alike had o
   computer there has too. What is offered is chosen entry by entry, and each stashed prompt on its own. The notice of a
   computer that refuses this device leaves them out as well. A pairing, and a computer that this
   one added or is, belong to the device, whoever is signed in: a box there takes over what is its own. But they are not
-  listed either, as a computer of the account that left can have had the same name. Words written after the sign-out are as before, and the computers of the account that left do not count for
+  listed either, as a computer of the account that left can have had the same name. For the next thread in a folder such a
+  box takes over nothing then. For that a sign-out notes the computers on the account's list that have the name of old
+  words, also those that were not reached from here, and they are remembered for as long as the words are here. If this
+  device's own computer has not answered by then, one of them can be itself: its words are unsure until it says so. Words written after the sign-out are as before, and the computers of the account that left do not count for
   them. A build from before this one noted no sign-out. So for an account the day this device came to it counts too, by
   the account's own list of devices, and with nobody signed in, words from before now are nobody's if this device ever
-  checked a computer for an account. A sign-in that is on its way or failed is no evidence either.
+  checked a computer for an account. A sign-in that is on its way or failed is no evidence either. A thread of the saved
+  list can open before the account is read. The session that is saved on this device says the day by then.
   rein-connect dates the arrival, and the words have this device's time, whose clock can be ahead: an hour is added.
+  A clock that was further ahead is noticed in two ways. A time that has not come yet counts as from before. And a
+  sign-out notes the newest time in what is there, all of which is from before it.
 - **Where a thread's words are is remembered with its computer**, not only with the way in, which another pairing takes
   over. A box that opened before its computer was known keeps its place. It is the first computer's that answers
   there, and no later one's.
@@ -23966,9 +24114,14 @@ it or takes it over like any other.
 
 ### Consequences
 
-- Old words from before a sign-out that are not offered stay unseen, also when the same person signs in again. Drafts
-  with their files, answers and forms go after 30 days. Stashed prompts and chips have no such limit and stay stored.
+- Old words from before a sign-out that are not offered stay unseen until the account that signed out last is back on
+  this device. The sign-out notes this device's row in that account, which stays the same and is never another
+  account's, and since when its words were its own. Once another account was here in between, or with an older build's
+  sign-out, they stay unseen. They carry no account, and an offer to whoever is there now would show them to another
+  person. Drafts with their files, answers and forms go after 30 days. Stashed prompts and chips have no such limit and stay stored.
   Chips alone do not say when they were written, and count as from before.
+- How far a clock was ahead while an older build ran is noted nowhere. If that build also made the sign-out, words
+  dated more than an hour too late count as from after it, once that time has come.
 - Only text can be offered. The files of an old draft stay with it until a box takes it over, or go when it is
   discarded.
 - **An earlier draft moved everything at once, in the background, into boxes that could be open.** That needed a journal
@@ -24045,9 +24198,11 @@ environment. Progress elsewhere leaves them queued. Check conflicts and
 required rebases independently against the latest known condition and
 the target branch named in a rebase instruction. A push
 leaves remarks in the queue. If the registry could not load, preserve
-guarded rows until the daemon can validate them and refuse new watches
-while earlier registrations remain unrestored. A person's edit
-removes the automatic guards.
+guarded rows until the daemon can validate them. Retry on each scheduled
+poll and before changing a watch. A relink or settlement invalidates a
+load in progress. If the load fails, the daemon answers a requested
+change with `pr_watches_unavailable` so the app can explain how to retry
+in the person's language. A person's edit removes the automatic guards.
 
 With Keep Awake enabled, a watched build counts as work for four minutes
 after its jobs last changed. Cap one continuous build at thirty minutes
@@ -24087,8 +24242,9 @@ failure count, keeping the original due time if the Once schedule and time
 zone are unchanged. Keep the original due time even when a pause cancels
 the first launch. Save it and the failure count with the slot identity.
 Save the retry deadline with the task revision so restart keeps the remaining
-wait. Spend a returned Once slot with the history entry for a successful
-manual start. A refused manual attempt leaves its deadline alone.
+wait. Spend a returned Once slot in the transaction accepting a manual
+prompt. Keep it spent through edits before history commits so an older
+daemon cannot send it again. A refused manual attempt leaves its deadline alone.
 Pause after eight unsuccessful starts,
 when the next delay would reach an hour. A late history write applies a retry
 delay only to its own task revision. A recovered manual request cancelled by an
@@ -24261,15 +24417,19 @@ Keep the older checkout intact and try another destination. Record Git's success
 exit before clearing the marker. If that step fails, opening the folder or retrying
 the clone can clear only the recorded owner's marker, even after a restart.
 Check the directory identity before and after clearing the marker
-and again at registration. Keep the checkout even if registration fails. A failed clone
-may remove its own marked Git metadata only in the initial unborn layout with no
-refs, logs or index, and an empty folder it created. Leave unmarked older partial
+and again at registration. Keep the checkout even if registration fails. A failed
+job can remove its marked Git metadata only in the initial unborn layout with no
+refs, logs or index, and an empty folder it created. Both the original job
+and a retry check the complete template and configuration, including after
+moving the metadata aside. The job still owns the reservation during cleanup.
+A retry holds the destination lock for the checks and removal. Leave unmarked older partial
 clones and any folder with other entries for manual inspection. Compare remotes
 as the project list does (including non-default ports and case-sensitive paths).
 For local file URLs accept an optional `.git` suffix unless the two paths
 name different directories or the comparison fails.
-Keep the new folder's handle across Git initialization and verify it again
-at registration. Recheck Files access after waits and before creating,
+Use the new folder's open handle for Git initialization and for clearing
+a clone marker. On Unix the child changes directory by descriptor. On Windows
+hold the directory against renames. Verify it again at registration. Recheck Files access after waits and before creating,
 initializing or registering a project.
 
 Registry changes keep their arrival order. Clone cancellation has reserved capacity

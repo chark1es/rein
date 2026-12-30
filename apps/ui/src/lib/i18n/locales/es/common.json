@@ -96,5 +96,6 @@
     "partLoadFailed": "Esta parte no se cargó.",
     "copyManual": "Aquí no se puede copiar. Selecciona el texto de abajo para copiarlo."
   },
+  "pressTooSoon": "Esto acaba de aparecer, así que no se hizo nada. Pulsa otra vez.",
   "pressChanged": "Cambió mientras pulsabas, así que no se hizo nada."
 }

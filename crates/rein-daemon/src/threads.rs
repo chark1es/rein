@@ -287,6 +287,21 @@ pub trait SettleHook: Send + Sync {
     async fn settled_now(self: Arc<Self>, _thread_id: &ThreadId) {}
 }
 
+/// Stops only a checkout that this turn brings back.
+#[derive(Clone, Debug)]
+pub struct SetupStop(tokio::sync::watch::Sender<bool>);
+
+impl SetupStop {
+    pub(crate) fn stopped(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub(crate) async fn wait(&self) {
+        let mut stop = self.0.subscribe();
+        let _ = stop.wait_for(|stopped| *stopped).await;
+    }
+}
+
 /// Told when rein created a new worktree for a thread a person started
 /// (ADR-147: `runOnWorktreeCreate` actions).
 #[async_trait::async_trait]
@@ -1529,6 +1544,7 @@ struct Inner {
     peer_grants: std::sync::Mutex<HashSet<String>>,
     /// Removes credentials from a title before the 80-character cut.
     redactor: std::sync::OnceLock<Arc<crate::mcp_server::Redactor>>,
+    private_cards: std::sync::OnceLock<std::sync::Weak<crate::mcp_server::AgentToolsProvider>>,
     /// The Labs switch for compaction checkpoints (ADR-245). Unset: off.
     compaction_settings: std::sync::OnceLock<Arc<crate::compaction::CompactionSettingsStore>>,
     /// How long a native `/compact` after a context refusal may take before
@@ -3152,6 +3168,7 @@ struct TurnDispatch {
     grant: Option<WorkGrant>,
     state: std::sync::Mutex<DispatchState>,
     stopping: AtomicBool,
+    setup_stop: std::sync::OnceLock<SetupStop>,
     stop_unresponsive: AtomicBool,
     /// The session generation that was started for this turn, once one was.
     ///
@@ -3787,6 +3804,7 @@ impl TurnDispatch {
             grant,
             state: std::sync::Mutex::new(DispatchState::Pending),
             stopping: AtomicBool::new(false),
+            setup_stop: std::sync::OnceLock::new(),
             stop_unresponsive: AtomicBool::new(false),
             started_generation: AtomicU64::new(NO_GENERATION),
             on_the_wire: AtomicBool::new(false),
@@ -4011,6 +4029,22 @@ impl TurnDispatch {
         }
     }
 
+    fn setup_stop(&self) -> SetupStop {
+        let stop = self
+            .setup_stop
+            .get_or_init(|| SetupStop(tokio::sync::watch::channel(false).0));
+        // Stop can precede the first worktree operation.
+        if self.stopping.load(Ordering::SeqCst)
+            || matches!(
+                self.state(),
+                DispatchState::Stopped | DispatchState::ClaimedStopped
+            )
+        {
+            stop.0.send_replace(true);
+        }
+        stop.clone()
+    }
+
     /// Applies a Stop to this turn.
     ///
     /// A Stop on a claimed prompt is recorded even when a cancel can still be
@@ -4028,6 +4062,9 @@ impl TurnDispatch {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(stop) = self.setup_stop.get() {
+            stop.0.send_replace(true);
+        }
         match *state {
             DispatchState::Pending => {
                 *state = DispatchState::Stopped;
@@ -8152,6 +8189,7 @@ fn approval_resolutions(
             thread_id: thread_id.clone(),
             approval_id: approval_id.clone(),
             option_id: None,
+            public_answer: None,
             by_device: None,
         });
     }
@@ -8449,6 +8487,7 @@ impl ThreadManager {
             grant_authority: std::sync::OnceLock::new(),
             peer_grants: std::sync::Mutex::new(HashSet::new()),
             redactor: std::sync::OnceLock::new(),
+            private_cards: std::sync::OnceLock::new(),
             compaction_settings: std::sync::OnceLock::new(),
             overflow_compact_deadline_ms: AtomicU64::new(
                 u64::try_from(crate::compaction::OVERFLOW_COMPACT_DEADLINE.as_millis())
@@ -8798,6 +8837,7 @@ impl ThreadManager {
                 thread_id: parent_thread_id.clone(),
                 approval_id,
                 option_id: None,
+                public_answer: None,
                 by_device: None,
             });
         }
@@ -8948,6 +8988,7 @@ impl ThreadManager {
             thread_id: thread_id.clone(),
             approval_id: approval_id.to_owned(),
             option_id,
+            public_answer: None,
             by_device,
         }];
         self.inner.emit(&mut record, domain, wire).await?;
@@ -9407,6 +9448,13 @@ impl ThreadManager {
     #[cfg(all(test, unix))]
     pub(crate) fn set_one_password(&self, reader: Arc<rein_mcp::references::OnePassword>) {
         let _ = self.inner.one_password.set(reader);
+    }
+
+    pub(crate) fn set_private_cards(
+        &self,
+        provider: std::sync::Weak<crate::mcp_server::AgentToolsProvider>,
+    ) {
+        let _ = self.inner.private_cards.set(provider);
     }
 
     /// Names the redactor a new thread's title is cleaned with.
@@ -10713,6 +10761,7 @@ impl ThreadManager {
                         thread_id: parent_thread_id.clone(),
                         approval_id,
                         option_id: None,
+                        public_answer: None,
                         by_device: None,
                     });
                 }
@@ -10759,6 +10808,7 @@ impl ThreadManager {
                 thread_id: child_thread_id.clone(),
                 approval_id,
                 option_id: None,
+                public_answer: None,
                 by_device: None,
             });
         }
@@ -14750,8 +14800,14 @@ impl ThreadManager {
                 .as_ref()
                 .and_then(|run| record.waiting_run(&run.task_id))
                 .or_else(|| {
+                    // A task owns its row even when another task or
+                    // automatic send uses exactly the same prompt.
+                    if scheduled.is_some() {
+                        return None;
+                    }
                     record.meta.queued.iter().position(|row| {
                         row.automatic
+                            && row.scheduled.is_none()
                             && (news_ready || row.pr_news.is_empty())
                             && !row.message.delivery_unknown
                             && row.message.text == text
@@ -17661,6 +17717,7 @@ impl ThreadManager {
                     thread_id: target_thread.clone(),
                     approval_id: target_approval,
                     option_id: option_id.clone(),
+                    public_answer: Some(true),
                     by_device: by_device.clone(),
                 }];
                 self.inner.emit(&mut target_record, domain, wire).await?;
@@ -17684,6 +17741,7 @@ impl ThreadManager {
                         thread_id: copy.thread_id,
                         approval_id: copy.approval_id,
                         option_id: option_id.clone(),
+                        public_answer: Some(true),
                         by_device: by_device.clone(),
                     }];
                     let _ = self.inner.emit(&mut mirror_record, domain, wire).await;
@@ -17720,6 +17778,7 @@ impl ThreadManager {
                 thread_id: thread_id.clone(),
                 approval_id: approval_id.to_owned(),
                 option_id: None,
+                public_answer: None,
                 by_device: None,
             }];
             if let Err(error) = self.inner.emit(&mut record, domain, wire).await {
@@ -21970,6 +22029,7 @@ impl Inner {
             thread_id: mirror.thread_id,
             approval_id: mirror.approval_id,
             option_id: None,
+            public_answer: None,
             by_device: None,
         }];
         if let Err(error) = self.emit(&mut record, domain, wire).await {
@@ -23969,6 +24029,7 @@ impl Inner {
                         thread_id: record.meta.thread_id.clone(),
                         approval_id,
                         option_id: None,
+                        public_answer: None,
                         by_device: None,
                     }
                 }));
@@ -27373,6 +27434,15 @@ impl Inner {
         // back and is tried again.
         let sending_saved = {
             let mut record = handle.lock().await;
+            if record.meta.harness == HarnessKind::Codex
+                && let Some(provider) = self.private_cards.get()
+            {
+                guard.private_questions(Arc::new(crate::mcp_server::agent_tools::NativeCard {
+                    provider: provider.clone(),
+                    thread: record.meta.thread_id.clone(),
+                    turn: turn_id.clone(),
+                }));
+            }
             if record.mark_promoted_claim(&turn_id, QueuedClaimState::Sending) {
                 self.save_claim_change(&mut record, "a promoted prompt about to be written")
                     .await
@@ -29691,6 +29761,7 @@ impl Inner {
                             thread_id: thread_id.clone(),
                             approval_id: cue,
                             option_id: None,
+                            public_answer: None,
                             by_device: None,
                         });
                         withdrawn_mirror =
@@ -34931,6 +35002,47 @@ mod tests {
                 .await
                 .linked_worktree
         );
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_thread_id_holds_its_start_without_blocking_boot() {
+        let host = HostId::new("host_test");
+        let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        for key in ["broken", "healthy"] {
+            let mut meta = ThreadMeta::for_tests(
+                ThreadId::new(key),
+                host.clone(),
+                HarnessKind::Codex,
+                Utc::now(),
+            );
+            meta.start_id = Some(key.to_owned());
+            journal.upsert_thread(&meta).await.unwrap();
+        }
+        let pool = journal.sql_pool().unwrap();
+        sqlx::query(
+            "UPDATE daemon_threads SET thread_id=CAST(x'ff' AS TEXT) WHERE start_id='broken'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let manager =
+            open_test_manager_with_journal(FakeHarness::new(), host, journal.clone()).await;
+        assert!(
+            manager
+                .thread_summary(&ThreadId::new("healthy"))
+                .await
+                .is_some()
+        );
+        assert_eq!(manager.damaged_count(), 1);
+        let held = manager.inner.start_index.lock().unwrap()["broken"].clone();
+        assert!(manager.quarantined(&held));
+        let bytes: String =
+            sqlx::query_scalar("SELECT hex(thread_id) FROM daemon_threads WHERE start_id='broken'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(bytes, "FF");
         manager.shutdown().await;
     }
 

@@ -467,7 +467,8 @@
     "linearIssue": "Linear 议题",
     "jiraIssue": "Jira 议题",
     "issueUnavailable": "议题不可用",
-    "changeFailed": "关联项未更改。"
+    "changeFailed": "关联项未更改。",
+    "watchesUnavailable": "无法加载已关注的拉取请求。请重试。"
   },
   "linkDialog": {
     "title": "关联拉取请求",

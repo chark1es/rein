@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { recordEdit, stepEdit } from "@/features/composer/draftUndo";
 
+import { rereadOldEntries } from "../../keptHost";
 import { endRefusals, keptDataAccess, noteRefusal, REFUSED_KEEP_MS, refusalOf } from "../refusals";
 import { memoryBackend } from "./backend";
 import {
@@ -10,8 +11,10 @@ import {
   forgetRemovedMachines,
   forgetSavedTarget,
   forgetSavedThreads,
+  hereSince,
   reachSaved,
   replaceSavedThreads,
+  setAccountArrival,
 } from "./instance";
 import { ThreadCache } from "./threadCache";
 
@@ -38,6 +41,70 @@ function reach(target: string, hostKey: string) {
   if (!pass) throw new Error("nothing may be saved");
   return pass;
 }
+
+/** Gives this page a storage; the entries are what it holds. */
+function browserStorage(): Map<string, string> {
+  const stored = new Map<string, string>();
+  const localStorage = {
+    getItem: (key: string) => stored.get(key) ?? null,
+    setItem: (key: string, value: string) => stored.set(key, value),
+    removeItem: (key: string) => stored.delete(key),
+    key: (index: number) => [...stored.keys()][index] ?? null,
+    get length() {
+      return stored.size;
+    },
+  };
+  vi.stubGlobal("window", { localStorage });
+  return stored;
+}
+
+describe("since when what is kept without a name can be anybody's (ADR-323)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("is not that sign-out for the account that made it, once it is back", async () => {
+    browserStorage();
+    let account: { came: number; row: string } | null = { came: 1_000, row: "device_a" };
+    setAccountArrival(
+      () => account?.came ?? null,
+      () => account?.row ?? null,
+    );
+    try {
+      await forgetSavedThreads();
+      account = null;
+      const left = hereSince() ?? 0;
+      expect(left).toBeGreaterThan(1_000);
+      account = { came: 2_000, row: "device_b" };
+      expect(hereSince()).toBe(left);
+      account = { came: 1_000, row: "device_a" };
+      expect(hereSince()).toBe(1_000);
+      // Another account was here in between.
+      account = { came: 2_000, row: "device_b" };
+      await forgetSavedThreads();
+      account = { came: 1_000, row: "device_a" };
+      expect(hereSince()).toBeGreaterThan(2_000);
+    } finally {
+      setAccountArrival(
+        () => null,
+        () => null,
+      );
+    }
+  });
+
+  it("is after all that an older build had kept at the sign-out, also with a clock that was ahead", async () => {
+    const stored = browserStorage();
+    // Three hours ahead when it was written, and set right since.
+    const at = Date.now() + 3 * 60 * 60_000;
+    const words = JSON.stringify({ text: "next task", updatedAt: at });
+    stored.set("rein.draft.v2.thread.host_studio.t_1", words);
+    rereadOldEntries();
+    await forgetSavedThreads();
+    expect(hereSince()).toBe(at);
+    stored.clear();
+    rereadOldEntries();
+    await forgetSavedThreads();
+    expect(hereSince()).toBeLessThanOrEqual(Date.now());
+  });
+});
 
 describe("forgetSavedTarget", () => {
   it("forgets the host the live connection reached through it, even with no pointer saved yet", async () => {

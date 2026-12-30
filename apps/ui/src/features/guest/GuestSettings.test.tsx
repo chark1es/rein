@@ -170,11 +170,11 @@ describe("Settings → Labs", () => {
     await waitFor(() =>
       expect(screen.getByRole("switch", { name }).getAttribute("aria-checked")).toBe("true"),
     );
-    expect(request).toHaveBeenCalledWith({
-      type: "skills_set_managed_labs",
-      host: "atlas",
-      enabled: true,
-    });
+    // The computer it is for goes along.
+    expect(request).toHaveBeenCalledWith(
+      { type: "skills_set_managed_labs", host: "atlas", enabled: true },
+      expect.anything(),
+    );
   });
 
   it("keeps outside agents off by default and turns them on from the switch", async () => {

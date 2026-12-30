@@ -16,7 +16,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/store/appStore")>();
   const client = () =>
     new Proxy(
-      { request: async () => new Promise(() => {}) },
+      { computer: 1, request: async () => new Promise(() => {}) },
       {
         get: (target, key) => (key in target ? target[key as keyof typeof target] : () => () => {}),
       },

@@ -71,6 +71,30 @@ describe("the comment pages of an issue", () => {
     });
   });
 
+  it("say that one is refused though the issue is read again by then, and no other failure", async () => {
+    const pages = new CommentPages();
+    const from = tracker(3);
+    await pages.reread(from.first(), from.read);
+    let fail = (_cause: Error) => {};
+    const waiting = () =>
+      new Promise<Page>((_resolve, reject) => {
+        fail = reject;
+      });
+    for (const [cause, isHeard] of [
+      [new ReinRequestError(protoError("forbidden", "no access")), true],
+      [new Error("unreachable"), false],
+    ] as const) {
+      const more = pages.more(waiting, () => undefined);
+      const ended = more.then(
+        () => null,
+        (heard: unknown) => heard,
+      );
+      await pages.reread(from.first(), from.read);
+      fail(cause);
+      expect(await ended).toBe(isHeard ? cause : null);
+    }
+  });
+
   it("ask for no further page once the pane is gone", async () => {
     const pages = new CommentPages();
     const from = tracker(5);

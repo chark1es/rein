@@ -81,11 +81,13 @@ step, and the menu says why.
 ### Forks (Labs)
 
 Fork routing is behind Settings → Labs → **Open fork pull requests in the main
-project**, off by default. While it is off, a status names no candidates and
-no unknown counts, rein never asks the forge about a fork, the labels never say
-"into …", every pull request opens on the repository the branch is pushed to
-exactly as before, and the daemon refuses an open pinned to any other
-repository. The push rules under *Push* apply either way.
+project**, off by default. While it is off, rein skips the parent lookup,
+keeps the usual button and push rules, and opens pull requests only on the
+repository the branch is pushed to.
+
+With either setting, when the remote fetches and pushes to different forge
+repositories, **Create PR** asks before it can push. The branch may already
+be on the fetch repository while the push repository still lacks its commits.
 
 With it on, when the repository the branch is pushed to is a fork, one click opens the
 request on the main project, from the fork's branch into the main project's

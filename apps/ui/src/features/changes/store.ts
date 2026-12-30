@@ -159,6 +159,12 @@ export function showsListed(
 /** How many diffs are asked for at once on one connection, however fast somebody scrolls. */
 export const DIFF_CONCURRENCY = 4;
 
+/**
+ * How long a request keeps its place without an answer. Four that hang would else hold
+ * back every comparison on that computer until they time out. Its answer still counts.
+ */
+export const DIFF_PLACE_MS = 3_000;
+
 /** The line for one connection: how many requests are open, and what sends the next. */
 export type DiffQueue = { open: number; next: () => void };
 
@@ -181,8 +187,18 @@ export function loadDiffsBounded(
     while (at < paths.length && queue.open < DIFF_CONCURRENCY && !cancelled()) {
       const path = paths[at++] as string;
       queue.open += 1;
+      let hasPlace = true;
+      const leave = () => {
+        if (hasPlace) queue.open -= 1;
+        hasPlace = false;
+      };
+      const timer = setTimeout(() => {
+        leave();
+        queue.next();
+      }, DIFF_PLACE_MS);
       const land = (diff: FsDiff | null) => {
-        queue.open -= 1;
+        clearTimeout(timer);
+        leave();
         if (!cancelled()) onDiff(path, diff);
         queue.next();
       };
@@ -416,6 +432,8 @@ export type RevertPlan = {
   files: FsTurnFile[];
   /** Files left out because the diff on screen is of an earlier version. */
   moved: number;
+  /** Of `files`, those whose changes the panel has not shown yet: the question says so. */
+  unseen: number;
   scope: "all" | "file";
 };
 

@@ -699,6 +699,23 @@ impl Inner {
         else {
             return true;
         };
+        if turn.setup_stop.get().is_some_and(SetupStop::stopped) {
+            // Stop owns the interruption. A new turn may already have
+            // tried to start while the old worker finished its rollback.
+            let mut record = handle.lock().await;
+            if record.session.is_starting(generation) {
+                record.session = SessionSlot::None;
+                if record
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| !Arc::ptr_eq(&a.dispatch, &turn))
+                {
+                    drop(record);
+                    self.spawn_session(handle.clone());
+                }
+            }
+            return false;
+        }
         let (message, hint) = error.explain();
         self.fail_session(handle.clone(), Some(generation), turn, message, Some(hint))
             .await;
@@ -883,7 +900,11 @@ impl Inner {
             told(thread_id.clone(), begun.clone());
         }
         let target = target.recorded(&begun);
-        let (restored, _folder) = match creator.restore(folder, target.clone(), commit).await {
+        let stop = start.map(|(_, turn)| turn.setup_stop());
+        let (restored, _folder) = match creator
+            .restore(folder, target.clone(), commit, stop.as_ref())
+            .await
+        {
             Ok(done) => done,
             Err(error) => {
                 let branch = match &error {

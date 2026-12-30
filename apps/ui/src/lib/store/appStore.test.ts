@@ -34,6 +34,7 @@ const fake = vi.hoisted(() => {
     // Which run of its daemon answers, and the runs it goes on from (ADR-321).
     history: "run_1",
     goesOn: [] as string[],
+    tellsRuns: true,
     goesOnFrom(run?: string): boolean {
       return run === this.history || this.goesOn.includes(run ?? "");
     },
@@ -1180,6 +1181,36 @@ describe("idempotent starts (ADR-062)", () => {
         expect(creates()).toHaveLength(copies);
       },
     );
+
+    it("looks for as long as the list takes to come", async () => {
+      clearToasts();
+      vi.useFakeTimers();
+      try {
+        const { summary } = created("th_slow_list", "start-slow-list");
+        store.setState({ ...getState(), lastSyncAt: null, loadingThreads: true });
+        const started = startThread({ ...input, startId: "start-slow-list", sentTo: "run_0" });
+        await vi.advanceTimersByTimeAsync(10_500);
+        expect(toastsOnScreen()).toEqual(["Still starting on start_host."]);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(getState().pendingCreates).toMatchObject([{ startId: "start-slow-list" }]);
+        // The connection goes once more before the list is there.
+        setConnection("offline");
+        await vi.advanceTimersByTimeAsync(60_000);
+        setConnection("online");
+        store.setState({
+          ...getState(),
+          lastSyncAt: 2,
+          loadingThreads: false,
+          threads: { ...getState().threads, th_slow_list: summary },
+        });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(await started).toEqual({ ok: true });
+        expect(getState().pendingCreates).toEqual([]);
+        expect(creates()).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
 
     it("only looks for one that an older build saved, which names no run", async () => {
       const saved = { ...input, startId: "start-older-build", sentTo: "" };
@@ -3366,6 +3397,20 @@ describe("the send outbox (ADR-093)", () => {
       setConnection("online");
       await settle();
     };
+
+    it.each([
+      [true, undefined],
+      [false, expect.stringContaining("too old to say whether this arrived")],
+    ])("says so where the daemon could not tell (it can: %s)", async (tellsRuns, why) => {
+      fake.client.tellsRuns = tellsRuns;
+      try {
+        await loseAnswer("who has it", "run_2");
+        expect(sends()).toHaveLength(1);
+        expect(pending()).toMatchObject([{ unsent: true, uncertain: true, why }]);
+      } finally {
+        fake.client.tellsRuns = true;
+      }
+    });
 
     it("sends it no message that may have arrived, until the person asks", async () => {
       await loseAnswer("for the run before", "run_2");

@@ -246,10 +246,23 @@ export function IdePane() {
     if (path) openForTyping(path, line);
   }, [pendingIdePath, pendingIdeLine, openForTyping, sessionReady]);
 
-  // The panel's tree highlights the file the editor is showing.
+  // The panel's tree highlights the file the editor is showing, and its question before a
+  // revert names the files that neither the editor nor the diff has shown: one that is
+  // still loading, or that could not be read or drawn, is not on screen.
+  const { diff } = state;
+  const hasDiff = diff && !state.diffLoading && !state.diffError && !diff.binary && !diff.too_large;
+  const hasText = active && !active.loading && !active.error && !active.binary && !active.truncated;
+  const onScreen = panel === "diff" ? (hasDiff ? diff.path : null) : hasText ? active.path : null;
+  // Until another thread's folder is in place, what is drawn is still the last one's.
+  const ideShownPath = sessionReady ? onScreen : null;
+  const shownFolder = workspace?.path ?? null;
   useEffect(() => {
-    setIdeActivePath(ideActivePath);
-  }, [ideActivePath]);
+    const isWhole = ideShownPath !== null && threadId !== null && shownFolder !== null;
+    setIdeActivePath(
+      ideActivePath,
+      isWhole ? { path: ideShownPath, threadId, workspace: shownFolder } : null,
+    );
+  }, [ideActivePath, ideShownPath, threadId, shownFolder]);
 
   useEffect(() => () => setIdeActivePath(null), []);
 

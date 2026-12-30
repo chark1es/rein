@@ -322,6 +322,31 @@ describe("every computer at once (ADR-115)", () => {
     await settle();
   });
 
+  it("sends a reply that waited for a computer added over SSH, though its rein names nothing", async () => {
+    const BOX = "ssh:0123456789abcdef";
+    fake.lists.box = [thread("t_1", "host_box", "On the box")];
+    store.keepMachine(
+      BOX,
+      { name: "Box" },
+      () => fake.makeClient("box", fake.answerFor("box")) as unknown as ReinClient,
+    );
+    const box = clientNamed("box");
+    const connect = async () => {
+      for (const listener of box.handlers.status) listener(online());
+      for (const listener of box.handlers.ready) listener(ready("host_box", null));
+      await settle();
+    };
+    await connect();
+    for (const listener of box.handlers.status) listener({ ...online(), status: "offline" });
+    expect(await store.sendMessage(scopedThreadId(BOX, "t_1"), "for the box")).toBe("queued");
+    await connect();
+    await vi.waitFor(() =>
+      expect(box.requests.filter(({ type }) => type === "send_message")).toMatchObject([
+        { text: "for the box" },
+      ]),
+    );
+  });
+
   it("releases speculative watches when a background computer's link slows", async () => {
     const local = clientNamed("local");
     store.prefetchThread("t_1");
@@ -3188,10 +3213,14 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
       const local = clientNamed("local");
       const answerLocal = fake.answerFor("local");
       let reply: (body: unknown) => void = () => undefined;
+      let lose: (error: unknown) => void = () => undefined;
       (local.request as ReturnType<typeof vi.fn>).mockImplementation(async (body: Body) => {
         local.requests.push(body);
-        if (body.type === "create_thread") return new Promise((resolve) => (reply = resolve));
-        return answerLocal(body);
+        if (body.type !== "create_thread") return answerLocal(body);
+        return new Promise((resolve, reject) => {
+          reply = resolve;
+          lose = reject;
+        });
       });
       const started = store.startThread({
         host: "host_desk" as never,
@@ -3223,8 +3252,37 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
         await started;
         await settle();
       };
-      return { tempId, upsert, answer };
+      return { tempId, startId, started, upsert, answer, lose: (error: unknown) => lose(error) };
     }
+
+    it("asks for a lost answer again, though the computer in front by then has an older rein", async () => {
+      const { startId, started, answer, lose } = await startThenLeave();
+      const { ReinRequestError, clientProto } = await import("@/lib/client/errors");
+      const starts = () =>
+        clientNamed("local").requests.filter((body) => body.type === "create_thread");
+      expect(store.getState().threadLifecycle).toBeLessThan(5);
+      expect(starts()).toHaveLength(1);
+      lose(new ReinRequestError(clientProto("internal", "closed")));
+      await vi.waitFor(() => expect(starts()).toHaveLength(2), { timeout: 3_000 });
+      expect(starts().map((body) => body.start_id)).toEqual([startId, startId]);
+      await answer();
+      expect(await started).toEqual({ ok: true });
+    });
+
+    it.each(["its summary", "the answer"])(
+      "keeps words typed while it started on its own computer, though %s comes with another in front",
+      async (first) => {
+        const { drafts } = await import("@/lib/drafts");
+        const { tempId, upsert, answer } = await startThenLeave();
+        drafts.writeThreadDraft("host_desk", tempId, "typed while it started");
+        if (first === "its summary") upsert();
+        else await answer();
+        await settle();
+        store.focusMachine("local");
+        await settle();
+        expect(drafts.readThreadDraft("host_desk", "t_new")).toBe("typed while it started");
+      },
+    );
 
     it("reads a start its summary adopted in the back on its own computer, once in front", async () => {
       const { upsert, answer } = await startThenLeave();

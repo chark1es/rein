@@ -158,13 +158,35 @@ describe("an open editor beside other changes", () => {
     const form = written({ prompt: "Mine." });
     const theirs = now({ prompt: "Theirs." });
     expect(draftToSave(form, form.draft, theirs, null).conflicts).toEqual(["prompt"]);
-    const again = draftToSave(form, form.draft, theirs, theirs);
+    const told = { parts: ["prompt" as const], now: theirs };
+    const again = draftToSave(form, form.draft, theirs, told);
     expect(again.conflicts).toEqual([]);
     expect(again.draft.prompt).toBe("Mine.");
     // Changed once more since they were told: that is a new question.
-    expect(draftToSave(form, form.draft, now({ prompt: "Newer." }), theirs).conflicts).toEqual([
+    expect(draftToSave(form, form.draft, now({ prompt: "Newer." }), told).conflicts).toEqual([
       "prompt",
     ]);
+  });
+
+  it("asks again for a field that the warning did not name, and names both", () => {
+    const theirs = now({ prompt: "Theirs.", name: "Their name" });
+    // Only the prompt was changed here when the warning came, and the name since.
+    const told = { parts: ["prompt" as const], now: theirs };
+    const form = written({ prompt: "Mine.", name: "My name" });
+    const { conflicts } = draftToSave(form, form.draft, theirs, told);
+    expect(conflicts).toEqual(["name", "prompt"]);
+    const both = { parts: conflicts, now: theirs };
+    expect(draftToSave(form, form.draft, theirs, both).conflicts).toEqual([]);
+  });
+
+  it("does not take a field that somebody else wrote for one put back over its own save", () => {
+    const sent = written({ name: "Mine" });
+    const back = { ...sent, sending: sent.draft, draft: { ...opened.draft } };
+    const theirs = now({ name: "Theirs" });
+    const form = followTask(back, theirs);
+    // Nothing is changed here, so there is nothing to replace theirs with.
+    expect(form.base.name).toBe(task.name);
+    expect(followTask({ ...form, sending: null }, theirs).draft.name).toBe("Theirs");
   });
 
   it("takes a schedule and its time zone as one", () => {

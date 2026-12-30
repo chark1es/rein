@@ -225,7 +225,7 @@ export function formFor(draft: ScheduleDraft): ScheduleForm {
  * what they changed stays theirs. `sent` is what this form saved, when the
  * change is its own: what was not written since is then left alone too. While that
  * save is on its way the task may change first, and a field put back to how it was
- * before the save is one the person changed, though it looks untouched.
+ * before the save is one the person changed over that save, though it looks untouched.
  */
 export function followTask(
   form: ScheduleForm,
@@ -250,8 +250,9 @@ export function followTask(
         draft: withPart(next.draft, saved, part),
         agentTaken: next.agentTaken + (part === "agent" ? 1 : 0),
       };
-    } else if (sent || putBack) {
-      // Written after the save was sent, over what the save made of it.
+    } else if (sent || (putBack && samePart(saved, sending, part))) {
+      // Written after the save was sent, over what the save made of it. What somebody
+      // else wrote there meanwhile is not that, and is followed once the save has ended.
       next = { ...next, base: withPart(next.base, saved, part) };
     }
   }
@@ -262,26 +263,24 @@ export function followTask(
  * What a save sends. Only what the person changed comes from the form (as
  * `filled`, the form with what its pickers stand for); the rest is the task as
  * it is now, so a save never undoes a pause made somewhere else. `conflicts`
- * names what both changed, except where `told` already showed them that.
+ * names all that both changed, unless `told` named each of them already, as it is now.
  */
 export function draftToSave(
   form: ScheduleForm,
   filled: ScheduleDraft,
   now: ScheduleDraft,
-  told: ScheduleDraft | null,
+  told: { parts: readonly DraftPart[]; now: ScheduleDraft } | null,
 ): { draft: ScheduleDraft; conflicts: DraftPart[] } {
   let draft = now;
   const conflicts: DraftPart[] = [];
   for (const part of PARTS) {
     if (samePart(form.draft, form.base, part)) continue;
     draft = withPart(draft, filled, part);
-    const known =
-      samePart(form.base, now, part) ||
-      samePart(filled, now, part) ||
-      (told !== null && samePart(told, now, part));
-    if (!known) conflicts.push(part);
+    if (!samePart(form.base, now, part) && !samePart(filled, now, part)) conflicts.push(part);
   }
-  return { draft, conflicts };
+  const wasTold = (part: DraftPart) =>
+    told?.parts.includes(part) === true && samePart(told.now, now, part);
+  return { draft, conflicts: conflicts.every(wasTold) ? [] : conflicts };
 }
 
 /** The changed parts in the editor's words, as one list. */

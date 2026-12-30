@@ -151,10 +151,10 @@ describe("import discovery", () => {
   it("checks only recommended projects and can review everything", async () => {
     request.mockResolvedValueOnce({ type: "session_imports", scan: scan() });
     await loadImportScan();
-    expect(request).toHaveBeenCalledWith({
-      type: "scan_session_imports",
-      host: "host_local",
-    });
+    expect(request).toHaveBeenCalledWith(
+      { type: "scan_session_imports", host: "host_local" },
+      { timeoutMs: 60_000 },
+    );
     expect(getImportState().selected).toEqual(["path:/home/me/api"]);
     expect(visibleProjects(getImportState().scan, false)).toHaveLength(1);
 
@@ -228,12 +228,15 @@ describe("import progress", () => {
     };
     request.mockResolvedValueOnce({ type: "session_import_status", progress });
     await startImport();
-    expect(request).toHaveBeenCalledWith({
-      type: "import_sessions",
-      host: "host_local",
-      projects: ["path:/home/me/api"],
-      submission_id: expect.stringMatching(/^sub_/),
-    });
+    expect(request).toHaveBeenCalledWith(
+      {
+        type: "import_sessions",
+        host: "host_local",
+        projects: ["path:/home/me/api"],
+        submission_id: expect.stringMatching(/^sub_/),
+      },
+      { timeoutMs: 60_000 },
+    );
     expect(getImportState().progress?.import_id).toBe("imp_1");
   });
 
@@ -337,12 +340,15 @@ describe("import on the dialog's computer (ADR-134)", () => {
       },
     });
     await startImport();
-    expect(studio).toHaveBeenLastCalledWith({
-      type: "import_sessions",
-      host: "host_local",
-      projects: ["path:/srv/studio-api"],
-      submission_id: expect.stringMatching(/^sub_/),
-    });
+    expect(studio).toHaveBeenLastCalledWith(
+      {
+        type: "import_sessions",
+        host: "host_local",
+        projects: ["path:/srv/studio-api"],
+        submission_id: expect.stringMatching(/^sub_/),
+      },
+      { timeoutMs: 60_000 },
+    );
     expect(mac).toHaveBeenCalledTimes(1);
     expect(getImportState().progress?.import_id).toBe("imp_s");
   });

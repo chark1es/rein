@@ -787,6 +787,32 @@ pub(crate) async fn read(
     }
 }
 
+// Removing a credential can block in the OS keychain. Keep the reply
+// pending until cleanup completes without blocking the connection runtime.
+pub(super) async fn remove_account(
+    remove: impl FnOnce() -> Result<(), ProtoError> + Send + 'static,
+) -> Result<(), ProtoError> {
+    tokio::task::spawn_blocking(crate::server::checked_worker(move || {
+        crate::server::check_effect()?;
+        remove()
+    }))
+    .await
+    .map_err(|error| {
+        ProtoError::plain(rein_protocol::ProtoErrorCode::Internal, error.to_string())
+    })?
+}
+
+#[tokio::test]
+async fn keychain_removal_runs_off_the_connection_worker() {
+    let connection = std::thread::current().id();
+    remove_account(move || {
+        assert_ne!(std::thread::current().id(), connection);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
 /// These operations may wait on a remote service. The caller checks the
 /// target host before admission and keeps the viewer separate from the write.
 pub(crate) async fn change(
@@ -1043,11 +1069,16 @@ pub(crate) async fn change(
             .await
             .map(|account| ResponseBody::ForgeAccount { account })
             .map_err(ForgeServiceError::into_proto),
-        ClientRequest::ForgeRemoveAccount { account_id } => state
-            .forge
-            .remove_account(&account_id)
-            .map(|()| ResponseBody::Ack)
-            .map_err(ForgeServiceError::into_proto),
+        ClientRequest::ForgeRemoveAccount { account_id } => {
+            let forge = state.forge.clone();
+            remove_account(move || {
+                forge
+                    .remove_account(&account_id)
+                    .map_err(ForgeServiceError::into_proto)
+            })
+            .await?;
+            Ok(ResponseBody::Ack)
+        }
         ClientRequest::LinearListAccounts => Ok(ResponseBody::LinearAccounts {
             accounts: state.linear.list_accounts(),
         }),
@@ -1070,7 +1101,11 @@ pub(crate) async fn change(
             })
             .map_err(ForgeServiceError::into_proto),
         ClientRequest::LinearRemoveAccount { account_id } => {
-            let result = state.linear.remove(&account_id);
+            let linear = state.linear.clone();
+            let id = account_id.clone();
+            let result =
+                remove_account(move || linear.remove(&id).map_err(ForgeServiceError::into_proto))
+                    .await;
             if result.is_ok() {
                 record_audit(
                     state,
@@ -1081,9 +1116,7 @@ pub(crate) async fn change(
                     json!({}),
                 );
             }
-            result
-                .map(|()| ResponseBody::Ack)
-                .map_err(ForgeServiceError::into_proto)
+            result.map(|()| ResponseBody::Ack)
         }
         ClientRequest::LinearProjectTeams => Ok(ResponseBody::LinearProjectTeams {
             teams: state.linear.project_teams(),

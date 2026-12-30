@@ -15,6 +15,7 @@ import { RefreshButton } from "@/components/common/RefreshButton";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { forgetAccountDrafts } from "@/features/forge/commentDrafts";
+import { noteAccountsAdded } from "@/features/forge/removedAccounts";
 import { baseUrlsMatch, type ForgeAccounts, ForgeApi, forgeLabel } from "@/features/forge/store";
 import { forgetIssueEdits } from "@/features/issues/issueEdits";
 import { EachComputer } from "@/features/settingsScope/ScopedPage";
@@ -350,6 +351,7 @@ function AddAccountForm({
         forge === "bitbucket" ? username.trim() || null : null,
         detectedRepo,
       );
+      noteAccountsAdded([account]);
       // The token is written once and never read back, and the email is
       // cleared so the next account starts from an empty form.
       setToken("");
@@ -574,6 +576,7 @@ function DeviceFlow({ baseUrl, onComplete }: { baseUrl: string; onComplete: () =
             break;
           case "complete":
             setFlow(null);
+            noteAccountsAdded([result.account]);
             pushToast({
               title: i18n.t("settings:forges.toast.connected", {
                 forge: forgeLabel(result.account.forge),

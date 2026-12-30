@@ -563,9 +563,98 @@ struct SharedState {
     /// The daemon's live-secret check, which a capacity retry asks before
     /// it repeats a held set (council A2).
     instruction_guard: Option<crate::InstructionGuard>,
+    private_questions: Option<Arc<dyn crate::PrivateQuestions>>,
+}
+
+async fn private_response(
+    cards: Arc<dyn crate::PrivateQuestions>,
+    rpc_id: &Value,
+    params: &Value,
+    cancelled: tokio::sync::watch::Receiver<()>,
+) -> Value {
+    let declined = || {
+        protocol::json_rpc_error(
+            rpc_id,
+            "Private input unavailable or declined. Never ask for secrets in chat.",
+        )
+    };
+    let Some(questions) = params["questions"]
+        .as_array()
+        .filter(|q| (1..=8).contains(&q.len()))
+    else {
+        return declined();
+    };
+    let mut ids = Vec::new();
+    let mut fields = Vec::new();
+    for question in questions {
+        let Some(id) = question["id"].as_str().filter(|id| !id.is_empty()) else {
+            return declined();
+        };
+        let Some(label) = question["question"]
+            .as_str()
+            .filter(|q| !q.trim().is_empty())
+        else {
+            return declined();
+        };
+        if ids.contains(&id) {
+            return declined();
+        }
+        let secret = match question.get("isSecret") {
+            None => false,
+            Some(Value::Bool(secret)) => *secret,
+            _ => return declined(),
+        };
+        let placeholder = question["options"]
+            .as_array()
+            .filter(|_| !secret)
+            .map(|options| {
+                options
+                    .iter()
+                    .filter_map(|option| option["label"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+                    .chars()
+                    .take(120)
+                    .collect::<String>()
+            })
+            .filter(|hint| !hint.is_empty());
+        fields.push(rein_protocol::SecretRequestField {
+            name: format!("q{}", ids.len()),
+            label: label.to_owned(),
+            placeholder,
+            secret,
+        });
+        ids.push(id);
+    }
+    let Some(files) = cards
+        .ask(fields, cancelled)
+        .await
+        .filter(|f| f.len() == ids.len())
+    else {
+        return declined();
+    };
+    let mut answers = serde_json::Map::new();
+    for (id, path) in ids.into_iter().zip(files) {
+        let answer = format!(
+            "Private input in owner-only file {path}. Read only inside a command, never print it. Deleted after 24 hours."
+        );
+        answers.insert(id.to_owned(), json!({"answers":[answer]}));
+    }
+    json!({"id":rpc_id,"result":{"answers":answers}})
 }
 
 impl SharedState {
+    // The daemon card belongs to the root turn. A child can outlive it,
+    // and its request must never receive a file meant for the parent.
+    fn private_card(&self, params: &Value) -> Option<Arc<dyn crate::PrivateQuestions>> {
+        if params["threadId"].as_str()? != self.session_id.as_deref()?
+            || params["turnId"].as_str()? != self.turn_id.as_deref()?
+        {
+            return None;
+        }
+        self.private_questions.clone()
+    }
+
     /// Only a successful RPC can take the legacy path. Remove its
     /// registration under the same lock so a late item cannot count twice.
     fn steer_acknowledged(&mut self, id: &str) -> bool {
@@ -625,6 +714,7 @@ impl SharedState {
             sent_turn: None,
             instructions_due: false,
             instruction_guard: None,
+            private_questions: None,
         }
     }
 }
@@ -1424,6 +1514,10 @@ impl HarnessSession for CodexSession {
         crate::InstructionRefresh::Staged
     }
 
+    fn private_questions(&mut self, cards: Arc<dyn crate::PrivateQuestions>) {
+        lock(&self.shared).private_questions = Some(cards);
+    }
+
     fn guard_instructions(&mut self, guard: crate::InstructionGuard) {
         if let Some(channel) = self.channel.as_mut() {
             channel.guard(guard.clone());
@@ -1834,6 +1928,7 @@ fn spawn_stdout_reader(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut subagents = subagents::CodexSubagentTracker::default();
+        let mut private = HashMap::new();
         let mut samples: u64 = 0;
         let mut stray = 0;
         let mut total_stray = 0_u64;
@@ -1965,6 +2060,30 @@ fn spawn_stdout_reader(
             if let Some(method) = value["method"].as_str() {
                 if let Some(rpc_id) = value.get("id") {
                     let params = value.get("params").cloned().unwrap_or(Value::Null);
+                    if protocol::asks_for_secret(method, &params)
+                        && let Some(cards) = lock(&shared).private_card(&params)
+                    {
+                        // A duplicate RPC joins the original card. The reader
+                        // must stay free to handle Stop or a withdrawal.
+                        private.entry(rpc_id.to_string()).or_insert_with(|| {
+                            let (cancel, cancelled) = tokio::sync::watch::channel(());
+                            let id = rpc_id.clone();
+                            let writer = stdin_tx.downgrade();
+                            tokio::spawn(async move {
+                                let frame =
+                                    private_response(cards, &id, &params, cancelled.clone()).await;
+                                if let Ok(bytes) = encode_frame(frame)
+                                    && let Some(writer) = writer.upgrade()
+                                    && let Ok(slot) = writer.reserve().await
+                                    && cancelled.has_changed().is_ok()
+                                {
+                                    slot.send(bytes);
+                                }
+                            });
+                            cancel
+                        });
+                        continue;
+                    }
                     if let Some(mut request) = approval_from_request(method, &params) {
                         // A subagent's thread asks on the parent's card,
                         // naming the subagent (ADR-156).
@@ -2030,6 +2149,7 @@ fn spawn_stdout_reader(
                 // requests from child threads. Match the JSON type as well.
                 if method == "serverRequest/resolved" {
                     let request_id = &value["params"]["requestId"];
+                    private.remove(&request_id.to_string());
                     let withdrawn = {
                         let mut pending = lock(&approvals);
                         let id = pending.iter().find_map(|(id, request)| {
@@ -2185,6 +2305,7 @@ fn spawn_stdout_reader(
                     let mut hold = false;
                     let mut replacement_started = false;
                     if root_completion.is_some() {
+                        private.clear();
                         state.steer_echoes.clear();
                     }
                     if let Some((_, _, wake)) = &continuation {
@@ -3177,6 +3298,58 @@ mod tests {
             catalog: None,
             configured_effort: None,
             effort_overridden: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn native_secret_questions_use_private_files_without_an_mcp_tool() {
+        #[derive(Debug)]
+        struct Cards;
+        #[async_trait]
+        impl crate::PrivateQuestions for Cards {
+            async fn ask(
+                &self,
+                fields: Vec<rein_protocol::SecretRequestField>,
+                _: tokio::sync::watch::Receiver<()>,
+            ) -> Option<Vec<String>> {
+                assert_eq!(fields[0].label, "Account?");
+                assert!(!fields[0].secret);
+                assert_eq!(fields[0].placeholder.as_deref(), Some("A, B"));
+                assert_eq!(fields[1].label, "PIN?");
+                assert!(fields[1].secret);
+                assert!(fields[1].placeholder.is_none());
+                Some(vec!["file-one".into(), "file-two".into()])
+            }
+        }
+        let (_cancel, cancelled) = tokio::sync::watch::channel(());
+        let params = json!({"questions":[
+            {"id":"account","question":"Account?","options":[{"label":"A"},{"label":"B"}]},
+            {"id":"pin","question":"PIN?","isSecret":true}
+        ]});
+        let mut state = SharedState::new();
+        state.session_id = Some("root".into());
+        state.turn_id = Some("active".into());
+        state.private_questions = Some(Arc::new(Cards));
+        for wrong in [
+            json!({"threadId":"child","turnId":"active"}),
+            json!({"threadId":"root","turnId":"old"}),
+            json!({"threadId":"root"}),
+            json!({"turnId":"active"}),
+        ] {
+            assert!(state.private_card(&wrong).is_none());
+        }
+        let cards = state
+            .private_card(&json!({"threadId":"root","turnId":"active"}))
+            .unwrap();
+        let reply = private_response(cards, &json!(42), &params, cancelled).await;
+        assert_eq!(reply["id"], 42);
+        for (id, path) in [("account", "file-one"), ("pin", "file-two")] {
+            assert!(
+                reply["result"]["answers"][id]["answers"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains(path)
+            );
         }
     }
 

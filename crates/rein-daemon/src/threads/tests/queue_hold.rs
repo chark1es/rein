@@ -276,10 +276,10 @@ async fn a_task_rechecks_the_agent_after_waiting_for_the_switch_gate() {
 #[tokio::test]
 async fn a_held_queue_keeps_one_run_per_task() {
     let (manager, thread_id, _sent, _workspace) = stopped_thread(&["one"]).await;
-    let send = async |task: &str, text: &str| {
+    let send = async |task: &str, text: &str, model: &str| {
         let run = ScheduledRun {
             provider: Some((HarnessKind::Codex, None)),
-            ..scheduled_run(task, "task-model")
+            ..scheduled_run(task, model)
         };
         manager
             .send_scheduled_message(&thread_id, text.to_owned(), None, run, None)
@@ -288,15 +288,20 @@ async fn a_held_queue_keeps_one_run_per_task() {
             .queued_message_id
             .expect("it waits")
     };
-    let first = send("sch_a", "nightly").await;
-    assert_eq!(send("sch_a", "nightly, edited").await, first);
-    assert_ne!(send("sch_b", "weekly").await, first);
+    let first = send("sch_a", "nightly", "task-model").await;
+    assert_eq!(send("sch_a", "nightly, edited", "task-model").await, first);
+    assert_ne!(send("sch_b", "nightly, edited", "other").await, first);
     assert_eq!(
         waiting(&manager, &thread_id).await,
-        ["one", "nightly, edited", "weekly"]
+        ["one", "nightly, edited", "nightly, edited"]
     );
     let meta = manager.thread_meta(&thread_id).await.expect("meta");
     assert_ne!(meta.model, "task-model");
+    assert_eq!(
+        meta.queued[1].scheduled.as_ref().unwrap().model,
+        "task-model"
+    );
+    assert_eq!(meta.queued[2].scheduled.as_ref().unwrap().model, "other");
     manager.shutdown().await;
 }
 

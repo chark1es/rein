@@ -46,7 +46,7 @@ import type {
 } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
-import { usePress } from "@/hooks/use-press";
+import { aboveIn, usePress } from "@/hooks/use-press";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatDateTime, i18n } from "@/lib/i18n";
 import { formatDuration, formatRelativeTime } from "@/lib/i18n/durations";
@@ -226,7 +226,13 @@ function Overview({ dir, canRun, editable }: { dir: string; canRun: boolean; edi
           </div>
           <div className="q-wf-asks">
             {asks.map((ask) => (
-              <AskCard key={`${ask.run_id}:${ask.step_id}`} ask={ask} canRun={canRun} showRun />
+              <AskCard
+                key={askKey(ask)}
+                ask={ask}
+                canRun={canRun}
+                showRun
+                above={aboveIn(asks.map(askKey))(askKey(ask))}
+              />
             ))}
           </div>
         </section>
@@ -676,6 +682,8 @@ function RunRow({ run }: { run: WorkflowRunSummary }) {
   );
 }
 
+const askKey = (ask: WorkflowAsk) => `${ask.run_id}:${ask.step_id}`;
+
 /**
  * A question from a run. It is one of the few bordered objects on the page,
  * like an agent's approval: it names the workflow, asks, and offers the
@@ -685,17 +693,20 @@ function AskCard({
   ask,
   canRun,
   showRun,
+  above = "",
 }: {
   ask: WorkflowAsk;
   canRun: boolean;
   showRun?: boolean;
+  /** What stands above it in a list of them. */
+  above?: string;
 }) {
   const { t } = useTranslation("workflows");
   const now = useNow();
   const online = useApp((state) => state.connection.status === "online");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<ProtoError | null>(null);
-  const press = usePress();
+  const press = usePress({ asks: above });
   const answer = (choice: string) => {
     setBusy(choice);
     setError(null);

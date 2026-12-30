@@ -33,10 +33,12 @@ import type {
   SkillManagedPreview,
 } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
+import { useOpenedOn } from "@/hooks/use-opened-on";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatList, i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { pushToast, useApp } from "@/lib/store/appStore";
+import { isInFront, openedOn } from "@/lib/store/openedOn";
 import { frontOwner } from "@/lib/store/pageOwner";
 import { cn } from "@/lib/utils";
 import { SkillRowsSkeleton } from "./SkillDialogs";
@@ -108,6 +110,7 @@ export function ManagedMode() {
   const loaded = useSkills((state) => state.inventory !== null);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [offOpen, setOffOpen] = useState(false);
+  useOpenedOn(offOpen, () => setOffOpen(false));
   const [busy, setBusy] = useState(false);
 
   return (
@@ -404,6 +407,7 @@ function DisabledRow({
   const { t } = useTranslation(["library", "common"]);
   const [rowBusy, setRowBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  useOpenedOn(confirmDelete, () => setConfirmDelete(false));
   const busy = rowBusy || listBusy;
   const picking = isPhone && selecting;
   const run = (action: DisabledAction) => {
@@ -514,6 +518,7 @@ export function DisabledSkills() {
   const anchor = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState(false);
+  useOpenedOn(confirm, () => setConfirm(false));
   const [report, setReport] = useState<{
     action: DisabledAction;
     succeeded: number;
@@ -549,13 +554,14 @@ export function DisabledSkills() {
   async function run(action: DisabledAction) {
     const rows = eligible(action);
     const host = getSkillsState().host;
+    const began = openedOn();
     setBusy(true);
     setReport(null);
     const failures: { id: string; name: string; error: ProtoError }[] = [];
     let succeeded = 0;
     for (const { id, name } of rows) {
       // Another computer came to the front: the rest were not asked for there.
-      if (getSkillsState().host !== host) break;
+      if (getSkillsState().host !== host || (began && !isInFront(began))) break;
       const ok = await actOnDisabledSkill(id, action, (error) =>
         failures.push({ id, name, error }),
       );

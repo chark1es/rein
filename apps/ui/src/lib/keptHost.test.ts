@@ -201,6 +201,17 @@ describe("what an older build kept under the name alone", () => {
       expect(keys()).toEqual([old, stash, tray].sort());
     });
 
+    it("stays where a part is dated in the future, by a clock that was ahead", () => {
+      const ahead = Date.now() + 3 * 60 * 60_000;
+      put(entry("another person's", ahead), entry("mine too", 2_000));
+      twoStudios("machine:b", mayTake);
+      expect(drafts.readThreadDraft(HOST, "t_a")).toBe("");
+      expect(keys()).toEqual([old, stash].sort());
+      expect(isAfter(ahead, LEFT)).toBe(false);
+      // Where nobody else was here, no time matters.
+      expect(isAfter(ahead, 0)).toBe(true);
+    });
+
     it("offers each part by its own time", () => {
       put(entry("another person's", 500), entry("mine too", 2_000));
       const isAsked: IsAsked = (slot, at) =>

@@ -204,6 +204,15 @@ export function deviceImageOf(attachment: SavedAttachment): string | null {
   return attachment.id === "" ? (attachment.deviceImage ?? null) : null;
 }
 
+function protectAnswer(item: Extract<TurnItem, { kind: "approval" }>) {
+  if (item.answers === undefined || item.questions?.length || item.publicAnswer === true)
+    return item;
+  // One of the choices that were on the card is no secret.
+  const labels = new Set(item.options.map(({ label }) => label));
+  if (item.answers.flat().every((answer) => labels.has(answer))) return item;
+  return { ...item, publicAnswer: false, answers: [] };
+}
+
 /**
  * One transcript item as it is saved: credential-shaped text redacted, and a
  * tool call reduced to its name and status, plus the (redacted) path or
@@ -245,6 +254,7 @@ function savedItem(item: TurnItem): TurnItem {
       };
     }
     case "approval":
+      item = protectAnswer(item);
       return {
         ...item,
         // A command approval's prompt is the command line (Codex, OpenCode's
@@ -699,7 +709,13 @@ export class ThreadCache {
           drop: [{ store: "logs", key: logKeyIn(row, threadId) }],
         };
       });
-      return saved?.log ?? null;
+      if (!saved) return null;
+      // Old cache rows predate private cards and the journal marker.
+      const turns = saved.log.turns.map((turn) => ({
+        ...turn,
+        items: turn.items.map((item) => (item.kind === "approval" ? protectAnswer(item) : item)),
+      }));
+      return { ...saved.log, turns };
     });
   }
 

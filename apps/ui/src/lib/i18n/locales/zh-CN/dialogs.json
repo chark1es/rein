@@ -358,6 +358,8 @@
       "bodyFork": "{{branch}} 是你的复刻 {{repo}} 的默认分支。此操作会直接推送到该分支，不经过拉取请求。",
       "bodyForkPr": "{{branch}} 是你的复刻 {{repo}} 的默认分支。此操作会直接推送到该分支，然后向 {{into}} 打开拉取请求。",
       "bodyUnknown": "rein 无法确认 {{repo}} 的默认分支，{{branch}} 可能就是它。此操作会直接推送到该分支，不经过拉取请求。",
+      "mayPush": "rein 无法确定远端已有的提交，可能会先推送 {{branch}} 再创建拉取请求。",
+      "checkFiles": "请检查新分支上的文件。rein 无法确认文件列表是否发生了变化。",
       "bodyUnknownPr": "rein 无法确认 {{repo}} 的默认分支，{{branch}} 可能就是它。此操作会直接推送到该分支，然后向 {{into}} 打开拉取请求。",
       "newBranch": "新分支",
       "createBranch": "创建分支并打开 PR",
@@ -638,7 +640,8 @@
       "project": "同时扫描一个项目文件夹",
       "scan": "扫描",
       "problems": {
-        "partial": "部分服务器未能导入。"
+        "partial": "部分服务器未能导入。",
+        "taken": "rein 中现在已有同名服务器：{{names}}。"
       }
     },
     "share": {

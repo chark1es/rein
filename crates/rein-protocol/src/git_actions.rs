@@ -48,18 +48,51 @@ pub struct GitChangeSet {
     pub paths: Vec<String>,
     /// Whether `paths` stops before `count`.
     pub truncated: bool,
+    /// Digest of every path and change kind in Git order when the list is cut.
+    /// Older daemons omit it. File contents are not included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub digest: Option<String>,
 }
 
 impl GitChangeSet {
     /// Builds a set from every path, keeping the count and capping the list.
     pub fn new<I: IntoIterator<Item = String>>(paths: I) -> Self {
-        let all: Vec<String> = paths.into_iter().collect();
-        let count = u32::try_from(all.len()).unwrap_or(u32::MAX);
-        let truncated = all.len() > MAX_GIT_PATHS;
+        Self::from_changes(paths.into_iter().map(|path| (b'?', path, None)))
+    }
+
+    /// Status letter, current path and any staged rename's previous path.
+    pub fn from_changes<'a>(
+        changes: impl IntoIterator<Item = (u8, String, Option<&'a [u8]>)>,
+    ) -> Self {
+        let mut changes = changes.into_iter().peekable();
+        let shown: Vec<_> = changes.by_ref().take(MAX_GIT_PATHS).collect();
+        let mut count = u32::try_from(shown.len()).unwrap_or(u32::MAX);
+        let truncated = changes.peek().is_some();
+        let digest = truncated.then(|| {
+            let mut hash = blake3::Hasher::new();
+            let mut add = |kind: u8, path: &str, previous: Option<&[u8]>| {
+                // Git paths cannot contain NUL.
+                hash.update(&[kind]);
+                hash.update(path.as_bytes());
+                hash.update(&[0]);
+                hash.update(previous.unwrap_or_default());
+                hash.update(&[0]);
+            };
+            for (kind, path, previous) in &shown {
+                add(*kind, path, *previous);
+            }
+            for (kind, path, previous) in changes {
+                add(kind, &path, previous);
+                count = count.saturating_add(1);
+            }
+            hash.finalize().to_hex().to_string()
+        });
         Self {
             count,
-            paths: all.into_iter().take(MAX_GIT_PATHS).collect(),
+            paths: shown.into_iter().map(|(_, path, _)| path).collect(),
             truncated,
+            digest,
         }
     }
 }
@@ -328,8 +361,12 @@ pub struct GitPushTarget {
     /// default branch itself or without a default branch.
     #[ts(type = "number | null")]
     pub ahead_of_default: Option<u32>,
-    /// Whether the push remote fetches a different repository than it pushes
-    /// to (`pushurl` naming a fork). Its remote-tracking refs then describe
+    /// The remote fetches and pushes to different forge repositories.
+    /// Create PR may push first, even with fork routing off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub fetches_elsewhere: bool,
+    /// With fork routing enabled, the remote-tracking refs may describe
     /// the fetch repository, so `remote_branch_exists`, `ahead`, `behind`,
     /// `default_branch` and `ahead_of_default` say nothing about the push
     /// repository: a client treats them as unknown and lets the daemon's push

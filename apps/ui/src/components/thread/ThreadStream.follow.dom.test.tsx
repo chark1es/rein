@@ -252,6 +252,31 @@ describe("ThreadStream leaves the end on the reader's intent", () => {
     expect(virtual.scrollToEnd).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["leaves on a scrollbar moved a pixel at a time, with a token after each", 4_499, true],
+    ["goes on following through what a browser rounds a place by", 4_499.5, false],
+  ])("%s", (_what, top, leaves) => {
+    const { scroller, rerender } = mount();
+    virtual.scrollToEnd.mockImplementation(() => {
+      scroller.scrollTop = 4_500;
+    });
+    let text = "Hello";
+    const token = () => {
+      text += ", and more";
+      rerender(stream(text));
+      runFrames();
+      fireEvent.scroll(scroller);
+    };
+    token();
+    for (let step = 0; step < 3; step += 1) {
+      layout(scroller, { top });
+      fireEvent.scroll(scroller);
+      token();
+    }
+    expect(screen.queryByRole("button", { name: "Jump to latest" }) !== null).toBe(leaves);
+    virtual.scrollToEnd.mockReset();
+  });
+
   it("leaves for a finger however slowly it moves, and not for one that goes on up", () => {
     const { scroller } = mount();
     const touch = (clientY: number) => ({ touches: [{ clientY }] });

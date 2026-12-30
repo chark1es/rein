@@ -131,6 +131,8 @@ type ReplyClaim = CacheRow & {
   over?: true;
   /** Over since a daemon has it, and not because the person discarded it. */
   accepted?: true;
+  /** Its window stopped trying, and the reply's stored copy could not say so ({@link stopReply}). */
+  stopped?: true;
 };
 const claimKey = (id: string): string => `${CLAIMED}${id}`;
 
@@ -386,9 +388,30 @@ export function noteWorkOwner(
     stillWanted: () => !retired.has(owner) && !signedOut(),
   };
   owners.set(at, owner);
+  for (const listener of [...helloListeners]) listener(owner);
   ownersChanged();
   return owner;
 }
+
+const helloListeners = new Set<(owner: WorkOwner) => void>();
+
+/**
+ * Told of each new owner. A sign-out ends the one before, and a page goes on holding what
+ * is unsaved for its own computer: from here on that can be kept again.
+ */
+export function onWorkOwner(listener: (owner: WorkOwner) => void): () => void {
+  helloListeners.add(listener);
+  return () => {
+    helloListeners.delete(listener);
+  };
+}
+
+/** Whether `owner` is the computer of `before`, whose leave to write has ended. */
+export const takesOver = (owner: WorkOwner, before: WorkOwner): boolean =>
+  owner !== before &&
+  owner.hostKey === before.hostKey &&
+  owner.target === before.target &&
+  !before.stillWanted();
 
 function subscribeOwners(listener: () => void): () => void {
   ownerListeners.add(listener);
@@ -657,8 +680,9 @@ let written = 0;
  * - `taken`: another window claimed it, or a run of the app that has ended: it may
  *   have been sent.
  * - `over`: it was discarded, or it has its answer.
+ * - `stopped`: a window gave up on it, and only a press on Retry sends it.
  */
-export type ReplyLeave = "mine" | "taken" | "over";
+export type ReplyLeave = "mine" | "taken" | "over" | "stopped";
 
 /**
  * Whether a waiting reply may go by itself, asked right before each send. That it
@@ -675,7 +699,9 @@ export async function mayReplyGo(id: string, isOnce: boolean): Promise<ReplyLeav
     const account = await fence.take([]);
     return forClaims.change("workIndex", (rows) => {
       const claim = claims(rows).find((row) => row.key === claimKey(id));
-      if (claim) answer.leave = claim.over ? "over" : claim.takenBy === page ? "mine" : "taken";
+      if (claim?.over) answer.leave = "over";
+      else if (claim?.stopped) answer.leave = "stopped";
+      else if (claim) answer.leave = claim.takenBy === page ? "mine" : "taken";
       else if (!isOnce) answer.leave = "mine";
       if (claim || !isOnce || !allows(rows, account)) return null;
       answer.leave = "mine";
@@ -693,8 +719,11 @@ export function keepsReplyClaims(): boolean {
   return openDatabase() !== null;
 }
 
-/** The reply was discarded, or a daemon has it: no window sends or shows it from here on. */
-export async function endReply(id: string, how: "discarded" | "accepted"): Promise<void> {
+/**
+ * The reply was discarded, or a daemon has it: no window sends or shows it from here on.
+ * False where that could not be noted.
+ */
+export async function endReply(id: string, how: "discarded" | "accepted"): Promise<boolean> {
   const row: ReplyClaim = {
     key: claimKey(id),
     takenBy: page,
@@ -702,11 +731,30 @@ export async function endReply(id: string, how: "discarded" | "accepted"): Promi
     over: true,
     ...(how === "accepted" ? { accepted: true } : {}),
   };
-  await inTurn(({ forClaims }) =>
+  return inTurn(({ forClaims }) =>
     forClaims.change("workIndex", (rows) => {
       // A window that did not hear of the answer discards its row: a daemon has it still.
       const there = claims(rows).find(({ key }) => key === row.key);
       if (there?.accepted && !row.accepted) return null;
+      return { put: [{ store: "workIndex", row }] };
+    }),
+  ).then(
+    () => true,
+    () => false,
+  );
+}
+
+/**
+ * A reply is Not sent from here on, and its stored copy still says that it waits, since the
+ * browser refused to write it: noted here, or the next start would send it by itself.
+ */
+export async function stopReply(id: string): Promise<void> {
+  await inTurn(({ forClaims }) =>
+    forClaims.change("workIndex", (rows) => {
+      const there = claims(rows).find((row) => row.key === claimKey(id));
+      if (there?.over) return null;
+      const claim = there ?? { key: claimKey(id), takenBy: page };
+      const row: ReplyClaim = { ...claim, updatedAt: Date.now(), stopped: true };
       return { put: [{ store: "workIndex", row }] };
     }),
   ).catch(() => undefined);
@@ -720,9 +768,12 @@ export function isReplyOver(id: string): Promise<boolean> {
   );
 }
 
-/** The person sends a discarded one again after all, under the same id. */
+/** The person sends a discarded or stopped one again after all, under the same id. */
 export async function reviveReply(id: string): Promise<void> {
-  await dropClaim(id, ({ over, accepted }) => over === true && accepted !== true);
+  await dropClaim(
+    id,
+    ({ over, accepted, stopped }) => (over === true && accepted !== true) || stopped === true,
+  );
 }
 
 /** Gives a claim back: the reply never left this window. */
@@ -826,6 +877,11 @@ type Options<T> = {
    * waits to be stored has.
    */
   hasOwnWords?: (parts: readonly string[]) => boolean;
+  /**
+   * A value of this window could not be stored beside `theirs`, which another one put
+   * there unseen. Answering true takes that row: what is written then goes in its place.
+   */
+  onConflict?: (hostKey: string, parts: string[], theirs: T) => boolean;
   /** A value of this window is stored, or another one had stored the same. */
   onStored?: (hostKey: string, parts: string[], value: T) => void;
   /** The claim of another window on an entry ran out, and it is still there. */
@@ -852,6 +908,7 @@ export function createKeptWork<T>(
     onElsewhere,
     partOf,
     hasOwnWords,
+    onConflict,
     onStored,
     onReleased,
     onDiscard,
@@ -960,7 +1017,7 @@ export function createKeptWork<T>(
     const value = isAllowed ? given : null;
     return inTurn(async ({ backend }) => {
       let settled = false;
-      const out: { key?: string; mark?: Mark } = {};
+      const out: { key?: string; mark?: Mark; conflict?: IndexRow } = {};
       const parts = partsOf(key)?.parts ?? [];
       const said = value === null ? null : split(value, parts);
       const print = said === null ? undefined : printOf(said);
@@ -1009,7 +1066,10 @@ export function createKeptWork<T>(
         // While it is handed on nobody changes it. It is tried again.
         if (takenFor(markOf(whole ?? key)) > 0) return null;
         if (there && !isOurs) {
-          if (print === undefined || there.print !== print) return null;
+          if (print === undefined || there.print !== print) {
+            out.conflict = there;
+            return null;
+          }
           // Another window stored the very same: that row is this one's as well.
           settled = true;
           sameAs = there.revision;
@@ -1058,11 +1118,23 @@ export function createKeptWork<T>(
       } else if (sameAs !== null) {
         shared.add(key);
         seen.set(key, { revision: sameAs, owner });
-      } else if (settled && value !== null) seen.delete(key);
+      } else if (settled && words === undefined) {
+        // Removed here, it is not shown here any more, also where there was no row left, or
+        // another window's: it says nothing then of whether its whole is as this page has it.
+        seen.delete(key);
+      }
       if (value !== null && (sameAs !== null || (wrote && !out.mark))) {
         onStored?.(owner.hostKey, parts, value);
       }
       if (out.key && out.mark) ended(out.key, out.mark);
+      if (out.conflict && onConflict) {
+        const { revision: unseen } = out.conflict;
+        const row = await backend.get<WorkRow>("work", key);
+        const theirs = row ? join(row) : null;
+        if (theirs !== null && onConflict(owner.hostKey, parts, theirs)) {
+          seen.set(key, { revision: unseen, owner });
+        }
+      }
       return settled;
     });
   }

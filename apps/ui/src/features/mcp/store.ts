@@ -39,6 +39,7 @@ export {
   respondMcpApproval,
   setMcpRequesterForTests,
   stopMcpEvents,
+  thisHub,
   useMcp,
 } from "./inventory";
 
@@ -148,19 +149,23 @@ function saveFailedToast(name: string, error: unknown): void {
 }
 
 /**
- * Reads the list again for a save's check, even while a load is running. A
- * list that cannot be read leaves the last one in place.
+ * Reads the list again for a save's check, even while a load is running. Throws where
+ * it cannot be read: an older daemon replaces a server by its name, so nothing may be
+ * sent to it over a list nobody knows.
  */
-async function rereadServers(hub: Hub): Promise<void> {
-  try {
-    const response = await hub.send({ type: "list_servers" });
-    if (response.type === "mcp_servers") {
-      hub.set({ servers: sortServers(response.servers), checkedAt: Date.now() });
-    }
-  } catch {
-    // The daemon's own answer still decides; the list stays as it was.
+async function serversNow(hub: Hub): Promise<McpServerView[]> {
+  const response = await hub.send({ type: "list_servers" });
+  if (response.type !== "mcp_servers") {
+    // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+    throw new Error(`The daemon answered \`${response.type}\`, not the server list.`);
   }
+  const servers = sortServers(response.servers);
+  hub.set({ servers, checkedAt: Date.now() });
+  return servers;
 }
+
+/** The same after a refusal: the daemon's own answer decides, and the list may stay as it was. */
+const rereadServers = (hub: Hub): Promise<unknown> => serversNow(hub).catch(() => null);
 
 function withPending<T>(hub: Hub, key: string, run: () => Promise<T>): Promise<T> {
   hub.set({ pending: { ...state.pending, [key]: true } });
@@ -183,8 +188,7 @@ export async function createMcpServer(input: McpServerInput): Promise<McpSaveRes
     const name = normaliseMcpName(input.name);
     try {
       if (!edits) {
-        await rereadServers(hub);
-        if (state.servers.some((server) => server.name === name)) {
+        if ((await serversNow(hub)).some((server) => server.name === name)) {
           return { ok: false, reason: "nameTaken" } as const;
         }
       }
@@ -242,8 +246,7 @@ export async function updateMcpServer(
   return withPending(hub, `${base.name}:upsert`, async () => {
     try {
       if (!edits) {
-        await rereadServers(hub);
-        const live = state.servers.find((server) => server.id === base.id);
+        const live = (await serversNow(hub)).find((server) => server.id === base.id);
         if (!live || mcpServerChanged(base, live)) return refusal(base, rename);
         if (rename !== undefined) {
           // The editor offers no rename there; this is the last guard.
@@ -605,8 +608,9 @@ export async function applyMcpImport(
   harness: HarnessKind,
   workspace: string | null,
   names?: string[],
+  /** The hub that an import of several steps began with. */
+  hub: Hub = thisHub(),
 ): Promise<string[] | null> {
-  const hub = thisHub();
   try {
     const response = await hub.send({
       type: "apply_import",
@@ -641,7 +645,10 @@ export async function applyMcpImport(
   }
 }
 
-/** Settles one import conflict. Conflicts need an explicit answer. */
+/**
+ * Settles one import conflict. Conflicts need an explicit answer. "taken" when rein has a
+ * server of the name that "import" was to add, so nothing was sent.
+ */
 export async function resolveMcpConflict(
   harness: HarnessKind,
   name: string,
@@ -649,9 +656,15 @@ export async function resolveMcpConflict(
   workspace: string | null,
   /** "import" when it imports a new server for a daemon without selective import. */
   purpose: "conflict" | "import" = "conflict",
-): Promise<boolean> {
-  const hub = thisHub();
+  /** The hub that an import of several steps began with. */
+  hub: Hub = thisHub(),
+): Promise<boolean | "taken"> {
   try {
+    // This replaces a server of that name, and the scan can be older than one of them.
+    if (purpose === "import") {
+      const taken = normaliseMcpName(name);
+      if ((await serversNow(hub)).some((server) => server.name === taken)) return "taken";
+    }
     const response = await hub.send({
       type: "resolve_conflict",
       harness,

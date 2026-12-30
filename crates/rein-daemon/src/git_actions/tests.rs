@@ -226,6 +226,22 @@ fn branch_preflight_never_walks_files_and_empty_remotes_skip_push_config() {
 }
 
 #[test]
+fn a_cut_status_compares_names_and_kinds_beyond_the_visible_paths() {
+    let status = |last: &[u8]| {
+        let mut names = b"M\0file\0".repeat(MAX_GIT_PATHS);
+        names.extend_from_slice(last);
+        name_status_changes(names, true)
+    };
+    let first = status(b"M\0last\0");
+    for other in [status(b"M\0next\0"), status(b"D\0last\0")] {
+        assert_eq!(first.paths, other.paths);
+        assert_eq!(first.count, other.count);
+        assert_ne!(first.digest, other.digest);
+    }
+    assert_ne!(status(b"R100\0old\0last\0"), status(b"R100\0other\0last\0"));
+}
+
+#[test]
 fn status_counts_staged_unstaged_and_untracked_paths() {
     let repo = Repo::new();
     repo.write("a.txt", "staged\n");
@@ -3020,6 +3036,44 @@ fn status_with_repo(repo: &Repo) -> GitThreadStatus {
 }
 
 #[test]
+fn naming_a_status_reuses_the_pinned_remote_with_labs_off() {
+    let repo = Repo::new();
+    let url = "https://github.com/acme/parent.git";
+    repo.git(&["remote", "add", "origin", url]);
+    let mut hosts = rein_forge::ForgeHosts::empty();
+    hosts.insert(
+        "github.com",
+        rein_protocol::ForgeKind::GitHub,
+        "https://github.com",
+    );
+    let naming = RepoNaming {
+        hosts,
+        fork_prs: false,
+        branch_prefix: "rein/".into(),
+    };
+    let check = |split| {
+        let mut status = status_blocking(repo.path()).expect("status");
+        let before = git::spawns_under(repo.path());
+        name_repo(repo.path(), &mut status, Some(&naming));
+        assert_eq!(git::spawns_under(repo.path()), before);
+        assert_eq!(status.push_target.unwrap().fetches_elsewhere, split);
+    };
+    // A write returns its status outside the passive read memo.
+    check(false);
+    repo.git(&[
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        "https://github.com/alice/fork.git",
+    ]);
+    check(true);
+    // Passive status also has the configured URL, even after an insteadOf rewrite.
+    repo.git(&["config", "url.file:///mirror.insteadOf", url]);
+    with_read_memo(|| check(true));
+}
+
+#[test]
 fn a_remote_that_fetches_the_parent_and_pushes_to_a_fork_names_the_fork() {
     let repo = Repo::new();
     repo.git(&[
@@ -4114,6 +4168,23 @@ fn staging_and_committing_share_one_budget() {
     assert_ne!(repo.head(), head);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_commit_is_reported_when_post_commit_runs_out_the_clock() {
+    let repo = Repo::new();
+    install_hook(&repo, "post-commit", "sleep 60");
+    repo.write("a.txt", "after\n");
+    let parent = repo.head();
+    COMMIT_BUDGET.with(|budget| budget.set(Some(Duration::from_secs(3))));
+    let result = commit_blocking(repo.path(), "Recorded", true, None);
+    COMMIT_BUDGET.with(|budget| budget.set(None));
+    let made = result.expect("git recorded this commit before starting the hook");
+    assert_ne!(made.commit, parent);
+    assert_eq!(made.commit, repo.head());
+    assert_eq!(made.subject, "Recorded");
+    assert_eq!(made.status.staged.count, 0);
+}
+
 /// A post-commit hook that leaves a process holding git's output (a
 /// watcher started with `&`) does not turn a commit that landed into a
 /// timeout: the result comes back after the short output wait, with the
@@ -4282,7 +4353,7 @@ fn working_tree_reads_match_porcelain_diff() {
                 .output()
                 .expect("git");
             assert!(output.status.success());
-            name_status_paths(output.stdout)
+            name_status_changes(output.stdout, false).paths
         };
         let mut want_changes = porcelain(&[
             "diff",
@@ -4360,7 +4431,7 @@ fn working_tree_reads_follow_renames_and_always_show_moved_gitlinks() {
     std::fs::rename(repo.path().join("long.txt"), repo.path().join("moved.txt")).expect("move");
     repo.git(&["add", "-N", "moved.txt"]);
     git::hold_swaps(repo.path());
-    let porcelain = |args: &[&str]| name_status_paths(repo.try_git(args).stdout);
+    let porcelain = |args: &[&str]| name_status_changes(repo.try_git(args).stdout, false).paths;
     let unstaged = || status_blocking(repo.path()).expect("status").unstaged.paths;
 
     let default = unstaged();

@@ -28,6 +28,7 @@ import type {
   McpTransportInput,
   McpTransportView,
 } from "@/gen";
+import { useOpenedOn } from "@/hooks/use-opened-on";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { hostEnabled } from "@/lib/host-switch";
 import { formatList, formatNumber } from "@/lib/i18n";
@@ -39,6 +40,7 @@ import {
   createMcpServer,
   detectMcpImports,
   getMcpState,
+  loadMcpServers,
   loadMcpTools,
   type McpHarnessScan,
   mcpEditsSupported,
@@ -46,6 +48,7 @@ import {
   resolveMcpConflict,
   shareMcpServer,
   testMcpTool,
+  thisHub,
   updateMcpServer,
   useDetectedMcpImports,
   useMcp,
@@ -113,6 +116,8 @@ export function McpServerDialog({
   /** Offered when adding: switches to importing what the harnesses already have. */
   onImport?: () => void;
 }) {
+  // What is typed stays to be copied, though it is sent to no other computer.
+  const isReplaced = useOpenedOn(open);
   const detected = useDetectedMcpImports(open && !server && onImport ? "add" : null);
   const found = detected && detected.count > 0 ? detected : null;
   const [name, setName] = useState("");
@@ -121,7 +126,7 @@ export function McpServerDialog({
   const [args, setArgs] = useState("");
   const [cwd, setCwd] = useState("");
   const [url, setUrl] = useState("");
-  const { t } = useTranslation(["dialogs", "common"]);
+  const { t } = useTranslation(["dialogs", "common", "shell"]);
   const [secrets, setSecrets] = useState<SecretRow[]>([newSecretRow()]);
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<
@@ -239,7 +244,7 @@ export function McpServerDialog({
     else if (result.reason === "changed") setChangedOnSave(true);
     else setProblem(result.reason === "nameTaken" ? "nameTaken" : "refused");
   };
-  const blocked = Boolean(server) && (gone || changed);
+  const blocked = isReplaced || (Boolean(server) && (gone || changed));
 
   return (
     <Dialog open={open} onOpenChange={(value) => (value ? undefined : onClose())}>
@@ -424,10 +429,14 @@ export function McpServerDialog({
               </div>
             </div>
 
-            {problem ? (
+            {problem && !isReplaced ? (
               <div className="q-banner err">{t(`mcp.server.problems.${problem}`)}</div>
             ) : null}
-            {server && gone ? (
+            {isReplaced ? (
+              <div className="q-banner err" role="alert">
+                {t("shell:computerReplaced.stays")}
+              </div>
+            ) : server && gone ? (
               <div className="q-banner err" role="alert">
                 {t("mcp.server.problems.gone")}
               </div>
@@ -596,6 +605,7 @@ export function McpImportDialog({
   onClose: () => void;
   onImported?: (name: string) => void;
 }) {
+  useOpenedOn(open, onClose);
   const hosts = useApp((state) => state.hosts);
   const localHostId = useApp((state) => state.localHostId);
   const known = useMcp((state) => state.servers);
@@ -608,12 +618,13 @@ export function McpImportDialog({
   const [checked, setChecked] = useState<Record<string, boolean>>({});
   const [resolutions, setResolutions] = useState<Record<string, ConflictChoice>>({});
   const [renames, setRenames] = useState<Record<string, string>>({});
+  /** After an import that left some out: the names among them that rein has by now. */
+  const [problem, setProblem] = useState<string[] | null>(null);
   // Reading and importing are separate steps: a second scan must not say
   // "Importing…", and an import must not show placeholders.
   const [phase, setPhase] = useState<"idle" | "reading" | "importing">("idle");
   const busy = phase !== "idle";
-  const [problem, setProblem] = useState(false);
-  // Bumped by every scan and by closing, so a scan or import still running
+  // Bumped by every scan, by closing and by leaving the page, so a scan or import still running
   // from an earlier opening never touches this one.
   const session = useRef(0);
 
@@ -623,7 +634,7 @@ export function McpImportDialog({
     session.current += 1;
     const run = session.current;
     setPhase("reading");
-    setProblem(false);
+    setProblem(null);
     setScans(null);
     const result = await detectMcpImports(root);
     if (run !== session.current) return false;
@@ -648,12 +659,12 @@ export function McpImportDialog({
 
   // A layout effect, so a reopened dialog never paints its last list first.
   useLayoutEffect(() => {
-    if (!open) {
-      session.current += 1;
-      return;
-    }
+    if (!open) return;
     setWorkspace("");
     void scan(null);
+    return () => {
+      session.current += 1;
+    };
   }, [open, scan]);
 
   const host = localHostId ? hosts[localHostId] : Object.values(hosts)[0];
@@ -724,9 +735,13 @@ export function McpImportDialog({
   const apply = async () => {
     const run = session.current;
     const live = () => run === session.current;
+    // Every step is for the computer that was scanned, whichever is in front by then.
+    const hub = thisHub();
     setPhase("importing");
-    setProblem(false);
+    setProblem(null);
     let ok = true;
+    const taken: string[] = [];
+    const missing: string[] = [];
     // Conflicts settled here; the scan after a failure must not offer them again.
     const settled = new Set<string>();
     const byHarness = new Map<HarnessKind, string[]>();
@@ -737,27 +752,26 @@ export function McpImportDialog({
     for (const [harness, names] of byHarness) {
       const scanned = scans?.find((entry) => entry.harness === harness)?.preview;
       if (scanned?.selective) {
-        const added = await applyMcpImport(harness, scannedWorkspace, names);
-        // A name that left the harness's file since the scan is not added.
-        ok = ok && added !== null && names.every((name) => added.includes(name.toLowerCase()));
+        const added = await applyMcpImport(harness, scannedWorkspace, names, hub);
+        // A name that left the harness's file since the scan, or that rein has now, is not added.
+        if (added) missing.push(...names.filter((name) => !added.includes(name.toLowerCase())));
+        ok = ok && added !== null && missing.length === 0;
       } else {
         // An older daemon imports every candidate whatever `names` says, so
         // the checked ones go one at a time, which every daemon supports.
         for (const name of names) {
           // Without selective import every write replaces, so a name rein
           // gained since the scan is left for the scan after this to show.
-          if (getMcpState().servers.some((server) => server.name === name.toLowerCase())) {
-            ok = false;
-            continue;
-          }
-          ok =
-            (await resolveMcpConflict(
-              harness,
-              name,
-              { action: "use_theirs" },
-              scannedWorkspace,
-              "import",
-            )) && ok;
+          const added = await resolveMcpConflict(
+            harness,
+            name,
+            { action: "use_theirs" },
+            scannedWorkspace,
+            "import",
+            hub,
+          );
+          if (added === "taken") taken.push(name);
+          ok = added === true && ok;
           if (!live()) return;
         }
       }
@@ -770,7 +784,8 @@ export function McpImportDialog({
         ok = false;
         continue;
       }
-      if (await resolveMcpConflict(harness, row.conflict.name, resolution, scannedWorkspace)) {
+      const { name } = row.conflict;
+      if (await resolveMcpConflict(harness, name, resolution, scannedWorkspace, "conflict", hub)) {
         settled.add(row.key);
       } else {
         ok = false;
@@ -800,7 +815,13 @@ export function McpImportDialog({
       resolutions: unsettled(resolutions),
       renames: unsettled(renames),
     };
-    if (await scan(scannedWorkspace, keep)) setProblem(true);
+    if (missing.length > 0) {
+      await loadMcpServers({ force: true });
+      if (!live()) return;
+      const known = new Set(getMcpState().servers.map((server) => server.name));
+      taken.push(...missing.filter((name) => known.has(name.toLowerCase())));
+    }
+    if (await scan(scannedWorkspace, keep)) setProblem(taken);
   };
 
   const sources = (harnesses: HarnessKind[]) =>
@@ -960,6 +981,9 @@ export function McpImportDialog({
           {problem ? (
             <div className="q-banner err" style={{ margin: 0 }}>
               {t("mcp.import.problems.partial")}
+              {problem.length > 0
+                ? ` ${t("mcp.import.problems.taken", { names: formatList(problem) })}`
+                : null}
             </div>
           ) : null}
 
@@ -1021,6 +1045,7 @@ export function McpShareDialog({
   server: McpServerView | null;
   onClose: () => void;
 }) {
+  useOpenedOn(open, onClose);
   const hosts = useApp((state) => state.hosts);
   const localHost = useApp((state) => state.localHostId);
   const [machine, setMachine] = useState<HostId>("");
@@ -1300,6 +1325,7 @@ export function McpRemoveDialog({
   onClose: () => void;
   onRemoved: () => void;
 }) {
+  useOpenedOn(open, onClose);
   const { t } = useTranslation(["dialogs", "common"]);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState(false);

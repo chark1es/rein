@@ -4021,7 +4021,7 @@ pub(crate) fn read_config(path: &Path) -> Option<Vec<u8>> {
 /// in meanwhile opens at once instead of waiting for a writer) and, when not
 /// `follow`, `O_NOFOLLOW`. The opened descriptor is then checked again and
 /// anything that is not a regular file is refused before a byte is read.
-fn read_metadata(path: &Path, follow: bool, limit: u64) -> Option<Vec<u8>> {
+pub(crate) fn read_metadata(path: &Path, follow: bool, limit: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     let meta = if follow {
         path.metadata()

@@ -55,6 +55,7 @@ import {
   deleteSecret,
   getSecretStrict,
   letGoOfSecret,
+  peekSecret,
   readSecretFresh,
   setSecret,
 } from "./secretStore";
@@ -314,6 +315,11 @@ export function readCredentials(): Promise<RemoteCredentials | null> {
   return withCredentialsLock(async () =>
     signedOutElsewhere() ? null : parseCredentials(await getSecretStrict(CREDENTIALS_KEY)),
   );
+}
+
+/** What {@link readCredentials} will find, as far as this page has it by now: for an answer that cannot wait. */
+export function peekCredentials(): RemoteCredentials | null {
+  return signedOutElsewhere() ? null : parseCredentials(peekSecret(CREDENTIALS_KEY));
 }
 
 /**

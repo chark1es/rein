@@ -6,7 +6,7 @@
  */
 import { formHostAt, type IsAsked, type KeptSlot, parseKeptKey, storedHost } from "./keptHost";
 import { dropStash, onStashes, stashesOf } from "./promptStash";
-import { approvalDrafts, type FormDraft, formDrafts, queuedEdits } from "./sideDrafts";
+import { approvalDrafts, type FormDraft, formDrafts, isSaidBy, queuedEdits } from "./sideDrafts";
 
 export type UnsentWords = {
   id: string;
@@ -59,7 +59,7 @@ export function unsentWordsOf(isAsked: IsAsked): UnsentWords[] {
       ({ parts, value }): UnsentWords => ({
         id: `queued ${parts.join(" ")}`,
         kind: "queued",
-        text: value.text === value.originalText ? "" : value.text,
+        text: isSaidBy(value, undefined) ? "" : value.text,
         discard: () => queuedEdits.write(stored(parts, 0), null),
       }),
     );

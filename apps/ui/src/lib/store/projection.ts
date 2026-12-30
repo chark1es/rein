@@ -60,6 +60,8 @@ export type ApprovalItem = {
    * list for each question (ADR-315). Never the raw answer.
    */
   answers?: string[][];
+  /** Old unstructured answers could include a private Codex question. */
+  publicAnswer?: boolean;
 };
 
 export type LimitItem = {
@@ -1125,15 +1127,18 @@ function foldInto(draft: Draft, event: Event, at: string): void {
 
     case "approval_resolved": {
       const log = writable(draft);
+      // An answer that is not told is one all the same.
+      const isAnswered =
+        event.option_id != null || event.by_device != null || event.public_answer === false;
       log.approvals = {
         ...log.approvals,
         [event.approval_id]: {
           ...log.approvals[event.approval_id],
           status: "resolved",
-          ...(event.option_id == null && event.by_device == null ? { withdrawn: true } : {}),
+          ...(isAnswered ? {} : { withdrawn: true }),
         },
       };
-      if (event.option_id != null || event.by_device != null) keepAnswers(draft, event);
+      if (isAnswered) keepAnswers(draft, event);
       return;
     }
 
@@ -1313,8 +1318,15 @@ function keepAnswers(draft: Draft, event: Extract<Event, { type: "approval_resol
     // Only a question has words worth keeping: the others show what was allowed
     // by what the agent then did.
     if (item.approvalKind !== "question") return;
-    const answers = questionAnswers(item, event.option_id);
-    ownTurnAt(draft, index).items[at] = { ...item, answers };
+    // Old Codex cards never had structured questions or a privacy bit. One of the
+    // choices that were on the card is no secret.
+    const publicAnswer =
+      event.public_answer ??
+      (!!item.questions?.length ||
+        event.option_id == null ||
+        item.options.some(({ id }) => id === event.option_id));
+    const answers = publicAnswer ? questionAnswers(item, event.option_id) : [];
+    ownTurnAt(draft, index).items[at] = { ...item, publicAnswer, answers };
     return;
   }
   // It may have been asked in a turn not read yet (ADR-229).

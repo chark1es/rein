@@ -354,6 +354,11 @@ function confirmBody(
     plan.scope !== "file" && deletes > 0
       ? t("changes.confirm.allDeletes", { count: deletes })
       : null,
+    plan.unseen > 0
+      ? plan.scope === "file"
+        ? t("changes.confirm.fileUnseen")
+        : t("changes.confirm.allUnseen", { count: plan.unseen })
+      : null,
     plan.moved > 0 ? t("changes.confirm.leavesMoved", { count: plan.moved }) : null,
     t("changes.confirm.discardsLater"),
     t("changes.confirm.keepsLater"),

@@ -3,13 +3,14 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type PointerEvent,
+  type ReactNode,
   useCallback,
   useEffect,
   useRef,
 } from "react";
 import { useTranslation } from "react-i18next";
 
-import { SECOND_PRESS_MS } from "@/lib/secondPress";
+import { SAME_PLACE_PX, SECOND_PRESS_MS } from "@/lib/secondPress";
 import { pushToast } from "@/lib/store/appStore";
 
 type ButtonProps = {
@@ -34,8 +35,6 @@ type Press = {
 
 /** The last pointer press that did something, whichever component it was in. */
 let lastPress: { on: Node; x: number; y: number; at: number } | null = null;
-/** How far apart the two presses of a double click or a double tap may be, in px. */
-const SAME_PLACE_PX = 24;
 
 /**
  * Whether `press` is the second half of a double click whose first half took its
@@ -54,6 +53,9 @@ function isSecondHalf({ on, down }: Press, now: number): boolean {
 
 /** A click follows its pointer at once, or after the wait for a double tap. */
 const CLICK_LATE_MS = 1_000;
+
+/** A press can wait this long for a page that stood still, in ms. */
+const LATE_PRESS_MS = 10_000;
 
 /** What every pointer that is down, or was a moment ago, went down on: anywhere in the window. */
 const wentDownOn = new Map<number, { target: EventTarget | null }>();
@@ -121,11 +123,22 @@ function pointerOf(event: Event): number | "some" | null {
  * just now, unless something else is down on the same control, or its pointer
  * went down on another one. The second press of a double click never counts for
  * what took the first one's place.
+ *
+ * `asks`: this component is a request that comes by itself and may take another's
+ * place under the pointer. Nobody has read it in its first moment, so a press that
+ * begins then is not for it. In a list of them, say what stands above this one (as a
+ * string): when that changes, it has moved to where another one was. Where what it asks can
+ * change on the spot, that belongs in its key.
  */
-export function usePress() {
+export function usePress({ asks = false }: { asks?: boolean | string } = {}) {
   const { t } = useTranslation("common");
   const pointers = useRef(new Map<number, Press>());
   const keys = useRef(new Map<string, Press>());
+  /** When it was there to be read; events count from the same start. */
+  const shownAt = useRef(Number.NEGATIVE_INFINITY);
+  useEffect(() => {
+    if (asks !== false) shownAt.current = performance.now();
+  }, [asks]);
 
   // On the window, so that a press that ends elsewhere, or that a scroll takes
   // over, is not kept for a later click it has nothing to do with.
@@ -224,11 +237,19 @@ export function usePress() {
     const pointer = ended.find((press) => press.down);
     const now = event?.timeStamp ?? pointer?.down?.at ?? 0;
     const second = pointer !== undefined && isSecondHalf(pointer, now);
-    if (!second && (ended.length > 0 ? ended.every((press) => press.about === about) : fresh)) {
+    // A press from before it was there can come late, from a page that stood still. Some
+    // webviews count an event's time from another start: far off says nothing.
+    const age = (pointer?.down?.at ?? Number.POSITIVE_INFINITY) - shownAt.current;
+    const unread = age > -LATE_PRESS_MS && age < SECOND_PRESS_MS;
+    if (
+      !second &&
+      !unread &&
+      (ended.length > 0 ? ended.every((press) => press.about === about) : fresh)
+    ) {
       if (pointer?.down) lastPress = { ...pointer.down, on: pointer.on, at: now };
       return true;
     }
-    pushToast({ title: t("pressChanged"), variant: "info" });
+    pushToast({ title: t(unread ? "pressTooSoon" : "pressChanged"), variant: "info" });
     return false;
   };
 
@@ -321,4 +342,20 @@ export function usePress() {
       },
     }),
   };
+}
+
+/** One row of a list of requests, with a {@link usePress} of its own; `above` as in `asks`. */
+export function AskingRow({
+  above,
+  children,
+}: {
+  above: string;
+  children: (press: ReturnType<typeof usePress>) => ReactNode;
+}): ReactNode {
+  return children(usePress({ asks: above }));
+}
+
+/** What stands above each of `ids`, for {@link AskingRow}. */
+export function aboveIn(ids: readonly string[]): (id: string) => string {
+  return (id) => JSON.stringify(ids.slice(0, ids.indexOf(id)));
 }

@@ -545,14 +545,20 @@ export function buildMenuItems(
   })();
   // Creating a request pushes first when the remote lacks the branch's
   // commits; the daemon checks again, so a stale count only adds a no-op push.
-  // With unknown counts the open alone runs: it pushes when the probe says so.
+  // Where the counts are of another repository the open alone runs: it asks, and
+  // pushes when the probe says so.
   const needsPush =
     target !== null &&
-    !target.counts_unknown &&
+    !openingMayPush(target) &&
     (!target.remote_branch_exists || target.ahead > 0) &&
     pushReason === null;
   items.push({ id: "pr", action: needsPush ? "push_pr" : "pr", disabledReason: prReason });
   return items;
+}
+
+/** Older daemons only report split repositories when fork routing is on. */
+export function openingMayPush(target: GitPushTarget | null | undefined): boolean {
+  return target?.fetches_elsewhere === true || target?.counts_unknown === true;
 }
 
 /**
@@ -664,11 +670,13 @@ export function placeKey(status: GitThreadStatus | null): string {
 }
 
 /**
- * The changes a commit of everything would take, as one string. A file more
- * while a button is held down is one nobody pressed for.
+ * Compare the whole lists, including each digest for paths past the cap.
+ * A file added while a button is held down is one nobody pressed for.
  */
 export function changesKey(status: GitThreadStatus | null): string {
-  return JSON.stringify(status && [status.staged, status.unstaged, status.untracked]);
+  return JSON.stringify(
+    status && [status.staged, status.unstaged, status.untracked, status.staged_renames ?? []],
+  );
 }
 
 /** Whether both are on the same branch and push it to the same place. */

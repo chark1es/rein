@@ -6,11 +6,12 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { ClientRequest, ResponseBody, SkillInventory } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import { type KeptHosts, setKeptHosts } from "@/lib/keptHost";
-import { getState, store } from "@/lib/store/appStore";
+import { getClient, getState, store } from "@/lib/store/appStore";
 import { frontOwner } from "@/lib/store/pageOwner";
 import { expectSkeletonLoad } from "@/test/loading";
+import { stubPopupApis } from "@/test/popups";
 import { ManagedReviewDialog } from "./ManagedSkills";
-import { SkillImportDialog } from "./SkillDialogs";
+import { SkillAddDialog, SkillImportDialog } from "./SkillDialogs";
 import {
   commitSkillImport,
   loadSkills,
@@ -209,4 +210,31 @@ describe("a preview of the computer that was in front", () => {
     expect(await commitSkillImport(["1"], { owner: frontOwner() })).toBe(true);
     expect(types()).toContain("skills_import_commit");
   });
+});
+
+it("keeps a package typed for the computer before this one, and installs it nowhere", async () => {
+  stubPopupApis();
+  const sent: string[] = [];
+  setSkillsRequesterForTests(async (request) => {
+    sent.push(request.type);
+    return { type: "skill_conflicts", conflicts: [] };
+  });
+  const answers = (computer: number) =>
+    Object.defineProperty(getClient(), "computer", { configurable: true, value: computer });
+  answers(1);
+  render(<SkillAddDialog open onClose={() => undefined} />);
+  const field = screen.getByPlaceholderText("vercel-labs/agent-skills") as HTMLInputElement;
+  fireEvent.change(field, { target: { value: "acme/skills" } });
+  const add = () => screen.getByRole("button", { name: "Add skill" }) as HTMLButtonElement;
+  expect(add().disabled).toBe(false);
+  await act(async () => {
+    answers(2);
+    store.setState({ ...getState() });
+  });
+  expect(screen.getByRole("alert").textContent).toContain("This is another computer now.");
+  expect(field.value).toBe("acme/skills");
+  expect(add().disabled).toBe(true);
+  fireEvent.click(add());
+  expect(sent).toEqual([]);
+  Reflect.deleteProperty(getClient(), "computer");
 });

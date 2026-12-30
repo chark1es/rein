@@ -10,6 +10,7 @@
 //! block is treated as that markup only when the element is complete, so a
 //! prompt that merely begins with `<task-notification` stays a prompt.
 
+use std::io::Read;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -27,20 +28,32 @@ use super::{
 /// multi-megabyte attachment beside a short prompt still shows its prompt; a
 /// fixed line cap would hide the conversation from discovery altogether.
 pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
-    let mut records = RecordReader::new(head.open(path)?);
+    let mut records = RecordReader::new(head.open(path)?.take(u64::MAX));
     let mut budget = RecordBudget::default();
     let mut cwd = super::HeadFolder::default();
     let mut session_id: Option<String> = None;
     let mut has_visible = false;
     let mut commands = false;
     let mut titles = Titles::default();
+    let mut preview = None;
     // A copy's filename can be unrelated to its identity. Only use that
     // fallback after a bounded read establishes that no record has an id.
-    loop {
-        let head_only = cwd.unavailable() || (has_visible && session_id.is_some());
-        let Some(record) = budget.next_bounded::<TranscriptRecord>(&mut records, head_only)? else {
-            break;
-        };
+    while let Some(record) = budget.next_preview::<TranscriptRecord>(
+        &mut records,
+        head,
+        &cwd,
+        has_visible,
+        session_id.is_some(),
+    )? {
+        if budget.past_preview() && cwd.usable.is_none() && preview.is_none() {
+            preview = Some((
+                cwd.missing.len(),
+                session_id.is_some(),
+                has_visible,
+                commands,
+                titles.clone(),
+            ));
+        }
         if let Some(value) = record
             .cwd
             .as_deref()
@@ -67,6 +80,18 @@ pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
                 _ => has_visible = true,
             }
         }
+    }
+    // A partial search must not claim a late id or hide another copy.
+    if head.deferred.get()
+        && let Some((paths, named, visible, only_commands, saved)) = preview
+    {
+        cwd.missing.truncate(paths);
+        if !named {
+            session_id = None;
+        }
+        has_visible = visible;
+        commands = only_commands;
+        titles = saved;
     }
     if commands && !has_visible && !cwd.unavailable() {
         return Err(SkipReason::OnlyCommands);
@@ -181,7 +206,7 @@ enum Turn<'a> {
     },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Titles {
     custom: Option<String>,
     ai: Option<String>,

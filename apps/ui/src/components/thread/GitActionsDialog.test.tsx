@@ -438,6 +438,7 @@ describe("GitActionsDialog", () => {
     });
     renderActions();
     await screen.findByText(/detached HEAD/);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Generate" }).disabled).toBe(true);
     // The thread's old branch name is not shown as if it were checked out.
     expect(screen.queryByText("feature/widget")).toBeNull();
     expect((screen.getByRole("button", { name: "Push" }) as HTMLButtonElement).disabled).toBe(true);
@@ -850,6 +851,22 @@ describe("what the panel sends is what it shows", () => {
       now = { ...now, ...more };
       await changed();
     }
+
+    it("does not generate for a new whole-file warning that arrived during the press", async () => {
+      await without({});
+      const generate = button("Generate");
+      expect(generate.disabled).toBe(false);
+      fireEvent.keyDown(generate, { key: " " });
+      now = { ...now, unstaged: list("src/widget.ts") };
+      await changed();
+      await screen.findByText(/1 chosen file is partly staged/);
+      expect(generate.disabled).toBe(false);
+      fireEvent.keyUp(generate, { key: " " });
+      fireEvent.click(generate);
+      expect(sent("generate_git_commit_message")).toEqual([]);
+      fireEvent.click(generate);
+      await waitFor(() => expect(sent("generate_git_commit_message")).toHaveLength(1));
+    });
 
     it("stays out of the staged files, which are all there", async () => {
       await without({ untracked: cut("a.txt") });

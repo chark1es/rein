@@ -261,6 +261,9 @@
       "allDeletes_other": "{{count, number}} of them were created in this turn and are deleted.",
       "leavesMoved_one": "{{count, number}} file is left out: its listed version isn’t shown here.",
       "leavesMoved_other": "{{count, number}} files are left out: their listed versions aren’t shown here.",
+      "fileUnseen": "Its changes were not shown here yet. Look at them first to see what goes.",
+      "allUnseen_one": "The changes in {{count, number}} of them were not shown here yet. Look at them first to see what goes.",
+      "allUnseen_other": "The changes in {{count, number}} of them were not shown here yet. Look at them first to see what goes.",
       "headNote": "Comparing with HEAD changes only the view: Revert still restores each file to how it was before this turn.",
       "keepsLater": "A file that changed after this list loaded is left alone.",
       "discardsLater": "That also discards every edit made to these files since then and already in this list, including later turns’ and your own."
@@ -489,6 +492,11 @@
     "pasteCleaned": "Removed control characters from the paste",
     "pasteCancelled": "Paste cancelled",
     "pasteCancelledHint": "Anything typed after it was discarded.",
+    "pastedAlone": "Pasted without the keys after it",
+    "pastedAloneHint": "What you typed while the paste was on its way was discarded.",
+    "pasteHeld": "Nothing was pasted",
+    "pasteHeldHint": "A paste came right after a cancelled one. If you meant it, paste it now.",
+    "pasteNow": "Paste",
     "pasteFailed": "Can’t read the clipboard",
     "pasteFailedHint": "Allow rein to use it, or paste from your keyboard’s own clipboard."
   },

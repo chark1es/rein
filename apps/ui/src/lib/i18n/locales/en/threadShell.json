@@ -56,6 +56,7 @@
   "approval": {
     "label": "Approval request",
     "answered": "Answered",
+    "hiddenAnswer": "Answer hidden for privacy",
     "noAnswer": "No answer",
     "theHost": "the host",
     "agent": "Agent",

@@ -26,6 +26,16 @@ function Merge({ commit }: { commit: string }) {
   );
 }
 
+/** A request that comes by itself. */
+function Request() {
+  const press = usePress({ asks: true });
+  return (
+    <button type="button" {...press.button("run it", { onClick: () => send("run it") })}>
+      Merge
+    </button>
+  );
+}
+
 const button = () => screen.getByRole("button", { name: "Merge" });
 const click = () => fireEvent.click(button(), { detail: 1 });
 
@@ -148,6 +158,24 @@ describe("several presses at once", () => {
     view.rerender(<Merge key="c" commit="c" />);
     tap(2_700, 200);
     expect(send).toHaveBeenLastCalledWith("c");
+  });
+
+  it("does not answer a request that came up in the moment of the press", () => {
+    render(<Request />);
+    const shown = performance.now();
+    const tap = (at: number) => {
+      const where = { pointerId: 11, clientX: 610, clientY: 610, detail: 1 };
+      for (const make of [createEvent.pointerDown, createEvent.pointerUp, createEvent.click]) {
+        const event = make(button(), where);
+        Object.defineProperty(event, "timeStamp", { value: at });
+        fireEvent(button(), event);
+      }
+    };
+    tap(shown + 50);
+    expect(send).not.toHaveBeenCalled();
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    tap(shown + 5_000);
+    expect(send).toHaveBeenCalledExactlyOnceWith("run it");
   });
 
   it("does not let a key answer for the mouse", () => {

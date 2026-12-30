@@ -16,6 +16,10 @@ use super::{MAX_FILE_BYTES, SkipReason};
 pub(super) struct Budget {
     pub remaining: Cell<u64>,
     pub cancel: Cancel,
+    /// Decoded bytes still available for finding a folder past the preview.
+    pub search: Cell<u64>,
+    pub deferred: Cell<bool>,
+    pub lookup: bool,
 }
 
 impl Budget {
@@ -23,6 +27,9 @@ impl Budget {
         Self {
             remaining: Cell::new(bytes.min(MAX_FILE_BYTES)),
             cancel: Cancel::new(),
+            search: Cell::new(super::FOLDER_SEARCH_BYTES),
+            deferred: Cell::new(false),
+            lookup: false,
         }
     }
 

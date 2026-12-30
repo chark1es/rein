@@ -414,6 +414,33 @@ describe("thread group writes across computers (ADR-145)", () => {
     ]);
   });
 
+  it("renames nothing on a computer paired in the next one's place while another is asked", async () => {
+    const { setKeptDataTarget } = await import("@/lib/store/refusals");
+    const pairedWith = (key: string) =>
+      setKeptDataTarget((machine) => (machine === "local" ? `paired:${key}` : machine));
+    pairedWith("a");
+    let answer: (value: unknown) => void = () => undefined;
+    fake.overrides.laptop = (body) =>
+      body.type === "rename_thread_group"
+        ? new Promise((resolve) => {
+            answer = resolve;
+          })
+        : undefined;
+    const renaming = groups.renameThreadGroup(group(), "Launch");
+    await settle();
+    expect(sent("laptop", "rename_thread_group")).toHaveLength(1);
+    pairedWith("b");
+    answer({ type: "thread_group_changed", threads: 1 });
+    await renaming;
+    expect(sent("local", "rename_thread_group")).toEqual([]);
+    expect(groups.pendingGroupWrites()).toEqual([]);
+    // It waits for the computer it was meant for.
+    pairedWith("a");
+    expect(groups.pendingGroupWrites()).toMatchObject([
+      { kind: "rename", machine: "local", group: { id: "g1", name: "Launch" } },
+    ]);
+  });
+
   it("takes back a pin that waits for a directly paired computer", async () => {
     const { setKeptDataTarget } = await import("@/lib/store/refusals");
     setKeptDataTarget((machine) => (machine === "local" ? "paired:a" : machine));
@@ -595,6 +622,34 @@ describe("thread group writes across computers (ADR-145)", () => {
         joined_before: T3,
         thread_ids: ["t_new"],
       });
+      expect(groups.pendingGroupWrites()).toEqual([]);
+    });
+
+    it.each([
+      // Asked at once, so another device's later join is not taken for it.
+      ["goes by the join itself", false, [T2, T3]],
+      ["leaves it where nobody could say when it joined", true, [T2]],
+    ])("%s in the retry, when no request got through", async (_what, unsaid, times) => {
+      const others = fake.overrides.local;
+      let isDown = true;
+      fake.overrides.local = (body) => {
+        if (isDown && body.type === "ungroup_threads") throw new Error("disk full");
+        if (isDown && unsaid && body.type === "get_thread") throw new Error("disk full");
+        return others?.(body);
+      };
+      const joining = groups.setThreadsGroup(["t_new"], beta);
+      const leaving = groups.ungroupThreadGroup(group());
+      await settle();
+      answer({ type: "ack" });
+      expect(await joining).toBe(true);
+      expect(await leaving).toBe(false);
+      isDown = false;
+      const failed = ungroups().length;
+      later(16_000);
+      runSync();
+      await settle();
+      await settle();
+      expect(ungroups().slice(failed)).toEqual(times);
       expect(groups.pendingGroupWrites()).toEqual([]);
     });
 

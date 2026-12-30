@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { type ChipOption, ChipSelect } from "@/components/common/ChipSelect";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { SwapLabel, SwapText } from "@/components/common/SwapLabel";
+import { noteAccountsAdded } from "@/features/forge/removedAccounts";
 import { useProjects } from "@/features/projects/store";
 import type { JiraAccount, JiraProject, JiraProjectBinding, Project } from "@/gen";
 import { formatRelativeTime } from "@/lib/i18n/durations";
@@ -109,7 +110,7 @@ export function JiraSettings({
 
   const connect = () =>
     run(t("jira.toast.rejected"), async () => {
-      await api.connect(site.trim(), email.trim(), token.trim());
+      noteAccountsAdded(await api.connect(site.trim(), email.trim(), token.trim()));
       setToken("");
       setSite("");
       setEmail("");

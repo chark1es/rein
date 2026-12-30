@@ -1687,7 +1687,7 @@ fn legacy_options() -> Vec<ApprovalOption> {
     ])
 }
 
-fn json_rpc_error(id: &Value, message: &str) -> Value {
+pub(super) fn json_rpc_error(id: &Value, message: &str) -> Value {
     json!({
         "id": id,
         "error": { "code": -32000, "message": message }

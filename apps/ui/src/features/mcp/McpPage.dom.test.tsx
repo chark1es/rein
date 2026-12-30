@@ -173,6 +173,7 @@ describe("MCP servers in Settings", () => {
                   : [],
             },
           };
+        if (request.type === "list_servers") return { type: "mcp_servers", servers: [server] };
         if (request.type === "upsert") return { type: "mcp_server", server: added };
         if (request.type === "apply_import") return { type: "mcp_servers", servers: [added] };
         throw new Error(request.type);
@@ -306,6 +307,7 @@ describe("MCP servers in Settings", () => {
     const production = "https://production.test";
     setMcpRequesterForTests(async (request) => {
       requests.push(request);
+      if (request.type === "list_servers") return { type: "mcp_servers", servers: [staging] };
       if (request.type === "upsert" && request.input.transport.type === "http") {
         return {
           type: "mcp_server",

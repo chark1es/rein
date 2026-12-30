@@ -4,6 +4,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ForgeFileDiff } from "@/gen";
+import { noteAccountRemoved, noteAccountsAdded } from "../removedAccounts";
 import { prKey } from "../review/key";
 import {
   asLineComment,
@@ -218,6 +219,109 @@ describe("a started review", () => {
       comments: [{ id: first.id, body: "Written there since" }],
     });
     expect(result.current.review.comments).toHaveLength(1);
+  });
+
+  /** Runs `late` while storage refuses it, and then stores what another window has by then. */
+  const lateBeside = (
+    pull: string,
+    theirs: (now: ReturnType<typeof stored>) => object,
+    late: () => void,
+  ) => {
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    late();
+    full.mockRestore();
+    const key = JSON.stringify(["acct_1", pull]);
+    window.localStorage.setItem(REVIEWS_KEY, JSON.stringify({ [key]: theirs(stored(pull)) }));
+    window.dispatchEvent(new Event("pagehide"));
+    act(() => reloadReviews());
+  };
+  const stored = (pull: string) =>
+    parseReviews(window.localStorage.getItem(REVIEWS_KEY))[JSON.stringify(["acct_1", pull])];
+
+  it("keeps a summary typed late below the one another window wrote since", () => {
+    const pull = prKey(github, 41);
+    const { result } = renderHook(() => useDraftReview(pull, "acct_1"));
+    act(() => result.current.setSummary("First"));
+    lateBeside(
+      pull,
+      (now) => ({ ...now, summary: "Written there" }),
+      () => {
+        for (const text of ["F", "", "T", "Ty", "Typed here"]) {
+          act(() => result.current.setSummary(text));
+        }
+      },
+    );
+    expect(result.current.review.summary).toBe("Written there\n\nTyped here");
+    // Submitted as it is, nothing of it is left.
+    act(() => result.current.submitted(result.current.review));
+    expect(result.current.review.summary).toBe("");
+  });
+
+  it("takes no words of another window for its own because they say the same", () => {
+    const pull = prKey(github, 45);
+    const { result } = renderHook(() => useDraftReview(pull, "acct_1"));
+    act(() => result.current.setSummary("Looks good"));
+    lateBeside(
+      pull,
+      (now) => ({ ...now, summary: "Two questions.\n\nLooks good" }),
+      () => act(() => result.current.setSummary("Not yet")),
+    );
+    expect(result.current.review.summary).toBe("Two questions.\n\nLooks good\n\nNot yet");
+  });
+
+  it("undoes no words another window gave a comment by a late edit, or its discard", () => {
+    const pull = prKey(github, 42);
+    const { result } = renderHook(() => useDraftReview(pull, "acct_1"));
+    act(() => void result.current.add({ ...comment, body: "Before" }));
+    const id = result.current.review.comments[0]?.id ?? "";
+    const theirs = (body: string) => (now: ReturnType<typeof stored>) => ({
+      ...now,
+      comments: now?.comments.map((item) => ({ ...item, body })),
+    });
+    const bodies = () => result.current.review.comments.map(({ body }) => body);
+    lateBeside(pull, theirs("Written there"), () => {
+      act(() => void result.current.edit(id, "Edited", true));
+      act(() => result.current.remove(id));
+    });
+    expect(bodies()).toEqual(["Written there"]);
+    lateBeside(pull, theirs("Written there again"), () => {
+      act(() => void result.current.edit(id, "Edited", true));
+      act(() => void result.current.edit(id, "Edited twice", true));
+    });
+    expect(bodies()).toEqual(["Written there again", "Edited twice"]);
+  });
+
+  it("of an account another window removed does not come back with a late change", () => {
+    const pull = prKey(github, 43);
+    const { result } = renderHook(() => useDraftReview(pull, "acct_1"));
+    const kept = renderHook(() => useDraftReview(pull, "acct_2")).result;
+    act(() => void result.current.add(comment));
+    const id = result.current.review.comments[0]?.id ?? "";
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    act(() => void result.current.edit(id, "Kept until the reload", true));
+    act(() => kept.current.setSummary("Of another account"));
+    full.mockRestore();
+    window.localStorage.setItem(REVIEWS_KEY, "{}");
+    window.localStorage.setItem("rein.forge.removed-accounts.v1", JSON.stringify(["acct_1"]));
+    window.dispatchEvent(new Event("pagehide"));
+    act(() => reloadReviews());
+    expect(result.current.review.comments).toEqual([]);
+    expect(kept.current.review.summary).toBe("Of another account");
+  });
+
+  it("is kept again for an account that was removed and comes back with its id", () => {
+    const pull = prKey(github, 46);
+    const { result } = renderHook(() => useDraftReview(pull, "acct_1"));
+    act(() => noteAccountRemoved("acct_1"));
+    act(() => void result.current.add(comment));
+    expect(result.current.review.comments).toEqual([]);
+    noteAccountsAdded([{ account_id: "acct_1" }]);
+    act(() => expect(result.current.add(comment)).toBe(true));
+    expect(result.current.review.comments).toMatchObject([comment]);
   });
 
   it("of an account that left goes also when storage answers only at the second look", () => {

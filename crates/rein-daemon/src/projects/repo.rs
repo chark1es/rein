@@ -37,11 +37,42 @@ pub(crate) fn read_key(folder: &Path) -> std::io::Result<Option<String>> {
         .and_then(|dir| crate::worktrees::git::read_config(&dir.join("config")))
         .ok_or_else(|| std::io::Error::other("Git config unavailable"))?;
     let text = std::str::from_utf8(&config).map_err(std::io::Error::other)?;
-    Ok(remote_url(text).as_deref().and_then(remote_key))
+    Ok(remote_url(text).as_deref().and_then(checkout_key))
 }
 
-/// A remote URL normalised as [`repo_key`] names it (`host/owner/repo`).
-/// Memory's project identity uses the same form (ADR-247).
+/// A relative SSH path starts at the login's home. Keep that distinction
+/// for clone reuse and sidebar grouping without publishing the login.
+pub(super) fn checkout_key(url: &str) -> Option<String> {
+    let key = remote_key(url)?;
+    let (host, _) = key.split_once('/')?;
+    if CASE_INSENSITIVE_FORGES.contains(&host) {
+        return Some(key);
+    }
+    let parsed = url::Url::parse(url.trim());
+    let login = if let Ok(uri) = &parsed {
+        // ssh://host/path is absolute. Git expands /~/ relative to home.
+        if uri.scheme() != "ssh" || !uri.path().starts_with("/~/") {
+            return Some(key);
+        }
+        uri.username()
+    } else {
+        let (authority, path) = url.trim().split_once(':')?;
+        if path.starts_with('/') {
+            return Some(key);
+        }
+        authority.rsplit_once('@').map_or("", |(login, _)| login)
+    };
+    // Keep the conventional forge transport interchangeable with HTTPS.
+    // An empty login leaves the choice to SSH and gets its own digest.
+    if matches!(login, "git" | "gitea" | "forgejo" | "gogs") {
+        return Some(key);
+    }
+    let tag = blake3::hash(login.as_bytes()).to_hex();
+    Some(format!("{}@{key}", &tag[..32]))
+}
+
+/// The stable host/path used by Memory. Existing fork splits are stored
+/// under this spelling (ADR-247) and must keep resolving to their notes.
 pub fn remote_key(url: &str) -> Option<String> {
     let parsed = rein_forge::remote::parse_remote(url)?;
     let host = parsed.host.to_ascii_lowercase();
@@ -155,6 +186,46 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn relative_ssh_checkouts_are_grouped_by_account_without_exposing_the_login() {
+        let key = |url: &str| {
+            let dir = checkout(&format!("[remote \"origin\"]\n\turl = {url}\n"));
+            repo_key(dir.path()).unwrap()
+        };
+        let alice = key("alice@host:repos/api.git");
+        assert!(!alice.contains("alice"));
+        assert_eq!(alice, key("alice@HOST:repos/api"));
+        assert_ne!(alice, key("bob@host:repos/api"));
+        assert_ne!(alice, key("Alice@host:repos/api"));
+        assert_ne!(alice, key("git@host:repos/api"));
+        assert_ne!(alice, key("alice@host:/repos/api"));
+        assert_eq!(key("alice@host:/repos/api"), key("bob@host:/repos/api"));
+        assert_eq!(
+            key("alice@host:~/repos/api"),
+            key("ssh://alice@host/~/repos/api")
+        );
+        assert_ne!(
+            key("ssh://alice@host/~/repos/api"),
+            key("ssh://bob@host/~/repos/api")
+        );
+        let git = key("ssh://git@host/~/repos/api");
+        assert_ne!(key("ssh://host/~/repos/api"), git);
+        assert_eq!(git, key("https://host/~/repos/api"));
+        assert_ne!(key("192.0.2.1:repos/api"), key("git@192.0.2.1:repos/api"));
+        assert_eq!(
+            key("ssh://github.com/~/repos/api"),
+            key("ssh://git@github.com/~/repos/api")
+        );
+        assert_eq!(
+            key("alice@github.com:org/api"),
+            key("git@github.com:org/api")
+        );
+        assert_eq!(
+            remote_key("alice@host:repos/api").as_deref(),
+            Some("host/repos/api")
+        );
     }
 
     #[test]

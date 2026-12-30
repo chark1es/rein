@@ -4,6 +4,7 @@ import { leaveGuard } from "@/features/ide/leaveGuard";
 import type { ForgeDraftReviewVerdict, ForgeFileDiff, ForgeLineComment, ForgeRepoRef } from "@/gen";
 import { storedSetting } from "@/lib/storedSetting";
 import { sameCommit } from "../reads";
+import { removedAccounts } from "../removedAccounts";
 import { prKey } from "../review/key";
 import { type PatchRow, parsePatch } from "../store";
 
@@ -42,12 +43,39 @@ const isOwned = (key: string) => key.startsWith("[");
 const ownerOf = (key: string): string | null =>
   isOwned(key) ? ((JSON.parse(key) as string[])[0] ?? null) : null;
 
+/** Both texts, where two windows wrote one each: nothing is chosen between them. */
+const both = (a: string, b: string): string =>
+  [a, b].filter((text) => text.trim() !== "").join("\n\n");
+
+/**
+ * The summary of each review that {@link reworded} made last from another window's words,
+ * `above`, and its `own`. Only by this are words known as its own: the other window can have
+ * ended with the very same ones.
+ */
+const late = new Map<string, { text: string; above: string; own: string }>();
+
+/**
+ * What the summary of the review `key` becomes that was `was` on screen when it was changed
+ * to `now`. The change can run late, on what storage turns out to hold: words another window
+ * wrote by then stay, with these below them, where the next change finds them.
+ */
+function reworded(key: string, text: string, was: string, now: string): string {
+  if (was === now) return text;
+  if (text === was) return now;
+  const made = late.get(key);
+  const above = made?.text === text && made.own === was ? made.above : text;
+  if (now === "") return above;
+  const next = both(above, now);
+  late.set(key, { text: next, above, own: now });
+  return next;
+}
+
 /** Both reviews' words: nothing is chosen between them. */
 function joined(a: DraftReview, b: DraftReview): DraftReview {
   const known = new Set(a.comments.map(({ id }) => id));
   return {
     at: Math.max(a.at, b.at),
-    summary: [a.summary, b.summary].filter((text) => text.trim() !== "").join("\n\n"),
+    summary: both(a.summary, b.summary),
     comments: [...a.comments, ...b.comments.filter(({ id }) => !known.has(id))],
   };
 }
@@ -100,6 +128,14 @@ const listeners = new Set<() => void>();
 const setting = storedSetting<DraftReviews>({
   key: REVIEWS_KEY,
   parse: parseReviews,
+  // A change that waited for storage can come after another window removed the account.
+  validate: (reviews) => {
+    const removed = removedAccounts();
+    const isGone = (key: string) => removed.includes(ownerOf(key) ?? "");
+    return removed.length > 0 && Object.keys(reviews).some(isGone)
+      ? Object.fromEntries(Object.entries(reviews).filter(([key]) => !isGone(key)))
+      : reviews;
+  },
   onChange: () => {
     for (const listener of listeners) listener();
     askBeforeLeaving(!setting.isStored());
@@ -136,16 +172,41 @@ function write(key: string, forNow: boolean, next: (review: DraftReview) => Draf
   return true;
 }
 
+/** Parts the id of a comment from what tells a copy of it with other words apart. */
+const COPY = "~";
+/** Whether `item` is the comment `id`, or a copy of it, with the words that were `shown`. */
+const isShown = (item: DraftComment, id: string, shown: DraftComment | undefined): boolean =>
+  (item.id === id || item.id.startsWith(`${id}${COPY}`)) &&
+  (shown === undefined || item.body === shown.body);
+
 /**
  * Takes a comment out as it was `shown`. This can run late, on what storage turns out to
  * hold, and other words that another window gave the comment by then stay.
  */
 const without = (id: string, shown: DraftComment | undefined) => (before: DraftReview) => ({
   ...before,
-  comments: before.comments.filter(
-    (item) => item.id !== id || (shown !== undefined && item.body !== shown.body),
-  ),
+  comments: before.comments.filter((item) => !isShown(item, id, shown)),
 });
+
+/**
+ * Gives a comment other words, the same way: where it was submitted or removed by then,
+ * or has other words than were `shown`, these are a draft of their own, under `copy`.
+ */
+const withBody =
+  (id: string, shown: DraftComment | undefined, body: string, copy: string) =>
+  (before: DraftReview): DraftReview => {
+    const at = before.comments.findIndex((item) => isShown(item, id, shown));
+    if (at >= 0) {
+      const comments = before.comments.map((item, index) =>
+        index === at ? { ...item, body } : item,
+      );
+      return { ...before, comments };
+    }
+    if (!shown) return before;
+    const isThere = before.comments.some((item) => item.id === id);
+    const own = { ...shown, id: isThere ? copy : id, body };
+    return { ...before, comments: [...before.comments, own] };
+  };
 
 /**
  * Drops the reviews an account started: without it nothing can submit them.
@@ -198,7 +259,7 @@ export function reviewsIn(account: string | null, repo: ForgeRepoRef, number: nu
       clearSummary: () =>
         change(key, (before) => ({
           ...before,
-          summary: before.summary === review.summary ? "" : before.summary,
+          summary: reworded(key, before.summary, review.summary, ""),
         })),
     }));
 }
@@ -269,17 +330,8 @@ export function useDraftReview(pull: string, account?: string | null): ReviewDra
         }));
       },
       edit: (id, body, forNow = false) => {
-        // Another window can submit or remove the comment before this is stored. The
-        // words stay then, as the draft they were typed into.
-        const known = setting.get()[key]?.comments.find((item) => item.id === id);
-        return write(key, forNow, (before) => {
-          const isThere = before.comments.some((item) => item.id === id);
-          const edited = known && !isThere ? [...before.comments, known] : before.comments;
-          return {
-            ...before,
-            comments: edited.map((item) => (item.id === id ? { ...item, body } : item)),
-          };
-        });
+        const shown = setting.get()[key]?.comments.find((item) => item.id === id);
+        return write(key, forNow, withBody(id, shown, body, `${id}${COPY}${draftId()}`));
       },
       remove: (id) => {
         const shown = setting.get()[key]?.comments.find((item) => item.id === id);
@@ -293,13 +345,19 @@ export function useDraftReview(pull: string, account?: string | null): ReviewDra
       review,
       ...lines,
       lines,
-      setSummary: (summary) => change(key, (before) => ({ ...before, summary })),
+      setSummary: (summary) => {
+        const was = setting.get()[key]?.summary ?? "";
+        change(key, (before) => ({
+          ...before,
+          summary: reworded(key, before.summary, was, summary),
+        }));
+      },
       submitted: (sent) =>
         change(key, (before) => ({
           ...before,
-          summary: before.summary === sent.summary ? "" : before.summary,
+          summary: reworded(key, before.summary, sent.summary, ""),
           comments: before.comments.filter(
-            (item) => !sent.comments.some(({ id, body }) => id === item.id && body === item.body),
+            (item) => !sent.comments.some((each) => isShown(item, each.id, each)),
           ),
         })),
     }),

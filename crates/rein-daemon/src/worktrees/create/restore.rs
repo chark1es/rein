@@ -948,6 +948,7 @@ impl WorktreeCreator {
         folder: FolderHold,
         target: Target,
         commit: Option<String>,
+        stop: Option<&crate::threads::SetupStop>,
     ) -> Result<(Restored, FolderHold), RestoreError> {
         let admission = self.admit().map_err(RestoreError::early)?;
         let running = self.pending.running();
@@ -955,7 +956,10 @@ impl WorktreeCreator {
         let data_dir = self.data_dir.clone();
         let submodules = self.submodules();
         let create_command = self.create_command();
-        let restored = tokio::task::spawn_blocking(crate::server::checked_worker(move || {
+        if stop.is_some_and(crate::threads::SetupStop::stopped) {
+            return Err(RestoreError::early("the checkout was cancelled".to_owned()));
+        }
+        let mut worker = tokio::task::spawn_blocking(crate::server::checked_worker(move || {
             // Held to the end even when nobody waits for the answer any more:
             // a shutdown and the next restore wait for the rollback.
             let (folder, _admission) = (folder, admission);
@@ -1010,8 +1014,18 @@ impl WorktreeCreator {
                 identity,
             };
             Ok((restored, folder))
-        }))
-        .await
+        }));
+        // Keep the folder hold and await the worker's normal rollback.
+        let restored = match stop {
+            Some(stop) => tokio::select! {
+                result = &mut worker => result,
+                () = stop.wait() => {
+                    running.cancel.cancel();
+                    worker.await
+                }
+            },
+            None => worker.await,
+        }
         .map_err(|error| RestoreError::early(format!("the checkout task failed: {error}")))??;
         drop(running);
         Ok(restored)

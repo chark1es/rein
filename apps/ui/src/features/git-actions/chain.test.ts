@@ -300,7 +300,8 @@ describe("runGitChain", () => {
     const lost = new ReinRequestError(clientProto("internal", "requestTimeout"));
     expect(await commit(lost)).toMatchObject({ kind: "failed", step: "commit", uncertain: true });
     const unsent = new ReinRequestError(clientProto("internal", "notConnected"));
-    for (const cause of [unsent, new Error("the hook timed out")]) {
+    const refused = new ReinRequestError(clientProto("unsupported", "stagedSelectionUnsupported"));
+    for (const cause of [unsent, refused, new Error("the hook timed out")]) {
       expect(await commit(cause)).not.toHaveProperty("uncertain");
     }
     expect(unconfirmedPush(lost)).toBe(true);

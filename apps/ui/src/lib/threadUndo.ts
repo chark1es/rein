@@ -121,7 +121,12 @@ export type UndoClaim = {
   finish: () => void;
   /** Whether nothing was typed or pressed since the action, so mod+z can only mean it. */
   isLatest: () => boolean;
+  /** Its place among the actions, by when they were pressed and not by when they ended. */
+  readonly order: number;
 };
+
+/** One press: how often mod+z had been handed back by then, and its place among all. */
+export type UndoPress = { readonly releases: number; readonly order: number };
 
 const currentActions = new Map<string, symbol>();
 const claimListeners = new Set<() => void>();
@@ -135,14 +140,15 @@ function notifyClaims(): void {
 }
 
 /** The press of now, for a claim that is only made once its action was answered. */
-export function undoPress(): number {
-  return releases;
+export function undoPress(): UndoPress {
+  presses += 1;
+  return { releases, order: presses };
 }
 
 export function beginUndoClaim(
   kind: UndoKind,
   threadId: string,
-  pressedAt: number = releases,
+  press: UndoPress = undoPress(),
 ): UndoClaim {
   const key = claimKey(kind, threadId);
   const token = Symbol(key);
@@ -151,7 +157,8 @@ export function beginUndoClaim(
   const isCurrent = () => currentActions.get(key) === token;
   return {
     isCurrent,
-    isLatest: () => releases === pressedAt,
+    isLatest: () => releases === press.releases,
+    order: press.order,
     finish: () => {
       if (!isCurrent()) return;
       currentActions.delete(key);
@@ -193,6 +200,8 @@ type NoticeView = {
 let view: NoticeView = { show: () => undefined, undone: () => undefined };
 let live: UndoEntry[] = [];
 let shown: UndoNotice | null = null;
+/** The entries whose notice has been on screen. */
+const offered = new WeakSet<UndoEntry>();
 let expiry: ReturnType<typeof setTimeout> | undefined;
 // A new notice owns mod+z even inside a text field, until the person presses
 // another key or edits text; after that mod+z is the field's own undo again. That
@@ -200,6 +209,8 @@ let expiry: ReturnType<typeof setTimeout> | undefined;
 let shortcutClaimed = false;
 /** How often a key or an edit has handed mod+z back so far. */
 let releases = 0;
+/** How many presses have had a place so far. */
+let presses = 0;
 
 /** The store wires the toast in once; tests pass a recorder. */
 export function setUndoNoticeView(next: NoticeView): void {
@@ -223,6 +234,7 @@ function refresh(): void {
   const latest = live.at(-1);
   const next: UndoNotice | null = latest ? { action: latest.action, count: group().length } : null;
   if (next === null) clearTimeout(expiry);
+  for (const entry of group()) offered.add(entry);
   if (next?.action === shown?.action && next?.count === shown?.count) return;
   shown = next;
   view.show(next);
@@ -248,13 +260,22 @@ export function showUndoNotice(entry: UndoEntry): void {
 export function showUndoNotices(entries: readonly UndoEntry[]): void {
   const current = entries.filter((entry) => entry.claim.isCurrent());
   if (current.length === 0) return;
-  live.push(...current);
+  const [latest, notice] = [live.at(-1), shown];
+  // A slow action ends after one that was pressed later: that one stays the latest,
+  // and its notice on screen for as long as it had.
+  live = [...live, ...current].sort((a, b) => a.claim.order - b.claim.order);
   if (current.some((entry) => entry.claim.isLatest())) shortcutClaimed = true;
   refresh();
+  if (live.at(-1) !== latest || shown !== notice) expireLater();
+}
+
+/** Ends what has been offered after its time. What waited behind it has its own turn then. */
+function expireLater(): void {
   clearTimeout(expiry);
   expiry = setTimeout(() => {
-    const expired = live;
-    live = [];
+    const expired = live.filter((entry) => offered.has(entry));
+    live = live.filter((entry) => !offered.has(entry));
+    if (live.length > 0) expireLater();
     for (const { claim } of expired) claim.finish();
     refresh();
   }, UNDO_WINDOW_MS);
@@ -269,6 +290,8 @@ export function undoLatestThreadAction(): boolean {
   // Claim before awaiting, so a second press cannot restore the same threads twice.
   for (const entry of entries) entry.claim.finish();
   refresh();
+  // The one behind it is on screen now, for as long as any.
+  if (live.length > 0) expireLater();
   void Promise.all(entries.map((entry) => entry.undo().catch(() => false))).then((results) => {
     const restored = results.filter(Boolean).length;
     if (restored > 0) view.undone(action, restored);

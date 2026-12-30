@@ -34,6 +34,7 @@ vi.mock("@/features/remote/remoteStore", () => ({
 }));
 vi.mock("@/lib/store/cache/instance", () => ({
   accountMark: () => world.mark,
+  signedOutElsewhere: () => false,
   hereSince: () => world.arrived ?? (world.mark === null ? null : Number(world.mark)),
 }));
 
@@ -185,6 +186,56 @@ describe("words an older build kept under a host's name (ADR-323)", () => {
       expect(await look()).toEqual([]);
       const { hasOldSlot } = await import("./keptHost");
       expect(hasOldSlot(`${HOST}@@paired:k`, "~/code")).toBe(true);
+    });
+
+    it("are not this device's own where the account that left had a computer of the name", async () => {
+      const own = { ...computer("a"), owner: "paired:k", proofs: ["paired:k"] };
+      world.computers = [own];
+      world.remote = {
+        phase: "signed_in",
+        machines: [listed("b")],
+        linkedMachines: [],
+        lastSyncAt: 1,
+      };
+      await look();
+      // It was never reached from here. Its list goes with the account.
+      const { runAccountTeardowns } = await import("@/features/remote/accountTeardown");
+      runAccountTeardowns();
+      world.remote = { phase: "signed_out", machines: [], linkedMachines: [], lastSyncAt: null };
+      world.mark = String(Date.now() + 1_000);
+      const { hasOldSlot } = await import("./keptHost");
+      expect(hasOldSlot(`${HOST}@@paired:k`, "~/code")).toBe(false);
+      const { keptComputers, sweepKeptComputers } = await import("./store/keptComputers");
+      expect(Object.keys(keptComputers())).toEqual(["machine:b"]);
+      // It is remembered for as long as those words are here.
+      const later = Date.now() + 31 * 24 * 60 * 60_000;
+      sweepKeptComputers(later);
+      expect(Object.keys(keptComputers())).toEqual(["machine:b"]);
+      localStorage.removeItem(SLOT);
+      sweepKeptComputers(later);
+      expect(keptComputers()).toEqual({});
+    });
+
+    it("are unsure where this device's own had not answered by then, until it says who it is", async () => {
+      const own = { ...computer("a"), owner: "own", proofs: ["own"] };
+      world.computers = [{ ...own, key: "local", hosts: [] }];
+      world.remote = {
+        phase: "signed_in",
+        machines: [listed("b")],
+        linkedMachines: [],
+        lastSyncAt: 1,
+      };
+      await look();
+      const { runAccountTeardowns } = await import("@/features/remote/accountTeardown");
+      runAccountTeardowns();
+      world.remote = { phase: "signed_out", machines: [], linkedMachines: [], lastSyncAt: null };
+      world.mark = String(Date.now() + 1_000);
+      const { hasOldSlot } = await import("./keptHost");
+      world.computers = [{ ...own, key: "local" }];
+      expect(hasOldSlot(`${HOST}@@own`, "~/code")).toBe(false);
+      // It is the very computer that was on the list.
+      world.computers = [{ ...own, key: "local", proofs: ["own", "machine:b"] }];
+      expect(hasOldSlot(`${HOST}@@own`, "~/code")).toBe(true);
     });
   });
 });

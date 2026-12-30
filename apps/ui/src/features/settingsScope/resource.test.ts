@@ -294,6 +294,24 @@ describe("saveScoped on every computer", () => {
     expect(fake.toasts).toHaveLength(1);
   });
 
+  it("sends no write to another computer that came between the read and the write", async () => {
+    const laptop = computer("laptop", { status: "online" });
+    laptop.holding.add("get");
+    let answer: boolean | undefined;
+    void saveScoped(resource, [target("laptop")], { enabled: true }).then((saved) => {
+      answer = saved;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    // The read is answered, and by then another one is at that address.
+    Object.assign(laptop, { computer: 2 });
+    laptop.release("get");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(answer).toBe(false);
+    expect(laptop.sent.map((body) => body.type)).toEqual(["get"]);
+    expect(laptop.stored).toEqual({ enabled: false });
+    expect(fake.toasts).toHaveLength(1);
+  });
+
   it("saves on an often-offline computer while it is connected", async () => {
     const desk = computer("desk", { status: "online", alwaysOn: false });
     const answer = saveScoped(resource, [target("desk")], { enabled: true });

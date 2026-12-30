@@ -2,6 +2,8 @@ import {
   createKeptWork,
   type KeptEntry,
   onWorkForgotten,
+  onWorkOwner,
+  takesOver,
   type WorkOwner,
 } from "@/lib/store/cache/keptWork";
 import { mayHoldSecret } from "@/lib/store/cache/secretWork";
@@ -273,6 +275,15 @@ export function followKeptEdits(
       if (!which(owner) || (how === "stripped" && !editsAreKept(key, unsaved(key)))) continue;
       bound.delete(key);
       drop(key);
+    }
+  });
+  // A sign-out deleted what was stored of this device's own computer as well. What the
+  // page still has of it is stored again, whichever folder the IDE shows.
+  onWorkOwner((owner) => {
+    for (const [key, { owner: before, place }] of [...bound]) {
+      if (!takesOver(owner, before)) continue;
+      bound.set(key, { owner, place });
+      for (const tab of unsaved(key)) keepEdit(key, owner, place, tab);
     }
   });
 }

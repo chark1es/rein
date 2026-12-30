@@ -171,16 +171,17 @@ impl LinearService {
             }
             write_json(&self.accounts_path, &*accounts)?;
         }
-        {
+        let saved = {
             let mut projects = self
                 .projects
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             projects.retain(|team| team.account_id != account_id);
-            write_json(&self.projects_path, &*projects)?;
-        }
+            write_json(&self.projects_path, &*projects)
+        };
+        // The account is gone already, so its token goes whatever became of the rest.
         self.tokens.remove(account_id);
-        Ok(())
+        saved
     }
 
     /// Teams one connection exposes.
@@ -235,6 +236,12 @@ impl LinearService {
             team_name: verified.name,
         };
         {
+            // Removal may have passed the team lookup. Keep the account
+            // through the local save so its cleanup always wins.
+            let accounts = self.accounts.read().unwrap_or_else(|e| e.into_inner());
+            if !accounts.iter().any(|a| a.account_id == mapping.account_id) {
+                return Err(ForgeError::NotConfigured("no such Linear connection".into()).into());
+            }
             let mut projects = self
                 .projects
                 .write()

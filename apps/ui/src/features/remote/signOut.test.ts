@@ -18,6 +18,7 @@ vi.mock("@/lib/store/cache/instance", () => ({
   setAccountArrival: () => undefined,
   forgetRemovedMachines: () => undefined,
   signedOutElsewhere: () => host.signedOutElsewhere,
+  isLeftOver: () => host.signedOutElsewhere,
   accountMark: () => null,
 }));
 

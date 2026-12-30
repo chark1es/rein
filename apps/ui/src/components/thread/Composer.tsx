@@ -130,8 +130,9 @@ import {
   useStashes,
 } from "@/lib/promptStash";
 import { showComposer } from "@/lib/shownComposers";
-import { type QueuedEdit, queuedEdits } from "@/lib/sideDrafts";
+import { isSaidBy, type QueuedEdit, queuedEdits } from "@/lib/sideDrafts";
 import {
+  clientItemId,
   consumeComposerRestore,
   editQueuedMessage,
   forceStopTurn,
@@ -142,6 +143,7 @@ import {
   sendMessage,
   setUi,
   sliceFor,
+  store,
   threadTarget,
   toastAddedToDraft,
   useApp,
@@ -219,23 +221,86 @@ function editBase(
   return { revision, ...(isChanged ? { isChanged } : {}) };
 }
 
+/** What people wrote in a thread, as far as it is loaded, oldest first. */
+const saidIn = (threadId: string) =>
+  (getState().logs[threadId]?.turns ?? [])
+    .flatMap(({ items }) => items)
+    .flatMap((item) => (item.kind === "message" && item.role === "user" ? [item] : []));
+
+/** How long a message that started may take to show in the transcript, in ms. */
+const STARTED_WAIT_MS = 5_000;
+
+/**
+ * How long a window that has an edit open has to hand it back, before one that only shows
+ * the thread does, in ms: the typing goes on there.
+ */
+const OPEN_ELSEWHERE_MS = 1_000;
+
+/**
+ * Tells what the message of a Save without an answer said when it started. Undefined
+ * where nothing says it: it was removed, or is not among what this app has read. At once
+ * where there was no such Save, as nothing has to be known then.
+ */
+function whenSaid(
+  threadId: string,
+  sent: QueuedEdit["sent"],
+  tell: (text: string | undefined) => void,
+): () => void {
+  const look = () => {
+    const all = saidIn(threadId);
+    if (sent?.item !== undefined) return all.find(({ itemId }) => itemId === sent.item);
+    // An older computer names no id for it. There the saved words are it, but only where
+    // they came after the Save: the same ones can have been said before.
+    const before = all.findIndex(({ itemId }) => itemId === sent?.after);
+    return before < 0 ? undefined : all.slice(before + 1).find(({ text }) => text === sent?.text);
+  };
+  const found = sent && look();
+  if (!sent || found) {
+    tell(found?.text);
+    return () => undefined;
+  }
+  const finish = (text: string | undefined) => {
+    stop();
+    tell(text);
+  };
+  // Not counted while the thread itself is still being read.
+  const giveUp = () => {
+    if (getState().logs[threadId]?.loaded !== false) finish(undefined);
+    else timer = setTimeout(giveUp, STARTED_WAIT_MS);
+  };
+  let timer: ReturnType<typeof setTimeout> = setTimeout(giveUp, STARTED_WAIT_MS);
+  const unsubscribe = store.subscribe(() => {
+    const said = look();
+    if (said) finish(said.text);
+  });
+  const stop = () => {
+    clearTimeout(timer);
+    unsubscribe();
+  };
+  return stop;
+}
+
 /** Keeps the words of an open edit, with the version of its message they replace. */
 function keepEdit(
   place: readonly string[],
   messageId: string,
   { originalText, revision }: EditBase,
   text: string,
+  sent?: QueuedEdit["sent"],
+  isSameWords = false,
 ): QueuedEdit {
   const base = { messageId, originalText, ...(revision === undefined ? {} : { revision }) };
-  const edit = { ...base, text };
-  queuedEdits.write(place, edit);
+  const edit = { ...base, text, ...(sent ? { sent } : {}) };
+  queuedEdits.write(place, edit, isSameWords);
   return edit;
 }
 
-/** Forgets the kept edit that a box has. What another window wrote there since stays. */
-function dropEdit(place: readonly string[], own: QueuedEdit | null): void {
-  if (own !== null && queuedEdits.read(place) === own) queuedEdits.write(place, null);
-}
+/** Whether an edit was undone to what it began from. It is stored for the other windows on it. */
+const isUndone = (edit: QueuedEdit) => isSaidBy(edit, undefined);
+
+/** Whether a message that still waits certainly says all of an edit. */
+const isSaidInQueue = (edit: QueuedEdit, message: QueuedMessage) =>
+  isSaidBy({ ...edit, originalText: message.text }, undefined);
 
 /** The tallest the box grows: 132 px on a desktop, four lines on a phone. */
 function boxCap(element: HTMLTextAreaElement, phone: boolean): number {
@@ -314,7 +379,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     | null
   >(null);
   const editing = openEdit?.threadId === summary.thread_id ? openEdit : null;
-  /** What is kept of the open edit, as this box wrote or read it. */
+  /** What is kept of the open edit, as this box shows it. */
   const ownEdit = useRef<QueuedEdit | null>(null);
   /** The edit on screen now, for what started before it. */
   const editingRef = useLatest(editing);
@@ -972,14 +1037,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     },
     [stashEdit, t],
   );
-  /** Another window's edit of another message, where this one's is about to be kept, is put aside. */
-  const makeRoomFor = useCallback(
-    (place: readonly string[], messageId: string) => {
-      const there = queuedEdits.read(place);
-      if (there && there.messageId !== messageId) keepEditAside(there.text);
-    },
-    [keepEditAside],
-  );
 
   const update = useCallback(
     (value: string, typed = false) => {
@@ -989,17 +1046,13 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       if (!editing) {
         revision.current = writeThreadDraft(summary.host, summary.thread_id, value);
       } else {
-        const place = [summary.host, summary.thread_id];
-        // The words from before are a change as well while a Save replaces them.
-        const isSaving = editSaveOf(trayKey)?.messageId === editing.messageId;
-        const isChange = value !== editing.originalText || isSaving;
-        if (isChange) {
-          makeRoomFor(place, editing.messageId);
-          ownEdit.current = keepEdit(place, editing.messageId, editing, value);
-        } else dropEdit(place, ownEdit.current);
+        const { messageId } = editing;
+        const place = [summary.host, summary.thread_id, messageId];
+        // Also the words from before: removed, it would close in every other window.
+        ownEdit.current = keepEdit(place, messageId, editing, value, ownEdit.current?.sent);
       }
     },
-    [summary.host, summary.thread_id, trayKey, editing, showText, makeRoomFor],
+    [summary.host, summary.thread_id, editing, showText],
   );
 
   /**
@@ -1370,23 +1423,25 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
 
   const beginEdit = (message: QueuedMessage) => {
     if (sending) return;
-    // Changed text not saved yet: this message's own comes back with it, and
-    // another's is kept aside. One whose Save is on its way waits for the
-    // answer, which puts it aside if the Save fails.
-    const key = [summary.host, summary.thread_id];
-    const left = queuedEdits.read(key);
-    const own = left?.messageId === message.message_id ? left : null;
-    if (left && !own) {
+    // Changed text not saved yet: this message's own comes back with it, and that of
+    // the one this box had open is kept aside. One whose Save is on its way waits for
+    // the answer, which puts it aside if the Save fails.
+    const place = [summary.host, summary.thread_id];
+    if (editing && editing.messageId !== message.message_id) {
+      // As it is stored now: another window can have typed on in it, unheard here.
+      const left = queuedEdits.take([...place, editing.messageId]);
+      ownEdit.current = null;
+      const row = queued?.find((item) => item.message_id === editing.messageId);
       const saving = editSaveOf(trayKey);
-      const isSaving = saving?.messageId === left.messageId;
-      if (isSaving && saving.text === left.text) {
+      if (left && saving?.messageId === left.messageId && saving.text === left.text) {
         saving.displaced = true;
-        // Also the words from before: they are kept only where a Save was to replace them,
-        // and it may have, though its answer was lost.
-      } else keepEditAside(left.text);
-      queuedEdits.write(key, null);
+      } else if (left && !isUndone(left) && !(row && isSaidInQueue(left, row))) {
+        keepEditAside(left.text);
+      }
     }
-    ownEdit.current = own;
+    const kept = queuedEdits.readNow([...place, message.message_id]);
+    ownEdit.current = kept;
+    const own = kept && !isUndone(kept) ? kept : null;
     const shown = own?.text ?? message.text;
     // A second Edit while one is open only points the edit at the other
     // message: the thread's draft is in storage, so nothing is displaced.
@@ -1412,41 +1467,58 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const beginEditRef = useLatest(beginEdit);
 
   /**
-   * Shows the draft again after an edit. `edited` is the text of an edit whose
-   * message is gone (its turn started, or another client removed it): it
-   * becomes the draft when there is none, and is stashed when there is one.
+   * Hands back what is left of an edit whose message is gone (its turn started, or
+   * another client removed it). The words become the draft when there is none, and are
+   * stashed when there is one. True when they are the draft now.
    */
-  const showDraftAfterEdit = useCallback(
-    (edited: string | null) => {
-      // Read the draft storage rather than the copy taken when the edit began:
-      // another tab may have saved newer text while this box held the queued
-      // message, and that text is what the person's thread really has.
-      const stored = readThreadDraftEntry(summary.host, summary.thread_id);
-      let next: string | null = null;
-      if (edited?.trim()) {
-        if (!isSlotOccupied(draftSlot)) next = edited;
-        else stashEdit(edited, t("edit.stashed"));
+  const handBack = useCallback(
+    (words: string, title = t("edit.stashed")): boolean => {
+      if (!words.trim()) return false;
+      if (isSlotOccupied(draftSlot)) {
+        stashEdit(words, title);
+        return false;
       }
-      // Text that becomes the draft closes a recall opened over the message:
-      // a send must clear what it sent.
-      showText(next ?? stored.text);
-      revision.current =
-        next === null ? stored.revision : writeThreadDraft(summary.host, summary.thread_id, next);
+      writeThreadDraft(summary.host, summary.thread_id, words);
+      // Now: a letter typed in another window would be the later draft, without these.
+      flushDrafts();
+      return true;
     },
-    [summary.host, summary.thread_id, draftSlot, stashEdit, showText, t],
+    [summary.host, summary.thread_id, draftSlot, stashEdit, t],
   );
 
-  /** Leaves edit mode and either restores the draft or hands the text back. */
-  const endEdit = useCallback(
-    (restoreDraft: boolean) => {
-      const current = editing;
-      if (!current) return;
-      setEditing(null);
-      setUi({ queuedEdit: null });
-      dropEdit([summary.host, summary.thread_id], ownEdit.current);
-      showDraftAfterEdit(restoreDraft || text === current.originalText ? null : text);
+  /** Shows the thread's draft: as it is stored, since another window may have changed it. */
+  const showDraft = useCallback(() => {
+    const stored = readThreadDraftEntry(summary.host, summary.thread_id);
+    // This closes a recall opened over the message: a send must clear what it sent.
+    showText(stored.text);
+    revision.current = stored.revision;
+  }, [summary.host, summary.thread_id, showText]);
+
+  /** Leaves edit mode, for the draft. What was kept of the edit goes. */
+  const endEdit = useCallback(() => {
+    if (!editing) return;
+    setEditing(null);
+    setUi({ queuedEdit: null });
+    ownEdit.current = null;
+    queuedEdits.write([summary.host, summary.thread_id, editing.messageId], null);
+    showDraft();
+  }, [editing, summary.host, summary.thread_id, showDraft]);
+
+  /**
+   * Hands back a prompt recalled into the box of the open edit, which is about to close by
+   * itself. No edit holds it: recalled and not typed in, it is on screen alone. `said` is
+   * what the message says, where that is known.
+   */
+  const handBackRecall = useCallback(
+    (said?: string) => {
+      const words = ref.current?.value ?? "";
+      const own = ownEdit.current;
+      if (!editing || box.history.current.index < 0 || words === own?.text) return;
+      const { messageId, originalText } = editing;
+      const edit = { ...(own ?? { messageId, originalText }), text: words };
+      if (!isSaidBy(edit, said)) handBack(words, t("stash.stashed"));
     },
-    [editing, text, summary.host, summary.thread_id, showDraftAfterEdit],
+    [editing, handBack, box.history, t],
   );
 
   const saveEdit = async () => {
@@ -1455,13 +1527,11 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     if (!editing || !sendable) return;
     const { messageId } = editing;
     const message = queued?.find((item) => item.message_id === messageId);
-    if (!message) {
-      endEdit(false);
-      return;
-    }
+    // It is gone, and what is left of the edit is about to be handed back.
+    if (!message) return;
     // Whose edit it is, named before the wait. From here on what is kept says what
     // became of it: the box can be gone, or another one, by the time of the answer.
-    const place = [...fixedThreadPlace(summary.host, summary.thread_id)];
+    const place = [...fixedThreadPlace(summary.host, summary.thread_id), messageId];
     const base = editBase(editing, message);
     // A row with these very words is this save too: an earlier answer of it was lost.
     if (base.isChanged && !editing.isChanged && message.text !== text) {
@@ -1469,7 +1539,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       // the message: only another press replaces what is there.
       const theirs: EditBase = { originalText: message.text, ...base };
       setEditing({ ...editing, ...theirs });
-      makeRoomFor(place, messageId);
       ownEdit.current = keepEdit(place, messageId, theirs, text);
       return;
     }
@@ -1477,8 +1546,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // press stay in the box, to be saved once this one is answered.
     const save = beginEditSave(trayKey, messageId, text);
     if (!save) return;
-    makeRoomFor(place, messageId);
-    ownEdit.current = keepEdit(place, messageId, editing, text);
+    // Without an answer the message may say these words by the time it starts.
+    const started = message.client_message_id;
+    const item = started === undefined ? {} : { item: clientItemId(started) };
+    // Not from a thread still being read: what it has yet to show came before as well.
+    const isRead = getState().logs[summary.thread_id]?.loaded !== false;
+    const last = started === undefined && isRead ? saidIn(summary.thread_id).at(-1) : undefined;
+    const after = last ? { after: last.itemId } : {};
+    ownEdit.current = keepEdit(place, messageId, editing, text, { text, ...item, ...after });
     // `.finally`, not try/finally, which the React Compiler cannot compile.
     const answer = await editQueuedMessage(
       summary.thread_id,
@@ -1491,9 +1566,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       keepEditAside(text);
       return;
     }
-    const kept = queuedEdits.read(place);
-    // Refused, given up meanwhile, or another message has the box.
-    if (answer === false || kept?.messageId !== messageId) return;
+    if (answer === false) return;
+    // Another window can have typed on in it meanwhile, unheard here: those words are not
+    // what was saved. What the answer changes is only what the words replace.
+    const kept = queuedEdits.readNow(place);
+    // Given up meanwhile.
+    if (!kept) return;
     const row =
       answer === true
         ? sliceFor(ownMachine)?.queues[summary.thread_id]?.queued.find(
@@ -1509,7 +1587,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         revision: answer.revision,
         isChanged: true,
       };
-      keepEdit(place, messageId, theirs, kept.text);
+      keepEdit(place, messageId, theirs, kept.text, undefined, true);
       tellEditAnswer(trayKey, messageId, theirs);
     } else if (kept.text === text) {
       queuedEdits.write(place, null);
@@ -1522,7 +1600,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         originalText: text,
         revision: isOwn ? row?.revision : base.revision,
       };
-      keepEdit(place, messageId, saved, kept.text);
+      keepEdit(place, messageId, saved, kept.text, undefined, true);
       tellEditAnswer(trayKey, messageId, saved);
     }
   };
@@ -1532,17 +1610,43 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     if (editing?.messageId !== messageId) return;
     if (base) {
       setEditing({ threadId: editing.threadId, messageId, ...base });
-      const kept = queuedEdits.read([summary.host, summary.thread_id]);
-      if (kept?.text === text) ownEdit.current = kept;
+      ownEdit.current = queuedEdits.read([summary.host, summary.thread_id, messageId]);
       return;
     }
-    endEdit(true);
+    handBackRecall();
+    endEdit();
     requestAnimationFrame(autosize);
   });
   useEffect(() => onEditAnswer(trayKey, (...answer) => onAnswer.current(...answer)), [trayKey]);
 
+  // Another window typed on in this very edit, or saved or gave it up: every window on it
+  // shows the same words.
+  const onEditElsewhere = useLatest(() => {
+    if (!editing) return;
+    const { messageId } = editing;
+    const there = queuedEdits.read([summary.host, summary.thread_id, messageId]);
+    if (there === ownEdit.current) return;
+    if (!there) {
+      handBackRecall();
+      endEdit();
+    } else {
+      const { originalText, revision } = there;
+      ownEdit.current = there;
+      setEditing({ threadId: editing.threadId, messageId, originalText, revision });
+      showText(there.text);
+    }
+    requestAnimationFrame(autosize);
+  });
+  useEffect(() => queuedEdits.onElsewhere(() => onEditElsewhere.current()), []);
+
   const cancelEdit = () => {
-    endEdit(true);
+    if (!editing) return;
+    // Only what was on screen is given up. Words typed in another window meanwhile show
+    // here first, by the look for them.
+    const seen = ownEdit.current?.text ?? editing.originalText;
+    const now = queuedEdits.readNow([summary.host, summary.thread_id, editing.messageId]);
+    if (now && now.text !== seen) return;
+    endEdit();
     requestAnimationFrame(autosize);
   };
 
@@ -1558,32 +1662,82 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     return () => window.removeEventListener("rein:edit-queued", handler);
   }, [summary.thread_id]);
 
-  // A message can start (or be removed elsewhere) while it is open here. The
-  // edit ends; changed text becomes the draft, or is stashed beside one.
+  // A message can start (or be removed elsewhere) while an edit of it is not saved, open
+  // here or left behind. What it does not say already is handed back, by one window: one
+  // that has the edit open, or after a while any other.
+  const editedId = editing?.messageId ?? null;
+  // The messages that waited while this thread was open here.
+  const waited = useRef({ threadId: summary.thread_id, ids: new Set<string>() });
   useEffect(() => {
-    if (!editing || !queueRows) return;
-    if (queueRows.some((item) => item.message_id === editing.messageId)) return;
-    endEdit(false);
-  }, [queueRows, editing, endEdit]);
+    if (!queueRows) return;
+    if (waited.current.threadId !== summary.thread_id) {
+      waited.current = { threadId: summary.thread_id, ids: new Set() };
+    }
+    const { ids } = waited.current;
+    for (const { message_id } of queueRows) ids.add(message_id);
+    const isGone = (id: string) => !queueRows.some((item) => item.message_id === id);
+    const place = [summary.host, summary.thread_id];
+    const open = editedId !== null && isGone(editedId) ? editedId : null;
+    // Another one may wait past the rows loaded so far.
+    const isAll = queueRows.length >= summary.queued_count;
+    const others = isAll ? queuedEdits.list(place).flatMap(({ rest: [id = ""] }) => id) : [];
+    const gone = new Set([...(open === null ? [] : [open]), ...others.filter(isGone)]);
+    const end = (id: string, said: string | undefined) => {
+      const left = queuedEdits.take([...place, id]);
+      // First, so that what is in the box stays there.
+      if (id === open) handBackRecall(said);
+      const isDraft = left !== null && !isSaidBy(left, said) && handBack(left.text);
+      if (id === open) endEdit();
+      else if (isDraft && editedId === null) showDraft();
+      else if (isDraft) toastAddedToDraft();
+    };
+    const stops = [...gone].map((id) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const sent = queuedEdits.read([...place, id])?.sent;
+      const stop = whenSaid(summary.thread_id, sent, (said) => {
+        // One that was gone already had its time: a window with the edit open took it.
+        if (id === open || !ids.has(id)) end(id, said);
+        else timer = setTimeout(() => end(id, said), OPEN_ELSEWHERE_MS);
+      });
+      return () => {
+        stop();
+        clearTimeout(timer);
+      };
+    });
+    return () => {
+      for (const stop of stops) stop();
+    };
+  }, [
+    queueRows,
+    editedId,
+    endEdit,
+    handBack,
+    handBackRecall,
+    showDraft,
+    summary.host,
+    summary.thread_id,
+    summary.queued_count,
+  ]);
 
   // An edit left open here (another thread was opened, the IDE, a reload)
-  // opens again once the queue is known. If its message is gone, the text is
-  // kept as if the edit had been open when it went.
+  // opens again once the queue is known: the last one, where there are several.
   useEffect(() => {
     if (editing || editLookedFor.current === trayKey) return;
     if (!queueRows) return;
-    const key = [summary.host, summary.thread_id];
-    const left = queuedEdits.read(key);
-    const row = left ? queueRows.find((item) => item.message_id === left.messageId) : undefined;
+    const kept = queuedEdits.list([summary.host, summary.thread_id]).map(({ value }) => value);
+    const rowOf = ({ messageId }: QueuedEdit) =>
+      queueRows.find((item) => item.message_id === messageId);
+    const last = kept.filter((edit) => rowOf(edit) && !isUndone(edit)).at(-1);
+    const row = last && rowOf(last);
     // It may wait past the rows loaded so far.
-    if (left && !row && queueRows.length < summary.queued_count) return;
+    if (kept.length > 0 && !row && queueRows.length < summary.queued_count) return;
     editLookedFor.current = trayKey;
-    if (!left) return;
+    const left = last && queuedEdits.readNow([summary.host, summary.thread_id, last.messageId]);
+    if (!left || !row) return;
     // One that says what the message says is no change, unless a Save is replacing that.
     const isSaving = editSaveOf(trayKey)?.messageId === left.messageId;
-    if (!row || (row.text === left.text && !isSaving)) {
-      queuedEdits.write(key, null);
-      if (!row) showDraftAfterEdit(left.text);
+    if (isSaidInQueue(left, row) && !isSaving) {
+      queuedEdits.write([summary.host, summary.thread_id, left.messageId], null);
       return;
     }
     ownEdit.current = left;
@@ -1603,7 +1757,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     summary.thread_id,
     summary.queued_count,
     trayKey,
-    showDraftAfterEdit,
     showText,
   ]);
 

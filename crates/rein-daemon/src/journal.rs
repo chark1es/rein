@@ -1828,6 +1828,76 @@ pub(crate) fn owned_event(json: &str, id: &ThreadId) -> Result<Event, JournalErr
     Ok(event)
 }
 
+/// Old Codex questions had neither a privacy bit nor structured questions.
+/// Keep the resolution but omit typed answers, even for older clients.
+/// The matching card can be outside this page and ids can be reused.
+pub(crate) async fn protect_answer(
+    reader: &SqlitePool,
+    seq: u64,
+    event: &mut Event,
+) -> Result<(), JournalError> {
+    let Event::ApprovalResolved {
+        thread_id,
+        approval_id,
+        option_id,
+        public_answer,
+        ..
+    } = event
+    else {
+        return Ok(());
+    };
+    let Some(answer) = option_id.as_ref() else {
+        return Ok(());
+    };
+    if *public_answer == Some(true) {
+        return Ok(());
+    }
+    if public_answer.is_none() {
+        let card = sqlx::query(
+            "SELECT event_json FROM daemon_wire_events
+             WHERE thread_id = ? AND seq < ?
+               AND CASE WHEN json_valid(event_json) THEN
+                 json_extract(event_json, '$.type') IN ('approval_requested','approval_resolved')
+                 AND json_extract(event_json, '$.approval_id') = ?
+               ELSE 1 END
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(thread_id.as_str())
+        .bind(seq as i64)
+        .bind(approval_id.as_str())
+        .fetch_optional(reader)
+        .await?;
+        // A damaged row says nothing about the answer, so the answer stays
+        // hidden. Whether something was allowed is no typed answer.
+        if let Some(Event::ApprovalRequested {
+            kind,
+            questions,
+            options,
+            ..
+        }) = card
+            .and_then(|row| row.try_get::<String, _>("event_json").ok())
+            .and_then(|json| owned_event(&json, thread_id).ok())
+            && (kind != rein_protocol::ApprovalKind::Question
+                || !questions.is_empty()
+                || options.iter().any(|option| &option.id == answer))
+        {
+            return Ok(());
+        }
+    }
+    *option_id = None;
+    *public_answer = Some(false);
+    Ok(())
+}
+
+impl SqliteJournal {
+    async fn protect_answers(&self, events: &mut [WireEvent]) -> Result<(), JournalError> {
+        for row in events {
+            protect_answer(&self.reader, row.seq, &mut row.event).await?;
+        }
+        Ok(())
+    }
+}
+
 // Unlike a local history fold, global replay may skip a bad row. Never
 // send its contents under either identity. Keep query failures visible.
 fn replay_events(rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Vec<WireEvent>, JournalError> {
@@ -4139,20 +4209,22 @@ async fn insert_send_receipt_on(
         // earlier acceptance rolls the entire prompt back.
         // An older daemon cannot see the receipt. Take the accepted
         // slot off its clock too, and bind the first continuing thread.
-        let claimed = sqlx::query(
+        let claimed: Vec<String> = sqlx::query_scalar(
             "UPDATE daemon_schedules SET launch_receipt=?, launch_state='accepted',
              next_run_at=CASE WHEN json_extract(launch_json,'$.trigger')='Scheduled'
                               THEN json_extract(launch_json,'$.next') ELSE next_run_at END,
              thread_id=CASE WHEN destination='new_thread' THEN thread_id ELSE COALESCE(thread_id,?) END
-             WHERE launch=? AND launch_state='admitted' AND launch_receipt IS NULL")
+             WHERE launch=? AND launch_state='admitted' AND launch_receipt IS NULL
+             RETURNING task_id")
             .bind(serde_json::to_string(&(thread_id,&receipt.turn_id,&receipt.queued_message_id))?)
             .bind(thread_id.as_str())
-            .bind(&receipt.client_message_id).execute(&mut *conn).await?;
-        if claimed.rows_affected() != 1 {
+            .bind(&receipt.client_message_id).fetch_all(&mut *conn).await?;
+        let [task_id] = claimed.as_slice() else {
             return Err(JournalError::Migration(
                 "This scheduled launch is no longer current.".into(),
             ));
-        }
+        };
+        spend_accepted_retry(conn, task_id).await?;
         return Ok(());
     }
     let now = receipt.recorded_at;
@@ -5226,6 +5298,7 @@ impl Journal for SqliteJournal {
                 event: owned_event(&event_json, thread_id)?,
             });
         }
+        self.protect_answers(&mut events).await?;
         Ok(TranscriptPage {
             events,
             more,
@@ -5437,8 +5510,19 @@ impl Journal for SqliteJournal {
 
         let mut metas = Vec::with_capacity(rows.len());
         for row in rows {
-            let thread_id: String = row.try_get("thread_id")?;
-            match decode_thread(&row, &thread_id) {
+            let thread_id = match row.try_get::<Option<&str>, _>("thread_id") {
+                Ok(Some(id)) if !id.is_empty() => id,
+                Ok(_) | Err(sqlx::Error::ColumnDecode { .. }) => {
+                    // This key names only a hold for this boot. Never turn a
+                    // lossy decoding into the identity of a different thread.
+                    let id = ThreadId::new_uuid_v7();
+                    tracing::error!(%id, "unreadable thread id, reserving start and workspace");
+                    damaged.push(QuarantinedThread::read(id, &row));
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            match decode_thread(&row, thread_id) {
                 Ok(meta) => metas.push(meta),
                 Err(error) if error.is_damaged_row() => {
                     tracing::error!(%thread_id, "thread quarantined during recovery (ADR-302)");
@@ -5625,6 +5709,7 @@ impl Journal for SqliteJournal {
                 event: owned_event(&event_json, thread_id)?,
             });
         }
+        self.protect_answers(&mut events).await?;
         Ok(events)
     }
 
@@ -5744,6 +5829,7 @@ impl Journal for SqliteJournal {
                 .append_wire(&between.thread_id, &between.events)
                 .await?;
         }
+        self.protect_answers(&mut events).await?;
         Ok(WirePage { events, more })
     }
 
@@ -5778,6 +5864,7 @@ impl Journal for SqliteJournal {
                 event: owned_event(&event_json, thread_id)?,
             });
         }
+        self.protect_answers(&mut events).await?;
         Ok(TranscriptPage {
             events,
             more,
@@ -5794,7 +5881,9 @@ impl Journal for SqliteJournal {
         .fetch_all(&self.reader)
         .await?;
 
-        replay_events(rows)
+        let mut events = replay_events(rows)?;
+        self.protect_answers(&mut events).await?;
+        Ok(events)
     }
 
     async fn head(&self) -> Result<u64, JournalError> {
@@ -5921,7 +6010,8 @@ impl Journal for SqliteJournal {
             };
             let next = last.try_get::<i64, _>("seq")? as u64;
             let full = rows.len() == limit;
-            let events = replay_events(rows)?;
+            let mut events = replay_events(rows)?;
+            self.protect_answers(&mut events).await?;
             if !events.is_empty() || !full {
                 return Ok(events);
             }
@@ -6078,7 +6168,9 @@ impl Journal for SqliteJournal {
         thread_id: &ThreadId,
         types: &[&str],
     ) -> Result<Vec<WireEvent>, JournalError> {
-        self.wire_rows_of_types(thread_id, types).await
+        let mut events = self.wire_rows_of_types(thread_id, types).await?;
+        self.protect_answers(&mut events).await?;
+        Ok(events)
     }
 
     async fn newest_turn_started(
@@ -6834,7 +6926,8 @@ impl Journal for SqliteJournal {
                     json_extract(event_json, '$.item.item_id') AS item_id,
                     json_extract(event_json, '$.item.text') AS text
              FROM daemon_wire_events
-             WHERE json_extract(event_json, '$.type') = 'item_completed'
+             WHERE json_valid(event_json)
+               AND json_extract(event_json, '$.type') = 'item_completed'
                AND json_extract(event_json, '$.item.kind') = 'message'
                AND seq < ?
                AND (? IS NULL OR thread_id IN (SELECT value FROM json_each(?)))
@@ -8015,6 +8108,28 @@ impl ScheduleTuning {
     }
 }
 
+/// An older scheduler sees only the clock and spent marker. Keep both
+/// current from acceptance through any intervening writes of the live
+/// task, which still carries the returned slot until history commits.
+/// A change of date, time or zone drops that slot from the tuning.
+async fn spend_accepted_retry(
+    conn: &mut sqlx::SqliteConnection,
+    task_id: &str,
+) -> Result<(), JournalError> {
+    sqlx::query(
+        "UPDATE daemon_schedules SET once_consumed=1,
+         once_slot=json_extract(tuning_json,'$.once_retry[0]'), next_run_at=NULL,
+         tuning_json=json_remove(tuning_json,'$.once_retry','$.once_retry_at')
+         WHERE task_id=? AND launch_state='accepted'
+           AND json_extract(launch_json,'$.trigger')='Manual'
+           AND json_type(tuning_json,'$.once_retry[0]')='text'",
+    )
+    .bind(task_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Inserts or replaces one task row inside a transaction.
 pub(crate) async fn upsert_schedule_row(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -8089,6 +8204,9 @@ pub(crate) async fn upsert_schedule_row(
     .bind(webhook_filters)
     .execute(&mut **tx)
     .await?;
+    if task.once_retry.is_some() {
+        spend_accepted_retry(tx, task.task_id.as_str()).await?;
+    }
     Ok(())
 }
 
@@ -11708,6 +11826,102 @@ mod tests {
             "the refused native boundary was not replaced by the handoff"
         );
         assert!(row.handoff_pending);
+    }
+
+    #[tokio::test]
+    async fn replay_keeps_choices_but_omits_old_typed_answers_across_pages() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let id = ThreadId::new("old");
+        let request = |choice: &str, kind| Event::ApprovalRequested {
+            thread_id: id.clone(),
+            turn_id: TurnId::new("turn"),
+            approval_id: "same".into(),
+            subagent_id: None,
+            native_subagent: None,
+            kind,
+            prompt: "Which?".into(),
+            questions: vec![],
+            options: vec![rein_protocol::ApprovalOption {
+                id: choice.into(),
+                label: "First".into(),
+                decision: None,
+            }],
+        };
+        let ask = |choice: &str| request(choice, rein_protocol::ApprovalKind::Question);
+        let answer = |public_answer| Event::ApprovalResolved {
+            thread_id: id.clone(),
+            approval_id: "same".into(),
+            option_id: Some("first".into()),
+            public_answer,
+            by_device: None,
+        };
+        let rows = journal
+            .append_wire(
+                &id,
+                &[
+                    ask("first"),
+                    answer(None),
+                    ask("second"),
+                    answer(None),
+                    ask("second"),
+                    answer(Some(true)),
+                ],
+            )
+            .await
+            .unwrap();
+        let page = journal
+            .read_wire_global_page(rows[2], rows[5], 1, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            &page[0].event,
+            Event::ApprovalResolved {
+                option_id: None,
+                public_answer: Some(false),
+                ..
+            }
+        ));
+        let all = journal.read_wire_since(&id, 0).await.unwrap();
+        assert_eq!(all[1].event, answer(None));
+        assert_eq!(all[3], page[0]);
+        assert_eq!(all[5].event, answer(Some(true)));
+        let stored: String =
+            sqlx::query_scalar("SELECT event_json FROM daemon_wire_events WHERE seq = ?")
+                .bind(rows[3] as i64)
+                .fetch_one(&journal.reader)
+                .await
+                .unwrap();
+        assert_eq!(owned_event(&stored, &id).unwrap(), answer(None));
+        // An old permission says what was decided, whichever ids its card had.
+        let allowed = [
+            request("other", rein_protocol::ApprovalKind::Permission),
+            answer(None),
+        ];
+        let last = journal.append_wire(&id, &allowed).await.unwrap()[0];
+        let page = journal.read_wire_since(&id, last).await.unwrap();
+        assert_eq!(page[0].event, answer(None));
+        // A card that is no text any more keeps nothing else from being read.
+        let rows = journal
+            .append_wire(&id, &[ask("other"), answer(None)])
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE daemon_wire_events
+             SET event_json = replace(event_json, 'Which?', CAST(x'FF' AS TEXT)) WHERE seq = ?",
+        )
+        .bind(rows[0] as i64)
+        .execute(&journal.pool)
+        .await
+        .unwrap();
+        let page = journal.read_wire_since(&id, rows[0]).await.unwrap();
+        assert!(matches!(
+            page[0].event,
+            Event::ApprovalResolved {
+                option_id: None,
+                public_answer: Some(false),
+                ..
+            }
+        ));
     }
 
     #[tokio::test]

@@ -171,6 +171,10 @@
     "failed": "No se pudieron leer o guardar las carpetas del proyecto"
   },
   "errors": {
+    "computerReplaced": {
+      "message": "Ahora responde otro ordenador allí, así que no se envió nada.",
+      "hint": "Ciérralo y ábrelo de nuevo para ese ordenador."
+    },
     "notConnected": {
       "message": "El daemon no está conectado.",
       "hint": "Espera a que la barra de estado indique que está en línea y vuelve a intentarlo."
@@ -467,6 +471,10 @@
       "message": "Este ordenador todavía no puede borrar con seguridad un archivo que creó un turno.",
       "hint": "Actualiza rein en ese ordenador y vuelve a revertir. No se borró nada."
     },
+    "stagedSelectionUnsupported": {
+      "message": "Actualiza rein en este ordenador para que pueda comprobar si hay cambios nuevos sin preparar.",
+      "hint": "No se envió tu selección."
+    },
     "guardUnsupported": {
       "message": "Este ordenador ejecuta ahora una versión anterior de rein que no puede comprobar antes este cambio.",
       "hint": "No se cambió nada. Revísalo y vuelve a intentarlo."
@@ -754,6 +762,9 @@
       "title": "Este dispositivo no puede guardar respuestas sin enviar.",
       "description": "Esperan la conexión solo mientras rein siga abierto."
     },
+    "tooOldForRepeat": "rein en {{host}} es demasiado antiguo para decir si esto llegó. Mira el hilo antes de enviarlo de nuevo. Con un rein más reciente allí, se resuelve automáticamente.",
+    "tooOldToName": "rein en {{host}} es demasiado antiguo para decir qué ordenador es, así que no se envió automáticamente. Actualiza rein allí, o envía la respuesta de nuevo si es el ordenador correcto.",
+    "otherComputer": "La escribiste para otro ordenador que estaba antes en esta dirección. Si la envías de nuevo, irá al que está aquí ahora.",
     "unread": {
       "title": "No se puede leer un mensaje guardado en este dispositivo.",
       "behind": "Sigue aquí, y rein intentará leerlo de nuevo la próxima vez que se abra. Lo que esperaba después en el mismo hilo no se envió, para que nada salga fuera de orden: Reintentar lo envía.",
@@ -950,10 +961,19 @@
     "form": "Escrito en un formulario",
     "discard": "Descartar"
   },
+  "leftOver": {
+    "title": "Primero vuelve a cargar esta ventana",
+    "description": "Cerraste sesión en otra ventana después de cargar esta, así que no se cambió nada. Vuelve a cargarla e inténtalo de nuevo."
+  },
   "unreadable": {
     "line_one": "No se pudo leer {{count, number}} conversación",
     "line_many": "No se pudieron leer {{count, number}} conversaciones",
     "line_other": "No se pudieron leer {{count, number}} conversaciones",
     "title": "Conversaciones que no se pudieron leer"
+  },
+  "computerReplaced": {
+    "title": "Ahora es otro ordenador",
+    "closed": "Lo que estaba abierto era para el anterior, así que se cerró.",
+    "stays": "Ahora es otro ordenador. Lo que escribiste era para el anterior, así que desde aquí ya no se envía nada más. Ciérralo y ábrelo de nuevo."
   }
 }

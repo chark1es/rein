@@ -1,3 +1,4 @@
+import { noteAccountAnswer } from "@/features/forge/removedAccounts";
 import type {
   AppAppearanceOp,
   BrowserAgentSettings,
@@ -23,7 +24,6 @@ import type {
   TransportStatus,
   TunnelCloseReason,
 } from "@/gen";
-
 import { RELAY_RESTART_CLOSE } from "./connectionStatus";
 import { DaemonClock } from "./daemonClock";
 
@@ -2520,12 +2520,15 @@ export class ReinClient {
           actionId === undefined
             ? body
             : ({ type: "once", action_id: actionId, request: body } as ClientRequest);
-        return (await this.dispatch(wire as typeof body, {
+        const answer = (await this.dispatch(wire as typeof body, {
           timeoutMs: Math.max(1, deadline - Date.now()),
           allowedMs: timeoutMs,
           final: fixed || slack > 0,
           ...(!fixed && waitsForBulk(body.type) ? { bulkUntil: started + BULK_READ_LIMIT_MS } : {}),
         })) as ResponseOf<T>;
+        const computer = this.computers[madeFor - 1];
+        noteAccountAnswer(body, answer as unknown as ResponseBody, started, computer);
+        return answer;
       } catch (error) {
         if (written && neverDispatched(error)) throw written;
         // A connection that drops again during the resend is the same
@@ -2583,6 +2586,11 @@ export class ReinClient {
 
   private nameOf(bootId: string | null): string {
     return `${bootId ?? ""}:${this.lostMark}`;
+  }
+
+  /** Whether the daemon can say that it goes on from an earlier run at all (ADR-325). */
+  get tellsRuns(): boolean {
+    return this.lastHello.resume_boot_ids === true;
   }
 
   /**

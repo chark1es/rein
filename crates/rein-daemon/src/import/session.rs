@@ -38,6 +38,7 @@ mod tests;
 /// Transcript heads one lookup reads. A project import stops at its own quota;
 /// a lookup has none, so an old conversation can still be named.
 const MAX_HEADS: usize = 2_000;
+const DEFERRED_WARNING: &str = "A newer saved conversation could not be checked.";
 
 /// The project a saved conversation belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +97,7 @@ pub(crate) struct ImportedSession {
 #[derive(Default)]
 struct Walk {
     project: Option<SessionProject>,
+    deferred: bool,
     /// Transcripts that cannot be imported, and why.
     unusable: Vec<(PathBuf, String)>,
     /// The picker window ended before all transcripts were seen.
@@ -115,6 +117,8 @@ struct Lookup {
     /// Both paths see this many newest files. One more head is reserved
     /// for looking up an older transcript by filename.
     window: usize,
+    #[cfg(test)]
+    search_spent: u64,
 }
 
 impl Lookup {
@@ -126,6 +130,7 @@ impl Lookup {
         &self,
         project_key: &str,
         named: Option<&str>,
+        stop_on_deferred: bool,
         warnings: &mut Vec<String>,
         mut visit: impl FnMut(FoundSession, bool) -> ControlFlow<()>,
     ) -> Walk {
@@ -137,6 +142,9 @@ impl Lookup {
         let mut heads = Heads {
             cache: self.cache.clone(),
             cancel: self.cancel.clone(),
+            lookup: true,
+            #[cfg(test)]
+            search_spent: self.search_spent,
             ..Heads::default()
         };
         let names = Arc::new(names::CodexNames::new(&self.codex_home));
@@ -152,8 +160,20 @@ impl Lookup {
                 }
                 older = None;
             }
-            let located = match examine(&candidate, &self.home, &self.imported, &mut heads) {
+            let located = match examine(&candidate, &self.home, &self.imported, &mut heads, true) {
                 Examined::Located(located) => *located,
+                Examined::Deferred(id) => {
+                    if let (Some(want), Some(saw)) = (named, id.as_deref())
+                        && want != saw
+                    {
+                        continue;
+                    }
+                    walk.deferred = true;
+                    if stop_on_deferred {
+                        break;
+                    }
+                    continue;
+                }
                 Examined::Hidden => continue,
                 Examined::Commands => {
                     if named.is_some_and(|id| file_names_session(&candidate.path, id)) {
@@ -235,7 +255,7 @@ impl Lookup {
         let mut met = 0usize;
         let mut sessions = Vec::new();
         let mut more = false;
-        let walk = self.walk(project_key, None, &mut warnings, |found, owned| {
+        let walk = self.walk(project_key, None, false, &mut warnings, |found, owned| {
             if owned || !seen.insert(found.identity()) {
                 return ControlFlow::Continue(());
             }
@@ -259,6 +279,10 @@ impl Lookup {
         warnings.extend(walk.unusable.into_iter().map(|(_, warning)| warning));
         warnings.sort();
         warnings.dedup();
+        if walk.deferred {
+            // The agent sees only the first few warnings.
+            warnings.insert(0, DEFERRED_WARNING.to_owned());
+        }
         Some(SessionPage {
             project: walk.project?,
             sessions,
@@ -271,12 +295,12 @@ impl Lookup {
     /// thread `except`.
     fn find(
         &self,
-        project_key: &str,
+        key: &str,
         session_id: Option<&str>,
         except: &ThreadId,
     ) -> Result<FoundSession, ProtoError> {
         let mut result = None;
-        let walk = self.walk(project_key, session_id, &mut Vec::new(), |found, owned| {
+        let walk = self.walk(key, session_id, true, &mut Vec::new(), |found, owned| {
             match session_id {
                 Some(id) if found.session.session_id.as_deref() != Some(id) => {
                     return ControlFlow::Continue(());
@@ -293,6 +317,13 @@ impl Lookup {
             result = Some(Ok(found));
             ControlFlow::Break(())
         });
+        if walk.deferred {
+            return Err(ProtoError::new(
+                ProtoErrorCode::Conflict,
+                DEFERRED_WARNING,
+                "Scan again or specify the exact session id.",
+            ));
+        }
         if let Some(result) = result {
             return result;
         }
@@ -306,7 +337,7 @@ impl Lookup {
             return Err(ProtoError::plain(ProtoErrorCode::InvalidRequest, reason));
         }
         let message = match (&walk.project, session_id) {
-            (None, _) => format!("No saved conversations of `{project_key}` were found."),
+            (None, _) => format!("No saved conversations of `{key}` were found."),
             (Some(project), Some(_)) => {
                 format!(
                     "{} has no saved conversation with that session id.",
@@ -598,6 +629,8 @@ impl ImportService {
             imported: self.claims().await?,
             owned: self.owned().await?,
             window: MAX_HEADS - 1,
+            #[cfg(test)]
+            search_spent: 0,
         })
     }
 }

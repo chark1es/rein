@@ -1179,6 +1179,11 @@ impl Inner {
                 if let Some(id) = run.id {
                     records.quarantined.insert(id, None);
                 }
+                if let Some(request) = run.alternate_request {
+                    records
+                        .reserved_requests
+                        .insert((run.parent.clone(), request));
+                }
                 match run.request {
                     Some(Some(request)) => {
                         records.reserved_requests.insert((run.parent, request));

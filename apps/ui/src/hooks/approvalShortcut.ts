@@ -9,6 +9,7 @@
  */
 
 import { getThreadFind } from "@/features/threadFind/store";
+import { setBounded } from "@/lib/boundedMap";
 import { OPEN_LAYER } from "@/lib/openLayer";
 import { SECOND_PRESS_MS } from "@/lib/secondPress";
 import { answerableApprovalIn, getState } from "@/lib/store/appStore";
@@ -30,6 +31,10 @@ export function inTextField(): boolean {
 
 /** How the card of each approval that takes an answer now answers it. */
 const answers = new Map<string, (decision: "approve" | "deny") => void>();
+/** When the card of each request was first there; the first one of all was in nobody's place. */
+const shownSince = new Map<string, number>();
+/** Requests remembered for that; the older ones are answered long ago. */
+const MAX_SHOWN = 50;
 
 /**
  * A card says how it is answered, for as long as it can be. The shortcuts load
@@ -41,6 +46,10 @@ export function offerAnswer(
   answer: (decision: "approve" | "deny") => void,
 ): () => void {
   answers.set(approvalId, answer);
+  if (!shownSince.has(approvalId)) {
+    const since = shownSince.size > 0 ? performance.now() : Number.NEGATIVE_INFINITY;
+    setBounded(shownSince, approvalId, since, MAX_SHOWN);
+  }
   return () => {
     if (answers.get(approvalId) === answer) answers.delete(approvalId);
   };
@@ -263,17 +272,12 @@ export function approvalOnScreen(threadId: string): { id: string; read: boolean 
   return card && { id: approvalId, read: wasRead(card) };
 }
 
-/** The request a chord answered last, and when. */
-let lastChord: { id: string; at: number } | null = null;
-
-/** Whether a chord now is the second of two quick ones, the first for another request. */
-function isSecondChord(approvalId: string): boolean {
-  const now = performance.now();
-  if (!lastChord || lastChord.id === approvalId || now - lastChord.at >= SECOND_PRESS_MS) {
-    return false;
-  }
-  lastChord = { ...lastChord, at: now };
-  return true;
+/**
+ * Whether the request on screen took another one's place a moment ago: a chord now
+ * is for that one, or the second of two quick ones. Nobody has read this one yet.
+ */
+function justCame(approvalId: string): boolean {
+  return performance.now() - (shownSince.get(approvalId) ?? 0) < SECOND_PRESS_MS;
 }
 
 /**
@@ -289,14 +293,7 @@ export function approvalForShortcut(
   const card = answerableCard(approvalId);
   if (!card || !meansCard(card) || (decision === "approve" && !wasRead(card))) return null;
   const answer = answers.get(approvalId);
-  if (!answer || isSecondChord(approvalId)) return null;
-  return {
-    approvalId,
-    answer: (given) => {
-      lastChord = { id: approvalId, at: performance.now() };
-      answer(given);
-    },
-  };
+  return answer && !justCame(approvalId) ? { approvalId, answer } : null;
 }
 
 /**

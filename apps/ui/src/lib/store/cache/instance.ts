@@ -9,6 +9,7 @@
  * same rule, each in a database of its own.
  */
 
+import { newestOld } from "../../keptHost";
 import { keptComputers, ownersOf } from "../keptComputers";
 import {
   endRefusals,
@@ -51,6 +52,20 @@ let threadCache: ThreadCache | null | undefined;
  */
 const FORGOTTEN_KEY = "rein.saved.forgotten";
 
+/** What was so at that sign-out: a {@link Leaving}. */
+const LEAVING_KEY = "rein.saved.left";
+
+type Leaving = {
+  /** The sign-out it is about. */
+  mark: string;
+  /** When the last of what an older build kept was written, by the clock of then ({@link newestOld}). */
+  newest: number;
+  /** This device's row in the account that ended; null where that was not known. */
+  device: string | null;
+  /** What {@link hereSince} said for that account. */
+  since: number | null;
+};
+
 function forgottenMark(): string | null {
   try {
     return typeof window === "undefined" ? null : window.localStorage.getItem(FORGOTTEN_KEY);
@@ -63,10 +78,12 @@ let knownMark = forgottenMark();
 
 function markForgotten(): void {
   const mark = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  const leaving: Leaving = { mark, newest: newestOld(), device: row(), since: hereSince() };
   try {
     if (typeof window === "undefined") return;
     window.localStorage.setItem(FORGOTTEN_KEY, mark);
     knownMark = mark;
+    window.localStorage.setItem(LEAVING_KEY, JSON.stringify(leaving));
   } catch {
     // A locked-down webview has no other tab to tell.
   }
@@ -97,25 +114,47 @@ export function accountMark(): string | null {
   return knownMark;
 }
 
-/** When that sign-out was; null when none is known of. */
-export function signedOutAt(): number | null {
+/** What was noted at that sign-out; null where storage did not take it. */
+function lastLeaving(): Leaving | null {
+  try {
+    const noted = JSON.parse(window.localStorage.getItem(LEAVING_KEY) ?? "null") as Leaving | null;
+    return noted !== null && noted.mark === knownMark ? noted : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * When that sign-out was; null when none is known of. Not before what an older build had
+ * kept by then: a clock that was ahead dated it later.
+ */
+function signedOutAt(): number | null {
   const at = Number.parseInt(knownMark?.split("-")[0] ?? "", 36);
-  return Number.isNaN(at) ? null : at;
+  return Number.isNaN(at) ? null : Math.max(at, lastLeaving()?.newest ?? 0);
 }
 
 let arrival: () => number | null = () => null;
+let row: () => string | null = () => null;
 
-/** The account's store says since when nobody but the account of now can have been here. */
-export function setAccountArrival(read: () => number | null): void {
-  arrival = read;
+/**
+ * The account's store says since when nobody but the account of now can have been here,
+ * and which row this device has in it: the same one after a sign-out, and never another
+ * account's.
+ */
+export function setAccountArrival(came: () => number | null, device: () => string | null): void {
+  arrival = came;
+  row = device;
 }
 
 /**
  * From when on what is kept without a name can only be of whoever is here now; null
  * where nobody else is known to have been. The last sign-out says it, and for an account
- * also when this device came to it: a build from before that noted no sign-out.
+ * also when this device came to it: a build from before that noted no sign-out. Where the
+ * account that signed out last is back, that sign-out parts nobody's words.
  */
 export function hereSince(): number | null {
+  const last = lastLeaving();
+  if (last?.device && last.device === row()) return last.since ?? null;
   const [left, came] = [signedOutAt(), arrival()];
   return left === null || came === null ? (left ?? came) : Math.max(left, came);
 }

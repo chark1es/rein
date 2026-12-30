@@ -2924,6 +2924,23 @@ describe("filing an issue", () => {
     const title = (dialog: HTMLElement) =>
       within(dialog).getByLabelText<HTMLInputElement>("Title").value;
 
+    it("keeps the warning when an older daemon reports a conflict after filing", async () => {
+      const dialog = await openDialog();
+      mock.request.mockImplementation(async (request: ClientRequest) => {
+        if (request.type === "forge_create_issue") {
+          throw new ReinRequestError(protoError("conflict", "Read back failed"));
+        }
+        return mock.defaultRequest(request);
+      });
+      fireEvent.change(within(dialog).getByLabelText("Title"), { target: { value: "Overlap" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Create issue" }));
+      expect((await within(dialog).findByRole("alert")).textContent).toContain(
+        "may already be filed",
+      );
+      expect(formDrafts.read(NEW_ISSUE)).toHaveProperty("asked");
+      expect(requestsOfType("forge_create_issue")).toHaveLength(1);
+    });
+
     it("may be filed already: it says so, also after the page was left, and reads the list", async () => {
       loseAnswerTo("forge_create_issue");
       let dialog = await openDialog();
@@ -3720,6 +3737,37 @@ describe("a second visit", () => {
     await waitFor(() => expect(screen.queryByText("Reproduced.")).toBeNull());
     expect(post()).toBeNull();
     expect(requestsOfType("forge_comment_issue")).toHaveLength(0);
+  });
+
+  it("only shows a Linear issue whose project was hidden, though another one has its account", async () => {
+    const [first] = mock.state.projects;
+    if (!first) throw new Error("no project");
+    const mapping = (project_id: string, team_id: string) => ({
+      project_id,
+      account_id: "lin_1",
+      team_id,
+      team_key: team_id,
+      team_name: team_id,
+    });
+    resetTracker({
+      ...ENG_TEAM,
+      projects: [first, { ...first, id: "proj_2", path: "/work/copy", name: "copy" }],
+      repos: {},
+      mappings: [mapping("proj_1", "team_1"), mapping("proj_2", "team_2")],
+    });
+    render(<IssuesPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /Rate limit the import/ }));
+    const box = await screen.findByLabelText("New comment");
+    fireEvent.change(box, { target: { value: "As this account" } });
+    const post = () =>
+      screen.getByRole<HTMLButtonElement>("button", { name: "Comment", hidden: true });
+    expect(post().disabled).toBe(false);
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Projects" }), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "widget" }));
+    expect(post().disabled).toBe(true);
   });
 
   it("counts a project without a choice for the account it is read with", async () => {

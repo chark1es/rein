@@ -1120,6 +1120,49 @@ describe("foldEvent", () => {
     expect(log.approvals.appr_1).toEqual({ status: "resolved" });
   });
 
+  it("hides old unstructured answers unless the daemon separated private questions", () => {
+    const before = foldEvent(createThreadLog(), {
+      type: "approval_requested",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      approval_id: "ask",
+      subagent_id: null,
+      kind: "question",
+      prompt: "PIN?",
+      options: [],
+    });
+    const event = {
+      type: "approval_resolved",
+      thread_id: "t1",
+      approval_id: "ask",
+      option_id: "untagged-value",
+      by_device: "device_1",
+    } as const;
+    expect(JSON.stringify(foldEvent(before, event))).not.toContain("untagged-value");
+    expect(JSON.stringify(foldEvent(before, { ...event, public_answer: true }))).toContain(
+      "untagged-value",
+    );
+    const hidden = foldEvent(before, { ...event, option_id: null, public_answer: false });
+    expect(hidden.turns[0]?.items[0]).toMatchObject({ publicAnswer: false, answers: [] });
+    const nobody = { ...event, option_id: null, by_device: null, public_answer: false };
+    const kept = foldEvent(before, nobody);
+    expect(kept.approvals[event.approval_id]?.withdrawn).toBeUndefined();
+    expect(kept.turns[0]?.items[0]).toMatchObject({ publicAnswer: false, answers: [] });
+    // What was chosen from the card itself is no secret.
+    const choices = foldEvent(createThreadLog(), {
+      type: "approval_requested",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      approval_id: "ask",
+      subagent_id: null,
+      kind: "question",
+      prompt: "Which one?",
+      options: [{ id: "a", label: "The first" }],
+    });
+    const chosen = foldEvent(choices, { ...event, option_id: "a" });
+    expect(chosen.turns[0]?.items[0]).toMatchObject({ answers: [["The first"]] });
+  });
+
   describe("a question that was answered (ADR-315)", () => {
     const ask = (kind: "question" | "permission" = "question") =>
       foldEvent(createThreadLog(), {

@@ -320,6 +320,18 @@ impl std::fmt::Debug for InstructionGuard {
     }
 }
 
+/// A turn-bound private card. Answers are owner-only file paths in question
+/// order. The values themselves never enter a harness response.
+#[async_trait]
+pub trait PrivateQuestions: std::fmt::Debug + Send + Sync {
+    /// Closing the cancellation channel withdraws this request.
+    async fn ask(
+        &self,
+        questions: Vec<rein_protocol::SecretRequestField>,
+        cancelled: tokio::sync::watch::Receiver<()>,
+    ) -> Option<Vec<String>>;
+}
+
 /// What a live channel did with a block handed to it mid-session
 /// ([`HarnessSession::refresh_instructions`], ADR-244).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1297,6 +1309,9 @@ pub trait HarnessSession: Send {
         let _ = block;
         InstructionRefresh::Unchanged
     }
+
+    /// Bind native private questions to the turn about to start.
+    fn private_questions(&mut self, _cards: std::sync::Arc<dyn PrivateQuestions>) {}
 
     /// Hands the session the daemon's live-secret check (council A2). An
     /// adapter that keeps an instruction block and writes it later asks it at

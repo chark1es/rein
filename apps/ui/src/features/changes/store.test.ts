@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import type { ClientRequest, FsDiff, FsTurnFile, ResponseBody, ThreadSummary } from "@/gen";
 import { ReinRequestError } from "@/lib/client/errors";
@@ -6,6 +6,8 @@ import { ensureNamespaces } from "@/lib/i18n";
 
 import {
   againstFor,
+  DIFF_PLACE_MS,
+  type DiffQueue,
   latestTurn,
   loadDiffsBounded,
   loadTurnChanges,
@@ -537,6 +539,52 @@ describe("loadDiffsBounded", () => {
     expect(most).toBe(4);
     expect(started).toEqual(paths);
     expect(landed).toContain("f3.ts:none");
+  });
+
+  test("four that hang do not hold back another comparison until they time out", async () => {
+    vi.useFakeTimers();
+    try {
+      const queue: DiffQueue = { open: 0, next: () => undefined };
+      const started: string[] = [];
+      const landed: string[] = [];
+      const answers: Array<() => void> = [];
+      let isLeft = false;
+      const hang = (path: string) =>
+        new Promise<FsDiff | null>((resolve) => {
+          started.push(path);
+          answers.push(() => resolve(null));
+        });
+      loadDiffsBounded(
+        ["a", "b", "c", "d", "e"],
+        hang,
+        () => {},
+        () => isLeft,
+        queue,
+      );
+      isLeft = true;
+      const load = async (path: string) => {
+        started.push(path);
+        return { ...modified, path };
+      };
+      loadDiffsBounded(
+        ["x", "y"],
+        load,
+        (path) => landed.push(path),
+        () => false,
+        queue,
+      );
+      await vi.advanceTimersByTimeAsync(DIFF_PLACE_MS - 1);
+      expect(started).toEqual(["a", "b", "c", "d"]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(started).toEqual(["a", "b", "c", "d", "x", "y"]);
+      expect(landed).toEqual(["x", "y"]);
+      // They gave their places up once: an answer after that frees no other one.
+      for (const answer of answers) answer();
+      await vi.advanceTimersByTimeAsync(DIFF_PLACE_MS);
+      expect(queue.open).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("stops asking once cancelled", async () => {

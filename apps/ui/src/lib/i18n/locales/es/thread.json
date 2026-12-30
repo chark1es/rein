@@ -269,6 +269,10 @@
       "leavesMoved_one": "{{count, number}} archivo queda fuera: aquí no se muestra su versión de la lista.",
       "leavesMoved_many": "{{count, number}} archivos quedan fuera: aquí no se muestran sus versiones de la lista.",
       "leavesMoved_other": "{{count, number}} archivos quedan fuera: aquí no se muestran sus versiones de la lista.",
+      "fileUnseen": "Sus cambios aún no se han mostrado aquí. Míralos antes para saber qué se pierde.",
+      "allUnseen_one": "Los cambios de {{count, number}} de ellos aún no se han mostrado aquí. Míralos antes para saber qué se pierde.",
+      "allUnseen_many": "Los cambios de {{count, number}} de ellos aún no se han mostrado aquí. Míralos antes para saber qué se pierde.",
+      "allUnseen_other": "Los cambios de {{count, number}} de ellos aún no se han mostrado aquí. Míralos antes para saber qué se pierde.",
       "headNote": "Comparar con HEAD solo cambia la vista: Revertir sigue devolviendo cada archivo a como estaba antes de este turno.",
       "keepsLater": "Un archivo que cambió después de cargar esta lista no se toca.",
       "discardsLater": "Eso también descarta todas las ediciones hechas desde entonces en estos archivos que ya están en esta lista, incluidas las de turnos posteriores y las tuyas."
@@ -510,6 +514,11 @@
     "pasteCleaned": "Se quitaron los caracteres de control del texto pegado",
     "pasteCancelled": "Se canceló el pegado",
     "pasteCancelledHint": "Lo que se hubiera escrito después se descartó.",
+    "pastedAlone": "Se pegó sin las teclas posteriores",
+    "pastedAloneHint": "Lo que escribiste mientras llegaba el pegado se descartó.",
+    "pasteHeld": "No se pegó nada",
+    "pasteHeldHint": "Llegó un pegado justo después de uno cancelado. Si era lo que querías, pégalo ahora.",
+    "pasteNow": "Pegar",
     "pasteFailed": "No se puede leer el portapapeles",
     "pasteFailedHint": "Permite que rein lo use o pega desde el portapapeles de tu teclado."
   },

@@ -517,6 +517,13 @@ async fn reconcile_once(
     if let Some(snapshot) = inbox
         && !active.contains(&own)
     {
+        let _read = {
+            let mut parser = lock(&ctx.parser);
+            if parser.held_inbox().as_ref() != Some(&snapshot) {
+                return Ok(Vec::new());
+            }
+            parser.guard_idle_read()
+        };
         return ctx.settle_inbox(&own, snapshot).await;
     }
 
@@ -525,11 +532,19 @@ async fn reconcile_once(
     // fresh start. While active it may itself be waiting for an approval
     // lost during the gap, so continue through the normal permission reads.
     let mut turn_end = None;
+    let mut idle_read = None;
     if let Some(probe) = &probe {
-        if checking && !active.contains(&own) {
+        if !active.contains(&own) {
             let mut parser = lock(&ctx.parser);
-            if parser.turn_probe().as_ref() != Some(probe) || !parser.mark_ending(&own, probe) {
+            if parser.turn_probe().as_ref() != Some(probe) {
                 return Ok(Vec::new());
+            }
+            if checking {
+                parser.mark_ending(&own, probe);
+            } else {
+                // Sending into an idle inbox can start a separate execution.
+                // Hold admission until this result is applied or abandoned.
+                idle_read = Some(parser.guard_idle_read());
             }
         }
         turn_end = ctx.turn_history(&own, probe, Some(&mut active)).await?;
@@ -547,6 +562,9 @@ async fn reconcile_once(
                 return Ok(events);
             }
         }
+        if turn_end.is_none() {
+            drop(idle_read.take());
+        }
         if turn_end.is_none() && !active.contains(&own) {
             tracing::warn!(
                 target: "rein_harness::opencode",
@@ -555,37 +573,43 @@ async fn reconcile_once(
         }
     }
 
-    let mut child_ends = Vec::new();
-    for child in &children {
-        if !active.contains(child)
-            && let Some(end) = ctx.history_end(child, None).await?
-        {
-            child_ends.push((child.clone(), end));
-        }
+    // Catch up each session independently. A missing child history must
+    // not discard the parent outcome or delay another session's lists.
+    enum SessionRead {
+        End(HistoryEnd),
+        Lists(Result<Vec<Value>, String>, Result<Vec<Value>, String>),
     }
-
-    // Start both lists for every live session together. A stalled list
-    // cannot spend another session's time or prevent a question appearing.
     let mut reads = Vec::new();
-    for session in std::iter::once(&own).chain(
-        children
-            .iter()
-            .filter(|child| !child_ends.iter().any(|(ended, _)| ended == *child)),
-    ) {
+    for session in std::iter::once(&own).chain(&children) {
+        let idle_child = session != &own && !active.contains(session);
         if tokio::time::Instant::now() >= lists_until {
             break;
         }
         reads.push(async move {
+            if idle_child
+                && let Ok(Some(end)) =
+                    tokio::time::timeout_at(lists_until, ctx.child_history(session)).await
+            {
+                return (session, SessionRead::End(end));
+            }
             let (permissions, questions) = tokio::join!(
                 ctx.requests_until(session, "permission", lists_until),
                 ctx.requests_until(session, "form", lists_until),
             );
-            (session, permissions, questions)
+            (session, SessionRead::Lists(permissions, questions))
         });
     }
 
     let mut events = Vec::new();
-    for (session, permissions, questions) in futures::future::join_all(reads).await {
+    let mut child_ends = Vec::new();
+    for (session, result) in futures::future::join_all(reads).await {
+        let (permissions, questions) = match result {
+            SessionRead::Lists(permissions, questions) => (permissions, questions),
+            SessionRead::End(end) => {
+                child_ends.push((session, end));
+                continue;
+            }
+        };
         let mut asks = Vec::new();
         let mut ids = HashSet::new();
         for (event_type, list, result) in [
@@ -672,7 +696,7 @@ async fn reconcile_once(
         }
     }
     for (child, end) in child_ends {
-        if let Some(value) = end.event(&child) {
+        if let Some(value) = end.event(child) {
             events.extend(route_value(&ctx.parser, &ctx.subagents, &value));
         }
     }
@@ -726,6 +750,19 @@ impl StreamContext {
             return Err("GET /api/session/active had no data".into());
         };
         Ok(active.keys().cloned().collect())
+    }
+
+    async fn child_history(&self, session: &str) -> Option<HistoryEnd> {
+        for backoff in [0, 1, 2] {
+            if backoff > 0 {
+                tokio::time::sleep(self.timing.retry.saturating_mul(backoff)).await;
+            }
+            match self.history_end(session, None).await {
+                Ok(end) => return end,
+                Err(reason) => tracing::warn!(%reason, "could not read OpenCode subagent history"),
+            }
+        }
+        None
     }
 
     // The stream may send only heartbeats until the person answers.
@@ -2674,6 +2711,67 @@ mod tests {
         assert_eq!(lock(&ctx.parser).turn_probe(), Some(current));
     }
 
+    #[tokio::test]
+    async fn idle_history_blocks_steering_only_until_the_read_is_abandoned() {
+        let reading = Arc::new(tokio::sync::Notify::new());
+        let notify = reading.clone();
+        let server = fake(Arc::new(move |path, _| match path {
+            "/api/session/active" => Reply::Json(200, json!({"data":{}})),
+            "/api/session/ses_own/message" => {
+                notify.notify_one();
+                Reply::Hang
+            }
+            _ => page(vec![]),
+        }))
+        .await;
+        for missing_receipt in [false, true] {
+            let mut parser = OpenCodeParser::new();
+            parser.adopt_session(OWN);
+            parser.begin_send(100);
+            if missing_receipt {
+                parser.admission.begin("steer".into(), "tag".into());
+                parser.push_value(&own("session.execution.succeeded"));
+                assert!(parser.held_inbox().is_some());
+            }
+            let ctx = history_context(parser, &server);
+            let mut read = Box::pin(reconcile_now(&ctx));
+            tokio::select! {
+                _ = reading.notified() => {},
+                _ = &mut read => panic!("expected a pending history read"),
+            }
+            assert!(lock(&ctx.parser).turn_ended());
+            drop(read);
+            assert!(!lock(&ctx.parser).turn_ended());
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_child_history_does_not_discard_the_parent_end() {
+        let server = fake(Arc::new(|path, _| match path {
+            "/api/session/active" => Reply::Json(200, json!({"data":{}})),
+            "/api/session/ses_own/message" => page(vec![idle("succeeded", 200)]),
+            "/api/session/ses_child/message" => Reply::Json(503, json!({})),
+            _ => page(vec![]),
+        }))
+        .await;
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        let ctx = history_context(parser, &server);
+        route_value(
+            &ctx.parser,
+            &ctx.subagents,
+            &ev(
+                "session.created",
+                json!({"sessionID":"ses_child","parentID":OWN}),
+            ),
+        );
+        let events = reconcile_now(&ctx).await.unwrap();
+        assert_eq!(ended(&events), [TurnStatus::Completed]);
+        assert_eq!(server.count("/api/session/ses_child/message"), 3);
+        assert_eq!(server.count("/api/session/ses_own/message"), 1);
+    }
+
     /// A subagent whose end was lost is finished from its own history.
     #[tokio::test]
     async fn a_subagents_lost_end_is_read_from_its_history() {
@@ -3088,6 +3186,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cancellation_before_the_first_delta_preserves_the_gap() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_post(100, Some("original".into()));
+        parser.posted();
+        parser.admission.begin("steer".into(), "tag".into());
+        let probe = parser.reconnected().unwrap();
+        parser.push_value(&ev("session.inbox.cancelled", json!({"inboxID":"steer"})));
+        let mut events = parser.push_value(&json!({
+            "type":"session.text.delta","data":{"assistantMessageID":"a","delta":"tail"}
+        }));
+        events.extend(parser.settle_from_history(&probe, &saved_blocks("a", &["first tail"])));
+        assert!(events.iter().any(|event| matches!(event,
+            HarnessEvent::TextDelta { text } if text == "first tail"
+        )));
     }
 
     #[test]

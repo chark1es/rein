@@ -278,19 +278,30 @@ function timesIn(key: string): (number | null)[] {
 }
 
 /**
+ * When the last of it was written, as each entry says; 0 without any. An older build adds
+ * none while this one runs, so at a sign-out all of it is from before, whatever this
+ * device's clock said when it was written.
+ */
+export const newestOld = (): number =>
+  Math.max(0, ...oldEntries().flatMap(({ key }) => timesIn(key).map((at) => at ?? 0)));
+
+/** A time that has not come yet is from a clock that was ahead, and says nothing. */
+const isPossible = (at: number | null): at is number => at !== null && at <= Date.now();
+
+/**
  * When the oldest part of a slot was written; null where one of its parts does not
- * say. A slot is taken over whole, so what one person wrote into it last says nothing
- * of a prompt that another one stashed there before.
+ * say, or cannot be right. A slot is taken over whole, so what one person wrote into it
+ * last says nothing of a prompt that another one stashed there before.
  */
 export function writtenSince(slot: KeptSlot): number | null {
   const times = oldOf(slot).flatMap(({ key }) => timesIn(key));
-  const known = times.filter((time) => time !== null);
+  const known = times.filter(isPossible);
   return known.length === 0 || known.length < times.length ? null : Math.min(...known);
 }
 
 /** Whether something written at `at` came after `since`; all of it does without one. */
 export const isAfter = (at: number | null, since: number): boolean =>
-  since === 0 || (at ?? 0) > since;
+  since === 0 || (isPossible(at) && at > since);
 
 /** Whether any part of an old entry came after `since`. */
 export const hasAnyAfter = ({ key }: { key: string }, since: number): boolean =>

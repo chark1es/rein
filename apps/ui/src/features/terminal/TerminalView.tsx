@@ -209,6 +209,7 @@ export function TerminalView({
   }, [client]);
 
   const sendKey = useCallback((sequence: string) => {
+    controllerRef.current?.clipboard.withdraw();
     controllerRef.current?.send(sequence);
   }, []);
 
@@ -218,6 +219,7 @@ export function TerminalView({
   };
 
   const arrow = (direction: "A" | "B" | "C" | "D") => {
+    controllerRef.current?.clipboard.withdraw();
     controllerRef.current?.sendArrow(direction, ctrlArmed);
     if (ctrlArmed) armCtrl(false);
   };

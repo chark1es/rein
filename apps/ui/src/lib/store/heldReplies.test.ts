@@ -3,6 +3,9 @@ import {
   HELD_REPLY_MAX_AGE_MS,
   HELD_REPLY_RESEND_MS,
   type HeldReply,
+  heldReplyCopy,
+  isHeldReplyAccepted,
+  noteHeldReplyAccepted,
   readAllHeldReplies,
   removeHeldReply,
   saveHeldReply,
@@ -241,6 +244,98 @@ describe("held replies (ADR-093)", () => {
     // One that is not in it is not added.
     saveHeldReply("h", "th", reply("c", 1_200));
     expect(JSON.parse(store.getItem(LIST) ?? "")).toHaveLength(2);
+  });
+
+  it("says no where that list has the reply and cannot be told that it left", () => {
+    const store = memoryStorage();
+    setHeldReplyStorageForTests(store);
+    store.setItem(LIST, JSON.stringify([reply("a")]));
+    const setItem = store.setItem;
+    let room = 0;
+    store.setItem = (key, value) => {
+      if (key === LIST && value.length > room) throw new Error("full");
+      setItem(key, value);
+    };
+    const left = { ...reply("a"), sentTo: "run_1", maybeSent: true, maybeSentUnkeyed: true };
+    expect(saveHeldReply("h", "th", left)).toBe(false);
+    // One that is not in it has nothing to do with it.
+    expect(saveHeldReply("h", "th", { ...left, clientMessageId: "b" })).toBe(true);
+    // In a full storage it takes what is no longer than before.
+    room = store.getItem(LIST)?.length ?? 0;
+    expect(saveHeldReply("h", "th", left)).toBe(true);
+    expect(JSON.parse(store.getItem(LIST) ?? "")).toMatchObject([
+      { clientMessageId: "a", maybeSent: true, maybeSentUnkeyed: true },
+    ]);
+  });
+
+  it("says no where that list cannot be read, and looks once more before it does", () => {
+    const store = memoryStorage();
+    setHeldReplyStorageForTests(store);
+    store.setItem(LIST, JSON.stringify([reply("a")]));
+    const getItem = store.getItem;
+    let refused = 2;
+    store.getItem = (key) => {
+      if (key !== LIST || refused === 0) return getItem(key);
+      refused -= 1;
+      throw new Error("the disk is busy");
+    };
+    const left = { ...reply("a"), maybeSent: true, maybeSentUnkeyed: true };
+    expect(saveHeldReply("h", "th", left)).toBe(false);
+    refused = 1;
+    expect(saveHeldReply("h", "th", left)).toBe(true);
+    expect(JSON.parse(getItem(LIST) ?? "")).toEqual([left]);
+    // One that never left is noted by its own copy alone.
+    refused = 2;
+    expect(saveHeldReply("h", "th", reply("b"))).toBe(true);
+  });
+
+  it("remembers for a week that a daemon has a reply, in place of its words", () => {
+    const store = memoryStorage();
+    setHeldReplyStorageForTests(store);
+    store.setItem(LIST, JSON.stringify([reply("a")]));
+    noteHeldReplyAccepted("h", "th", "a");
+    expect(isHeldReplyAccepted("h", "th", "a")).toBe(true);
+    expect(heldReplyCopy("h", "th", "a")).toBe("over");
+    // Neither another window's discard nor a start takes the note away.
+    removeHeldReply("h", "th", "a");
+    expect(readAllHeldReplies(Date.now())).toEqual([]);
+    expect(isHeldReplyAccepted("h", "th", "a")).toBe(true);
+    readAllHeldReplies(Date.now() + HELD_REPLY_MAX_AGE_MS + 1_000);
+    expect(store.length).toBe(0);
+  });
+
+  it("knows that note after a read that failed once, and writes no reply over it", () => {
+    const store = memoryStorage();
+    const getItem = store.getItem;
+    setHeldReplyStorageForTests(store);
+    noteHeldReplyAccepted("h", "th", "a");
+    const failOnce = () => {
+      store.getItem = () => {
+        store.getItem = getItem;
+        throw new Error("the disk is busy");
+      };
+    };
+    failOnce();
+    expect(isHeldReplyAccepted("h", "th", "a")).toBe(true);
+    failOnce();
+    expect(saveHeldReply("h", "th", { ...reply("a"), maybeSent: true })).toBe(false);
+    expect(isHeldReplyAccepted("h", "th", "a")).toBe(true);
+  });
+
+  it("keeps that note when it is discarded while the old list cannot be read", () => {
+    const store = memoryStorage();
+    const getItem = store.getItem;
+    setHeldReplyStorageForTests(store);
+    store.setItem(LIST, JSON.stringify([reply("a")]));
+    noteHeldReplyAccepted("h", "th", "a");
+    store.getItem = (key) => {
+      if (key === LIST) throw new Error("the disk is busy");
+      return getItem(key);
+    };
+    removeHeldReply("h", "th", "a");
+    store.getItem = getItem;
+    expect(isHeldReplyAccepted("h", "th", "a")).toBe(true);
+    expect(ids()).toEqual([]);
   });
 
   it("leaves what it does not know in an old list as it was", () => {

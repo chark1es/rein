@@ -215,6 +215,9 @@ pub enum GitActionError {
     /// Git started publishing but could not confirm the remote result.
     #[error("{0}")]
     PushUnconfirmed(String),
+    /// Git timed out inside commit, possibly after updating the branch.
+    #[error("{0}")]
+    CommitUnconfirmed(String),
     /// A git command failed.
     #[error("{0}")]
     Git(String),
@@ -269,6 +272,10 @@ impl GitActionError {
                 ProtoErrorCode::DeliveryUnclear,
                 "Check the remote branch before trying again.",
             ),
+            Self::CommitUnconfirmed(_) => (
+                ProtoErrorCode::DeliveryUnclear,
+                "Check the latest commit before trying again.",
+            ),
             Self::Git(_) => (
                 ProtoErrorCode::Internal,
                 "Read the git message above, fix it in the workspace and try again.",
@@ -303,6 +310,7 @@ impl GitActionError {
             Self::Conflict(message) => Self::Conflict(add(message)),
             Self::Unauthorized(message) => Self::Unauthorized(add(message)),
             Self::PushUnconfirmed(message) => Self::PushUnconfirmed(add(message)),
+            Self::CommitUnconfirmed(message) => Self::CommitUnconfirmed(add(message)),
             Self::Git(message) => Self::Git(add(message)),
             Self::Local(message) => Self::Local(add(message)),
             Self::Locked { .. } => Self::Conflict(add(self.to_string())),
@@ -672,7 +680,9 @@ pub async fn commit(
 /// table is at hand, so every status a client receives carries it.
 fn name_repo(workspace: &Path, status: &mut GitThreadStatus, naming: Option<&RepoNaming>) {
     if let (Some(target), Some(naming)) = (status.push_target.as_mut(), naming) {
-        resolve_push_repo(workspace, target, &naming.hosts, naming.fork_prs);
+        // A status already pinned both URLs. Use the same snapshot for naming.
+        let push = target.url.clone();
+        name_push_target(workspace, target, &naming.hosts, naming.fork_prs, &push);
     }
 }
 
@@ -1273,10 +1283,15 @@ fn git_write_output(
             limit,
         )
         .map_err(|error| {
-            if git::timed_out(&error) {
-                budget.spent()
-            } else {
+            if !git::timed_out(&error) {
                 GitActionError::Git(error)
+            } else if reflog.is_some() {
+                GitActionError::CommitUnconfirmed(format!(
+                    "{}. Git may have recorded the commit before a hook stopped.",
+                    budget.spent()
+                ))
+            } else {
+                budget.spent()
             }
         })?;
         if !retry.again(retry_on(&output).is_some()) {
@@ -1524,7 +1539,7 @@ fn read_status(workspace: &Path, passive: bool) -> Result<GitThreadStatus, GitAc
                     STATUS_TIMEOUT,
                 )?;
                 let staged_renames = name_status_renames(&staged);
-                let staged = name_status_paths(staged);
+                let staged = name_status_changes(staged, true);
                 // Plumbing through a refreshed private index: porcelain `git diff` saves
                 // its stat refresh under `index.lock` even with optional locks off, and
                 // an agent's `git add` or `commit` then fails on that lock (ADR-207).
@@ -1547,24 +1562,30 @@ fn read_status(workspace: &Path, passive: bool) -> Result<GitThreadStatus, GitAc
                             index.remaining(),
                         )
                         .map_err(GitActionError::Git)?;
-                        git::content_changes(workspace, index, &raw)
-                            .into_iter()
-                            .filter_map(|record| utf8_path(&record.path))
-                            .collect()
+                        GitChangeSet::from_changes(
+                            git::content_changes(workspace, index, &raw)
+                                .into_iter()
+                                .filter_map(|record| {
+                                    Some((record.status, utf8_path(&record.path)?, None))
+                                }),
+                        )
                     }
-                    None => name_status_paths(git_bytes(
-                        workspace,
-                        &[
-                            "-c",
-                            "diff.autoRefreshIndex=false",
-                            "diff",
-                            "--ignore-submodules=dirty",
-                            "--relative",
-                            "--name-status",
-                            "-z",
-                        ],
-                        STATUS_TIMEOUT,
-                    )?),
+                    None => name_status_changes(
+                        git_bytes(
+                            workspace,
+                            &[
+                                "-c",
+                                "diff.autoRefreshIndex=false",
+                                "diff",
+                                "--ignore-submodules=dirty",
+                                "--relative",
+                                "--name-status",
+                                "-z",
+                            ],
+                            STATUS_TIMEOUT,
+                        )?,
+                        false,
+                    ),
                 };
                 drop(read_index);
 
@@ -1619,8 +1640,8 @@ fn read_status(workspace: &Path, passive: bool) -> Result<GitThreadStatus, GitAc
             upstream,
             ahead,
             behind,
-            staged: GitChangeSet::new(staged),
-            unstaged: GitChangeSet::new(unstaged),
+            staged,
+            unstaged,
             untracked: GitChangeSet::new(untracked),
             operation,
             push_target,
@@ -1698,6 +1719,7 @@ fn push_target_on(workspace: &Path, branch: &str, remote: String) -> Option<GitP
         ahead_of_default,
         pr_candidates: Vec::new(),
         counts_unknown: false,
+        fetches_elsewhere: false,
     })
 }
 
@@ -1710,58 +1732,58 @@ fn push_target_on(workspace: &Path, branch: &str, remote: String) -> Option<GitP
 /// bytes travel. The fetch URL is never used, so a remote that fetches from
 /// the parent and pushes to a fork names the fork.
 ///
-/// Fork routing (`counts_unknown`, `pr_candidates`) is reported only with
-/// the Labs switch `fork_prs` on; off, the target is exactly what a pull
-/// request on the push repository needs, as before forks were routed.
+/// Only fork routing uses `counts_unknown` and `pr_candidates`. A request
+/// on the push repository can also push first, so report a split remote
+/// independently of the Labs switch.
 pub(crate) fn resolve_push_repo(
     workspace: &Path,
     target: &mut GitPushTarget,
     hosts: &rein_forge::ForgeHosts,
     fork_prs: bool,
 ) {
-    let detect = |url: String| rein_forge::detect_remote(&target.remote, &url, hosts);
-    target.repo = effective_push_url(workspace, &target.remote)
-        .and_then(|url| {
-            detect(url).or_else(|| configured_push_url(workspace, &target.remote).and_then(detect))
+    // A pinned open still verifies the live push destination.
+    let Some(push) = effective_push_url(workspace, &target.remote) else {
+        target.repo = None;
+        target.pr_candidates.clear();
+        return;
+    };
+    name_push_target(workspace, target, hosts, fork_prs, &push);
+}
+
+fn name_push_target(
+    workspace: &Path,
+    target: &mut GitPushTarget,
+    hosts: &rein_forge::ForgeHosts,
+    fork_prs: bool,
+    push: &str,
+) {
+    let detect = |url: &str| rein_forge::detect_remote(&target.remote, url, hosts);
+    target.repo = detect(push)
+        .or_else(|| {
+            configured_push_url(workspace, &target.remote)
+                .as_deref()
+                .and_then(detect)
         })
         .map(|remote| remote.repo);
-    if !fork_prs {
-        target.counts_unknown = false;
-        target.pr_candidates = Vec::new();
-        return;
-    }
-    target.counts_unknown = fetches_elsewhere(workspace, target, hosts);
+    // RemotePin only supplies a separate fetch URL when the addresses differ.
+    // Two transports for one repository (or an unknown host) are not a fork.
+    target.fetches_elsewhere = match (&target.repo, target.fetch_url.as_deref()) {
+        (Some(push), Some(fetch)) => detect(fetch)
+            .or_else(|| {
+                configured_fetch_url(workspace, &target.remote)
+                    .as_deref()
+                    .and_then(detect)
+            })
+            .is_some_and(|fetched| !same_repo(push, &fetched.repo)),
+        _ => false,
+    };
+    target.counts_unknown = fork_prs && target.fetches_elsewhere;
     target.pr_candidates = match target.repo.as_ref() {
-        Some(repo) if repo.forge.opens_pr_from_fork() => {
+        Some(repo) if fork_prs && repo.forge.opens_pr_from_fork() => {
             pr_candidates(workspace, target, repo, hosts)
         }
         _ => Vec::new(),
     };
-}
-
-/// Whether the push remote fetches another repository than its push URL
-/// names (`pushurl` pointing at a fork). Only when BOTH name forge
-/// repositories, and different ones: split https/ssh URLs of one repository,
-/// a host the table does not know, or a mirror path are not a fork, and
-/// marking them unknown would make every push ask about a default branch
-/// nobody can name. Its `refs/remotes/<remote>/*` then mirror the fetch
-/// repository and say nothing about the one a push updates.
-fn fetches_elsewhere(
-    workspace: &Path,
-    target: &GitPushTarget,
-    hosts: &rein_forge::ForgeHosts,
-) -> bool {
-    let detect = |url: String| rein_forge::detect_remote(&target.remote, &url, hosts);
-    let Some(url) = fetch_url(workspace, &target.remote) else {
-        return true;
-    };
-    let fetch_repo = detect(url)
-        .or_else(|| configured_fetch_url(workspace, &target.remote).and_then(detect))
-        .map(|remote| remote.repo);
-    match (&target.repo, &fetch_repo) {
-        (Some(push), Some(fetched)) => !same_repo(push, fetched),
-        _ => false,
-    }
 }
 
 /// Most remotes read as pull request candidates, so a workspace with many
@@ -2059,23 +2081,23 @@ fn parse_ahead_behind(value: &str) -> Option<(u32, u32)> {
 
 /// Paths from `git diff --name-status -z`, taking the current path of a
 /// rename or copy.
-fn name_status_paths(output: Vec<u8>) -> Vec<String> {
+fn name_status_changes(output: Vec<u8>, staged: bool) -> GitChangeSet {
     let mut records = output
         .split(|byte| *byte == 0)
         .filter(|record| !record.is_empty());
-    let mut paths = Vec::new();
-    while let Some(status) = records.next() {
-        let renamed = matches!(status.first(), Some(b'R' | b'C'));
-        if renamed {
-            let _previous = records.next();
+    GitChangeSet::from_changes(std::iter::from_fn(|| {
+        while let Some(status) = records.next() {
+            let kind = status[0];
+            let previous = match kind {
+                b'R' | b'C' => records.next().filter(|_| staged && kind == b'R'),
+                _ => None,
+            };
             if let Some(path) = records.next().and_then(utf8_path) {
-                paths.push(path);
+                return Some((kind, path, previous));
             }
-        } else if let Some(path) = records.next().and_then(utf8_path) {
-            paths.push(path);
         }
-    }
-    paths
+        None
+    }))
 }
 
 /// The renames in `git diff --name-status -z`, as many as a status lists
@@ -2198,15 +2220,15 @@ fn commit_pinned(
     };
     let action = format!("rein commit {}", uuid::Uuid::now_v7().simple());
     let mut attempted = false;
-    if let Err(error) = stage_and_commit(&plan, &mut backup, &action, &mut attempted) {
-        if !attempted {
-            return Err(error);
-        }
-        return Err(undo_staging(&plan, &backup, error, backups));
-    }
+    let interrupted = match stage_and_commit(&plan, &mut backup, &action, &mut attempted) {
+        Ok(()) => None,
+        Err(error @ GitActionError::CommitUnconfirmed(_)) => Some(error),
+        Err(error) if !attempted => return Err(error),
+        Err(error) => return Err(undo_staging(&plan, &backup, error, backups)),
+    };
 
-    // The commit landed. Nothing below may report it as failed: a retry would
-    // find nothing to commit, and a chain would not push it.
+    // Git updates the ref before running post-commit. Check our transaction
+    // before considering any index recovery, even if the hook timed out.
     let read = |args: &[&str]| git_opt(workspace, args, STATUS_TIMEOUT);
     // A hook can amend our commit, leaving a different tree with the
     // same parent. Name this transaction in Git's own reflog. A hook's
@@ -2236,10 +2258,14 @@ fn commit_pinned(
             && oid.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| oid.to_owned())
     };
-    let commit = landed().or_else(landed).unwrap_or_else(|| {
-        tracing::warn!("a commit landed, but its id could not be read");
-        String::new()
-    });
+    let commit = match (landed().or_else(landed), interrupted) {
+        (Some(oid), _) => oid,
+        (None, Some(error)) => return Err(undo_staging(&plan, &backup, error, backups)),
+        (None, None) => {
+            tracing::warn!("a commit landed, but its id could not be read");
+            String::new()
+        }
+    };
     let short_commit = read(&["rev-parse", "--short", &commit])
         .unwrap_or_else(|| commit.chars().take(SHORT_COMMIT_CHARS).collect());
     let [log, no_signatures, utf8] = git::LOG;
@@ -3193,15 +3219,16 @@ fn push_remote(workspace: &Path, branch: &str) -> Result<String, GitActionError>
     choose_remote(&remotes, branch, config)
 }
 
-// A status needs just these four values. Git normalises section and key
-// case but preserves the branch name. The last value wins, as with --get.
+// Also collect configured fetch URLs for transports rewritten to local paths.
+// Git normalises section and key case but preserves branch and remote names.
+// The last value wins, as with --get.
 fn push_config(workspace: &Path, branch: &str) -> Option<[Option<String>; 4]> {
     let (status, out, stderr) = git::run_raw_command_with_input(
         git::command(workspace).args([
             "config",
             "-z",
             "--get-regexp",
-            r"^(branch\..*\.(pushremote|remote|merge)|remote\.pushdefault)$",
+            r"^(branch\..*\.(pushremote|remote|merge)|remote\.pushdefault|remote\..*\.url)$",
         ]),
         None,
         STATUS_TIMEOUT,
@@ -3217,9 +3244,23 @@ fn push_config(workspace: &Path, branch: &str) -> Option<[Option<String>; 4]> {
         format!("branch.{branch}.merge"),
     ];
     let mut result = [None, None, None, None];
-    for line in std::str::from_utf8(&out).ok()?.split('\0') {
-        let (key, value) = line.split_once('\n').unwrap_or((line, ""));
-        if let Some(i) = keys.iter().position(|k| k == key) {
+    for record in out.split(|byte| *byte == 0) {
+        let mut fields = record.splitn(2, |byte| *byte == b'\n');
+        let key = fields.next()?;
+        let value = fields.next().unwrap_or_default();
+        if key.starts_with(b"remote.") && key.ends_with(b".url") {
+            // A rewrite can hide a forge. Save the same answer as a later
+            // `git config --get` without requiring other remotes to be UTF-8.
+            READ_MEMO.with(|memo| {
+                if let Some(memo) = memo.borrow_mut().as_mut()
+                    && let Ok(key) = std::str::from_utf8(key)
+                {
+                    let args = vec!["config".into(), "--get".into(), key.to_owned()];
+                    memo.insert((workspace.to_owned(), args), Ok(value.to_vec()));
+                }
+            });
+        } else if let Some(i) = keys.iter().position(|k| k.as_bytes() == key) {
+            let value = std::str::from_utf8(value).ok()?;
             result[i] = (i < 2 || value != ".").then(|| value.to_owned());
         }
     }

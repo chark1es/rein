@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, createEvent, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { HostSummary, ThreadSummary } from "@/gen";
@@ -400,6 +400,71 @@ describe("ThreadRow actions", () => {
       fireEvent.click(screen.getByRole("button", { name: "Settle Fix the flaky auth test" }));
     });
     expect(actions.settleThread).toHaveBeenCalledWith("th_1");
+  });
+
+  describe("clicked quickly in one place, as the next row moves up", () => {
+    /** Clicks what is there at each of these times, in ms; every row acted on gives way. */
+    async function clicks(times: number[]): Promise<string[]> {
+      const onOpen = vi.fn();
+      const row = (index: number) => (
+        <ThreadRow
+          key={index}
+          thread={{
+            ...thread,
+            thread_id: `row_${index}`,
+            tab: "done",
+            agent_state: "done",
+            section: "active",
+          }}
+          host={host}
+          selected={false}
+          onOpen={onOpen}
+        />
+      );
+      const settled = () => (actions.settleThread.mock.calls as unknown[][]).map(([id]) => id);
+      const view = render(row(0));
+      for (const at of times) {
+        await act(async () => {
+          const button = screen.getByRole("button", { name: /^Settle / });
+          const event = createEvent.click(button, { detail: 1, clientX: 190, clientY: 45 });
+          Object.defineProperty(event, "timeStamp", { value: at });
+          fireEvent(button, event);
+        });
+        view.rerender(row(settled().length));
+      }
+      expect(onOpen).not.toHaveBeenCalled();
+      return settled() as string[];
+    }
+
+    it("settles one thread for a double click", async () => {
+      expect(await clicks([10_000, 10_150])).toEqual(["row_0"]);
+    });
+
+    it("settles one for every click that somebody can have aimed", async () => {
+      expect(await clicks([20_000, 20_320, 20_640, 20_960])).toHaveLength(4);
+    });
+
+    it("holds back one click of a faster run, and none after it", async () => {
+      expect(await clicks([30_000, 30_150, 30_300, 30_450, 30_600])).toHaveLength(4);
+    });
+
+    it("lets a double click on what stands there instead through to nothing", async () => {
+      expect(await clicks([40_000])).toEqual(["row_0"]);
+      const under = vi.fn();
+      const other = document.createElement("button");
+      other.addEventListener("click", under);
+      document.body.append(other);
+      const click = (at: number) => {
+        const event = createEvent.click(other, { detail: 2, clientX: 192, clientY: 45 });
+        Object.defineProperty(event, "timeStamp", { value: at });
+        fireEvent(other, event);
+      };
+      click(40_120);
+      expect(under).not.toHaveBeenCalled();
+      click(41_000);
+      expect(under).toHaveBeenCalledTimes(1);
+      other.remove();
+    });
   });
 
   it("offers Un-settle on a settled thread and Wake on a snoozed one", async () => {

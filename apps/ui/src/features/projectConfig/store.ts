@@ -17,6 +17,7 @@ import type { ProjectConfigView } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { getClient, useApp } from "@/lib/store/appStore";
+import { assertStillOn } from "@/lib/store/openedOn";
 import { pushToast } from "@/lib/toast";
 import {
   type ConfigEntry,
@@ -89,8 +90,14 @@ function putEntry(host: string, path: string, entry: ConfigEntry): void {
 }
 
 /** Keeps a view the daemon answered with; for this feature's lazily loaded parts. */
-export function putView(view: ProjectConfigView, client: ReinClient, asked?: string): void {
-  const entry = { view, loading: false, error: null, client };
+export function putView(
+  view: ProjectConfigView,
+  client: ReinClient,
+  asked?: string,
+  /** The computer that answered; the connection can lead to another one by now. */
+  computer = client.computer,
+): void {
+  const entry = { view, loading: false, error: null, client, computer };
   bump(configKey(view.host, view.path, client));
   if (asked) bump(configKey(view.host, asked, client));
   set((current) => {
@@ -120,27 +127,34 @@ export function loadProjectConfig(
     inFlight = new Map();
     reading.set(client, inFlight);
   }
-  const running = inFlight.get(key);
+  const { computer } = client;
+  // By the computer too: what was asked of the one before it is no answer for this one.
+  const flight = `${computer}\u0000${key}`;
+  const running = inFlight.get(flight);
   if (running) return running;
   const flights = inFlight;
   const previous = getProjectConfigState().entries[key];
-  const kept = previous?.client === client ? previous.view : null;
-  putEntry(host, path, { view: kept, loading: true, error: null, client });
+  const isSame = previous?.client === client && previous.computer === computer;
+  const kept = isSame ? previous.view : null;
+  putEntry(host, path, { view: kept, loading: true, error: null, client, computer });
   const mine = written.get(key);
   const read = (async () => {
     try {
-      const reply = await client.request({ type: "get_project_config", host, path });
+      const reply = await client.request({ type: "get_project_config", host, path }, { computer });
       // An approval or an override saved meanwhile answered with newer state.
-      if (written.get(key) === mine) putView(reply.view, client, path);
+      if (written.get(key) === mine) {
+        putView(reply.view, client, path, computer || client.computer);
+      }
     } catch (error) {
       if (written.get(key) === mine) {
-        putEntry(host, path, { view: kept, loading: false, error: toProtoError(error), client });
+        const failed = { view: kept, loading: false, error: toProtoError(error) };
+        putEntry(host, path, { ...failed, client, computer });
       }
     } finally {
-      flights.delete(key);
+      flights.delete(flight);
     }
   })();
-  flights.set(key, read);
+  flights.set(flight, read);
   return read;
 }
 
@@ -167,11 +181,14 @@ export function useProjectConfig(
   const entry = useProjectConfigState((current) =>
     host && path ? current.entries[configKey(host, path, client)] : undefined,
   );
-  const current = entry && entry.client === client ? entry : null;
+  // At a plain address another computer can answer with the next connection. What the one
+  // before it said is not shown, so nothing of it can be pressed.
+  const computer = useApp(() => client.computer);
+  const current = entry?.client === client && entry.computer === computer ? entry : null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: `client` and `refreshKey` are triggers
   useEffect(() => {
     if (supported && host && path) void loadProjectConfig(host, path, client);
-  }, [supported, client, host, path, refreshKey]);
+  }, [supported, client, computer, host, path, refreshKey]);
   return current;
 }
 
@@ -203,11 +220,12 @@ export async function revokeProjectConfig(
   computer = client.computer,
 ): Promise<void> {
   try {
+    assertStillOn({ client, computer });
     const reply = await client.request(
       { type: "set_project_config_trust", host: view.host, path: view.path, hash: null },
       { computer },
     );
-    putView(reply.view, client);
+    putView(reply.view, client, undefined, computer);
   } catch (error) {
     failure(error);
   }

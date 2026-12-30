@@ -253,6 +253,8 @@
       "fileDeletes": "此文件是本回合创建的，还原会删除它。",
       "allDeletes_other": "其中 {{count, number}} 个是本回合创建的，会被删除。",
       "leavesMoved_other": "{{count, number}} 个文件在列表中的版本未在此处显示，因此不包括在内。",
+      "fileUnseen": "此文件的更改尚未在此处显示。请先查看，了解会丢失哪些内容。",
+      "allUnseen_other": "其中 {{count, number}} 个文件的更改尚未在此处显示。请先查看，了解会丢失哪些内容。",
       "headNote": "与 HEAD 比较只改变显示方式：还原仍会把每个文件恢复到此回合之前的状态。",
       "keepsLater": "列表加载后又发生变化的文件不会被改动。",
       "discardsLater": "这也会丢弃此后对这些文件所做、且已出现在此列表中的所有编辑，包括之后回合的编辑和你自己的编辑。"
@@ -468,6 +470,11 @@
     "pasteCleaned": "已移除粘贴内容中的控制字符",
     "pasteCancelled": "已取消粘贴",
     "pasteCancelledHint": "之后输入的内容（如果有）也已丢弃。",
+    "pastedAlone": "已粘贴，但不含其后的按键",
+    "pastedAloneHint": "等待粘贴期间输入的内容已丢弃。",
+    "pasteHeld": "未粘贴任何内容",
+    "pasteHeldHint": "取消粘贴后紧接着又收到一次粘贴。如果确实需要，请现在粘贴。",
+    "pasteNow": "粘贴",
     "pasteFailed": "无法读取剪贴板",
     "pasteFailedHint": "请允许 rein 使用剪贴板，或用键盘自带的剪贴板粘贴。"
   },

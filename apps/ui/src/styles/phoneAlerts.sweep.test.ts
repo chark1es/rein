@@ -73,7 +73,11 @@ sweepOrSkip("phone alerts", () => {
       `,
       );
       const card = page.locator(".q-notice-float > .q-ask-app");
-      await card.getByRole("button", { name: "Not now" }).click();
+      const notNow = card.getByRole("button", { name: "Not now" });
+      await notNow.waitFor({ timeout: 5_000 });
+      // A press in the first moment is for what was there before.
+      await page.waitForTimeout(700);
+      await notNow.click();
       const line = page.locator(".q-notice-float button.q-upd-notes");
       await line.waitFor({ timeout: 5_000 });
       expect(

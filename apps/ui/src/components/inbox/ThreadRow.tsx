@@ -53,6 +53,7 @@ import { formatAge } from "@/lib/i18n";
 import { isSettled, routeThreadId } from "@/lib/inbox";
 import { type CommandId, isApplePlatform } from "@/lib/keybindings";
 import { haptic } from "@/lib/platform/haptic";
+import { holdSecondClick } from "@/lib/secondPress";
 import {
   openThread,
   prefetchThread,
@@ -570,7 +571,10 @@ function ThreadRowView({
                 className="q-ibtn hit-area"
                 aria-label={rowAction.title}
                 tabIndex={tabStop ? 0 : -1}
-                onClick={rowAction.run}
+                onClick={(event) => {
+                  holdSecondClick(event.nativeEvent, event.currentTarget.closest(".q-row"));
+                  rowAction.run();
+                }}
                 onPointerDown={(event) => {
                   if (offered && drag)
                     drag.actions.onSweepPointerDown?.(event, thread, drag.section, offered);
