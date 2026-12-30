@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ClientRequest, ProjectConfigOverrides, ProjectConfigView } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
-import { protoError, ReinRequestError } from "@/lib/client/errors";
+import { clientProto, protoError, ReinRequestError } from "@/lib/client/errors";
 
 import { saveProjectOverrides } from "./ProjectConfigSettings";
 
@@ -68,6 +68,30 @@ describe("one project override", () => {
       "set_project_config_overrides",
       "get_project_config",
     ]);
+  });
+
+  it("merges with an older build that took its place before the edit was sent (ADR-325)", async () => {
+    const at = { base_branch: "main", submodules: "recursive" } as Record<string, unknown>;
+    const sent: ClientRequest[] = [];
+    const client = {
+      projectOverrideFields: true,
+      request: async (request: ClientRequest) => {
+        sent.push(request);
+        if (request.type === "set_project_config_overrides" && request.fields) {
+          throw new ReinRequestError(clientProto("unsupported", "guardUnsupported"));
+        }
+        return { type: "project_config", view: { ...folder, overrides: at } };
+      },
+    } as unknown as ReinClient;
+    const from = { base_branch: "main" };
+    expect(await saveProjectOverrides(folder, { base_branch: "mine" }, from, client)).toEqual({
+      saved: true,
+    });
+    expect(sent.at(-1)).toEqual({
+      type: "set_project_config_overrides",
+      ...folder,
+      overrides: { base_branch: "mine", submodules: "recursive" },
+    });
   });
 
   it("sends an older computer neither the fields nor the values before", async () => {

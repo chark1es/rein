@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ProtoErrorCode, ThreadSearchHit } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
-import { getClient } from "@/lib/store/appStore";
+import { getClient, useApp } from "@/lib/store/appStore";
 import { isEmptyQuery, parseSearchQuery } from "@/lib/threadSearch";
 
 /** How long typing must pause before the daemon is asked. */
@@ -89,6 +89,11 @@ export async function collectMessageHits(
   return { hits, next, failed: false };
 }
 
+/** Whether `client` still reaches the computer it did; one before the first hello is that one. */
+function isSame(client: ReinClient, computer: number | undefined): boolean {
+  return !computer || client.computer === computer;
+}
+
 /** How a daemon refuses a request it does not know. */
 const UNKNOWN: ReadonlySet<ProtoErrorCode> = new Set<ProtoErrorCode>([
   "invalid_request",
@@ -98,8 +103,9 @@ const UNKNOWN: ReadonlySet<ProtoErrorCode> = new Set<ProtoErrorCode>([
 
 type State = Omit<MessageSearch, "searchOlder"> & {
   next: number | undefined;
-  /** The computer these hits are of, which `next` is a place in. */
+  /** The connection these hits came by, and the computer it reached: `next` is a place there. */
   client: ReinClient | null;
+  computer: number | undefined;
 };
 
 const NONE: State = {
@@ -110,6 +116,7 @@ const NONE: State = {
   failed: false,
   next: undefined,
   client: null,
+  computer: undefined,
 };
 
 /**
@@ -121,6 +128,10 @@ const NONE: State = {
  * Hits belong to one query: when the query changes they are dropped at once,
  * never shown under the new one. The daemon's cursor is followed for
  * [`MESSAGE_SEARCH_PAGES`] answers; `more` says older messages remain.
+ *
+ * They belong to one computer too. When another one answers at that address, its hits
+ * and its cursor are over, and the words typed for it go to the new one only when the
+ * person asks again (`failed`).
  */
 export function useMessageSearch(query: string, enabled: boolean): MessageSearch {
   const trimmed = query.trim();
@@ -142,14 +153,27 @@ export function useMessageSearch(query: string, enabled: boolean): MessageSearch
     setState({ ...NONE, query: trimmed, loading: true });
     const timer = setTimeout(() => {
       const client = getClient();
-      collectMessageHits((request) => client.request(request), trimmed, { live })
+      const { computer } = client;
+      collectMessageHits((request) => client.request(request, { computer }), trimmed, {
+        live: () => live() && isSame(client, computer),
+      })
         .then(({ hits, next, failed }) => {
           if (!live()) return;
           const more = next !== undefined;
-          setState({ query: trimmed, hits, loading: false, more, failed, next, client });
+          setState({
+            query: trimmed,
+            hits,
+            loading: false,
+            more,
+            failed,
+            next,
+            client,
+            // Asked before the first hello, it was for whoever answered that.
+            computer: computer || client.computer,
+          });
         })
         .catch(() => {
-          if (live()) setState({ ...NONE, query: trimmed, failed: true, client });
+          if (live()) setState({ ...NONE, query: trimmed, failed: true, client, computer });
         });
     }, MESSAGE_SEARCH_DELAY_MS);
     return () => {
@@ -159,16 +183,22 @@ export function useMessageSearch(query: string, enabled: boolean): MessageSearch
   }, [trimmed, enabled]);
 
   const searchOlder = useCallback(() => {
-    const current = stateRef.current;
+    const last = stateRef.current;
+    const isMoved = last.client !== null && !isSame(last.client, last.computer);
+    const current = isMoved
+      ? { ...NONE, query: last.query, failed: true, client: last.client }
+      : last;
     if (current.loading || (current.next === undefined && !current.failed)) return;
     const mine = generation.current;
     const live = () => generation.current === mine;
-    setState({ ...current, loading: true });
     const client = current.client ?? getClient();
-    collectMessageHits((request) => client.request(request), current.query, {
+    const { computer } = client;
+    // Until it answers these are its hits: none.
+    setState({ ...current, loading: true, client, computer });
+    collectMessageHits((request) => client.request(request, { computer }), current.query, {
       before: current.next,
       seen: new Set(current.hits.map((hit) => hit.thread_id)),
-      live,
+      live: () => live() && isSame(client, computer),
     })
       .then(({ hits, next, failed }) => {
         if (!live()) return;
@@ -180,18 +210,22 @@ export function useMessageSearch(query: string, enabled: boolean): MessageSearch
           failed,
           next,
           client,
+          computer,
         });
       })
       .catch(() => {
-        if (live()) setState({ ...current, loading: false, failed: true });
+        if (live()) setState({ ...current, loading: false, failed: true, client, computer });
       });
   }, []);
 
-  const { next: _next, client: _client, ...result } = state;
+  // Drawn again as the connection's hello lands.
+  const isMoved = useApp(() => state.client !== null && !isSame(state.client, state.computer));
+  const { next: _next, client: _client, computer: _computer, ...result } = state;
   if (!enabled || isEmptyQuery(parseSearchQuery(trimmed))) {
     return { ...NONE, query: trimmed, searchOlder };
   }
   // A render can run before the effect clears an earlier query's hits.
   if (result.query !== trimmed) return { ...NONE, query: trimmed, loading: true, searchOlder };
+  if (isMoved) return { ...NONE, query: trimmed, failed: true, searchOlder };
   return { ...result, searchOlder };
 }

@@ -2878,14 +2878,21 @@ describe("ReinClient", () => {
         worktree: null,
         ...(startId ? { start_id: startId } : {}),
       });
+      /** A daemon that starts each id once (`thread_lifecycle` 5). */
+      const startable = (transport: FakeTransport) => {
+        transport.hello = { thread_lifecycle: 5 };
+        return transport;
+      };
       const { client, transports } = harness((context) =>
         context.attempt === 0
-          ? new FakeTransport((frame) => frame.body.type === "create_thread")
-          : new FakeTransport((frame, reply) => {
-              if (frame.body.type !== "create_thread") return false;
-              reply({ type: "threads", threads: [] } as never);
-              return true;
-            }),
+          ? startable(new FakeTransport((frame) => frame.body.type === "create_thread"))
+          : startable(
+              new FakeTransport((frame, reply) => {
+                if (frame.body.type !== "create_thread") return false;
+                reply({ type: "threads", threads: [] } as never);
+                return true;
+              }),
+            ),
       );
 
       client.start();
@@ -2914,12 +2921,15 @@ describe("ReinClient", () => {
     }
   });
 
-  it("sends no copy to another daemon than the request is for", async () => {
+  it("sends no copy that its caller takes back (`isForDaemon`)", async () => {
     vi.useFakeTimers();
     try {
       const { client, transports } = harness(({ attempt }) => {
         const transport = new FakeTransport((frame) => frame.body.type === "create_thread");
-        transport.hello = { daemon_boot_id: attempt === 0 ? "first" : "second" };
+        transport.hello = {
+          daemon_boot_id: attempt === 0 ? "first" : "second",
+          thread_lifecycle: 5,
+        };
         return transport;
       });
       /** Whose hello came last, as the store notes it. */
@@ -3134,19 +3144,23 @@ describe("ReinClient", () => {
     } as const;
     for (const action of [pin, rename, stop, answer]) {
       // An older daemon would apply a second copy on top of a newer change.
-      expect(isIdempotent(action, false, false)).toBe(false);
-      expect(isIdempotent(action, false, true)).toBe(true);
+      expect(isIdempotent(action, {})).toBe(false);
+      expect(isIdempotent(action, { idempotent_actions: true })).toBe(true);
     }
     const question = { type: "start_side_chat", thread_id: "t1", question: "why?" } as const;
-    expect(isIdempotent({ ...question, start_id: "q1" }, false, true, false)).toBe(false);
-    expect(isIdempotent({ ...question, start_id: "q1" }, false, false, true)).toBe(true);
-    expect(isIdempotent(question, false, true, true)).toBe(false);
+    expect(isIdempotent({ ...question, start_id: "q1" }, { idempotent_actions: true })).toBe(false);
+    expect(isIdempotent({ ...question, start_id: "q1" }, { side_chat_start_ids: true })).toBe(true);
+    expect(isIdempotent(question, { idempotent_actions: true, side_chat_start_ids: true })).toBe(
+      false,
+    );
     // A Stop that names no turn could stop the next one.
-    expect(isIdempotent(unnamedStop, false, true)).toBe(false);
+    expect(isIdempotent(unnamedStop, { idempotent_actions: true })).toBe(false);
     // A permission change is never resent: its outcome stays unknown.
-    expect(isIdempotent(mode, false, true)).toBe(false);
+    expect(isIdempotent(mode, { idempotent_actions: true })).toBe(false);
     // A relative or one-shot action is never resent.
-    expect(isIdempotent({ type: "snooze", thread_id: "t1", until: null }, false, true)).toBe(false);
+    expect(
+      isIdempotent({ type: "snooze", thread_id: "t1", until: null }, { idempotent_actions: true }),
+    ).toBe(false);
   });
 
   /** The action a frame carries, unwrapping `once` (ADR-210). */

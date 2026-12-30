@@ -20,7 +20,7 @@ import type {
   WorktreeSubmodules,
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
-import { toProtoError } from "@/lib/client/errors";
+import { clientSource, toProtoError } from "@/lib/client/errors";
 import { tildePath } from "@/lib/format";
 import { getClient, sliceFor } from "@/lib/store/appStore";
 import { ProjectFoldersSettings } from "../projectFolders/ProjectFoldersSettings";
@@ -67,27 +67,38 @@ export async function saveProjectOverrides(
   client: ReinClient = getClient(),
 ): Promise<{ saved: boolean; conflict?: ProjectConfigOverrides }> {
   const { host, path } = view;
-  const read = () => client.request({ type: "get_project_config", host, path });
+  // What is merged was read from this computer, and is written to no other.
+  const { computer } = client;
+  const read = () => client.request({ type: "get_project_config", host, path }, { computer });
   try {
     if (client.projectOverrideFields) {
       const fields = Object.keys(patch) as OverrideField[];
+      let isKnown = true;
       try {
-        const reply = await client.request({
-          type: "set_project_config_overrides",
-          host,
-          path,
-          fields,
-          overrides: only(patch, fields),
-          expected_overrides: only(from, fields),
-        });
+        const reply = await client.request(
+          {
+            type: "set_project_config_overrides",
+            host,
+            path,
+            fields,
+            overrides: only(patch, fields),
+            expected_overrides: only(from, fields),
+          },
+          { computer },
+        );
         putView(reply.view, client);
         return { saved: true };
       } catch (error) {
-        if (toProtoError(error).code !== "conflict") throw error;
+        const proto = toProtoError(error);
+        // An older daemon took its place before it was sent: it is asked as one, below.
+        isKnown = clientSource(proto)?.kind !== "guardUnsupported";
+        if (isKnown && proto.code !== "conflict") throw error;
       }
-      const now = await read();
-      putView(now.view, client);
-      return { saved: false, conflict: now.view.overrides };
+      if (isKnown) {
+        const now = await read();
+        putView(now.view, client);
+        return { saved: false, conflict: now.view.overrides };
+      }
     }
     const now = await read();
     const theirs = now.view.overrides;
@@ -100,12 +111,10 @@ export async function saveProjectOverrides(
       }
       if (!patch[field]) delete overrides[field];
     }
-    const reply = await client.request({
-      type: "set_project_config_overrides",
-      host,
-      path,
-      overrides,
-    });
+    const reply = await client.request(
+      { type: "set_project_config_overrides", host, path, overrides },
+      { computer },
+    );
     putView(reply.view, client);
     return { saved: true };
   } catch (error) {

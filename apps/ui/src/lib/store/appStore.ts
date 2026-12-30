@@ -67,6 +67,7 @@ import { deviceRefused } from "@/lib/client/connectionStatus";
 import { clientProto, clientSource, toProtoError } from "@/lib/client/errors";
 import { setFrameFront, setFrameMachine } from "@/lib/client/frames";
 import { relayLink, reportedSlow, SLOW_RTT_MS } from "@/lib/client/linkPace";
+import { isSameComputer } from "@/lib/client/reached";
 import { pinnedDaemonKey } from "@/lib/client/secure";
 import type {
   ConnectionSnapshot,
@@ -8721,12 +8722,16 @@ function reachesItsComputer(entry: OutboxEntry): boolean {
   const id = entry.daemonMachineId;
   // The daemon that computer's own connection reached, from its hello.
   const reached = sliceFor(entry.machine)?.daemonMachineId ?? null;
-  if (id && reached && reached !== id) return false;
   const { target, hostKey } = entry.identity;
   const now = identityOf(entry.machine);
+  // The host's name is not asked: it can have changed since the reply was written.
+  const says = (machineId: string | null, at: string | null) => ({
+    machineId,
+    journalId: at?.startsWith("journal:") ? at : null,
+    hostId: null,
+  });
+  if (!isSameComputer(says(id, hostKey), says(reached, now.hostKey))) return false;
   const isJournal = hostKey !== null && hostKey === now.hostKey;
-  const areJournals = hostKey?.startsWith("journal:") && now.hostKey?.startsWith("journal:");
-  if (areJournals && !isJournal) return false;
   if (target === now.target) return true;
   // An older build noted no more than the daemon's own id.
   return (target === null || now.target === null) && (isJournal || (id !== null && id === reached));
@@ -8979,7 +8984,7 @@ function waitingIn(machine: MachineKey | null, threadId: ThreadId): number {
 }
 
 /** Sends one outbox message once and sorts the answer. */
-async function attemptSend(entry: OutboxEntry): Promise<SendAttempt> {
+async function attemptSend(entry: OutboxEntry, deduplicates: boolean): Promise<SendAttempt> {
   // Through the thread's own computer: its connection went between the check
   // and the send, so nothing left and the message waits for it again.
   const app = outboxClient(entry.machine);
@@ -8987,15 +8992,22 @@ async function attemptSend(entry: OutboxEntry): Promise<SendAttempt> {
     return { kind: "unknown", proto: toProtoError(new Error("offline")), neverSent: true };
   }
   try {
-    const response = await app.request({
-      type: "send_message",
-      thread_id: entry.threadId,
-      text: entry.text,
-      attachments: entry.attachments.map((attachment) => attachment.id),
-      steer: entry.steer,
-      ...(entry.observedTurn ? { turn_id: entry.observedTurn } : {}),
-      client_message_id: entry.clientMessageId,
-    });
+    const response = await app.request(
+      {
+        type: "send_message",
+        thread_id: entry.threadId,
+        text: entry.text,
+        attachments: entry.attachments.map((attachment) => attachment.id),
+        steer: entry.steer,
+        ...(entry.observedTurn ? { turn_id: entry.observedTurn } : {}),
+        client_message_id: entry.clientMessageId,
+      },
+      {
+        // A stored reply can be for another computer than the one this app knew last, and
+        // whether it may go at all was decided by what the daemon does with a repeat.
+        isForDaemon: () => reachesItsComputer(entry) && app.clientMessageIds === deduplicates,
+      },
+    );
     if (response.type !== "message_accepted") {
       return { kind: "accepted", queuedId: null, unrecorded: false };
     }
@@ -9024,11 +9036,14 @@ async function attemptSend(entry: OutboxEntry): Promise<SendAttempt> {
  * [`attemptSend`], or null once the transcript has the message, whichever
  * comes first. Whatever the answer says after that changes nothing.
  */
-async function answerOrArrival(entry: OutboxEntry): Promise<SendAttempt | null> {
+async function answerOrArrival(
+  entry: OutboxEntry,
+  deduplicates: boolean,
+): Promise<SendAttempt | null> {
   const arrival = new Promise<null>((resolve) => {
     if (!entry.steer) entry.arrived = () => resolve(null);
   });
-  const attempt = await Promise.race([attemptSend(entry), arrival]);
+  const attempt = await Promise.race([attemptSend(entry, deduplicates), arrival]);
   entry.arrived = undefined;
   return attempt;
 }
@@ -9279,7 +9294,7 @@ async function pumpOutbox(
       // way to match the transcript row to this one.
       patchPending(machine, threadId, entry.localId, { waiting: false, legacy: !deduplicates });
       persistHeld(entry, "waiting", { deduplicates });
-      const attempt = await answerOrArrival(entry);
+      const attempt = await answerOrArrival(entry, deduplicates);
       // It is in the thread and settled; the next message can go. Or it was
       // discarded on its way: no answer brings it back.
       if (attempt === null || !outbox.includes(entry)) continue;
@@ -10561,9 +10576,13 @@ async function runStart(
   }
   const { machine: key, client: app } = route;
   // At a plain address another computer can answer later. It knows nothing of this
-  // start, and would run it a second time (ADR-062).
-  const startedOn = unprovenOwners.get(app);
-  const isItsComputer = () => unprovenOwners.get(app) === startedOn;
+  // start, and would run it a second time (ADR-062). One made before the first hello
+  // is for whoever answers that.
+  let startedOn = app.computer;
+  const isItsComputer = () => {
+    startedOn ||= app.computer;
+    return app.computer === startedOn;
+  };
   // Where new chats and this project start next is decided by choices the
   // person makes, at the moment they make them (ADR-134), never by a reply:
   // pressing Start is one only for the start screen's own draft (or no
@@ -10714,10 +10733,7 @@ async function runStart(
               thread: create,
             }
           : create,
-        {
-          ...(input.worktree || input.pull ? { timeoutMs: WORKTREE_START_TIMEOUT_MS } : {}),
-          ...(startedOn === undefined ? {} : { isForDaemon: isItsComputer }),
-        },
+        input.worktree || input.pull ? { timeoutMs: WORKTREE_START_TIMEOUT_MS } : {},
       );
       if (response.type === "thread_created") {
         reconcileCreatedThread(key, tempId, response.thread_id, response.summary);
