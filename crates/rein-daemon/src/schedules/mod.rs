@@ -1788,7 +1788,11 @@ impl ScheduleService {
             }
             return Err(AdmissionError::Storage);
         }
-        lock(&self.inner.admission_retry).remove(task_id);
+        // Run now leaves the clock's retry deadline alone unless it
+        // spends the slot itself (a wake-up on an existing thread).
+        if trigger != Trigger::Manual || once_spent.is_some() {
+            lock(&self.inner.admission_retry).remove(task_id);
+        }
         if once_spent.is_some() {
             self.inner
                 .tasks

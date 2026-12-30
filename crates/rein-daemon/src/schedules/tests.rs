@@ -4106,6 +4106,50 @@ async fn a_paused_wakeup_recovers_its_slot_when_the_failure_is_saved() {
 }
 
 #[tokio::test]
+async fn a_manual_run_binding_the_first_thread_keeps_the_once_retry_deadline() {
+    let (harness, gate) = FakeHarness::new().with_completion_gate();
+    let f = fixture(
+        harness,
+        Arc::new(ManualClock::at("2026-10-24T12:00:00Z".parse().unwrap())),
+    )
+    .await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            once_at_half_past_two(),
+            ScheduleDestination::ContinueThread,
+        ))
+        .await
+        .unwrap();
+    f.clock.advance(task.next_run_at.unwrap() - f.clock.now());
+    f.manager.fail_next_append("prompt refused");
+    f.service.run_due_settled().await;
+    let deadline = f.clock.now() + backoff_for(1);
+    assert_eq!(f.service.next_due().await, Some(deadline));
+
+    f.clock.advance(chrono::Duration::seconds(5));
+    let manual = f.service.run_now(&task.task_id).await.unwrap();
+    let thread = manual.thread_id.unwrap();
+    let saved = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
+    assert_eq!(saved.thread_id.as_ref(), Some(&thread));
+    assert_eq!(saved.once_retry_at, Some(deadline));
+    assert_eq!(f.service.next_due().await, Some(deadline));
+    f.service.run_due_settled().await;
+    assert_eq!(f.manager.thread_queue_len(&thread).await, Some(0));
+
+    f.clock.advance(deadline - f.clock.now());
+    f.service.run_due_settled().await;
+    assert_eq!(f.manager.thread_queue_len(&thread).await, Some(1));
+    let runs = f.service.runs(&task.task_id).await.unwrap();
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0].scheduled_for, task.next_run_at);
+    assert!(runs[1].scheduled_for.is_none());
+    assert_eq!(runs[2].outcome, ScheduleRunOutcome::Failed);
+    gate.release();
+}
+
+#[tokio::test]
 async fn a_restart_keeps_the_remaining_once_delay_and_the_next_backoff() {
     let f = fixture(FakeHarness::new(), Arc::new(ManualClock::at(Utc::now()))).await;
     let thread = a_finished_thread(&f).await;
