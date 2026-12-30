@@ -5556,7 +5556,10 @@ describe("the approve and deny shortcuts from the composer", () => {
     expect(reachesPage(textarea(), approve)).toBe(false);
     // Deleting is still the browser's to do.
     expect(fireEvent.keyDown(textarea(), deny)).toBe(true);
-    // Another thread's box is another box.
+    // Another thread's box is another box, once a click on its row took the
+    // focus out of this one and opening it put the focus back in.
+    const row = document.body.appendChild(document.createElement("button"));
+    row.focus();
     view.rerender(
       <WorkspaceFilesContext.Provider value={fileLister}>
         <Composer
@@ -5564,7 +5567,30 @@ describe("the approve and deny shortcuts from the composer", () => {
         />
       </WorkspaceFilesContext.Provider>,
     );
+    row.remove();
+    textarea().focus();
     expect(reachesPage(textarea(), approve)).toBe(true);
+    expect(reachesPage(textarea(), deny)).toBe(true);
+  });
+
+  it("answer an approval that comes up in a thread a click just opened", () => {
+    // jsdom's main pointer is fine, as a desktop's: opening takes the focus.
+    const row = document.body.appendChild(document.createElement("button"));
+    const thread = (over: Partial<ThreadSummary>) => (
+      <WorkspaceFilesContext.Provider value={fileLister}>
+        <Composer summary={{ ...summary, ...over }} />
+      </WorkspaceFilesContext.Provider>
+    );
+    const view = render(thread({ agent_state: "idle" }));
+    typeInto(textarea(), "for the first thread");
+    fireEvent.pointerDown(row);
+    row.focus();
+    fireEvent.click(row);
+    view.rerender(thread({ thread_id: "thread_other", agent_state: "thinking" }));
+    expect(document.activeElement).toBe(textarea());
+    view.rerender(thread({ thread_id: "thread_other", agent_state: "awaiting_approval" }));
+    expect(reachesPage(textarea(), approve)).toBe(true);
+    row.remove();
   });
 
   it("never answer in a thread that was moved on to with the focus still in the box", () => {
@@ -5638,7 +5664,8 @@ describe("the box when its thread or its text changes", () => {
       </>
     );
     const root = createRoot(container);
-    act(() => root.render(pane(THREAD)));
+    // Awaited, so its own look is over before the switch.
+    await act(async () => root.render(pane(THREAD)));
     expect(box()).toBe("words of the first");
     // Outside `act`, which would run every effect before anything looks.
     const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
@@ -5676,6 +5703,8 @@ describe("the box when its thread or its text changes", () => {
 
   it("keeps the box's room while it is measured elsewhere, so the thread stays at its end", () => {
     const rooms: string[] = [];
+    // jsdom knows `field-sizing`; this is for a browser that does not.
+    vi.stubGlobal("CSS", { escape: CSS.escape, supports: () => false });
     vi.spyOn(HTMLTextAreaElement.prototype, "offsetHeight", "get").mockReturnValue(63);
     const measured = vi
       .spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get")
