@@ -111,6 +111,39 @@ describe("the mode a running turn may still have", () => {
     stop();
   });
 
+  it("stays held when the computer in front gets its name", () => {
+    const listeners = new Set<() => void>();
+    let state = {
+      focus: null as string | null,
+      threads: {} as Record<string, ThreadSummary>,
+      logs: {},
+      elsewhere: {},
+    };
+    const stop = watchTurnModes({
+      getState: () => state as never,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    });
+    const become = (next: Partial<typeof state>) => {
+      state = { ...state, ...next };
+      for (const listener of listeners) listener();
+    };
+    become({ threads: { t: summary("codex", "full_access") } });
+    become({ threads: { t: summary("codex", "approval_required") } });
+    expect(heldTurnMode("t")).toBe("full_access");
+    // Its list may be read again with it.
+    become({ focus: "machine:a", threads: { t: summary("codex", "approval_required") } });
+    expect(heldTurnMode(scopedThreadId("machine:a", "t"))).toBe("full_access");
+    // Not for another computer's thread that has the same id.
+    become({ focus: null });
+    become({ threads: { t: summary("codex", "full_access") } });
+    become({ focus: "machine:b", threads: { t: summary("codex", "approval_required", "turn_9") } });
+    expect(heldTurnMode(scopedThreadId("machine:b", "t"))).toBeNull();
+    stop();
+  });
+
   it("is unknown after a gap in the turn, until the turn ends", () => {
     noteTurnMode("t", summary("codex", "approval_required"), working);
     expect(turnModeUnknown("t")).toBe(false);
