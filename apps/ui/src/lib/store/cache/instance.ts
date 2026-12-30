@@ -30,6 +30,7 @@ import {
   type SavedImage,
 } from "./imageCache";
 import {
+  dropWorkFromBefore,
   dropWorkOrigins,
   forgetAllWork,
   forgetWorkOf,
@@ -242,15 +243,17 @@ export async function forgetSavedThreads(): Promise<void> {
  */
 export async function forgetSavedTarget(target: string): Promise<void> {
   forgetRefusal(target);
+  const at = Date.now();
   const work = forgetWorkOf(target, null);
   tellThreadsForgotten((forgotten) => forgotten === target);
   // Storage that refuses the delete refused the writes too.
   const names = await savedThreads()
     ?.clearTarget(target)
     .catch(() => []);
-  // The same daemon's work, whichever way it was reached.
+  // The same daemon's work, whichever way it was reached. The images went first,
+  // and the computer may be back by now.
   const others = (names ?? []).filter((name) => name !== target);
-  await Promise.all([work, ...others.map((name) => forgetWorkOf(null, name))]);
+  await Promise.all([work, ...others.map((name) => dropWorkFromBefore(name, at))]);
 }
 
 /**

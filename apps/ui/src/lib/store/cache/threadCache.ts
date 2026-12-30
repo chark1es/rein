@@ -917,7 +917,7 @@ export class ThreadCache {
    * ({@link keepMachines}). Beside the queue, since a step in it waits for this.
    */
   account(): Pass {
-    return passOf(() => this.fence.take([]));
+    return passOf((began) => this.fence.take([], began));
   }
 
   /**

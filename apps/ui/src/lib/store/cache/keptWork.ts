@@ -422,25 +422,48 @@ export async function forgetAllWork(): Promise<void> {
 
 /**
  * Forgets the work of one target and of one daemon: the person removed that
- * computer here. Deletes it, and refuses what other tabs still write for it.
+ * computer here. Deletes it, and refuses what other tabs still write for it. The
+ * daemon of a target goes with it, whichever way it was reached, all in one
+ * transaction: a computer added again after that is a new one.
  */
 export async function forgetWorkOf(target: string | null, hostKey: string | null): Promise<void> {
-  const gone = (owner: Whose) => owner.target === target || owner.hostKey === hostKey;
+  const hostKeys = new Set(hostKey === null ? [] : [hostKey]);
+  for (const owner of owners.values()) if (owner.target === target) hostKeys.add(owner.hostKey);
+  const gone = (owner: Whose) => owner.target === target || hostKeys.has(owner.hostKey);
   tellForgotten(gone, gone);
   const at = Date.now();
   let deleted: string[] = [];
   await inTurn(({ fence }) =>
     fence.forget(
       (rows) => {
+        for (const row of work(rows)) if (row.target === target) hostKeys.add(row.hostKey);
         const going = work(rows).filter(gone);
         deleted = going.map((row) => row.key);
-        const names = [target, hostKey].filter((name) => name !== null);
+        const names = [target, ...hostKeys].filter((name) => name !== null);
         const reached = reachedIn(rows).filter((row) => row.target === target);
         return { names, drop: [...going, ...reached].flatMap(bothRows) };
       },
       { at },
     ),
   ).catch(() => undefined);
+  tellWindows(deleted);
+}
+
+/**
+ * Deletes what is left of one daemon from before `at`, when a computer with it was
+ * removed: it was reached another way, and only the saved threads knew that it is
+ * the same one. They say so late, so what was kept since stays, as do its passes.
+ */
+export async function dropWorkFromBefore(hostKey: string, at: number): Promise<void> {
+  let deleted: string[] = [];
+  await inTurn(({ backend }) =>
+    backend.change("workIndex", (rows) => {
+      const going = work(rows).filter((row) => row.hostKey === hostKey && row.updatedAt < at);
+      deleted = going.map((row) => row.key);
+      return going.length > 0 ? { drop: going.flatMap(bothRows) } : null;
+    }),
+  ).catch(() => undefined);
+  for (const store of stores) store.changed(deleted);
   tellWindows(deleted);
 }
 
@@ -655,6 +678,15 @@ export type KeptEntry<T> = {
   take: () => boolean;
 };
 
+/**
+ * - `mine`: this window may hand it on. Where another window has other words for the
+ *   entry, its row stays: only a revision this window saw is claimed.
+ * - `gone`: another window claimed or removed it first.
+ * - `changed`: another window changed it, and nothing was changed here. This one
+ *   shows those words in a moment.
+ */
+export type Claimed = "mine" | "gone" | "changed";
+
 export type KeptWork<T> = {
   /** The stored entries whose key starts with `parts`, oldest first. */
   list: (owner: WorkOwner, parts: readonly string[]) => Promise<KeptEntry<T>[]>;
@@ -674,11 +706,8 @@ export type KeptWork<T> = {
   purge: (owner: WorkOwner, parts: readonly string[]) => void;
   /** Whether the last value written is stored, so that a reload finds it. */
   holds: (owner: WorkOwner, parts: readonly string[]) => boolean;
-  /**
-   * Claims entries for this window, to hand them on: whether each is still its
-   * to give. Not when another window claimed or removed it first.
-   */
-  claim: (owner: WorkOwner, entries: readonly (readonly string[])[]) => Promise<boolean[]>;
+  /** Claims entries for this window, to hand them on: whether each is still its to give. */
+  claim: (owner: WorkOwner, entries: readonly (readonly string[])[]) => Promise<Claimed[]>;
   /** Writes what waits; settles once each write landed or was refused. */
   flush: () => Promise<void>;
 };
@@ -733,6 +762,12 @@ export function createKeptWork<T>(
 
   const keyOf = ({ hostKey }: WorkOwner, parts: readonly string[]) =>
     JSON.stringify([hostKey, kind, ...parts]);
+  /**
+   * Whether a row is as this page read or wrote it. Also one it wrote and never
+   * heard of: the answer to a write can be lost.
+   */
+  const isSeen = ({ key, revision }: IndexRow) =>
+    revision === seen.get(key)?.revision || revision.startsWith(`${page}-`);
   const partsOf = (key: string) => {
     const [hostKey = "", ofKind, ...parts] = JSON.parse(key) as string[];
     return ofKind === kind ? { hostKey, parts } : null;
@@ -757,12 +792,7 @@ export function createKeptWork<T>(
         if (settled) return null;
         const all = work(rows);
         const there = all.find((row) => row.key === key);
-        // Also one this page wrote and never heard of: the answer to a write can
-        // be lost, and a removal must still find what it left.
-        const isOurs =
-          !there ||
-          there.revision === seen.get(key)?.revision ||
-          there.revision.startsWith(`${page}-`);
+        const isOurs = !there || isSeen(there);
         const drop = there ? bothRows(there) : [];
         if (whoever) {
           settled = true;
@@ -985,21 +1015,23 @@ export function createKeptWork<T>(
     async claim(owner, entries) {
       await flush();
       const keys = entries.map((parts) => keyOf(owner, parts));
-      let mine = keys.map(() => true);
+      let answers = keys.map((): Claimed => "mine");
       const generations = await owner.pass();
       const claimed = await inTurn(({ backend }) =>
         backend.change("workIndex", (rows) => {
           if (!allows(rows, generations)) return null;
           const all = work(rows);
           const found = keys.map((key) => all.find((row) => row.key === key));
-          mine = found.map((row, place) => {
+          answers = found.map((row, place) => {
             // Never stored: no other window knows of it.
-            if (!row) return !seen.has(keys[place] ?? "");
+            if (!row) return seen.has(keys[place] ?? "") ? "gone" : "mine";
             const isFree = !row.takenBy || row.takenBy === page;
-            return isFree || Date.now() - (row.takenAt ?? 0) >= CLAIM_MS;
+            if (!isFree && Date.now() - (row.takenAt ?? 0) < CLAIM_MS) return "gone";
+            // Words of its own that could not be stored beside the other window's.
+            return isSeen(row) || pending.has(row.key) ? "mine" : "changed";
           });
           const put = found.flatMap((row, place) => {
-            if (!row || !mine[place]) return [];
+            if (!row || answers[place] !== "mine" || !isSeen(row)) return [];
             seen.set(row.key, { revision: row.revision, owner });
             const taken = { ...row, takenBy: page, takenAt: Date.now() };
             return [{ store: "workIndex" as const, row: taken }];
@@ -1007,8 +1039,8 @@ export function createKeptWork<T>(
           return { put };
         }),
       );
-      if (claimed) tellWindows(keys.filter((_, place) => mine[place]));
-      return mine;
+      if (claimed) tellWindows(keys.filter((_, place) => answers[place] === "mine"));
+      return answers;
     },
     flush,
   };

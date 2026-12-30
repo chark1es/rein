@@ -244,6 +244,26 @@ export function heldReplyIsOver(
   }
 }
 
+/**
+ * Whether a reply's stored copy says that it may have reached a daemon, and one that
+ * knows no repeats. Another window can have written that. Null where it does not say.
+ */
+export function heldReplySent(
+  host: string,
+  threadId: ThreadId,
+  clientMessageId: string,
+): Pick<HeldReply, "maybeSentUnkeyed"> | null {
+  try {
+    const store = openStorage();
+    const record = store && readKey(store, recordKey(host, threadId, clientMessageId));
+    return isHeldReply(record) && record.maybeSent
+      ? { maybeSentUnkeyed: record.maybeSentUnkeyed }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The id of every reply with a stored copy here; null where storage does not say. */
 export function storedReplyIds(): Set<string> | null {
   try {

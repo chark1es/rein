@@ -396,6 +396,73 @@ describe("the first frame (ADR-297)", () => {
 });
 
 describe("catching up once connected", () => {
+  it("keeps a reply that was not sent on screen as the saved and the live transcript come in", async () => {
+    const said = (id: string): Event =>
+      ({
+        type: "item_completed",
+        thread_id: "t1",
+        turn_id: "turn_1",
+        item: { kind: "message", item_id: id, role: "user", text: "arrived", attachments: [] },
+      }) as Event;
+    const transcript = foldEvent(createThreadLog(), said("item_client_c_2"));
+    const cache = await savedCache();
+    await cache.saveLogs("journal:jrn_a", [
+      { threadId: "t1", log: { ...transcript, nextSeq: 38, loaded: true } },
+    ]);
+    const kept = new Map(
+      ["c_1", "c_2"].map((id) => [
+        `rein.heldReplies.v1.host_a.t1.${id}`,
+        JSON.stringify({
+          clientMessageId: id,
+          text: id === "c_1" ? "not sent" : "arrived",
+          attachments: [],
+          at: "2026-12-01T00:00:00.000Z",
+          since: Date.now(),
+          daemonMachineId: null,
+          machine: "machine:m_1",
+          maybeSent: id === "c_2",
+          maybeSentUnkeyed: false,
+          status: id === "c_1" ? "gaveUp" : "uncertain",
+        }),
+      ]),
+    );
+    const { setHeldReplyStorageForTests } = await import("./heldReplies");
+    setHeldReplyStorageForTests({
+      getItem: (key) => kept.get(key) ?? null,
+      setItem: (key, value) => void kept.set(key, value),
+      removeItem: (key) => void kept.delete(key),
+      key: (index) => [...kept.keys()][index] ?? null,
+      get length() {
+        return kept.size;
+      },
+    });
+    // The saved transcript is slower than the replies.
+    const load = cache.loadLog.bind(cache);
+    let land: () => void = () => undefined;
+    const slow = new Promise<void>((resolve) => {
+      land = resolve;
+    });
+    vi.spyOn(cache, "loadLog").mockImplementation(async (...asked) => {
+      await slow;
+      return load(...asked);
+    });
+    const app = await boot(cache, "t1");
+    const rows = () => app.getState().logs.t1?.pending.map(({ text }) => text);
+    expect(rows()).toContain("not sent");
+    land();
+    await flush();
+    expect(app.getState().logs.t1).toMatchObject({ saved: true });
+    // What the transcript has already is not shown beside it.
+    expect(rows()).toEqual(["not sent"]);
+    fake.answers.set("get_thread", () =>
+      page("t1", [{ seq: 1, event: said("item_client_c_2") }], 41),
+    );
+    connect(ready());
+    await flush();
+    expect(app.getState().logs.t1?.saved).toBeUndefined();
+    expect(rows()).toEqual(["not sent"]);
+  });
+
   it("rebuilds a saved log from 0 even after a confirmed cursor, keeping the saved copy on screen until then", async () => {
     // A thread with an attachment and a finished tool call, as the daemon
     // sends it. The saved copy keeps neither the attachment id nor the output.
