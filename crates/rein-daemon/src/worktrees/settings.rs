@@ -180,6 +180,7 @@ impl WorktreeSettingsStore {
         }
         let settings = normalize(settings)?;
         self.managed.check(&settings)?;
+        crate::server::check_effect().map_err(|e| e.message)?;
         if !self.path.as_os_str().is_empty() {
             let bytes = self
                 .managed
@@ -310,6 +311,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        crate::server::check_effect().map_err(|e| std::io::Error::other(e.message))?;
         std::fs::rename(&temporary, path)?;
         Ok::<(), std::io::Error>(())
     })();

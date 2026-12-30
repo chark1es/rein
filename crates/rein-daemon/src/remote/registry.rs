@@ -510,6 +510,8 @@ pub struct DeviceRegistry {
     /// Fired when the earliest account-grant expiry may have moved (a list
     /// from rein-connect, a new clock), so the expiry timer looks again.
     expiry_changed: tokio::sync::Notify,
+    /// Invalidate cached grants and wake idle streams before releasing a write.
+    grants: tokio::sync::watch::Sender<u64>,
     /// Fired when the relay reports that the account's machines or devices may
     /// have changed (snapshot, presence, pairing, revocation), so the peer
     /// directory refreshes on a push instead of polling connect.
@@ -641,6 +643,7 @@ impl DeviceRegistry {
             confirmations: Mutex::new(Vec::new()),
             clock: ClockCell::default(),
             expiry_changed: tokio::sync::Notify::new(),
+            grants: Default::default(),
             topology: tokio::sync::Notify::new(),
             owner: Mutex::new(None),
             #[cfg(test)]
@@ -686,6 +689,7 @@ impl DeviceRegistry {
                 )));
             }
         }
+        self.invalidate_grants();
         (result, persisted)
     }
 
@@ -712,6 +716,15 @@ impl DeviceRegistry {
             "{issue} Check free space and permissions. Rein retries every minute. Only downgrade once {} is gone.",
             path.display()
         ))
+    }
+
+    fn invalidate_grants(&self) {
+        self.grants
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
+    pub(crate) fn grant_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.grants.subscribe()
     }
 
     fn persist(&self, entries: &HashMap<[u8; KEY_LEN], Entry>) -> Result<(), PersistError> {
@@ -1324,6 +1337,7 @@ impl DeviceRegistry {
             .0
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(clock);
+        self.invalidate_grants();
         self.expiry_changed.notify_one();
     }
 
@@ -1659,6 +1673,9 @@ impl DeviceRegistry {
             .map(|(key, _)| *key)
             .collect();
         *current = next;
+        // Before the lock goes: a running screen or file watch checks its
+        // grant again only when it is told to.
+        self.invalidate_grants();
         drop(current);
         self.expiry_changed.notify_one();
         (removed, persisted)
@@ -2084,6 +2101,21 @@ mod tests {
             account_trusted: n & 1 == 0,
             expires_at: None,
         }
+    }
+
+    /// A running screen or file watch keeps its answer until the registry says
+    /// that a grant may have changed.
+    #[test]
+    fn a_snapshot_that_drops_a_device_tells_the_running_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = open_registry(&dir.path().join("devices.json"));
+        registry.reconcile_connect(&[snapshot_entry(1)]).1.unwrap();
+        let mut changes = registry.grant_changes();
+        assert!(!changes.has_changed().unwrap());
+        registry.reconcile_connect(&[]).1.unwrap();
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
+        assert!(!registry.is_admitted(&[1; KEY_LEN]));
     }
 
     #[test]

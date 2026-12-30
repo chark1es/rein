@@ -343,6 +343,7 @@ impl TextGenerationService {
             request = request.bearer_auth(key);
         }
         let failed = |message: String| DictationError::Provider(redact_secrets(&message, key));
+        crate::server::check_effect().map_err(|e| DictationError::Local(e.message))?;
         let mut response = tokio::time::timeout_at(deadline, request.send())
             .await
             .map_err(|_| DictationError::Timeout)?

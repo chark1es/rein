@@ -1046,6 +1046,7 @@ impl TextGenerationService {
                 ));
             }
         };
+        crate::server::check_effect().map_err(|e| TextGenerationError::Local(e.message))?;
         let mut child = rein_harness::agent_process::spawn_auxiliary(command).map_err(|error| {
             TextGenerationError::Local(format!("start the coding agent: {error}"))
         })?;
@@ -1133,6 +1134,7 @@ impl TextGenerationService {
         } else if generator.kind == TextGeneratorKind::Anthropic {
             request = request.header("anthropic-version", "2023-06-01");
         }
+        crate::server::check_effect().map_err(|e| TextGenerationError::Local(e.message))?;
         let mut response = tokio::time::timeout(timeout, request.send())
             .await
             .map_err(|_| TextGenerationError::Timeout)?

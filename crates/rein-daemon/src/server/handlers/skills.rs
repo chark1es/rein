@@ -66,7 +66,10 @@ pub(crate) async fn handle_deferred(
             skills: names,
             ..
         } => skills
-            .add_package(&package, &names)
+            .add_package_checked(&package, &names, || {
+                crate::server::check_effect()
+                    .map_err(|error| rein_skills::SkillError::InvalidSource(error.message))
+            })
             .await
             .map(|(skills, tool)| ResponseBody::SkillsPackageAdded { skills, tool })
             .map_err(rein_skills::SkillError::into_proto),
