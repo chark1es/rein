@@ -360,7 +360,6 @@ struct Revocations {
     keys: BTreeSet<String>,
     legacy: bool,
     unsaved: bool,
-    unreadable: bool,
 }
 
 impl Revocations {
@@ -423,6 +422,8 @@ pub struct DeviceRegistry {
     /// The file is there and could not be read, though nothing says that it is
     /// damaged. Nothing is saved over it in this run, unless it is gone by then.
     unread: AtomicBool,
+    /// A sidecar we could not apply prevents all admissions and writes.
+    revocation_error: Option<PersistError>,
     /// A failed removal left memory ahead of disk. Read and written only
     /// under the entries lock, like the revocation sidecar.
     dirty: AtomicBool,
@@ -509,18 +510,20 @@ impl DeviceRegistry {
                 )
             }
         }
-        let mut notes = match Revocations::load(&path.with_file_name("devices.revoked")) {
-            Ok(notes) => notes,
+        let sidecar = path.with_file_name("devices.revoked");
+        let (mut notes, revocation_error) = match Revocations::load(&sidecar) {
+            Ok(notes) => (notes, None),
             Err(error) => {
-                tracing::warn!(%error, "could not read pending revocations; refusing all devices until restart");
+                let warning = PersistError::new(format!(
+                    "Rein cannot read {}. Device access and pairing are blocked. Fix the file permissions or restore the latest valid file and its matching devices.revoked.key, then restart reind. Removing the file alone can restore revoked access.",
+                    sidecar.display()
+                ));
+                tracing::warn!(%error, "{warning}");
                 entries.clear();
-                Revocations {
-                    unreadable: true,
-                    ..Default::default()
-                }
+                (Revocations::default(), Some(warning))
             }
         };
-        if !notes.unreadable && removed_keys.len() <= PairingPolicy::RECENT_REVOCATIONS {
+        if revocation_error.is_none() && removed_keys.len() <= PairingPolicy::RECENT_REVOCATIONS {
             removed_keys.retain(|key| !entries.contains_key(key));
             notes.removed_keys = removed_keys;
         }
@@ -532,6 +535,7 @@ impl DeviceRegistry {
             revocations: Mutex::new(notes),
             path: Some(path),
             unread: AtomicBool::new(unread),
+            revocation_error,
             dirty: AtomicBool::new(false),
             #[cfg(test)]
             writes: Default::default(),
@@ -587,7 +591,18 @@ impl DeviceRegistry {
         (result, persisted)
     }
 
+    /// The path and repair instructions belong only on this computer.
+    pub(crate) fn pairing_warning(&self, origin: &super::SessionOrigin) -> Option<String> {
+        if origin.is_remote() {
+            return None;
+        }
+        self.revocation_error.as_ref().map(ToString::to_string)
+    }
+
     fn persist(&self, entries: &HashMap<[u8; KEY_LEN], Entry>) -> Result<(), PersistError> {
+        if let Some(error) = &self.revocation_error {
+            return Err(error.clone());
+        }
         #[cfg(test)]
         self.writes.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
@@ -618,11 +633,6 @@ impl DeviceRegistry {
                 "the device list {} could not be read when reind started, so nothing is saved over it; make it readable and restart reind",
                 path.display()
             )));
-        }
-        if notes.unreadable {
-            return Err(PersistError::new(
-                "pending revocations could not be read at startup",
-            ));
         }
         if notes.legacy {
             // Version legacy removals before a later pairing can supersede them.
@@ -733,12 +743,10 @@ impl DeviceRegistry {
         if keys.peek().is_none() {
             return Ok(());
         }
-        let mut notes = self.revocations.lock().unwrap_or_else(|p| p.into_inner());
-        if notes.unreadable {
-            return Err(PersistError::new(
-                "pending revocations could not be read at startup",
-            ));
+        if let Some(error) = &self.revocation_error {
+            return Err(error.clone());
         }
+        let mut notes = self.revocations.lock().unwrap_or_else(|p| p.into_inner());
         notes.keys.extend(keys);
         notes.unsaved = true;
         notes.save(&path.with_file_name("devices.revoked"))
@@ -2138,6 +2146,48 @@ mod tests {
         let registry = open_registry(&path);
         assert!(registry.is_admitted(&other));
         assert!(!registry.is_admitted(&key));
+    }
+
+    #[test]
+    fn a_missing_sidecar_key_reports_the_repair_locally_until_restored() {
+        use super::super::SessionOrigin;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let sidecar = dir.path().join("devices.revoked");
+        let key_file = dir.path().join("devices.revoked.key");
+        let key = [8; KEY_LEN];
+        let registry = open_registry(&path);
+        registry.insert_direct(key, vec![PairScope::View]).unwrap();
+        registry.fail_persist_once();
+        registry.remove_direct(&key).1.unwrap_err();
+        let backup = std::fs::read(&key_file).unwrap();
+        std::fs::remove_file(&key_file).unwrap();
+
+        for _ in 0..2 {
+            let registry = open_registry(&path);
+            assert!(!registry.is_admitted(&key));
+            let warning = registry.pairing_warning(&SessionOrigin::local()).unwrap();
+            assert!(warning.contains(sidecar.to_str().unwrap()));
+            assert!(warning.contains("devices.revoked.key"));
+            assert!(warning.contains("restart reind"));
+            assert!(
+                registry
+                    .pairing_warning(&SessionOrigin::secure(key))
+                    .is_none()
+            );
+            let error = registry
+                .insert_direct(key, vec![PairScope::View])
+                .unwrap_err();
+            assert_eq!(error.to_string(), warning);
+            assert!(!registry.is_admitted(&key));
+        }
+        std::fs::write(&key_file, backup).unwrap();
+        let registry = open_registry(&path);
+        assert!(registry.pairing_warning(&SessionOrigin::local()).is_none());
+        assert!(!registry.is_admitted(&key));
+        registry
+            .insert_direct([9; KEY_LEN], vec![PairScope::View])
+            .unwrap();
     }
 
     #[test]

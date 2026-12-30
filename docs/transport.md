@@ -1050,7 +1050,11 @@ directly and through Connect. The daemon applies it before admitting anyone
 on restart. A registry replacement acknowledges the sidecar revision before
 deleting it. If cleanup fails, the leftover file cannot undo a later pairing.
 If the daemon cannot read the sidecar it refuses device access until the
-problem is fixed and the daemon restarts (ADR-303). If both writes fail,
+problem is fixed and the daemon restarts (ADR-303). Settings → Remote on
+that computer shows the path and repair instructions. Check permissions or
+restore the latest intact sidecar with its matching `devices.revoked.key`
+before restarting. Removing the sidecar alone can restore revoked access.
+If both writes fail,
 the device stays blocked in memory. Rein warns the owner and retries every
 minute, even while signed out. Free disk space before restarting the daemon.
 

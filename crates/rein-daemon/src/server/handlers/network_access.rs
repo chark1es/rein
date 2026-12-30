@@ -35,7 +35,7 @@ pub(super) async fn handle(
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match request {
-        ClientRequest::GetNetworkAccess => Ok(snapshot(conn.state.network.snapshot())),
+        ClientRequest::GetNetworkAccess => Ok(snapshot(conn, conn.state.network.snapshot())),
         ClientRequest::SetNetworkAccess { enabled } => {
             let state = conn.state.network.set_enabled(enabled).await?;
             conn.audit(
@@ -48,7 +48,7 @@ pub(super) async fn handle(
                     "port": state.port,
                 }),
             );
-            Ok(snapshot(state))
+            Ok(snapshot(conn, state))
         }
         ClientRequest::CreateDirectPairing { scopes, label } => {
             // A device hands out only what it holds itself (ADR-289).
@@ -183,12 +183,16 @@ fn direct_devices(conn: &Connection) -> ResponseBody {
     ResponseBody::DirectDevices { devices }
 }
 
-fn snapshot(state: NetworkAccessSnapshot) -> ResponseBody {
+fn snapshot(conn: &Connection, state: NetworkAccessSnapshot) -> ResponseBody {
+    let warning = conn.state.devices.pairing_warning(&conn.origin);
     ResponseBody::NetworkAccess {
         enabled: state.enabled,
         listening: state.listening,
         port: state.port,
         addresses: state.addresses,
-        error: state.error,
+        error: match (state.error, warning) {
+            (Some(bind), Some(pairing)) => Some(format!("{bind} {pairing}")),
+            (bind, pairing) => bind.or(pairing),
+        },
     }
 }
