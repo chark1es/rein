@@ -145,6 +145,28 @@ impl Matcher for LineMatcher {
     }
 }
 
+// An escaped backslash followed by r is literal text, not a request
+// to include the carriage return in the line.
+fn names_carriage_return(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => return true,
+            '\\' => match chars.next() {
+                Some('r') => return true,
+                Some('x')
+                    if chars.as_str().starts_with("0d") || chars.as_str().starts_with("0D") =>
+                {
+                    return true;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    false
+}
+
 fn matcher(options: &SearchOptions) -> Result<LineMatcher, FsError> {
     RegexMatcherBuilder::new()
         .case_insensitive(!options.case_sensitive)
@@ -157,10 +179,7 @@ fn matcher(options: &SearchOptions) -> Result<LineMatcher, FsError> {
         .map(|inner| LineMatcher {
             inner,
             regex: options.regex,
-            explicit_cr: options.regex && (options.query.contains('\r')
-                || options.query.contains(r"\r")
-                || options.query.contains(r"\x0d")
-                || options.query.contains(r"\x0D")),
+            explicit_cr: options.regex && names_carriage_return(&options.query),
         })
         .map_err(|error| FsError::Invalid(format!("invalid search pattern: {error}")))
 }
@@ -565,6 +584,7 @@ mod tests {
             assert_eq!(find(query), &hits[..1], "{query:?}");
         }
         assert!(find(r"\s$").is_empty());
+        assert!(find(r"\\r|\s$").is_empty());
         assert!(find("1;.$").is_empty());
         // Without an anchor the whole buffer is searched at once.
         assert!(find("1;.").is_empty());
