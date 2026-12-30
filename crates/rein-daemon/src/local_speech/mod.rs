@@ -25,6 +25,7 @@ mod engine;
 mod tests;
 mod wav;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -168,6 +169,8 @@ struct State {
     saved: Saved,
     download: Option<Active>,
     failure: Option<LocalSpeechFailure>,
+    /// Counted on open and when a writer stops, never on each progress read.
+    partial_bytes: HashMap<&'static str, u64>,
 }
 
 /// What one download fetches.
@@ -239,7 +242,12 @@ impl LocalSpeechService {
         runtime: Option<Runtime>,
     ) -> Self {
         remove_tree(&root.join(TMP));
-        prune_downloads(&root.join(PARTIAL), &models, runtime.as_ref());
+        let cache = root.join(PARTIAL);
+        prune_downloads(&cache, &models, runtime.as_ref());
+        let partial_bytes = models
+            .iter()
+            .map(|model| (model.id, saved_bytes(&cache, model.id)))
+            .collect();
         // A program from another version of rein is no use to this one.
         if let Ok(entries) = std::fs::read_dir(root.join(RUNTIME)) {
             for entry in entries.flatten() {
@@ -271,6 +279,7 @@ impl LocalSpeechService {
             runtime,
             state: Mutex::new(State {
                 saved,
+                partial_bytes,
                 ..State::default()
             }),
             files: Arc::new(tokio::sync::RwLock::new(())),
@@ -336,6 +345,11 @@ impl LocalSpeechService {
                 .iter()
                 .map(|model| {
                     let size = model.size();
+                    let partial_bytes = state
+                        .partial_bytes
+                        .get(model.id)
+                        .copied()
+                        .filter(|size| *size > 0);
                     let (state, model_bytes) = match (self.has_model(model), has_runtime) {
                         (true, true) => (LocalSpeechModelState::Ready, 0),
                         (true, false) => (LocalSpeechModelState::NeedsRuntime, 0),
@@ -354,6 +368,7 @@ impl LocalSpeechService {
                         picks_language: model.kind == ModelKind::Whisper,
                         size_bytes: size,
                         download_bytes: model_bytes + runtime_size,
+                        partial_bytes,
                         state,
                     }
                 })
@@ -428,7 +443,12 @@ impl LocalSpeechService {
     /// Stops the download. Downloading the same model resumes it.
     pub fn cancel_download(&self) -> LocalSpeechView {
         let mut state = self.lock();
-        state.download = None;
+        if let Some(active) = state.download.take() {
+            // The last write may still be flushing. The writer recounts
+            // once its files have closed, also after a failed download.
+            let size = state.partial_bytes.entry(active.model).or_default();
+            *size = (*size).max(active.received.load(Ordering::Relaxed));
+        }
         self.view_of(&state)
     }
 
@@ -480,6 +500,8 @@ impl LocalSpeechService {
         let finished = tokio::task::spawn_blocking(move || {
             if let Some(ready) = ready {
                 service.finish_download(&finishing, ready);
+            } else {
+                service.refresh_saved_bytes(&mut service.lock(), finishing.model.id);
             }
             remove_tree(&finishing.staging);
             service.drop_unused_runtime();
@@ -537,6 +559,12 @@ impl LocalSpeechService {
         Ok(())
     }
 
+    fn refresh_saved_bytes(&self, state: &mut State, id: &'static str) {
+        state
+            .partial_bytes
+            .insert(id, saved_bytes(&self.root.join(PARTIAL), id));
+    }
+
     /// Puts a finished download in place, unless it was cancelled meanwhile.
     /// `ready` holds the files, locked before the state is, or says why the
     /// download failed.
@@ -551,6 +579,7 @@ impl LocalSpeechService {
             .as_ref()
             .is_none_or(|active| active.id != job.id)
         {
+            self.refresh_saved_bytes(&mut state, job.model.id);
             return;
         }
         let result = ready.and_then(|_files| {
@@ -563,6 +592,7 @@ impl LocalSpeechService {
             remove_tree(&job.partial);
             Ok(())
         });
+        self.refresh_saved_bytes(&mut state, job.model.id);
         state.download = None;
         if let Err(error) = result {
             tracing::warn!(%error, model = job.model.id, "a speech model download failed");
@@ -631,6 +661,7 @@ impl LocalSpeechService {
             std::fs::rename(&dir, &gone).map_err(disk)?;
             remove_tree(&gone);
         }
+        state.partial_bytes.remove(model);
         if state
             .failure
             .as_ref()
@@ -789,6 +820,21 @@ fn unpack_runtime(job: &Job) -> Result<(), LocalSpeechError> {
             "the download did not hold the speech program".into(),
         ))
     }
+}
+
+fn saved_bytes(cache: &Path, model: &str) -> u64 {
+    let dir = cache.join(model);
+    if !is_directory(cache) || !is_directory(&dir) {
+        return 0;
+    }
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|file| file.path().symlink_metadata().ok())
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .sum()
 }
 
 fn is_directory(path: &Path) -> bool {

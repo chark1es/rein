@@ -3143,6 +3143,7 @@ impl Connection {
                             local_servers: true,
                             home_widgets: true,
                             local_speech: true,
+                            local_speech_partials: true,
                             project_folders: true,
                             voice_words: true,
                             browser_agent: true,

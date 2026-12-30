@@ -544,6 +544,10 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         local_speech: bool,
+        /// Whether local speech reports saved downloads and supports removing them.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        local_speech_partials: bool,
         /// Whether the daemon answers `ProjectFolders` and reads the object
         /// form of `CreateThread.worktree` (ADR-278). An older daemon omits
         /// it (`false`); a client then offers the project's own folder only.

@@ -45,6 +45,10 @@ pub struct LocalSpeechModel {
     /// missing. Zero when ready.
     #[ts(type = "number")]
     pub download_bytes: u64,
+    /// Bytes saved for a retry, omitted when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    pub partial_bytes: Option<u64>,
     /// Whether it can be used now.
     pub state: LocalSpeechModelState,
 }

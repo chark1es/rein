@@ -29,10 +29,12 @@ or detects it; Parakeet covers European languages and always detects it.
 If a recording is still being transcribed, a download can stay at 100% while rein waits to install
 the files. You can cancel during that wait.
 
-- **Cancel** stops the download. Press **Download** again to continue, even after a restart or
+- **Cancel** stops the download. The model shows how much was saved. Press **Resume**
+  to continue, even after a restart or
   a network failure. rein checks the saved bytes again and requests the rest if the server
   supports it. A file that fails its digest check is discarded.
-- **Remove** asks first, says how much space it frees, and deletes the model. Removing the last
+- **Remove** asks first, says how much space it frees, and deletes the model and any saved
+  download. You can also remove an unfinished download on its own. Removing the last
   model deletes the program too. If the model was in use, dictation on the host goes back to the
   generator in **On the host**, when one is set up.
 - **Stop using** keeps the model and goes back to the generator.

@@ -330,6 +330,9 @@ async fn cancelling_keeps_verified_files_until_the_model_is_removed() {
     let view = service.cancel_download();
     assert_eq!(view.download, None);
     assert_eq!(view.failure, None, "a cancel is not a failure");
+    let saved = (fixture.archive.len() + DETECTOR.len() + ENCODER.len()) as u64;
+    assert_eq!(view.models[0].partial_bytes, Some(saved));
+    assert_eq!(view.models[1].partial_bytes, None);
     let partial = fixture.root().join(PARTIAL).join("one");
     let encoder = partial.join(download::key(&service.model("one").unwrap().files[0]));
     let _writer = service.downloads.lock().await;
@@ -337,7 +340,11 @@ async fn cancelling_keeps_verified_files_until_the_model_is_removed() {
     assert_eq!(std::fs::read(&encoder).unwrap(), ENCODER);
     let reopened = fixture.open();
     assert_eq!(std::fs::read(&encoder).unwrap(), ENCODER);
-    reopened.remove("one").unwrap();
+    assert_eq!(reopened.view().models[0].partial_bytes, Some(saved));
+    assert_eq!(
+        reopened.remove("one").unwrap().models[0].partial_bytes,
+        None
+    );
     assert!(!partial.exists());
 }
 
