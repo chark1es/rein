@@ -2316,16 +2316,16 @@ impl PrLinkService {
             tracing::debug!(
                 repo = %repo.full_name(),
                 pr = number,
-                "the head commit moved during a PR watch read"
+                "the head or base changed during a PR watch read"
             );
         }
         Err(PrSourceError::Transient(
-            "the pull request's head commit kept changing while it was read".into(),
+            "the pull request's head or base kept changing while it was read".into(),
         ))
     }
 
     /// One pass of [`Self::read_full`], or `None` when its parts are about
-    /// different head commits.
+    /// different heads or bases.
     async fn read_one_head(
         &self,
         account_id: &str,
@@ -2391,6 +2391,10 @@ impl PrLinkService {
         if signals.ended
             || !same_head(head, signals.head_sha.as_deref())
             || !same_head(pr.base_sha.as_deref(), signals.base_sha.as_deref())
+            || signals
+                .base_branch
+                .as_ref()
+                .is_some_and(|base| base != &pr.summary.base_branch)
         {
             return Ok(None);
         }

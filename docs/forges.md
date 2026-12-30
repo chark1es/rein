@@ -1644,8 +1644,9 @@ throttles with quota left, its primary reset does not apply. Without a retry
 time rein waits two minutes, doubling up to ten minutes on repeated limits.
 
 The PR, its checks and the extra signals are separate requests that each name
-the head commit they saw. When a push lands between them, the watch reads all of
-them again, up to three times. If the commit keeps changing the watch treats
+the head commit they saw. When a push lands between them or the target
+branch changes, even to another branch at the same commit, the watch
+repeats the entire read, up to three attempts. If the commit keeps changing the watch treats
 this as an outage and tries again later. It never reports one commit's checks for another.
 
 A failed check read (see "Checks, logs, re-run and commits") is a failed read:

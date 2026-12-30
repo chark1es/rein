@@ -170,6 +170,30 @@ async fn a_push_between_the_checks_and_the_signals_starts_the_read_over() {
 }
 
 #[tokio::test]
+async fn retargeting_to_another_branch_at_the_same_commit_restarts_the_read() {
+    let (service, source, sink) = watching(|_| {}).await;
+    source.reset_calls();
+    let (started, release) = source.gate_next_checks();
+    let poll = tokio::spawn({
+        let service = Arc::clone(&service);
+        async move { service.poll_once().await }
+    });
+    started.await.expect("checks in flight");
+    source.set(|state| {
+        state.pr.summary.base_branch = "Main".into();
+        state.signals.base_branch = Some("Main".into());
+        state.signals.base_sha = state.pr.base_sha.clone();
+        state.signals.rebase_required = Some(true);
+    });
+    release.send(()).expect("release checks");
+    poll.await.expect("poll");
+    assert_eq!(source.get_pr_calls(), 2);
+    let told = messages(&sink);
+    assert_eq!(told.len(), 1);
+    assert!(told[0].contains("behind “Main”"), "{told:?}");
+}
+
+#[tokio::test]
 async fn a_head_that_keeps_moving_wakes_nothing_and_keeps_the_baseline() {
     let (service, source, sink) = watching(|_| {}).await;
     source.reset_calls();
