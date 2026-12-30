@@ -333,6 +333,7 @@ export function GitActionsDialog({
     setGenerating(false);
     if (!open) {
       statusSeq.current += 1;
+      setNewer(null);
       setError(null);
       setGenerationOff(false);
       setBusy(null);
