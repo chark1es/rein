@@ -27,6 +27,9 @@ impl Budget {
     }
 
     pub fn open(&self, path: &Path) -> Result<impl io::BufRead, SkipReason> {
+        if self.cancel.is_cancelled() {
+            return Err(SkipReason::Unreadable);
+        }
         let file = File::open(path).map_err(|_| SkipReason::Unreadable)?;
         if file.metadata().map_err(|_| SkipReason::Unreadable)?.len() > MAX_FILE_BYTES {
             return Err(SkipReason::ByteLimit);

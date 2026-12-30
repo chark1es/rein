@@ -1365,7 +1365,7 @@ fn scan_blocking(
     mut heads: Heads,
 ) -> ScanOutcome {
     let mut warnings = Vec::new();
-    let mut candidates = discover_all(claude_home, codex_home, &mut warnings);
+    let mut candidates = discover_all(claude_home, codex_home, &mut warnings, &heads.cancel);
     imported.retry_last.order(&mut candidates);
     let codex_names = Arc::new(names::CodexNames::new(codex_home));
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
@@ -1534,11 +1534,23 @@ fn discover_all(
     claude_home: &Path,
     codex_home: &Path,
     warnings: &mut Vec<String>,
+    cancel: &Cancel,
 ) -> Vec<Candidate> {
     let mut candidates = scan_sources(warnings, |source, warnings| match source {
-        ImportSource::ClaudeCode => discover(claude_home.join("projects"), source, false, warnings),
-        ImportSource::Codex => discover(codex_home.join("sessions"), source, true, warnings),
+        ImportSource::ClaudeCode => discover(
+            claude_home.join("projects"),
+            source,
+            false,
+            warnings,
+            cancel,
+        ),
+        ImportSource::Codex => {
+            discover(codex_home.join("sessions"), source, true, warnings, cancel)
+        }
     });
+    if cancel.is_cancelled() {
+        return Vec::new();
+    }
     candidates.retain(|candidate| {
         if candidate.size > MAX_FILE_BYTES {
             warnings.push("A transcript larger than 4 GiB was skipped.".to_owned());
@@ -1702,6 +1714,26 @@ fn examine(
     }))
 }
 
+/// Check between entries, including failed entries, before asking the
+/// filesystem for another one. Both source walks share the same flag.
+fn directory_entries(
+    path: impl AsRef<Path>,
+    cancel: &Cancel,
+) -> std::io::Result<impl Iterator<Item = std::fs::DirEntry>> {
+    if cancel.is_cancelled() {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    let mut entries = std::fs::read_dir(path)?;
+    Ok(std::iter::from_fn(move || {
+        if cancel.is_cancelled() {
+            None
+        } else {
+            entries.next()
+        }
+    })
+    .flatten())
+}
+
 /// Lists transcripts under one harness root.
 ///
 /// Claude keeps `projects/<project>/*.jsonl`; Codex keeps
@@ -1711,43 +1743,44 @@ fn discover(
     source: ImportSource,
     codex: bool,
     warnings: &mut Vec<String>,
+    cancel: &Cancel,
 ) -> Vec<Candidate> {
     let mut candidates = Vec::new();
-    if !root.is_dir() {
+    if cancel.is_cancelled() || !root.is_dir() {
         return candidates;
     }
     if codex {
-        let Ok(years) = std::fs::read_dir(&root) else {
+        let Ok(years) = directory_entries(&root, cancel) else {
             warnings.push(format!("Could not read {}.", root.display()));
             return candidates;
         };
-        for year in years.flatten() {
+        for year in years {
             if !year.path().is_dir() {
                 continue;
             }
-            let Ok(months) = std::fs::read_dir(year.path()) else {
+            let Ok(months) = directory_entries(year.path(), cancel) else {
                 continue;
             };
-            for month in months.flatten() {
+            for month in months {
                 if !month.path().is_dir() {
                     continue;
                 }
-                let Ok(days) = std::fs::read_dir(month.path()) else {
+                let Ok(days) = directory_entries(month.path(), cancel) else {
                     continue;
                 };
-                for day in days.flatten() {
-                    collect_files(&day.path(), source, true, &mut candidates);
+                for day in days {
+                    collect_files(&day.path(), source, true, &mut candidates, cancel);
                 }
             }
         }
     } else {
-        let Ok(projects) = std::fs::read_dir(&root) else {
+        let Ok(projects) = directory_entries(&root, cancel) else {
             warnings.push(format!("Could not read {}.", root.display()));
             return candidates;
         };
-        for project in projects.flatten() {
+        for project in projects {
             if project.path().is_dir() {
-                collect_files(&project.path(), source, false, &mut candidates);
+                collect_files(&project.path(), source, false, &mut candidates, cancel);
             }
         }
     }
@@ -1759,11 +1792,12 @@ fn collect_files(
     source: ImportSource,
     rollout_only: bool,
     out: &mut Vec<Candidate>,
+    cancel: &Cancel,
 ) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
+    let Ok(entries) = directory_entries(directory, cancel) else {
         return;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -1819,6 +1853,28 @@ mod tests {
             assert_eq!(github_repository(url).as_deref(), Some("acme/api"), "{url}");
         }
         assert_eq!(github_repository("https://gitlab.com/acme/api.git"), None);
+    }
+
+    #[test]
+    fn cancelling_discovery_stops_both_open_directory_walks() {
+        let home = tempfile::tempdir().unwrap();
+        let claude = home.path().join("projects/api");
+        let codex = home.path().join("sessions/2026/11/20");
+        for dir in [&claude, &codex] {
+            std::fs::create_dir_all(dir).unwrap();
+            for file in ["rollout-a.jsonl", "rollout-b.jsonl"] {
+                std::fs::write(dir.join(file), "{}").unwrap();
+            }
+        }
+        let heads = Heads::default();
+        let mut projects = directory_entries(&claude, &heads.cancel).unwrap();
+        let mut sessions = directory_entries(&codex, &heads.cancel).unwrap();
+        assert!(projects.next().is_some());
+        assert!(sessions.next().is_some());
+        drop(StopOnDrop(heads.cancel.clone()));
+        assert!(projects.next().is_none());
+        assert!(sessions.next().is_none());
+        assert!(directory_entries(&codex, &heads.cancel).is_err());
     }
 
     #[test]

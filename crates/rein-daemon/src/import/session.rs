@@ -126,7 +126,8 @@ impl Lookup {
         warnings: &mut Vec<String>,
         mut visit: impl FnMut(FoundSession, bool) -> ControlFlow<()>,
     ) -> Walk {
-        let mut candidates = discover_all(&self.claude_home, &self.codex_home, warnings);
+        let mut candidates =
+            discover_all(&self.claude_home, &self.codex_home, warnings, &self.cancel);
         if let Some(id) = named {
             // Stable, so equal ones keep their order.
             candidates.sort_by_key(|candidate| !file_names_session(&candidate.path, id));

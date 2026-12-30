@@ -362,7 +362,7 @@ fn inherited_rollouts(
         if !visited.insert(base.thread_id.clone()) {
             break;
         }
-        let Some(predecessor) = find_rollout(path, &base.thread_id) else {
+        let Some(predecessor) = find_rollout(path, &base.thread_id, &bytes.cancel) else {
             break;
         };
         if !paths.insert(predecessor.clone()) {
@@ -416,11 +416,11 @@ pub(super) fn rollout_stem(name: &str) -> Option<&str> {
 /// Codex writes an original rollout as `rollout-<time>-<thread id>` and a
 /// rewound one as `<thread id>_<rollout id>`; either way the declared base is
 /// the trailing id.
-fn find_rollout(path: &Path, id: &str) -> Option<PathBuf> {
+fn find_rollout(path: &Path, id: &str, cancel: &super::Cancel) -> Option<PathBuf> {
     // sessions/YYYY/MM/DD/rollout-….jsonl: the walk starts at sessions.
     let root = path.parent()?.parent()?.parent()?.parent()?;
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    find_rollout_in(root, id, 0, &mut best);
+    find_rollout_in(root, id, 0, &mut best, cancel);
     best.map(|(_, path)| path)
 }
 
@@ -429,17 +429,18 @@ fn find_rollout_in(
     id: &str,
     depth: usize,
     best: &mut Option<(std::time::SystemTime, PathBuf)>,
+    cancel: &super::Cancel,
 ) {
-    if depth > 3 {
+    if depth > 3 || cancel.is_cancelled() {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(directory) else {
+    let Ok(entries) = super::directory_entries(directory, cancel) else {
         return;
     };
-    for entry in entries.flatten().take(2000) {
+    for entry in entries.take(2000) {
         let path = entry.path();
         if path.is_dir() {
-            find_rollout_in(&path, id, depth + 1, best);
+            find_rollout_in(&path, id, depth + 1, best, cancel);
             continue;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
