@@ -10,6 +10,7 @@
 
 import { getThreadFind } from "@/features/threadFind/store";
 import { OPEN_LAYER } from "@/lib/openLayer";
+import { SECOND_PRESS_MS } from "@/lib/secondPress";
 import { answerableApprovalIn, getState } from "@/lib/store/appStore";
 
 /** What a person writes in. A page or a terminal has fields of its own, out of sight from here. */
@@ -232,10 +233,22 @@ function meansCard(card: HTMLElement): boolean {
   );
 }
 
-/** Whether none of what `card` asks is still below an edge, never scrolled into view. */
+/** Whether part of `asks` goes on past a side, such as a plan's wide table in its own scroller. */
+function goesOnSideways(asks: HTMLElement): boolean {
+  return [asks, ...asks.querySelectorAll<HTMLElement>("*")].some(
+    (part) =>
+      part.scrollWidth > part.clientWidth + 1 &&
+      /auto|scroll/.test(getComputedStyle(part).overflowX),
+  );
+}
+
+/**
+ * Whether none of what `card` asks is still below an edge, never scrolled into
+ * view. Nobody follows what was seen sideways, so with that nothing is all read.
+ */
 function wasRead(card: HTMLElement): boolean {
   const asks = card.querySelector<HTMLElement>("[data-approval-asks]");
-  return asks !== null && readToEnd(asks);
+  return asks !== null && readToEnd(asks) && !goesOnSideways(asks);
 }
 
 /**
@@ -248,6 +261,19 @@ export function approvalOnScreen(threadId: string): { id: string; read: boolean 
   if (!approvalId || beneath(threadId)) return null;
   const card = answerableCard(approvalId);
   return card && { id: approvalId, read: wasRead(card) };
+}
+
+/** The request a chord answered last, and when. */
+let lastChord: { id: string; at: number } | null = null;
+
+/** Whether a chord now is the second of two quick ones, the first for another request. */
+function isSecondChord(approvalId: string): boolean {
+  const now = performance.now();
+  if (!lastChord || lastChord.id === approvalId || now - lastChord.at >= SECOND_PRESS_MS) {
+    return false;
+  }
+  lastChord = { ...lastChord, at: now };
+  return true;
 }
 
 /**
@@ -263,7 +289,14 @@ export function approvalForShortcut(
   const card = answerableCard(approvalId);
   if (!card || !meansCard(card) || (decision === "approve" && !wasRead(card))) return null;
   const answer = answers.get(approvalId);
-  return answer ? { approvalId, answer } : null;
+  if (!answer || isSecondChord(approvalId)) return null;
+  return {
+    approvalId,
+    answer: (given) => {
+      lastChord = { id: approvalId, at: performance.now() };
+      answer(given);
+    },
+  };
 }
 
 /**

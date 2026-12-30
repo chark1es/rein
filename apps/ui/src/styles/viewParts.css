@@ -476,6 +476,15 @@
 .dark .q-ask-plan {
   --box: var(--bg-sunk);
 }
+/* A plan is read before it is approved: its code wraps, so none of it is out of
+   sight past a side. A table too wide for it still scrolls, and is then approved by
+   its button only (`approvalShortcut.ts`). */
+.q-ask-plan .stream-prose pre,
+.q-ask-plan .stream-prose pre code {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .q-ask-plan + .q-ask-q-in {
   margin-top: 10px;
 }
