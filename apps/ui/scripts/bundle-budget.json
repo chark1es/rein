@@ -52,6 +52,11 @@
       "reason": "File tree belongs in the lazy RightPanel / WorkspaceFiles chunk"
     },
     {
+      "id": "device-push",
+      "modules": ["src/features/notifications/devicePush.ts"],
+      "reason": "The phone notification watcher starts with bootWatchers. Only registration cleanup is needed for sign-out"
+    },
+    {
       "id": "library-edits",
       "modules": [
         "src/features/mcp/editor.ts",

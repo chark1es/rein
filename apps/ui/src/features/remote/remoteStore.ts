@@ -18,7 +18,7 @@ import {
 import {
   deregisterDeviceAlertsOnSignOut,
   forgetDeviceAlertsOfDeletedAccount,
-} from "@/features/notifications/devicePush";
+} from "@/features/notifications/pushRegistration";
 import type {
   ConnectDevice,
   ConnectDeviceKind,
