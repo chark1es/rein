@@ -50,6 +50,7 @@ import {
 } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
 import { APP_REDIRECT } from "@/lib/legacy";
+import { haptic } from "@/lib/platform/haptic";
 import {
   hostedKeepsOwnRelay,
   hostedRelayUrl,
@@ -3175,6 +3176,7 @@ export async function confirmPairingSas(): Promise<boolean> {
     return false;
   }
   if (outcome === "timedOut") {
+    haptic("error");
     patch({
       sasConfirm: { ...pending, waiting: false },
       error: { kind: "notApproved", params: { name: pending.machineName } },
@@ -3186,6 +3188,7 @@ export async function confirmPairingSas(): Promise<boolean> {
   patch({ sasConfirm: null });
   await refresh();
   if (!stillCurrent()) return false;
+  haptic("success");
   pushToast({
     variant: "success",
     title: i18n.t("shell:remoteToasts.paired", { name: pending.machineName }),

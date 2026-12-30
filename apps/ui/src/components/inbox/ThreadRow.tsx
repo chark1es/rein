@@ -52,6 +52,7 @@ import { projectAbbreviation, projectName } from "@/lib/grouping";
 import { formatAge } from "@/lib/i18n";
 import { isSettled, routeThreadId } from "@/lib/inbox";
 import { type CommandId, isApplePlatform } from "@/lib/keybindings";
+import { haptic } from "@/lib/platform/haptic";
 import {
   openThread,
   prefetchThread,
@@ -377,7 +378,19 @@ function ThreadRowView({
   const AlsoIcon = drag?.verb && drag.alsoVerb ? VERB_ICONS[drag.alsoVerb] : null;
 
   return (
-    <Menu>
+    <Menu
+      onOpenChange={(open, { event, source }) => {
+        // The context trigger opens from the held pointer or Android's
+        // contextmenu event. A tap on More and a keyboard open stay quiet.
+        if (
+          open &&
+          source === "touch" &&
+          (event?.type === "contextmenu" || event?.type === "pointerdown")
+        ) {
+          haptic("impact");
+        }
+      }}
+    >
       <div
         className={cn(
           "q-row",

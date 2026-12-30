@@ -36,6 +36,7 @@ import { useInboxNow } from "@/hooks/use-now";
 import { monogram } from "@/lib/grouping";
 import { formatNumber } from "@/lib/i18n";
 import { inboxForState, needsAttention, routeThreadId, shelfRows } from "@/lib/inbox";
+import { usePhoneDrawn } from "@/lib/platform/phoneDrawn";
 import { openNewThread, toggleProject, useApp } from "@/lib/store/appStore";
 import { groupOf } from "@/lib/threadGroups";
 import { cn } from "@/lib/utils";
@@ -88,6 +89,7 @@ export function PhoneInbox() {
   // "No projects yet" waits for every computer's project list too.
   const projectsLoading = useProjectListsLoading();
   const allEmpty = all.length === 0 && !anyProject && !loading && !projectsLoading;
+  usePhoneDrawn(noComputer || all.length > 0 || anyProject || allEmpty);
   // Back on the Inbox nothing is open, so a closed section or folder reveals
   // nothing; the selection alone only highlights a row that already shows.
   const revealId = routeThreadId(route, selectedId);
