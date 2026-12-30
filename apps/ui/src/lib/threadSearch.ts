@@ -227,8 +227,25 @@ export function rememberSearch(query: string): void {
   if (next.join("\u0000") !== readSearchHistory().join("\u0000")) writeSearchHistory(next);
 }
 
+/** Forgets them all: they are the person's words, and go with the account. */
 export function clearSearchHistory(): void {
-  writeSearchHistory([]);
+  historyCache = null;
+  try {
+    window.localStorage.removeItem(HISTORY_KEY);
+  } catch {
+    // Storage that refuses this refused to keep them, too.
+    historyCache = [];
+  }
+  for (const listener of historyListeners) listener();
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  // Another window searched, or signed out: never written back from memory here.
+  window.addEventListener("storage", ({ key }) => {
+    if (key !== null && key !== HISTORY_KEY) return;
+    historyCache = null;
+    for (const listener of historyListeners) listener();
+  });
 }
 
 export function subscribeSearchHistory(listener: () => void): () => void {

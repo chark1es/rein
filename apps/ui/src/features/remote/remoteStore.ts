@@ -95,6 +95,7 @@ import {
 } from "@/lib/store/cache/instance";
 import { onComputerNamed } from "@/lib/store/computerNamed";
 import { LOCAL_MACHINE, machineIdOf as machineIdOfKey, machineKeyFor } from "@/lib/store/machines";
+import { clearSearchHistory } from "@/lib/threadSearch";
 import { runAccountTeardowns } from "./accountTeardown";
 import {
   type ActiveRemote,
@@ -2190,6 +2191,8 @@ function endLocalSession(): void {
   void forgetSavedThreads();
   // Drafts keep their references, but forget the file bytes.
   forgetSpareBytes();
+  // What was searched for names threads of this account (ADR-321).
+  clearSearchHistory();
   forgetMachineSessions(knownMachineIds());
   clearTicketMachines();
   claimedMachines.clear();

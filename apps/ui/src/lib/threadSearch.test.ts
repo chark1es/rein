@@ -135,6 +135,14 @@ describe("recent searches", () => {
     expect(history.filter((entry) => entry.toLowerCase() === "q5")).toHaveLength(1);
   });
 
+  it("does not write back what another window cleared", () => {
+    rememberSearch("deploy");
+    window.localStorage.removeItem("rein.threadSearchHistory");
+    window.dispatchEvent(new StorageEvent("storage", { key: "rein.threadSearchHistory" }));
+    rememberSearch("release");
+    expect(readSearchHistory()).toEqual(["release"]);
+  });
+
   it("persists per device and survives broken storage", () => {
     rememberSearch("deploy");
     resetSearchHistoryCache();

@@ -50,6 +50,7 @@ import {
   scopedThreadId,
 } from "@/lib/store/machines";
 import { shownThread } from "@/lib/store/pendingPatches";
+import { keptDataTarget } from "@/lib/store/refusals";
 import { inTurnOneByOne } from "@/lib/store/threadTurns";
 import {
   asGroup,
@@ -761,9 +762,11 @@ export type PendingWrite =
 
 /**
  * `behind`: queued while an earlier write in its slot was on its way, so it
- * goes after that one's answer, whatever the row still lists.
+ * goes after that one's answer, whatever the row still lists. `target`: whose it
+ * is (`keptDataTarget`), since `machine` is the same for the computer paired in
+ * that one's place; missing on an entry of an older build.
  */
-type Stored = PendingWrite & { id: string; at: number; behind?: boolean };
+type Stored = PendingWrite & { id: string; at: number; behind?: boolean; target?: string };
 
 const inFlight = new Set<string>();
 /** The queued write on its way to its computer, by slot; one at a time per slot. */
@@ -952,7 +955,9 @@ function livePending(): Stored[] {
   for (const [key, entry] of [...pending]) {
     if (!fresh(entry, now) || replaced(entry, entry.at)) removeEntry(key, entry.id);
   }
-  return [...pending.values()];
+  return [...pending.values()].filter(
+    ({ machine, target }) => target === undefined || target === keptDataTarget(machine),
+  );
 }
 
 /**
@@ -967,6 +972,7 @@ function remember(write: PendingWrite, at: number = Date.now()): string {
     ...write,
     id: `${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}.${pendingSerial}`,
     at,
+    target: keptDataTarget(write.machine),
     ...(busy.has(key) ? { behind: true } : {}),
   };
   const previous = pending.get(key);
@@ -1024,7 +1030,9 @@ function acknowledge(id: string): boolean {
 
 /** The group writes still waiting for a computer; tests read it. */
 export function pendingGroupWrites(): PendingWrite[] {
-  return livePending().map(({ id: _id, at: _at, ...write }) => write as PendingWrite);
+  return livePending().map(
+    ({ id: _id, at: _at, target: _target, ...write }) => write as PendingWrite,
+  );
 }
 
 /** How many retry pauses are held; tests read it. */
