@@ -121,11 +121,15 @@ const PROJECT_CONFIG_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "list_project_action_runs",
 ]);
 
-function needsLocalSpeechGuard(body: ClientRequest): boolean {
+function needsSpeechEpoch(body: ClientRequest, hasLocalSpeech: boolean): boolean {
   return (
-    (body.type === "transcribe_audio" && (body.local_only === true || body.speech_epoch != null)) ||
-    (body.type === "local_speech" && body.request.type === "remove")
+    body.type === "transcribe_audio" &&
+    (hasLocalSpeech || body.local_only === true || body.speech_epoch != null)
   );
+}
+
+function removesSpeechModel(body: ClientRequest): boolean {
+  return body.type === "local_speech" && body.request.type === "remove";
 }
 
 function removesPartialDownload(body: ClientRequest): boolean {
@@ -2343,10 +2347,8 @@ export class ReinClient {
       throw new ReinRequestError(clientProto("unsupported", "localSpeechUnsupported"));
     }
     if (
-      (needsLocalSpeechGuard(body) && !this.localSpeechGuard) ||
-      (body.type === "transcribe_audio" &&
-        (this.localSpeechSupported || body.speech_epoch != null) &&
-        !this.keepsSpeechLocal)
+      (removesSpeechModel(body) && !this.localSpeechGuard) ||
+      (needsSpeechEpoch(body, this.localSpeechSupported) && !this.keepsSpeechLocal)
     ) {
       throw new ReinRequestError(clientProto("unsupported", "localSpeechGuardUnsupported"));
     }
