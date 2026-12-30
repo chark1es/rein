@@ -917,7 +917,12 @@ unknown codes leave it running. A full session queue drops the packet to
 avoid stalling the socket. The affected path recovers through session resume. Logical
 sessions stay resumable in `SecureService` while the relay is away (ADR-090).
 
-Those timers run on the monotonic clock, which stops while a laptop sleeps
+The relay waits up to 10 s for a previous socket to release the computer's
+presence lock. After registration, the credential recheck has a separate
+10 s deadline including its retry. On timeout the relay closes the unchecked
+socket and releases the lock so another connection can take over.
+
+Those connector timers run on the monotonic clock, which stops while a laptop sleeps
 (Linux and macOS), so after a wake they act as though no time passed. Every
 2 s the connector compares how far the wall clock moved with how far the
 monotonic clock did. More than 5 s apart means the computer slept: it pings the

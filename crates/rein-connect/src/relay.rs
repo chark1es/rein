@@ -70,6 +70,10 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a restarting relay tries to deliver its 1012 close.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// One deadline for both credential reads and the retry delay. Bound the
+/// queue for a daemon's presence lock independently of the database too.
+const RECHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How the relay watches one socket it cannot otherwise see.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Liveness {
@@ -2206,6 +2210,14 @@ async fn upgrade_inner(
 /// that may have been revoked staying up.
 async fn credential_still_live(state: &AppState, device_id: Uuid, session_id: Uuid) -> bool {
     #[cfg(test)]
+    {
+        let hold = state.relay.recheck_hold.lock().unwrap().take();
+        if let Some(hold) = hold {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
+    }
+    #[cfg(test)]
     if state
         .relay
         .assume_credentials_live
@@ -2622,7 +2634,13 @@ where
     // offline check must see either our publication or our failed re-check,
     // even when its writer drains before the database answers us.
     let presence = if is_daemon {
-        Some(state.relay.presence_guard(device.id).await)
+        match tokio::time::timeout(RECHECK_TIMEOUT, state.relay.presence_guard(device.id)).await {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                tracing::warn!(device_id = %device.id, "timed out waiting to register a daemon");
+                return SocketEnd::Released;
+            }
+        }
     } else {
         None
     };
@@ -2652,15 +2670,12 @@ where
     // socket was registered, so read it again now that the socket is
     // reachable (ADR-127): either that disconnect saw this socket, or it ran
     // after the commit this read sees.
-    #[cfg(test)]
-    {
-        let hold = state.relay.recheck_hold.lock().unwrap().take();
-        if let Some(hold) = hold {
-            hold.reached.notify_one();
-            hold.release.notified().await;
-        }
-    }
-    if !credential_still_live(&state, device.id, authed.session.id).await {
+    let checked = tokio::time::timeout(
+        RECHECK_TIMEOUT,
+        credential_still_live(&state, device.id, authed.session.id),
+    )
+    .await;
+    if !matches!(checked, Ok(true)) {
         let closed = state.relay.unregister(device.id, connection).await;
         drop(presence);
         state
@@ -2670,7 +2685,7 @@ where
         // Its queue is released, so the writer sends a close and ends.
         let _ = tokio::time::timeout(CLOSE_TIMEOUT * 2, writer).await;
         drop(credential_watch);
-        tracing::info!(device_id = %device.id, "closed a relay socket revoked while it connected");
+        tracing::info!(device_id = %device.id, timed_out = checked.is_err(), "closed a relay socket whose credential could not be confirmed");
         return SocketEnd::Released;
     }
 
@@ -5686,6 +5701,45 @@ mod tests {
             new_task.await.unwrap();
             assert!(rx.try_recv().is_err(), "duplicate presence update");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_recheck_fails_closed_and_releases_the_next_daemon() {
+        let state = inert_state();
+        let daemon = authed("daemon");
+        let device = daemon.device.id;
+        let (watcher, mut rx) = peer(Uuid::now_v7(), daemon.user.id, None, 16);
+        state.relay.register(watcher).await;
+        let (_first, first_task) = spawn_peer(&state, daemon.clone());
+        assert!(next_presence(&mut rx).await.online);
+
+        let stalled = PublicationHold::default();
+        *state.relay.recheck_hold.lock().unwrap() = Some(stalled.clone());
+        let (_second, second_task) = spawn_peer(&state, daemon.clone());
+        stalled.reached.notified().await;
+        let second = connection_of(&state.relay, device).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let started = Instant::now();
+        let (mut third, third_task) = spawn_peer(&state, daemon);
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(connection_of(&state.relay, device).await, second);
+        assert!(
+            rx.try_recv().is_err(),
+            "unchecked socket published presence"
+        );
+
+        // Never release the second socket's database read. The third must
+        // register, pass its own check and serve a frame within the bound.
+        tokio::time::timeout(Duration::from_secs(2), echo(&mut third, "ready"))
+            .await
+            .expect("a stalled re-check blocked the next daemon");
+        assert!(started.elapsed() <= Duration::from_secs(10));
+        assert_ne!(connection_of(&state.relay, device).await, second);
+        assert_eq!(second_task.await.unwrap(), SocketEnd::Released);
+        first_task.await.unwrap();
+        assert!(state.relay.online(device).await);
+        drop(third);
+        third_task.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
