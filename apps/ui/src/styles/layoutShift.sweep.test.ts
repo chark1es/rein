@@ -293,21 +293,41 @@ sweepOrSkip("layout shifts", () => {
   it("keeps the header and the thread list still when the link drops and returns", async () => {
     const page = await open("/t/thr_a");
     const HELD_HERE = ".q-th-head button, .q-side .q-row, .q-side-search";
-    await settle(page, HELD_HERE);
-    const online = await places(page, HELD_HERE);
+    // Connected, with the list and the thread read: what it looks like at rest,
+    // and nothing left that would report the link up again by itself.
     await inApp(
       page,
-      `const now = store.getState();
-      window.__online = now.connection;
-      store.store.setState({ ...now, connection: { ...now.connection, status: "degraded",
-        attempt: 4, downSince: Date.now() - 60000 } });`,
+      `for (let tries = 0; tries < 200; tries++) {
+        const now = store.getState();
+        if (now.connection.status === "online" && now.lastSyncAt !== null && now.logs.thr_a?.loaded) return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error("the app never connected");`,
+    );
+    await settle(page, HELD_HERE);
+    const online = await places(page, HELD_HERE);
+    // Down for a minute, past the 10 s in which rein only says it is
+    // reconnecting (docs/ux.md, section 7). Held until it is let go below: the
+    // mock's own client is still up and may say so.
+    await inApp(
+      page,
+      `window.__online = store.getState().connection;
+      const down = { ...window.__online, status: "degraded", attempt: 4,
+        downSince: Date.now() - 60000 };
+      const hold = () => {
+        const now = store.getState();
+        if (now.connection !== down) store.store.setState({ ...now, connection: down });
+      };
+      window.__letGo = store.store.subscribe(hold);
+      hold();`,
     );
     // The notice is up, and floats.
     await page.locator(".q-notice-float > .q-conn").waitFor({ timeout: 5_000 });
     expect(await places(page, HELD_HERE)).toEqual(online);
     await inApp(
       page,
-      `store.store.setState({ ...store.getState(), connection: window.__online });`,
+      `window.__letGo();
+      store.store.setState({ ...store.getState(), connection: window.__online });`,
     );
     await page.locator(".q-notice-float > .q-conn").waitFor({ state: "detached", timeout: 5_000 });
     expect(await places(page, HELD_HERE)).toEqual(online);
