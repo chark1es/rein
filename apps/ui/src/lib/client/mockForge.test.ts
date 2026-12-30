@@ -220,3 +220,22 @@ describe("the dev mock's stacked pull requests", () => {
     ]);
   });
 });
+
+describe("the dev mock's re-run", () => {
+  const rerun = (forge: MockForge, expected_head?: string) =>
+    call(forge, {
+      type: "forge_rerun_checks",
+      account_id: null,
+      repo,
+      number: 482,
+      ...(expected_head === undefined ? {} : { expected_head }),
+    });
+
+  it("runs nothing for a commit that is not the newest, as the daemon", () => {
+    const forge = new MockForge();
+    const read = rerun(forge);
+    if (read.type !== "forge_checks") throw new Error(read.type);
+    expect(rerun(forge, read.checks.head_sha).type).toBe("forge_checks");
+    expect(() => rerun(forge, "0".repeat(40))).toThrow(/^conflict/);
+  });
+});
