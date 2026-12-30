@@ -4159,6 +4159,40 @@ async fn a_manual_run_binding_the_first_thread_spends_the_returned_once_slot() {
 }
 
 #[tokio::test]
+async fn a_returned_slot_is_not_due_while_a_manual_run_is_starting() {
+    let f = fixture(
+        FakeHarness::new(),
+        Arc::new(ManualClock::at("2026-10-24T12:00:00Z".parse().unwrap())),
+    )
+    .await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            once_at_half_past_two(),
+            ScheduleDestination::ContinueThread,
+        ))
+        .await
+        .unwrap();
+    f.clock.advance(task.next_run_at.unwrap() - f.clock.now());
+    f.manager.fail_next_append("prompt refused");
+    f.service.run_due_settled().await;
+    let gate = f.service.stall_starts(HarnessKind::ClaudeCode);
+    let (service, id) = (f.service.clone(), task.task_id.clone());
+    let manual = tokio::spawn(async move { service.run_now(&id).await });
+    while !lock(&f.service.inner.in_flight).contains(&task.task_id) {
+        tokio::task::yield_now().await;
+    }
+    // Past the retry's deadline the runner would else come back at once, again and again.
+    f.clock.advance(backoff_for(2));
+    assert_eq!(f.service.next_due().await, None);
+    gate.add_permits(1);
+    manual.await.unwrap().unwrap();
+    f.service.run_due_settled().await;
+    assert_eq!(f.service.runs(&task.task_id).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn a_failed_manual_wakeup_keeps_the_original_retry_deadline() {
     let f = fixture(
         FakeHarness::new(),

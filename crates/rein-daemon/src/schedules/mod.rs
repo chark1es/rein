@@ -1094,7 +1094,6 @@ impl ScheduleService {
             });
         }
         let admission_retry = lock(&self.inner.admission_retry).clone();
-        let starting = lock(&self.inner.starting).clone();
         let due: Vec<(ScheduleTaskId, DateTime<Utc>)> = {
             let tasks = self.inner.tasks.lock().await;
             tasks
@@ -1104,10 +1103,10 @@ impl ScheduleService {
                         && !task.schedule.is_webhook()
                         && task.next_run_at.is_some_and(|at| at <= now)
                         && admission_retry.get(&task.task_id).is_none_or(|deadline|*deadline<=now)
+                        // A slot whose run is still starting is that run's to record.
+                        && !self.is_starting(task)
                 })
                 .filter_map(|task| task.next_run_at.map(|at| (task.task_id.clone(), at)))
-                // A slot whose run is still starting is that run's to record.
-                .filter(|(task_id, at)| starting.get(task_id) != Some(at))
                 .collect()
         };
         // Finished runs leave the set as they go.
@@ -1174,6 +1173,23 @@ impl ScheduleService {
             }
         }
         counts
+    }
+
+    /// Whether a run is starting that decides about the armed slot: the slot's
+    /// own, or one by hand while a returned slot waits for its retry.
+    fn is_starting(&self, task: &ScheduleTask) -> bool {
+        let slot = lock(&self.inner.starting).get(&task.task_id).copied();
+        let any = lock(&self.inner.in_flight).contains(&task.task_id);
+        (slot.is_some() && slot == task.next_run_at) || (any && task.once_retry.is_some())
+    }
+
+    /// Takes back a place that no reservation holds yet. The runner can have
+    /// passed over a returned slot meanwhile, so it looks again.
+    fn let_go(&self, task_id: &ScheduleTaskId, trigger: Trigger) {
+        lock(&self.inner.in_flight).remove(task_id);
+        if trigger == Trigger::Manual {
+            self.inner.wake.notify_one();
+        }
     }
 
     fn held(
@@ -1294,7 +1310,6 @@ impl ScheduleService {
             )
         };
         let admission_retry = lock(&self.inner.admission_retry).clone();
-        let starting = lock(&self.inner.starting).clone();
         let previous = self.inner.started_threads.lock().await.clone();
         let scheduled = self
             .inner
@@ -1306,9 +1321,7 @@ impl ScheduleService {
             .filter(|task| !pending_ids.contains(&task.task_id) && !self.held(task, &previous))
             // A slot whose run is still starting is not due again; the run
             // wakes the runner when it records.
-            .filter(|task| {
-                task.next_run_at.is_none() || starting.get(&task.task_id) != task.next_run_at.as_ref()
-            })
+            .filter(|task| !self.is_starting(task))
             .filter_map(|task| task.next_run_at.map(|at|admission_retry.get(&task.task_id).copied().unwrap_or(at).max(at)))
             .min();
         scheduled.into_iter().chain(pending_deadline).min()
@@ -1719,7 +1732,7 @@ impl ScheduleService {
         // has no run in flight. Check it under the same admission so a webhook
         // answer can say "skipped" instead of "accepted".
         if let Some(blocked) = self.blocked_by(&task, trigger).await {
-            lock(&self.inner.in_flight).remove(task_id);
+            self.let_go(task_id, trigger);
             return Err(AdmissionError::Busy(blocked));
         }
         let started_at = self.inner.clock.now();
@@ -1771,7 +1784,7 @@ impl ScheduleService {
                 self.inner.announce(ScheduleEvent::Upserted {
                     task: Box::new(task.clone()),
                 });
-                lock(&self.inner.in_flight).remove(task_id);
+                self.let_go(task_id, trigger);
                 return Err(AdmissionError::StaleSlot);
             }
             task.once_retry_at = None;
@@ -1788,7 +1801,7 @@ impl ScheduleService {
             });
         }
         if let Err(error) = self.persist_intent(&task, &intent, &launch).await {
-            lock(&self.inner.in_flight).remove(task_id);
+            self.let_go(task_id, trigger);
             tracing::warn!(%task_id,%error,"could not persist the dispatch intent");
             if matches!(trigger, Trigger::Scheduled) {
                 self.defer_admission(task_id);
