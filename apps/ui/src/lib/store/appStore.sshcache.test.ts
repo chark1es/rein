@@ -83,6 +83,8 @@ const fake = vi.hoisted(() => {
       stop() {
         client.stopped += 1;
       },
+      // A store of an earlier test still hears the page come into view.
+      reconnectNow: () => undefined,
       seedCursor: () => undefined,
       cursor: () => ({ journalId: null, seq: 0 }),
       replayReady(info: ReadyInfo) {
