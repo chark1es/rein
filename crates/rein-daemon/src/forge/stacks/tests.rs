@@ -29,6 +29,7 @@ struct Forge {
     /// Every write, in order: `merge 1`, `base 2 main`.
     writes: Vec<String>,
     disconnect: Option<tokio::sync::watch::Sender<()>>,
+    reviews_missing: Option<u32>,
 }
 
 fn sha(number: u32) -> String {
@@ -61,6 +62,9 @@ impl Respond for FakeGitHub {
         let (number, action) = rest.split_once('/').unwrap_or((rest, ""));
         let number: u32 = number.parse().unwrap();
         match (request.method.as_str(), action) {
+            ("GET", "reviews") if forge.reviews_missing == Some(number) => {
+                ResponseTemplate::new(403)
+            }
             ("GET", "reviews") => answer(json!([])),
             ("GET", "") => answer(forge.detail(number)),
             ("PATCH", "") => {
@@ -165,6 +169,7 @@ async fn fixture() -> Fixture {
         pulls: vec![pull(1, "a", "main"), pull(2, "b", "a"), pull(3, "c", "b")],
         writes: Vec::new(),
         disconnect: None,
+        reviews_missing: None,
     }));
     let server = MockServer::start().await;
     Mock::given(any())
@@ -271,6 +276,20 @@ async fn closing_the_app_after_the_first_merge_still_retargets_and_merges_the_ne
         fixture.writes(),
         ["merge 1", "base 2 main", "merge 2", "base 3 main"]
     );
+}
+
+#[tokio::test]
+async fn a_known_review_gap_in_the_second_layer_stops_the_first_merge() {
+    let fixture = fixture().await;
+    fixture.forge.lock().unwrap().reviews_missing = Some(2);
+    fixture
+        .merge(
+            &[pin(1, "main"), pin(2, "a")],
+            ForgeLifecycleMergeMethod::Squash,
+        )
+        .await
+        .unwrap_err();
+    assert!(fixture.writes().is_empty());
 }
 
 #[tokio::test]

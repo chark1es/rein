@@ -22550,7 +22550,10 @@ every push, including on Windows. Hooks see the ID as the source ref.
    time is kept with the tree when the tab is left.
 5. **Reviews that were not all read hold what merges, and nothing else.**
    `mayAct` got two acts of its own for that, since closing or approving does
-   not rest on somebody else's approval.
+   not rest on somebody else's approval. A missing GitHub review page
+   leaves the verdict incomplete. The daemon withholds merge, auto-merge
+   and queue entry while keeping the other permitted actions available.
+   Stack preflight checks the selected layers before the first merge.
 6. **Where it goes is on screen, too.** The commit and the whole push address
    stand beside every button that pushes. A branch the daemon knows no
    destination for is not pushed, and no detected remote stands in for it. A

@@ -144,6 +144,56 @@ mod github {
     }
 
     #[tokio::test]
+    async fn missing_reviews_hold_only_actions_that_can_merge() {
+        for (extra, kind, action) in [
+            (
+                json!({}),
+                Kind::Merge,
+                ForgePrLifecycleAction::Merge {
+                    method: ForgeLifecycleMergeMethod::Squash,
+                },
+            ),
+            (
+                json!({"isMergeQueueEnabled":true}),
+                Kind::JoinMergeQueue,
+                ForgePrLifecycleAction::JoinMergeQueue,
+            ),
+            (
+                json!({"viewerCanEnableAutoMerge":true,"mergeStateStatus":"BLOCKED"}),
+                Kind::EnableAutoMerge,
+                ForgePrLifecycleAction::EnableAutoMerge { method: None },
+            ),
+        ] {
+            let (server, client, repo) = server(json!({}), extra).await;
+            assert!(
+                client
+                    .pr_lifecycle(&repo, 42)
+                    .await
+                    .unwrap()
+                    .actions
+                    .contains(&kind)
+            );
+            Mock::given(method("GET"))
+                .and(path(format!("{API}/pulls/42/reviews")))
+                .respond_with(ResponseTemplate::new(403))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let now = client.pr_lifecycle(&repo, 42).await.unwrap();
+            assert_eq!(now.merge_blocked, Some(ForgeMergeBlock::Reviews));
+            assert!(!now.actions.contains(&kind));
+            assert!(now.actions.contains(&Kind::Close));
+            assert!(
+                client
+                    .apply_pr_lifecycle(&repo, 42, HEAD, action)
+                    .await
+                    .is_err()
+            );
+            assert!(writes(&server).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn the_read_offers_only_what_works_now() {
         for (what, repository, extra, actions, block) in [
             (
