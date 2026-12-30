@@ -302,6 +302,26 @@ describe("work kept on this device", () => {
     expect(stored()).toEqual([]);
   });
 
+  it("stays out once purged, also where another window's write was still waiting", async () => {
+    const one = await openPage();
+    const two = await openPage();
+    const mine = await one.reach("journal:a");
+    const theirs = await two.reach("journal:a");
+    two.kept.write(theirs, ["secret.txt"], "holds a secret");
+    two.kept.write(theirs, ["b"], "holds none");
+    one.kept.purge(mine, ["secret.txt"]);
+    // Typed on, before the purge is stored.
+    one.kept.write(mine, ["secret.txt"], "holds a secret, too");
+    await one.kept.flush();
+    await two.kept.flush();
+    expect(stored()).toEqual(["holds none"]);
+    // It stays with that page, which asks before it is left.
+    expect(two.kept.holds(theirs, ["secret.txt"])).toBe(false);
+    // What is noted does not say which file it is.
+    const index = [...(idb.rows("rein-kept-work", "workIndex")?.values() ?? [])];
+    expect(JSON.stringify(index)).not.toContain("secret.txt");
+  });
+
   it("is not touched by an old account's list that arrives after another tab signed in anew", async () => {
     const old = await openPage();
     const asked = old.askedAccount();

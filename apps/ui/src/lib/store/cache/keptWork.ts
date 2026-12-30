@@ -23,6 +23,7 @@
 
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { DRAFT_MAX_AGE_MS, DRAFT_WRITE_DELAY_MS, installDraftFlushHandlers } from "@/lib/drafts";
+import { textPrint } from "@/lib/textPrint";
 import { LOCAL_MACHINE, type MachineKey, sshIdOf } from "../machines";
 import { keptDataAccess, onRefusalsChange } from "../refusals";
 import { type CacheBackend, type CacheRow, indexedDbBackend, WORK } from "./backend";
@@ -104,9 +105,21 @@ const reachedIn = (rows: readonly CacheRow[]) =>
 const CLAIMED = "reply claimed\n";
 type ReplyClaim = CacheRow & { takenBy: string; updatedAt: number };
 
+/**
+ * Beside the work: an entry that must not be stored, whichever window has it
+ * ({@link KeptWork.purge}). Only a print of its key: that is enough to know it by,
+ * and names no computer, folder or file.
+ */
+const KEPT_OUT = "kept out\n";
+type KeptOut = CacheRow & { updatedAt: number };
+const keptOutKey = (key: string): string => `${KEPT_OUT}${textPrint(key)}`;
+const keptOut = (rows: readonly CacheRow[]) =>
+  rows.filter((row) => row.key.startsWith(KEPT_OUT)) as KeptOut[];
+
 const work = (rows: readonly CacheRow[]) =>
   rows.filter(
-    (row) => !isGeneration(row) && ![REACHED, CLAIMED].some((kind) => row.key.startsWith(kind)),
+    (row) =>
+      !isGeneration(row) && ![REACHED, CLAIMED, KEPT_OUT].some((kind) => row.key.startsWith(kind)),
   ) as IndexRow[];
 const claims = (rows: readonly CacheRow[]) =>
   rows.filter((row) => row.key.startsWith(CLAIMED)) as ReplyClaim[];
@@ -215,7 +228,7 @@ async function dropExpired(): Promise<void> {
       const stays = reachedIn(rows).filter(
         (row) => isExpired(row) && !row.dropped && here.has(row.target),
       );
-      const over = [...claims(rows), ...reachedIn(rows)].filter(
+      const over = [...claims(rows), ...keptOut(rows), ...reachedIn(rows)].filter(
         (row) => isExpired(row) && !stays.some(({ key }) => key === row.key),
       );
       const drop = [...expired, ...over].flatMap(bothRows);
@@ -575,7 +588,11 @@ export type KeptWork<T> = {
    * latest word (`pending`), and the database hears them in order.
    */
   remove: (owner: WorkOwner, parts: readonly string[]) => void;
-  /** Removes an entry whichever window wrote it: it may hold what must not be stored at all. */
+  /**
+   * Removes an entry whichever window wrote it, and keeps it out for a month from
+   * now: it may hold what must not be stored at all, and another window may be
+   * about to write it again.
+   */
   purge: (owner: WorkOwner, parts: readonly string[]) => void;
   /** Whether the last value written is stored, so that a reload finds it. */
   holds: (owner: WorkOwner, parts: readonly string[]) => boolean;
@@ -654,6 +671,7 @@ export function createKeptWork<T>(
     const value = isAllowed ? given : null;
     return inTurn(async ({ backend }) => {
       let settled = false;
+      let isKeptOut = false;
       written += 1;
       const revision = `${page}-${written}`;
       const wrote = await backend.change("workIndex", (rows) => {
@@ -665,12 +683,23 @@ export function createKeptWork<T>(
         // be lost, and a removal must still find what it left.
         const isOurs =
           !there ||
-          whoever ||
           there.revision === seen.get(key)?.revision ||
           there.revision.startsWith(`${page}-`);
+        const drop = there ? bothRows(there) : [];
+        if (whoever) {
+          settled = true;
+          const row: KeptOut = { key: keptOutKey(key), updatedAt: Date.now() };
+          return { drop, put: [{ store: "workIndex", row }] };
+        }
         if (value === null) {
           settled = true;
-          return there && isOurs ? { drop: bothRows(there) } : null;
+          return there && isOurs ? { drop } : null;
+        }
+        // It stays in the page, which asks before it is left.
+        isKeptOut = keptOut(rows).some((row) => row.key === keptOutKey(key));
+        if (isKeptOut) {
+          settled = true;
+          return drop.length > 0 ? { drop } : null;
         }
         if (!isOurs) return null;
         const size = sizeOf(value);
@@ -701,7 +730,7 @@ export function createKeptWork<T>(
         };
       });
       if (wrote) {
-        if (value === null) seen.delete(key);
+        if (value === null || isKeptOut) seen.delete(key);
         else seen.set(key, { revision, owner });
         tellWindows([key]);
       } else if (settled && value !== null) seen.delete(key);
@@ -731,7 +760,8 @@ export function createKeptWork<T>(
     const key = keyOf(owner, parts);
     clock += 1;
     touched.set(key, clock);
-    pending.set(key, { owner, value, whoever });
+    // What is typed after a purge does not take its place: it stays out.
+    pending.set(key, { owner, value, whoever: whoever || pending.get(key)?.whoever === true });
   }
 
   async function readAll(owner: WorkOwner, parts: readonly string[]): Promise<KeptEntry<T>[]> {
