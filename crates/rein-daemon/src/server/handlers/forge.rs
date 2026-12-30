@@ -293,7 +293,31 @@ pub(crate) fn account(state: &AppState, request: &ClientRequest) -> Result<Accou
                 .map_err(crate::jira::into_proto)?;
             Ok(Account::Jira(jira(&project.account_id)?, Some(project)))
         }
-        ForgeGetPrStack {
+        ForgeGetPrLifecycle {
+            account_id, repo, ..
+        }
+        | ForgeApplyPrLifecycle {
+            account_id, repo, ..
+        }
+        | ForgeListPrArtifacts {
+            account_id, repo, ..
+        }
+        | ForgeOpenPrArtifact {
+            account_id, repo, ..
+        }
+        | ForgeReadPrArtifact {
+            account_id, repo, ..
+        }
+        | ForgeGetPrReviewTools {
+            account_id, repo, ..
+        }
+        | ForgeListPrChoices {
+            account_id, repo, ..
+        }
+        | ForgeWritePr {
+            account_id, repo, ..
+        }
+        | ForgeGetPrStack {
             account_id, repo, ..
         }
         | ForgeMergePrStack {

@@ -1515,6 +1515,35 @@ impl Sink<Message> for SecureSocket {
 #[derive(Clone)]
 pub struct Permission(Arc<dyn Fn() -> Result<(), ProtoError> + Send + Sync>);
 
+tokio::task_local! {
+    static REQUEST_PERMISSION: Option<Permission>;
+}
+
+/// Recheck the initiating request at the point of mutation. Services also run
+/// outside client requests, for example during scheduled workspace cleanup.
+pub(crate) fn check_effect() -> Result<(), ProtoError> {
+    REQUEST_PERMISSION
+        .try_with(|p| p.as_ref().map_or(Ok(()), Permission::check))
+        .unwrap_or(Ok(()))
+}
+
+/// Carry the initiating request across a blocking-pool handoff.
+pub(crate) fn checked_worker<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let permission = REQUEST_PERMISSION.try_with(Clone::clone).ok().flatten();
+    move || REQUEST_PERMISSION.sync_scope(permission, work)
+}
+
+pub(crate) async fn checked_task<T>(
+    permission: Option<Permission>,
+    work: impl Future<Output = T>,
+) -> T {
+    let checked = rein_forge::with_request_check(
+        || check_effect().map_err(|e| rein_forge::ForgeError::Conflict(e.message)),
+        work,
+    );
+    REQUEST_PERMISSION.scope(permission, checked).await
+}
+
 impl Permission {
     fn new(check: impl Fn() -> Result<(), ProtoError> + Send + Sync + 'static) -> Self {
         Self(Arc::new(check))
@@ -1784,58 +1813,6 @@ impl Connection {
             metadata,
         );
     }
-
-    /// Runs one text generation request off the read loop.
-    ///
-    /// The provider may take its whole timeout to answer, and the connection
-    /// must keep answering other requests meanwhile. The reply is framed here
-    /// and sent when the work finishes; nothing about it depends on the loop.
-    fn spawn_text_generation(&self, id: u64, request: ClientRequest) {
-        let state = self.state.clone();
-        let origin = self.origin.clone();
-        let tx = self.replies();
-        let frame_limit = self.frame_limit();
-        tokio::spawn(async move {
-            let result = handlers::text_generation::off_loop(&state, &origin, request).await;
-            let frame = match result {
-                Ok(body) => response_frame(id, body, frame_limit),
-                Err(error) => error_frame(id, error),
-            };
-            let _ = tx.send(frame).await;
-        });
-    }
-
-    /// Runs title generation and peer moves off the read loop (ADR-112, ADR-176).
-    fn spawn_thread_request(&self, id: u64, request: ClientRequest) {
-        let state = self.state.clone();
-        let origin = self.origin.clone();
-        let tx = self.replies();
-        let frame_limit = self.frame_limit();
-        tokio::spawn(async move {
-            let result = handlers::thread_extras::thread_off_loop(&state, &origin, request).await;
-            let frame = match result {
-                Ok(body) => response_frame(id, body, frame_limit),
-                Err(error) => error_frame(id, error),
-            };
-            let _ = tx.send(frame).await;
-        });
-    }
-
-    /// Answers `TerminalShells` from its own task (see `handle_frame`).
-    fn spawn_terminal_shells(&self, id: u64, host: rein_protocol::HostId) {
-        let terminals = Arc::clone(&self.state.terminals);
-        let tx = self.replies();
-        let frame_limit = self.frame_limit();
-        tokio::spawn(async move {
-            let frame = match terminals.shells(&host).await {
-                Ok(shells) => {
-                    response_frame(id, ResponseBody::TerminalShells { shells }, frame_limit)
-                }
-                Err(error) => error_frame(id, error.into_proto()),
-            };
-            let _ = tx.send(frame).await;
-        });
-    }
 }
 
 /// What one send under a client message id produced, or the refusal the
@@ -2035,6 +2012,7 @@ async fn create_thread_for_client(
     let manager = Arc::clone(&state.manager);
     let task_state = state.clone();
     let task_origin = origin.clone();
+    let permission = REQUEST_PERMISSION.try_with(Clone::clone).ok().flatten();
     let outcome = state
         .thread_starts
         .run(
@@ -2049,13 +2027,16 @@ async fn create_thread_for_client(
                 })
             },
             move || async move {
-                create_thread_recorded(&task_state, &task_origin, request, group, on)
-                    .await
-                    .map(|created| crate::thread_starts::StartedThread {
-                        thread_id: created.thread_id,
-                        turn_id: Some(created.turn_id),
-                        summary: Some(created.summary),
-                    })
+                checked_task(
+                    permission,
+                    create_thread_recorded(&task_state, &task_origin, request, group, on),
+                )
+                .await
+                .map(|created| crate::thread_starts::StartedThread {
+                    thread_id: created.thread_id,
+                    turn_id: Some(created.turn_id),
+                    summary: Some(created.summary),
+                })
             },
         )
         .await
@@ -2121,6 +2102,7 @@ async fn create_thread_recorded(
             .worktree
             .as_ref()
             .is_some_and(rein_protocol::WorktreeRequest::is_requested);
+    check_effect()?;
     let mut created = match &on {
         Some(on) => create_thread_on_pull_request(state, request, on).await?,
         None => state
@@ -2212,6 +2194,7 @@ async fn create_thread_on_pull_request(
     } else {
         format!("{}\n\n{}", request.prompt.trim_end(), start.context)
     };
+    check_effect()?;
     let created = state
         .manager
         .create_thread_on_pull_request(request, start.base)
@@ -2782,35 +2765,12 @@ impl Connection {
             return Some(self.handle_once(id, action_id, *request, timer).await);
         }
 
-        // Text generation can take tens of seconds. Run it in its own task so
-        // this connection keeps answering everything else, and send the framed
-        // reply when it finishes.
-        if handlers::text_generation::runs_off_loop(&body) {
-            self.spawn_text_generation(id, body);
-            return None;
+        if let Some(error) =
+            handlers::skills::defers_reply(&body).and_then(|host| self.local_host_error(host))
+        {
+            return Some(refused(timer, id, error));
         }
-
-        // Regenerating a title waits for the title model the same way.
-        if matches!(
-            &body,
-            ClientRequest::RegenerateThreadTitle { .. }
-                | ClientRequest::ThreadMoveOptions { .. }
-                | ClientRequest::MoveThreadToComputer { .. }
-                | ClientRequest::CancelThreadMove { .. }
-        ) {
-            self.spawn_thread_request(id, body);
-            return None;
-        }
-
-        // Shell detection can wait seconds on `wsl.exe` (Windows). Answer it
-        // from its own task so keystrokes and attaches on this socket do not
-        // queue behind it.
-        if let ClientRequest::TerminalShells { host } = body {
-            self.spawn_terminal_shells(id, host);
-            return None;
-        }
-
-        if reads::waits_for_saves(&body) {
+        if reads::deferred(&body) {
             return self.after_saves(id, text.len(), body);
         }
 
@@ -2872,25 +2832,6 @@ impl Connection {
             return None;
         }
 
-        // Adding a skills.sh package runs the skills CLI, which downloads;
-        // answer it from its own task so this socket keeps serving frames.
-        if let Some(host) = handlers::skills::defers_reply(&body) {
-            if let Some(error) = self.local_host_error(host) {
-                return Some(refused(timer, id, error));
-            }
-            let skills = Arc::clone(&self.state.skills);
-            let tx = self.replies();
-            let frame_limit = self.frame_limit();
-            tokio::spawn(async move {
-                let frame = match handlers::skills::handle_deferred(skills, body).await {
-                    Ok(body) => response_frame(id, body, frame_limit),
-                    Err(error) => error_frame(id, error),
-                };
-                let _ = tx.send(frame).await;
-            });
-            return None;
-        }
-
         if let Some(job) = reads::Job::of(&body) {
             if let Some(error) = job.host().and_then(|host| self.local_host_error(host)) {
                 return Some(refused(timer, id, error));
@@ -2939,100 +2880,6 @@ impl Connection {
         }
 
         let result: Result<ResponseBody, ProtoError> = match handlers::Service::of(&body) {
-            // A probe starts a process and can take seconds. It answers from its
-            // own task, so this socket keeps serving frames meanwhile.
-            // A Limits read can wait on CLIs, proxies and connect for tens
-            // of seconds; it answers from its own task too, so a prompt or a
-            // usage read sent meanwhile on this socket is not held behind it.
-            Some(_) if handlers::account_limits::defers_reply(&body) => {
-                let state = self.state.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                tokio::spawn(async move {
-                    let frame = match handlers::account_limits::handle_deferred(&state, body).await
-                    {
-                        Ok(body) => response_frame(id, body, frame_limit),
-                        Err(error) => error_frame(id, error),
-                    };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
-            // A 1Password status probe or reference check can wait on an
-            // approval prompt; it answers from its own task (ADR-151).
-            Some(_) if handlers::secrets::defers_reply(&body) => {
-                let state = self.state.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                tokio::spawn(async move {
-                    let frame = match handlers::secrets::handle_deferred(&state, body).await {
-                        Ok(body) => response_frame(id, body, frame_limit),
-                        Err(error) => error_frame(id, error),
-                    };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
-            // A PR action is several forge calls, and a merge can wait for the
-            // forge to work out whether it is allowed.
-            Some(_) if handlers::pr_actions::defers_reply(&body) => {
-                let state = self.state.clone();
-                let origin = self.origin.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                tokio::spawn(async move {
-                    let frame =
-                        match handlers::pr_actions::handle_deferred(&state, &origin, body).await {
-                            Ok(body) => response_frame(id, body, frame_limit),
-                            Err(error) => error_frame(id, error),
-                        };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
-            // Opening an artifact downloads it from the forge.
-            Some(_) if handlers::pr_artifacts::defers_reply(&body) => {
-                let state = self.state.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                tokio::spawn(async move {
-                    let frame = match handlers::pr_artifacts::handle_deferred(&state, body).await {
-                        Ok(body) => response_frame(id, body, frame_limit),
-                        Err(error) => error_frame(id, error),
-                    };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
-            // So is a review: every line comment can be a request of its own.
-            Some(_) if handlers::pr_review::defers_reply(&body) => {
-                let state = self.state.clone();
-                let origin = self.origin.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                tokio::spawn(async move {
-                    let frame =
-                        match handlers::pr_review::handle_deferred(&state, &origin, body).await {
-                            Ok(body) => response_frame(id, body, frame_limit),
-                            Err(error) => error_frame(id, error),
-                        };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
-            Some(_) if handlers::acp_agents::defers_reply(&body) => {
-                let state = self.state.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                tokio::spawn(async move {
-                    let frame = match handlers::acp_agents::handle_deferred(&state, body).await {
-                        Ok(body) => response_frame(id, body, frame_limit),
-                        Err(error) => error_frame(id, error),
-                    };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
             Some(service) => service.handle(self, body).await,
             None => match body {
                 ClientRequest::Hello {
@@ -3285,9 +3132,6 @@ impl Connection {
                         self.state.manager.get_thread(&thread_id, since_seq).await
                     };
                     thread_response(page)
-                }
-                request @ ClientRequest::CreateThread { .. } => {
-                    create_thread_for_client(&self.state, &self.origin, request).await
                 }
                 ClientRequest::ForkThread { thread_id, turn_id } => {
                     match self.state.manager.fork_thread(&thread_id, &turn_id).await {
@@ -4148,6 +3992,11 @@ impl Connection {
                 }
             }
         };
+        if let Err(error) =
+            crate::remote::authorize_scopes(&self.state.devices, &self.origin, &request)
+        {
+            return refused(timer, id, error);
+        }
         let outcome = match handlers::Service::of(&request) {
             Some(service) => service.handle(self, request).await,
             None => self.thread_action(request).await,
@@ -5266,7 +5115,7 @@ where
     T: Send + 'static,
     F: FnOnce(&FsService) -> Result<T, FsError> + Send + 'static,
 {
-    tokio::task::spawn_blocking(move || work(&fs))
+    tokio::task::spawn_blocking(checked_worker(move || work(&fs)))
         .await
         .map_err(|error| {
             ProtoError::plain(
@@ -8585,6 +8434,29 @@ mod tests {
             write_outbound(&mut sink, item, false, None).await.unwrap();
         }
         assert!(recording.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn old_thread_starts_also_wait_for_accepted_saves() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut conn, _rx) = replay_connection(&state, 4);
+        let body: ClientRequest = serde_json::from_value(json!({
+            "type":"create_thread","host":"host_replay_test","harness":"codex",
+            "workspace_path":"/work","prompt":"start","model":"model","attachments":[]
+        }))
+        .unwrap();
+        assert!(reads::deferred(&body));
+        let held = conn.reads.turn(true);
+        let gate = reads::Gate::new(&conn, &body).unwrap();
+        let wait = conn.reads.after_saves(1, 1, &body, &gate).unwrap();
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut wait)
+                .await
+                .is_err()
+        );
+        drop(held);
+        drop(wait.await);
     }
 
     #[tokio::test]

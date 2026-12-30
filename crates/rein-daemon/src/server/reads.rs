@@ -319,6 +319,7 @@ impl Work {
         let pending: Vec<_> = self
             .active
             .iter()
+            .filter(|_| waits_for_saves(body) || matches!(body, ClientRequest::FsSearch { .. }))
             .filter(|a| a.write && a.root.has_changed().is_ok())
             .cloned()
             .collect();
@@ -371,11 +372,12 @@ pub(super) fn busy(id: u64) -> String {
 }
 
 // All requests which can wait on file order enter here or through Job.
-// Thread moves have extra scope requirements and never enter this queue.
+// Thread moves additionally require an account app or administrator.
 pub(super) struct Gate {
     state: AppState,
     origin: SessionOrigin,
     scope: rein_protocol::PairScope,
+    account_or_admin: bool,
     thread: Option<rein_protocol::ThreadId>,
     generation: watch::Receiver<()>,
     tx: ReplySender,
@@ -409,6 +411,10 @@ impl Gate {
             state: conn.state.clone(),
             origin: conn.origin.clone(),
             scope: body.required_scope(),
+            account_or_admin: matches!(
+                body,
+                ThreadMoveOptions { .. } | MoveThreadToComputer { .. } | CancelThreadMove { .. }
+            ),
             thread,
             generation: conn.reads.generation.subscribe(),
             tx: conn.replies(),
@@ -428,6 +434,7 @@ impl Gate {
         let generation = self.generation.clone();
         let origin = self.origin.clone();
         let scope = self.scope;
+        let account_or_admin = self.account_or_admin;
         let account = self.account.clone();
         let paired = self.tx.paired.clone();
         Some(Permission::new(move || {
@@ -440,6 +447,12 @@ impl Gate {
                 ));
             }
             crate::remote::authorize_scope(&state.devices, &origin, scope)?;
+            if account_or_admin && !crate::remote::account_or_admin(&state.devices, &origin) {
+                return Err(ProtoError::plain(
+                    ProtoErrorCode::Forbidden,
+                    "moving threads requires an account app or administrator",
+                ));
+            }
             account.publish(&state, |result| result)
         }))
     }
@@ -459,6 +472,14 @@ impl Gate {
             return Err(ProtoError::plain(
                 ProtoErrorCode::Forbidden,
                 "this session has ended",
+            ));
+        }
+        if self.account_or_admin
+            && !crate::remote::account_or_admin(&self.state.devices, &self.origin)
+        {
+            return Err(ProtoError::plain(
+                ProtoErrorCode::Forbidden,
+                "moving threads requires an account app or administrator",
             ));
         }
         crate::remote::authorize_scope(&self.state.devices, &self.origin, self.scope)?;
@@ -513,11 +534,72 @@ pub(super) fn waits_for_saves(body: &ClientRequest) -> bool {
         || handlers::pr_stacks::defers_reply(body)
         || matches!(
             body,
-            ClientRequest::CreateThread {
-                start_id: Some(_),
-                ..
-            } | ClientRequest::StartOnPullRequest { .. }
+            ClientRequest::CreateThread { .. }
+                | ClientRequest::StartOnPullRequest { .. }
+                | ClientRequest::MoveThreadToComputer { .. }
         )
+}
+
+// All deferred jobs share admission and publication. Only checkout-dependent
+// ones wait for saves. Stream setup and ordered input stay on their own paths.
+pub(super) fn deferred(body: &ClientRequest) -> bool {
+    waits_for_saves(body)
+        || handlers::pr_actions::defers_reply(body)
+        || handlers::pr_artifacts::defers_reply(body)
+        || handlers::pr_review::defers_reply(body)
+        || handlers::account_limits::defers_reply(body)
+        || handlers::secrets::defers_reply(body)
+        || handlers::acp_agents::defers_reply(body)
+        || handlers::text_generation::runs_off_loop(body)
+        || handlers::skills::defers_reply(body).is_some()
+        || matches!(
+            body,
+            ClientRequest::TerminalShells { .. }
+                | ClientRequest::RegenerateThreadTitle { .. }
+                | ClientRequest::ThreadMoveOptions { .. }
+                | ClientRequest::CancelThreadMove { .. }
+        )
+}
+
+async fn dispatch(
+    state: &AppState,
+    origin: &SessionOrigin,
+    body: ClientRequest,
+) -> Result<ResponseBody, ProtoError> {
+    use handlers::*;
+    match body {
+        ClientRequest::TerminalShells { host } => state
+            .terminals
+            .shells(&host)
+            .await
+            .map(|shells| ResponseBody::TerminalShells { shells })
+            .map_err(|e| e.into_proto()),
+        ClientRequest::RegenerateThreadTitle { .. }
+        | ClientRequest::ThreadMoveOptions { .. }
+        | ClientRequest::MoveThreadToComputer { .. }
+        | ClientRequest::CancelThreadMove { .. } => {
+            thread_extras::thread_off_loop(state, origin, body).await
+        }
+        _ if text_generation::runs_off_loop(&body) => {
+            text_generation::off_loop(state, origin, body).await
+        }
+        _ if skills::defers_reply(&body).is_some() => {
+            skills::handle_deferred(state.skills.clone(), body).await
+        }
+        _ if account_limits::defers_reply(&body) => {
+            account_limits::handle_deferred(state, body).await
+        }
+        _ if secrets::defers_reply(&body) => secrets::handle_deferred(state, body).await,
+        _ if pr_actions::defers_reply(&body) => {
+            pr_actions::handle_deferred(state, origin, body).await
+        }
+        _ if pr_artifacts::defers_reply(&body) => pr_artifacts::handle_deferred(state, body).await,
+        _ if pr_review::defers_reply(&body) => {
+            pr_review::handle_deferred(state, origin, body).await
+        }
+        _ if acp_agents::defers_reply(&body) => acp_agents::handle_deferred(state, body).await,
+        _ => create_thread_for_client(state, origin, body).await,
+    }
 }
 
 impl Connection {
@@ -552,7 +634,7 @@ impl Connection {
                 _ = cancel.changed() => return,
                 permits = saved => permits,
             };
-            let result = async {
+            let result = checked_task(gate.permission(), async {
                 let workspace = gate.ready_workspace().await?;
                 match task {
                     Task::Worktree(deferred) => {
@@ -573,9 +655,9 @@ impl Connection {
                     Task::Request(body) if handlers::pr_stacks::defers_reply(&body) => {
                         handlers::pr_stacks::handle_deferred(&state, &origin, body).await
                     }
-                    Task::Request(body) => create_thread_for_client(&state, &origin, body).await,
+                    Task::Request(body) => dispatch(&state, &origin, body).await,
                 }
-            }
+            })
             .await;
             let _ = gate.answer(id, outcome_frame(id, result, limit)).await;
         });
@@ -720,7 +802,7 @@ impl Connection {
             let outcome = tokio::select! {
                 biased;
                 _ = cancel.changed(), if !write => return,
-                result = execute => result,
+                result = checked_task(gate.permission(), execute) => result,
             };
 
             drop(input);
