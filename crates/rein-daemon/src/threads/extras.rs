@@ -424,9 +424,35 @@ impl ThreadManager {
         drop(parent_gate);
         #[cfg(test)]
         self.inner.pause_side_chat_send().await;
+        // A failed send can leave a copy whose source turn was edited
+        // away before the person tried again. Check the parent, not the
+        // copy, and keep another cut out until the retry is journaled.
+        let retry_guard = if forked_summary.is_none() {
+            let guard = self.inner.rewind_lock.lock().await;
+            let turns = self
+                .inner
+                .journal
+                .read_turns_for(thread_id, crate::journal::TurnRead::Outline)
+                .await
+                .map_err(|error| ManagerError::Internal(error.to_string()))?;
+            if !turns
+                .iter()
+                .any(|turn| turn.turn_id == turn_id && turn.forkable())
+            {
+                return Err(ManagerError::Refused {
+                    message: "The message this side question was about is no longer in the thread."
+                        .into(),
+                    hint: Some("Ask from a message that is still in the thread.".into()),
+                });
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let sent = self
             .send_message(&side_id, question.to_owned(), Vec::new())
             .await;
+        drop(retry_guard);
         // Sent, the side chat holds its question; failed, a retry may reuse it.
         drop(asking);
         sent?;
@@ -544,7 +570,7 @@ impl Inner {
             };
             let last = self
                 .journal
-                .read_journaled_turns(&candidate)
+                .read_turns_for(&candidate, crate::journal::TurnRead::Outline)
                 .await
                 .ok()
                 .and_then(|turns| turns.last().map(|turn| turn.turn_id.clone()));
@@ -565,7 +591,7 @@ impl Inner {
         };
         let turns = self
             .journal
-            .read_journaled_turns(thread_id)
+            .read_turns_for(thread_id, crate::journal::TurnRead::Outline)
             .await
             .map_err(|error| ManagerError::Internal(error.to_string()))?;
         turns

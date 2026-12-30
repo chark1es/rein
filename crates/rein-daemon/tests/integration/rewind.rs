@@ -1235,12 +1235,10 @@ async fn codex_reverts_the_prompt_it_really_accepted_not_a_local_index() {
     wait_turn(&mut events).await;
 
     let expected = fixture
-        .manager
-        .thread_meta(&created.thread_id)
+        .journal
+        .provider_turn(&created.thread_id, &c_turn)
         .await
-        .expect("meta")
-        .provider_turns
-        .get(c_turn.as_str())
+        .expect("boundary")
         .and_then(|turn| turn.turn_id.clone())
         .expect("C's provider turn was recorded");
     fixture
@@ -1296,8 +1294,7 @@ async fn a_codex_prompt_without_its_own_boundary_rewinds_by_handoff() {
             .into_iter()
             .find(|meta| meta.thread_id == created.thread_id)
             .expect("the thread's meta");
-        meta.provider_turns.remove(a_turn.as_str());
-        meta.provider_turns.remove(b_turn.as_str());
+        meta.provider_turns = rein_daemon::journal::ProviderTurns::Remove(vec![a_turn, b_turn]);
         fixture
             .journal
             .upsert_thread(&meta)
@@ -1316,15 +1313,14 @@ async fn a_codex_prompt_without_its_own_boundary_rewinds_by_handoff() {
         .send_message(&created.thread_id, "C".into(), Vec::new())
         .await
         .expect("send C");
-    let (_c_item, _c_turn) = next_user_item(&mut events).await;
+    let (_c_item, c_turn) = next_user_item(&mut events).await;
     wait_turn(&mut events).await;
-    let c_boundary = reopened
-        .thread_meta(&created.thread_id)
+    let c_boundary = fixture
+        .journal
+        .provider_turn(&created.thread_id, &c_turn)
         .await
-        .expect("meta")
-        .provider_turns
-        .values()
-        .find_map(|boundary| boundary.turn_id.clone());
+        .unwrap()
+        .and_then(|boundary| boundary.turn_id);
     assert!(c_boundary.is_some(), "C recorded its own boundary");
 
     let plan = reopened
@@ -1700,12 +1696,10 @@ async fn a_boundary_from_an_abandoned_session_is_not_native() {
     let (c_item, _) = next_user_item(&mut events).await;
     wait_turn(&mut events).await;
     let old_session = fixture
-        .manager
-        .thread_meta(&created.thread_id)
+        .journal
+        .provider_turn(&created.thread_id, &b_turn)
         .await
-        .expect("meta")
-        .provider_turns
-        .get(b_turn.as_str())
+        .expect("boundary")
         .and_then(|boundary| boundary.provider_session.clone())
         .expect("B's boundary names its session");
 

@@ -22420,6 +22420,52 @@ translation is long. A floating card covers part of the page until it is answere
 system with classic scrollbars, centred pages lose a bar's width on both sides. WebKit reports no layout
 shifts, so macOS and iOS are covered only by what they share with Chromium.
 
+## ADR-300: A send writes only its own provider boundary
+
+**Status:** accepted. Extends ADR-124.
+
+### Context
+
+A provider can name the exact message or turn where a conversation should resume after an edit.
+The journal stored each boundary separately, but loaded every one at startup and encoded them
+all again when appending even a single piece of streamed text. A cold row cache also caused a
+complete rewrite.
+
+### Decision
+
+Keep the boundaries in SQLite. An accepted prompt upserts one, a rewind or context handoff
+removes the discarded turns, and only an explicit replacement can clear the set. Stage each
+change on a copy for one transaction with its thread row and any events, marks and receipt.
+Read the requested turn by key and check its session before offering a native rewind. On the
+first write to an older row, move its inline map in the same transaction. Existing keyed rows win.
+
+A provider can still hold turns an edit removed from the journal. Check for a pending rewind
+both when creating a fork and at its first start. If one is pending, give the fork the visible
+history as a handoff. A delivery clears only the edit it carried, before releasing its completion.
+Record the provider's acceptance before saving its rewind boundary. If the boundary write
+fails, retry that write while the attempt owns the turn. Continue can then tell that the
+provider already has the prompt. Stop can finish from a completion waiting on this write,
+even if the provider has retired the turn and will never send another completion.
+A session that rejects saved history loses its right to record a boundary or clear a handoff.
+Keep the thread locked through the fallback write, even when the replacement uses the same provider.
+
+Compare summary inputs, including time-dependent fields, against the last published summary
+before copying the model catalogue and other large fields. Update that snapshot only after
+the write and the publication it authorises succeed.
+
+Store the event kind, turn, prompt and rewind keys with the wire sequence in a separate table.
+Insert, update and delete triggers keep it in step with all writers, including earlier daemons. The
+existing thread and sequence index gives the order. Older events are projected on demand
+until background upkeep catches up. This lets a tail read, a fork or a reconnect decide which
+events to load without parsing discarded tool output.
+
+### Consequences
+
+Each wire event costs one small additional row. The manager keeps one summary per published
+thread. A native rewind and a provider-specific prompt suggestion each need a keyed read.
+A missing boundary still means a handoff. An interrupted write can invalidate the thread
+row cache without ever reconstructing or replacing provider history from memory.
+
 ## ADR-304: The shells bound the wait for a usable first screen
 
 **Status** Accepted. Extends ADR-120, ADR-221 and ADR-261.

@@ -207,7 +207,8 @@ Subagent sa_… (Review the diff) in child thread th_… [completed]:
   automatic ends the hold, so a message from an outside agent with a grant, or
   the parent agent's own follow-up when the parent is itself a subagent, counts
   too. A schedule or PR watch firing there does not count. Stop does not stop the children themselves;
-  cancel them from the parent's card.
+  cancel them from the parent's card. If rein cannot save the hold, it still requests the stop,
+  warns you that automatic work may resume after a restart and retries the save.
 - The child's answer sits between rein's two fence lines. A line of the child's
   own that copies one of them is indented with `> `, so the fence ends only
   where rein ends it; what is inside can still say anything, so the parent is

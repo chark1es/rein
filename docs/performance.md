@@ -78,13 +78,20 @@ otherwise load it lazily (see below).
   transcripts.
 - **A long thread opens at its newest turns (ADR-229).** The client asks for the newest 20 turns,
   or 6 on a slow link, with `get_thread` and `tail_turns` when the daemon advertises `hello.thread_tail`.
-  The daemon cuts where no turn was running, so each turn arrives whole, and
-  says where older events end (`earlier`). A quiet line at the top of the thread reads the 20
-  turns before when it scrolls into view, and the store puts them in front of what is shown. So
-  opening a thread costs what is on screen, not the thread's age: a 2,000-turn thread opens from
-  one page instead of hundreds. The newest turns always include any card still waiting for an
-  answer, and the compaction that folds streamed pieces holds the journal's writer for tens of
-  milliseconds per batch. An older daemon sends the whole thread, as before.
+  To find the cut, the daemon reads small event headers without parsing discarded tool
+  output (ADR-300). Background upkeep fills these in for older journals. Until then the
+  daemon reads missing headers from the stored events. It cuts where no turn was running,
+  so each turn arrives whole, and says where older events end (`earlier`). A quiet line at the
+  top of the thread reads the previous 20 turns when it scrolls into view. The store puts them
+  in front of what is shown. So opening a thread costs what is on screen, not the thread's age.
+  The newest turns always include any card still waiting for an
+  answer. An older daemon sends the whole thread, as before.
+- **The journal can serve reads during a write.** Recall, pull request links and discovery of
+  replies ready for compaction use a separate reader on disk. Each compaction batch checks
+  the cursor again on the writer before deleting any streamed pieces. A fork reads the
+  retained replies, including late updates to earlier turns. An edit reads prompt order and
+  earlier cuts and loads the selected message with its attachments. While an edit is waiting
+  to reach the provider, forks start with the history still visible in rein.
 - **A search far back takes few round trips.** Find reads older pages until its text turns up, and
   each page asks for twice as many turns as the last (20, 40, 80, then 160). On a slow link the pages
   stay at 20, so a changed query does not wait behind a long answer.
@@ -238,10 +245,12 @@ otherwise load it lazily (see below).
 - **The daemon writes in batches.** Streamed text is gathered for up to 50 ms before it is
   journaled, so a reply costs a few commits a second; the journal runs in write-ahead-log mode
   and does not wait for the disk on every commit; a thread row and its summary are written only
-  when they change; summaries a newer one replaced are compacted (ADR-124); and once a reply's
-  whole text is journaled, its streamed pieces are folded down to the first (ADR-229). A finished tool call keeps its first
-  and last row, and an agent that reports the same running call again writes nothing (ADR-263). The tick checks a
-  settled, idle thread every 4 seconds instead of four times a second.
+  when they change. A stream batch compares summary inputs before copying the model list, and
+  leaves earlier provider turns in the journal (ADR-300). Replaced summaries are compacted
+  (ADR-124). Once a reply's whole text is journaled, its streamed pieces are folded down to
+  the first (ADR-229). A finished tool call keeps its first and last row, and an agent that
+  reports the same running call again writes nothing (ADR-263). The tick checks a settled,
+  idle thread every 4 seconds instead of four times a second.
 - **A start does not replay the past (ADR-263).** The background pass stores the state each long
   thread's lifecycle log folds to, and a start reads that and the events after it. The log itself
   is kept whole: a stored state that is missing, damaged, behind another version of the rules or
