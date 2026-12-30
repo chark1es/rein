@@ -22829,10 +22829,12 @@ cannot show a completed question the program is still waiting on.
   It counts answers from the chunk that began the query and takes cursor positions when asked.
   On a gap the daemon can answer cursor and device requests through the same writer and answer
   record as raw replies. It puts viewer-specific reads after the restored state, before the
-  unfinished tail. It translates their snapshot ordinals back to the original ones. With an
+  unfinished tail. It translates their snapshot ordinals back to the original ones. With a
   viewer that cannot name its replies, the single-owner rule still applies. Match each reply
   to one delivered question or palette slot for that viewer, then use the shared answer record
-  to suppress duplicates even after the owner leaves.
+  to suppress duplicates even after the owner leaves. Keep one alternative answer of at most
+  4 KiB per terminal. On ownership change, wake the writer to recheck that viewer, its grant and
+  the answer record before writing the alternative.
 
 ### Consequences
 
