@@ -11,6 +11,7 @@ import {
   rememberSearch,
   resetSearchHistoryCache,
   searchThreads,
+  targetOfHit,
 } from "./threadSearchHits";
 
 describe("parseSearchQuery", () => {
@@ -183,5 +184,24 @@ describe("recent searches", () => {
     expect(readSearchHistory()).toEqual([]);
     clearSearchHistory();
     expect(readSearchHistory()).toEqual([]);
+  });
+});
+
+describe("targetOfHit (ADR-314)", () => {
+  const hit = { thread_id: "t1", kind: "message" as const, snippet: "fix the login page" };
+
+  it("names the message, and nothing for a daemon that does not", () => {
+    expect(targetOfHit("login", { ...hit, turn_id: "u4", item_id: "m6" })).toMatchObject({
+      turnId: "u4",
+      itemId: "m6",
+      quote: hit.snippet,
+    });
+    expect(targetOfHit("login", hit)).toBeUndefined();
+    expect(targetOfHit("login", { ...hit, turn_id: "u4" })).toBeUndefined();
+  });
+
+  it("ends with the words of a phrase, which a line break may part", () => {
+    const target = targetOfHit('"login page"', { ...hit, turn_id: "u4", item_id: "m6" });
+    expect(target?.terms).toEqual(["login page", "login page", "login", "page"]);
   });
 });

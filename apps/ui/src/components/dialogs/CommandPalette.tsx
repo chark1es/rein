@@ -137,6 +137,7 @@ import {
 } from "@/lib/store/appStore";
 import { mergedRows } from "@/lib/store/machines";
 import type { StreamTurn } from "@/lib/store/projection";
+import type { FindTarget } from "@/lib/threadFind";
 import { moveClosed, settleRefused, threadMenuModel } from "@/lib/threadMenu";
 import {
   findTextForHit,
@@ -144,6 +145,7 @@ import {
   rememberSearch,
   searchThreads,
   subscribeSearchHistory,
+  targetOfHit,
 } from "@/lib/threadSearchHits";
 
 const NO_TURNS: StreamTurn[] = [];
@@ -400,11 +402,11 @@ export function CommandPalette({
   );
 
   /** Opens a thread a search found, remembering the search. */
-  const openFound = (threadId: string, findText?: string) =>
+  const openFound = (threadId: string, findText?: string, target?: FindTarget) =>
     close(() => {
       rememberSearch(query);
       openFromPalette(threadId);
-      if (findText !== undefined) openThreadFind(threadId, findText);
+      if (findText !== undefined) openThreadFind(threadId, findText, target);
     });
 
   const threadRow = (thread: ThreadSummary): PaletteRow => ({
@@ -840,10 +842,16 @@ export function CommandPalette({
             </>
           ),
           icon: pull ? <GitPullRequestIcon aria-hidden /> : <MessageSquareTextIcon aria-hidden />,
-          // A message match opens find on it, as T3 does, with a term
-          // find can match in that message.
+          // A message match opens find on that very message, with a term
+          // find can match in it (ADR-314).
           onSelect: () =>
-            openFound(hit.thread_id, pull ? undefined : findTextForHit(query, hit.snippet)),
+            pull
+              ? openFound(hit.thread_id)
+              : openFound(
+                  hit.thread_id,
+                  findTextForHit(query, hit.snippet),
+                  targetOfHit(query, hit),
+                ),
         },
       ];
     });

@@ -549,6 +549,11 @@
     "count": "{{current}} / {{total}}",
     "said": "{{total}} 件中 {{current}} 件目",
     "none": "一致なし",
+    "looking": "検索中…",
+    "saidLooking": "メッセージを探しています",
+    "gone": "もうありません",
+    "saidGone": "そのメッセージはこのスレッドにもうありません",
+    "unread": "未読み込み",
     "previous": "前の一致",
     "next": "次の一致",
     "close": "検索を閉じる"

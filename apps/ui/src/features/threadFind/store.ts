@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import type { FindTarget } from "@/lib/threadFind";
 
 /**
  * The find-in-thread bar (ADR-110): open or closed, for which thread, and
@@ -21,7 +22,15 @@ export type ThreadFindState = {
    * group it is in. The next step to a match opens them again.
    */
   closedRows: ReadonlySet<string>;
+  /**
+   * The message a search result named (ADR-314), until Find stands on it.
+   * `looking` reads older pages for it. `gone` says it is not in the thread any
+   * more, and no other match is chosen in its place. A new query ends it.
+   */
+  jump: FindJump | null;
 };
+
+export type FindJump = { target: FindTarget; state: "looking" | "gone" };
 
 const NONE_CLOSED: ReadonlySet<string> = new Set();
 
@@ -32,6 +41,7 @@ let state: ThreadFindState = {
   nonce: 0,
   revealedTool: null,
   closedRows: NONE_CLOSED,
+  jump: null,
 };
 const listeners = new Set<() => void>();
 
@@ -44,8 +54,12 @@ export function getThreadFind(): ThreadFindState {
   return state;
 }
 
-/** Opens the bar on `threadId`, keeping the last query unless one is given. */
-export function openThreadFind(threadId: string, query?: string): void {
+/**
+ * Opens the bar on `threadId`, keeping the last query unless one is given.
+ * With a `target` it goes to that message and no other.
+ */
+export function openThreadFind(threadId: string, query?: string, target?: FindTarget): void {
+  const same = state.open && state.threadId === threadId && query === undefined;
   set({
     open: true,
     threadId,
@@ -53,15 +67,33 @@ export function openThreadFind(threadId: string, query?: string): void {
     nonce: state.nonce + 1,
     revealedTool: state.threadId === threadId ? state.revealedTool : null,
     closedRows: state.threadId === threadId ? state.closedRows : NONE_CLOSED,
+    jump: target ? { target, state: "looking" } : same ? state.jump : null,
   });
 }
 
 export function setThreadFindQuery(query: string): void {
-  if (state.query !== query) set({ ...state, query });
+  if (state.query !== query) set({ ...state, query, jump: null });
+}
+
+/** The query as `jump`'s message has it, where it breaks the words over lines. */
+export function refineJump(jump: FindJump, query: string): void {
+  if (state.jump === jump) set({ ...state, query });
+}
+
+/** Ends `jump`: Find stands on its message, or the person moved on. A later one stays. */
+export function endJump(jump: FindJump): void {
+  if (state.jump === jump) set({ ...state, jump: null });
+}
+
+/** `jump`'s message is not in the thread any more. */
+export function loseJump(jump: FindJump): void {
+  if (state.jump === jump) set({ ...state, jump: { ...jump, state: "gone" } });
 }
 
 export function closeThreadFind(): void {
-  if (state.open) set({ ...state, open: false, revealedTool: null, closedRows: NONE_CLOSED });
+  if (state.open) {
+    set({ ...state, open: false, revealedTool: null, closedRows: NONE_CLOSED, jump: null });
+  }
 }
 
 /**

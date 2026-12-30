@@ -591,6 +591,11 @@
     "count": "{{current}} de {{total}}",
     "said": "Coincidencia {{current}} de {{total}}",
     "none": "Sin coincidencias",
+    "looking": "Buscando…",
+    "saidLooking": "Buscando el mensaje",
+    "gone": "Ya no está",
+    "saidGone": "Ese mensaje ya no está en este hilo",
+    "unread": "Sin cargar",
     "previous": "Coincidencia anterior",
     "next": "Coincidencia siguiente",
     "close": "Cerrar búsqueda"

@@ -549,6 +549,11 @@
     "count": "第 {{current}} 个，共 {{total}} 个",
     "said": "第 {{current}} 个匹配项，共 {{total}} 个",
     "none": "没有匹配项",
+    "looking": "查找中…",
+    "saidLooking": "正在查找这条消息",
+    "gone": "消息已不在",
+    "saidGone": "这条消息已不在此线程中",
+    "unread": "未加载",
     "previous": "上一个匹配项",
     "next": "下一个匹配项",
     "close": "关闭查找"

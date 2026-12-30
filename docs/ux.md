@@ -415,7 +415,10 @@ terminal.
   matching call opens while find is on it, even with tool calls hidden; close it, or its group, and
   it stays shut until you step to a match again). `↵` and `⇧↵` step through
   matches, as do `⌘G` and `⌘⇧G` from anywhere in the thread but a terminal, and `Esc` closes. The IDE's editor keeps its own `⌘F`. Where the webview cannot highlight
-  (older WebKitGTK), the current match is selected instead.
+  (older WebKitGTK), the current match is selected instead. Opened from a search result, it reads
+  back until the quoted message is there and stands on the quoted words. Until then, and when the
+  message has been rewound away, no other match is chosen (ADR-325). Typing, `↵`, a rewind and
+  another thread end that.
 - **Copy and quote.** Every message has a Copy button (the Markdown source). Selecting text in a
   reply or plan offers **Quote in composer**, which adds it below the draft as a `>` quote with
   the caret after it, ready for your comment. On a phone, long-press to select and drag the

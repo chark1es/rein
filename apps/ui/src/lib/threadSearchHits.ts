@@ -2,8 +2,9 @@
  * The palette's thread search: what it finds, in which order, and what was
  * searched for before. How a text matches is in threadSearch.ts.
  */
-import type { ThreadSummary } from "@/gen";
+import type { ThreadSearchHit, ThreadSummary } from "@/gen";
 import { fold } from "@/lib/palette";
+import type { FindTarget } from "@/lib/threadFind";
 import {
   isEmptyQuery,
   parseSearchQuery,
@@ -20,14 +21,33 @@ import {
  * term. `snippet` is the daemon's excerpt, which holds the match.
  */
 export function findTextForHit(raw: string, snippet: string): string {
+  const haystack = fold(snippet).replace(/\s+/g, " ");
+  const candidates = findTerms(raw);
+  return candidates.find((term) => haystack.includes(term)) ?? candidates[0] ?? "";
+}
+
+/**
+ * What find can look for in a message the query matched, the best first: the
+ * whole query, its phrases, its words, and last the words of its phrases, for
+ * a phrase the message breaks over two lines.
+ */
+function findTerms(raw: string): string[] {
   const query = parseSearchQuery(raw);
   const typed = fold(raw)
     .replace(/[“”„"]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  const haystack = fold(snippet).replace(/\s+/g, " ");
-  const candidates = [typed, ...query.phrases, ...query.words].filter(Boolean);
-  return candidates.find((term) => haystack.includes(term)) ?? candidates[0] ?? "";
+  const broken = query.phrases.flatMap((phrase) => phrase.split(" "));
+  return [typed, ...query.phrases, ...query.words, ...broken].filter(Boolean);
+}
+
+/**
+ * The very message a hit quotes, for find to open on (ADR-314). Undefined for
+ * a daemon that does not name it: find then goes by the text alone.
+ */
+export function targetOfHit(raw: string, hit: ThreadSearchHit): FindTarget | undefined {
+  if (!hit.turn_id || !hit.item_id) return undefined;
+  return { turnId: hit.turn_id, itemId: hit.item_id, quote: hit.snippet, terms: findTerms(raw) };
 }
 
 /**
