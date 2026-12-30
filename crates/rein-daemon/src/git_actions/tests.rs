@@ -4597,6 +4597,7 @@ fn a_rejected_commit_that_resets_head_keeps_the_original_partial_staging() {
         let initial = repo.head();
         repo.write("b.txt", "another commit\n");
         repo.git(&["commit", "-am", "Second"]);
+        let original = repo.head();
         repo.write("a.txt", "partial\n");
         repo.git(&["add", "a.txt"]);
         repo.write("a.txt", "whole\n");
@@ -4617,7 +4618,38 @@ fn a_rejected_commit_that_resets_head_keeps_the_original_partial_staging() {
         assert_eq!(repo.head(), initial);
         assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "");
         assert_original_staging(&repo, &error, "partial\n");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("git diff --cached {original} --"))
+        );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_for_an_unborn_branch_compares_with_the_empty_tree() {
+    let repo = Repo::new();
+    repo.git(&["switch", "--orphan", "new"]);
+    repo.write("a.txt", "first\n");
+    repo.git(&["add", "a.txt"]);
+    let backups = tempfile::tempdir().unwrap();
+    install_hook(&repo, "pre-commit", "git rm -q --cached a.txt; exit 1");
+    let error = commit_pinned(
+        repo.path(),
+        "First",
+        false,
+        None,
+        None,
+        Some(backups.path()),
+    )
+    .unwrap_err();
+    let empty = empty_tree(repo.path()).unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("git diff --cached {empty} --"))
+    );
 }
 
 #[cfg(unix)]

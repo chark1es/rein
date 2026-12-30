@@ -2269,9 +2269,16 @@ fn undo_staging(
     let &CommitPlan {
         workspace, target, ..
     } = plan;
-    let recover = |failure: GitActionError| match backups.and_then(|root| backup.recovery(root)) {
-        Some(note) => failure.with_note(&note),
-        None => failure,
+    let recover = |failure: GitActionError| {
+        let note = backups.and_then(|root| {
+            // A hook can move HEAD, even from an unborn branch.
+            let base = target.head.clone().or_else(|| empty_tree(workspace).ok());
+            backup.recovery(root, base.as_deref())
+        });
+        match note {
+            Some(note) => failure.with_note(&note),
+            None => failure,
+        }
     };
     if !backup.added() {
         // An `add` that failed can have staged some of its files. Otherwise only
