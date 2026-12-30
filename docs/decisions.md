@@ -22864,7 +22864,7 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
 The startup bundle had been cut once more, and the work on top of it added most of that back in small steps.
 Two shared places took everything without anybody deciding it: `quiet.css`, which held every rule of the
 composer, the terminal, the pages and pairing, and the `thread` catalogue, a startup namespace of which the
-startup code names a fifth of the texts.
+startup code names one text in seven.
 
 ### Decision
 
@@ -22877,6 +22877,9 @@ startup code names a fifth of the texts.
 - **`threadShell` is what is said about a thread without its view**, and a startup namespace. `thread` is the
   view's and loads with it. Refusals, everything on an approval card and what is wrong with an attachment are
   in `threadShell`, although the view shows them too: they must not depend on another file arriving.
+- **What only a later screen calls is not in a startup module**, since a chunk keeps every export of a module
+  it holds. It goes in a file beside it, as it was. Sending, answering, signing out, removing a computer and
+  unsent work keep their code at startup, whoever calls it: they must not wait for a download.
 
 ### Consequences
 
