@@ -38945,10 +38945,14 @@ mod tests {
                 .is_ok_and(|record| record.history_rejected.is_some()))
             .await
         );
-        // A new connection sees exactly what a restart between writes sees.
-        let reopened = SqliteJournal::open(&path).await.unwrap();
-        let row = reopened.list_threads().await.unwrap().remove(0);
-        assert!(row.resume_id.is_none() && row.handoff_pending);
+        // Freeze a crash image between rejection and acceptance. Recovery
+        // must not rely on anything the settlement writes after this point.
+        let crash = workspace.path().join("crash.sqlite");
+        sqlx::query("VACUUM INTO ?")
+            .bind(crash.to_str().unwrap())
+            .execute(journal.inner.sql_pool().unwrap())
+            .await
+            .unwrap();
         gate.resume.notify_one();
         assert_eq!(
             settled_turn(&mut events, &refused.turn_id).await,
@@ -38973,18 +38977,24 @@ mod tests {
         );
         manager.shutdown().await;
 
-        let (fake, starts) = codex().with_session_starts();
-        let (fake, prompts) = fake.with_sent_prompts();
-        let restarted = open_test_manager_with_journal(fake, host, Arc::new(reopened)).await;
-        let mut events = restarted.subscribe();
-        restarted
-            .send_message(thread, "try again".into(), vec![])
-            .await
-            .unwrap();
-        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
-        assert!(starts.get()[0].resume_id.is_none());
-        assert!(prompts.get()[0].contains("first request"));
-        restarted.shutdown().await;
+        for image in [crash, path] {
+            let reopened = SqliteJournal::open(image).await.unwrap();
+            let row = reopened.list_threads().await.unwrap().remove(0);
+            assert!(row.resume_id.is_none() && row.handoff_pending);
+            let (fake, starts) = codex().with_session_starts();
+            let (fake, prompts) = fake.with_sent_prompts();
+            let restarted =
+                open_test_manager_with_journal(fake, host.clone(), Arc::new(reopened)).await;
+            let mut events = restarted.subscribe();
+            restarted
+                .send_message(thread, "try again".into(), vec![])
+                .await
+                .unwrap();
+            assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+            assert!(starts.get()[0].resume_id.is_none());
+            assert!(prompts.get()[0].contains("first request"));
+            restarted.shutdown().await;
+        }
     }
 
     #[tokio::test]
