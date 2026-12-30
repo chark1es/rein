@@ -1423,7 +1423,7 @@ mod tests {
                 idle("succeeded", 400),
                 json!({"type":"assistant","content":[{"type":"text","text":"last answer"}]}),
                 json!({"type":"user","id":"b"}),
-                idle("failed", 300),
+                json!({"type":"idle","id":"first-end","outcome":"failed","time":{"created":300}}),
                 json!({"type":"user","id":"a"}),
             ],
         )

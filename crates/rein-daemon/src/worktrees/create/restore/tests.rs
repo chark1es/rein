@@ -34,6 +34,8 @@ async fn a_stalled_worktree_check_releases_the_start_but_keeps_the_folder_locked
     }
     assert!(folders.try_hold(path).is_none());
     drop(release);
+    // Let the real worker exit without racing a paused clock's next timer.
+    drop(folders.hold(path).await);
     let _restored = folders.for_start(path).await.unwrap();
 }
 
