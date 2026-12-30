@@ -12364,6 +12364,13 @@ impl ThreadManager {
             record.meta.resume_id = None;
             record.meta.agent_fingerprint = None;
         }
+        // Continue (including the automatic one on restart) must
+        // lose its target in the same transaction as the prompt.
+        let old_interrupted = record
+            .meta
+            .restart
+            .interrupted
+            .take_if(|mark| removed.contains(&mark.turn_id));
         record.meta.pending_rewind = Some(pending);
         // A suggestion predicted from the turns being cut is about a
         // conversation that no longer ends there (ADR-143).
@@ -12392,6 +12399,9 @@ impl ThreadManager {
             })
             .await
         {
+            if old_interrupted.is_some() {
+                record.meta.restart.interrupted = old_interrupted;
+            }
             record.meta.pending_rewind = old_pending;
             record.meta.resume_id = old_resume;
             record.meta.agent_fingerprint = old_fingerprint;
@@ -21766,14 +21776,19 @@ impl Inner {
         }
         let mut words = Vec::new();
         let mut files = Vec::new();
-        for wire in self
+        // An older daemon could leave both the restart mark and
+        // pending item behind after a rewind. The outline folds cuts and
+        // late events before handing back any prompts, including steers.
+        let turn = self
             .journal
-            .read_wire_since(thread_id, 0)
+            .read_turns_for(thread_id, crate::journal::TurnRead::Outline)
             .await
             .map_err(unread)?
-        {
-            if let Event::ItemCompleted {
-                turn_id: of,
+            .into_iter()
+            .find(|turn| &turn.turn_id == turn_id)
+            .ok_or_else(|| ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()))?;
+        for item in turn.items {
+            if let crate::journal::JournaledItem::Item {
                 item:
                     Item::Message {
                         item_id,
@@ -21782,8 +21797,7 @@ impl Inner {
                         attachments,
                     },
                 ..
-            } = wire.event
-                && &of == turn_id
+            } = item
                 && pending.contains(&item_id)
             {
                 words.push(text);
@@ -61016,6 +61030,71 @@ mod tests {
         );
         drop(record);
         manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rewinding_an_undelivered_turn_retires_continue_with_the_cut() {
+        let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        let host = HostId::new("host_test");
+        let workspace = tempfile::tempdir().unwrap();
+        let (fake, gate) = FakeHarness::new().with_start_gate();
+        let manager = open_test_manager_with_journal(fake, host.clone(), journal.clone()).await;
+        let created = manager
+            .create_thread(new_thread(host.clone(), workspace.path(), "take this back"))
+            .await
+            .unwrap();
+        let thread = &created.thread_id;
+        let turn = &created.turn_id;
+        let item = user_item_id(turn);
+        manager.shutdown().await;
+        drop(gate);
+
+        let manager =
+            open_test_manager_with_journal(FakeHarness::new(), host.clone(), journal.clone()).await;
+        let mark = manager
+            .thread_meta(thread)
+            .await
+            .unwrap()
+            .restart
+            .interrupted
+            .unwrap();
+        assert_eq!(&mark.turn_id, turn);
+        assert!(
+            journal
+                .pending_item_ids(thread)
+                .await
+                .unwrap()
+                .contains(&item)
+        );
+        manager.fail_next_append("edit refused");
+        assert!(manager.rewind_thread(thread, &item, false).await.is_err());
+        assert!(manager.restart_continuation(thread).await.is_some());
+        assert!(
+            journal.list_threads().await.unwrap()[0]
+                .restart
+                .interrupted
+                .is_some()
+        );
+        manager.rewind_thread(thread, &item, false).await.unwrap();
+        assert!(manager.restart_continuation(thread).await.is_none());
+        assert!(manager.continue_thread(thread, turn).await.is_err());
+        manager.shutdown().await;
+
+        let mut row = journal.list_threads().await.unwrap().remove(0);
+        assert!(row.restart.interrupted.is_none());
+        // A file an older daemon rewound still has both marks. Reading
+        // the surviving conversation must reject Continue on that file too.
+        row.restart.interrupted = Some(mark);
+        journal.upsert_thread(&row).await.unwrap();
+        let (fake, prompts) = FakeHarness::new().with_sent_prompts();
+        let restarted = open_test_manager_with_journal(fake, host, journal).await;
+        assert!(matches!(
+            restarted.continue_thread(thread, turn).await,
+            Err(ManagerError::Conflict(_))
+        ));
+        assert_eq!(restarted.continue_restarted_threads().await, 0);
+        assert!(prompts.get().is_empty());
+        restarted.shutdown().await;
     }
 
     #[tokio::test]

@@ -1530,7 +1530,7 @@ pub enum TurnRead<'a> {
     All,
     /// A fork needs every item through this turn, including late updates.
     Through(&'a TurnId),
-    /// Only turn order and evidence of completion, for tip checks.
+    /// Turn order, user prompts and evidence of completion, for tip checks and Continue.
     Outline,
 }
 
