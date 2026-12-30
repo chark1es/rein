@@ -23157,7 +23157,7 @@ The pass over the table found three more:
 - **Drafts and their neighbours are kept by the host's name, and a name is no identity.** Two computers can share
   one. Drafts of an existing thread are safe, as its id is unique. The draft or stash of a new thread in a folder
   shows on any computer with that name, also after another account signed in. Moving six kinds of words to a new key,
-  with older builds still reading the old one, is a change of its own. **This one is open.**
+  with older builds still reading the old one, is a change of its own: ADR-323.
 
 ### Consequences
 
@@ -23166,4 +23166,56 @@ The pass over the table found three more:
 - The demo starts in the system's language and theme, as it no longer sees the real session's.
 - Signing out leaves drafts, stashed prompts, replies and forge comments on the device, as before. They are the
   person's words. Review guides stay as well.
-- Replacing a direct pairing still deletes unsaved edits of its computer, as PRIVACY.md says.
+- Replacing a direct pairing deleted unsaved edits of its computer. ADR-323 changed that.
+
+## ADR-323: Unsent words belong to a computer, not to its host's name
+
+**Status:** accepted. Extends ADR-094, ADR-270 and ADR-321, and closes the point that one left open.
+
+### Context
+
+Drafts, their files and chips, stashed prompts, answers, forms and starts were kept under the host id a daemon
+gives itself. That is made from the host's name. Two computers named alike had one draft for the next thread in
+`~/code`, also when they were in two accounts. ADR-321 says that everything kept names whose it is. This did not.
+
+### Decision
+
+- **The host part of every key names the computer too:** `host_studio@@journal:<id>`. One module (`keptHost.ts`)
+  knows every key kept by host, and all stores ask it.
+- **The name is the journal, and pinned keys decide what is one computer.** A computer paired directly and also on
+  the account has two pinned keys. A phone uses one at home and the other elsewhere, so words kept by key would
+  come and go with the network. The journal's id is random and the same either way, and unsaved work and saved
+  threads go by it already. `rein.kept.computers` holds the pinned keys beside each journal, with the
+  computer's name. They say which refusal is about it. They also say that a computer whose journal has another
+  name is the same one, and then its words move with it.
+- **A daemon that names no journal goes by its pinned key.** One that has neither can only be reached at an address,
+  and any computer can answer there. Its words are kept under a random name of the browser tab, which no other
+  computer ever gets. In another tab, or after a restart, they are offered.
+- **A thread says whose its words are.** Its id is on one computer, so which one is in front does not matter. For the
+  next thread, the box asks once which computer it is on, when it opens. What was pressed there stays that one's.
+- **Old entries move when it is certain.** That is when their thread is on a computer, or when only one computer
+  this device knows has the name: connected, on the account, or known from before. Until the account has listed its
+  computers, nobody can say.
+- **What is not certain is offered** under **n unsent**, as written for a computer of that name. So is an old entry
+  that finds other words in its place. Files and chips stay beside the words they are about.
+- **Copies are written before the first old entry goes.** After a crash both are there, and the next look removes the
+  old one. A second window finds nothing left to do. If storage has no room, the old entry is used where it is.
+- **Another pairing in a computer's place deletes none of the person's words.** Unsaved edits and review comments
+  are offered like those of a computer that left the account. What came from the computer goes with its threads.
+
+### What an older build sees
+
+It reads a moved entry as that of a host nobody has. It shows an empty box, leaves the entry alone and drops it
+after 30 days as this build would. What is typed there goes under the bare name again. This build then moves it, or
+offers it if the new place is taken. Neither has the same words twice.
+
+### Consequences
+
+- If nobody has the name and somebody signed out on this device since, the old words are not offered. They could be
+  another person's. They stay unseen, as before, and go after 30 days.
+- Only text can be offered. Files of a draft that is not certain stay stored with it until it is moved or goes.
+- Two computers from one copied disk have one journal and one key, and nothing here tells them apart.
+- The table in ADR-321 now reads "computer (its journal)" wherever it says host name. The folder that new threads
+  start in, and the last project drafted in, follow the same rule.
+- **Which folders are closed in the sidebar, and their own order, still go by host name and path.** That is how the
+  list looks, not words, and a name shared by two computers only folds a folder on both.
