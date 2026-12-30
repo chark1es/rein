@@ -7,9 +7,9 @@
 //!
 //! Startup sequence:
 //!
-//! 1. window-state, deep-link, notification and autostart registration run
-//!    during setup, and the tray choice is read from disk before the window
-//!    exists;
+//! 1. setup installs the window-state, deep-link, notification and autostart
+//!    handlers and reads the tray choice. Linux registers the link schemes
+//!    on a separate thread after scheduling bootstrap;
 //! 2. `daemon::bootstrap` shows the window on a start page, starts the bundled
 //!    `reind` sidecar when no daemon of this user runs (`ownership`), reads its
 //!    access token, and loads the UI (index.html at the origin root) with
@@ -110,6 +110,20 @@ fn register_schemes(app: &tauri::AppHandle) {
             "could not register the rein:// deep link: {error}"
         ));
     }
+}
+
+/// On Linux the plugin waits for xdg-mime and update-desktop-database.
+/// Neither has a deadline. Schedule startup first and keep registration
+/// off both the event loop and the runtime's worker pool.
+#[cfg(any(target_os = "linux", test))]
+fn start_linux(
+    schedule_bootstrap: impl FnOnce(),
+    register: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    schedule_bootstrap();
+    std::thread::Builder::new()
+        .name("rein-deep-link".to_owned())
+        .spawn(register)
 }
 
 /// Stops the daemon on its own thread and then exits with `code`. Returns
@@ -578,26 +592,23 @@ pub fn run() {
                 diagnostics::warn(&format!("could not watch for sleep: {error}"));
             }
 
-            tauri::async_runtime::spawn(async move {
-                // The same decision as the "did not apply" notice: while a
-                // Windows update install may still be running and nothing
-                // could tell, no daemon starts (an old reind.exe would hold
-                // files the installer replaces).
-                if updates::settle_pending_install(&handle).await {
-                    daemon::bootstrap(handle).await;
-                }
-            });
-
-            // On Linux the plugin waits for xdg-mime and update-desktop-database.
-            // Neither has a deadline. Keep both off the event loop and the
-            // runtime's worker pool, even if registration never finishes.
+            let schedule_bootstrap = move || {
+                tauri::async_runtime::spawn(async move {
+                    // The same decision as the "did not apply" notice: while a
+                    // Windows update install may still be running and nothing
+                    // could tell, no daemon starts (an old reind.exe would hold
+                    // files the installer replaces).
+                    if updates::settle_pending_install(&handle).await {
+                        daemon::bootstrap(handle).await;
+                    }
+                });
+            };
+            #[cfg(not(target_os = "linux"))]
+            schedule_bootstrap();
             #[cfg(target_os = "linux")]
             {
                 let app = app.handle().clone();
-                if let Err(error) = std::thread::Builder::new()
-                    .name("rein-deep-link".to_owned())
-                    .spawn(move || register_schemes(&app))
-                {
+                if let Err(error) = start_linux(schedule_bootstrap, move || register_schemes(&app)) {
                     diagnostics::warn(&format!("could not start deep link registration: {error}"));
                 }
             }
@@ -670,19 +681,23 @@ pub fn run() {
 
 #[test]
 fn linux_scheme_registration_runs_off_the_startup_path() {
-    let setup = include_str!("lib.rs")
-        .split_once(".setup(move |app|")
-        .unwrap()
-        .1
-        .split_once(".build(context)")
-        .unwrap()
-        .0;
-    assert!(!setup.contains("register_all("));
-    let compact = setup.split_whitespace().collect::<String>();
-    assert!(compact.contains(r#"#[cfg(not(target_os="linux"))]register_schemes(&handle)"#));
-    assert_eq!(setup.matches("register_schemes(").count(), 2);
-    let (_, after) = setup.split_once("daemon::bootstrap(handle)").unwrap();
-    assert!(after.contains(".spawn(move || register_schemes(&app))"));
+    use std::thread;
+
+    let setup = thread::current().id();
+    let (send, received) = std::sync::mpsc::channel();
+    let boot = send.clone();
+    let worker = start_linux(
+        move || boot.send(("bootstrap", thread::current().id())).unwrap(),
+        move || send.send(("register", thread::current().id())).unwrap(),
+    )
+    .unwrap();
+    let registration = worker.thread().id();
+    worker.join().unwrap();
+    assert_ne!(registration, setup);
+    assert_eq!(
+        received.try_iter().collect::<Vec<_>>(),
+        [("bootstrap", setup), ("register", registration)]
+    );
 }
 
 #[test]
