@@ -76,7 +76,7 @@ pub(crate) fn without_attribution(text: &str) -> &str {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RestartSteer {
     pub(super) message_id: QueuedMessageId,
-    pub(super) revision: u32,
+    pub(super) revision: u64,
     /// An agent asked for it, so a Stop that lands before the row starts
     /// keeps it waiting.
     pub(super) yields_to_stop: bool,
@@ -773,7 +773,7 @@ mod tests {
             let mut record = handle.lock().await;
             record.restart_steer = Some(RestartSteer {
                 message_id: row.clone(),
-                revision: 0,
+                revision: record.meta.queued[0].message.revision,
                 yields_to_stop: false,
             });
             record.meta.restart.queue_held = true;
@@ -813,7 +813,7 @@ mod tests {
                 let mut record = handle.lock().await;
                 record.restart_steer = Some(RestartSteer {
                     message_id: row.clone(),
-                    revision: 0,
+                    revision: record.meta.queued[0].message.revision,
                     yields_to_stop: by_agent,
                 });
                 record.meta.restart.queue_held = true;

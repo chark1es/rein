@@ -24006,7 +24006,13 @@ sequence numbers a device remembers, even with the same journal id.
 - A queue action can name the revision of that message. The daemon checks it under the lock that
   edits, removes, moves or claims the row, including after waiting for a session or attachments.
   An edit or a change in delivery certainty changes that revision. The sender's message id stays
-  with the row. Another message moving in the queue leaves this revision alone.
+  with the row. Another message moving in the queue leaves this revision alone. A new row starts
+  at Unix time in microseconds. A change takes the larger of that reading and the previous revision
+  plus one. This avoids counting back through the same versions after restoring a backup, and
+  advances within a row even if the clock moves back. The page counter remains local to one boot.
+- Linear and Jira pages return the account and team or project used for the read. The next
+  cursor identifies the same list, including its mapping, filter and search. If the list
+  changed or an older cursor cannot identify it, reload from the first page.
 - The account and destination of a new issue can travel with the request. The daemon compares
   them with the mapping it uses to make the call. A changed or missing mapping and a stale queue
   action both give `conflict`. The app can keep the draft while the person checks the new state.
@@ -24017,7 +24023,9 @@ sequence numbers a device remembers, even with the same journal id.
   start has to match that digest before the daemon acknowledges its question.
 - At startup, before recovery writes, the journal records the last sequence still present for
   the preceding boot and opens the new one in the same transaction. A cursor from that boot
-  counts only through that boundary. A cursor from an unknown boot asks for a snapshot too.
+  counts only through that boundary. Keep the last 128 closed boots and every boot closed in
+  the past 30 days, the app's cache window. An older cursor can outlive those records if the
+  person keeps opening an offline copy. An unknown boot always asks for a snapshot.
   Inserts from this daemon include a marker. An older writer omits it, so a SQLite trigger
   invalidates the open boot with that insert. An upgrade then asks for one fresh snapshot.
   Normal appends require no extra writes.

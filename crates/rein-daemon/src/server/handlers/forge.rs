@@ -308,6 +308,13 @@ fn changed() -> ProtoError {
 }
 
 impl Account {
+    pub(super) fn jira_binding(&self) -> Result<&rein_protocol::JiraProjectBinding, ProtoError> {
+        match self {
+            Account::Jira(_, Some(binding)) => Ok(binding),
+            _ => Err(changed()),
+        }
+    }
+
     pub(crate) fn publish<T>(
         &self,
         state: &AppState,
@@ -470,6 +477,7 @@ pub(crate) fn account(state: &AppState, request: &ClientRequest) -> Result<Accou
 
 pub(crate) async fn read(
     state: &AppState,
+    account: &Account,
     viewer: u64,
     current: impl Fn() -> bool,
     request: ClientRequest,
@@ -478,7 +486,7 @@ pub(crate) async fn read(
         ClientRequest::JiraListProjects { .. }
         | ClientRequest::JiraListIssueTypes { .. }
         | ClientRequest::JiraListIssues { .. }
-        | ClientRequest::JiraGetIssue { .. } => super::jira::read(state, request).await,
+        | ClientRequest::JiraGetIssue { .. } => super::jira::read(state, account, request).await,
         ClientRequest::ForgePrActions {
             account_id,
             repo,
@@ -664,11 +672,16 @@ pub(crate) async fn read(
             query,
         } => {
             let read_only = !project_is_known(state, &project_id).await;
+            // Use the mapping the read gate checks again at publication.
+            let Account::Linear(_, Some(mapping)) = account else {
+                return Err(changed());
+            };
             state
                 .linear
-                .list_issues(&project_id, filter, cursor.as_deref(), query.as_deref())
+                .list_issues(mapping, filter, cursor.as_deref(), query.as_deref())
                 .await
-                .map(|page| ResponseBody::LinearIssues {
+                .map(|(from, page)| ResponseBody::LinearIssues {
+                    from: Some(from),
                     issues: page.issues,
                     next_cursor: page.next_cursor,
                     read_only,

@@ -181,9 +181,9 @@ impl Desk<'_> {
         cursor: Option<&str>,
         query: Option<&str>,
     ) -> Result<(Vec<Value>, Option<String>), ToolError> {
-        let page = self
+        let (_, page) = self
             .jira()?
-            .list_issues(&bound.binding.project_id, filter, cursor, query)
+            .list_issues(&bound.binding, filter, cursor, query)
             .await
             .map_err(tracker_error)?;
         Ok((page.issues.iter().map(row).collect(), page.next_cursor))

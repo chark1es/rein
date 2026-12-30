@@ -1110,7 +1110,9 @@ impl Connection {
                         };
                         state.mcp.handle(request).await
                     }
-                    Kind::Forge => handlers::forge::read(&state, viewer, current, body).await,
+                    Kind::Forge => {
+                        handlers::forge::read(&state, &gate.account, viewer, current, body).await
+                    }
                     Kind::Recovery => {
                         let ClientRequest::RetryDamagedThread { thread_id } = body else {
                             unreachable!()

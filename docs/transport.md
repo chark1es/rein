@@ -709,7 +709,9 @@ With `resume_boot_ids` in the hello, store the issuing `daemon_boot_id` alongsid
 cursor. Include that id as `since_boot_id` in `Subscribe` with `since_seq` and `accepts_snapshot: true`.
 A backup can keep the journal id but replace later events (ADR-324). On `snapshot_required`,
 discard cached thread lists, logs and sequence floors for that journal and load the visible tail
-first. A client that sends a divergent boot cursor without accepting snapshots gets `conflict`.
+first. The daemon keeps the most recent 128 closed runs and every run closed within 30 days.
+A cursor from a run it no longer knows needs a snapshot too. A client that sends a divergent
+boot cursor without accepting snapshots gets `conflict`.
 
 The app's first subscribe goes out with the hello, before it knows whether the daemon reads
 `since_boot_id`, so that one never carries it (ADR-325). When the hello names the run that issued the

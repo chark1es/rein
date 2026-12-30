@@ -591,6 +591,10 @@ project's own repository, its Linear team and its Jira project, and the same own
 every other write applies. The button needs the tracker's `create` capability,
 which an older daemon does not send. The draft stays when the tracker refuses it.
 
+Linear and Jira issue pages name the account and team or project they came from in `from`.
+Keep the page's `next_cursor` intact. If the project mapping changes, refresh the list from the
+first page. A cursor from an older daemon also needs a fresh first page.
+
 When the hello reports `issue_create_expectations` and the tracker reports `expected_destination`,
 a new issue can include `expected` with the selected `account_id` and `team_id` for Linear or
 `jira_project_id` for Jira. A change gives `conflict` before the tracker receives the request.
