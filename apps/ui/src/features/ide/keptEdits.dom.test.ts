@@ -78,6 +78,19 @@ it("keeps the edit of a window that still has it open when another one closes th
   await stores();
 });
 
+it("brings back words undone while a save was out as unsaved, whatever the file holds", async () => {
+  const first = await openWindow();
+  // The base is these words again, and whether the save landed is not known.
+  first.show([{ ...first.edit("a.ts", "as it was"), unsettled: true }]);
+  await stores("as it was");
+  const [back] = (await openWindow()).back;
+  if (!back) throw new Error("nothing came back");
+  expect(back.content).toBe("as it was");
+  const { isDirty } = await import("./tabs");
+  // The read is done, and found other words than these.
+  expect(isDirty({ ...back, unsettled: false })).toBe(true);
+});
+
 it("knows a file's secret name on its own computer alone", async () => {
   const page = await openWindow("journal:a");
   // Another computer with the same host name, folder and file.

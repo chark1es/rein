@@ -23115,10 +23115,11 @@ covered only a browser tab, and not a process that is killed.
 
 | What happens in A | What is stored | What B does |
 | --- | --- | --- |
-| Typed (new) | after a pause, a row for its place | nothing; it is A's box |
-| Added | a row for the comment | shows it |
+| Typed (new) | after a pause, a row for its place | nothing. A window that opens the thread later shows it in its box, too |
+| Added | a row for the comment; the one for its place goes | shows it, and empties a box that only held A's words |
+| Stored by both with the same words, as when its lines moved | the first one's row | takes that row for its own |
 | Its edit is typed | a row for the edit, and the comment's month starts anew | nothing. Its own edit of the same comment is not stored beside A's: B asks before it is left |
-| Its edit is saved | the comment's row, by its revision | shows the new words, or keeps its open edit |
+| Its edit is saved | the comment's row, by its revision | shows the new words, or keeps its open edit. If nothing told it, its next claim says that the comment changed, and it reads it then |
 | Claimed (Send to agent) | a mark: A has it, renewed every few seconds | hides the comment, unless its edit is open here. Can neither claim nor change it |
 | Claimed by both at once | the mark of the first one | is told that it is taken |
 | A's claim gets no answer | nothing, or a mark that A can use | nothing changes |
@@ -23134,7 +23135,10 @@ covered only a browser tab, and not a process that is killed.
 | Sign-out, or the computer is removed | rows and marks go, and older passes end | keeps it in the page; a claim is not answered, see 6 |
 
 A file's edit has no claim. Where one window closes or saves the same edit, another that still has it open and
-unsaved stores it again.
+unsaved stores it again. What is done with a file, one step after another, is for the computer it was begun on: with
+another one in front, or another pairing in its place, the next step is refused, and that computer's tabs are its own.
+Words that were undone while a save of others was out come back as unsaved, whatever the file holds: nobody heard
+whether the save landed, so a save then asks.
 - An older daemon that names no journal and is signed out keeps no work here, and the tab asks.
 
 ## ADR-310: Writing a message never loses, changes or sends something by accident

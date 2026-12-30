@@ -115,6 +115,8 @@ let edits = NO_EDITS;
 const listeners = new Set<() => void>();
 /** Comments and edits whose words were changed in this window, by id. */
 const writtenHere = new Set<string>();
+/** New comments that were typed at in this window, by their place. */
+const typedHere = new Set<string>();
 /** Comments that go on under another id, by the one they had. */
 const became = new Map<string, string>();
 /** Comments keep the order they were written in, also two in one millisecond. */
@@ -188,6 +190,15 @@ const kept = createKeptWork<KeptReview>("ide-review", {
   onDiscard: (hostKey, parts) => void changedElsewhere(hostKey, parts, null, { isDiscarded: true }),
   // Without its comment an edit could not come back.
   partOf: ([threadId = "", part, id = ""]) => (part === "edit" ? [threadId, "comment", id] : null),
+  // Words that are stored are not only this window's any more: whoever ends the comment
+  // has seen them, or leaves it as it is.
+  onStored(_hostKey, [, , id = ""], value) {
+    if (value.kind === "edit" && edits[id] === value.text) writtenHere.delete(id);
+    if (value.kind === "comment" && !(id in edits)) {
+      const [now] = commentsNow([{ id }]);
+      if (now?.text === value.comment.text) writtenHere.delete(id);
+    }
+  },
   onReleased(hostKey, [threadId = ""]) {
     const owner = owners.get(threadKey(hostKey, threadId));
     if (owner) void readBack(owner, threadId as ThreadId);
@@ -351,8 +362,10 @@ function moveThread(from: string, to: string): void {
   for (const [key, draft] of [...drafts]) {
     const { thread, path, scope } = parsePlace(key);
     if (thread !== from) continue;
+    const moved = JSON.stringify([computer, parseThread(to)[1], path, scope]);
     drafts.delete(key);
-    drafts.set(JSON.stringify([computer, parseThread(to)[1], path, scope]), draft);
+    drafts.set(moved, draft);
+    if (typedHere.delete(key)) typedHere.add(moved);
   }
 }
 
@@ -459,7 +472,7 @@ function changedElsewhere(
   hostKey: string,
   parts: string[],
   value: KeptReview | null,
-  { isDiscarded: discarded = false, over }: Elsewhere & { isDiscarded?: boolean },
+  { isDiscarded: discarded = false, isRemoved, over }: Elsewhere & { isDiscarded?: boolean },
 ): boolean {
   const [threadId = "", kind, id = ""] = parts;
   const thread = threadKey(hostKey, threadId);
@@ -473,17 +486,15 @@ function changedElsewhere(
     edits = rest;
     emit();
   }
-  if (discarded && kind === "draft") {
+  if (kind === "draft" && !value) {
     const [, , path = "", scope = ""] = parts;
-    drafts.delete(
-      placeKey({
-        computer: hostKey,
-        threadId: threadId as ThreadId,
-        path: path || null,
-        scope,
-      }),
-    );
-    emit();
+    const place = { computer: hostKey, threadId: threadId as ThreadId, path: path || null, scope };
+    // Added or given up in the window it was typed in, or in the one that took it over:
+    // it would be added twice from here. Words typed here stay.
+    if (discarded || (isRemoved && !typedHere.has(placeKey(place)))) {
+      drafts.delete(placeKey(place));
+      emit();
+    }
   }
   if (kind !== "comment") return false;
   if (leaving.has(id) || (value && value.kind !== "comment")) return false;
@@ -640,6 +651,8 @@ export function useReviewDraft(
       const before = drafts.get(key) ?? null;
       const after = next(before);
       if (after === before) return;
+      if (after) typedHere.add(key);
+      else typedHere.delete(key);
       if (after) drafts.set(key, after);
       else drafts.delete(key);
       keepDraft(key);
@@ -778,6 +791,7 @@ export function resetReviewComments(): void {
   leaving.clear();
   claiming.clear();
   writtenHere.clear();
+  typedHere.clear();
   became.clear();
   byThread.clear();
   drafts.clear();

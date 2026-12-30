@@ -218,6 +218,41 @@ describe("work kept on this device", () => {
     expect(await two.kept.claim(theirs, [["a"]])).toEqual(["taken"]);
   });
 
+  it("is one entry where two windows stored the same words, and is claimed by one", async () => {
+    const one = await openPage();
+    const two = await openPage();
+    const mine = await one.reach("journal:a");
+    const theirs = await two.reach("journal:a");
+    one.kept.write(mine, ["a"], "moved with its lines");
+    two.kept.write(theirs, ["a"], "moved with its lines");
+    await one.kept.flush();
+    await two.kept.flush();
+    expect(two.kept.holds(theirs, ["a"])).toBe(true);
+    expect(await two.kept.claim(theirs, [["a"]])).toEqual(["mine"]);
+    expect(await one.kept.claim(mine, [["a"]])).toEqual(["taken"]);
+  });
+
+  it("shows what changed to a window that was not told, once it asks", async () => {
+    vi.stubGlobal("BroadcastChannel", undefined);
+    const one = await openPage();
+    const mine = await one.reach("journal:a");
+    one.kept.write(mine, ["a"], "older");
+    await one.kept.flush();
+    const two = await openPage();
+    const theirs = await two.reach("journal:a");
+    for (const { take } of await two.kept.list(theirs, [])) take();
+    two.elsewhere.mockReturnValue(true);
+    one.kept.write(mine, ["a"], "newer");
+    await one.kept.flush();
+    expect(await two.kept.claim(theirs, [["a"]])).toEqual(["changed"]);
+    await vi.waitFor(() =>
+      expect(two.elsewhere).toHaveBeenCalledWith("journal:a", ["a"], "newer", {
+        isRemoved: false,
+      }),
+    );
+    expect(await two.kept.claim(theirs, [["a"]])).toEqual(["mine"]);
+  });
+
   it("is over for every window once it came to its end, whatever they still have of it", async () => {
     const one = await openPage();
     const mine = await one.reach("journal:a");
