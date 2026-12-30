@@ -11,6 +11,7 @@ import { SwapLabel } from "@/components/common/SwapLabel";
 import { Tip } from "@/components/ui/tooltip";
 import { MessageAttachments } from "@/features/attachments/MessageAttachments";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
+import { usePress } from "@/hooks/use-press";
 import { isTurnRunning } from "@/lib/agent";
 import { i18n } from "@/lib/i18n";
 import { moveQueuedMessage, removeQueuedMessage, sendQueuedNow } from "@/lib/store/appStore";
@@ -59,6 +60,8 @@ export function QueuedTurn({
   editing: boolean;
 }) {
   const { t } = useTranslation(["composer", "common"]);
+  const press = usePress();
+  const about = (what: string) => JSON.stringify([message.message_id, what, message.text]);
   const steers =
     isTurnRunning(summary) && message.steerable && summary.turn_controls?.steer_ready !== false;
   const sendTip = message.delivery_unknown
@@ -91,7 +94,9 @@ export function QueuedTurn({
           <button
             type="button"
             className="q-btn ghost"
-            onClick={() => void sendQueuedNow(threadId, message.message_id)}
+            {...press.button(about("send"), {
+              onClick: () => void sendQueuedNow(threadId, message.message_id),
+            })}
           >
             <CornerDownRightIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
             <SwapLabel
@@ -123,7 +128,9 @@ export function QueuedTurn({
           <button
             type="button"
             className="q-btn ghost"
-            onClick={() => void removeQueuedMessage(threadId, message.message_id)}
+            {...press.button(about("remove"), {
+              onClick: () => void removeQueuedMessage(threadId, message.message_id),
+            })}
           >
             <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
             <SwapLabel

@@ -50,7 +50,7 @@ export function QuestionFields(props: QuestionProps) {
       reset={questionFields.reset}
       fallback={(retry) => <PlainQuestionFields {...props} retry={retry} />}
     >
-      <Suspense fallback={null}>
+      <Suspense fallback={<QuestionText draft={props.draft} />}>
         <questionFields.Component {...props} />
       </Suspense>
     </ChunkBoundary>
@@ -63,7 +63,7 @@ export function PlanBody(props: ComponentProps<typeof planBody.Component>) {
       reset={planBody.reset}
       fallback={(retry) => <PlainPlanBody approval={props.approval} retry={retry} />}
     >
-      <Suspense fallback={null}>
+      <Suspense fallback={<PlanText approval={props.approval} />}>
         <planBody.Component {...props} />
       </Suspense>
     </ChunkBoundary>
@@ -100,7 +100,7 @@ export function PlainQuestionFields({
   const { t } = useTranslation("threadShell");
   const press = usePress();
   return (
-    <div className="q-ask-qs">
+    <div className="q-ask-qs" data-approval-asks="">
       <RetryRow retry={retry} />
       {draft.questions.map((question, index) => {
         const answer = draft.answers[index] ?? { picked: [], text: "" };
@@ -158,14 +158,46 @@ export function PlainQuestionFields({
   );
 }
 
-/** The plan as the text it was written in. */
+/**
+ * The plan as the text it was written in, in the drawn one's own box. It is there
+ * from the first moment: Approve works while the code that draws it still loads,
+ * and nobody approves a plan they cannot read (ADR-322).
+ */
+function PlanText({ approval }: { approval: ApprovalItem }) {
+  return (
+    <div
+      className="q-ask-plan"
+      data-approval-plan
+      data-approval-asks=""
+      style={{ whiteSpace: "pre-wrap" }}
+    >
+      {approvalPromptText(approval)}
+    </div>
+  );
+}
+
+/** What is asked, while the code that answers it still loads: Skip works by then. */
+function QuestionText({ draft }: { draft: QuestionDraft }) {
+  return (
+    <div className="q-ask-qs" data-approval-asks="">
+      {draft.questions.map((question, index) => (
+        <div key={question.id || index} className="q-ask-q">
+          <div className="q-ask-q-t">
+            {question.header ? <span className="q-ask-q-h">{question.header}</span> : null}
+            <span>{question.question}</span>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** The same with a way to get the drawn one, when its code did not come. */
 function PlainPlanBody({ approval, retry }: { approval: ApprovalItem; retry: () => void }) {
   return (
     <>
       <RetryRow retry={retry} />
-      <div className="q-ask-plan" data-approval-plan style={{ whiteSpace: "pre-wrap" }}>
-        {approvalPromptText(approval)}
-      </div>
+      <PlanText approval={approval} />
     </>
   );
 }

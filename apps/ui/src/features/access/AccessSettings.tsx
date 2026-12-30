@@ -28,6 +28,7 @@ import {
   storeForComputer,
 } from "@/features/settingsScope/ScopedPage";
 import type { OutsideAgentLevel, OutsideAgentSignIn, OutsideAgentView } from "@/gen";
+import { usePress } from "@/hooks/use-press";
 import type { ReinClient } from "@/lib/client/client";
 import { errorWords } from "@/lib/client/errors";
 import { HARNESS_LABELS } from "@/lib/entities";
@@ -139,6 +140,9 @@ function SignInCard({ signIn, store }: { signIn: OutsideAgentSignIn; store: Acce
   const { t } = useTranslation(["settings", "common"]);
   const [level, setLevel] = useState<OutsideAgentLevel | null>(null);
   const busy = store.useAccess((state) => Boolean(state.pending[signIn.request_id]));
+  const press = usePress();
+  const about = (what: string) =>
+    JSON.stringify([signIn.request_id, signIn.client_name, signIn.redirect_origin, what]);
   return (
     <div className="q-field q-field-block">
       <div className="lab">
@@ -179,7 +183,9 @@ function SignInCard({ signIn, store }: { signIn: OutsideAgentSignIn; store: Acce
           type="button"
           className="q-btn ghost"
           disabled={busy}
-          onClick={() => void store.respondSignIn(signIn, "deny", null)}
+          {...press.button(about("deny"), {
+            onClick: () => void store.respondSignIn(signIn, "deny", null),
+          })}
         >
           {t("access.deny")}
         </button>
@@ -187,7 +193,9 @@ function SignInCard({ signIn, store }: { signIn: OutsideAgentSignIn; store: Acce
           type="button"
           className="q-btn primary"
           disabled={busy || !level}
-          onClick={() => void store.respondSignIn(signIn, "approve", level)}
+          {...press.button(about(`approve ${level}`), {
+            onClick: () => void store.respondSignIn(signIn, "approve", level),
+          })}
         >
           {t("access.approve")}
         </button>

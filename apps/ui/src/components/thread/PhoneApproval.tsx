@@ -67,9 +67,16 @@ export function PhoneApprovalSheet({
   const saved = useApp((state) => state.logs[thread.thread_id]?.cached === true);
   const held = saved ? t("approval.savedCopy") : null;
   const press = usePress();
-  /** What a press is a yes to: this answer to this request, as it reads now. */
+  const sending = useApp(
+    (state) => state.logs[thread.thread_id]?.approvals?.[approval.approvalId]?.status === "sending",
+  );
+  /** What a press is a yes to, as on the desktop's card (`ApprovalCard.tsx`). */
   const about = (what: string) =>
-    JSON.stringify([approval.approvalId, what, saved, approvalPromptText(approval)]);
+    JSON.stringify([
+      [approval.approvalId, what, approvalPromptText(approval)],
+      [saved, sending],
+      [draft.answers, feedback],
+    ]);
   // Every answer is given in the sheet, then the sheet closes.
   const answer = (decision: ApprovalDecision, optionId?: string) => {
     // A second tap or Enter while the sheet slides away answers nothing.

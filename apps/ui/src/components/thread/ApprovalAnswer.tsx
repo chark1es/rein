@@ -32,7 +32,7 @@ export function QuestionFields({
   const press = usePress();
   const baseId = useId();
   return (
-    <div className="q-ask-qs">
+    <div className="q-ask-qs" data-approval-asks="">
       {draft.questions.map((question, index) => {
         const answer = draft.answers[index] ?? { picked: [], text: "" };
         const labelId = `${baseId}-q${index}`;
@@ -95,7 +95,7 @@ export function QuestionFields({
 /** The plan Claude finished, as the Markdown it wrote (ADR-156). */
 export function PlanBody({ approval }: { approval: ApprovalItem }) {
   return (
-    <div className="q-ask-plan" data-approval-plan>
+    <div className="q-ask-plan" data-approval-plan data-approval-asks="">
       <Markdown text={approvalPromptText(approval)} />
     </div>
   );

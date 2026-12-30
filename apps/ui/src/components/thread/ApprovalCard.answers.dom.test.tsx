@@ -176,6 +176,42 @@ describe("a press on an answer (ADR-322)", () => {
     expect(respondApproval.mock.calls[0]?.slice(0, 2)).toEqual([thread.thread_id, "b"]);
   });
 
+  it("does not send an answer that changed while the button was down", () => {
+    const words = (text: string) =>
+      act(() =>
+        approvalDrafts.write(["host_atlas", thread.thread_id, "a"], {
+          answers: [{ picked: [], text }],
+          feedback: "",
+        }),
+      );
+    seed(question("a"));
+    words("Green");
+    render(<ApprovalCard threadId={thread.thread_id} />);
+    fireEvent.pointerDown(button("Send answer"));
+    words("Purple");
+    fireEvent.click(button("Send answer"), { detail: 1 });
+    expect(respondApproval).not.toHaveBeenCalled();
+    act(() => approvalDrafts.write(["host_atlas", thread.thread_id, "a"], null));
+  });
+
+  it("begun while an answer was on its way is not for the card that comes back", () => {
+    const status = (now: "sending" | "error") =>
+      act(() => {
+        const log = getState().logs[thread.thread_id] ?? createThreadLog();
+        store.setState({
+          ...getState(),
+          logs: { [thread.thread_id]: { ...log, approvals: { a: { status: now } } } },
+        });
+      });
+    seed(command("a"));
+    status("sending");
+    render(<ApprovalCard threadId={thread.thread_id} />);
+    fireEvent.pointerDown(button(/^Deny/));
+    status("error");
+    fireEvent.click(button(/^Deny/), { detail: 1 });
+    expect(respondApproval).not.toHaveBeenCalled();
+  });
+
   it("held on a saved copy answers nothing once the thread was read", () => {
     const cached = (is: boolean) =>
       act(() => {

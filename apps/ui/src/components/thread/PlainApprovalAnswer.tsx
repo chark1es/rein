@@ -39,9 +39,16 @@ export function PlainApprovalAnswer({
   const draft = useQuestionDraft(approval, thread.thread_id);
   // A copy saved on this device: no answer is taken until the thread is read.
   const saved = useApp((state) => state.logs[thread.thread_id]?.cached === true);
+  const sending = useApp(
+    (state) => state.logs[thread.thread_id]?.approvals?.[approval.approvalId]?.status === "sending",
+  );
   const press = usePress();
   const about = (what: string) =>
-    JSON.stringify([approval.approvalId, what, saved, approvalPromptText(approval)]);
+    JSON.stringify([
+      [approval.approvalId, what, approvalPromptText(approval)],
+      [saved, sending],
+      draft.answers,
+    ]);
   const answer = (decision: "approve" | "deny", optionId?: string) => {
     void answerApproval(thread.thread_id, approval.approvalId, decision, optionId);
     onDone();

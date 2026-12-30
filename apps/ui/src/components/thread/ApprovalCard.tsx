@@ -125,9 +125,17 @@ function ApprovalCardBody({
   const isPlan = first.approvalKind === "plan";
   const keepPlanning = () => respond("deny", feedback.trim() || undefined);
   const press = usePress();
-  /** What a press is a yes to: this answer to this request, as it reads now. */
+  /**
+   * What a press is a yes to: this answer to this request, as both read now, and
+   * whether it could be given. One begun while another answer was on its way is
+   * not for the card that comes back when that one failed.
+   */
   const about = (what: string) =>
-    JSON.stringify([first.approvalId, what, saved, approvalPromptText(first)]);
+    JSON.stringify([
+      [first.approvalId, what, approvalPromptText(first)],
+      [saved, waiting],
+      [draft.answers, feedback],
+    ]);
 
   return (
     <section
@@ -182,7 +190,9 @@ function ApprovalCardBody({
         </>
       ) : (
         <>
-          <div className="q-cmd">{approvalPromptText(first)}</div>
+          <div className="q-cmd" data-approval-asks="">
+            {approvalPromptText(first)}
+          </div>
           {first.options.length > 0 ? (
             // New buttons once the thread was read: nothing pressed, and no focus,
             // on the saved copy goes over to them.

@@ -19,6 +19,7 @@ vi.mock("@/lib/store/appStore", () => ({
   moveQueuedMessage: mock.moveQueuedMessage,
   removeQueuedMessage: mock.removeQueuedMessage,
   sendQueuedNow: mock.sendQueuedNow,
+  pushToast: () => undefined,
 }));
 
 vi.mock("@/hooks/use-media-query", () => ({
@@ -152,6 +153,31 @@ describe("QueuedTurn", () => {
     expect(mock.sendQueuedNow).toHaveBeenCalledWith("th_one", "qm_0");
     fireEvent.click(screen.getByRole("button", { name: "Discard" }));
     expect(mock.removeQueuedMessage).toHaveBeenCalledWith("th_one", "qm_0");
+  });
+
+  it("never sends or removes the message that moved up under the finger", () => {
+    const row = (id: string) => (
+      <QueuedTurn
+        key={id}
+        threadId="th_one"
+        summary={summary()}
+        message={{ ...message, message_id: id }}
+        index={0}
+        total={1}
+        editing={false}
+      />
+    );
+    const view = render(row("qm_one"));
+    for (const [name, act] of [
+      ["Send now", mock.sendQueuedNow],
+      ["Remove", mock.removeQueuedMessage],
+    ] as const) {
+      view.rerender(row("qm_one"));
+      fireEvent.pointerDown(screen.getByRole("button", { name }));
+      view.rerender(row("qm_two"));
+      fireEvent.click(screen.getByRole("button", { name }), { detail: 1 });
+      expect(act, name).not.toHaveBeenCalled();
+    }
   });
 
   it("offers Send now, Edit and Remove", () => {
