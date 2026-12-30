@@ -620,6 +620,7 @@
     "endTitle": "¿Finalizar {{name}}?",
     "endHint": "Se cerrará la sesión y se detendrán sus procesos en todos los dispositivos.",
     "end": "Finalizar terminal",
+    "pasteCleaned": "Se quitaron los caracteres de control del texto pegado",
     "pasteCancelled": "Se canceló el pegado",
     "pasteFailed": "No se puede leer el portapapeles",
     "pasteFailedHint": "Permite que rein lo use o pega desde el portapapeles de tu teclado."

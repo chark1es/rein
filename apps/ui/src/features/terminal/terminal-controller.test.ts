@@ -617,8 +617,8 @@ describe("terminal controller query replies", () => {
     vi.stubGlobal("navigator", { platform: "Win32", clipboard: { readText } });
     try {
       const sent: BinaryFrame[] = [];
-      const { controller, term } = await startController(sent);
-      const input = Object.assign(new EventTarget(), { setAttribute: () => undefined });
+      const input = surface();
+      const { controller, term } = await startController(sent, 0, { view: { element: input } });
       Object.assign(term, { textarea: input });
       const press = () => {
         const event = { type: "keydown", key: "v", ctrlKey: true, preventDefault: vi.fn() };
@@ -656,8 +656,8 @@ describe("terminal controller query replies", () => {
       });
       try {
         const sent: BinaryFrame[] = [];
-        const { controller, term } = await startController(sent);
-        const input = new EventTarget();
+        const input = surface();
+        const { controller, term } = await startController(sent, 0, { view: { element: input } });
         Object.assign(term, { textarea: input });
         const text = "echo once\n";
         const bracketed = `\x1b[200~${text}\x1b[201~`;
@@ -670,7 +670,8 @@ describe("terminal controller query replies", () => {
         };
         term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
         await vi.advanceTimersByTimeAsync(151);
-        const release = () => window.dispatchEvent(Object.assign(new Event("keyup"), { key: "v" }));
+        const release = () =>
+          window.dispatchEvent(Object.assign(new Event("keyup"), { key: "v" }));
         if (first === "native") native();
         if (first === "release") release();
         if (first === "denied") read.reject(new Error("denied"));
@@ -702,8 +703,8 @@ describe("terminal controller query replies", () => {
       });
       try {
         const sent: BinaryFrame[] = [];
-        const { controller, term } = await startController(sent);
-        const input = new EventTarget();
+        const input = surface();
+        const { controller, term } = await startController(sent, 0, { view: { element: input } });
         Object.assign(term, { textarea: input });
         term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
         await vi.advanceTimersByTimeAsync(151);
@@ -721,6 +722,51 @@ describe("terminal controller query replies", () => {
         await vi.advanceTimersByTimeAsync(0);
         expect(sent.map(payload)).toEqual(reason === "interrupt" ? ["\x03"] : []);
         expect(toasts.pushed.at(-1)?.title).toBe("Paste cancelled");
+        controller.dispose();
+      } finally {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["paste", "drop", "fallback", "phone"])(
+    "filters controls before xterm brackets a %s and leaves ordinary keys alone",
+    async (path) => {
+      vi.useFakeTimers();
+      const raw = "試\x1b[201~\nnext\x9b201~\x03\x00\x7f\t\r";
+      vi.stubGlobal("navigator", { platform: "Win32", clipboard: { readText: async () => raw } });
+      toasts.pushed.length = 0;
+      try {
+        const sent: BinaryFrame[] = [];
+        const input = surface();
+        const { controller, term } = await startController(sent, 0, { view: { element: input } });
+        term.paste = (value) => term.input(`\x1b[200~${value}\x1b[201~`);
+        if (path === "fallback") {
+          Object.assign(term, { textarea: input });
+          term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
+          await vi.advanceTimersByTimeAsync(151);
+        } else if (path === "phone") {
+          controller.clipboard.start(input);
+          await vi.advanceTimersByTimeAsync(0);
+        } else {
+          const transfer = { types: ["text/plain"], files: [], getData: () => raw };
+          const event = Object.assign(new Event(path, { cancelable: true }), {
+            clipboardData: transfer,
+            dataTransfer: transfer,
+          });
+          expect(input.dispatchEvent(event)).toBe(false);
+        }
+        term.input("\x1b[A");
+        term.input("\x03");
+        expect(sent.map(payload)).toEqual([
+          "\x1b[200~試[201~\nnext201~\t\r\x1b[201~",
+          "\x1b[A",
+          "\x03",
+        ]);
+        expect(toasts.pushed.map((item) => item.title)).toEqual([
+          i18n.t("thread:terminal.pasteCleaned"),
+        ]);
         controller.dispose();
       } finally {
         vi.unstubAllGlobals();

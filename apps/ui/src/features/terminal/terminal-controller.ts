@@ -375,6 +375,7 @@ export class TerminalController {
       ),
     );
 
+    this.disposers.push(this.clipboard.bind(options.element));
     this.bindInput(term);
     this.bindSelection(term);
     this.bindTouch(term, options.element);
@@ -457,15 +458,25 @@ export class TerminalController {
    * the program asked for them, with line endings the program expects.
    */
   paste(text: string): void {
+    // Let xterm add its own bracket pair only after stripping control
+    // characters from the body, including ESC, DEL and C1 CSI.
+    const clean = text.replace(/\p{Cc}/gu, (ch) =>
+      ch === "\n" || ch === "\r" || ch === "\t" ? ch : "",
+    );
+    if (clean !== text) pushToast({ title: i18n.t("thread:terminal.pasteCleaned") });
+    if (!clean) return;
     // xterm silently ignores paste when stdin is disabled.
     if (this.term?.options.disableStdin) this.notSent(false);
     else if (this.term) {
       // One pasted character is not a key for the armed Ctrl.
       const armed = this.ctrlArmed;
       this.ctrlArmed = false;
-      this.term.paste(text);
-      this.ctrlArmed = armed;
-    } else this.send(text);
+      try {
+        this.term.paste(clean);
+      } finally {
+        this.ctrlArmed = armed;
+      }
+    } else this.send(clean);
   }
 
   /** Arms or disarms the phone's Ctrl key for the next character typed. */
@@ -776,8 +787,8 @@ export class TerminalController {
           term.clearSelection();
           return false;
         case "paste":
-          // Not prevented: the browser's paste event follows, and xterm's own
-          // listener pastes it once, bracketed when the program asked.
+          // Keep the native event enabled. The clipboard handler passes
+          // its filtered text to xterm once, with the program's brackets.
           if (platform !== "apple" && term.textarea && navigator.clipboard) {
             this.clipboard.start(term.element ?? term.textarea, term.textarea);
           }

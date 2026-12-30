@@ -574,6 +574,7 @@
     "endTitle": "结束 {{name}}？",
     "endHint": "这会在所有设备上结束此终端及其中正在运行的任务。",
     "end": "结束终端",
+    "pasteCleaned": "已移除粘贴内容中的控制字符",
     "pasteCancelled": "已取消粘贴",
     "pasteFailed": "无法读取剪贴板",
     "pasteFailedHint": "请允许 rein 使用剪贴板，或用键盘自带的剪贴板粘贴。"

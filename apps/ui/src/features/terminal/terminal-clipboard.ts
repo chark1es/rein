@@ -7,6 +7,7 @@ const PASTE_EVENT_WAIT_MS = 150;
 /** A clipboard read belongs to one gesture in one terminal, including its phone key row. */
 export class TerminalClipboard {
   private finish: ((cancelled: boolean) => void) | null = null;
+  private sent: string | null = null;
 
   constructor(private readonly paste: (text: string) => void) {}
 
@@ -14,17 +15,47 @@ export class TerminalClipboard {
     this.finish?.(true);
   }
 
+  /** Intercept the textarea and the xterm root before either can send
+   * unfiltered clipboard bytes. This covers context menus and middle click. */
+  bind(surface: HTMLElement): () => void {
+    const native = (event: ClipboardEvent) => {
+      const text = event.clipboardData?.getData("text/plain");
+      const duplicate =
+        this.sent !== null && text?.replaceAll("\r\n", "\n") === this.sent.replaceAll("\r\n", "\n");
+      this.finish?.(false);
+      if (text === undefined) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!duplicate && text) this.paste(text);
+    };
+    const drag = (event: DragEvent) => {
+      const transfer = event.dataTransfer;
+      if (!transfer?.types.includes("text/plain") || transfer.files.length) return;
+      event.preventDefault();
+      if (event.type !== "drop") return;
+      event.stopImmediatePropagation();
+      this.cancel();
+      this.paste(transfer.getData("text/plain"));
+    };
+    surface.addEventListener("paste", native, true);
+    surface.addEventListener("dragover", drag, true);
+    surface.addEventListener("drop", drag, true);
+    return () => {
+      surface.removeEventListener("paste", native, true);
+      surface.removeEventListener("dragover", drag, true);
+      surface.removeEventListener("drop", drag, true);
+    };
+  }
+
   /** A keyboard paste gives the browser first chance. The key row reads immediately. */
   start(area: HTMLElement, input?: HTMLTextAreaElement): void {
     this.cancel();
     if (document.hidden) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let sent: string | null = null;
     const finish = (cancelled = false) => {
       if (this.finish !== finish) return;
       this.finish = null;
       clearTimeout(timer);
-      area.removeEventListener("paste", native, true);
       window.removeEventListener("keydown", nextGesture, true);
       window.removeEventListener("pointerdown", nextGesture, true);
       window.removeEventListener("contextmenu", nextGesture, true);
@@ -32,7 +63,9 @@ export class TerminalClipboard {
       document.removeEventListener("visibilitychange", visibility);
       document.removeEventListener("focusin", focus, true);
       area.removeEventListener("blur", blur, true);
-      if (cancelled && sent === null) {
+      const pending = this.sent === null;
+      this.sent = null;
+      if (cancelled && pending) {
         pushToast({ title: i18n.t("thread:terminal.pasteCancelled") });
       }
     };
@@ -50,17 +83,7 @@ export class TerminalClipboard {
     // the asynchronous fallback has finished. Only a new gesture is a
     // reason to accept another identical paste.
     const nextGesture = () => {
-      if (sent !== null) finish();
-    };
-    const native = (event: ClipboardEvent) => {
-      if (this.finish !== finish) return;
-      // xterm owns the native paste unless the fallback already sent this gesture.
-      const text = event.clipboardData?.getData("text/plain");
-      if (sent !== null && text?.replaceAll("\r\n", "\n") === sent.replaceAll("\r\n", "\n")) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-      }
-      finish();
+      if (this.sent !== null) finish();
     };
     const read = async () => {
       let text: string;
@@ -86,7 +109,7 @@ export class TerminalClipboard {
       ) {
         return cancel();
       }
-      sent = text;
+      this.sent = text;
       if (!input || !text) finish();
       if (text) this.paste(text);
     };
@@ -96,7 +119,6 @@ export class TerminalClipboard {
     document.addEventListener("focusin", focus, true);
     area.addEventListener("blur", blur, true);
     if (input) {
-      area.addEventListener("paste", native, true);
       window.addEventListener("keydown", nextGesture, true);
       window.addEventListener("pointerdown", nextGesture, true);
       window.addEventListener("contextmenu", nextGesture, true);
