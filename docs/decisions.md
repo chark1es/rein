@@ -22307,7 +22307,10 @@ the loaded pages and the scroll position. Turning a phone started the page again
   fails for one that is not on the list, or goes round the press. Viewed marks and drafted line comments change only this
   device, so they are asked about when they are drawn and not again.
 - **A diff counts only for a commit that was known when it was asked for.** The answer does not name one. The page asks
-  with the row's commit and base at once, and again if the pull request then names another commit or base. Files of
+  with the row's commit and base at once, and again if the pull request then names another commit or base. The row does
+  not know the base commit: those files count for the one named by the pull request read beside them, and are read again
+  for any other, as a base branch can move under a head that stays. A base commit nobody named is never the same as one
+  that was named. Files of
   another commit or base stay on screen meanwhile, so the page does not jump, but nothing is decided over them. If
   their replacement cannot be read, they go.
 - **Only a press reads ahead.** `ForgeGetPr` puts the pull request on the daemon's checks poll for 30 minutes, and no

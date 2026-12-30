@@ -2718,6 +2718,7 @@ describe("acting only on what was read", () => {
   let forge: {
     head: string;
     base: string;
+    baseSha: string | null;
     checksHead: string;
     threads: ForgeReviewThread[];
     diff: () => Promise<ResponseBody>;
@@ -2741,6 +2742,7 @@ describe("acting only on what was read", () => {
     forge = {
       head: "abc123",
       base: "main",
+      baseSha: "def456",
       checksHead: "abc123",
       threads: [conversation],
       diff: async () => diffOf("first"),
@@ -2778,6 +2780,7 @@ describe("acting only on what was read", () => {
         default:
           if (body.type === "forge_pr") {
             Object.assign(body.pr.summary, { head_sha: forge.head, base_branch: forge.base });
+            body.pr.base_sha = forge.baseSha;
           }
           if (body.type === "forge_comments") body.page.threads = forge.threads;
           return body;
@@ -2820,6 +2823,61 @@ describe("acting only on what was read", () => {
     await usable("Approve");
     fireEvent.click(button("Approve"));
     await waitFor(() => expect(sent("forge_act_on_pr")).toMatchObject([{ head_sha: "def456" }]));
+  });
+
+  /** Reads the pull request alone again, as an edit of its title does. */
+  const readHeader = async () => {
+    const before = requestsOfType("forge_get_pr");
+    act(() => endPrWrite(prPlace(null, "acct_1", repo, 7), "act", { read: ["pr"] }));
+    await waitFor(() => expect(requestsOfType("forge_get_pr")).toBe(before + 1));
+    await settle();
+  };
+
+  it("approves no files of an earlier base commit, though head and branch are the same", async () => {
+    await openPr();
+    await usable("Approve");
+    // Asked for from the row, beside the pull request, which then named its base: once is enough.
+    expect(requestsOfType("forge_get_pr_diff")).toBe(1);
+
+    // Something else was merged into main.
+    forge.baseSha = "fed789";
+    const go = hold("forge_get_pr_diff");
+    forge.diff = async () => diffOf("second");
+    await readHeader();
+    await waitFor(() => expect(requestsOfType("forge_get_pr_diff")).toBe(2));
+    expect(button("Approve").disabled).toBe(true);
+    expect(button("Squash and merge").disabled).toBe(true);
+    await go();
+    await usable("Approve");
+    tab(/Files/);
+    expect(await screen.findByText("second")).toBeTruthy();
+
+    // Read again without another base, the files are not.
+    await readHeader();
+    expect(requestsOfType("forge_get_pr_diff")).toBe(2);
+    expect(button("Approve").disabled).toBe(false);
+  });
+
+  it("takes the base of the pull request that was read beside the files, and of no later one", async () => {
+    // The files were there long before anything named the base they are of.
+    forge.fail = "forge_get_pr";
+    render(<PullRequestsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /Fix the widget/ }));
+    await screen.findByText("This pull request did not load");
+    await waitFor(() => expect(requestsOfType("forge_get_pr_diff")).toBe(1));
+    await settle();
+
+    forge.fail = null;
+    forge.baseSha = "fed789";
+    const go = hold("forge_get_pr_diff");
+    await reconnect();
+    await screen.findByText(/1 commit ·/);
+    await waitFor(() => expect(requestsOfType("forge_get_pr_diff")).toBe(2));
+    await screen.findByRole("button", { name: "Approve" });
+    await settle();
+    expect(button("Approve").disabled).toBe(true);
+    await go();
+    await usable("Approve");
   });
 
   it("holds a merge until every review was read, says why, and reads them again", async () => {

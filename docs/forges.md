@@ -1284,7 +1284,7 @@ The page draws what it knows while it reads ([ADR-298](decisions.md)):
   blank until it is known. A connection that resumes the same session reads nothing.
 - **When the page moves to newer commits**, the earlier files stay until the new diff arrives. Until then
   nothing can be merged, reviewed, commented on by line or marked as viewed. The same holds from the moment the list or
-  an event names a newer commit. [When each comes back](#when-a-held-action-comes-back) is listed below.
+  an event names a newer commit, and while a base branch that moved has its files read again. [When each comes back](#when-a-held-action-comes-back) is listed below.
 - **Closing a pull request** returns to the list with every page from **Load more** and its place, and reads
   as many pages again.
 - **Workspace remotes** are read four at a time. The first repository in order is chosen as soon as it is
