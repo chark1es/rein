@@ -267,6 +267,7 @@ impl ForgeService {
             })?;
             Ok(BranchPush {
                 expect: GitTarget {
+                    head_commit: None,
                     branch: branch.clone(),
                     push_remote: Some(target.remote),
                     push_url: Some(target.url),

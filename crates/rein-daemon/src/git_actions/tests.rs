@@ -2429,6 +2429,7 @@ fn a_pinned_target_matches_until_the_branch_or_push_remote_moves() {
     let (repo, _bare) = repo_with_remote();
     repo.git(&["switch", "-c", "feature"]);
     let pinned = GitTarget {
+        head_commit: None,
         branch: "feature".into(),
         push_remote: Some("origin".into()),
         push_url: None,
@@ -2443,6 +2444,7 @@ fn a_pinned_target_matches_until_the_branch_or_push_remote_moves() {
     repo.git(&["remote", "add", "mirror", other.path().to_str().unwrap()]);
     repo.git(&["config", "branch.feature.remote", "work"]);
     let work = GitTarget {
+        head_commit: None,
         branch: "feature".into(),
         push_remote: Some("work".into()),
         push_url: None,
@@ -2574,6 +2576,7 @@ fn a_remote_that_fetches_the_parent_and_pushes_to_a_fork_names_the_fork() {
 
     // A pinned chain refuses once the same remote name pushes elsewhere.
     let pinned = GitTarget {
+        head_commit: None,
         branch: "feature".into(),
         push_remote: Some("origin".into()),
         push_url: Some(target.url),
@@ -2765,6 +2768,7 @@ fn a_commit_only_pin_ignores_the_remote() {
     let (repo, _bare) = repo_with_remote();
     repo.git(&["switch", "-c", "feature"]);
     let pinned = GitTarget {
+        head_commit: None,
         branch: "feature".into(),
         push_remote: None,
         push_url: None,
@@ -3060,6 +3064,54 @@ mod lock_retry_unix {
             "{error:?}"
         );
         assert_eq!(repo.head(), before, "nothing was committed");
+    }
+
+    #[test]
+    fn a_switch_after_staging_stops_the_initial_commit_without_a_lock_retry() {
+        let repo = Repo::new();
+        repo.git(&["branch", "other"]);
+        let tip = repo.head();
+        repo.write("a.txt", "change");
+        let scratch = tempfile::tempdir().unwrap();
+        let fake = scratch.path().join("git");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\ngit \"$@\" || exit $?\ncase \" $* \" in *' add '*) git -C '{}' symbolic-ref HEAD refs/heads/other;; esac\n",
+                repo.path().display()
+            ),
+        );
+        let error = with_git(fake, || {
+            commit_blocking(repo.path(), "must not land", true, None)
+        })
+        .unwrap_err();
+        assert!(matches!(error, GitActionError::Conflict(_)), "{error:?}");
+        assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/other");
+        assert_eq!(repo.head(), tip);
+        assert_eq!(repo.git(&["show", ":a.txt"]), "change");
+    }
+
+    #[test]
+    fn the_commit_id_returned_to_a_chain_excludes_a_post_commit_hooks_own_commit() {
+        let (repo, _) = repo_with_remote();
+        executable(
+            &repo.path().join(".git/hooks/post-commit"),
+            "#!/bin/sh\ngit -c core.hooksPath=/dev/null commit -q --allow-empty -m extra\n",
+        );
+        repo.write("a.txt", "change");
+        let landed = commit_blocking(repo.path(), "requested", true, None).unwrap();
+        assert_eq!(landed.commit, repo.git(&["rev-parse", "HEAD^"]));
+        let pin = GitTarget {
+            branch: "main".into(),
+            head_commit: Some(landed.commit),
+            push_remote: None,
+            push_url: None,
+            base_repo: None,
+        };
+        assert!(matches!(
+            push_pinned(repo.path(), true, Some(&pin)),
+            Err(GitActionError::Conflict(_))
+        ));
     }
 
     /// A checkout to another branch while `git add` waits: the rerun stops
@@ -4293,6 +4345,7 @@ async fn a_branch_that_shares_its_name_with_a_tag_is_pushed() {
     check_target(
         repo.path(),
         &GitTarget {
+            head_commit: None,
             branch: "rel".into(),
             push_remote: Some("origin".into()),
             push_url: None,
@@ -4727,4 +4780,46 @@ fn a_branch_is_suggested_only_on_the_default_branch() {
     assert_eq!(suggest().as_deref(), Some("rein/add-a-widget-3"));
     repo.git(&["switch", "-c", "feature"]);
     assert_eq!(suggest(), None);
+}
+
+#[test]
+fn a_pin_refuses_a_moved_tip_or_branch_before_a_commit_push_or_pr() {
+    let (repo, _remote) = repo_with_remote();
+    let mut pin = GitTarget {
+        branch: "main".into(),
+        head_commit: Some(String::new()),
+        push_remote: Some("origin".into()),
+        push_url: None,
+        base_repo: None,
+    };
+    assert!(matches!(
+        check_target(repo.path(), &pin, "pushed"),
+        Err(GitActionError::Conflict(_))
+    ));
+    pin.head_commit = status_blocking(repo.path()).unwrap().head_commit;
+    assert_eq!(pin.head_commit.as_deref(), Some(repo.head().as_str()));
+    repo.git(&["switch", "-c", "same-tip"]);
+    assert!(matches!(
+        push_pr_checked(
+            repo.path(),
+            "origin",
+            "main",
+            Deadline::after(OPEN_PR_BUDGET),
+            Some(&pin)
+        ),
+        Err(GitActionError::Conflict(_))
+    ));
+    repo.git(&["switch", "main"]);
+    repo.git(&["commit", "--allow-empty", "-m", "other"]);
+    repo.write("a.txt", "change");
+    assert!(matches!(
+        commit_pinned(repo.path(), "wrong", true, None, Some(&pin)),
+        Err(GitActionError::Conflict(_))
+    ));
+    assert!(repo.git(&["diff", "--cached", "--name-only"]).is_empty());
+    assert!(matches!(
+        push_pinned(repo.path(), true, Some(&pin)),
+        Err(GitActionError::Conflict(_))
+    ));
+    assert!(repo.git(&["ls-remote", "origin"]).is_empty());
 }

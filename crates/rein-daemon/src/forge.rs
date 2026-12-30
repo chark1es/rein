@@ -1979,6 +1979,17 @@ impl ForgeService {
         expect: &rein_protocol::GitTarget,
         fork_prs: bool,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
+        let mut expect = expect.clone();
+        if expect.head_commit.is_none() {
+            expect.head_commit = Some(
+                crate::git_actions::head_commit(workspace)
+                    .await
+                    .ok_or_else(|| {
+                        ForgeError::Conflict("The branch has no readable commit to push.".into())
+                    })?,
+            );
+        }
+        let expect = &expect;
         let pinned = {
             let workspace = workspace.to_path_buf();
             let expect = expect.clone();
@@ -2010,6 +2021,7 @@ impl ForgeService {
                 plan.repo.clone(),
                 &plan.push_remote,
                 plan.head_repo.as_ref(),
+                Some(expect),
                 title,
                 body,
                 base,
@@ -2066,6 +2078,7 @@ impl ForgeService {
             repo,
             remote,
             None,
+            None,
             title,
             body,
             base,
@@ -2089,6 +2102,7 @@ impl ForgeService {
         repo: ForgeRepoRef,
         remote: &str,
         head_repo: Option<&ForgeRepoRef>,
+        expect: Option<&rein_protocol::GitTarget>,
         title: &str,
         body: &str,
         base: &str,
@@ -2096,18 +2110,28 @@ impl ForgeService {
         client: &dyn Forge,
         deadline: crate::git_actions::Deadline,
     ) -> Result<ForgePullRequest, ForgeServiceError> {
-        let branch = crate::fs::git::branch(workspace).ok_or_else(|| {
-            ForgeError::Local("the workspace has a detached HEAD; check out a branch".into())
-        })?;
+        let branch = match expect {
+            Some(pin) => pin.branch.clone(),
+            None => {
+                let path = workspace.to_owned();
+                tokio::task::spawn_blocking(move || crate::fs::git::branch(&path))
+                    .await
+                    .map_err(|error| ForgeError::Local(error.to_string()))?
+                    .ok_or_else(|| {
+                        ForgeError::Local(
+                            "the workspace has a detached HEAD; check out a branch".into(),
+                        )
+                    })?
+            }
+        };
         // One budget for the lookup, the push and the forge request, so the
         // whole open never outlives the dialog's wait (see OPEN_PR_BUDGET).
-        crate::git_actions::push_for_pull_request_until(workspace, remote, &branch, deadline)
-            .await?;
+        let pushed =
+            crate::git_actions::push_pr(workspace, remote, &branch, deadline, expect).await?;
         // A retry after a timeout the forge had already committed, or a
         // second click, reuses the open PR for this head and base, and only
         // when its head is the commit just pushed (a fork's branch of the
         // same name is someone else's).
-        let pushed = crate::git_actions::head_commit(workspace).await;
         rein_forge::open_pr_idempotent(
             client,
             &repo,
@@ -2119,7 +2143,7 @@ impl ForgeService {
                 draft,
                 head_repo: head_repo.cloned(),
             },
-            pushed.as_deref(),
+            Some(&pushed),
             deadline.remaining(),
         )
         .await
@@ -4468,6 +4492,7 @@ pub(crate) mod tests {
                 repo_dir.path(),
                 repo,
                 "origin",
+                None,
                 None,
                 "Fix the widget",
                 "Fixes the widget.",

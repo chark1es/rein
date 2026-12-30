@@ -164,6 +164,7 @@ impl Fork {
     fn pin(&self, base: &ForgeRepoRef) -> GitTarget {
         let target = self.status().push_target.expect("a push target");
         GitTarget {
+            head_commit: None,
             branch: target.branch.clone(),
             push_remote: Some(target.remote.clone()),
             push_url: Some(target.url.clone()),
@@ -293,6 +294,7 @@ async fn open_into_parent(repo: &Fork, head: &str, fork_default: &str) {
             plan.repo.clone(),
             &plan.push_remote,
             plan.head_repo.as_ref(),
+            Some(&pin),
             "Grow the widget",
             "Grows the widget.",
             "main",
@@ -710,6 +712,7 @@ async fn split_fetch_and_push_urls_mark_the_remote_counts_unknown() {
 /// Opens the request on `alice/fork` itself, as #170 did: the plain branch
 /// name as the head, no head repository.
 async fn open_in_fork(repo: &Fork, plan: &PinnedOpen, head: &str) {
+    let pin = repo.pin(&plan.repo);
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/v3/repos/alice/fork/pulls"))
@@ -751,6 +754,7 @@ async fn open_in_fork(repo: &Fork, plan: &PinnedOpen, head: &str) {
             plan.repo.clone(),
             &plan.push_remote,
             plan.head_repo.as_ref(),
+            Some(&pin),
             "Grow the widget",
             "Grows the widget.",
             "main",
