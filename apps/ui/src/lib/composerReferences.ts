@@ -1,5 +1,5 @@
 import { createAsLoaded } from "@/lib/asLoaded";
-import { installDraftFlushHandlers } from "@/lib/drafts";
+import { DRAFT_KEY_PREFIX, drafts, installDraftFlushHandlers } from "@/lib/drafts";
 import { keyPart, parseKeptKey, threadPlace } from "@/lib/keptHost";
 import { addBusyCheck } from "@/lib/platform/otaSafeApply";
 import { readKey } from "@/lib/sharedKey";
@@ -192,6 +192,9 @@ export function readReferences(key: string): ComposerReference[] {
   return value;
 }
 
+/** The key of the draft whose chips are under `key`. */
+const draftKeyOf = (key: string) => `${DRAFT_KEY_PREFIX}${key.slice(STORAGE_PREFIX.length)}`;
+
 /** Lists that storage did not say, so nobody has seen what is in them. */
 const unread = new Set<string>();
 /** Lists storage did not take, tried again when the page is about to go. */
@@ -206,6 +209,13 @@ function store(key: string, value: readonly ComposerReference[]): void {
   }
   try {
     const place = storage();
+    // Another window reads both, and takes a chip without new words for one of the
+    // message it is about to send. So the words that were typed before it go first; it
+    // waits with them where storage does not take them.
+    if (value.length > 0 && !drafts.isWritten(draftKeyOf(key))) {
+      unstored.add(key);
+      return;
+    }
     if (value.length === 0) place?.removeItem(key);
     else if (place) setFreeingSpares(place, key, JSON.stringify(value));
     else unstored.add(key);
