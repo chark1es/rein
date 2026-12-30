@@ -168,6 +168,7 @@ import {
   noteWorkOwner,
   type ReplyLeave,
   reviveReply,
+  stopReply,
   unclaimReply,
 } from "./cache/keptWork";
 import {
@@ -9190,7 +9191,8 @@ function keepUnsent(entry: OutboxEntry, reason: UnsentReason, why?: string): voi
   }
   dequeue(entry);
   entry.held = true;
-  persistHeld(entry, reason);
+  const isNoted = persistHeld(entry, reason);
+  if (!isNoted && entry.known) void stopReply(entry.clientMessageId);
   const { report: _waiting, inBox: _box, ...kept } = entry;
   unsent.set(entry.localId, { ...kept, reason, why });
   patchPending(entry.machine, entry.threadId, entry.localId, {
@@ -9422,6 +9424,9 @@ async function pumpOutbox(
             entry.leave = deduplicates ? "repeats" : "once";
             if (!deduplicates && answer === "mine") entry.claimed = true;
           } else if (answer === "over") dropSettled(entry);
+          // What stopped it is not known here: whether it may have arrived is, by its copy.
+          else if (answer === "stopped")
+            keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp");
           else keepUnsent(entry, answer === "none" ? "gaveUp" : "uncertain");
           continue;
         }

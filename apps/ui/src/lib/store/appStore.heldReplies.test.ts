@@ -232,6 +232,30 @@ describe("the computer a waiting reply is for", () => {
   });
 });
 
+describe("a reply that ran out of time while the browser stored nothing", () => {
+  it("does not go by itself after a restart, and goes once on Retry", async () => {
+    keep({ since: Date.now() - 119_800 });
+    const before = await openWindow();
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    await vi.waitFor(() => expect(before.rows()).toMatchObject([{ unsent: true }]));
+    await settled();
+    vi.restoreAllMocks();
+    // Its copy could not be changed.
+    expect(localStorage.getItem(`${HELD}host.t_1.c_1`)).toContain('"status":"waiting"');
+
+    const after = await openWindow();
+    after.connect("jrn_a");
+    await vi.waitFor(() =>
+      expect(after.rows()).toMatchObject([{ unsent: true, uncertain: false }]),
+    );
+    expect(after.sent()).toEqual([]);
+    after.app.retryUnsentMessage("t_1", after.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(after.sent()).toEqual(["still to send"]));
+  });
+});
+
 describe("a daemon that takes a repeat as a second message", () => {
   beforeEach(() => {
     fake.daemon.deduplicates = false;

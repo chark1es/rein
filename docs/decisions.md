@@ -23725,7 +23725,8 @@ deletes reads it again and decides.
   Retry keeps the reply's id, so it asks as well. Where no database answers it, the copy that says the reply left
   has to do. Newer daemons answer a repeat with the first
   answer and need no claim of their own, but an earlier one counts, since they do not know what they took before
-  their update. Without IndexedDB only the stored copy is looked at, right before the send.
+  their update. Without IndexedDB only the stored copy is looked at, right before the send. A reply that ran out of
+  time while the browser refused to write its copy is noted there as stopped, so the next start does not send it.
 - **What a page keeps in memory only names its computer too** (`pageOwner.ts`): folders, diffs, menus, project
   lists, settings, import scans and the logs of agent updates. A machine key is no identity. `local` is also the
   key of the computer paired directly, and the next one paired takes it over without a reload, often with the

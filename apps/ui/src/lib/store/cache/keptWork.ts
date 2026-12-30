@@ -131,6 +131,8 @@ type ReplyClaim = CacheRow & {
   over?: true;
   /** Over since a daemon has it, and not because the person discarded it. */
   accepted?: true;
+  /** Its window stopped trying, and the reply's stored copy could not say so ({@link stopReply}). */
+  stopped?: true;
 };
 const claimKey = (id: string): string => `${CLAIMED}${id}`;
 
@@ -657,8 +659,9 @@ let written = 0;
  * - `taken`: another window claimed it, or a run of the app that has ended: it may
  *   have been sent.
  * - `over`: it was discarded, or it has its answer.
+ * - `stopped`: a window gave up on it, and only a press on Retry sends it.
  */
-export type ReplyLeave = "mine" | "taken" | "over";
+export type ReplyLeave = "mine" | "taken" | "over" | "stopped";
 
 /**
  * Whether a waiting reply may go by itself, asked right before each send. That it
@@ -675,7 +678,9 @@ export async function mayReplyGo(id: string, isOnce: boolean): Promise<ReplyLeav
     const account = await fence.take([]);
     return forClaims.change("workIndex", (rows) => {
       const claim = claims(rows).find((row) => row.key === claimKey(id));
-      if (claim) answer.leave = claim.over ? "over" : claim.takenBy === page ? "mine" : "taken";
+      if (claim?.over) answer.leave = "over";
+      else if (claim?.stopped) answer.leave = "stopped";
+      else if (claim) answer.leave = claim.takenBy === page ? "mine" : "taken";
       else if (!isOnce) answer.leave = "mine";
       if (claim || !isOnce || !allows(rows, account)) return null;
       answer.leave = "mine";
@@ -712,6 +717,22 @@ export async function endReply(id: string, how: "discarded" | "accepted"): Promi
   ).catch(() => undefined);
 }
 
+/**
+ * A reply is Not sent from here on, and its stored copy still says that it waits, since the
+ * browser refused to write it: noted here, or the next start would send it by itself.
+ */
+export async function stopReply(id: string): Promise<void> {
+  await inTurn(({ forClaims }) =>
+    forClaims.change("workIndex", (rows) => {
+      const there = claims(rows).find((row) => row.key === claimKey(id));
+      if (there?.over) return null;
+      const claim = there ?? { key: claimKey(id), takenBy: page };
+      const row: ReplyClaim = { ...claim, updatedAt: Date.now(), stopped: true };
+      return { put: [{ store: "workIndex", row }] };
+    }),
+  ).catch(() => undefined);
+}
+
 /** Whether {@link endReply} was called for it. False where storage does not say. */
 export function isReplyOver(id: string): Promise<boolean> {
   return inTurn(({ forClaims }) => forClaims.get<ReplyClaim>("workIndex", claimKey(id))).then(
@@ -720,9 +741,12 @@ export function isReplyOver(id: string): Promise<boolean> {
   );
 }
 
-/** The person sends a discarded one again after all, under the same id. */
+/** The person sends a discarded or stopped one again after all, under the same id. */
 export async function reviveReply(id: string): Promise<void> {
-  await dropClaim(id, ({ over, accepted }) => over === true && accepted !== true);
+  await dropClaim(
+    id,
+    ({ over, accepted, stopped }) => (over === true && accepted !== true) || stopped === true,
+  );
 }
 
 /** Gives a claim back: the reply never left this window. */
