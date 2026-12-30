@@ -22069,3 +22069,39 @@ Replies for unrelated requests can arrive out of order. Request ids identify
 them. Overload can return a retryable refusal. Workspace hints are best effort,
 so focus and manual refresh remain available. The daemon need not poll idle
 workspaces to keep this feature running.
+
+## ADR-308: Bound conversation import by decoded work and visible history
+
+**Status:** accepted.
+
+### Context
+
+A short exchange can contain thousands of progress and accounting records.
+A Codex rewind can refer to a compressed rollout by an offset in its original
+JSON Lines data. Neither the number of metadata records nor the size of the
+compressed file measures the history a person asked to keep.
+
+### Decision
+
+Stream metadata and turn boundaries in order. Count message records against
+the 100,000 record allowance and cap all input at one million lines per
+conversation. Keep the existing line, retained text and message limits.
+Charge decoded bytes, including rewind history, to the 4 GiB project budget.
+
+Use the host's optional `zstd` through the daemon's supervised process tree.
+Pass the open file on stdin and limit the decoder window and lifetime.
+Check the final exit status even when a rewind uses only a prefix. A failed
+read cannot claim the source. The next batch gives untried files priority
+over unchanged files that failed, while still allowing those files to retry.
+
+### Consequences
+
+Plain transcripts work without a decoder. A compressed ancestor may need
+decoding past the requested prefix to validate the frame. The daemon keeps
+only bounded retry hints in memory. These hints never decide identity.
+
+Named imports remain snapshots. A session ID alone cannot establish that a
+later transcript extends the saved one. Repeated text, redaction, the moving
+200-message window and local turns make matching by message text ambiguous.
+Appending safely would require a durable source position and revision, a
+check under the thread lock and an atomic update of both history and position.

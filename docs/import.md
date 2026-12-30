@@ -20,7 +20,9 @@ most recent session in the project.
 A new thread starts with approvals required. An optional `prompt` continues
 the conversation, so finish any work in the original app first. Repeating
 the import reuses the thread but sends the prompt again. Omit the prompt
-when checking whether the import succeeded.
+when checking whether the import succeeded. For a named session the imported
+history is a snapshot. A second import does not append messages written later
+in the original app.
 
 The agent import tool skips sessions already used by rein, including those retired by a
 worktree move, rewind or provider switch. This history begins when the updated daemon first
@@ -93,33 +95,35 @@ is missing the rollout is imported on its own. Offsets for compressed history
 count decoded bytes. A corrupt or truncated compressed stream, including a
 rewind base, stops that import before a thread is created. Both the decoded
 rollout and its inherited history count toward the project byte limit.
-For Claude Code, a whole
-harness element is recognised by its
-content block — a command or notification must be complete, so a prompt that
+
+For Claude Code, rein recognises a harness element by its content block.
+A command or notification must be complete, so a prompt that
 merely begins with `<task-notification` is still a prompt. Slash commands and
 `!` shell commands are kept exactly as typed, while their output, background
 task notices and interruption markers are not. A conversation that only ran
 commands is skipped; one whose person asked something is kept even when no reply
 arrived yet. A request queued while Claude was answering stays where it was
 written. Errors marked by Claude as synthetic stay out of the transcript
-and the handoff. A reply without model information is still kept. For a title, rein prefers a saved custom or AI title,
-then the first real request. It skips complete leading system reminders and
+and the handoff. A reply without model information is still kept. For a title,
+rein prefers a saved custom or AI title, then the first real request. It skips complete leading system reminders and
 IDE context when naming the thread and keeps them in the message.
 
 Malformed records are ignored, and unreadable or empty conversations are skipped.
 Records are streamed one at a time: a record larger than the text worth keeping
 is read past its attachment or tool output, so a short prompt is never lost to a
 screenshot beside it. Discovery reads the same streamed records, so a prompt
-sharing a record with a multi-megabyte attachment is still offered. A conversation is skipped with a warning when its
-transcript is over 4 GiB, when the kept text and metadata need more than 32 MiB,
+sharing a record with a multi-megabyte attachment is still offered. A conversation
+is skipped with a warning when its transcript is over 4 GiB, when the kept text and metadata need more than 32 MiB,
 when any single record is longer than 48 MiB — the person's text, a tool result
 or an attachment alike, not only user text — or when it has more than 100,000
 message records. Setup and accounting records do not use the message allowance.
 A separate ceiling of 1,000,000 lines bounds decoding work, including malformed
 lines and any inherited rollout history. Retention stops the moment the kept
-text limit is crossed: the kept window and a
-turn's pending text are released at once, so one oversized conversation cannot
-grow memory toward the size of its file. Each import attempt reads at most 100
+text limit is crossed. The kept window and a turn's pending text are released
+at once, so one oversized conversation cannot grow memory toward the size of
+its file.
+
+Each import attempt reads at most 100
 conversations and 4 GiB per project, newest first, and only counts conversations
 that are not already imported and show a visible request or reply. Discovery
 looks past the first 200 records when it has seen only setup or commands.
@@ -128,8 +132,8 @@ the next scan. If the full read or import fails, the daemon gives untried
 files priority over that file on the next project import. It remembers up
 to 2,000 such files until restart. A change in size or modification time
 restores normal priority. These files remain eligible for import.
-Once a
-project's quota is full, the rest of that project's Claude Code transcripts are
+
+Once a project's quota is full, the rest of its Claude Code transcripts are
 not read at all; one already imported is still recognised and keeps its place in
 the project's count, including one that names no session id. A path-keyed
 transcript counts only while its size and content fingerprint still match what
