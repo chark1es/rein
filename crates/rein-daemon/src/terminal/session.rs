@@ -1690,6 +1690,7 @@ impl Session {
             // when the last legacy client does; a legacy viewer attaching or
             // detaching elsewhere must not move it while a query is in flight.
             let removed = viewers.remove(&id);
+            self.input.abort_paste(id);
             if viewers.is_empty() {
                 *lock(&self.unviewed_since) = Some(Instant::now());
             }
@@ -1802,12 +1803,17 @@ impl Session {
         data: &[u8],
         reply: QueryReply,
     ) -> Result<(), ViewerInputError> {
-        if !lock(&self.viewers).contains_key(&viewer_id) {
+        // Keep detach ordered against opening a paste slot.
+        let viewers = lock(&self.viewers);
+        if !viewers.contains_key(&viewer_id) {
             return Err(ViewerInputError::NotAttached);
         }
         // Typing after the thread settled means the terminal is still wanted.
-        if matches!(reply, QueryReply::No) {
+        if matches!(reply, QueryReply::No | QueryReply::Paste { .. }) {
             self.winding_down.store(false, Ordering::SeqCst);
+        }
+        if let QueryReply::Paste { id, part } = reply {
+            return self.input.paste(viewer_id, id, part, data);
         }
         self.input.push(InputItem {
             source: InputSource::Viewer {
@@ -2381,7 +2387,7 @@ fn accepts_reply(
             return None;
         }
         let answer = match reply {
-            QueryReply::No | QueryReply::Unpositioned => None,
+            QueryReply::No | QueryReply::Paste { .. } | QueryReply::Unpositioned => None,
             QueryReply::At { position, ordinal } => {
                 if !accept_position(
                     answers, &viewers, viewer_id, viewer, position, ordinal, latest, snapshot,
@@ -2402,7 +2408,7 @@ fn accepts_reply(
         });
     }
     match reply {
-        QueryReply::No => None,
+        QueryReply::No | QueryReply::Paste { .. } => None,
         // Every attached viewer declared positions, so an unpositioned reply
         // breaks that contract and names no answer: writing it could duplicate
         // a query another viewer already answered.
@@ -2503,11 +2509,31 @@ fn answers_position(
     }
 }
 
-/// Which query a reply answers.
+/// One part of a multi-frame paste (ADR-307).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PastePart {
+    /// Opens one place in the writer queue.
+    Begin,
+    /// Adds bytes to that place.
+    Continue,
+    /// Finishes the paste with these last bytes.
+    End,
+    /// Gives up the rest of a paste.
+    Abort,
+}
+
+/// Which query a reply answers, or how to queue typed input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryReply {
     /// Typed input, not a reply.
     No,
+    /// Part of a paste. Bit 0 is clear, as for all typed input.
+    Paste {
+        /// Unique on this connection.
+        id: u64,
+        /// What to do with this frame.
+        part: PastePart,
+    },
     /// A reply from a client that does not name the output position.
     Unpositioned,
     /// A reply to one query in an output chunk.
@@ -2517,6 +2543,24 @@ pub enum QueryReply {
         /// The query's index among the queries that start in that chunk.
         ordinal: u64,
     },
+}
+
+impl QueryReply {
+    /// Decodes a non-reply PTY input flag word (ADR-307). Older apps use zero.
+    pub fn input(seq: u64) -> Self {
+        let id = seq >> 4;
+        if id == 0 {
+            return Self::No;
+        }
+        let part = match seq & 15 {
+            2 => PastePart::Begin,
+            4 => PastePart::Continue,
+            6 => PastePart::End,
+            8 => PastePart::Abort,
+            _ => return Self::No,
+        };
+        Self::Paste { id, part }
+    }
 }
 
 /// First answer ordinal a viewer uses for a query its snapshot carried.
@@ -2681,7 +2725,7 @@ enum InputSource {
         /// Which query it answers, if any.
         reply: QueryReply,
     },
-    /// The daemon's answer to a query sent before any viewer attached.
+    /// Startup answers and paste bytes already accepted under the viewer lock.
     Daemon,
 }
 
@@ -2699,9 +2743,39 @@ pub(super) struct InputQueue {
     ready: Condvar,
 }
 
+/// Longer than the app's ten-second busy window. A lost connection must
+/// not keep other viewers waiting indefinitely.
+const PASTE_IDLE: Duration = Duration::from_secs(15);
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+enum QueuedInput {
+    Frame(InputItem),
+    Paste(Paste),
+}
+
+/// A paste keeps its place until the last part, even while the writer
+/// drains its first parts. Later input, including another paste, waits
+/// behind that place. All parts charge the same byte budget as typing.
+struct Paste {
+    viewer: ViewerId,
+    id: u64,
+    chunks: VecDeque<Vec<u8>>,
+    deadline: Option<Instant>,
+    bracketed: bool,
+}
+
+impl Paste {
+    fn abort(&mut self) {
+        if self.deadline.take().is_some() && self.bracketed {
+            // Already charged at Begin, so even a full queue can close it.
+            self.chunks.push_back(PASTE_END.to_vec());
+        }
+    }
+}
+
 #[derive(Default)]
 struct InputState {
-    items: VecDeque<InputItem>,
+    items: VecDeque<QueuedInput>,
     /// Bytes queued or being written.
     bytes: usize,
     /// Why input is no longer taken, once it is not.
@@ -2720,10 +2794,93 @@ impl InputQueue {
             return Err(ViewerInputError::Backpressure);
         }
         state.bytes += bytes;
-        state.items.push_back(item);
+        if bytes == 0 {
+            return Ok(());
+        }
+        state.items.push_back(QueuedInput::Frame(item));
         drop(state);
         self.ready.notify_one();
         Ok(())
+    }
+
+    fn paste(
+        &self,
+        viewer: ViewerId,
+        id: u64,
+        part: PastePart,
+        data: &[u8],
+    ) -> Result<(), ViewerInputError> {
+        let mut state = lock(&self.state);
+        if let Some(reason) = &state.closed {
+            return Err(ViewerInputError::Io(std::io::Error::other(reason.clone())));
+        }
+        let now = Instant::now();
+        let room = INPUT_QUEUE_BYTES.saturating_sub(state.bytes);
+        let open = state.items.iter_mut().rev().find_map(|item| match item {
+            QueuedInput::Paste(p) if p.viewer == viewer && p.deadline.is_some() => Some(p),
+            _ => None,
+        });
+        let result = if part == PastePart::Begin {
+            if let Some(previous) = open {
+                previous.abort();
+            }
+            let bracketed = data.starts_with(b"\x1b[200~");
+            let bytes = data.len() + if bracketed { PASTE_END.len() } else { 0 };
+            if data.is_empty() || bytes > room {
+                Err(ViewerInputError::Backpressure)
+            } else {
+                state.items.push_back(QueuedInput::Paste(Paste {
+                    viewer,
+                    id,
+                    chunks: VecDeque::from([data.to_vec()]),
+                    deadline: Some(now + PASTE_IDLE),
+                    bracketed,
+                }));
+                state.bytes += bytes;
+                Ok(())
+            }
+        } else if let Some(paste) = open.filter(|p| p.id == id) {
+            if part == PastePart::Abort {
+                paste.abort();
+                Ok(())
+            } else if paste.deadline.is_some_and(|deadline| deadline <= now)
+                || data.is_empty()
+                || data.len() > room
+            {
+                // Never accept the tail of a paste after a refused part.
+                paste.abort();
+                Err(ViewerInputError::Backpressure)
+            } else {
+                paste.chunks.push_back(data.to_vec());
+                let finished = part == PastePart::End;
+                paste.deadline = (!finished).then_some(now + PASTE_IDLE);
+                if finished && paste.bracketed {
+                    state.bytes -= PASTE_END.len();
+                }
+                state.bytes += data.len();
+                Ok(())
+            }
+        } else {
+            // Detached, expired, refused or superseded. Never turn a stale
+            // continuation into ordinary shell input.
+            Err(ViewerInputError::Backpressure)
+        };
+        drop(state);
+        self.ready.notify_one();
+        result
+    }
+
+    fn abort_paste(&self, viewer: ViewerId) {
+        let mut state = lock(&self.state);
+        for item in &mut state.items {
+            if let QueuedInput::Paste(paste) = item
+                && paste.viewer == viewer
+            {
+                paste.abort();
+            }
+        }
+        drop(state);
+        self.ready.notify_one();
     }
 
     /// The next input to write, waiting for one; `None` once closed.
@@ -2733,13 +2890,41 @@ impl InputQueue {
             if state.closed.is_some() {
                 return None;
             }
-            if let Some(item) = state.items.pop_front() {
-                return Some(item);
+            match state.items.front_mut() {
+                Some(QueuedInput::Frame(_)) => {
+                    if let Some(QueuedInput::Frame(item)) = state.items.pop_front() {
+                        return Some(item);
+                    }
+                }
+                Some(QueuedInput::Paste(paste)) => {
+                    if let Some(data) = paste.chunks.pop_front() {
+                        return Some(InputItem {
+                            source: InputSource::Daemon,
+                            data,
+                        });
+                    }
+                    let Some(deadline) = paste.deadline else {
+                        state.items.pop_front();
+                        continue;
+                    };
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        paste.abort();
+                        continue;
+                    }
+                    state = self
+                        .ready
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+                None => {
+                    state = self
+                        .ready
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
             }
-            state = self
-                .ready
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -4576,6 +4761,63 @@ mod tests {
             "a closed terminal reports that it takes no more input"
         );
         assert!(lock(&written).is_empty());
+    }
+
+    #[tokio::test]
+    async fn other_viewers_wait_behind_the_whole_paste_even_when_the_writer_catches_up() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+        for id in [1, 2] {
+            let (viewer, _rx) = viewer();
+            session.add_viewer(id, 80, 24, true, viewer);
+        }
+        let send =
+            |id, data: &[u8], seq| session.write_viewer_input(id, data, QueryReply::input(seq));
+        send(1, b"\x1b[200~A", 18).expect("begin");
+        wait_for_bytes(&written, b"\x1b[200~A").await;
+        send(2, b"key", 0).expect("typing");
+        send(2, b"X", 18).expect("same id on another viewer");
+        send(1, b"B", 20).expect("continue");
+        send(2, b"Y", 22).expect("other paste ends first");
+        send(1, b"C\x1b[201~", 22).expect("end");
+        wait_for_bytes(&written, b"\x1b[200~ABC\x1b[201~keyXY").await;
+        send(1, b"\x1b[200~D", 34).expect("another begin");
+        send(2, b"!", 0).expect("typing");
+        session.remove_viewer(1);
+        wait_for_bytes(&written, b"\x1b[200~ABC\x1b[201~keyXY\x1b[200~D\x1b[201~!").await;
+    }
+
+    #[test]
+    fn aborted_expired_and_refused_pastes_close_before_typing_and_reject_late_parts() {
+        for reason in ["abort", "expired", "full"] {
+            let queue = InputQueue::default();
+            let send = |part, data: &[u8]| queue.paste(1, 7, part, data);
+            send(PastePart::Begin, b"\x1b[200~x").expect("begin");
+            queue
+                .push(InputItem {
+                    source: InputSource::Daemon,
+                    data: b"next".to_vec(),
+                })
+                .expect("later input");
+            match reason {
+                "abort" => send(PastePart::Abort, b"").expect("abort"),
+                "expired" => {
+                    let mut state = lock(&queue.state);
+                    let Some(QueuedInput::Paste(paste)) = state.items.front_mut() else {
+                        panic!("paste must still own the queue");
+                    };
+                    paste.deadline = Some(Instant::now());
+                }
+                _ => assert!(send(PastePart::Continue, &vec![0; INPUT_QUEUE_BYTES]).is_err()),
+            }
+            for expected in [b"\x1b[200~x".as_slice(), PASTE_END, b"next"] {
+                let item = queue.next().expect("queued");
+                assert_eq!(item.data, expected);
+                queue.done(item.data.len());
+            }
+            assert!(send(PastePart::End, b"late").is_err());
+            assert_eq!(queue.queued_bytes(), 0);
+        }
     }
 
     #[tokio::test]

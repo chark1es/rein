@@ -1542,6 +1542,7 @@ export class ReinClient {
   private mcpEditsSupported = false;
   /** Whether the daemon reads a thread's newest turns first (`hello.thread_tail`, ADR-229). */
   private threadTailSupported = false;
+  terminalPaste = false;
   /**
    * Whether a Stop naming its turn and an approval answer may be resent after
    * a drop (`hello.idempotent_actions`, ADR-210).
@@ -2833,6 +2834,7 @@ export class ReinClient {
       this.pingSupported = hello.ping ?? false;
       this.mcpEditsSupported = hello.mcp_edits ?? false;
       this.threadTailSupported = hello.thread_tail ?? false;
+      this.terminalPaste = hello.terminal_paste ?? false;
       this.idempotentActionsSupported = hello.idempotent_actions ?? false;
       this.daemonBootIdNow = hello.daemon_boot_id ?? null;
 

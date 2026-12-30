@@ -1877,6 +1877,38 @@ describe("terminal controller query replies", () => {
       return bytes;
     };
 
+    it.each([true, false])("marks one multi-frame paste only if announced (%s)", async (on) => {
+      const sent: BinaryFrame[] = [];
+      const { client } = linkedClient(sent);
+      client.terminalPaste = on;
+      const { controller, term } = await startController(sent, 0, { client });
+      const paste = `\x1b[200~${"a".repeat(INPUT_CHUNK_BYTES * 2 - 10)}\x1b[201~`;
+      term.input(paste);
+      term.input("x");
+      expect(sent.map(payload).join("")).toBe(`${paste}x`);
+      expect(sent.map((frame) => frame.seq % 16)).toEqual(on ? [2, 4, 6, 0] : [0, 0, 0, 0]);
+      expect(new Set(sent.slice(0, 3).map((frame) => Math.floor(frame.seq / 16))).size).toBe(1);
+      expect(sent.slice(0, 3).map(payload).at(-1)).toBe("\x1b[201~");
+      controller.dispose();
+    });
+
+    it("aborts a negotiated paste without sending a second plain end marker", async () => {
+      vi.useFakeTimers();
+      const sent: BinaryFrame[] = [];
+      const { client, link } = linkedClient(sent);
+      client.terminalPaste = true;
+      const { controller, term } = await startController(sent, 0, { client });
+      link.refuse = () => (sent.length ? new Error("window is full") : null);
+      term.input(`\x1b[200~${"a".repeat(INPUT_CHUNK_BYTES)}\x1b[201~`);
+      term.input("\r");
+      await vi.advanceTimersByTimeAsync(11_000);
+      link.refuse = null;
+      term.input("x");
+      expect(sent.map((frame) => frame.seq % 16)).toEqual([2, 8, 0]);
+      expect(sent.slice(1).map(payload)).toEqual(["", "x"]);
+      controller.dispose();
+    });
+
     it("splits a 2 MB paste into ordered frames that each fit", async () => {
       const sent: BinaryFrame[] = [];
       const { controller, term } = await startController(sent);

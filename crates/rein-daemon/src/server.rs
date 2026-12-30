@@ -3179,6 +3179,7 @@ impl Connection {
                             daemon_now: Some(chrono::Utc::now()),
                             mcp_edits: true,
                             thread_tail: true,
+                            terminal_paste: true,
                             idempotent_actions: true,
                             subagent_launch: true,
                             pr_actions: true,
@@ -4380,7 +4381,7 @@ impl Connection {
                 // altogether and wrote the frame as ordinary input, which
                 // still works.
                 let reply = if frame.seq & rein_protocol::PTY_INPUT_REPLY == 0 {
-                    QueryReply::No
+                    QueryReply::input(frame.seq)
                 } else {
                     match rein_protocol::pty_input_reply_position(frame.seq) {
                         Some(position) => QueryReply::At {

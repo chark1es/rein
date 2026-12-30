@@ -691,6 +691,10 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         thread_tail: bool,
+        /// The daemon keeps multi-frame PTY input together (ADR-307).
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        terminal_paste: bool,
         /// A thread action, a Stop or an approval answer may be sent again
         /// after a dropped connection (ADR-210): the daemon runs a request
         /// wrapped in `once` at most once per action id and answers later
