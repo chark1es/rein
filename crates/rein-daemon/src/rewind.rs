@@ -814,32 +814,53 @@ pub(crate) fn abort_restore(prepared: &PreparedRestore) -> Result<(), String> {
 ///
 /// The thread is read from the journal's name, so an unreadable journal can
 /// still be reported against its thread.
-pub(crate) fn pending_journals(store: &SnapshotStore) -> Vec<PendingJournal> {
-    let Ok(entries) = fs::read_dir(store.restores_dir()) else {
-        return Vec::new();
+pub(crate) fn pending_journals(store: &SnapshotStore) -> Result<Vec<PendingJournal>, String> {
+    let dir = store.restores_dir();
+    let failure = |e: std::io::Error| {
+        format!(
+            "Could not list {} ({e}). Check that rein can read the restore folder. It will try again automatically.",
+            dir.display()
+        )
     };
-    let mut journals: Vec<PendingJournal> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            let stem = name.strip_suffix(".json")?;
-            // New journals are `<restore_id>.<thread>.json`; an older or
-            // foreign name has no thread, and its contents are the only source.
-            let (restore_id, thread_id) = match stem.rsplit_once('.') {
-                Some((restore_id, thread)) if restore_id.starts_with("restore_") => {
-                    (restore_id.to_owned(), Some(ThreadId::new(thread)))
-                }
-                _ => (stem.to_owned(), None),
-            };
-            Some(PendingJournal {
-                restore_id,
-                thread_id,
-                path: entry.path(),
-            })
-        })
-        .collect();
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && dir
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(failure(error)),
+    };
+    let mut journals = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(failure)?;
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| failure(std::io::Error::other("invalid restore journal name")))?;
+        // New journals are `<restore_id>.<thread>.json`; an older or
+        // foreign name has no thread, and its contents are the only source.
+        let (restore_id, thread_id) = match stem.rsplit_once('.') {
+            Some((restore_id, thread)) if restore_id.starts_with("restore_") => {
+                (restore_id.to_owned(), Some(ThreadId::new(thread)))
+            }
+            _ => (stem.to_owned(), None),
+        };
+        journals.push(PendingJournal {
+            restore_id,
+            thread_id,
+            path,
+        });
+    }
     journals.sort_by(|left, right| left.path.cmp(&right.path));
-    journals
+    Ok(journals)
 }
 
 /// Sets every pending journal for the worktree at `workspace` aside, before that is
@@ -855,7 +876,7 @@ pub(crate) fn set_aside(
     use crate::worktrees::git::norm_listed;
     let workspace = norm_listed(workspace);
     let mut aside = Vec::new();
-    for journal in pending_journals(store) {
+    for journal in pending_journals(store)? {
         let owner = match read_pending_journal(&journal) {
             Ok(it) if norm_listed(it.workspace()) == workspace => it.thread_id().clone(),
             Err(_) if journal.thread_id.as_ref() == Some(thread) => thread.clone(),
@@ -876,6 +897,7 @@ pub(crate) fn set_aside(
 #[cfg(test)]
 pub(crate) fn pending_restore_ids(store: &SnapshotStore) -> Vec<String> {
     pending_journals(store)
+        .unwrap()
         .into_iter()
         .map(|journal| journal.restore_id)
         .collect()
@@ -902,7 +924,7 @@ pub(crate) fn read_pending_restore(
     store: &SnapshotStore,
     restore_id: &str,
 ) -> Result<PendingRestore, String> {
-    let journal = pending_journals(store)
+    let journal = pending_journals(store)?
         .into_iter()
         .find(|journal| journal.restore_id == restore_id)
         .ok_or_else(|| format!("the restore journal {restore_id} is not on disk"))?;

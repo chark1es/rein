@@ -477,18 +477,17 @@ fn suggest_branch(
 /// Refuses to move a checkout's files while a turn runs in it: an agent there
 /// would go on from files it has not seen. `except` is a thread whose own
 /// turn does not count. A turn that starts right after this is not covered.
-async fn refuse_busy_checkout(
-    manager: &Arc<ThreadManager>,
+pub(crate) async fn refuse_busy_checkout(
+    manager: &ThreadManager,
     workspace: &Path,
     except: Option<&ThreadId>,
     then: &'static str,
 ) -> Result<(), GitActionError> {
-    let mut running = manager.running_workspaces(except).await;
-    running.extend(manager.recovery_paths().ok_or_else(|| {
-        GitActionError::Conflict(
-            "A thread needs repair before its checkout can be identified.".into(),
-        )
-    })?);
+    if let Some(reason) = manager.restore_problem(workspace) {
+        return Err(GitActionError::Conflict(reason));
+    }
+    // Damaged records reserve paths for cleanup, but cannot run a turn.
+    let running = manager.running_workspaces(except).await;
     let workspace = workspace.to_path_buf();
     blocking(move || {
         // Compared by checkout: a thread may work in a subfolder of it, and a
