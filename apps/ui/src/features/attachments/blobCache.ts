@@ -16,6 +16,7 @@
  * again after a restart and draws without a connection.
  */
 
+import { onAccountTeardown } from "@/features/remote/accountTeardown";
 import type { AttachmentId } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { i18n } from "@/lib/i18n";
@@ -249,3 +250,6 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
   // Images can all be downloaded again: they are the first thing to let go.
   window.addEventListener(MEMORY_PRESSURE_EVENT, clearBlobCache);
 }
+
+// Only a window that loaded this feature can have account data to forget.
+onAccountTeardown(clearBlobCache);

@@ -286,13 +286,13 @@ Every command is ⌘ (Ctrl on Windows and Linux) plus a key, with optional ⇧ o
   - a button whose words change (`Save`, `Saving…`) is as wide as its longest label (`SwapLabel`), and a spinner stands where an icon was (`BusyIcon`), never beside the words;
   - a dialog is held by its top edge, so one that fills in grows downwards; a small question does not change and stays centred;
   - a scroller with centred content keeps the scrollbar's room on both sides, a list or a dialog's body on its trailing side;
-  - a settings group stands with its heading, its words and a skeleton for the control while the computer answers, and a count is blank until it is known.
+  - a settings group stands with its heading, its words and a skeleton for the control while the computer answers, and a count is blank until it is known. Rows every computer has are drawn as they will be, held (`HeldGroup`): their words clear, their controls bars, none of it reachable. What only some computers have stands last in its page, or is there from the start and off, with the reason beside it.
 - Touch: no tap highlight from the WebView; buttons, rows and chips show a pressed state on touch, and every hover colour applies only where a pointer hovers. A hover that reveals an action (row tools) still answers a tap.
 
 - On the host map a line springs to its new shape when a computer connects, drops or is switched off, and a pulse runs along it only while something is being asked over it (ADR-232). Layout changes and reduced motion just place it.
 - One authored moment: **resolving an approval**. The card fades and drops 6 px over 180 ms, then collapses to a one-line receipt with Undo. Nothing else on the screen moves.
 - Live motion is limited to the orb (1.4 s orbit), the streaming caret (1 s blink), the skeleton pulse (1.6 s, opacity only), a running tool call's word sweep (a 4.5 rem highlight crossing the label in 30 steps over 2.2 s), and a title being written, which fades to half and back (1.1 s each way, opacity only). The orb means the agent; a tool call never uses it.
-- Skeletons appear only after 180 ms, so a fast load never flashes, and take the shape of the rows they stand in for. A loading region never shows a sentence such as "Loading…"; its name is a visually hidden label (ADR-072).
+- Skeletons appear only after 180 ms, so a fast load never flashes, and take the shape of the rows they stand in for. A loading region never shows a sentence such as "Loading…"; its name is a visually hidden label (ADR-072). A settings group whose rows are known shows its real words at once and only its values wait (ADR-299).
 - `prefers-reduced-motion: reduce` sets every duration to 1 ms and stops all animation. Orbs show a static frame with the particle at 50°, the caret stays solid, skeletons sit at 70% opacity, and a running tool call's words sit still while its meta says "running". Information never depends on motion.
 
 ## Components

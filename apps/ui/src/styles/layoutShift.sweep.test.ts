@@ -38,6 +38,19 @@ const ROUTES: Record<string, string> = {
   threads: "/settings/threads",
   labs: "/settings/labs",
   access: "/settings/access",
+  "threads display": "/settings/chat",
+  voice: "/settings/voice",
+  worktrees: "/settings/worktrees",
+  "source control": "/settings/source-control",
+  "auto-resume": "/settings/resume",
+  instructions: "/settings/instructions",
+  "memory settings": "/settings/memory",
+  sync: "/settings/sync",
+  secrets: "/settings/secrets",
+  account: "/settings/account",
+  schedules: "/settings/schedules",
+  projects: "/settings/projects",
+  forges: "/settings/forges",
   "home draft": "/",
   thread: "/t/thr_a",
   hosts: "/settings/hosts",
@@ -55,13 +68,8 @@ const ROUTES: Record<string, string> = {
  * one to get a change through.
  */
 const MAY_STILL_SHIFT: Record<string, string> = {
-  "home draft": "the draft measures its heading and its notices",
   thread: "the stream measures its rows as they are drawn",
-  hosts: "the host map is sized by the computers that answer",
-  harnesses: "agents are listed as each computer names them",
-  "MCP servers": "the server list has its own loading state",
-  skills: "the skill list has its own loading state",
-  "pull requests": "the list and the detail load with other skeletons",
+  harnesses: "the agents found on this computer are listed as they are detected",
   issues: "the list and the detail load with other skeletons",
   usage: "the figures and charts load part by part",
 };
@@ -293,21 +301,41 @@ sweepOrSkip("layout shifts", () => {
   it("keeps the header and the thread list still when the link drops and returns", async () => {
     const page = await open("/t/thr_a");
     const HELD_HERE = ".q-th-head button, .q-side .q-row, .q-side-search";
-    await settle(page, HELD_HERE);
-    const online = await places(page, HELD_HERE);
+    // Connected, with the list and the thread read: what it looks like at rest,
+    // and nothing left that would report the link up again by itself.
     await inApp(
       page,
-      `const now = store.getState();
-      window.__online = now.connection;
-      store.store.setState({ ...now, connection: { ...now.connection, status: "degraded",
-        attempt: 4, downSince: Date.now() - 60000 } });`,
+      `for (let tries = 0; tries < 200; tries++) {
+        const now = store.getState();
+        if (now.connection.status === "online" && now.lastSyncAt !== null && now.logs.thr_a?.loaded) return;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error("the app never connected");`,
+    );
+    await settle(page, HELD_HERE);
+    const online = await places(page, HELD_HERE);
+    // Down for a minute, past the 10 s in which rein only says it is
+    // reconnecting (docs/ux.md, section 7). Held until it is let go below: the
+    // mock's own client is still up and may say so.
+    await inApp(
+      page,
+      `window.__online = store.getState().connection;
+      const down = { ...window.__online, status: "degraded", attempt: 4,
+        downSince: Date.now() - 60000 };
+      const hold = () => {
+        const now = store.getState();
+        if (now.connection !== down) store.store.setState({ ...now, connection: down });
+      };
+      window.__letGo = store.store.subscribe(hold);
+      hold();`,
     );
     // The notice is up, and floats.
     await page.locator(".q-notice-float > .q-conn").waitFor({ timeout: 5_000 });
     expect(await places(page, HELD_HERE)).toEqual(online);
     await inApp(
       page,
-      `store.store.setState({ ...store.getState(), connection: window.__online });`,
+      `window.__letGo();
+      store.store.setState({ ...store.getState(), connection: window.__online });`,
     );
     await page.locator(".q-notice-float > .q-conn").waitFor({ state: "detached", timeout: 5_000 });
     expect(await places(page, HELD_HERE)).toEqual(online);

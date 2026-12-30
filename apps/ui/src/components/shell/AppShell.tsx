@@ -57,7 +57,7 @@ import { Toaster } from "@/components/ui/sonner";
 import { useWindowCapture } from "@/features/capture/listener";
 import { DemoBanner } from "@/features/demo/DemoBanner";
 import { closeGuestShare, useGuest } from "@/features/guest/guestStore";
-import { ensureMcpEvents } from "@/features/mcp/store";
+import { ensureMcpEvents } from "@/features/mcp/inventory";
 import { ensureMemoryEvents } from "@/features/memory/store";
 import { InboxStart } from "@/features/newThread/InboxStart";
 import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
@@ -344,10 +344,14 @@ function ShellLayout() {
     const warm = () => {
       void preloadPanes.thread().catch(() => undefined);
       if (!isPhone) void preloadPanes.newThread().catch(() => undefined);
+      void preloadPanes.threadExtras().catch(() => undefined);
       preloadDialogs.commandPalette();
       preloadDialogs.newThread();
       preloadDialogs.addProject();
       preloadDialogs.phonePanel();
+      // The code font too: arriving on the first screen that shows a path, it
+      // would redraw words already being read at another width (ADR-299).
+      void document.fonts?.load('12px "Geist Mono Variable"').catch(() => undefined);
     };
     // Then the two panels one key away on the desktop: larger, so they wait for
     // a second quiet moment, and a phone or a data saver loads them on demand.

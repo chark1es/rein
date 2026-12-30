@@ -10,7 +10,7 @@ const app = vi.hoisted(() => ({
   release: vi.fn(),
   connected: ["local"] as string[],
   front: "local",
-  elsewhere: {} as Record<string, { daemonMachineId: string | null; connection?: unknown }>,
+  elsewhere: {} as Record<string, { daemonMachineId: string | null }>,
   remote: {
     user: { id: "u_1" } as { id: string } | null,
     device: { id: "d_1" },
@@ -142,23 +142,6 @@ describe("computers at a launch the account has not answered yet", () => {
     app.connected = ["local", "machine:atlas", "machine:orion"];
     readAccount(["atlas"]);
     expect(app.release.mock.calls).toEqual([["machine:orion"]]);
-    relaunch();
-    syncMachines();
-    expect(kept()).toEqual(["machine:atlas"]);
-  });
-
-  it("does not dial one that refused this device at the next launch", () => {
-    app.elsewhere = {
-      "machine:orion": {
-        daemonMachineId: null,
-        connection: {
-          status: "offline",
-          error: { code: "unauthorized", message: "revoked", hint: null },
-        },
-      },
-    };
-    readAccount(["atlas", "orion"]);
-    app.elsewhere = {};
     relaunch();
     syncMachines();
     expect(kept()).toEqual(["machine:atlas"]);

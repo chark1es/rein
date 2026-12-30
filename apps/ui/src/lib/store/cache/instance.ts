@@ -8,6 +8,7 @@
  * that computer alone; the others go on being saved.
  */
 
+import { endRefusals, expiredTargets, targetExpired } from "../refusals";
 import { IMAGES, indexedDbBackend } from "./backend";
 import {
   DESKTOP_IMAGE_LIMITS,
@@ -53,7 +54,8 @@ function markForgotten(): void {
   }
 }
 
-function forgottenElsewhere(): boolean {
+/** Whether another tab signed this device out since this one was loaded or signed out itself. */
+export function signedOutElsewhere(): boolean {
   const mark = forgottenMark();
   return mark !== null && mark !== knownMark;
 }
@@ -185,7 +187,7 @@ async function forgetImagesOf(hostKey: string): Promise<void> {
  * equals nothing: no save of this tab passes its check again.
  */
 export function savedThreadsEpoch({ target, hostKey }: SaveScope = {}): number {
-  if (forgottenElsewhere()) return Number.NaN;
+  if (signedOutElsewhere()) return Number.NaN;
   return (
     epoch +
     (target ? (targetEpochs.get(target) ?? 0) : 0) +
@@ -200,6 +202,7 @@ export function savedThreadsEpoch({ target, hostKey }: SaveScope = {}): number {
 export async function forgetSavedThreads(): Promise<void> {
   epoch += 1;
   markForgotten();
+  endRefusals((target) => target.startsWith("machine:"));
   // Both start now, whoever waits for this; the images not only through hosts
   // still saved.
   const images = savedImages()
@@ -224,6 +227,7 @@ export async function forgetSavedTarget(target: string): Promise<void> {
   forget(targetEpochs, target);
   if (connected !== undefined) forget(hostEpochs, connected);
   reached.delete(target);
+  endRefusals((refused) => refused === target);
   const cache = savedThreads();
   if (!cache) return;
   try {
@@ -232,6 +236,26 @@ export async function forgetSavedTarget(target: string): Promise<void> {
   } catch {
     // Storage that refuses the delete refused the writes too.
   }
+}
+
+/**
+ * Deletes what has been hidden long enough: the threads and images of
+ * computers that refused this device all that time (`keptDataAccess`). Their
+ * records stay, so nothing of them is shown or kept until one is accepted.
+ */
+export async function forgetLongRefused(): Promise<void> {
+  const expired = expiredTargets();
+  if (expired.length === 0) return;
+  for (const target of expired) forget(targetEpochs, target);
+  await savedThreads()
+    // Asked again as it runs: another tab may just have been accepted.
+    ?.leaveTargets(
+      (target) => targetExpired(target),
+      (gone) => {
+        for (const hostKey of gone) forget(hostEpochs, hostKey);
+      },
+    )
+    .catch(() => undefined);
 }
 
 /** Forgets one daemon's saved threads by its host key, whatever target reached it. */
@@ -247,9 +271,12 @@ export async function forgetSavedHost(hostKey: string): Promise<void> {
  * after a complete machine list: a removed computer takes its threads with it.
  */
 export function forgetRemovedMachines(machineIds: Iterable<string>): void {
+  const keep = new Set(machineIds);
+  endRefusals(
+    (target) => target.startsWith("machine:") && !keep.has(target.slice("machine:".length)),
+  );
   const cache = savedThreads();
   if (!cache) return;
-  const keep = new Set(machineIds);
   // A connected computer left the account: nothing it shows may be written
   // back, now or by a save already queued (rule A).
   for (const [target, hostKey] of reached) {

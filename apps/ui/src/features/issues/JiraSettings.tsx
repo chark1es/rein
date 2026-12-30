@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import { type ChipOption, ChipSelect } from "@/components/common/ChipSelect";
 import { RefreshButton } from "@/components/common/RefreshButton";
+import { SwapText } from "@/components/common/SwapLabel";
 import { useProjects } from "@/features/projects/store";
 import type { JiraAccount, JiraProject, JiraProjectBinding, Project } from "@/gen";
 import { formatRelativeTime } from "@/lib/i18n";
@@ -239,7 +240,10 @@ export function JiraSettings({
         <div className="lab">
           <div className="t">{t("jira.connectForm")}</div>
           <div className="s">
-            {accounts.length === 0 && !error && !loading ? t("jira.empty") : t("jira.tokenHint")}
+            <SwapText
+              texts={[t("jira.tokenHint"), t("jira.empty")]}
+              on={accounts.length === 0 && !error && !loading}
+            />
           </div>
         </div>
         <div className="ctl" style={{ flexWrap: "wrap" }}>

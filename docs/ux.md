@@ -194,7 +194,7 @@ The thread view follows its end while you are there: any size change below (new 
 
 Two things you do yourself count as well. Opening a tool call, a fold or a prompt at the end stops following if it pushes the end out of sight, so the row stays under the pointer; closing it follows again. Sending a message goes to it and follows, wherever you had scrolled; a message from another device, or one kept from before a restart, does not. On a phone, dragging back through the thread closes the keyboard.
 
-Nothing in the thread moves by itself (ADR-295). A reply has the row for its actions from its first word on, and the live line ("Thinking") sits in it, so the words stay put when the reply ends. The line that says when the thread finished has its room while the thread works, and your own message is as tall while it is sending as once it is sent.
+Nothing in the thread moves by itself (ADR-295). A reply has the row for its actions from its first word on, and the live line ("Thinking") sits in it, so the words stay put when the reply ends. The line that says when the thread finished has its room while the thread works, and your own message is as tall while it is sending as once it is sent. A suggested prompt does not change the composer's height: it stays on the box's one line, and the phone's **Use suggestion** floats over the empty end of the thread. None is offered while a message of yours is on its way.
 
 A fork or a side chat that takes a moment opens only if you are still where you started it. Otherwise it waits in the list, and a toast offers to open it.
 
@@ -665,7 +665,7 @@ The desktop's floating notice (called the banner below) and the phone's line und
 | `host_unreachable` | transient | “Can't reach **atlas**” | Retry now |
 | `approval_pending` | transient | “Waiting for **atlas** to let this device in” | Retry now |
 | `signed_out` | blocked | “Sign in again to reach **atlas**” | Sign in (Settings → Account) |
-| `auth_expired` | blocked | “**atlas** no longer accepts this device” | Open settings (Hosts & devices) |
+| `auth_expired` | blocked | “**atlas** no longer accepts this device · its threads are hidden here” (a computer in the background says it after the thread list, with **n unsent** for what was written for it; ADR-297) | Open settings (Hosts & devices) |
 | `host_disabled` | blocked | “**atlas** is switched off” | Open settings |
 | `unsupported_version` | blocked | “**atlas** runs a rein version this app can't use” | Retry now (after updating) |
 
@@ -706,7 +706,8 @@ reports `degraded` it is re-dialing inside its resume grace, so the client shows
 leaves it alone. Any frame that arrives after a probe went out proves the link, so a
 slow answer never closes a working connection. A rein-connect restart (close 1012) retries after
 0–3 s without growing the backoff. A sign-out with no other path stops retrying until this device
-signs in again or the person presses Retry. **Retry now** keeps showing the problem, with
+signs in again or the person presses Retry. A computer that refuses this device is asked again by
+itself, at most every 10 minutes while the app is in view (ADR-297). **Retry now** keeps showing the problem, with
 "retrying", until the attempt succeeds. A failure seen now (rein-connect not answering) wins over
 presence read earlier, and a hop known only from stale evidence shows as not checked. Beside the
 thread list, a blocked reason shows in the banner and the sidebar's generic notice stands down. While the

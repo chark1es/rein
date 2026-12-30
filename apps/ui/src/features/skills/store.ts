@@ -1,21 +1,8 @@
-/**
- * The Skills surface state.
- *
- * The daemon owns the registry, where each skill is placed and sync, which
- * it runs on its own (ADR-130). This module sends the `skills_*` requests,
- * keeps the last inventory and applies the transient `SkillsChanged` /
- * `SyncStatus` events. The per-skill switch and the per-harness checks are
- * optimistic and roll back with an explanation when the daemon refuses.
- */
-import { useSyncExternalStore } from "react";
+/** Imports, edits and sync decisions load with Skills. */
 import type {
-  ClientRequest,
-  Event,
   HarnessKind,
   HostId,
   ProtoError,
-  ResponseBody,
-  SkillConflict,
   SkillConflictResolution,
   SkillDiff,
   SkillDisabledAction,
@@ -28,181 +15,42 @@ import type {
   SkillPackageTool,
   SkillSource,
   SkillSummary,
-  SkillSyncStatus,
 } from "@/gen";
 import { clientProto, toProtoError } from "@/lib/client/errors";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
-import { getClient, getState, onClientChange, pushToast } from "@/lib/store/appStore";
+import { pushToast } from "@/lib/store/appStore";
+import {
+  beginBulkChange,
+  loadSkills,
+  normalise,
+  normaliseSkill,
+  type SkillAction,
+  type SkillChangeResult,
+  send,
+  set,
+  skillsHost,
+  state,
+} from "./inventory";
 
-export type SkillsState = {
-  host: HostId | null;
-  bulkBusy: boolean;
-  /** Unresolved refusals survive leaving Skills and switching computers. */
-  bulkReports: ReadonlyMap<HostId, SkillChangeResult>;
-  inventory: SkillInventory | null;
-  loading: boolean;
-  refreshing: boolean;
-  /** Why the inventory could not load, kept as sent so a client error relabels. */
-  error: ProtoError | null;
-  /** Which request failed, worded by the page as `library:errors.actions.<kind>`. */
-  errorAction: SkillsAction | null;
-  conflicts: SkillConflict[];
-  preview: SkillImportPreview | null;
-  previewing: boolean;
-  diff: SkillDiff | null;
-  sync: SkillSyncStatus | null;
-  checkedAt: number | null;
-  pending: Record<string, boolean>;
-};
-
-/** A request whose failure the Skills page shows in its error banner. */
-export type SkillsAction = "listSkills";
-
-const initialState: SkillsState = {
-  host: null,
-  bulkBusy: false,
-  bulkReports: new Map(),
-  inventory: null,
-  loading: false,
-  refreshing: false,
-  error: null,
-  errorAction: null,
-  conflicts: [],
-  preview: null,
-  previewing: false,
-  diff: null,
-  sync: null,
-  checkedAt: null,
-  pending: {},
-};
-
-let state: SkillsState = initialState;
-let loadRevision = 0;
-let refreshAfterBulk = false;
-// A computer switch invalidates the inventory load, but requests already
-// sent can still fail. Only the latest batch on that computer may report.
-const bulkRevisions = new Map<HostId, number>();
-const listeners = new Set<() => void>();
-
-function set(patch: Partial<SkillsState>): void {
-  state = { ...state, ...patch };
-  for (const listener of listeners) listener();
-}
-
-export function getSkillsState(): SkillsState {
-  return state;
-}
-
-type SkillsRequest = Extract<ClientRequest, { type: `skills_${string}` }>;
-
-/** Test seam: answer `skills_*` requests without a socket. */
-let sendImpl: ((request: SkillsRequest) => Promise<ResponseBody>) | null = null;
-
-export function setSkillsRequesterForTests(
-  next: ((request: SkillsRequest) => Promise<ResponseBody>) | null,
-): void {
-  sendImpl = next;
-}
-
-async function send(request: SkillsRequest): Promise<ResponseBody> {
-  if (sendImpl) return sendImpl(request);
-  return (await getClient().request(request as never)) as unknown as ResponseBody;
-}
-
-export function resetSkillsStore(): void {
-  loadRevision++;
-  bulkRevisions.clear();
-  state = initialState;
-  for (const listener of listeners) listener();
-}
-
-export function useSkills<T>(selector: (value: SkillsState) => T): T {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => selector(state),
-    () => selector(state),
-  );
-}
-
-/** The host id the daemon reports for its own machine. */
-export function skillsHost(): HostId | null {
-  return getState().localHostId;
-}
-
-/**
- * Fills the fields an older daemon leaves out (before managed mode, ADR-076,
- * and before one switch per skill, ADR-130), so the page can read them
- * without guarding each one.
- */
-function normalise(inventory: SkillInventory): SkillInventory {
-  return {
-    ...inventory,
-    sync: inventory.sync ?? null,
-    managed: inventory.managed ?? false,
-    managed_labs: inventory.managed_labs ?? false,
-    shared_root: inventory.shared_root ?? null,
-    links: inventory.links ?? true,
-    duplicates: inventory.duplicates ?? [],
-    twins: inventory.twins ?? [],
-    skills: inventory.skills.map(normaliseSkill),
-    disabled: (inventory.disabled ?? []).map((entry) => ({
-      ...entry,
-      imported_as: entry.imported_as ?? null,
-      original_incomplete: entry.original_incomplete ?? false,
-    })),
-    harnesses: inventory.harnesses.map((entry) => ({
-      ...entry,
-      also_reads: entry.also_reads ?? [],
-      reads: entry.reads ?? (entry.user_root ? [entry.user_root] : []),
-    })),
-  };
-}
-
-function normaliseSkill(skill: SkillSummary): SkillSummary {
-  return {
-    ...skill,
-    skills_sh: skill.skills_sh ?? null,
-    installs: skill.installs.map((install) => ({
-      ...install,
-      from: install.from ?? null,
-      seen: install.seen ?? (install.installed ? 1 : 0),
-      copy_fallback: install.copy_fallback ?? false,
-    })),
-  };
-}
-
-/** Whether a skill is on: some harness on this machine has it selected. */
-export function isSkillOn(skill: SkillSummary): boolean {
-  return skill.installs.some((install) => install.enabled);
-}
-
-/**
- * Whether the row needs a warning mark: a conflict, a duplicate, a harness
- * it is on for that does not see it, or one that sees an older version.
- */
-export function skillNeedsAttention(
-  skill: SkillSummary,
-  inventory: SkillInventory | null,
-): boolean {
-  if (skill.conflicts > 0) return true;
-  if (inventory?.duplicates.some((duplicate) => duplicate.name === skill.name)) return true;
-  return skill.installs.some(
-    (install) =>
-      install.enabled &&
-      (!install.installed || (install.version !== null && install.version !== skill.version)),
-  );
-}
-
-function fail(action: SkillsAction, error: unknown): ProtoError {
-  const proto = toProtoError(error);
-  set({ loading: false, refreshing: false, previewing: false, error: proto, errorAction: action });
-  return proto;
-}
+export {
+  applySkillEvent,
+  ensureSkillEvents,
+  getSkillsState,
+  isSkillOn,
+  loadSkills,
+  resetSkillsStore,
+  type SkillAction,
+  type SkillChangeResult,
+  type SkillsAction,
+  type SkillsState,
+  setSkillsRequesterForTests,
+  skillNeedsAttention,
+  skillsHost,
+  stopSkillEvents,
+  useSkills,
+} from "./inventory";
 
 function toggleFailedTitle(enabled: boolean, skill: string | undefined, harness: string): string {
   if (skill) {
@@ -217,62 +65,6 @@ function toggleFailedTitle(enabled: boolean, skill: string | undefined, harness:
       harness,
     },
   );
-}
-
-/** Loads the inventory and unresolved conflicts. */
-export async function loadSkills(options: { force?: boolean } = {}): Promise<void> {
-  const host = skillsHost();
-  if (!host) {
-    set({
-      loading: false,
-      error: clientProto("unsupported", "noHost"),
-      errorAction: null,
-    });
-    return;
-  }
-  if (state.host !== host) set({ ...initialState, host, bulkReports: state.bulkReports });
-  // Each successful write emits SkillsChanged. One list after the batch
-  // includes all those changes, including moved folders and conflicts.
-  if (state.bulkBusy) {
-    refreshAfterBulk = true;
-    return;
-  }
-  if (state.loading || (state.refreshing && !options.force)) return;
-  const revision = ++loadRevision;
-  set({
-    loading: state.inventory === null,
-    refreshing: state.inventory !== null,
-    error: null,
-    errorAction: null,
-  });
-  try {
-    const [inventory, conflicts] = await Promise.all([
-      send({ type: "skills_list", host }),
-      send({ type: "skills_conflicts", host }).catch(() => ({
-        type: "skill_conflicts" as const,
-        conflicts: [],
-      })),
-    ]);
-    if (revision !== loadRevision) return;
-    if (inventory.type !== "skills") {
-      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
-      throw new Error(`The daemon answered \`${inventory.type}\`, not the skill inventory.`);
-    }
-    set({
-      inventory: normalise(inventory.inventory),
-      // The daemon reports its live sign-in state with the inventory, so the
-      // status line is right before its first sync event arrives.
-      sync: inventory.inventory.sync ?? state.sync,
-      conflicts: conflicts.type === "skill_conflicts" ? conflicts.conflicts : [],
-      loading: false,
-      refreshing: false,
-      error: null,
-      errorAction: null,
-      checkedAt: Date.now(),
-    });
-  } catch (error) {
-    if (revision === loadRevision) fail("listSkills", error);
-  }
 }
 
 function replaceSkill(raw: SkillSummary): SkillInventory | null {
@@ -367,13 +159,6 @@ async function requestSkillSwitch(
   return reply.skill;
 }
 
-export type SkillAction = "enable" | "disable" | "remove";
-export type SkillChangeResult = {
-  action: SkillAction;
-  succeeded: number;
-  failures: { id: string; name: string; error: ProtoError }[];
-};
-
 export function clearSkillReport(): void {
   const host = skillsHost();
   if (!host || state.host !== host || !state.bulkReports.has(host)) return;
@@ -404,13 +189,9 @@ export async function changeSkills(
   const rows = state.inventory.skills.filter((skill) => selected.has(skill.id));
   if (!rows.length) return null;
 
-  const revision = ++loadRevision;
-  bulkRevisions.set(host, revision);
-  refreshAfterBulk = state.refreshing;
-  set({ bulkBusy: true, refreshing: false });
+  const { current, latest, finish } = beginBulkChange(host);
   const changes = new Map<string, SkillSummary | null>();
   const failures: SkillChangeResult["failures"] = [];
-  const current = () => revision === loadRevision && host === skillsHost();
   const queue = rows.values();
   async function worker(target: HostId) {
     for (const { id, name } of queue) {
@@ -433,7 +214,7 @@ export async function changeSkills(
 
   try {
     await Promise.all(Array.from({ length: Math.min(4, rows.length) }, () => worker(host)));
-    if (bulkRevisions.get(host) !== revision) return null;
+    if (!latest()) return null;
     const result = { action, succeeded: changes.size, failures };
     const bulkReports = new Map(state.bulkReports);
     if (failures.length) bulkReports.set(host, result);
@@ -449,11 +230,7 @@ export async function changeSkills(
     set({ inventory: { ...state.inventory, skills }, checkedAt: Date.now(), bulkReports });
     return result;
   } finally {
-    if (bulkRevisions.get(host) === revision) bulkRevisions.delete(host);
-    if (revision === loadRevision) {
-      set({ bulkBusy: false });
-      if (refreshAfterBulk && current()) void loadSkills({ force: true });
-    }
+    finish();
   }
 }
 
@@ -955,70 +732,6 @@ export async function diffSkill(
 
 export function clearSkillDiff(): void {
   set({ diff: null });
-}
-
-// ---------------------------------------------------------------------------
-// Transient daemon events
-// ---------------------------------------------------------------------------
-
-let unsubscribe: (() => void) | null = null;
-let unsubscribeReady: (() => void) | null = null;
-let unsubscribeClient: (() => void) | null = null;
-
-function attach(client: ReturnType<typeof getClient>): void {
-  unsubscribe?.();
-  unsubscribeReady?.();
-  unsubscribe = client.onEvent(({ event }) => applySkillEvent(event));
-  // Changes sent while the connection was down are gone. Before the first
-  // handshake names the host, the page reads the list once it does.
-  unsubscribeReady = client.onReady(() => {
-    if (skillsHost()) void loadSkills({ force: true });
-  });
-}
-
-/**
- * Follows the skills of the computer in front (ADR-115). `sync_status` names
- * no host, so only that computer's own client may be heard.
- */
-export function ensureSkillEvents(): void {
-  if (unsubscribe) return;
-  attach(getClient());
-  unsubscribeClient = onClientChange((client) => {
-    // An answer still on its way is the other computer's.
-    loadRevision += 1;
-    set({ ...initialState, bulkReports: state.bulkReports });
-    attach(client);
-  });
-}
-
-export function stopSkillEvents(): void {
-  unsubscribe?.();
-  unsubscribe = null;
-  unsubscribeReady?.();
-  unsubscribeReady = null;
-  unsubscribeClient?.();
-  unsubscribeClient = null;
-}
-
-/** Applies one event; exported for tests. */
-export function applySkillEvent(event: Event): void {
-  if (event.type === "skills_changed") {
-    void loadSkills({ force: true });
-    return;
-  }
-  if (event.type === "sync_status") {
-    set({ sync: event });
-    if (event.conflicts > 0) void loadSkills({ force: true });
-    return;
-  }
-  if (event.type === "skill_folder_kept") {
-    // A folder the switch set aside could not go back: say where it went.
-    pushToast({
-      title: i18n.t("shell:skills.folderKept", { name: event.name }),
-      description: i18n.t("shell:skills.folderKeptBody", { path: event.path }),
-    });
-    void loadSkills({ force: true });
-  }
 }
 
 /** A scanned folder rein could bring in or take over: not managed, no conflict. */

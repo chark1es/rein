@@ -117,17 +117,21 @@ function errorKind(error: ProtoError | null): string | null {
 }
 
 /**
- * Whether the computer refused this device for good: a revoked pairing or
- * token. A computer switched off for the account closes with the same code and
- * says so by its kind; nothing about this device changed then.
+ * Whether the computer refuses this device now: "not paired", "revoked" or a
+ * refused hello alike. A computer switched off for the account closes with the
+ * same code and says so by its kind; nothing about this device changed then.
+ * Nor is a browser that was never paired refused: there is no computer yet.
+ * It says nothing about what is kept of the computer: `keptDataAccess` does.
  */
 export function deviceRefused(
   link: Pick<ConnectionSnapshot, "status" | "error"> | undefined,
 ): boolean {
   const code = link?.status === "offline" ? link.error?.code : undefined;
+  const kind = errorKind(link?.error ?? null);
   return (
     (code === "unauthorized" || code === "forbidden") &&
-    errorKind(link?.error ?? null) !== "relayHostDisabled"
+    kind !== "relayHostDisabled" &&
+    kind !== "notPaired"
   );
 }
 

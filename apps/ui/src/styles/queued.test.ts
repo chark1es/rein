@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
  * squeezing the buttons.
  */
 describe("queued message controls", () => {
-  const css = readFileSync(new URL("./quiet.css", import.meta.url), "utf8");
+  const css = readFileSync(new URL("./threadDetails.css", import.meta.url), "utf8");
 
   function rule(selector: string): string {
     const start = css.indexOf(selector);

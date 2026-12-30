@@ -38,7 +38,7 @@ const STEP_COUNT: Record<ConnectionReason, number> = {
   host_unreachable: 2,
   host_disabled: 1,
   signed_out: 1,
-  auth_expired: 1,
+  auth_expired: 2,
   approval_pending: 1,
   unsupported_version: 1,
 };
@@ -78,6 +78,7 @@ export function connectionSecondary(
   // Threads from this device's cache say when they were saved, which is
   // more exact than the last sync and replaces it.
   if (!threadsOnScreen) return parts;
+  if (problem.reason === "auth_expired") return [...parts, t("connection.threadsHidden")];
   if (savedAt !== null) {
     parts.push(savedThreadsPart(savedAt, t));
   } else if (problem.reason === "network") {

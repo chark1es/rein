@@ -13,7 +13,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { SwapLabel } from "@/components/common/SwapLabel";
-import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
+import { HeldGroup } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
 import { type HarnessStore, useHarnessStoreOf } from "@/features/harnesses/harnessStore";
@@ -190,6 +190,8 @@ function seatProblem(seats: readonly Seat[], index: number, offered: Offered): P
   return first < index ? { kind: "duplicate", number: first + 1 } : null;
 }
 
+const COUNCIL_OFF: CouncilSettings = { enabled: false, threshold: 9, reviewers: [] };
+
 export function CouncilReviewSettings({ computer }: { computer: ScopeComputer }) {
   const { t } = useTranslation(["settings", "common"]);
   const setting = useComputerSetting(councilResource, computer);
@@ -199,7 +201,8 @@ export function CouncilReviewSettings({ computer }: { computer: ScopeComputer })
   );
   const [draft, setDraft] = useState<Draft | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
-  const council = setting.value?.council;
+  // Off, as on a new computer, until the read answers.
+  const council = setting.waiting ? COUNCIL_OFF : setting.value?.council;
   const on = council?.enabled === true || draft !== null;
 
   const write = async (patch: Partial<CouncilSettings>, optIn = false) => {
@@ -225,25 +228,24 @@ export function CouncilReviewSettings({ computer }: { computer: ScopeComputer })
   };
 
   return (
-    <div className="q-group">
+    <HeldGroup waiting={setting.waiting} label={t("common:loading")}>
       <h2 ref={heading} tabIndex={-1} className="outline-none">
         {t("access.council.title")}
       </h2>
       <p className="desc">{t("access.council.hint")}</p>
       <p className="desc">{t("access.council.privacy")}</p>
-      {setting.value === null ? (
-        setting.error && !setting.loading ? (
-          <div className="q-empty">
-            <p className="m-0">{errorWords(setting.error).message}</p>
-            <button type="button" className="q-btn secondary mt-3" onClick={setting.reload}>
-              {t("common:tryAgain")}
-            </button>
-          </div>
-        ) : (
-          <LoadingState label={t("common:loading")}>
-            <SkeletonFields rows={1} control="switch" />
-          </LoadingState>
-        )
+      {setting.value === null && setting.error ? (
+        <div className="q-empty">
+          <p className="m-0">{errorWords(setting.error).message}</p>
+          <button
+            type="button"
+            className="q-btn secondary mt-3"
+            disabled={setting.loading}
+            onClick={setting.reload}
+          >
+            {t("common:tryAgain")}
+          </button>
+        </div>
       ) : !council ? (
         <OutdatedNote computers={[computer]} />
       ) : (
@@ -324,7 +326,7 @@ export function CouncilReviewSettings({ computer }: { computer: ScopeComputer })
           />
         </>
       )}
-    </div>
+    </HeldGroup>
   );
 }
 

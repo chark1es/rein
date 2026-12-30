@@ -3,6 +3,7 @@ import { createAsLoaded } from "./asLoaded";
 import { type PullRequestStart, parsePullStart, samePullStart } from "./pullStart";
 import { isRuntimeMode } from "./runtimeMode";
 import { setFreeingSpares } from "./spareBytes";
+import { hostRefused } from "./store/refusals";
 
 /**
  * Unsent composer text, kept on this device across reloads and restarts.
@@ -35,6 +36,8 @@ export type DraftStoreOptions = {
   delayMs?: number;
   maxDrafts?: number;
   maxAgeMs?: number;
+  /** Hosts whose drafts never expire: they cannot be reached to finish one. */
+  outOfReach?: (host: string) => boolean;
   now?: () => number;
   /** Identifies this tab inside a revision; generated once per store by default. */
   nonce?: string;
@@ -300,6 +303,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
   const delayMs = options.delayMs ?? DRAFT_WRITE_DELAY_MS;
   const maxDrafts = options.maxDrafts ?? MAX_STORED_DRAFTS;
   const maxAgeMs = options.maxAgeMs ?? DRAFT_MAX_AGE_MS;
+  const outOfReach = options.outOfReach ?? (() => false);
   const now = options.now ?? Date.now;
   const nonce = options.nonce ?? randomNonce();
 
@@ -403,7 +407,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     const keys = new Set<string>(memory.keys());
     if (storage) for (const key of storageDraftKeys(storage)) keys.add(key);
     for (const key of keys) {
-      if (pendingWrites.has(key)) continue;
+      if (pendingWrites.has(key) || outOfReach(parseDraftStorageKey(key)?.host ?? "")) continue;
       let updatedAt = memory.get(key)?.updatedAt;
       if (storage) {
         const read = readStored(storage, key);
@@ -858,11 +862,16 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
    * included. Reads only: nothing is loaded, repaired or expired for a list.
    */
   function newThreadEntries(hosts: ReadonlySet<string>): DraftChange[] {
+    return entriesOf(hosts).filter(({ scope }) => scope === "new-thread");
+  }
+
+  /** The same for every slot of `hosts`, a thread's own included. */
+  function entriesOf(hosts: ReadonlySet<string>): DraftChange[] {
     const cutoff = now() - maxAgeMs;
     const keys = new Set([...(storage ? storageDraftKeys(storage) : []), ...memory.keys()]);
     return [...keys].flatMap((key) => {
       const slot = parseDraftStorageKey(key);
-      if (slot?.scope !== "new-thread" || !hosts.has(slot.host)) return [];
+      if (!slot || !hosts.has(slot.host)) return [];
       if (pendingRemoves.has(key)) return [];
       let value = pendingWrites.get(key);
       if (!value) {
@@ -870,7 +879,9 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
         if (read?.state === "ok") value = read.value;
         else if (!read || read.state === "unreadable") value = memory.get(key);
       }
-      return value && value.updatedAt >= cutoff ? [{ ...slot, ...draftEntry(value) }] : [];
+      return value && (value.updatedAt >= cutoff || outOfReach(slot.host))
+        ? [{ ...slot, ...draftEntry(value) }]
+        : [];
     });
   }
 
@@ -945,6 +956,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     /** The words of one slot; `features/drafts/slot.ts` has the whole draft. */
     slots: {
       newThreads: newThreadEntries,
+      all: entriesOf,
       read: ({ scope, host, target }: DraftTarget) => entry(scope, host, target),
       write: (
         { scope, host, target }: DraftTarget,
@@ -984,7 +996,10 @@ export function subscribeDraftChanges(listener: (change: DraftChange) => void): 
   };
 }
 
-export const drafts = createDraftStore(readBrowserStorage(), { onAdopt: emitDraftChange });
+export const drafts = createDraftStore(readBrowserStorage(), {
+  onAdopt: emitDraftChange,
+  outOfReach: hostRefused,
+});
 
 export const readThreadDraft = drafts.readThreadDraft;
 export const readThreadDraftEntry = drafts.readThreadDraftEntry;

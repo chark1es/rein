@@ -66,6 +66,7 @@ import {
   dropThread,
   editQueuedMessage,
   enqueueEventForTests,
+  fixedThreadId,
   flushEvents,
   forkThread,
   getState,
@@ -121,7 +122,7 @@ import {
   unsettleThread,
   WORKTREE_START_TIMEOUT_MS,
 } from "./appStore";
-import { setHeldReplyStorageForTests } from "./heldReplies";
+import { readAllHeldReplies, setHeldReplyStorageForTests } from "./heldReplies";
 import { mergedRows } from "./machines";
 import { createThreadLog, foldEvents } from "./projection";
 
@@ -1213,7 +1214,7 @@ describe("manual placements", () => {
     await unsettleThread("thread_placed");
     unsubscribe();
 
-    expect(seen).toEqual(["thread_placed"]);
+    expect(seen).toEqual([fixedThreadId("thread_placed")]);
   });
 
   it("leaves no placement note when the move fails", async () => {
@@ -1519,7 +1520,7 @@ describe("stored lifecycle (ADR-056)", () => {
     const unsubscribe = onManualPlacement((threadId) => seen.push(threadId));
     await settleThread("thread_placed_v2");
     unsubscribe();
-    expect(seen).toEqual(["thread_placed_v2"]);
+    expect(seen).toEqual([fixedThreadId("thread_placed_v2")]);
   });
 
   it("ignores a refused visit", async () => {
@@ -3116,6 +3117,82 @@ describe("the send outbox (ADR-093)", () => {
       } as EventEnvelope),
     );
     expect(pending()).toHaveLength(0);
+  });
+
+  describe("a steer whose answer was lost, once its turn is over (ADR-297)", () => {
+    const held = () => readAllHeldReplies().flatMap((thread) => thread.replies);
+    /** The steer leaves, the connection drops before its answer, and its turn ends. */
+    const loseAnswer = async () => {
+      setTurn("turn_1");
+      fake.request.mockImplementationOnce(async () => {
+        setConnection("offline");
+        throw dropped();
+      });
+      const outcome = await sendMessage(threadId, "use the other API", [], {
+        steer: true,
+        observedTurnId: "turn_1",
+      });
+      expect(outcome).toBe("queued");
+      expect(held()).toHaveLength(1);
+      setTurn(null);
+      return `item_client_${sends()[0]?.client_message_id}`;
+    };
+    const setTurn = (turn: string | null) => {
+      const state = getState();
+      const summary = state.threads[threadId];
+      if (!summary) throw new Error("no thread");
+      store.setState({
+        ...state,
+        lastSyncAt: 1,
+        loadingThreads: false,
+        savedData: null,
+        threads: {
+          ...state.threads,
+          [threadId]: { ...summary, active_turn_id: turn } as ThreadSummary,
+        },
+      });
+    };
+    const arrive = (itemId: string) =>
+      store.setState(
+        applyEvent(getState(), {
+          seq: 60,
+          event: {
+            type: "item_completed",
+            thread_id: threadId,
+            turn_id: "turn_1",
+            item: {
+              kind: "message",
+              item_id: itemId,
+              role: "user",
+              text: "use the other API",
+              attachments: [],
+            },
+          },
+        } as EventEnvelope),
+      );
+
+    it("is over with when the transcript shows it before the reconnect is done", async () => {
+      const itemId = await loseAnswer();
+      arrive(itemId);
+      setConnection("online");
+      await settle();
+      expect(pending()).toEqual([]);
+      expect(held()).toEqual([]);
+      expect(sends()).toHaveLength(1);
+    });
+
+    it("is over with when the transcript shows it only later", async () => {
+      const itemId = await loseAnswer();
+      setConnection("online");
+      await settle();
+      expect(pending()[0]).toMatchObject({ unsent: true, uncertain: true });
+      expect(held()).toHaveLength(1);
+
+      arrive(itemId);
+      expect(pending()).toEqual([]);
+      expect(held()).toEqual([]);
+      expect(sends()).toHaveLength(1);
+    });
   });
 
   it("still reports a real refusal as failed and keeps the draft", async () => {

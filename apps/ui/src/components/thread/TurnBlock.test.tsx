@@ -232,7 +232,7 @@ describe("TurnBlock", () => {
   });
 
   it("marks a step in progress with a neutral mark, not the accent", () => {
-    const css = readFileSync(new URL("../../styles/quiet.css", import.meta.url), "utf8");
+    const css = readFileSync(new URL("../../styles/threadDetails.css", import.meta.url), "utf8");
     const start = css.indexOf('.q-plan .q-plan-step[data-status="in_progress"] .q-plan-mark');
     expect(start).toBeGreaterThan(-1);
     const rule = css.slice(start, css.indexOf("}", start));
@@ -243,7 +243,7 @@ describe("TurnBlock", () => {
   });
 
   it("gives the per-turn fork control a 44 px target on phones", () => {
-    const css = readFileSync(new URL("../../styles/quiet.css", import.meta.url), "utf8");
+    const css = readFileSync(new URL("../../styles/threadDetails.css", import.meta.url), "utf8");
     const start = css.indexOf("@media (max-width: 720px) {\n  .q-turn-menu {");
     expect(start).toBeGreaterThan(-1);
     const rule = css.slice(start, css.indexOf("}", start) + 1);
@@ -387,7 +387,10 @@ describe("TurnBlock", () => {
     );
     expect(feet(streaming)).toBe(1);
     expect(streaming).toMatch(/class="q-msg-foot"><div class="q-live-line q-live-state">/);
-    expect(streaming).not.toContain('aria-label="Copy message"');
+    // The reply's own: the prompt above it has a Copy from the start.
+    expect(streaming.slice(streaming.indexOf('data-find-item="item_2"'))).not.toContain(
+      'aria-label="Copy message"',
+    );
 
     const ended = show({ ...userOnlyTurn("completed"), items: [...cue, reply(false)] }, "done");
     expect(feet(ended)).toBe(1);

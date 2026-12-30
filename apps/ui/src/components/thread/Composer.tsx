@@ -67,7 +67,6 @@ import { useHarnessModels } from "@/features/models/modelStore";
 import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
 import { parseSideChatCommand } from "@/features/sideChats/sideChats";
 import {
-  clampToLines,
   placeholderHeight,
   placeholderWidth,
   suggestionKeyAction,
@@ -207,20 +206,6 @@ function resizeBox(element: HTMLTextAreaElement, measure: () => string): void {
   element.style.marginBottom = "";
 }
 
-/**
- * Makes the box as tall as its text, up to its cap. Put away while a card over
- * it is answered, or for the terminal (quiet.css), it measures as nothing and
- * keeps the height it had.
- */
-function fitBox(element: HTMLTextAreaElement, phone: boolean): void {
-  if (boxSizesItself(element, phone)) return;
-  const before = element.style.height;
-  resizeBox(element, () => {
-    const { scrollHeight } = element;
-    return scrollHeight === 0 ? before : `${Math.min(scrollHeight, boxCap(element, phone))}px`;
-  });
-}
-
 /** Takes the chips a send carried out of a draft; one added meanwhile stays. */
 function removeSentReferences(key: string, sent: readonly ComposerReference[]): void {
   if (sent.length === 0) return;
@@ -311,8 +296,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const ref = useRef<HTMLTextAreaElement | null>(null);
   const rootRef = useRef<HTMLFieldSetElement | null>(null);
   const isPhone = useIsPhone();
-  /** For the frame callbacks that size the box after the render that asked. */
-  const phoneRef = useLatest(isPhone);
   /**
    * The revision of the text this composer is showing: set when the draft is
    * loaded, when it is written, and when another tab's change is adopted.
@@ -543,11 +526,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     editLookedFor.current = null;
     setEditing(null);
     setUi({ queuedEdit: null });
-    requestAnimationFrame(() => {
-      const element = ref.current;
-      if (!element) return;
-      fitBox(element, phoneRef.current);
-    });
   }, [summary.host, summary.thread_id, editor.reset, box.show]);
 
   useEffect(() => showComposer(summary.host, summary.thread_id), [summary.host, summary.thread_id]);
@@ -664,9 +642,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // The harness's prediction of the next message (ADR-143), offered only in an
   // empty box with nothing in the way: no running turn, no queued message open
   // for editing, a daemon in reach.
+  // A message on its way is the next prompt: another is not offered for the
+  // moment until its turn starts.
+  const onItsWay = useApp(
+    (state) => state.logs[summary.thread_id]?.pending?.some((message) => !message.unsent) ?? false,
+  );
   const suggestion = useOfferedSuggestion(summary, {
     empty: text.length === 0 && attachments.attachments.length === 0 && references.length === 0,
-    blocked: editing !== null || running || !reachable || sending || newThreadOpen,
+    blocked: editing !== null || running || !reachable || sending || onItsWay || newThreadOpen,
   });
   /**
    * Why Send (or an edit's Save) is off although there is something to send,
@@ -694,12 +677,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       : (heldReason ?? disabledReason);
   /**
    * Whether the empty box's placeholder is words to read rather than a plain
-   * "Reply to …": an offered suggestion, or on a phone why the box can't send
-   * now (offline, the reply waits in the outbox). Those wrap and count for the
-   * phone's layout like text; a plain placeholder stays one line. A ref, so a
-   * frame callback from an earlier render measures what is on screen now.
+   * "Reply to …": on a phone, why the box can't send now (offline, the reply
+   * waits in the outbox). Those wrap and count for the phone's layout like
+   * text; a plain placeholder and a suggested prompt stay on one line. A ref,
+   * so a frame callback from an earlier render measures what is on screen now.
    */
-  const placeholderWords = useLatest(suggestion.text !== null || (isPhone && boxReason !== null));
+  const placeholderWords = useLatest(isPhone && boxReason !== null);
   const placeholderIsWords = () => placeholderWords.current;
 
   /**
@@ -715,39 +698,35 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const phoneExpandedRef = useRef(false);
   /** The text's width in the one-row slot, measured while the row is one. */
   const compactWidth = useRef(0);
-  /** The text (or offered suggestion) that last expanded the row. */
+  /** The text (or the reason it can't send) that last expanded the row. */
   const expandedFor = useRef<string | null>(null);
   const layoutPhoneRow = (element: HTMLTextAreaElement) => {
     const { lineHeight, padX, padY } = boxMetrics(element);
     const expanded = phoneExpandedRef.current;
     if (!expanded) compactWidth.current = Math.max(0, element.clientWidth - padX);
-    // An offered suggestion counts as the text it would become, as in T3: a
-    // short one keeps the row, a long one expands it. A plain placeholder
-    // never does.
+    // Why the box can't send counts as text: cutting it would hide that the
+    // reply is held. A plain placeholder and a suggested prompt never expand
+    // the row: a prompt comes by itself, and nothing may move for it (ADR-295).
     const empty = element.value.length === 0;
-    const offered = empty && placeholderIsWords() && element.placeholder.length > 0;
-    const contentHeight = (offered ? placeholderHeight(element) : element.scrollHeight) - padY;
+    const reason = empty && placeholderIsWords() && element.placeholder.length > 0;
+    const contentHeight = (reason ? placeholderHeight(element) : element.scrollHeight) - padY;
     // The unwrapped width only matters for one line in the expanded row:
     // text that wraps (or a long paste) is decided by its height alone, and
     // the measurement is skipped rather than run for nothing.
-    const needsWidth = expanded && (!empty || offered) && !wrapsByHeight(contentHeight, lineHeight);
+    const needsWidth = expanded && (!empty || reason) && !wrapsByHeight(contentHeight, lineHeight);
     const next = phoneRowExpanded({
-      hasText: !empty || offered,
+      hasText: !empty || reason,
       expanded,
       lineHeight,
       contentHeight,
-      naturalWidth: needsWidth
-        ? offered
-          ? placeholderWidth(element)
-          : unwrappedWidth(element)
-        : 0,
+      naturalWidth: needsWidth ? (reason ? placeholderWidth(element) : unwrappedWidth(element)) : 0,
       compactWidth: compactWidth.current,
     });
     if (next === expanded) return;
     // Belt and braces: a text that just expanded the row never collapses it
     // again by itself, so a measurement that disagrees between the two
     // layouts can't make them trade places.
-    const shown = empty ? (offered ? `\u0000${element.placeholder}` : "") : element.value;
+    const shown = empty ? (reason ? `\u0000${element.placeholder}` : "") : element.value;
     if (!next && expandedFor.current === shown) return;
     expandedFor.current = next ? shown : null;
     phoneExpandedRef.current = next;
@@ -756,10 +735,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
 
   /** The height its words ask for, read at its natural one; null when not laid out. */
   const naturalHeight = (element: HTMLTextAreaElement): string | null => {
-    // An empty box showing a suggestion is as tall as the suggestion's words.
-    // On a phone an empty box with a plain placeholder is one line, however
-    // a browser measures a placeholder that would wrap (it is cut with an
-    // ellipsis instead).
+    // An empty box is one line on a phone, however a browser measures a
+    // placeholder that would wrap (it is cut with an ellipsis instead), unless
+    // it says why the box can't send.
     const empty = element.value.length === 0;
     const shown =
       empty && placeholderIsWords()
@@ -771,6 +749,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     return element.scrollHeight === 0 ? null : `${Math.min(shown, boxCap(element, isPhone))}px`;
   };
 
+  /**
+   * Makes the box as tall as its text, up to its cap: the one rule for it,
+   * whatever put the text there. Put away while a card over it is answered, or
+   * for the terminal (quiet.css), it measures as nothing and keeps the height
+   * it had.
+   */
   const autosize = () => {
     const element = ref.current;
     if (!element || boxSizesItself(element, isPhone)) return;
@@ -792,6 +776,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // layout's own switch caused is only noted, so the two never chase each
   // other.
   const autosizeRef = useLatest(autosize);
+  // The next thread's draft has its own height, once it is in the box.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another thread is the trigger
+  useLayoutEffect(() => {
+    const frame = requestAnimationFrame(() => autosizeRef.current());
+    return () => cancelAnimationFrame(frame);
+  }, [summary.host, summary.thread_id]);
   /** The phone's mic, whose width changes while it listens (its timer). */
   const micRef = useRef<HTMLSpanElement | null>(null);
   useEffect(() => {
@@ -851,35 +841,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       t(isPhone ? "suggestion.announcePhone" : "suggestion.announce", { text: words }),
     [t, isPhone],
   );
-  // On a phone the ghost text stops at two lines (with an ellipsis), so a long
-  // suggestion never pushes the thread up; the whole of it is what the button
-  // fills in. Measured against the box once it is laid out, and again when the
-  // screen turns.
-  const [phoneGhost, setPhoneGhost] = useState<string | null>(null);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the layout changes the box's width, which the words are cut for.
-  useLayoutEffect(() => {
-    const words = suggestion.text;
-    const element = ref.current;
-    if (!isPhone || words === null || !element) {
-      setPhoneGhost(null);
-      return;
-    }
-    const measure = () => setPhoneGhost(clampToLines(element, words, 2));
-    measure();
-    window.addEventListener("resize", measure);
-    return () => window.removeEventListener("resize", measure);
-  }, [isPhone, suggestion.text, phoneExpanded]);
-  // The cut words are the placeholder the layout rule measures.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: autosize reads the box itself; the ghost text is what changed.
-  useLayoutEffect(() => {
-    if (isPhone) autosize();
-  }, [phoneGhost]);
   const suggestionAnnouncement = useSuggestionAnnouncement(suggestion, announceWords);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the box resizes whenever the offered words change.
-  useEffect(() => {
-    const frame = requestAnimationFrame(autosize);
-    return () => cancelAnimationFrame(frame);
-  }, [suggestion.text]);
 
   /**
    * Puts the offered suggestion in the box, ready to edit or send. `draft` is
@@ -962,7 +924,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       if (!element) return;
       element.focus();
       element.setSelectionRange(element.value.length, element.value.length);
-      fitBox(element, phoneRef.current);
+      autosizeRef.current();
     });
   }, [composerRestores, summary.thread_id, attachments.restore]);
 
@@ -1503,7 +1465,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       rows={1}
       dir="auto"
       aria-label={replyTo}
-      placeholder={boxReason ?? (isPhone ? phoneGhost : null) ?? suggestion.text ?? replyTo}
+      placeholder={boxReason ?? suggestion.text ?? replyTo}
+      // The words the one line may have cut short.
+      title={suggestion.text ?? undefined}
       data-suggestion={suggestion.text !== null ? "" : undefined}
       data-reason={isPhone && boxReason !== null ? "" : undefined}
       disabled={!typable}
@@ -1528,8 +1492,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   );
 
   // The pointer's way to take a suggestion: a Tab keycap on a desktop, a
-  // labelled pill where Tab is out of reach (the phone), on its own line above
-  // the input row so it never reads as a second send button. It never takes
+  // labelled pill where Tab is out of reach (the phone), above the input row
+  // so it never reads as a second send button. It never takes
   // focus from the box, so a click lands the words where the caret is.
   const suggestionButton =
     suggestion.text !== null ? (
@@ -1543,7 +1507,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         title={isPhone ? undefined : t("suggestion.useTitle")}
       >
         {isPhone ? (
-          t("suggestion.use")
+          <span className="truncate">{t("suggestion.use")}</span>
         ) : (
           <span aria-hidden>
             <KeyCaps value={TAB} />
@@ -1885,7 +1849,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           </p>
         ) : null}
         {phoneStashButton || suggestionButton ? (
-          <div className="q-ph-suggest flex-wrap gap-2">
+          // The suggestion alone floats over the empty end of the thread, so
+          // that its coming moves nothing; the person's stash has its own row,
+          // and the suggestion joins it there.
+          <div className="q-ph-suggest gap-2" data-float={phoneStashButton ? undefined : ""}>
             {phoneStashButton}
             {suggestionButton}
           </div>
