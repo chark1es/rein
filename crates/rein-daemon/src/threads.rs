@@ -7751,6 +7751,19 @@ impl ThreadRecord {
         self.session.live()
     }
 
+    /// The adapter can still name a conversation its provider rejected
+    /// (ADR-200). A delayed write from it must neither adopt that id nor
+    /// spend the history now owed to its replacement.
+    fn owns_delivery(&self, dispatch: &Arc<TurnDispatch>, generation: u64, attempt: u64) -> bool {
+        self.live_generation() == Some(generation)
+            && self.history_rejected != Some(generation)
+            && dispatch.write_attempt() == attempt
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(&active.dispatch, dispatch))
+    }
+
     /// The dispatch of `turn_id`, if it is still the active turn.
     fn dispatch_for(&self, turn_id: &TurnId) -> Option<Arc<TurnDispatch>> {
         self.active
@@ -26429,17 +26442,7 @@ impl Inner {
         provider: &crate::journal::ProviderTurnRecord,
     ) -> bool {
         let mut record = handle.lock().await;
-        if dispatch.write_attempt() != attempt
-            || !record
-                .active
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(&active.dispatch, dispatch))
-            // The pump can retire the saved conversation before
-            // acceptance finishes. The adapter still names that session,
-            // but neither its id nor its boundary is usable (ADR-200).
-            || record.history_rejected == Some(generation)
-            || record.session.generation() != Some(generation)
-        {
+        if !record.owns_delivery(dispatch, generation, attempt) {
             return true;
         }
         let mut accepted = record.meta.clone();
@@ -26511,7 +26514,10 @@ impl Inner {
             let accepted = recorded && boundary.is_none();
             let cleared = if accepted && dispatch.handoff_applied() {
                 match dispatch.handoff_generation() {
-                    Some(generation) => self.clear_handoff_pending(handle, generation).await,
+                    Some(switch) => {
+                        self.clear_handoff_pending(handle, dispatch, generation, attempt, switch)
+                            .await
+                    }
                     None => true,
                 }
             } else {
@@ -26519,7 +26525,7 @@ impl Inner {
             };
             if cleared
                 && self
-                    .clear_accepted_rewind(handle, dispatch, attempt, rewind)
+                    .clear_accepted_rewind(handle, dispatch, generation, attempt, rewind)
                     .await
             {
                 self.deliver_promoted_claim(handle, &dispatch.turn_id).await;
@@ -26543,6 +26549,7 @@ impl Inner {
         &self,
         handle: &ThreadHandle,
         dispatch: &Arc<TurnDispatch>,
+        generation: u64,
         attempt: u64,
         rewind: Option<u64>,
     ) -> bool {
@@ -26555,11 +26562,7 @@ impl Inner {
                 record.meta.pending_rewind,
                 Some(rein_protocol::PendingRewind::Handoff)
             )
-            || dispatch.write_attempt() != attempt
-            || !record
-                .active
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(&active.dispatch, dispatch))
+            || !record.owns_delivery(dispatch, generation, attempt)
         {
             return true;
         }
@@ -26664,22 +26667,33 @@ impl Inner {
     /// The in-memory flag changes only once the journal has the clear, so a
     /// refused write leaves the record still owing its history. Returns whether
     /// the row now records the clear (or no longer needs it).
-    async fn clear_handoff_pending(&self, handle: &ThreadHandle, switch_generation: u64) -> bool {
-        let thread_id = {
-            let record = handle.lock().await;
-            if record.meta.switch_generation != switch_generation || !record.meta.handoff_pending {
-                return true;
-            }
-            record.meta.thread_id.clone()
-        };
+    async fn clear_handoff_pending(
+        &self,
+        handle: &ThreadHandle,
+        dispatch: &Arc<TurnDispatch>,
+        generation: u64,
+        attempt: u64,
+        switch_generation: u64,
+    ) -> bool {
+        // Keep the record through the SQL update. Even under the same
+        // switch, a rejection can arm a new handoff, or another append
+        // can otherwise copy the old flag back after this clear commits.
+        let mut record = handle.lock().await;
+        if record.meta.switch_generation != switch_generation
+            || !record.meta.handoff_pending
+            || !record.owns_delivery(dispatch, generation, attempt)
+            || record.handoff_satisfied_by == Some(generation)
+            || record.force_stop_holds()
+        {
+            return true;
+        }
         match self
             .journal
-            .clear_handoff_pending(&thread_id, switch_generation)
+            .clear_handoff_pending(&record.meta.thread_id, switch_generation)
             .await
         {
-            Ok(_) => {
-                let mut record = handle.lock().await;
-                if record.meta.switch_generation == switch_generation {
+            Ok(changed) => {
+                if changed {
                     record.meta.handoff_pending = false;
                 }
                 true
@@ -38863,6 +38877,84 @@ mod tests {
         assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
         assert!(starts.get()[0].resume_id.is_none());
         assert!(prompts.get()[0].contains("first request"));
+        restarted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_rejected_handoff_keeps_the_edit_and_history_for_the_next_session() {
+        let workspace = tempfile::tempdir().unwrap();
+        let journal = FlakyJournal::in_memory().await;
+        let host = HostId::new("host_test");
+        let codex = || FakeHarness::new().with_kind(HarnessKind::Codex);
+        let manager = open_test_manager_with_journal(codex(), host.clone(), journal.clone()).await;
+        let mut events = manager.subscribe();
+        let mut request = new_thread(host.clone(), workspace.path(), "kept");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.unwrap();
+        let thread = &created.thread_id;
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let b = manager
+            .send_message(thread, "removed".into(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            settled_turn(&mut events, &b.turn_id).await,
+            TurnStatus::Completed
+        );
+        manager
+            .rewind_thread(thread, &user_item_id(&b.turn_id), false)
+            .await
+            .unwrap();
+        manager.shutdown().await;
+
+        let rejecting = codex()
+            .with_history_rejection_ending("invalid_encrypted_content", TurnStatus::Interrupted);
+        let manager =
+            open_test_manager_with_journal(rejecting, host.clone(), journal.clone()).await;
+        let mut events = manager.subscribe();
+        let gate = journal.hold_next_accept();
+        let refused = manager
+            .send_message(thread, "replacement".into(), vec![])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), gate.reached.notified())
+            .await
+            .unwrap();
+        let handle = manager.inner.handle(thread).await.unwrap();
+        assert!(
+            wait_until(|| handle
+                .try_lock()
+                .is_ok_and(|record| record.history_rejected.is_some()))
+            .await
+        );
+        gate.resume.notify_one();
+        assert_eq!(
+            settled_turn(&mut events, &refused.turn_id).await,
+            TurnStatus::Interrupted
+        );
+        let row = thread_row(&manager, thread).await;
+        assert!(row.handoff_pending);
+        assert_eq!(
+            row.pending_rewind,
+            Some(rein_protocol::PendingRewind::Handoff)
+        );
+        manager.shutdown().await;
+
+        let (fake, prompts) = codex().with_sent_prompts();
+        let restarted = open_test_manager_with_journal(fake, host, journal).await;
+        let mut events = restarted.subscribe();
+        restarted
+            .send_message(thread, "again".into(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let prompt = &prompts.get()[0];
+        assert!(
+            prompt.contains("kept") && !prompt.contains("removed"),
+            "{prompt}"
+        );
+        let row = thread_row(&restarted, thread).await;
+        assert!(!row.handoff_pending && row.pending_rewind.is_none());
         restarted.shutdown().await;
     }
 
