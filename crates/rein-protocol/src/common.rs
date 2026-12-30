@@ -1279,7 +1279,7 @@ pub struct ThreadSummary {
     #[serde(default)]
     #[ts(optional)]
     pub active_turn_id: Option<crate::ids::TurnId>,
-    /// Permission mode in force for the running turn, including any ceiling.
+    /// Permission mode of the running turn, capped by its ceiling. An unclear switch reports the wider possibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub turn_runtime_mode: Option<RuntimeMode>,

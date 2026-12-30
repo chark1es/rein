@@ -2693,6 +2693,9 @@ enum SessionSlot {
     Live {
         generation: u64,
         session: SharedSession,
+        // A switch may already have taken effect while its acknowledgement
+        // is in flight. The configured value stays separate from this bound.
+        access: SessionAccessMode,
         /// The reset this session's typed limit already armed a schedule for.
         ///
         /// Kept on the live slot so a death between turns can carry it into
@@ -2723,7 +2726,45 @@ enum SessionSlot {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SessionAccessMode {
+    mode: RuntimeMode,
+    uncertain: bool,
+}
+
+impl SessionAccessMode {
+    fn confirmed(mode: RuntimeMode) -> Self {
+        Self {
+            mode,
+            uncertain: false,
+        }
+    }
+
+    fn wider(self, next: RuntimeMode) -> RuntimeMode {
+        // Plan and ApprovalRequired share a grant ceiling, but showing
+        // Plan would wrongly imply that the agent cannot leave planning.
+        if self.mode == RuntimeMode::Plan || next.clamped_to(self.mode) != next {
+            next
+        } else {
+            self.mode
+        }
+    }
+}
+
 impl SessionSlot {
+    fn access(&self) -> Option<SessionAccessMode> {
+        match self {
+            Self::Live { access, .. } => Some(*access),
+            _ => None,
+        }
+    }
+
+    fn set_access(&mut self, mode: SessionAccessMode) {
+        if let Self::Live { access, .. } = self {
+            *access = mode;
+        }
+    }
+
     fn live(&self) -> Option<&SharedSession> {
         match self {
             Self::Live { session, .. } => Some(session),
@@ -5304,6 +5345,7 @@ impl ThreadRecord {
                 active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
                 turn_runtime_mode: self.active.as_ref().map(|active| {
                     let mode = active.pinned_mode
+                        .or_else(|| self.session.access().map(|access| access.mode))
                         .or_else(|| self.session_settings.as_ref().map(|s| s.runtime_mode))
                         .unwrap_or(self.meta.runtime_mode);
                     active.dispatch.ceiling().map_or(mode, |ceiling| mode.clamped_to(ceiling))
@@ -6847,6 +6889,7 @@ impl ThreadRecord {
         let SessionSlot::Live {
             generation: current,
             session,
+            access,
             applied_limit_reset,
             ceiling,
             grant,
@@ -6861,6 +6904,7 @@ impl ThreadRecord {
             self.session = SessionSlot::Live {
                 generation: current,
                 session,
+                access,
                 applied_limit_reset,
                 ceiling,
                 grant,
@@ -7194,7 +7238,10 @@ impl ThreadRecord {
         if let Some(ceiling) = ceiling {
             wanted.runtime_mode = wanted.runtime_mode.clamped_to(ceiling);
         }
-        if started == &wanted {
+        // An unanswered switch can have raised access. Do not reuse it
+        // for a new prompt on the strength of the old settings alone.
+        let uncertain = self.session.access().filter(|access| access.uncertain);
+        if started == &wanted && uncertain.is_none() {
             // The folder it runs in was removed, or is only just back: a fresh
             // session gets the worktree checked out again first, and ends that
             // (ADR-264).
@@ -7206,7 +7253,8 @@ impl ThreadRecord {
             return StaleSession::Current;
         }
         let above_cap = ceiling.is_some_and(|ceiling| {
-            started.runtime_mode.clamped_to(ceiling) != started.runtime_mode
+            let mode = uncertain.map_or(started.runtime_mode, |access| access.mode);
+            mode.clamped_to(ceiling) != mode
         });
         // A session that obeys the project's configuration does not go on in
         // code that turned out to be a stranger's.
@@ -17179,6 +17227,14 @@ impl ThreadManager {
                 if stopped.is_some() {
                     None // Use the normal withdrawal and card restoration path.
                 } else {
+                    if let Some(mode) = adapter.approval_mode(&target_provider, decision) {
+                        self.inner
+                            .note_access(&target, &session, |old| SessionAccessMode {
+                                mode: old.wider(mode),
+                                ..old
+                            })
+                            .await;
+                    }
                     Some(
                         start_before_cancel(
                             adapter.respond_approval(&target_provider, decision, harness_option),
@@ -18737,7 +18793,25 @@ impl ThreadManager {
                         let applied =
                             active_ceiling.map_or(*mode, |ceiling| mode.clamped_to(ceiling));
                         applied_mode = Some(applied);
-                        session.set_runtime_mode(applied).await
+                        let before = self
+                            .inner
+                            .note_access(&handle, &switched_handle, |old| SessionAccessMode {
+                                mode: old.wider(applied),
+                                uncertain: true,
+                            })
+                            .await;
+                        let result = session.set_runtime_mode(applied).await;
+                        if matches!(
+                            &result,
+                            Err(rein_harness::HarnessError::Unsupported { .. }
+                                | rein_harness::HarnessError::Deferred { .. })
+                        ) && let Some(before) = before
+                        {
+                            self.inner
+                                .note_access(&handle, &switched_handle, |_| before)
+                                .await;
+                        }
+                        result
                     }
                     ThreadSettingsChange::Model(model) => session.set_model(model).await,
                     ThreadSettingsChange::Effort(effort) => {
@@ -18758,6 +18832,9 @@ impl ThreadManager {
                                 && let Some(settings) = record.session_settings.as_mut()
                             {
                                 settings.runtime_mode = mode;
+                                record
+                                    .session
+                                    .set_access(SessionAccessMode::confirmed(mode));
                             }
                         }
                         switched_controls = session.controls();
@@ -21816,6 +21893,34 @@ impl Inner {
         record.quiet_since_epoch = None;
         let seq = seqs.last().copied().unwrap_or(0);
         Ok(seq)
+    }
+
+    /// Called with the adapter locked. Publish the wider possible access
+    /// before the provider can apply it. A lost answer leaves that bound in
+    /// place until a confirmed switch or a fresh session supersedes it.
+    async fn note_access(
+        &self,
+        handle: &ThreadHandle,
+        session: &SharedSession,
+        update: impl FnOnce(SessionAccessMode) -> SessionAccessMode,
+    ) -> Option<SessionAccessMode> {
+        let mut record = handle.lock().await;
+        if !record.session.is_live(session) {
+            return None;
+        }
+        let previous = record.session.access()?;
+        let access = update(previous);
+        record.session.set_access(access);
+        if previous.mode != access.mode
+            && record
+                .active
+                .as_ref()
+                .is_some_and(|active| active.pinned_mode.is_none())
+            && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
+        {
+            tracing::warn!(%error, "could not announce the running turn's permission mode");
+        }
+        Some(previous)
     }
 
     /// Applies `domain` to the lifecycle state, appends both logs, broadcasts,
@@ -24936,6 +25041,7 @@ impl Inner {
             }
             record.session = SessionSlot::Live {
                 generation,
+                access: SessionAccessMode::confirmed(started_settings.runtime_mode),
                 session: Arc::clone(&session),
                 applied_limit_reset: None,
                 ceiling: turn.ceiling(),
@@ -26808,6 +26914,10 @@ impl Inner {
                 }
             })
             .filter(|provider| provider.turn_id.is_some() || provider.last_message_id.is_some());
+        if let Some(mode) = guard.take_restored_mode() {
+            self.note_access(&handle, &session, |_| SessionAccessMode::confirmed(mode))
+                .await;
+        }
         drop(guard);
         match sent {
             Ok(()) => {
@@ -62168,6 +62278,65 @@ mod tests {
         assert_eq!(summary.reported_model.as_deref(), Some("fallback-model"));
         assert_ne!(summary.model, "fallback-model", "the choice is untouched");
         manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_lost_acknowledgement_cannot_hide_wider_access() {
+        for kind in [
+            HarnessKind::ClaudeCode,
+            HarnessKind::Opencode,
+            HarnessKind::Acp,
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let mut harness = FakeHarness::with_events(running_script()).with_kind(kind);
+            if kind == HarnessKind::Acp {
+                harness = harness.with_instance("demo");
+            }
+            let (harness, settings) = harness.with_session_settings();
+            let (harness, gate) = harness.with_lost_mode_reply();
+            let host = HostId::new("host_test");
+            let manager = Arc::new(open_test_manager(harness, host.clone()).await);
+            let mut events = manager.subscribe();
+            let mut request = new_thread(host, workspace.path(), "first");
+            request.harness = kind;
+            if kind == HarnessKind::Acp {
+                request.agent_id = Some("demo".into());
+            }
+            let created = manager.create_thread(request).await.unwrap();
+            wait_for_running_turn(&mut events).await;
+            let task = tokio::spawn({
+                let manager = manager.clone();
+                let id = created.thread_id.clone();
+                async move {
+                    manager
+                        .set_thread_runtime_mode(&id, RuntimeMode::FullAccess)
+                        .await
+                }
+            });
+            assert!(
+                wait_until(|| settings.get().iter().any(|s| matches!(
+                    s,
+                    rein_harness::SettingChange::Mode(RuntimeMode::FullAccess)
+                )))
+                .await
+            );
+            let before = manager.thread_summary(&created.thread_id).await.unwrap();
+            assert_eq!(before.turn_runtime_mode, Some(RuntimeMode::FullAccess));
+            gate.release();
+            assert!(task.await.unwrap().is_err());
+            let after = manager.thread_summary(&created.thread_id).await.unwrap();
+            assert_eq!(after.turn_runtime_mode, Some(RuntimeMode::FullAccess));
+            assert_eq!(after.runtime_mode, RuntimeMode::ApprovalRequired);
+            let confirmed = manager
+                .set_thread_runtime_mode(&created.thread_id, RuntimeMode::ApprovalRequired)
+                .await
+                .unwrap();
+            assert_eq!(
+                confirmed.turn_runtime_mode,
+                Some(RuntimeMode::ApprovalRequired)
+            );
+            manager.shutdown().await;
+        }
     }
 
     #[tokio::test]

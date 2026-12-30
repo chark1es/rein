@@ -23598,7 +23598,9 @@ sequence numbers a device remembers, even with the same journal id.
   action both give `conflict`. The app can keep the draft while the person checks the new state.
 - A side question can carry a start id. Concurrent retries join one start. The question and the
   id are saved together, so a lost answer finds the same conversation after a restart. A fork
-  alone proves nothing about whether its first question was sent.
+  alone proves nothing about whether its first question was sent. The id and a digest of the
+  parent, requested turn and question belong together. Even a caller that joined an in-flight
+  start has to match that digest before the daemon acknowledges its question.
 - At startup, before recovery writes, the journal records the last sequence still present for
   the preceding boot and opens the new one in the same transaction. A cursor from that boot
   counts only through that boundary. A cursor from an unknown boot asks for a snapshot too.
@@ -23607,7 +23609,10 @@ sequence numbers a device remembers, even with the same journal id.
   Normal appends require no extra writes.
 - The running turn's permission mode comes from its session, within its ceiling. A launch uses
   the mode in its launch request. Codex takes its policy with the prompt. Other sessions take
-  a live change when the adapter confirms it. A deferred choice belongs to a later session.
+  a narrower mode when the adapter confirms it. While the change is in flight, and if the answer
+  is lost, the summary names the wider possibility. Claude can also leave Plan through an approval.
+  A return to Plan is reported only once the CLI confirms the restore. A deferred choice belongs
+  to a later session.
 
 ### Consequences
 

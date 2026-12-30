@@ -304,7 +304,7 @@ queue_revision: number,
  */
 active_turn_id?: TurnId, 
 /**
- * Permission mode in force for the running turn, including any ceiling.
+ * Permission mode of the running turn, capped by its ceiling. An unclear switch reports the wider possibility.
  */
 turn_runtime_mode?: RuntimeMode, 
 /**
