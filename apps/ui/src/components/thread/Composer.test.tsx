@@ -347,7 +347,6 @@ import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { pushStash, readStashes, resetStashMemory, stashKey } from "@/lib/promptStash";
 import { approvalDrafts, queuedEdits } from "@/lib/sideDrafts";
 import { Composer } from "./Composer";
-import { offeredRoom } from "./offeredRoom";
 import { resetEditSaves } from "./queuedEditSave";
 
 // The thread loader's own production list, not a hand-written superset.
@@ -4415,8 +4414,7 @@ describe("Suggested next prompt (ADR-143)", () => {
     const view = renderComposer(offered);
     const use = screen.getByRole("button", { name: "Use suggestion" });
     // The phone's own tap target, not the desktop's Tab keycap: a pill that
-    // says what it does, on its own line, outside the input row where the
-    // send button sits.
+    // says what it does, outside the input row where the send button sits.
     expect(use.classList.contains("q-suggest-use")).toBe(true);
     expect(use.textContent).toBe("Use suggestion");
     expect(use.querySelector("kbd, svg")).toBeNull();
@@ -5157,18 +5155,36 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
       expect(pill(view).hasAttribute("data-expanded")).toBe(false);
     });
 
-    it("expands for one that wraps, like the words it would become", () => {
+    it("keeps one row for a long one too, until it is taken", () => {
       const long = "Run the full test suite again and fix whatever breaks first";
       const view = renderComposer(offering(long));
       runAnimationFrames();
-      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
-      // Laid out again at the full width, the words still wrap: it stays.
-      runAnimationFrames();
-      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
-      // A short reply typed over it decides the layout again.
-      fireEvent.change(textarea(), { target: { value: "ok" } });
-      runAnimationFrames();
+      // It comes by itself, so nothing moves for it (ADR-295).
       expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+      expect(textarea().style.height).toBe("22px");
+      expect(textarea().placeholder).toBe(long);
+      expect(textarea().title).toBe(long);
+      // The person's own words, once they are: laid out like any others.
+      fireEvent.click(screen.getByRole("button", { name: "Use suggestion" }));
+      runAnimationFrames();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+    });
+
+    it("floats its button, unless a stash has a row for it to join", () => {
+      const row = (view: ReturnType<typeof renderComposer>) =>
+        view.container.querySelector<HTMLElement>(".q-ph-suggest");
+      const alone = renderComposer(offering("Run the full test suite"));
+      expect(row(alone)?.dataset.float).toBe("");
+      alone.unmount();
+      pushStash(stashKey("thread", HOST, THREAD), {
+        text: "older",
+        attachments: [],
+        references: [],
+        at: 1,
+      });
+      const beside = renderComposer(offering("Run the full test suite"));
+      expect(row(beside)?.dataset.float).toBeUndefined();
+      expect(within(row(beside) as HTMLElement).getAllByRole("button")).toHaveLength(2);
     });
   });
 
@@ -5682,72 +5698,23 @@ it("writes in the direction of the words in the box", () => {
   expect(textarea().getAttribute("dir")).toBe("auto");
 });
 
-describe("a suggested prompt and the thread above the composer", () => {
-  /** The composer's height as laid out, and the observer that reports it. */
-  let height = 50;
-  let report: () => void = () => undefined;
-  const suggested = { suggested_prompt: { text: "Run the tests", turn_id: "turn_9" } };
-
-  beforeEach(() => {
-    height = 50;
-    vi.stubGlobal(
-      "ResizeObserver",
-      class {
-        private readonly callback: () => void;
-        constructor(callback: () => void) {
-          this.callback = callback;
-        }
-        observe(target: Element) {
-          if (target.tagName !== "FIELDSET") return;
-          report = this.callback;
-          report();
-        }
-        unobserve() {}
-        disconnect() {}
-      },
-    );
-    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(() => height);
-  });
-
-  const box = (over: Partial<ThreadSummary>) => (
-    <WorkspaceFilesContext.Provider value={fileLister}>
-      <Composer summary={{ ...summary, agent_state: "done", ...over }} />
-    </WorkspaceFilesContext.Provider>
-  );
-
-  it("says how much of the composer's height the offer is, while there is one", () => {
-    const view = render(box({}));
-    expect(offeredRoom()).toBe(0);
-    view.rerender(box(suggested));
-    height = 122;
-    report();
-    expect(offeredRoom()).toBe(72);
-    // The person's own words are not the offer's.
-    typeInto(textarea(), "no, something else");
-    expect(offeredRoom()).toBe(0);
-    view.unmount();
-    expect(offeredRoom()).toBe(0);
-  });
-
-  it("takes no room for one that was there when the thread opened", () => {
-    height = 122;
-    render(box(suggested));
-    expect(offeredRoom()).toBe(0);
-  });
-
-  it("offers nothing while a message is on its way, and again if it was not sent", () => {
-    const pending = { id: "p1", text: "go", attachments: [], at: "", sending: true };
-    mock.state.logs[THREAD] = { ...log([]), pending: [pending] };
-    const view = render(box(suggested));
-    expect(textarea().hasAttribute("data-suggestion")).toBe(false);
-    view.unmount();
-    mock.state.logs[THREAD] = {
-      ...log([]),
-      pending: [{ ...pending, sending: false, unsent: true }],
-    };
-    render(box(suggested));
-    expect(textarea().hasAttribute("data-suggestion")).toBe(true);
-  });
+it("offers no prompt while a message is on its way, and again if it was not sent", () => {
+  resetDismissedSuggestions();
+  const suggested: Partial<ThreadSummary> = {
+    agent_state: "done",
+    suggested_prompt: { text: "Run the tests", turn_id: "turn_9" },
+  };
+  const pending = { id: "p1", text: "go", attachments: [], at: "", sending: true };
+  mock.state.logs[THREAD] = { ...log([]), pending: [pending] };
+  const view = renderComposer(suggested);
+  expect(textarea().hasAttribute("data-suggestion")).toBe(false);
+  view.unmount();
+  mock.state.logs[THREAD] = {
+    ...log([]),
+    pending: [{ ...pending, sending: false, unsent: true }],
+  };
+  renderComposer(suggested);
+  expect(textarea().hasAttribute("data-suggestion")).toBe(true);
 });
 
 describe("a key held down in the composer", () => {

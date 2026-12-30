@@ -81,6 +81,9 @@ sweepOrSkip("the thread holds still", () => {
       const words = '[data-find-item="reply"] .stream-prose p';
       await inApp(page, `${SHOW} show(running, [], working);`);
       const before = await topOf(page, words);
+      const dock = () =>
+        page.evaluate(() => document.querySelector(".q-dock")?.getBoundingClientRect().height);
+      const height = await dock();
       // The reply ends with the daemon's prediction of the next prompt under it
       // at once, with none, and with one that comes later or is a longer one.
       for (const state of [
@@ -96,6 +99,14 @@ sweepOrSkip("the thread holds still", () => {
           state === "done" ? 0 : 1,
         );
         expect(Math.abs(after - before), state).toBeLessThanOrEqual(0.5);
+        expect(await dock(), state).toBe(height);
+        // The phone's button floats over the end of the thread, which is empty.
+        const covered = await page.evaluate(() => {
+          const button = document.querySelector(".q-ph-suggest")?.getBoundingClientRect();
+          const receipt = document.querySelector(".q-receipt .q-live-line");
+          return button && receipt ? receipt.getBoundingClientRect().bottom - button.top : 0;
+        });
+        expect(covered, state).toBeLessThanOrEqual(0.5);
       }
       // The end stayed in sight, or this measured nothing.
       expect(await page.locator(".q-stream-jump-btn").count()).toBe(0);
