@@ -387,7 +387,15 @@ When a commit fails, rein tries to undo only its own staging. If a hook
 staged another file, rein can keep that file staged and restore the hunks
 you chose in the first one. Newer staging on the same path takes precedence.
 If the branch moved, the index is locked or a comparison is inconclusive,
-review what is still staged before trying again.
+review what is still staged before trying again. A private staging preview
+uses Git's normal path and mode handling with hooks off. Only the real add
+runs clean filters such as Git LFS. Where a filter prevents the preview,
+rein leaves staging alone after a failure.
+
+A whole-index commit stops if Git reports a name that the dialog cannot
+display as UTF-8. The error names the folder. Rename the file or use Git to
+commit it directly. A new branch must still start at the confirmed tip.
+If a checkout hook switches away from it, the chain stops before publishing.
 
 A message line such as `#123` survives even when Git normally strips comments.
 Rein asks Git how it would interpret your comment prefix and switches to
@@ -510,16 +518,23 @@ Only git's own refusal before any hook ran is tried again. A hook
 that fails, even with a lock message, runs once and is reported with its
 output.
 
-Passive status reads wait briefly for a busy index, then report the lock if
-it is still held. They refresh a private copy and never install it. Explicit
+Passive status reads wait briefly for a busy index and then show a read-only
+status with the path of the lock. Wait for Git to finish. If a crash left the
+lock behind, check that no Git process is using the checkout before removing
+the named file yourself and refreshing. rein never removes it.
+
+Status checks use a private copy and never install it. A later check can
+reuse a verified copy while the real index is unchanged. Git checks file
+metadata again on every read. Explicit
 commit and review reads can still publish a verified stat refresh (ADR-207).
 Apps that subscribe to status updates hear when another Git switches the
 branch or releases the checkout's index lock, including in a linked worktree.
 If the system cannot watch that folder, refresh on focus still works.
 
 Pre-push hooks have the same 30-minute safety limit as a commit. You can
-close the dialog while Git runs. Older apps can give up waiting after 200
-seconds even while Git is still working. Refresh and check the remote branch
+close the dialog while Git runs. The app and daemon must both support the
+longer wait. An older app keeps the 180-second push limit. After a lost
+reply the app reads status again. Check the remote branch
 before retrying an interrupted push.
 
 A push is never tried again by itself, because a second try would push
@@ -555,7 +570,8 @@ and Azure DevOps the draft flag travels in its own field; GitLab and Gitea have
 no such field on the create request and mark a draft with a `Draft:` or `WIP:`
 title prefix (a title that already carries one is sent as it is). The remote check has up to 30 seconds, the push up to 30 minutes and
 the forge request up to 220 seconds including rate limits. The dialog waits
-up to 36 minutes. Older apps can stop waiting after four minutes. Check both
+up to 36 minutes. Older apps keep the previous 220-second total budget,
+including at most 160 seconds for the push. Check both
 the branch and the pull request before trying again. An ordinary request — a viewer, a
 repository lookup, a list — keeps the older timing: a documented rate-limit
 reset is waited out before the transfer's timeout starts, so a reset longer than

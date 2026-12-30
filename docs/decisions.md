@@ -22928,7 +22928,12 @@ to the named branch. Never repeat a real push after an uncertain result.
 Pre-push hooks get the cancellable 30-minute safety ceiling for long writes.
 A forge request after a push retains its own time allowance.
 
-For a rejected commit, compare the original, post-add and current index entries.
+For a rejected commit, compare four versions of the index. Start with the
+original, predict what add would stage without hooks, then inspect the real
+post-add result and the latest index. Each batch costs a Git configuration
+read and a private add. Make external filters unavailable and required for
+the prediction so only the real add runs them. If Git needs a filter, leave
+the index alone after failure.
 Keep newer staging. Restore only unambiguous entries on a private copy with
 hooks disabled, verify the result, then recheck the index and checkout under
 the index lock before installing it. Leave ambiguous state for inspection.
@@ -22938,7 +22943,10 @@ would hide what the commit includes.
 Admit at most eight shared Git read jobs at a time across workspaces. Passive
 jobs take at most four slots. A blocking worker owns its slot until it exits.
 Passive status reads back off on the actual worktree's index lock and never
-install their private refresh. Watch the directory containing HEAD for clients
+install their private refresh. A persistent lock leaves status readable with
+writes disabled. Cache up to 16 validated private refreshes within 32 MiB.
+Check the original index bytes and stamp, preserve the private mtime and let
+Git recheck working files on every read. Watch the directory containing HEAD for clients
 that already request Git status updates. A switch or an index unlock prompts
 a new read. Focus refresh remains available when watching fails.
 
@@ -22947,5 +22955,6 @@ a new read. Focus refresh remains available when watching fails.
 An external writer can still race Git between a final check and the command.
 The checks narrow that window. They do not create a transaction with another
 program. Unsupported staging states and an interrupted push can require a
-person to check the index or remote. Older clients may stop waiting before a
-long hook finishes. The daemon keeps the existing reply and update formats.
+person to check the index or remote. Long pushes require the optional
+`long_push` flag in both the hello and request. Older clients keep their
+existing time limits. A lost push reply prompts a fresh status read.
