@@ -821,3 +821,49 @@ async fn a_watch_shares_detail_and_verifies_the_pairing_with_the_rollup() {
         2
     );
 }
+
+#[tokio::test]
+async fn a_job_and_its_workflow_count_once_even_when_the_log_url_has_no_run_id() {
+    let server = github_server(ok(GH_PROTECTION), ok(GH_RULES)).await;
+    let mut runs = fixture(GH_RUNS);
+    let job = &mut runs["check_runs"][0];
+    job["status"] = json!("in_progress");
+    job["conclusion"] = Value::Null;
+    job["completed_at"] = Value::Null;
+    for (route, body) in [
+        (format!("commits/{HEAD}/check-runs"), runs),
+        (
+            "actions/runs".to_owned(),
+            json!({"total_count":2,"workflow_runs":[
+                {"id":500,"status":"in_progress"},{"id":501,"status":"queued"}
+            ]}),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v3/repos/acme/widget/{route}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    let client = GitHubClient::new(&server.uri(), "token", 120).unwrap();
+    let repo = repo(ForgeKind::GitHub, &server.uri());
+    rein_forge::pr_snapshot(async {
+        let (checks, _) = client.checked_commit(&repo, 42).await.unwrap();
+        let build = checks.checks.iter().find(|c| c.name == "build").unwrap();
+        assert_eq!(
+            build.details_url.as_deref(),
+            Some("https://github.com/acme/widget/runs/1001")
+        );
+        assert!(build.status.is_pending());
+        let signals = client.watch_signals(&repo, 42).await.unwrap();
+        let rein_forge::WorkflowRuns::Unfinished(extra) = signals.workflows else {
+            panic!("workflow read unavailable");
+        };
+        assert_eq!(
+            extra.iter().map(|run| run.id.as_str()).collect::<Vec<_>>(),
+            ["501"]
+        );
+    })
+    .await;
+}

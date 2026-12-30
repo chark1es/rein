@@ -72,7 +72,13 @@ struct Snapshot {
     pr: Arc<tokio::sync::OnceCell<Result<Value>>>,
     reviews: Arc<ReviewRead>,
     // Only used within a single explicit PR read, after paging checks.
-    verified: tokio::sync::OnceCell<Value>,
+    verified: tokio::sync::OnceCell<VerifiedChecks>,
+}
+
+struct VerifiedChecks {
+    pr: Value,
+    // The public log URL can differ from the job's Actions URL.
+    running: std::collections::HashSet<String>,
 }
 
 struct CheckTarget {
@@ -903,7 +909,9 @@ fragment row on PullRequest {{
                 .and_then(|lineage| newest.get(&lineage))
                 .zip(attempt(run))
                 .is_some_and(|(top, number)| number < *top);
-            if replaced {
+            // Separate runs of a workflow can execute concurrently. Only
+            // retire old completed approval requests for a newer attempt.
+            if replaced && run["status"] == "completed" {
                 continue;
             }
             let id = run["id"].as_u64().ok_or_else(|| {
@@ -1241,9 +1249,20 @@ query($owner: String!, $repo: String!, $number: Int!) {
             }
         }
         if READ.try_with(|_| ()).is_ok() {
-            let _ = snapshot
-                .verified
-                .set(verified.unwrap_or_else(|| pr.clone()));
+            let running = runs
+                .iter()
+                .zip(&checks)
+                .filter(|(_, check)| {
+                    check.status.is_pending()
+                        && check.status != rein_protocol::ForgeCheckStatus::ActionRequired
+                })
+                .filter_map(|(raw, _)| actions_run_id(raw))
+                .map(str::to_owned)
+                .collect();
+            let _ = snapshot.verified.set(VerifiedChecks {
+                pr: verified.unwrap_or_else(|| pr.clone()),
+                running,
+            });
         }
         Ok((finish_checks(repo, number, sha, checks), target))
     }
@@ -1573,8 +1592,9 @@ impl Forge for GitHubClient {
     async fn watch_signals(&self, repo: &ForgeRepoRef, number: u32) -> Result<PrWatchSignals> {
         validate_repo(repo)?;
         let snapshot = self.snapshot(repo, number);
-        let pr = match snapshot.verified.get() {
-            Some(pr) => pr.clone(),
+        let verified = snapshot.verified.get();
+        let pr = match verified {
+            Some(checked) => checked.pr.clone(),
             None => self.fetch_pr(repo, number).await?,
         };
         if !matches!(pr_state(&pr), ForgePrState::Open | ForgePrState::Draft) {
@@ -1587,7 +1607,10 @@ impl Forge for GitHubClient {
         let rebase_required = optional("rebase", self.rebase_required(repo, &pr).await)?;
         let (approvals, workflows) =
             match optional("workflow runs", self.workflow_runs(repo, &pr).await)? {
-                Some((held, unfinished)) => {
+                Some((held, mut unfinished)) => {
+                    if let Some(checked) = verified {
+                        unfinished.retain(|run| !checked.running.contains(&run.id));
+                    }
                     (Some(held), crate::WorkflowRuns::Unfinished(unfinished))
                 }
                 None => (None, crate::WorkflowRuns::Unavailable),
@@ -2501,6 +2524,14 @@ fn map_review(value: &Value) -> Option<ForgeReview> {
             .ok()
             .flatten(),
         body: optional_text(value, "body").filter(|body| !body.is_empty()),
+    })
+}
+
+fn actions_run_id(row: &Value) -> Option<&str> {
+    ["details_url", "html_url"].into_iter().find_map(|field| {
+        let (_, path) = row[field].as_str()?.split_once("/actions/runs/")?;
+        let id = path.split(['/', '?', '#']).next()?;
+        (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
     })
 }
 

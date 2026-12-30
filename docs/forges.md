@@ -1574,7 +1574,8 @@ becomes the first baseline.
 
 When GitHub names no required checks, queued workflows can delay the pass
 even before a job appears. A run already represented by a running job
-counts once. Replaced runs and approvals do not count as builds. If rein
+counts once. Concurrent runs count separately until each finishes, even
+if a newer run finishes first. Approval waits do not count as builds. If rein
 cannot read Actions, it cannot confirm that all advisory checks passed.
 Branch rules that name required checks still decide the pass on their own.
 

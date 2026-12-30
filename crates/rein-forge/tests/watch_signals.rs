@@ -168,6 +168,7 @@ async fn github_lists_runs_that_wait_for_a_person() {
         run(40, 4, 1, "in_progress", Value::Null),
         run(50, 5, 1, "queued", Value::Null),
         run(51, 5, 2, "completed", json!("success")),
+        run(52, 5, 3, "completed", json!("cancelled")),
         run(60, 6, 1, "queued", Value::Null),
         json!({"head_sha": "other", "id":70, "status":"in_progress"}),
     ];
@@ -200,7 +201,7 @@ async fn github_lists_runs_that_wait_for_a_person() {
     };
     assert_eq!(
         runs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-        ["40", "60"]
+        ["40", "50", "60"]
     );
     let approvals = signals.approvals.expect("the runs were readable");
     let found: Vec<_> = approvals
