@@ -529,6 +529,8 @@
       },
       "failed": "No se pudo clonar {{name}}",
       "failedBody": "git se detuvo antes de terminar la clonación.",
+      "cancelKept": "Clonación cancelada",
+      "cancelKeptBody": "Se conservaron archivos en {{path}}. Guarda el trabajo que necesites y clona en otra carpeta.",
       "cancelFailed": "No se pudo cancelar la clonación",
       "unconfirmed": "No se pudo confirmar que la clonación empezara.",
       "reusedBody": "{{path}} ya contenía este repositorio, así que se añadió tal cual.",
