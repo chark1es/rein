@@ -29,7 +29,7 @@ export function findTextForHit(raw: string, snippet: string): string {
 /**
  * What find can look for in a message the query matched, the best first: the
  * whole query, its phrases, its words, and last the words of its phrases, for
- * a phrase the message breaks over two lines.
+ * a phrase the message breaks over two lines: the longest of them says most.
  */
 function findTerms(raw: string): string[] {
   const query = parseSearchQuery(raw);
@@ -37,7 +37,9 @@ function findTerms(raw: string): string[] {
     .replace(/[“”„"]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  const broken = query.phrases.flatMap((phrase) => phrase.split(" "));
+  const broken = query.phrases
+    .flatMap((phrase) => phrase.split(" "))
+    .sort((one, other) => other.length - one.length);
   return [typed, ...query.phrases, ...query.words, ...broken].filter(Boolean);
 }
 

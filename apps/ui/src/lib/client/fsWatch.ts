@@ -1,5 +1,5 @@
 import { getClient, onClientChange } from "@/lib/store/appStore";
-import { frontOwner, ownedKey } from "@/lib/store/pageOwner";
+import { frontOwner, frontPane, ownedKey } from "@/lib/store/pageOwner";
 import type { ReinClient } from "./client";
 
 /**
@@ -91,8 +91,10 @@ function sendWatch(client: WatchClient, key: string, watch: Watch, resent: boole
 }
 
 function resendHeldWatches(client: WatchClient): void {
+  // One taken at a plain address before that computer said who it is, is its own too.
+  const mine = [frontOwner(), frontPane()];
   for (const [key, watch] of owners) {
-    if (sentOnThisClient.has(key) || watch.owner !== frontOwner()) continue;
+    if (sentOnThisClient.has(key) || !mine.includes(watch.owner)) continue;
     sendWatch(client, key, watch, true);
   }
 }

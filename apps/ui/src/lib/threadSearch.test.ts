@@ -203,5 +203,8 @@ describe("targetOfHit (ADR-314)", () => {
   it("ends with the words of a phrase, which a line break may part", () => {
     const target = targetOfHit('"login page"', { ...hit, turn_id: "u4", item_id: "m6" });
     expect(target?.terms).toEqual(["login page", "login page", "login", "page"]);
+    // The longest says most, wherever it stands.
+    const parted = targetOfHit('"of the deployment"', { ...hit, turn_id: "u4", item_id: "m6" });
+    expect(parted?.terms.slice(2)).toEqual(["deployment", "the", "of"]);
   });
 });
