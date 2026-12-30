@@ -26434,6 +26434,10 @@ impl Inner {
                 .active
                 .as_ref()
                 .is_some_and(|active| Arc::ptr_eq(&active.dispatch, dispatch))
+            // The pump can retire the saved conversation before
+            // acceptance finishes. The adapter still names that session,
+            // but neither its id nor its boundary is usable (ADR-200).
+            || record.history_rejected == Some(generation)
             || record.session.generation() != Some(generation)
         {
             return true;
@@ -27707,6 +27711,11 @@ impl Inner {
                     }
                 }
                 HarnessEvent::SessionStarted { session_id } => {
+                    // A late startup report cannot make a conversation
+                    // usable again after its provider rejected the history.
+                    if record.history_rejected == Some(generation) {
+                        continue;
+                    }
                     let fork_id = record.meta.thread_id.clone();
                     let release_copy = record
                         .meta
@@ -33313,8 +33322,12 @@ mod tests {
 
     impl FlakyJournal {
         async fn in_memory() -> Arc<Self> {
+            Self::wrap(SqliteJournal::in_memory().await.expect("journal"))
+        }
+
+        fn wrap(journal: SqliteJournal) -> Arc<Self> {
             Arc::new(Self {
-                inner: Arc::new(SqliteJournal::in_memory().await.expect("journal")),
+                inner: Arc::new(journal),
                 fail_boundaries: AtomicUsize::new(0),
                 boundary_failed: tokio::sync::Notify::new(),
                 fail_next_appends: std::sync::atomic::AtomicUsize::new(0),
@@ -38771,6 +38784,86 @@ mod tests {
         assert_eq!(record.state.settled_at, Some(created));
         drop(record);
         second.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_boundary_after_history_rejection_cannot_restore_the_refused_session() {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("journal.sqlite");
+        let journal = FlakyJournal::wrap(SqliteJournal::open(&path).await.unwrap());
+        let host = HostId::new("host_test");
+        let codex = || FakeHarness::new().with_kind(HarnessKind::Codex);
+        let manager = open_test_manager_with_journal(codex(), host.clone(), journal.clone()).await;
+        let mut events = manager.subscribe();
+        let mut request = new_thread(host.clone(), workspace.path(), "first request");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.unwrap();
+        let thread = &created.thread_id;
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        assert!(thread_row(&manager, thread).await.resume_id.is_some());
+        manager.shutdown().await;
+
+        let rejecting = codex().with_history_rejection("invalid_encrypted_content");
+        let manager =
+            open_test_manager_with_journal(rejecting, host.clone(), journal.clone()).await;
+        let mut events = manager.subscribe();
+        // The provider has answered, but the writer has not yet tried
+        // to save the boundary from that same rejected conversation.
+        let gate = journal.hold_next_accept();
+        let refused = manager
+            .send_message(thread, "second".into(), vec![])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), gate.reached.notified())
+            .await
+            .unwrap();
+        let handle = manager.inner.handle(thread).await.unwrap();
+        assert!(
+            wait_until(|| handle
+                .try_lock()
+                .is_ok_and(|record| record.history_rejected.is_some()))
+            .await
+        );
+        // A new connection sees exactly what a restart between writes sees.
+        let reopened = SqliteJournal::open(&path).await.unwrap();
+        let row = reopened.list_threads().await.unwrap().remove(0);
+        assert!(row.resume_id.is_none() && row.handoff_pending);
+        gate.resume.notify_one();
+        assert_eq!(
+            settled_turn(&mut events, &refused.turn_id).await,
+            TurnStatus::Failed
+        );
+        let row = thread_row(&manager, thread).await;
+        assert!(row.resume_id.is_none() && row.handoff_pending);
+        assert!(
+            manager
+                .thread_meta(thread)
+                .await
+                .unwrap()
+                .resume_id
+                .is_none()
+        );
+        assert!(
+            journal
+                .provider_turn(thread, &refused.turn_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        manager.shutdown().await;
+
+        let (fake, starts) = codex().with_session_starts();
+        let (fake, prompts) = fake.with_sent_prompts();
+        let restarted = open_test_manager_with_journal(fake, host, Arc::new(reopened)).await;
+        let mut events = restarted.subscribe();
+        restarted
+            .send_message(thread, "try again".into(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        assert!(starts.get()[0].resume_id.is_none());
+        assert!(prompts.get()[0].contains("first request"));
+        restarted.shutdown().await;
     }
 
     /// Forgetting a gone conversation clears only the id that startup was
