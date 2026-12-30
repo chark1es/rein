@@ -1317,6 +1317,23 @@ describe("an unsent comment", () => {
     return box();
   };
 
+  it("is posted as it was written, on Cmd/Ctrl+Enter alone", async () => {
+    const posted: string[] = [];
+    withThreads([], (request) => {
+      if (request.type !== "forge_comment") return null;
+      posted.push(request.body);
+      throw new Error("GitHub returned HTTP 502");
+    });
+    await openPr();
+    fireEvent.change(await box(), { target: { value: "    const a = 1;" } });
+    for (const extra of [{ shiftKey: true }, { altKey: true }, { keyCode: 229 }]) {
+      fireEvent.keyDown(await box(), { key: "Enter", ctrlKey: true, ...extra });
+    }
+    expect(posted).toEqual([]);
+    fireEvent.keyDown(await box(), { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(posted).toEqual(["    const a = 1;"]));
+  });
+
   it("is still there after a look at something else, and gone once posted", async () => {
     let fail = true;
     withThreads([], (request) => {

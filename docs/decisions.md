@@ -22536,9 +22536,10 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
 - **The approve and deny shortcuts never act while the focus is in a text field, empty or not.** They
   act only on the approval whose card is on screen and takes an answer now, and never with a draft, a
   dialog, a sheet, a menu or the find bar over the thread. `hooks/approvalShortcut.ts` decides that
-  for the whole app, so no field guards itself. ADR-295 let an unused message box pass them on, which
-  needed a perfect account of everything the box had ever held, across remounts, drafts and find
-  bars. Two reviews each found new ways past it.
+  for the whole app, so no field guards itself, and the card itself says how it is answered. What
+  that takes loads with the card: without one there is nothing to press for. ADR-295 let an unused
+  message box pass them on, which needed a perfect account of everything the box had ever held,
+  across remounts, drafts and find bars. Two reviews each found new ways past it.
 - **An approval gets rein's own focus back.** If it arrives while the caret is in the message box only
   because rein put it there, and nothing was pressed or written since, the box lets go. `Esc` does the
   same for somebody who was writing.
@@ -22563,8 +22564,10 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
 - **Undo is the browser's first.** rein remembers each draft's edits in memory and steps in only when
   the key changed nothing. Replacing the native undo would have meant owning every platform's
   grouping, menus and input methods. A history whose last text is not the box's is not used, which is
-  also what keeps a sent message from coming back. It holds words that were deleted, so leaving the account
-  or removing any computer forgets all of it. Drafts themselves stay, as before.
+  also what keeps a sent message from coming back. It holds words that were deleted, so leaving the
+  account forgets it, and removing a computer forgets the edits of that computer's drafts. While a
+  computer refuses this device they are kept and out of reach (ADR-297). Drafts themselves stay, as
+  before.
 - **AltGr is never part of a shortcut.** Windows reports it as Ctrl+Alt, so AltGr+Enter was Start in
   background. Firefox there says AltGr for the two keys themselves as well, so an Alt key seen going
   down decides. A Mac is left out, because Firefox answers the same question for its Option key.
@@ -22576,5 +22579,6 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
 `Ctrl+Enter` with a mention menu open now sends the half-typed mention as text. Curly and straight
 apostrophes are one character wherever rein searches, since they share one folding.
 
-The store still trims a message whole when it sends it. `lib/messageText.ts` has the rule that keeps
-the first line's indentation, and new threads and recall use it already.
+A message, a new thread, recall and a review's summary go through `trimMessage`
+(`lib/messageText.ts`), which keeps the first line's indentation. A guest's message and the forges'
+own trimming of a review are the daemon's, and still trim whole.

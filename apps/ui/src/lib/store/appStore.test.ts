@@ -3056,6 +3056,12 @@ describe("the send outbox (ADR-093)", () => {
     expect(lastToast()?.title).toMatch(/too long to send/);
   });
 
+  it("sends pasted code with the indentation of its first line", async () => {
+    fake.request.mockResolvedValue(accepted);
+    await sendMessage(threadId, "\n    if (a) {\n      b();\n    }\n");
+    expect(sends()[0]?.text).toBe("    if (a) {\n      b();\n    }");
+  });
+
   it("holds a message sent while offline and sends it once on reconnect", async () => {
     setConnection("offline");
     const outcome = await sendMessage(threadId, "written on the train");
