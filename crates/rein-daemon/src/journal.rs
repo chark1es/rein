@@ -263,6 +263,81 @@ fn a_move_fence_cannot_be_inferred_from_partial_data() {
     );
 }
 
+/// Ownership retained when the thread cannot be restored (ADR-302).
+/// These facts can veto an operation. They never authorise one.
+#[derive(Debug)]
+pub struct QuarantinedThread {
+    pub(crate) id: ThreadId,
+    pub(crate) start_id: Option<String>,
+    pub(crate) workspace: Option<String>,
+    pub(crate) project: Result<Option<String>, ()>,
+    pub(crate) parent: Result<Option<ThreadId>, ()>,
+    /// Known messages alone. Even an empty queue cannot prove that no
+    /// replies, restart continuations or other work remain due.
+    pub(crate) queued: Option<usize>,
+    pub(crate) claimed: Option<usize>,
+}
+
+impl From<&ThreadMeta> for QuarantinedThread {
+    fn from(meta: &ThreadMeta) -> Self {
+        Self {
+            id: meta.thread_id.clone(),
+            start_id: meta.start_id.clone(),
+            workspace: Some(meta.workspace_path.clone()),
+            project: Ok(meta.project_path()),
+            parent: Ok(meta
+                .parent_thread_id
+                .clone()
+                .or_else(|| meta.side_chat_of.clone())),
+            queued: Some(meta.queued.len()),
+            claimed: Some(meta.claimed.len()),
+        }
+    }
+}
+
+impl QuarantinedThread {
+    fn read(id: ThreadId, row: &sqlx::sqlite::SqliteRow) -> Self {
+        fn read<T: serde::de::DeserializeOwned>(
+            row: &sqlx::sqlite::SqliteRow,
+            name: &str,
+        ) -> Result<Option<T>, ()> {
+            row.try_get::<Option<&str>, _>(name)
+                .map_err(|_| ())?
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|_| ())
+        }
+        let project = || -> Result<_, ()> {
+            Ok(read::<ImportedOrigin>(row, "imported_json")?
+                .and_then(|v| v.project_path)
+                .or(read::<ThreadMoves>(row, "moves_json")?.and_then(|v| v.project))
+                .or(read::<ForkOrigin>(row, "forked_json")?.and_then(|v| v.project_path)))
+        };
+        Self {
+            id,
+            start_id: row.try_get("start_id").ok(),
+            workspace: row.try_get("workspace_path").ok(),
+            project: project(),
+            parent: row
+                .try_get::<Option<String>, _>("parent_thread_id")
+                .and_then(|parent| {
+                    row.try_get::<Option<String>, _>("side_chat_of")
+                        .map(|side| parent.or(side))
+                })
+                .map(|id| id.map(ThreadId::new))
+                .map_err(|_| ()),
+            queued: read::<Vec<StoredQueuedMessage>>(row, "queued_json")
+                .ok()
+                .flatten()
+                .map(|v| v.len()),
+            claimed: read::<Vec<QueuedClaim>>(row, "claimed_json")
+                .ok()
+                .flatten()
+                .map(|v| v.len()),
+        }
+    }
+}
+
 /// Everything the daemon needs to rebuild a thread row without replaying it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThreadMeta {
@@ -1574,7 +1649,7 @@ pub trait Journal: Send + Sync {
     /// As for list_threads, retaining the identities of unreadable rows (ADR-302).
     async fn restore_threads(
         &self,
-        _damaged: &mut Vec<(ThreadId, Option<String>)>,
+        _damaged: &mut Vec<QuarantinedThread>,
     ) -> Result<Vec<ThreadMeta>, JournalError> {
         self.list_threads().await
     }
@@ -4479,7 +4554,7 @@ impl Journal for SqliteJournal {
 
     async fn restore_threads(
         &self,
-        damaged: &mut Vec<(ThreadId, Option<String>)>,
+        damaged: &mut Vec<QuarantinedThread>,
     ) -> Result<Vec<ThreadMeta>, JournalError> {
         let rows = sqlx::query(
             "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json, instructions_json, checkout_json, on_pull_request
@@ -4619,7 +4694,7 @@ impl Journal for SqliteJournal {
                 Ok(meta) => metas.push(meta),
                 Err(error) if error.is_damaged_row() => {
                     tracing::error!(%thread_id, "thread quarantined during recovery (ADR-302)");
-                    damaged.push((ThreadId::new(thread_id), row.try_get("start_id")?));
+                    damaged.push(QuarantinedThread::read(ThreadId::new(thread_id), &row));
                 }
                 Err(error) => return Err(error),
             }

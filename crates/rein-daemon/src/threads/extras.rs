@@ -200,6 +200,11 @@ impl ThreadManager {
         let mut attempts = 0;
         let (family, _settings, _switches) = loop {
             let family = self.inner.thread_family(thread_id).await;
+            if self.blocked_by_child(thread_id)
+                || family.iter().any(|(id, _)| self.blocked_by_child(id))
+            {
+                return Err(ManagerError::Conflict("A child thread could not be read. Repair its saved data before moving this family.".into()));
+            }
             #[cfg(test)]
             self.inner.pause_move_family().await;
             let mut gated: Vec<(ThreadId, ThreadHandle)> = family.clone();

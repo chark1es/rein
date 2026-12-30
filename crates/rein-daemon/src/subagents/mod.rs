@@ -1214,6 +1214,15 @@ impl Inner {
                     // harness ran died with the session, but a subagent or a
                     // scheduled wake-up may still wake it, so the first tick
                     // decides whether the run goes on (ADR-250).
+                    if record
+                        .view
+                        .child_thread_id
+                        .as_ref()
+                        .is_some_and(|id| self.threads.blocked_by_child(id))
+                    {
+                        record.view.progress.current =
+                            Some("Waiting for a child thread whose saved data needs repair".into());
+                    }
                     record.continuing_until = Some(now);
                 } else {
                     // Not continued: nothing may continue it later behind

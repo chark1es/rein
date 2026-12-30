@@ -1341,7 +1341,7 @@ struct Inner {
     /// the lookup then reports the thread as gone.
     start_index: std::sync::Mutex<HashMap<String, ThreadId>>,
     /// No live handle, but these identities are still taken (ADR-302).
-    quarantined: std::sync::OnceLock<HashSet<ThreadId>>,
+    quarantined: std::sync::OnceLock<HashMap<ThreadId, crate::journal::QuarantinedThread>>,
     ticker: std::sync::Mutex<Option<JoinHandle<()>>>,
     closed: AtomicBool,
     /// Pre-turn file snapshots for "diff vs agent changes" (IDE mode).
@@ -9525,7 +9525,43 @@ impl ThreadManager {
         self.inner
             .quarantined
             .get()
-            .is_some_and(|ids| ids.contains(id))
+            .is_some_and(|ids| ids.contains_key(id))
+    }
+
+    pub(crate) fn blocked_by_child(&self, parent: &ThreadId) -> bool {
+        self.inner.blocked_by_child(parent)
+    }
+
+    /// Check every workspace, including additional project checkouts. A
+    /// missing path or failed comparison cannot release a folder.
+    pub(crate) async fn recovery_holds_folder(&self, folder: &Path) -> bool {
+        let Some(held) = self.inner.quarantined.get().filter(|held| !held.is_empty()) else {
+            return false;
+        };
+        let mut paths = Vec::new();
+        for row in held.values() {
+            let Some(path) = &row.workspace else {
+                return true;
+            };
+            paths.push(path.clone());
+            paths.extend(self.folder_checkouts(&row.id));
+            match &row.project {
+                Err(()) => return true,
+                Ok(project) => paths.extend(project.iter().cloned()),
+            }
+        }
+        let folder = folder.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let targets = crate::worktrees::workspace_forms(&folder);
+            paths.iter().any(|path| {
+                !Path::new(path).is_absolute()
+                    || crate::worktrees::workspace_forms(Path::new(path))
+                        .iter()
+                        .any(|workspace| targets.iter().any(|target| workspace.starts_with(target)))
+            })
+        })
+        .await
+        .unwrap_or(true)
     }
 
     fn check_recovery_ids(
@@ -9678,6 +9714,9 @@ impl ThreadManager {
     /// hand. And a message left in the queue once the turn ended waits for
     /// the person: what starts by itself starts in the turn's own settlement.
     pub(crate) async fn owes_turn(&self, thread_id: &ThreadId) -> bool {
+        if self.quarantined(thread_id) || self.blocked_by_child(thread_id) {
+            return true;
+        }
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return false;
         };
@@ -20552,7 +20591,29 @@ impl Inner {
         root
     }
 
+    fn blocked_by_child(&self, parent: &ThreadId) -> bool {
+        self.quarantined.get().is_some_and(|held| {
+            held.values().any(|row| match &row.parent {
+                Err(()) => true,
+                Ok(id) => id.as_ref() == Some(parent),
+            })
+        })
+    }
+
     async fn handle(&self, thread_id: &ThreadId) -> Result<ThreadHandle, ManagerError> {
+        if self
+            .quarantined
+            .get()
+            .is_some_and(|rows| rows.contains_key(thread_id))
+        {
+            return Err(ManagerError::Refused {
+                message: format!("Thread {thread_id} exists but its saved data could not be read."),
+                hint: Some(
+                    "Keep the journal and restore it from a verified backup before retrying."
+                        .into(),
+                ),
+            });
+        }
         self.threads
             .lock()
             .await
@@ -22184,15 +22245,15 @@ impl Inner {
             None
         };
         let mut migration_failed = !damaged.is_empty();
-        let mut quarantined = HashSet::new();
-        for (thread_id, start_id) in damaged {
-            if let Some(start_id) = start_id {
+        let mut quarantined = HashMap::new();
+        for held in damaged {
+            if let Some(start_id) = held.start_id.clone() {
                 self.start_index
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(start_id, thread_id.clone());
+                    .insert(start_id, held.id.clone());
             }
-            quarantined.insert(thread_id);
+            quarantined.insert(held.id.clone(), held);
         }
         // Every thread's branch and checkout kind, read once per workspace
         // and off the async workers (ADR-125).
@@ -22249,7 +22310,7 @@ impl Inner {
                     Err(error) if error.is_damaged_row() => {
                         tracing::error!(thread_id = %meta.thread_id, "thread quarantined during lifecycle migration (ADR-302)");
                         migration_failed = true;
-                        quarantined.insert(meta.thread_id);
+                        quarantined.insert(meta.thread_id.clone(), (&meta).into());
                         continue;
                     }
                     Err(error) => return Err(ManagerError::Internal(error.to_string())),
@@ -22286,7 +22347,7 @@ impl Inner {
                     Ok(state) => state,
                     Err(error) if error.is_damaged_row() => {
                         tracing::error!(thread_id = %meta.thread_id, "thread quarantined during lifecycle replay (ADR-302)");
-                        quarantined.insert(meta.thread_id);
+                        quarantined.insert(meta.thread_id.clone(), (&meta).into());
                         continue;
                     }
                     Err(error) => return Err(ManagerError::Internal(error.to_string())),
@@ -22720,6 +22781,10 @@ impl Inner {
                 record.meta.thread_id.as_str().to_owned(),
                 record_lock::ThreadCell::handle(record, &self.write_gate),
             );
+        }
+        for row in quarantined.values() {
+            tracing::warn!(thread_id = %row.id, queued = ?row.queued, claimed = ?row.claimed,
+                "saved thread unreadable, holding its work and folders until repair");
         }
         let _ = self.quarantined.set(quarantined);
         if migrate && !migration_failed {
@@ -29848,7 +29913,7 @@ impl Inner {
         if self
             .quarantined
             .get()
-            .is_some_and(|ids| ids.contains(&schedule.thread_id))
+            .is_some_and(|ids| ids.contains_key(&schedule.thread_id))
         {
             return Ok(None);
         }
@@ -30900,6 +30965,9 @@ impl Inner {
                 return;
             }
             let thread_id = thread_id.clone();
+            if self.blocked_by_child(&thread_id) {
+                continue;
+            }
             let child_of_settled = match parent {
                 // A child settles with its parent (or once its parent is
                 // gone), never on its own clock.
@@ -30907,7 +30975,7 @@ impl Inner {
                     if self
                         .quarantined
                         .get()
-                        .is_some_and(|ids| ids.contains(parent))
+                        .is_some_and(|ids| ids.contains_key(parent))
                         || (!settled_ids.contains(parent.as_str())
                             && known.contains(parent.as_str()))
                     {
@@ -33022,6 +33090,9 @@ mod tests {
                 Utc::now(),
             );
             meta.start_id = Some(field.to_owned());
+            if field != "healthy" {
+                meta.parent_thread_id = Some(ThreadId::new("healthy"));
+            }
             journal
                 .append(&meta, &[ThreadEvent::TurnQueued { at: Utc::now() }], &[])
                 .await
@@ -33054,6 +33125,19 @@ mod tests {
         for field in &fields[..fields.len() - 1] {
             let id = ThreadId::new(*field);
             assert!(manager.thread_summary(&id).await.is_none());
+            assert!(matches!(
+                manager.inner.handle(&id).await,
+                Err(ManagerError::Refused { .. })
+            ));
+            assert!(manager.blocked_by_child(&ThreadId::new("healthy")));
+            assert!(!manager.blocked_by_child(&ThreadId::new("unrelated")));
+            assert!(manager.owes_turn(&ThreadId::new("healthy")).await);
+            assert!(matches!(
+                manager
+                    .move_thread_to_project(&ThreadId::new("healthy"), "/other")
+                    .await,
+                Err(ManagerError::Conflict(_))
+            ));
             assert_eq!(manager.thread_for_start(field), Some(id.clone()));
             let mut request = new_thread(host.clone(), workspace.path(), "do not send");
             request.thread_id = Some(id);
