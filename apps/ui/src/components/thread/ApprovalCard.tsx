@@ -14,7 +14,7 @@ import {
 } from "@/features/subagents/subagentStore";
 import type { ApprovalDecision } from "@/gen";
 import { offerAnswer } from "@/hooks/approvalShortcut";
-import { usePress } from "@/hooks/use-press";
+import { useAnswerPress } from "@/hooks/use-answer-press";
 import { answerApproval } from "@/lib/answerApproval";
 import { optionDecision } from "@/lib/approvalOptions";
 import { tildePath } from "@/lib/format";
@@ -37,9 +37,6 @@ export function ApprovalCard({
   shortcuts?: boolean;
 }) {
   const log = useApp((state) => state.logs[threadId]);
-  // Above the key: a press begun on one request is still known when the next has
-  // taken its place under the finger, and answers neither.
-  const press = usePress();
   const pending = (log?.turns ?? [])
     .flatMap((turn) => turn.items)
     .filter((item) => item.kind === "approval")
@@ -60,7 +57,6 @@ export function ApprovalCard({
       approval={first}
       more={pending.length - 1}
       shortcuts={shortcuts}
-      press={press}
     />
   );
 }
@@ -70,13 +66,11 @@ function ApprovalCardBody({
   approval: first,
   more,
   shortcuts,
-  press,
 }: {
   threadId: string;
   approval: ApprovalItem;
   more: number;
   shortcuts: boolean;
-  press: ReturnType<typeof usePress>;
 }) {
   const { t } = useTranslation("threadShell");
   const log = useApp((state) => state.logs[threadId]);
@@ -130,6 +124,7 @@ function ApprovalCardBody({
   const isQuestion = first.approvalKind === "question";
   const isPlan = first.approvalKind === "plan";
   const keepPlanning = () => respond("deny", feedback.trim() || undefined);
+  const press = useAnswerPress();
   /** What a press is a yes to: this answer to this request, as it reads now. */
   const about = (what: string) =>
     JSON.stringify([first.approvalId, what, saved, approvalPromptText(first)]);
@@ -172,7 +167,6 @@ function ApprovalCardBody({
         <QuestionFields
           draft={draft}
           disabled={blocked}
-          press={press}
           about={about("answer")}
           onSend={(optionId) => respond("approve", optionId)}
         />

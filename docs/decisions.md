@@ -23198,17 +23198,16 @@ hold, buttons that did nothing.
 - **The chords belong to the thread's card only.** They stand down while the focus is in any other request, and
   under the composer's suggestions. The rule goes by where a card is, not by a list of kinds: whatever stands
   over the message box, floats over the page, or is a section or a form with a primary button of its own.
-- **An answer is decided when its press begins** (`usePress`, ADR-301). The memory of a press lives above the
-  card's `key`. So one that began on a request that is gone is known when the next has its place, and answers
-  neither: on the approval's card, a question's choices, a guest's message, a shared tool's card and the phone's
-  sheet. A saved copy's buttons are replaced once the thread was read, and neither the focus nor a held key goes
-  over to the new ones.
-- **A held key presses only what it was pressed on.** `keepFocus` drops the repeats of `Enter` and `Space` when
-  the focus has moved since. That covers every dialog and menu, the UI kit's own included, which no rule about
-  single places could.
-- **Code that returns the focus without knowing to what never picks a button** (`focusBack`, `focusAgain`). The
-  opener of a dialog does get it back, as people and screen readers expect, except from inside a request's
-  card. An editor that closes goes back to its own Edit button as before: that button answers nothing.
+- **An answer is decided when its press begins** (`usePress`, ADR-301), and a pointer's answers only where the
+  pointer went down (`useAnswerPress`). A request's card is another element than the one it takes the place of,
+  and a touch clicks what is under it when it is let go. `usePress` keeps a press with its element, so for the
+  new button it knows of none and takes the click for one that began just now. A key's or a screen reader's
+  click has no pointer and still counts. The approval's card, a question's choices, a guest's message, a shared
+  tool's card and the phone's sheet use it. A saved copy's buttons are replaced once the thread was read, and
+  neither the focus nor a held key goes over to the new ones.
+- **Two guards for a held key, each for what the other leaves.** `keepFocus` drops the repeats of a key that was
+  pressed on something else, on every control and field. `usePress` makes one press of a key held on the same
+  button, which `keepFocus` lets repeat, as a browser does.
 - **A thread's mode and its running turn's are two things.** `turnModes.ts` remembers for each running turn the
   loosest mode it may still have. Only Claude Code takes a mode up at once for certain: it confirms the change on
   the running session, Plan aside, which can wait for a fresh one. Codex carries the mode with the prompt, but a

@@ -160,8 +160,15 @@ describe("a press on an answer (ADR-322)", () => {
     render(<ApprovalCard threadId={thread.thread_id} />);
     fireEvent.pointerDown(button(name));
     act(() => seed(make("b")));
+    // A finger let go of clicks what is under it by then.
+    fireEvent.pointerUp(button(name));
     fireEvent.click(button(name), { detail: 1 });
     expect(respondApproval).not.toHaveBeenCalled();
+    // A screen reader's click has no pointer, and is for what is there.
+    fireEvent.click(button(name));
+    expect(respondApproval).toHaveBeenCalledTimes(1);
+    respondApproval.mockClear();
+    act(() => seed(make("b")));
     // Pressed from the start on what is there now, it answers that.
     fireEvent.pointerDown(button(name));
     fireEvent.click(button(name), { detail: 1 });

@@ -23,7 +23,7 @@ import {
   useApprovalUnreachable,
 } from "@/features/subagents/subagentStore";
 import type { ApprovalDecision, ThreadSummary } from "@/gen";
-import { usePress } from "@/hooks/use-press";
+import { useAnswerPress } from "@/hooks/use-answer-press";
 import { answerApproval } from "@/lib/answerApproval";
 import { optionDecision } from "@/lib/approvalOptions";
 import { harnessSeed } from "@/lib/entities";
@@ -66,7 +66,7 @@ export function PhoneApprovalSheet({
   // A copy saved on this device: no answer is taken until the thread is read.
   const saved = useApp((state) => state.logs[thread.thread_id]?.cached === true);
   const held = saved ? t("approval.savedCopy") : null;
-  const press = usePress();
+  const press = useAnswerPress();
   /** What a press is a yes to: this answer to this request, as it reads now. */
   const about = (what: string) =>
     JSON.stringify([approval.approvalId, what, saved, approvalPromptText(approval)]);
@@ -117,7 +117,6 @@ export function PhoneApprovalSheet({
             <QuestionFields
               draft={draft}
               disabled={saved}
-              press={press}
               about={about("answer")}
               onSend={(optionId) => answer("approve", optionId)}
             />

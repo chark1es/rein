@@ -4,7 +4,7 @@ import { useId } from "react";
 import { useTranslation } from "react-i18next";
 
 import { approvalPromptText } from "@/features/subagents/subagentStore";
-import type { usePress } from "@/hooks/use-press";
+import { useAnswerPress } from "@/hooks/use-answer-press";
 import type { ApprovalItem } from "@/lib/store/projection";
 
 import { AnswerField } from "./AnswerField";
@@ -19,18 +19,17 @@ import { optionKey, type QuestionDraft } from "./questionDraft";
 export function QuestionFields({
   draft,
   disabled,
-  press,
   about,
   onSend,
 }: {
   draft: QuestionDraft;
   disabled: boolean;
-  /** The card's own, and what a press on it is about: one tap can be the answer. */
-  press: ReturnType<typeof usePress>;
+  /** The request, for what a press is about: one tap can be the answer. */
   about: string;
   onSend: (optionId: string) => void;
 }) {
   const { t } = useTranslation("threadShell");
+  const press = useAnswerPress();
   const baseId = useId();
   return (
     <div className="q-ask-qs">

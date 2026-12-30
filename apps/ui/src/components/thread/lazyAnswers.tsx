@@ -3,7 +3,7 @@ import { type ComponentProps, Suspense } from "react";
 import { useTranslation } from "react-i18next";
 
 import { approvalPromptText } from "@/features/subagents/subagentStore";
-import type { usePress } from "@/hooks/use-press";
+import { useAnswerPress } from "@/hooks/use-answer-press";
 import { ensureNamespaces } from "@/lib/i18n";
 import type { ApprovalItem } from "@/lib/store/projection";
 
@@ -39,8 +39,7 @@ const planBody = lazyChunk(() => answers().then((module) => module?.PlanBody));
 type QuestionProps = {
   draft: QuestionDraft;
   disabled: boolean;
-  /** The card's own, and what a press on it is about: one tap can be the answer. */
-  press: ReturnType<typeof usePress>;
+  /** The request, for what a press is about: one tap can be the answer. */
   about: string;
   onSend: (optionId: string) => void;
 };
@@ -94,12 +93,12 @@ export function RetryRow({ retry }: { retry: () => void }) {
 export function PlainQuestionFields({
   draft,
   disabled,
-  press,
   about,
   onSend,
   retry,
 }: QuestionProps & { retry: () => void }) {
   const { t } = useTranslation("threadShell");
+  const press = useAnswerPress();
   return (
     <div className="q-ask-qs">
       <RetryRow retry={retry} />
