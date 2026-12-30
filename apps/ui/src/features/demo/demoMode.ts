@@ -163,13 +163,14 @@ export function settleDemoStorage(): void {
   }
   const store = storage();
   if (!store) return;
-  // An earlier build's demo wrote over the real session.
-  if (record.snapshot) putBack(store, record.snapshot);
-  if (record.phase === "exiting") {
+  // An earlier build's demo wrote over the real session. Until all of that is
+  // back, the record keeps it, and this start is the demo's, which touches none.
+  const isBack = !record.snapshot || putBack(store, record.snapshot);
+  if (record.phase === "exiting" && isBack) {
     leaveDemo(record);
     return;
   }
-  if (record.phase === "entering" || record.snapshot) {
+  if (isBack && (record.phase === "entering" || record.snapshot)) {
     const { previousConnectUrl } = record;
     if (!writeRecord({ phase: "active", previousConnectUrl })) {
       removeRecord();
@@ -183,13 +184,23 @@ export function settleDemoStorage(): void {
   runsDemo = true;
 }
 
-/** Puts the real session's storage back, which also drops the demo record. */
-function putBack(store: Storage, snapshot: Record<string, string>): void {
+/**
+ * Puts the real session's storage back, beside the record that has it. False when
+ * storage did not take all of it: doing it again starts over, and loses nothing.
+ */
+function putBack(store: Storage, snapshot: Record<string, string>): boolean {
   try {
-    store.clear();
-    for (const [key, value] of Object.entries(snapshot)) store.setItem(key, value);
+    const keys = Array.from({ length: store.length }, (_, index) => store.key(index));
+    for (const key of keys) {
+      // First what the demo added, for the room it takes.
+      if (key !== null && key !== DEMO_KEY && !(key in snapshot)) store.removeItem(key);
+    }
+    for (const [key, value] of Object.entries(snapshot)) {
+      if (key !== DEMO_KEY && store.getItem(key) !== value) store.setItem(key, value);
+    }
+    return true;
   } catch {
-    // What fitted is back; the record goes either way.
+    return false;
   }
 }
 
@@ -325,8 +336,10 @@ export function exitDemoMode(): void {
     // Never started: there is nothing of the demo to wipe.
     removeRecord();
   } else if (!writeRecord({ ...record, phase: "exiting" })) {
-    // Storage refused the marker: the next start is the real session's all the same.
-    leaveDemo(record);
+    // Storage refused the marker: the next start is the real session's all the
+    // same, unless that is still in the record alone.
+    const store = storage();
+    if (!record.snapshot || (store && putBack(store, record.snapshot))) leaveDemo(record);
   }
   demoNavigation.restart();
 }

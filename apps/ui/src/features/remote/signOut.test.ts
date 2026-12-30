@@ -17,6 +17,7 @@ vi.mock("@/lib/store/cache/instance", () => ({
   askedAccount: () => null,
   forgetRemovedMachines: () => undefined,
   signedOutElsewhere: () => host.signedOutElsewhere,
+  accountMark: () => null,
 }));
 
 vi.mock("@/lib/store/appStore", () => ({

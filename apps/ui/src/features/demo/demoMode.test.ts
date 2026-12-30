@@ -178,6 +178,32 @@ describe("entering and leaving demo mode", () => {
     expect({ ...localStorage }).toEqual({ "rein.theme": "dark" });
   });
 
+  it.each([
+    ["crashes", new Error("the app was closed")],
+    ["is refused by storage", new DOMException("full", "QuotaExceededError")],
+  ])("starts over, with nothing lost, when putting it back %s", async (_how, failure) => {
+    localStorage.setItem("rein.theme", "light");
+    const snapshot = { "rein.theme": "dark", "rein.token": "real", "rein.locale": "es" };
+    localStorage.setItem(
+      "rein.demo",
+      JSON.stringify({ phase: "exiting", previousConnectUrl: null, snapshot }),
+    );
+    const setItem = Storage.prototype.setItem;
+    const refused = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key,
+      value,
+    ) {
+      if (key === "rein.token") throw failure;
+      setItem.call(this, key, value);
+    });
+    // Only part of the real session is there, so it does not run on that.
+    expect((await start()).isDemoMode()).toBe(true);
+    refused.mockRestore();
+    expect((await start()).isDemoMode()).toBe(false);
+    expect({ ...localStorage }).toEqual(snapshot);
+  });
+
   it("does not remember the demo URL as the relay to return to", async () => {
     const before = await start();
     before.enterDemoMode(before.DEMO_CONNECT_URL);

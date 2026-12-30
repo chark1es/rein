@@ -2,6 +2,7 @@ import { useState, useSyncExternalStore } from "react";
 
 import type { ForgeRepoRef } from "@/gen";
 import { type FormDraft, formDrafts } from "@/lib/sideDrafts";
+import { textPrint } from "@/lib/textPrint";
 import type { PatchRow } from "../store";
 
 /**
@@ -31,20 +32,6 @@ export function prScope(
   ];
 }
 
-/** Tells whether a line still says the same (cyrb53); it is no secret, only short. */
-export function linePrint(text: string): string {
-  let a = 0xdeadbeef;
-  let b = 0x41c6ce57;
-  for (let at = 0; at < text.length; at += 1) {
-    const code = text.charCodeAt(at);
-    a = Math.imul(a ^ code, 2654435761);
-    b = Math.imul(b ^ code, 1597334677);
-  }
-  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
-  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
-  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
-}
-
 export type LineAt = {
   path: string;
   /** The commit it was typed on. */
@@ -58,7 +45,7 @@ export function aboutLine(at: LineAt, line: string): FormDraft {
   return {
     old: at.oldLine === null ? "" : String(at.oldLine),
     new: at.newLine === null ? "" : String(at.newLine),
-    print: linePrint(line),
+    print: textPrint(line),
   };
 }
 
@@ -113,7 +100,7 @@ export function isOnRow(line: KeptLine, row: PatchRow): boolean {
     row.kind !== "hunk" &&
     row.oldLine === line.oldLine &&
     row.newLine === line.newLine &&
-    linePrint(row.text) === line.print
+    textPrint(row.text) === line.print
   );
 }
 

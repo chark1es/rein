@@ -58,6 +58,7 @@ import {
   focusMachine,
   getState,
   keepMachine,
+  noteSshDaemonKey,
   onMachineReady,
   releaseMachine,
   store,
@@ -280,6 +281,7 @@ export function syncMachines(): void {
     const known = sshDaemonKeys.get(key);
     if (known !== undefined && known !== computer.daemon_key) releaseMachine(key);
     sshDaemonKeys.set(key, computer.daemon_key);
+    noteSshDaemonKey(key, computer.daemon_key);
     keepMachine(key, { name: computer.label }, () => createSshClient(computer.id));
   }
   for (const key of [...sshDaemonKeys.keys()]) if (!ssh.has(key)) sshDaemonKeys.delete(key);

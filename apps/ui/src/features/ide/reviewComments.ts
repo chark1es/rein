@@ -653,17 +653,19 @@ export function claimReviewComments(
       owner,
       asked.map(({ id }) => [first.threadId, "comment", id]),
     )
-    .catch(() => asked.map(() => true))
-    .then((mine) => {
+    .catch(() => asked.map(() => "mine" as const))
+    .then((answers) => {
       for (const { id } of asked) claiming.delete(id);
-      const lost = asked.filter(({ id }, place) => !mine[place] && !(id in edits));
+      const lost = asked.filter(({ id }, place) => answers[place] === "gone" && !(id in edits));
       if (lost.length > 0) {
         const gone = new Set(lost.map(({ id }) => id));
         const left = (byThread.get(thread) ?? []).filter(({ id }) => !gone.has(id));
         byThread.set(thread, left);
         emit();
       }
-      return commentsNow(new Set(asked.filter((_, place) => mine[place]).map(({ id }) => id)));
+      return commentsNow(
+        new Set(asked.filter((_, place) => answers[place] === "mine").map(({ id }) => id)),
+      );
     });
 }
 

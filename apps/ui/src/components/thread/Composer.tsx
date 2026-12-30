@@ -107,6 +107,7 @@ import {
   belowDraft,
   clearThreadDraftIfRevision,
   type DraftRevision,
+  draftStorageKey,
   flushDrafts,
   readThreadDraft,
   readThreadDraftEntry,
@@ -619,7 +620,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   useEffect(() => {
     return subscribeDraftChanges((change) => {
       if (change.scope !== "thread") return;
-      if (change.host !== summary.host || change.target !== summary.thread_id) return;
+      // A change names the host as it is stored, with its computer (ADR-323).
+      const key = draftStorageKey(change.scope, change.host, change.target);
+      if (key !== draftStorageKey("thread", summary.host, summary.thread_id)) return;
       if (editing) return;
       editor.reset();
       revision.current = change.revision;

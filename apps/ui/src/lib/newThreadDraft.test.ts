@@ -63,6 +63,30 @@ describe("NewThreadDraftSession", () => {
     expect(next.snapshot().pickedMode).toBeUndefined();
   });
 
+  it("keeps two computers whose hosts have one name apart", () => {
+    const store = makeStore(memoryStorage());
+    let front = "machine:a";
+    const session = new NewThreadDraftSession(store, {
+      slotHost: (host) => `${host}@@${front}`,
+    });
+    session.adoptHost("host_studio");
+    session.setText("for the first");
+    // The other one comes to the front, under the same host id.
+    front = "machine:b";
+    expect(session.rebindHost("host_studio")).toMatchObject({
+      host: "host_studio",
+      slotHost: "host_studio@@machine:b",
+      text: "",
+    });
+    session.setText("for the second");
+    front = "machine:a";
+    expect(session.rebindHost("host_studio").text).toBe("for the first");
+    // What was pressed there stays that one's, whichever is in front by then.
+    const pressed = session.submission(DEFAULT_NEW_THREAD_WORKSPACE);
+    front = "machine:b";
+    expect(pressed?.slotHost).toBe("host_studio@@machine:a");
+  });
+
   it("does not replace another window's newer text with a permission edit", () => {
     const storage = memoryStorage();
     const store = makeStore(storage);

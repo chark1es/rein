@@ -15,6 +15,7 @@ import { useSyncExternalStore } from "react";
 import type { Attachment } from "@/gen";
 import { parseReferences } from "@/lib/composerReferences";
 import { installDraftFlushHandlers } from "@/lib/drafts";
+import { type KeptSlot, parseKeptKey } from "@/lib/keptHost";
 import { parsePullStart } from "@/lib/pullStart";
 import { isRuntimeMode } from "@/lib/runtimeMode";
 import { setFreeingSpares } from "@/lib/spareBytes";
@@ -42,7 +43,7 @@ export const MAX_STASHES = 20;
 const NONE: readonly PromptStash[] = Object.freeze([]);
 const listeners = new Map<string, Set<() => void>>();
 /** Told of a change to any list. */
-const everyListener = new Set<() => void>();
+const everyListener = new Set<(key: string) => void>();
 /** The last parse of each key, so a render sees the same array until it changes. */
 const parsed = new Map<
   string,
@@ -127,7 +128,8 @@ export function readStashes(key: string): readonly PromptStash[] {
 }
 
 function tell(key: string): void {
-  for (const listener of [...(listeners.get(key) ?? []), ...everyListener]) listener();
+  for (const listener of [...(listeners.get(key) ?? [])]) listener();
+  for (const listener of [...everyListener]) listener(key);
 }
 
 /** Stores the list; false when storage did not take it, and holds what it held. */
@@ -252,15 +254,16 @@ if (typeof window !== "undefined") {
   });
 }
 
-/** Told when any list changes, in this window or another. */
-export function onStashes(listener: () => void): () => void {
+/** Told the key of any list that changes, in this window or another. */
+export function onStashes(listener: (key: string) => void): () => void {
   everyListener.add(listener);
   return () => everyListener.delete(listener);
 }
 
-/** Every prompt put aside for a computer's threads and projects, by its host. */
-export function stashesOf(host: string): { key: string; stash: PromptStash }[] {
-  const starts = (["thread", "new-thread"] as const).map((scope) => stashKey(scope, host, ""));
+/** Every prompt put aside for the threads and projects `isAsked` says yes to. */
+export function stashesOf(
+  isAsked: (slot: KeptSlot) => boolean,
+): { key: string; stash: PromptStash }[] {
   const keys = new Set(heldBack.keys());
   try {
     const store = storage();
@@ -269,7 +272,10 @@ export function stashesOf(host: string): { key: string; stash: PromptStash }[] {
     // Unreadable: what this page holds.
   }
   return [...keys]
-    .filter((key) => starts.some((start) => key.startsWith(start)))
+    .filter((key) => {
+      const slot = key.startsWith(STASH_KEY_PREFIX) ? parseKeptKey(key) : null;
+      return slot !== null && isAsked(slot);
+    })
     .sort()
     .flatMap((key) => readStashes(key).map((stash) => ({ key, stash })));
 }

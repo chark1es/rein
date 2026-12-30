@@ -10,8 +10,10 @@ import { startShareInbox } from "@/features/share/listener";
 import { initializeSubagents } from "@/features/subagents/subagentStore";
 import { startThreadGroupSync } from "@/features/threads/groups";
 import { startUsageWatch } from "@/features/usage/usageStore";
+import { oldEntries } from "@/lib/keptHost";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { startDaemonStateNotice } from "@/lib/platform/daemonState";
+import { startKeptComputers } from "@/lib/store/keptComputers";
 
 /**
  * Post-first-paint background watchers started by `App`. Loaded as one chunk
@@ -45,6 +47,15 @@ export function startBootWatchers(): void {
   initializeSubagents();
   // A computer that missed a group rename or ungroup catches up (ADR-145).
   startThreadGroupSync();
+  // A computer without unsent words is forgotten after a month (ADR-323).
+  startKeptComputers();
+  // Words an older build kept by a host's name alone.
+  if (oldEntries().length > 0) {
+    void import("@/lib/oldHosts").then(
+      ({ start }) => start(),
+      () => undefined,
+    );
+  }
   // Agents that may change how rein looks ask this app.
   startAgentAppearance();
   // An agent that opens a device shows it in its thread's Device tab (ADR-153).

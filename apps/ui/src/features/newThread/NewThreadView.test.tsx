@@ -330,6 +330,7 @@ import {
   readNewThreadDraftEntry,
   writeNewThreadDraft,
 } from "@/lib/drafts";
+import { ownedHost, resetKeptHostsForTests, setKeptHosts, setOldOwner } from "@/lib/keptHost";
 import { readPendingDraftStart, writePendingDraftStart } from "@/lib/pendingStarts";
 import type { WindowCaptureBridge } from "@/lib/platform/windowCapture";
 import {
@@ -4753,6 +4754,43 @@ describe("NewThreadView drafts", () => {
       cleanup();
       takeDraft(here, readSlot(here))?.receipt.safe();
       mock.realTrays = false;
+    });
+
+    it("takes over a whole draft that an older build kept, as it opens", async () => {
+      const mine = contents.everything as Draft;
+      putDraft(here, mine);
+      flushDrafts();
+      resetKeptHostsForTests();
+      setKeptHosts({
+        ofThread: () => null,
+        ofComputer: () => "machine:m_1",
+        ofClient: () => "machine:m_1",
+        front: () => null,
+        countOf: () => 0,
+        hasThread: () => false,
+        remember: () => undefined,
+      });
+      const own = newThreadSlot(ownedHost("host_a", "machine:m_1"), folder);
+      try {
+        // Nobody can say yet whether it is this computer's.
+        await show();
+        expect(textarea().value).toBe("");
+        fireEvent.change(textarea(), { target: { value: "typed meanwhile" } });
+        setOldOwner(() => true);
+        await show();
+        expect(textarea().value).toBe("typed meanwhile");
+        expect(draft()).toEqual(mine);
+        fireEvent.change(textarea(), { target: { value: "" } });
+        await show();
+        expect(textarea().value).toBe("words");
+        expect(readSlot(own).draft).toEqual(mine);
+        const page = document.body.innerHTML;
+        for (const part of ["a.png", "thr_a"]) expect(page).toContain(part);
+        takeDraft(own, readSlot(own))?.receipt.safe();
+      } finally {
+        cleanup();
+        resetKeptHostsForTests();
+      }
     });
 
     it.each(startable)("%s: is there again after each refused start", async (_what, mine) => {
