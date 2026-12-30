@@ -175,10 +175,12 @@ impl SubagentManager {
         let parent = request.parent_thread.clone();
         let held = {
             let records = self.inner.records.lock().await;
-            records.unknown_requests.contains(&parent)
-                || records
-                    .reserved_requests
-                    .contains(&(parent.clone(), request_id.clone()))
+            [Some(parent.clone()), None].into_iter().any(|owner| {
+                records.unknown_requests.contains(&owner)
+                    || records
+                        .reserved_requests
+                        .contains(&(owner, request_id.clone()))
+            })
         };
         if held {
             return Err(SubagentError::Conflict(
@@ -669,7 +671,22 @@ mod tests {
             .lock()
             .await
             .reserved_requests
-            .insert((request.parent_thread.clone(), "retry".into()));
+            .insert((Some(request.parent_thread.clone()), "retry".into()));
+        assert!(matches!(
+            bench.manager.spawn(request).await,
+            Err(SubagentError::Conflict(_))
+        ));
+        // Neither the parent column nor the record was readable. The
+        // same key still cannot be retried through another window.
+        let request = bench.request(HarnessKind::Codex, with_id("unowned"));
+        bench
+            .manager
+            .inner
+            .records
+            .lock()
+            .await
+            .reserved_requests
+            .insert((None, "unowned".into()));
         assert!(matches!(
             bench.manager.spawn(request).await,
             Err(SubagentError::Conflict(_))
@@ -682,7 +699,7 @@ mod tests {
             .lock()
             .await
             .unknown_requests
-            .insert(request.parent_thread.clone());
+            .insert(Some(request.parent_thread.clone()));
         assert!(matches!(
             bench.manager.spawn(request).await,
             Err(SubagentError::Conflict(_))

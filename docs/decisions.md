@@ -22756,7 +22756,10 @@ and transcript again. On success a separate read-only handle serves lists and hi
 The next normal startup restores the live handle and its workers together. This prevents
 a retry from waking a scheduled run or sending a queued message.
 
-An unreadable supervisor record still names its parent and child in separate columns.
+The supervisor stores its parent, child and run ID separately. If an identity
+column is unreadable, quarantine just that row. Use a readable record to fill
+missing IDs only for holds. If both copies of the parent ID are unreadable,
+the hold applies to every possible parent until repair.
 A decoded record must agree with those columns and its run ID. On disagreement,
 protect the independently named threads from compaction and hold the child.
 The child cannot resume, and a peer asking about the run learns that its status is unknown.
