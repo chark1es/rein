@@ -220,6 +220,7 @@ export function ServerBrowserSettings() {
             <Switch checked={false} disabled aria-label={t("server.settings.title")} />
           </div>
         </div>
+        <p className="q-field-note">{t("server.settings.note")}</p>
       </div>
     );
   }
