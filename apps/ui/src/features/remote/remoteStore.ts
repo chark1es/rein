@@ -1472,7 +1472,7 @@ export function applyComputerName(machineId: string, name: string): void {
     machines.some((machine, index) => machine !== state.machines[index]) ||
     linkedMachines.some((machine, index) => machine !== state.linkedMachines[index]) ||
     devices.some((device, index) => device !== state.devices[index]);
-  const saved = readActiveRemote();
+  const saved = ownActiveRemote();
   if (saved?.machineId === machineId && saved.machineName !== name) {
     writeActiveRemote({ ...saved, machineName: name });
   }
@@ -1730,12 +1730,12 @@ function readMachinesAgain(): void {
 
 /**
  * The record of the machine in use, while it names this tab's. All tabs share it,
- * and writing it makes its machine this tab's: another tab's is that tab's to keep.
+ * and writing it makes its machine this tab's: another tab's is that tab's to keep,
+ * also when this one uses none, as on this device's own computer.
  */
 function ownActiveRemote(): ActiveRemote | null {
   const active = readActiveRemote();
-  const own = getRemoteState().activeMachineId;
-  return active !== null && own !== null && own !== active.machineId ? null : active;
+  return active?.machineId === getRemoteState().activeMachineId ? active : null;
 }
 
 /**

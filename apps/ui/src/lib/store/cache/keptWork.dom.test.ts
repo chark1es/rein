@@ -225,7 +225,9 @@ describe("work kept on this device", () => {
     await waitFor(() =>
       expect(result.current.unsent).toMatchObject([{ about: "a.ts", text: "words" }]),
     );
-    act(() => result.current.discard(result.current.unsent[0]?.id ?? ""));
+    const [offered] = result.current.unsent;
+    if (!offered) throw new Error("nothing is offered");
+    act(() => result.current.discard(offered));
     await waitFor(() => expect(result.current.unsent).toEqual([]));
     expect(stored()).toEqual(["others"]);
   });
@@ -258,6 +260,42 @@ describe("work kept on this device", () => {
     two.kept.write(owner, ["a"], "words|theirs");
     one.forgetRemovedMachines(["m_2"]);
     await vi.waitFor(() => expect(reached("machine:m_1")).toMatchObject({ dropped: true }));
+    await two.kept.flush();
+    expect(rows()).toMatchObject([{ text: "words", origin: null }]);
+  });
+
+  it("comes without it also when another window stores it just as the computer is dropped", async () => {
+    const one = await openPage();
+    const two = await openPage();
+    await one.reach("journal:a", "machine:m_1");
+    const owner = await two.reach("journal:a", "machine:m_1");
+    // Wherever the write lands between the steps of the other window.
+    for (let late = 0; late < 5; late += 1) {
+      await two.reach("journal:a", "machine:m_1");
+      two.kept.write(owner, ["a"], `words ${late}|theirs`);
+      const dropping = one.dropWorkOrigins(() => true);
+      for (let turn = 0; turn < late; turn += 1) await new Promise((go) => setTimeout(go, 0));
+      await Promise.all([two.kept.flush(), dropping]);
+      expect(rows()).toMatchObject([{ text: `words ${late}`, origin: null }]);
+    }
+  });
+
+  it.each([
+    ["a mark on it", true],
+    ["nothing noted of it yet", false],
+  ])("comes without it when only an old hello is stored again, with %s", async (_what, noted) => {
+    const one = await openPage();
+    const two = await openPage();
+    if (noted) await one.reach("journal:a", "machine:m_1");
+    idb.failWrites("rein-kept-work", "workIndex");
+    const owner = reachDaemon("journal:a", "machine:m_1", "machine:m_1", two);
+    await expect(owner.pass()).rejects.toThrow();
+    idb.allowWrites("rein-kept-work", "workIndex");
+    // The computer leaves the account, and no new connection follows.
+    one.noteRefusal("machine:m_1", { name: "orion", host: null });
+    one.forgetRemovedMachines(["m_2"]);
+    await one.dropWorkOrigins(() => false);
+    two.kept.write(owner, ["a"], "words|theirs");
     await two.kept.flush();
     expect(rows()).toMatchObject([{ text: "words", origin: null }]);
   });
@@ -356,6 +394,52 @@ describe("work kept on this device", () => {
     expect(await old.dropWorkOrigins(() => true, asked?.work)).toEqual([]);
     expect(rows()).toMatchObject([{ text: "words", origin: "theirs" }]);
     expect(old.askedAccount()).not.toBeNull();
+  });
+
+  it("is offered again when another window put other words there meanwhile", async () => {
+    const one = await openPage();
+    const two = await openPage();
+    const mine = await one.reach("journal:a", "machine:m_1");
+    one.kept.write(mine, ["a"], "read");
+    await one.kept.flush();
+    const { result } = renderHook(() => two.useUnsentWork("machine:m_1"));
+    await waitFor(() => expect(result.current.unsent).toMatchObject([{ text: "read" }]));
+    const [offered] = result.current.unsent;
+    if (!offered) throw new Error("nothing is offered");
+    one.kept.write(mine, ["a"], "typed since");
+    await one.kept.flush();
+    act(() => result.current.discard(offered));
+    await waitFor(() => expect(result.current.unsent).toMatchObject([{ text: "typed since" }]));
+    expect(stored()).toEqual(["typed since"]);
+  });
+
+  it("keeps a reply's claim for as long as the reply", async () => {
+    const page = await openPage();
+    expect(await page.mayReplyGo("c_1", true)).toBe("mine");
+    const reply = {
+      clientMessageId: "c_1",
+      text: "hello",
+      attachments: [],
+      at: "",
+      since: 0,
+      daemonMachineId: null,
+      maybeSent: false,
+      maybeSentUnkeyed: false,
+      status: "waiting",
+    };
+    const key = "rein.heldReplies.v1.host.t_1.c_1";
+    localStorage.setItem(key, JSON.stringify(reply));
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + DRAFT_MAX_AGE_MS + 1_000);
+    const later = await openPage();
+    later.startKeptWork();
+    // The first answer only comes after the look for what is too old was asked for.
+    await later.mayReplyGo("c_1", false);
+    expect(await later.mayReplyGo("c_1", false)).toBe("taken");
+    localStorage.removeItem(key);
+    const last = await openPage();
+    last.startKeptWork();
+    await last.mayReplyGo("c_1", false);
+    expect(await last.mayReplyGo("c_1", false)).toBe("mine");
   });
 
   it("keeps the words for a computer that left the account by somebody else's hand", async () => {

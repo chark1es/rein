@@ -89,12 +89,12 @@ function useUnsent({ target, owners, bare, replies, discardReply }: Asked): {
         ),
       ...(words?.unsentWordsOf(isAsked) ?? []),
       ...work.map(
-        ({ id, kind, about, text }): Unsent => ({
-          id,
-          kind: kind === "ide-edit" ? "edit" : "comment",
-          about,
-          text,
-          discard: () => discard(id),
+        (kept): Unsent => ({
+          id: kept.id,
+          kind: kept.kind === "ide-edit" ? "edit" : "comment",
+          about: kept.about,
+          text: kept.text,
+          discard: () => discard(kept),
         }),
       ),
     ];

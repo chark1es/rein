@@ -244,6 +244,26 @@ export function heldReplyIsOver(
   }
 }
 
+/** The id of every reply with a stored copy here; null where storage does not say. */
+export function storedReplyIds(): Set<string> | null {
+  try {
+    const store = openStorage();
+    const ids = new Set<string>();
+    for (let index = 0; index < (store?.length ?? 0); index += 1) {
+      const key = store?.key(index);
+      const target = key?.startsWith(HELD_REPLY_KEY_PREFIX) ? parseKey(key) : null;
+      if (!store || !key || !target) continue;
+      if (target.id !== null) ids.add(target.id);
+      else
+        for (const held of readList(store, key))
+          if (isHeldReply(held)) ids.add(held.clientMessageId);
+    }
+    return ids;
+  } catch {
+    return null;
+  }
+}
+
 /** What one thread's keys hold together. */
 type Kept = {
   host: string;
