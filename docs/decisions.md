@@ -3191,7 +3191,8 @@ and drops the last speed during it); nothing for 5 minutes stops it.
 **Cancel.** Git runs in its own process group (on Windows, `taskkill /T`), so
 `cancel_project_clone` also stops the transport helper and index-pack.
 The daemon removes only its own marked Git metadata when it is the sole
-entry, and an empty directory it created. Files already checked out may
+entry and still has the initial unborn layout (ADR-314), and an empty
+directory it created. Files already checked out may
 include someone’s work. If they remain, the cancelled snapshot carries an
 error and the app shows the folder and suggests cloning elsewhere. The
 request answers within about three seconds. A still-running reply is
@@ -3206,10 +3207,11 @@ before checkout. A matching origin and a valid HEAD can precede both
 the files and the index. A marked checkout
 cannot be opened as a project or reused as a finished clone. The same
 applies to a destination recorded by an older daemon without an owner id,
-since those versions wrote no marker. Only success clears the marker,
-and registration checks the original directory identity again. A retry
-may reclaim a partial folder only when its marker matches
-the saved id, it holds only `.git` and no running clone owns it. Other
+since those versions wrote no marker. Only success clears the marker.
+A recorded success lets the next open retry clearing that same marker,
+and registration checks the directory identity again. A retry
+may reclaim a partial folder only when its marker matches the saved id,
+it holds only the initial Git metadata and no running clone owns it. Other
 files stay in place. Startup drops records for folders known to be gone.
 
 **The managed folder.** Clones without an explicit parent go into one folder,
@@ -3218,8 +3220,8 @@ files stay in place. Startup drops records for folders known to be gone.
 managed_root` is the one place that answers it, so other rein-owned folders
 (such as a chat's working folder) can live under it. The destination is
 `<root>/<repository>`. A folder that already holds the same repository (its
-`origin` compares equal after reducing HTTPS, SSH and scp-style URLs to
-`host/owner/repo`) is registered as a project instead of failing; a folder
+`origin` compares equal under the project list's port and case rules)
+is registered as a project instead of failing. A folder
 holding anything else falls back to `<repository>-<owner>` unless the person
 typed the folder name, which is never changed behind their back. Two clones
 into one folder are refused while the first runs. The URL a snapshot carries
@@ -24119,8 +24121,8 @@ Recheck Files access after waits and before creating, initializing or registerin
 Registry changes keep their arrival order. Clone cancellation has reserved capacity
 and can pass a waiting project list. Read up to four remote names concurrently,
 at most two per path group. Queue each group separately so a blocked drive
-leaves room for others. After 300 ms return completed names and use the last known name for each unavailable
-project id. Keep those names in memory only. A successful read with no remote clears
+leaves room for others. After 300 ms return completed names and use the last
+known name for each unavailable project id. Keep those names in memory only. A successful read with no remote clears
 the previous name.
 
 Simultaneous identical editor reads and directory listings share only the running operation.
