@@ -122,8 +122,13 @@ export class ImageCache {
   }
 
   private passFor(names: readonly string[]): Pass {
-    return passOf(() =>
-      this.serial(() => this.fence.take(names.flatMap((name) => this.fence.namesWith(name)))),
+    return passOf((began) =>
+      this.serial(() =>
+        this.fence.take(
+          names.flatMap((name) => this.fence.namesWith(name)),
+          began,
+        ),
+      ),
     );
   }
 
@@ -162,17 +167,20 @@ export class ImageCache {
    * Forgets the images of computers by their targets and hosts, and refuses what
    * any tab still downloads of them.
    */
-  forget(names: readonly string[]): Promise<void> {
+  forget(names: readonly string[], at = Date.now()): Promise<void> {
     return this.serial(() =>
-      this.fence.forget((rows) => ({
-        names,
-        drop: (rows as readonly IndexRow[])
-          .filter((row) => !isGeneration(row) && names.includes(row.hostKey))
-          .flatMap(({ key }) => [
-            { store: "images", key },
-            { store: "imageIndex", key },
-          ]),
-      })),
+      this.fence.forget(
+        (rows) => ({
+          names,
+          drop: (rows as readonly IndexRow[])
+            .filter((row) => !isGeneration(row) && names.includes(row.hostKey))
+            .flatMap(({ key }) => [
+              { store: "images", key },
+              { store: "imageIndex", key },
+            ]),
+        }),
+        { at },
+      ),
     );
   }
 
@@ -191,8 +199,8 @@ export class ImageCache {
   }
 
   /** Forgets everything, whichever tab saved it, and refuses what other tabs still write. */
-  clearAll(): Promise<void> {
-    return this.serial(() => this.fence.reset());
+  clearAll(at = Date.now()): Promise<void> {
+    return this.serial(() => this.fence.reset(at));
   }
 
   private async drop(entries: readonly IndexRow[]): Promise<void> {

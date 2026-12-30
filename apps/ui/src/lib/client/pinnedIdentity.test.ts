@@ -38,7 +38,7 @@ vi.mock("@/lib/platform/secrets", () => ({
 }));
 
 vi.mock("@/lib/store/cache/instance", () => ({
-  forgetSavedTarget: async (target: string) => {
+  leaveReplacedPairing: async (target: string) => {
     forgotten.push(target);
   },
 }));

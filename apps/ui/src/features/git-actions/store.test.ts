@@ -1,6 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import type { ClientRequest, ResponseBody } from "@/gen";
-import { ACTION_TIMEOUT_MS, COMMIT_BUDGET_MS, COMMIT_TIMEOUT_MS, GitActionsApi } from "./store";
+import {
+  ACTION_TIMEOUT_MS,
+  COMMIT_BUDGET_MS,
+  COMMIT_TIMEOUT_MS,
+  clearCommitDraft,
+  editCommitDraft,
+  GitActionsApi,
+  sentCommitDraft,
+  startCommitMessage,
+} from "./store";
 
 describe("GitActionsApi timeouts", () => {
   it("waits out the daemon's whole 30-minute commit budget, plus the result reads", async () => {
@@ -26,5 +35,37 @@ describe("GitActionsApi timeouts", () => {
     expect(COMMIT_BUDGET_MS).toBe(30 * 60_000);
     expect(COMMIT_TIMEOUT_MS - COMMIT_BUDGET_MS).toBeGreaterThanOrEqual(60_000);
     expect(timeouts.git_push).toBe(ACTION_TIMEOUT_MS);
+  });
+});
+
+describe("what a commit takes of its draft", () => {
+  const now = () => sentCommitDraft("th_1").draft;
+  afterEach(() => clearCommitDraft("th_1"));
+
+  it("is only what was not changed since the press", () => {
+    const on = { workspace: "/work", branch: "main" };
+    editCommitDraft("th_1", { message: "First", excluded: ["a.ts"], excludedOn: on });
+    const sent = sentCommitDraft("th_1");
+    editCommitDraft("th_1", { message: "Second" });
+    clearCommitDraft("th_1", sent);
+    // The message is the next commit's; the file left out was this one's.
+    expect(now()).toMatchObject({ message: "Second", excluded: [], excludedOn: null });
+
+    clearCommitDraft("th_1", sentCommitDraft("th_1"));
+    expect(now()).toBeUndefined();
+  });
+
+  it("leaves a message alone that was asked for after the press", () => {
+    const before = startCommitMessage("th_1");
+    const sent = sentCommitDraft("th_1");
+    clearCommitDraft("th_1", sent);
+    before("Too late");
+    expect(now()).toBeUndefined();
+
+    const press = sentCommitDraft("th_1");
+    const after = startCommitMessage("th_1");
+    clearCommitDraft("th_1", press);
+    after("For the next one");
+    expect(now()?.message).toBe("For the next one");
   });
 });

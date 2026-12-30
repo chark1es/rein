@@ -100,11 +100,18 @@ export function useCaptureSlot(
   active: boolean,
   enabled: boolean,
   reason: string | null,
-  draft: { selection: object | null; ready: boolean; workspace: string } | null = null,
+  draft: {
+    selection: object | null;
+    ready: boolean;
+    /** The host its slot is kept under (`newThreadHost`). */
+    slotHost: string;
+    workspace: string;
+  } | null = null,
 ): void {
   const selection = draft?.selection;
   const ready = draft?.ready;
   const workspace = draft?.workspace;
+  const slotHost = draft?.slotHost ?? "";
   useEffect(() => {
     if (!active) return;
     return registerCaptureSlot({
@@ -115,10 +122,16 @@ export function useCaptureSlot(
       ...(selection !== undefined ? { selection } : {}),
       ...(ready !== undefined ? { ready } : {}),
       ...(workspace !== undefined
-        ? { draft: { scope: "new-thread", host, target: normalizeWorkspace(workspace) } }
+        ? {
+            draft: {
+              scope: "new-thread",
+              host: slotHost,
+              target: normalizeWorkspace(workspace),
+            },
+          }
         : {}),
     });
-  }, [trayKey, host, active, enabled, reason, selection, ready, workspace]);
+  }, [trayKey, host, active, enabled, reason, selection, ready, slotHost, workspace]);
 }
 
 /**

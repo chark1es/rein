@@ -222,7 +222,7 @@ export function editsAreKept(key: string, tabs: readonly IdeTab[]): boolean {
 
 /**
  * Notes the name a file had before it was renamed: a key is one under any name.
- * An edit of it that is stored already is removed.
+ * An edit of it that is stored already is removed, and no window stores another.
  */
 export function noteOldName(key: string, path: string, oldPath: string | null | undefined): void {
   const binding = bound.get(key);

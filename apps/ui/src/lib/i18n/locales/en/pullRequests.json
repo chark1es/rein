@@ -87,7 +87,10 @@
     "opened": "Opened {{repo}}#{{number}}.",
     "failed": "The pull request was not opened.",
     "moved": "This thread is no longer on {{branch}}. Choose the thread to open from; your text is kept.",
-    "movedNoThread": "This thread is no longer on {{branch}}, and no other thread can open a pull request here. Your text is kept."
+    "movedNoThread": "This thread is no longer on {{branch}}, and no other thread can open a pull request here. Your text is kept.",
+    "reading": "Reading what would be pushed…",
+    "elsewhere": "This branch pushes to {{where}}, not to this repository, so it cannot be opened here.",
+    "notRead": "What would be pushed could not be read: {{error}}"
   },
   "detail": {
     "label": "Pull request",
@@ -280,6 +283,7 @@
     "failed": "Checks did not load",
     "viewLog": "View log",
     "rerunning": "Re-running…",
+    "rerunsNewest": "This re-runs the pull request's newest commit, which can be newer than {{commit}}.",
     "rerunFailed": "Re-run failed",
     "none": "No checks",
     "noneBody": "This forge reports no checks for the current commit."

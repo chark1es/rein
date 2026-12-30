@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const calls = vi.hoisted(() => ({
   setSecret: vi.fn(async () => {}),
   restartOnOwnWayIn: vi.fn(),
-  forgetSavedTarget: vi.fn(async () => {}),
+  leaveReplacedPairing: vi.fn(async () => {}),
   endpoint: "192.168.1.24:47800",
 }));
 
@@ -35,11 +35,10 @@ vi.mock("./remoteStore", async (importOriginal) => ({
 }));
 vi.mock("@/lib/store/cache/instance", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/store/cache/instance")>()),
-  forgetSavedTarget: calls.forgetSavedTarget,
+  leaveReplacedPairing: calls.leaveReplacedPairing,
 }));
 
 import { i18n } from "@/lib/i18n";
-import { endRefusals, refusalOf } from "@/lib/store/refusals";
 import { adoptDirectPairing } from "./addComputer";
 
 const DIRECT = "rein://pair?e=ws%3A%2F%2F192.168.1.24%3A47800&d=abcd&p=one-time";
@@ -57,7 +56,7 @@ beforeEach(() => {
   calls.endpoint = "192.168.1.24:47800";
   calls.setSecret.mockClear();
   calls.restartOnOwnWayIn.mockClear();
-  calls.forgetSavedTarget.mockClear();
+  calls.leaveReplacedPairing.mockClear();
 });
 
 afterEach(() => {
@@ -84,7 +83,7 @@ describe("a direct pairing link in the hosted web app (ADR-098)", () => {
         );
       }
     }
-    expect(calls.forgetSavedTarget).not.toHaveBeenCalled();
+    expect(calls.leaveReplacedPairing).not.toHaveBeenCalled();
     expect(calls.setSecret).not.toHaveBeenCalled();
     expect(calls.restartOnOwnWayIn).not.toHaveBeenCalled();
     expect(i18n.t("shell:pairingLinkErrors.directLinkInsecure")).not.toContain("reind pair");
@@ -102,13 +101,7 @@ describe("a direct pairing link in the hosted web app (ADR-098)", () => {
     servedFrom("https://relay.example");
     await adoptDirectPairing(DIRECT);
     expect(calls.setSecret).toHaveBeenCalledTimes(1);
+    expect(calls.leaveReplacedPairing).toHaveBeenCalledWith("paired:pinned-key");
     expect(calls.restartOnOwnWayIn).toHaveBeenCalledTimes(1);
-  });
-
-  it("leaves a name for what was written for the computer it replaces", async () => {
-    servedFrom("https://relay.example");
-    await adoptDirectPairing(DIRECT);
-    expect(refusalOf("paired:pinned-key")).toMatchObject({ left: true, replaced: true });
-    endRefusals(() => true);
   });
 });

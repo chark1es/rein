@@ -18,6 +18,7 @@ import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors
 import { i18n, translateNamespace } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { isSettled } from "@/lib/inbox";
+import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import {
   type Answer,
   type AppState,
@@ -559,7 +560,7 @@ function restoreUndo(id: string, entry: Stored): UndoEntry {
 function intendedPin(row: ThreadSummary, state: AppState): boolean {
   const { key, threadId } = threadTarget(row.thread_id, state);
   if (key === null) return row.pinned;
-  const entry = pending.get(`pin:${key}:${threadId}`);
+  const entry = pending.get(slotOf("pin", key, threadId));
   return entry?.kind === "pin" ? entry.pin : row.pinned;
 }
 
@@ -570,7 +571,7 @@ function intendedPin(row: ThreadSummary, state: AppState): boolean {
 function opposingPinWrite(row: ThreadSummary, pin: boolean, state: AppState): boolean {
   const { key, threadId } = threadTarget(row.thread_id, state);
   if (key === null) return false;
-  const place = `pin:${key}:${threadId}`;
+  const place = slotOf("pin", key, threadId);
   return [pending.get(place), busy.get(place)].some(
     (entry) => entry?.kind === "pin" && entry.pin !== pin,
   );
@@ -764,7 +765,7 @@ export type PendingWrite =
  * `behind`: queued while an earlier write in its slot was on its way, so it
  * goes after that one's answer, whatever the row still lists. `target`: whose it
  * is (`keptDataTarget`), since `machine` is the same for the computer paired in
- * that one's place; missing on an entry of an older build.
+ * that one's place; missing on an entry of an older build (`isForItsComputer`).
  */
 type Stored = PendingWrite & { id: string; at: number; behind?: boolean; target?: string };
 
@@ -831,11 +832,34 @@ export function reloadClosedGroups(): void {
   for (const listener of [...closedListeners]) listener();
 }
 
-/** What a pending write replaces: one per computer and group, or per thread for a pin. */
+/**
+ * What a pending write replaces: one per computer and group, or per thread for a
+ * pin. By what the computer's data is kept under, so that one paired in another's
+ * place never replaces what waits for that other.
+ */
 function slot(write: PendingWrite): string {
-  if (write.kind === "pin") return `pin:${write.machine}:${write.threadId}`;
-  if (write.kind === "rename") return `rename:${write.machine}:${write.group.id}`;
-  return `ungroup:${write.machine}:${write.groupId}`;
+  if (write.kind === "pin") return slotOf(write.kind, write.machine, write.threadId);
+  return slotOf(
+    write.kind,
+    write.machine,
+    write.kind === "rename" ? write.group.id : write.groupId,
+  );
+}
+
+/** The slot by its parts, for whoever looks for a write without having one. */
+function slotOf(kind: PendingWrite["kind"], machine: MachineKey, about: string): string {
+  return `${kind}:${keptDataTarget(machine)}:${about}`;
+}
+
+/**
+ * Whether the computer now behind an entry's key is the one it was made for. An
+ * older build's entry does not say. Its key does, for every computer but the
+ * `local` one: that is this device's own daemon, or whichever is paired. For a
+ * pairing it is held back: it is not sent, and goes when it is too old like any other.
+ */
+function isForItsComputer({ machine, target }: Stored): boolean {
+  if (target !== undefined) return target === keptDataTarget(machine);
+  return machine !== LOCAL_MACHINE || (hasLocalDaemon() && keptDataTarget(machine) === machine);
 }
 
 function fresh(entry: Stored, now = Date.now()): boolean {
@@ -953,11 +977,11 @@ function removeEntry(key: string, id: string): boolean {
 function livePending(): Stored[] {
   const now = Date.now();
   for (const [key, entry] of [...pending]) {
-    if (!fresh(entry, now) || replaced(entry, entry.at)) removeEntry(key, entry.id);
+    // What a press did on another computer says nothing about this entry.
+    const isOver = isForItsComputer(entry) && replaced(entry, entry.at);
+    if (!fresh(entry, now) || isOver) removeEntry(key, entry.id);
   }
-  return [...pending.values()].filter(
-    ({ machine, target }) => target === undefined || target === keptDataTarget(machine),
-  );
+  return [...pending.values()].filter(isForItsComputer);
 }
 
 /**

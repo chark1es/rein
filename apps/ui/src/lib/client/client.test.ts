@@ -1677,6 +1677,44 @@ describe("ReinClient", () => {
     client.stop();
   });
 
+  it("allows an older host to transcribe a plain recording but never one marked local", async () => {
+    const transport = new FakeTransport((frame, reply) => {
+      if (frame.body.type !== "transcribe_audio") return false;
+      reply({ type: "transcription", text: "heard" });
+      return true;
+    });
+    const { client } = harness(() => transport);
+    client.start();
+    await settle();
+    await expect(
+      client.request({ type: "transcribe_audio", blob: "audio" }),
+    ).resolves.toMatchObject({
+      text: "heard",
+    });
+    await expect(
+      client.request({ type: "transcribe_audio", blob: "audio", local_only: true }),
+    ).rejects.toBeInstanceOf(ReinRequestError);
+    client.stop();
+  });
+
+  it("refuses recordings on a host that ignores the original destination", async () => {
+    const transport = new FakeTransport((frame, reply) => {
+      if (frame.body.type !== "transcribe_audio") return false;
+      reply({ type: "transcription", text: "unsafe" });
+      return true;
+    });
+    transport.hello = { local_speech: true, local_speech_guard: true, speech_epochs: true };
+    const { client } = harness(() => transport);
+    client.start();
+    await settle();
+    expect(client.keepsSpeechLocal).toBe(false);
+    await expect(
+      client.request({ type: "transcribe_audio", blob: "audio", speech_epoch: "before" }),
+    ).rejects.toBeInstanceOf(ReinRequestError);
+    expect(transport.sent.some((frame) => frame.body.type === "transcribe_audio")).toBe(false);
+    client.stop();
+  });
+
   it("never sends a delegation's limits to a daemon that would ignore them", async () => {
     const spawn = (launch?: SubagentLaunch) =>
       ({

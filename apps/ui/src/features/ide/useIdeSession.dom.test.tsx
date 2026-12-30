@@ -2884,7 +2884,8 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
   });
 
   it("does not take opening the IDE for a change of what it brings back", async () => {
-    const kept = () => [...(idb.rows("rein-kept-work", "workIndex")?.values() ?? [])];
+    const index = () => [...(idb.rows("rein-kept-work", "workIndex")?.values() ?? [])];
+    const kept = () => index().filter((row) => "kind" in row);
     await edit("a.ts", "one\n", "mine\n");
     window.dispatchEvent(new Event("pagehide"));
     await settled();
@@ -3004,7 +3005,9 @@ describe("unsaved edits are kept on this device (ADR-309)", () => {
     const { result } = renderHook(() => useUnsentWork("local"));
     await settled();
     expect(result.current.unsent).toMatchObject([{ about: "a.ts", text: "mine\n" }]);
-    act(() => result.current.discard(result.current.unsent[0]?.id ?? ""));
+    const [offered] = result.current.unsent;
+    if (!offered) throw new Error("nothing is offered");
+    act(() => result.current.discard(offered));
     await settled();
     expect(rows()).toEqual([]);
     expect(tab("a.ts")).toBeUndefined();

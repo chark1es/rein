@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { SwapLabel } from "@/components/common/SwapLabel";
 import type { LocalSpeechModel, LocalSpeechView } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
 import { activeLocale, formatNumber } from "@/lib/i18n";
@@ -155,9 +156,13 @@ function ModelRow({
             }
             onClick={() => void downloadSpeechModel(model.id)}
           >
-            {saved > 0
-              ? t("localSpeech.resume")
-              : t("localSpeech.download", { size: formatBytes(model.download_bytes) })}
+            <SwapLabel
+              labels={[
+                t("localSpeech.download", { size: formatBytes(model.download_bytes) }),
+                t("localSpeech.resume"),
+              ]}
+              on={saved > 0}
+            />
           </button>
         )}
         {(model.state !== "absent" || saved > 0) && !downloading ? (

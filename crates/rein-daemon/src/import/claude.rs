@@ -34,7 +34,9 @@ pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
     let mut has_visible = false;
     let mut commands = false;
     let mut titles = Titles::default();
-    while budget.need_head(has_visible) {
+    // A copy's filename can be unrelated to its identity. Only use that
+    // fallback after a bounded read establishes that no record has an id.
+    while budget.need_head(has_visible) || session_id.is_none() {
         let Some(record) = budget.next::<TranscriptRecord>(&mut records)? else {
             break;
         };
@@ -264,7 +266,7 @@ pub(super) fn parse_with_budget(
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            cwd = Some(PathBuf::from(value));
+            super::observe_cwd(&mut cwd, value)?;
         }
         // The first id names the conversation. A transcript concatenated from
         // two sessions keeps the first, exactly as `peek` and the discovery

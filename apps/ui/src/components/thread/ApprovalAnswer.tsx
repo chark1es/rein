@@ -4,6 +4,7 @@ import { useId } from "react";
 import { useTranslation } from "react-i18next";
 
 import { approvalPromptText } from "@/features/subagents/subagentStore";
+import { usePress } from "@/hooks/use-press";
 import type { ApprovalItem } from "@/lib/store/projection";
 
 import { AnswerField } from "./AnswerField";
@@ -18,16 +19,20 @@ import { optionKey, type QuestionDraft } from "./questionDraft";
 export function QuestionFields({
   draft,
   disabled,
+  about,
   onSend,
 }: {
   draft: QuestionDraft;
   disabled: boolean;
+  /** The request, for what a press is about: one tap can be the answer. */
+  about: string;
   onSend: (optionId: string) => void;
 }) {
   const { t } = useTranslation("threadShell");
+  const press = usePress();
   const baseId = useId();
   return (
-    <div className="q-ask-qs">
+    <div className="q-ask-qs" data-approval-asks="">
       {draft.questions.map((question, index) => {
         const answer = draft.answers[index] ?? { picked: [], text: "" };
         const labelId = `${baseId}-q${index}`;
@@ -49,14 +54,16 @@ export function QuestionFields({
                       className="q-btn secondary q-ask-opt"
                       aria-pressed={picked}
                       disabled={disabled}
-                      onClick={() => {
-                        if (draft.oneTap) {
-                          const optionId = draft.optionId({ index, key });
-                          if (optionId !== null) onSend(optionId);
-                          return;
-                        }
-                        draft.pick(index, key);
-                      }}
+                      {...press.button(`${about} ${index} ${key}`, {
+                        onClick: () => {
+                          if (draft.oneTap) {
+                            const optionId = draft.optionId({ index, key });
+                            if (optionId !== null) onSend(optionId);
+                            return;
+                          }
+                          draft.pick(index, key);
+                        },
+                      })}
                     >
                       <span className="l">{option.label}</span>
                       {option.description ? <span className="d">{option.description}</span> : null}
@@ -88,7 +95,7 @@ export function QuestionFields({
 /** The plan Claude finished, as the Markdown it wrote (ADR-156). */
 export function PlanBody({ approval }: { approval: ApprovalItem }) {
   return (
-    <div className="q-ask-plan" data-approval-plan>
+    <div className="q-ask-plan" data-approval-plan data-approval-asks="">
       <Markdown text={approvalPromptText(approval)} />
     </div>
   );

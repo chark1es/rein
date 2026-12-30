@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/popover";
 import type { ConnectDevice, DeviceApproval } from "@/gen";
 import { useNow } from "@/hooks/use-now";
+import { usePress } from "@/hooks/use-press";
 import { useVisibleInterval } from "@/hooks/use-visible-interval";
 import { useBackHold } from "@/lib/platform/backStack";
 import {
@@ -96,6 +97,7 @@ export function NewDeviceNotice({ phone = false }: { phone?: boolean }) {
   const userId = user?.id ?? null;
   // "It's me" writes the mark to storage; this re-reads it.
   const [, setSeenVersion] = useState(0);
+  const press = usePress();
 
   useVisibleInterval(() => void refresh(), ACCOUNT_POLL_MS, signedIn);
 
@@ -126,14 +128,18 @@ export function NewDeviceNotice({ phone = false }: { phone?: boolean }) {
             <button
               type="button"
               className="q-btn primary sm"
-              onClick={() => void approveWaitingDevice(entry.device_id)}
+              {...press.button(JSON.stringify(["approve", entry.device_id, entry.code]), {
+                onClick: () => void approveWaitingDevice(entry.device_id),
+              })}
             >
               {t("approve")}
             </button>
             <button
               type="button"
               className="q-btn ghost sm"
-              onClick={() => void revokeDevice(entry.device_id)}
+              {...press.button(JSON.stringify(["remove", entry.device_id]), {
+                onClick: () => void revokeDevice(entry.device_id),
+              })}
             >
               {t("remove")}
             </button>
@@ -158,7 +164,9 @@ export function NewDeviceNotice({ phone = false }: { phone?: boolean }) {
             <button
               type="button"
               className="q-btn ghost sm"
-              onClick={() => void revokeDevice(device.id)}
+              {...press.button(JSON.stringify(["remove", device.id]), {
+                onClick: () => void revokeDevice(device.id),
+              })}
             >
               {t("remove")}
             </button>

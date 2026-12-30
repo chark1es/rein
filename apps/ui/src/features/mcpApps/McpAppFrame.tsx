@@ -36,6 +36,7 @@ import {
   releasePreviewFrame,
 } from "@/features/preview/previewFrame";
 import type { ToolCall } from "@/gen";
+import { usePress } from "@/hooks/use-press";
 import { APP_VERSION } from "@/lib/client/client";
 import { isHostedWeb } from "@/lib/platform/hosted";
 import { openExternalUrl } from "@/lib/platform/openExternal";
@@ -546,6 +547,7 @@ export function AskBar({ ask, server }: { ask: Ask; server: string }) {
         ? t("mcpApp.askLink", { server, host: ask.host })
         : t("mcpApp.askMessage", { server });
   const detail = ask.kind === "tool" ? ask.args : ask.kind === "message" ? ask.text : null;
+  const press = usePress();
   const long = detail !== null && (detail.length > 240 || detail.split("\n").length > 6);
   return (
     <div className="q-mcp-app-ask" aria-live="polite" data-armed={armed || undefined}>
@@ -585,7 +587,9 @@ export function AskBar({ ask, server }: { ask: Ask; server: string }) {
           type="button"
           className="q-btn primary"
           disabled={!armed}
-          onClick={() => ask.resolve(true)}
+          {...press.button(JSON.stringify([question, detail]), {
+            onClick: () => ask.resolve(true),
+          })}
         >
           {ask.kind === "link"
             ? t("mcpApp.open")

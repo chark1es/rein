@@ -216,16 +216,17 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
     case "approval.approve":
     case "approval.deny": {
       if (!openId) return false;
-      const waiting = approvalForShortcut(openId);
+      const decision = id === "approval.approve" ? "approve" : "deny";
+      const waiting = approvalForShortcut(openId, decision);
       if (!waiting) return false;
       // A question is answered in its own fields (ADR-156); the approve
       // chord has nothing to send for it.
       if (
-        id === "approval.approve" &&
+        decision === "approve" &&
         pendingApprovalKind(state.logs[openId], waiting.approvalId) === "question"
       )
         return false;
-      waiting.answer(id === "approval.approve" ? "approve" : "deny");
+      waiting.answer(decision);
       return true;
     }
     case "turn.interrupt":

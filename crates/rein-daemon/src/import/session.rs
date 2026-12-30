@@ -98,12 +98,13 @@ struct Walk {
     project: Option<SessionProject>,
     /// Transcripts that cannot be imported, and why.
     unusable: Vec<(PathBuf, String)>,
-    /// It ended at [`MAX_HEADS`].
+    /// The picker window ended before all transcripts were seen.
     capped: bool,
 }
 
 /// Everything a lookup reads, so it can run off the async runtime.
 struct Lookup {
+    cache: cache::HeadCache,
     cancel: Cancel,
     home: PathBuf,
     claude_home: PathBuf,
@@ -111,14 +112,16 @@ struct Lookup {
     imported: ImportedSources,
     /// The conversations rein's threads run, by source key.
     owned: HashSet<String>,
-    max_heads: usize,
+    /// Both paths see this many newest files. One more head is reserved
+    /// for looking up an older transcript by filename.
+    window: usize,
 }
 
 impl Lookup {
     /// Visits the project's conversations, newest first, until `visit` breaks.
-    /// With `named`, transcripts whose file carries that id come first. The
-    /// second argument says whether a rein thread already runs the
-    /// conversation without having imported it.
+    /// A filename can locate a session beyond the preview limit, but it
+    /// cannot outrank a newer copy. The second argument says whether a
+    /// rein thread already runs the conversation without having imported it.
     fn walk(
         &self,
         project_key: &str,
@@ -126,24 +129,28 @@ impl Lookup {
         warnings: &mut Vec<String>,
         mut visit: impl FnMut(FoundSession, bool) -> ControlFlow<()>,
     ) -> Walk {
-        let mut candidates =
-            discover_all(&self.claude_home, &self.codex_home, warnings, &self.cancel);
-        if let Some(id) = named {
-            // Stable, so equal ones keep their order.
-            candidates.sort_by_key(|candidate| !file_names_session(&candidate.path, id));
-        }
+        let candidates = discover_all(&self.claude_home, &self.codex_home, warnings, &self.cancel);
         let mut walk = Walk {
-            capped: candidates.len() > self.max_heads,
+            capped: candidates.len() > self.window,
             ..Walk::default()
         };
         let mut heads = Heads {
+            cache: self.cache.clone(),
             cancel: self.cancel.clone(),
             ..Heads::default()
         };
         let names = Arc::new(names::CodexNames::new(&self.codex_home));
-        for candidate in candidates.into_iter().take(self.max_heads) {
+        let mut older = named;
+        for (index, candidate) in candidates.into_iter().enumerate() {
             if self.cancel.is_cancelled() {
                 break;
+            }
+            if index >= self.window {
+                let Some(id) = older else { break };
+                if !file_names_session(&candidate.path, id) {
+                    continue;
+                }
+                older = None;
             }
             let located = match examine(&candidate, &self.home, &self.imported, &mut heads) {
                 Examined::Located(located) => *located,
@@ -200,10 +207,11 @@ impl Lookup {
                 },
                 project,
                 file: ConversationFile {
+                    identity: Some(blake3::hash(located.head_key.as_bytes())),
                     candidate,
                     already_imported: located.claim.is_some(),
                     codex_names,
-                    project_path: located.project_path,
+                    project: ProjectLocation { root: located.path },
                 },
                 head_key: located.head_key,
                 check_id: named.is_some() || located.peek.named_session,
@@ -242,7 +250,7 @@ impl Lookup {
         if walk.capped {
             warnings.push(format!(
                 "Only the {} newest transcripts on this computer were read; name an older conversation by its session id.",
-                self.max_heads
+                self.window
             ));
         }
         warnings.extend(walk.unusable.into_iter().map(|(_, warning)| warning));
@@ -309,7 +317,7 @@ impl Lookup {
         let hint = if walk.capped {
             format!(
                 "Only the {} newest transcripts on this computer were read.",
-                self.max_heads
+                self.window
             )
         } else {
             "Scan again; the transcript may have been removed.".to_owned()
@@ -442,54 +450,32 @@ impl ImportService {
         found: FoundSession,
     ) -> Result<ImportedSession, ProtoError> {
         let _one_at_a_time = self.single.lock().await;
-        let existing = |thread_id: &ThreadId| ImportedSession {
-            thread_id: thread_id.clone(),
-            created: false,
-            warnings: Vec::new(),
-        };
-        let imported = self.claims().await?;
-        // A new claim at the same path might belong to another session.
-        if let Some(thread_id) = imported.threads.get(&found.identity()) {
-            return Ok(existing(thread_id));
-        }
         let mut remaining = MAX_PROJECT_BYTES;
-        let mut request = prepare(&found.file, &self.host, &self.home, &mut remaining)
-            .await
-            .map_err(|failure| match failure {
-                ImportFailure::Skipped(reason) => nothing_to_import(reason.message()),
-                ImportFailure::Failed => nothing_to_import("its transcript could not be read"),
-            })?
-            .ok_or_else(|| nothing_to_import("there is nothing in it to import"))?;
+        let request = prepare(
+            &found.file,
+            &self.host,
+            &self.home,
+            &mut remaining,
+            &self.cache,
+        )
+        .await
+        .map_err(|failure| match failure {
+            ImportFailure::Skipped(SkipReason::DifferentProject | SkipReason::DifferentSession) => {
+                changed_session()
+            }
+            ImportFailure::Skipped(reason) => nothing_to_import(reason.message()),
+            ImportFailure::Failed => nothing_to_import("its transcript could not be read"),
+        })?
+        .ok_or_else(|| nothing_to_import("there is nothing in it to import"))?;
         if found.check_id && request.resume_id != found.session.session_id {
             return Err(changed_session());
         }
-        // A later record can name a different folder. Resolve linked
-        // worktrees just as discovery does before registering any project.
-        let cwd = PathBuf::from(&request.workspace_path);
-        let project = found.project.clone();
-        request.project_path = tokio::task::spawn_blocking(move || {
-            if !cwd.is_dir() {
-                return Err(changed_session());
-            }
-            let (key, root) = match git_group(&cwd) {
-                Some(git) => (git.key, git.path),
-                None => (format!("path:{}", cwd.display()), cwd.clone()),
-            };
-            if key != project.key || root != Path::new(&project.path) {
-                return Err(changed_session());
-            }
-            Ok(
-                (cwd != root && normalise_path(&cwd) != normalise_path(&root))
-                    .then(|| root.display().to_string()),
-            )
-        })
-        .await
-        .map_err(internal)??;
-        // The full parse can find a session id the head did not show.
         let key = request.source_key.clone();
         let imported = self.claims().await?;
         if let Some(thread_id) = imported.threads.get(&key) {
-            return Ok(existing(thread_id));
+            return self
+                .reuse_import(thread_id.clone(), &found.file.project)
+                .await;
         }
         if let Some(id) = request.resume_id.as_deref()
             && self
@@ -499,17 +485,6 @@ impl ImportService {
                 .map_err(internal)?
         {
             return Err(runs_in_rein());
-        }
-        let mut warnings = Vec::new();
-        let project = &found.project;
-        if !self
-            .projects
-            .list()
-            .await
-            .iter()
-            .any(|registered| registered.path == project.path)
-        {
-            warnings.extend(add_project(&self.projects, project.path.clone(), &project.name).await);
         }
         let start_id = format!(
             "{AGENT_LAUNCH_PREFIX}import:{}",
@@ -532,10 +507,63 @@ impl ImportService {
                 runs_in_rein()
             }
         })?;
+        if !created {
+            return self.reuse_import(thread_id, &found.file.project).await;
+        }
+        let mut warnings = Vec::new();
+        let project = &found.project;
+        if !self
+            .projects
+            .list()
+            .await
+            .iter()
+            .any(|registered| registered.path == project.path)
+        {
+            warnings.extend(add_project(&self.projects, project.path.clone(), &project.name).await);
+        }
+        if warnings.is_empty() {
+            registration::finished(self.journal.as_ref(), &project.path).await;
+        }
         Ok(ImportedSession {
             thread_id,
             created,
             warnings,
+        })
+    }
+
+    /// A rewind can carry the original id into a different checkout. The
+    /// caller may send a prompt to the returned thread, so verify its actual
+    /// workspace as well as the project recorded for the sidebar.
+    async fn reuse_import(
+        &self,
+        thread_id: ThreadId,
+        project: &ProjectLocation,
+    ) -> Result<ImportedSession, ProtoError> {
+        let meta = self
+            .threads
+            .thread_meta(&thread_id)
+            .await
+            .ok_or_else(changed_session)?;
+        let grouping = meta.project_path();
+        let project = project.clone();
+        let home = self.home.clone();
+        tokio::task::spawn_blocking(move || {
+            project
+                .verify(Path::new(&meta.workspace_path), &home)
+                .map_err(|_| changed_session())?;
+            if let Some(path) = grouping
+                && normalise_path(Path::new(&path)) != normalise_path(&project.root)
+            {
+                return Err(changed_session());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(internal)??;
+        Ok(ImportedSession {
+            thread_id,
+            created: false,
+            warnings: Vec::new(),
         })
     }
 
@@ -555,13 +583,14 @@ impl ImportService {
 
     async fn lookup(&self) -> Result<Lookup, ProtoError> {
         Ok(Lookup {
+            cache: self.cache.clone(),
             cancel: Cancel::new(),
             home: self.home.clone(),
             claude_home: self.claude_home.clone(),
             codex_home: self.codex_home.clone(),
             imported: self.claims().await?,
             owned: self.owned().await?,
-            max_heads: MAX_HEADS,
+            window: MAX_HEADS - 1,
         })
     }
 }

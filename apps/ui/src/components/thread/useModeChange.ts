@@ -3,6 +3,7 @@ import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { RuntimeMode, ThreadSummary } from "@/gen";
 import { setThreadRuntimeMode, useApp } from "@/lib/store/appStore";
 import { scopedThreadId, splitThreadId } from "@/lib/store/machines";
+import { heldTurnMode, onTurnModes, turnModeUnknown } from "@/lib/store/turnModes";
 
 /**
  * A permission mode a person asked for. It decides what an agent may do without
@@ -55,28 +56,40 @@ async function ask(id: string, mode: RuntimeMode): Promise<void> {
   }, SUMMARY_WAIT_MS);
 }
 
-/** The thread's own mode, the one on its way (null for none), and how to ask for another. */
-export function useModeChange(summary: ThreadSummary): {
+/** What a thread's permission control shows. */
+export type ModeChange = {
+  /** The mode the agent may be working in now. */
   mode: RuntimeMode;
+  /** The one asked for that the computer has not confirmed; null for none. */
   asked: RuntimeMode | null;
+  /** The thread's own mode, which counts from the next turn only; null when it counts now. */
+  next: RuntimeMode | null;
+  /** What was missed while the connection was down may have given the turn any mode. */
+  unknown: boolean;
   ask: (mode: RuntimeMode) => void;
-} {
+};
+
+export function useModeChange(summary: ThreadSummary): ModeChange {
   const focus = useApp((state) => state.focus);
   const own = summary.thread_id;
   const id = focus && !splitThreadId(own).machine ? scopedThreadId(focus, own) : own;
-  const mode = summary.runtime_mode ?? "approval_required";
+  const saved = summary.runtime_mode ?? "approval_required";
   const asked = useSyncExternalStore(subscribe, () => asks.get(id)?.mode ?? null);
+  const held = useSyncExternalStore(onTurnModes, () => heldTurnMode(id));
+  const unknown = useSyncExternalStore(onTurnModes, () => turnModeUnknown(id));
 
   useEffect(() => {
     const current = asks.get(id);
-    if (current?.mode !== mode) return;
+    if (current?.mode !== saved) return;
     if (current.accepted) put(id, null);
     else current.seen = true;
-  }, [id, mode]);
+  }, [id, saved]);
 
   return {
-    mode,
-    asked: asked === mode ? null : asked,
+    mode: held ?? saved,
+    asked: asked === saved ? null : asked,
+    next: held === null ? null : saved,
+    unknown,
     ask: useCallback((next: RuntimeMode) => void ask(id, next), [id]),
   };
 }

@@ -42,7 +42,7 @@ import { ReinRequestError } from "@/lib/client/errors";
 import { deliverWorkspaceUpdate } from "@/lib/client/workspaceUpdates";
 
 import { GitActions } from "./GitActions";
-import { clearCommitDraft } from "./store";
+import { clearCommitDraft, editCommitDraft } from "./store";
 
 await ensureNamespaces(["dialogs", "pullRequests"]);
 
@@ -1023,6 +1023,105 @@ describe("only what the person saw goes out", () => {
     const commit = request.mock.calls.find(([body]) => body.type === "git_commit")?.[0];
     expect(commit.expect).toMatchObject({ branch: "rein/widget", head_commit: SEEN });
     expect(writes()).not.toContain("git_push");
+  });
+
+  it("takes what was left out of a commit along to the branch rein makes for it", async () => {
+    pinning({ ...ON_MAIN, suggested_branch: "rein/widget", staged_renames: [] });
+    const answer = request.getMockImplementation() as (body: Body) => Promise<unknown>;
+    let status = ON_MAIN;
+    request.mockImplementation(async (body: Body) => {
+      if (body.type === "git_commit") throw new Error("lint failed");
+      if (body.type === "git_status" && status !== ON_MAIN) return { type: "git_status", status };
+      const reply = (await answer(body)) as { status: GitThreadStatus };
+      if (body.type === "git_create_branch") {
+        status = { ...reply.status, head_commit: SEEN, staged_renames: [] };
+      }
+      return reply;
+    });
+    editCommitDraft("th_1", {
+      excluded: ["src/new.ts"],
+      excludedOn: { workspace: "/work/widget", branch: "main" },
+      includeUnstaged: true,
+    });
+    render(<WithPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Create branch & open PR" }));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Commit failed" })),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Git action options" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^Commit…/ }));
+    const file = await screen.findByRole<HTMLInputElement>("checkbox", { name: /src\/new\.ts/ });
+    expect(screen.getByRole("heading", { name: "rein/widget" })).toBeTruthy();
+    expect(file.checked).toBe(false);
+  });
+
+  it("goes no further on a new branch that pushes to another place than the one asked about", async () => {
+    // main has a remote of its own (branch.main.pushRemote); a new branch falls back to origin.
+    const status = retarget(
+      { ...ON_MAIN, suggested_branch: "rein/widget" },
+      { remote: "private", url: "git@internal:acme/widget.git" },
+    );
+    pinning(status);
+    const answer = request.getMockImplementation() as (body: Body) => Promise<unknown>;
+    request.mockImplementation(async (body: Body) =>
+      body.type === "git_create_branch"
+        ? {
+            type: "git_status",
+            status: retarget(
+              { ...status, branch: String(body.name) },
+              { remote: "origin", url: URL },
+            ),
+          }
+        : answer(body),
+    );
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    // Where it goes stood there before the press.
+    expect(await screen.findByText(/private \(git@internal:acme\/widget\.git\)/)).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Create branch & open PR" }));
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "The new branch pushes somewhere else" }),
+      ),
+    );
+    const toast = pushToast.mock.calls.at(-1)?.[0];
+    expect(toast.description).toContain(`origin (${URL})`);
+    expect(toast.action.label).toBe("Look again");
+    expect(writes()).toEqual(["git_create_branch"]);
+  });
+
+  it("does nothing when another commit arrives while the button is held down", async () => {
+    const workspace = pinning({ ...DIRTY, head_commit: SEEN });
+    renderButton();
+    const button = await screen.findByRole("button", { name: "Commit, push & PR" });
+    fireEvent.pointerDown(button);
+    workspace.head_commit = LATER;
+    await changed();
+    fireEvent.click(button, { detail: 1 });
+    expect(writes()).toEqual([]);
+    expect(pushToast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: expect.stringContaining("nothing was done") }),
+    );
+    // The next press is about the commit that is there now.
+    fireEvent.pointerDown(button);
+    fireEvent.click(button, { detail: 1 });
+    await waitFor(() => expect(writes()).toContain("git_commit"));
+    const commit = request.mock.calls.find(([body]) => body.type === "git_commit")?.[0];
+    expect(commit.expect.head_commit).toBe(LATER);
+  });
+
+  it("commits no file that appeared while the button was held down", async () => {
+    const workspace = pinning({ ...DIRTY, head_commit: SEEN });
+    renderButton();
+    const button = await screen.findByRole("button", { name: "Commit, push & PR" });
+    fireEvent.pointerDown(button);
+    // The same action, commit and place: only one file more.
+    workspace.untracked = { count: 2, paths: ["src/new.ts", "secrets.txt"], truncated: false };
+    await changed();
+    fireEvent.click(button, { detail: 1 });
+    expect(writes()).toEqual([]);
+    expect(pushToast).toHaveBeenCalledTimes(1);
   });
 
   it("reads at once when the daemon says something changed, and drops the read before it", async () => {

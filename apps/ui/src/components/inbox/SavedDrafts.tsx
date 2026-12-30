@@ -7,8 +7,9 @@ import { CHAT_DRAFT_SLOT } from "@/features/newThread/prefs";
 import { useRemote } from "@/features/remote/remoteStore";
 import type { MachineSummary } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
+import { accountHost } from "@/lib/accountHost";
 import { projectAbbreviation, projectName } from "@/lib/grouping";
-import { mainHost } from "@/lib/host-switch";
+import { placeOnComputer } from "@/lib/keptHost";
 import { type AppState, chatPlaces, openNewThreadOn, sliceFor, useApp } from "@/lib/store/appStore";
 import { LOCAL_MACHINE, machineIdOf, scopedHostId } from "@/lib/store/machines";
 
@@ -29,24 +30,8 @@ function keptOwners(state: AppState): HostOwner[] {
   });
 }
 
-/**
- * The host id a computer on the account has, online or not. Connect has ids of
- * its own, so it is made from the name as the daemon does (`host_id_for`), and
- * from the computer's own name while it lists no host (`primary_host`).
- */
-function accountOwner(machine: MachineSummary): HostOwner {
-  const main = mainHost(machine);
-  const slug = (name: string) =>
-    name
-      .replace(/[^A-Za-z0-9]+/g, "_")
-      .replace(/^_|_$/g, "")
-      .toLowerCase();
-  const host =
-    main?.kind === "wsl"
-      ? `host_wsl_${slug(main.distro ?? main.name)}`
-      : `host_${slug(main?.name ?? machine.name)}`;
-  return [machine.id, host];
-}
+/** The host id of a computer on the account, online or not. */
+const accountOwner = (machine: MachineSummary): HostOwner => [machine.id, accountHost(machine)];
 
 /** The hosts more than one computer goes by: the same host name, or WSL distribution. */
 function sharedHosts(owners: readonly HostOwner[]): Set<string> {
@@ -66,10 +51,10 @@ function sharedHosts(owners: readonly HostOwner[]): Set<string> {
  * without these rows nothing leads back to it after Back or a restart.
  * Only drafts of connected computers are listed: another one cannot open.
  *
- * A draft is saved by host id, which two computers can share. Nothing says
- * which of them it is for, and opening it uploads its files, so it is left out.
- * So are the drafts of a computer reached through the account until the account's
- * list names it: a saved host id is there before the list that shows a namesake.
+ * A draft is saved with its computer (ADR-323). One of a computer that says
+ * nothing of itself is saved by host id alone, which two computers can share: it
+ * is left out then, since opening it uploads its files. So are the drafts of a
+ * computer reached through the account until the account's list names it.
  */
 export function SavedDrafts({ projectNames }: { projectNames: ReadonlyMap<string, string> }) {
   const { t } = useTranslation("sidebar");
@@ -95,13 +80,17 @@ export function SavedDrafts({ projectNames }: { projectNames: ReadonlyMap<string
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `changes` says the drafts are others now.
   const rows = useMemo(() => {
-    const known = places.filter(({ machine, host }) => {
-      const id = machineIdOf(machine);
-      return !shared.has(host) && (id === null || account.some((listed) => listed.id === id));
-    });
-    return savedNewThreadDrafts(new Set(known.map((place) => place.host))).flatMap((draft) => {
-      const place = known.find((candidate) => candidate.host === draft.host);
-      return place ? [{ ...draft, machine: place.machine }] : [];
+    const known = places
+      .map((place) => ({ ...place, keptAs: placeOnComputer(place.host, place.machine) }))
+      .filter(({ machine, host, keptAs }) => {
+        const id = machineIdOf(machine);
+        // Only a computer that said nothing of itself goes by its host's name.
+        const isShared = keptAs === host && shared.has(host);
+        return !isShared && (id === null || account.some((listed) => listed.id === id));
+      });
+    return savedNewThreadDrafts(new Set(known.map((place) => place.keptAs))).flatMap((draft) => {
+      const place = known.find((candidate) => candidate.keptAs === draft.host);
+      return place ? [{ ...draft, host: place.host, machine: place.machine }] : [];
     });
   }, [places, shared, account, changes]);
   if (rows.length === 0) return null;

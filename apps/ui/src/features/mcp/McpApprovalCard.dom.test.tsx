@@ -6,7 +6,7 @@ import { McpApprovalAnnouncer, McpApprovalsAway } from "@/components/shell/McpAp
 import { keepFocus } from "@/lib/focus";
 import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
-import { unfoldMcpApprovals } from "./approvals";
+import { foldMcpApproval, unfoldMcpApprovals } from "./approvals";
 import { McpApprovalCard } from "./McpApprovalCard";
 import { applyMcpEvent, resetMcpStore, setMcpRequesterForTests } from "./store";
 
@@ -80,6 +80,18 @@ describe("a second request behind the first", () => {
     } finally {
       stop();
     }
+  });
+});
+
+describe("a request that takes another's place under a finger", () => {
+  it("is not approved by the press that began on the other", () => {
+    render(<McpApprovalCard />);
+    arrive(request("one", "read_file"), request("two", "delete_repo"));
+    fireEvent.pointerDown(approve());
+    act(() => foldMcpApproval("one"));
+    expect(screen.getByText("github__delete_repo")).toBeTruthy();
+    fireEvent.click(approve(), { detail: 1 });
+    expect(answered).toEqual([]);
   });
 });
 

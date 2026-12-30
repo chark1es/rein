@@ -2,6 +2,7 @@ import { ChevronDownIcon, ChevronUpIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Tip } from "@/components/ui/tooltip";
+import { focusAgain } from "@/features/composer/autofocus";
 import { useLatest } from "@/hooks/use-latest";
 import { useRootFlag } from "@/hooks/use-root-flag";
 import { formatNumber } from "@/lib/i18n";
@@ -286,7 +287,7 @@ export function ThreadFindBar({
     closeThreadFind();
     const back = returnFocus.current;
     returnFocus.current = null;
-    if (back?.isConnected) back.focus();
+    if (back) focusAgain(back);
   };
   useBackLayer(open, close);
 

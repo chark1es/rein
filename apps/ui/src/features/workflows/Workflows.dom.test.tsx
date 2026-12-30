@@ -3,7 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { ResponseBody, WorkflowRequest } from "@/gen";
+import type { ResponseBody, WorkflowRequest, WorkflowRunDetail } from "@/gen";
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { MockWorkflows } from "@/lib/client/mockWorkflows";
 import { ensureNamespaces, i18n, STARTUP_NAMESPACES } from "@/lib/i18n";
@@ -24,6 +24,7 @@ vi.mock("@/lib/store/appStore", () => ({
   },
   navigate: (route: unknown) => navigate(route),
   openThread: (id: string) => openThread(id),
+  pushToast: () => "toast",
   useApp: (selector: (state: unknown) => unknown) =>
     selector({ connection: { status: "online" }, ui: { route: { kind: "inbox" } } }),
 }));
@@ -401,6 +402,32 @@ describe("the Workflows page", () => {
     expect(filter).toEqual({ tags: ["app"], subject: "my subject #" });
     expect(parseRunFilter(runFilterText(filter))).toEqual(filter);
     expect(parseRunFilter(" ")).toEqual({ tags: [], subject: null });
+  });
+
+  it("does not answer the next step's question with a press on the one before", async () => {
+    await turnOn();
+    render(<WorkflowsPage path="/library/workflows/runs/wfr_demo_release" />);
+    const name = { name: "Question from Release" };
+    const first = await screen.findByRole("region", name);
+    const hold = within(first).getByRole("button", { name: "Hold" });
+    fireEvent.pointerDown(hold);
+    // Another device answered, and the next step asks with the same answers.
+    const { runs } = backend as unknown as { runs: WorkflowRunDetail[] };
+    const run = runs.find(({ summary }) => summary.run_id === "wfr_demo_release");
+    if (!run?.summary.ask) throw new Error("No question");
+    run.summary = {
+      ...run.summary,
+      ask: { ...run.summary.ask, step_id: "announce", title: "Announce it?" },
+    };
+    await act(async () => {
+      await loadAsks();
+    });
+    expect(await screen.findByText("Announce it?")).toBeTruthy();
+    const next = screen.getByRole("region", name);
+    expect(next).not.toBe(first);
+    fireEvent.click(within(next).getByRole("button", { name: "Hold" }), { detail: 1 });
+    await act(async () => {});
+    expect(requests.some((request) => request.type === "answer")).toBe(false);
   });
 
   it("sends the signal a run waits for with typed fields", async () => {

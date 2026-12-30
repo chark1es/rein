@@ -4,6 +4,7 @@ import type {
   CacheRow,
   CacheStoreName,
   GenerationRow,
+  ReadRows,
   StoredRow,
 } from "./backend";
 
@@ -18,9 +19,12 @@ function newGeneration(): string {
     : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
-function generationIn(rows: readonly CacheRow[], key: string): string | null {
-  return (rows.find((row) => row.key === key) as GenerationRow | undefined)?.id ?? null;
+function rowIn(rows: readonly CacheRow[], key: string): GenerationRow | undefined {
+  return rows.find((row) => row.key === key) as GenerationRow | undefined;
 }
+const generationIn = (rows: readonly CacheRow[], key: string) => rowIn(rows, key)?.id ?? null;
+/** What no row ever has: a write that brings it never lands. */
+const ENDED = "";
 
 export function isGeneration(row: { key: string }): boolean {
   return row.key === GENERATION || row.key.startsWith(scopeKey(""));
@@ -36,12 +40,30 @@ export type Generations = ReadonlyMap<string, string | null>;
  */
 export type Pass = () => Promise<Generations>;
 
-/** A pass taken now. Only a read that fails is made again, when the pass is used. */
-export function passOf(take: () => Promise<Generations>): Pass {
+/** When a pass was asked for, and whether this is not the first try to take it. */
+export type Began = { at: number; isRepeat: boolean };
+
+/**
+ * Whether something asked for `at` that time came after what `began` did. A first
+ * try comes right after its hello. One made again can come much later, with a
+ * removal in between, so there the same millisecond counts as after.
+ */
+export function isSince(began: Began, at: number | undefined): boolean {
+  return at !== undefined && (began.isRepeat ? at >= began.at : at > began.at);
+}
+
+/**
+ * A pass taken now. Only a read that fails is made again, when the pass is used;
+ * it still is the pass of its own moment, and `take` is told which that was.
+ */
+export function passOf(take: (began: Began) => Promise<Generations>): Pass {
+  const at = Date.now();
+  let isRepeat = false;
   let taken: Promise<Generations> | null = null;
   const pass: Pass = () => {
-    taken ??= take().catch((error: unknown) => {
+    taken ??= take({ at, isRepeat }).catch((error: unknown) => {
       taken = null;
+      isRepeat = true;
       throw error;
     });
     return taken;
@@ -68,6 +90,8 @@ export function allows(rows: readonly CacheRow[], generations: Generations): boo
 export class Fence {
   /** The database's generation, once read; null before the first sign-out. */
   private id: string | null | undefined;
+  /** When that one was asked for, where it says. */
+  private at: number | undefined;
   /** The same for each computer this tab reached, by target and by saved host. */
   private readonly scopes = new Map<string, string | null>();
   /** The names each computer was reached by, together. */
@@ -79,32 +103,51 @@ export class Fence {
     private readonly store: CacheStoreName,
   ) {}
 
-  /** Reads the database's generation, once: before anything a later write is made from. */
-  async open(): Promise<void> {
-    if (this.id !== undefined) return;
+  /**
+   * Reads the database's generation, once: before anything a later write is made
+   * from. Returns the one that was there when it was asked: a sign-out here that
+   * comes meanwhile names a new one, which this neither returns nor undoes.
+   */
+  async open(): Promise<string | null> {
+    if (this.id !== undefined) return this.id;
     const row = await this.backend.get<GenerationRow>(this.store, GENERATION);
-    this.id = row?.id ?? null;
+    const found = row?.id ?? null;
+    if (this.id === undefined) {
+      this.id = found;
+      this.at = row?.at;
+    }
+    return found;
   }
 
   /**
    * The generations of the computer `names` name. Each is read once, when this
    * tab first reached it: one forgotten in another tab since stays forgotten
-   * here, until this tab is loaded again or forgets that computer itself.
+   * here, until this tab is loaded again or forgets that computer itself. What
+   * was forgotten since the pass `began` stays so too: its generation is not that
+   * pass's, however late it is read.
    */
-  async take(names: readonly string[]): Promise<Generations> {
-    await this.open();
+  async take(names: readonly string[], began?: Began): Promise<Generations> {
+    const opened = await this.open();
+    const id = began && isSince(began, this.at) ? ENDED : opened;
+    const ended = new Set<string>();
     if (!names.every((name) => this.scopes.has(name))) {
       const rows = await this.backend.getAll<GenerationRow>(this.store);
       for (const name of names) {
-        if (!this.scopes.has(name)) this.scopes.set(name, generationIn(rows, scopeKey(name)));
+        if (this.scopes.has(name)) continue;
+        const row = rowIn(rows, scopeKey(name));
+        if (began && isSince(began, row?.at)) ended.add(name);
+        else this.scopes.set(name, row?.id ?? null);
       }
     }
     for (const name of names) {
       this.together.set(name, new Set([...(this.together.get(name) ?? []), ...names]));
     }
     return new Map([
-      [GENERATION, this.id ?? null],
-      ...names.map((name) => [scopeKey(name), this.scopes.get(name) ?? null] as const),
+      [GENERATION, id],
+      ...names.map(
+        (name) =>
+          [scopeKey(name), ended.has(name) ? ENDED : (this.scopes.get(name) ?? null)] as const,
+      ),
     ]);
   }
 
@@ -126,37 +169,46 @@ export class Fence {
    * this one reached it does as well. The next pass reads it again.
    *
    * With `asked`, only while the account is the one it was asked under: the
-   * generations a {@link take} gave then.
+   * generations a {@link take} gave then. `at` is when it was asked for, before it
+   * waited for its turn. `also` names the other stores that `decide` reads.
    */
   async forget(
-    decide: (rows: readonly CacheRow[]) => Pick<CacheChange, "drop"> & { names: readonly string[] },
-    asked?: Generations,
+    decide: (
+      rows: readonly CacheRow[],
+      read: ReadRows,
+    ) => Pick<CacheChange, "drop"> & { names: readonly string[] },
+    { asked, at, also }: { asked?: Generations; at: number; also?: readonly CacheStoreName[] },
   ): Promise<void> {
     let forgotten: readonly string[] = [];
-    await this.backend.change(this.store, (rows) => {
-      if (asked && !allows(rows, asked)) return null;
-      const { names, drop = [] } = decide(rows);
-      forgotten = names;
-      const put = [...new Set(names)].flatMap((name) => {
-        const key = scopeKey(name);
-        const known = this.scopes.get(name);
-        if (known !== undefined && known !== generationIn(rows, key)) return [];
-        const row: GenerationRow = { key, id: newGeneration() };
-        return [{ store: this.store, row }];
-      });
-      return put.length === 0 && drop.length === 0 ? null : { put, drop };
-    });
+    await this.backend.change(
+      this.store,
+      (rows, read) => {
+        if (asked && !allows(rows, asked)) return null;
+        const { names, drop = [] } = decide(rows, read);
+        forgotten = names;
+        const put = [...new Set(names)].flatMap((name) => {
+          const key = scopeKey(name);
+          const known = this.scopes.get(name);
+          if (known !== undefined && known !== generationIn(rows, key)) return [];
+          const row: GenerationRow = { key, id: newGeneration(), at };
+          return [{ store: this.store, row }];
+        });
+        return put.length === 0 && drop.length === 0 ? null : { put, drop };
+      },
+      also,
+    );
     for (const name of forgotten) {
       this.scopes.delete(name);
       this.together.delete(name);
     }
   }
 
-  /** Empties the database; this tab goes on with the new generation. */
-  async reset(): Promise<void> {
+  /** Empties the database, but for what `stays`; this tab goes on with the new generation. */
+  async reset(at: number, stays?: (row: CacheRow) => boolean): Promise<void> {
     const id = newGeneration();
-    await this.backend.reset(this.store, { key: GENERATION, id });
+    await this.backend.reset(this.store, { key: GENERATION, id, at }, stays);
     this.id = id;
+    this.at = at;
     this.scopes.clear();
     this.together.clear();
   }

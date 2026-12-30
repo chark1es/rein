@@ -48,7 +48,7 @@ vi.mock("@/features/remote/active", async (importOriginal) => ({
 // No other window has these replies; `appStore.heldReplies.test.ts` has two.
 vi.mock("./cache/keptWork", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./cache/keptWork")>()),
-  claimReply: async () => true,
+  mayReplyGo: async () => "mine",
   unclaimReply: async () => undefined,
 }));
 
