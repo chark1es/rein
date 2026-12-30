@@ -414,6 +414,10 @@ pub(crate) struct PendingJournal {
 }
 
 impl PendingJournal {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The durable id the journal's restore commits with.
     pub(crate) fn restore_id(&self) -> &str {
         &self.restore_id
