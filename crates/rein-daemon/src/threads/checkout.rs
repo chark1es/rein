@@ -1014,7 +1014,7 @@ impl Inner {
     /// Before the removed worktree at `path` is checked out again: a file rewind that
     /// was interrupted in the old one is never put back in the new one. The thread it
     /// was for says where its journal is.
-    async fn set_rewinds_aside(
+    pub(super) async fn set_rewinds_aside(
         &self,
         path: &Path,
         thread_id: &ThreadId,
@@ -1022,16 +1022,33 @@ impl Inner {
         let Some(store) = self.snapshots.get().cloned() else {
             return Ok(());
         };
+        if let Some(reason) = self
+            .restore_scan_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Err(RestoreError::early(reason));
+        }
+        let recovering = self
+            .restore_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|hold| hold.recovering.strong_count() > 0)
+            .filter_map(|hold| hold.journal.clone())
+            .collect();
         let (at, first) = (path.to_owned(), thread_id.clone());
-        let aside =
-            tokio::task::spawn_blocking(move || crate::rewind::set_aside(&store, &at, &first))
-                .await
-                .unwrap_or_else(|error| Err(error.to_string()))
-                .map_err(|error| {
-                    RestoreError::early(format!(
-                        "the journal of an interrupted file rewind could not be set aside: {error}"
-                    ))
-                })?;
+        let aside = tokio::task::spawn_blocking(move || {
+            crate::rewind::set_aside(&store, &at, &first, &recovering)
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()))
+        .map_err(|error| {
+            RestoreError::early(format!(
+                "the journal of an interrupted file rewind could not be set aside: {error}"
+            ))
+        })?;
         for (thread_id, kept) in aside {
             // Only a durable rename to .json.aside retires that journal.
             // A live rewind or a different journal still holds the folder.

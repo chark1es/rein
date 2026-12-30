@@ -782,7 +782,7 @@ impl DaemonBuilder {
         // An interrupted restore is finished or rolled back here. A journal
         // that cannot be read is reported on its thread and kept on disk; it
         // never stops the daemon from starting.
-        if let Err(error) = manager.recover_pending_restores().await {
+        if let Err(error) = manager.recover_restores_before(Some(deadline)).await {
             tracing::error!(%error, "could not finish the interrupted file restores");
         }
         project_folders.attach_projects(Arc::clone(&projects));

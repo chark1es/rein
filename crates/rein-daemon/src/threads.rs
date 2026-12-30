@@ -4512,6 +4512,9 @@ fn descendants_of(root: &ThreadId, facts: &[ThreadFact]) -> HashSet<ThreadId> {
 /// set aside for a replacement worktree. A live rewind has its own guard.
 struct RestoreHold {
     interrupted: bool,
+    // The pending attempt owns the strong reference, including while
+    // still queued behind an earlier journal.
+    recovering: std::sync::Weak<()>,
     workspace: std::path::PathBuf,
     journal: Option<std::path::PathBuf>,
 }
@@ -4872,11 +4875,15 @@ impl Inner {
             .restore_reservations
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let held = reservations
-            .iter()
-            .find(|held| crate::rewind::paths_overlap(&held.workspace, workspace))?;
+        let held = reservations.iter().find(|held| {
+            held.workspace == workspace || crate::rewind::paths_overlap(&held.workspace, workspace)
+        })?;
         let folder = held.workspace.display();
-        if held.interrupted {
+        if held.recovering.strong_count() > 0 {
+            Some(format!(
+                "Rein is checking an interrupted file restore in {folder} in the background. Check that the drive is connected and try again."
+            ))
+        } else if held.interrupted {
             Some(format!(
                 "An interrupted file restore could not finish in {folder}. Back up your edits, check the restore error in the thread or daemon log, then restart rein after fixing it."
             ))
@@ -4888,14 +4895,21 @@ impl Inner {
     }
 
     fn hold_unresolved_restore(&self, workspace: &Path) {
-        self.hold_restore(workspace, None, true);
+        self.hold_restore(workspace, None, true, None);
     }
 
-    fn hold_restore(&self, workspace: &Path, journal: Option<&Path>, interrupted: bool) {
+    fn hold_restore(
+        &self,
+        workspace: &Path,
+        journal: Option<&Path>,
+        interrupted: bool,
+        attempt: Option<&Arc<()>>,
+    ) {
         self.restore_reservations
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(RestoreHold {
+                recovering: attempt.map(Arc::downgrade).unwrap_or_default(),
                 workspace: workspace.to_owned(),
                 journal: journal.map(Path::to_owned),
                 interrupted,
@@ -4914,7 +4928,7 @@ impl Inner {
     /// A restore holds it from before the first file write through the journal
     /// commit, so no thread or agent session can start inside the tree.
     fn reserve_restore(self: &Arc<Self>, workspace: &Path) -> RestoreReservation {
-        self.hold_restore(workspace, None, false);
+        self.hold_restore(workspace, None, false, None);
         RestoreReservation {
             inner: Arc::clone(self),
             workspace: workspace.to_path_buf(),
@@ -19338,10 +19352,17 @@ impl ThreadManager {
     /// and the daemon keeps booting. Runs once at startup, after the snapshot
     /// store is installed.
     pub async fn recover_pending_restores(&self) -> Result<(), ManagerError> {
+        self.recover_restores_before(None).await
+    }
+
+    pub(crate) async fn recover_restores_before(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), ManagerError> {
         let Some(store) = self.inner.snapshots.get().cloned() else {
             return Ok(());
         };
-        if let Err(reason) = self.try_restore_scan(&store).await {
+        if let Err(reason) = self.try_restore_scan(&store, deadline).await {
             tracing::error!(%reason,"holding checkouts until the journal directory can be read");
             let inner = Arc::downgrade(&self.inner);
             tokio::spawn(async move {
@@ -19351,7 +19372,8 @@ impl ThreadManager {
                         break;
                     };
                     let manager = ThreadManager { inner };
-                    if manager.is_closing() || manager.try_restore_scan(&store).await.is_ok() {
+                    if manager.is_closing() || manager.try_restore_scan(&store, None).await.is_ok()
+                    {
                         break;
                     }
                 }
@@ -19360,7 +19382,11 @@ impl ThreadManager {
         Ok(())
     }
 
-    async fn try_restore_scan(&self, store: &crate::fs::SnapshotStore) -> Result<(), String> {
+    async fn try_restore_scan(
+        &self,
+        store: &crate::fs::SnapshotStore,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), String> {
         let journals = crate::rewind::pending_journals(store).inspect_err(|reason| {
             *self
                 .inner
@@ -19406,142 +19432,184 @@ impl ThreadManager {
             }
             checked.push((journal, pending, folder));
         }
-        // Keep a failed scan's global hold until the entire successful
-        // retry has installed the individual reservations or rolled back.
+        // Install *all* holds before yielding to a late mount. A retry
+        // may now narrow the global hold to just these checkouts.
+        let mut attempts = Vec::with_capacity(checked.len());
         for (journal, pending, folder) in checked {
-            let restore_id = journal.restore_id().to_owned();
-            // An unreadable journal is not an uncommitted one. Refuse to roll
-            // anything back, keep every journal, and surface the failure: the
-            // daemon must not guess about bytes it cannot read, and one bad
-            // journal must not keep the whole daemon down.
-            let pending = match pending {
-                Ok(pending) => pending,
-                Err(error) => {
-                    tracing::error!(
-                        %restore_id,
-                        thread_id = ?journal.thread_id(),
-                        %error,
-                        "a restore journal cannot be read; leaving its files and journal alone"
-                    );
-                    if let Some(path) = folder {
-                        self.inner
-                            .hold_restore(Path::new(&path), Some(journal.path()), true);
-                    }
-                    self.notice_restore_left_alone(
-                        journal.thread_id().cloned(),
-                        format!(
-                            "an interrupted file restore could not be read, so nothing was rolled back: {error}"
-                        ),
-                    )
-                    .await;
-                    continue;
-                }
+            let workspace = match &pending {
+                Ok(record) => record.workspace(),
+                Err(_) => Path::new(folder.as_deref().expect("owner checked above")),
             };
-            // Keep the reservation on every failure, including an owner
-            // whose saved thread itself needs repair. Only a proven commit
-            // or a complete rollback releases this checkout. A fresh checkout
-            // at the same path sets this exact journal aside first.
+            let attempt = Arc::new(());
             self.inner
-                .hold_restore(pending.workspace(), Some(journal.path()), true);
-            let thread_id = pending.thread_id().clone();
-            // The journal's folder must still be the checkout the thread was
-            // created in: the same git dir and common dir. A moved worktree
-            // whose old path holds another checkout must never be written to.
-            let (expected, target) = match self.inner.handle(&thread_id).await {
-                Ok(handle) => {
-                    let record = handle.lock().await;
-                    (
-                        record.meta.worktree_identity.clone(),
-                        crate::worktrees::create::restore::Target::of(&record.meta),
-                    )
-                }
-                Err(error) => {
-                    tracing::error!(
-                        %restore_id,
-                        %thread_id,
-                        %error,
-                        "an interrupted restore's thread cannot be loaded; leaving its files and journal alone"
-                    );
-                    self.notice_restore_left_alone(
-                        Some(thread_id.clone()),
-                        "an interrupted file restore belongs to a thread that cannot be loaded, so its files were left alone"
-                            .into(),
-                    )
-                    .await;
-                    continue;
-                }
-            };
-            let current = crate::worktrees::create::restore::identity_now(
-                target.as_ref(),
-                pending.workspace(),
-            );
-            if expected.is_none() || expected.as_ref() != current.as_ref() {
-                tracing::error!(
-                    %restore_id,
-                    %thread_id,
-                    workspace = %pending.workspace().display(),
-                    "an interrupted restore's folder is no longer the thread's worktree; leaving its files and journal alone"
-                );
-                self.notice_restore_left_alone(
-                    Some(thread_id.clone()),
-                    format!(
-                        "an interrupted file restore's folder is no longer this thread's worktree, so nothing was rolled back in {}",
-                        pending.workspace().display()
-                    ),
-                )
-                .await;
-                continue;
-            }
-            // Whether the cut committed is in the thread's journal. A journal
-            // that cannot be read answers nothing, so the files are left
-            // alone rather than rolled back on a guess.
-            let committed = match self.inner.journal.read_wire_since(&thread_id, 0).await {
-                Ok(events) => events.iter().any(|wire| {
-                    matches!(
-                        &wire.event,
-                        Event::ThreadRewound {
-                            restore_id: Some(id),
-                            ..
-                        } if id == &restore_id
-                    )
-                }),
-                Err(error) => {
-                    tracing::error!(
-                        %restore_id,
-                        %thread_id,
-                        %error,
-                        "the thread's journal cannot be read; leaving its interrupted restore alone"
-                    );
-                    self.notice_restore_left_alone(
-                        Some(thread_id.clone()),
-                        "an interrupted file restore could not be checked against the thread's history, so nothing was rolled back"
-                            .into(),
-                    )
-                    .await;
-                    continue;
-                }
-            };
-            if let Err(error) = crate::rewind::recover_restore(store, &pending, committed) {
-                tracing::error!(
-                    %restore_id,
-                    %error,
-                    "could not recover an interrupted file restore; its journal is kept for the next startup"
-                );
-                self.notice_restore_left_alone(
-                    Some(thread_id.clone()),
-                    format!("An interrupted file restore still holds this checkout. {error}"),
-                )
-                .await;
-            } else {
-                self.inner.release_journal(journal.path());
-            }
+                .hold_restore(workspace, Some(journal.path()), true, Some(&attempt));
+            attempts.push((journal, pending, attempt));
         }
         *self
             .inner
             .restore_scan_error
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        if attempts.is_empty() {
+            return Ok(());
+        }
+        let manager = self.clone();
+        let store = store.clone();
+        let task = tokio::spawn(async move {
+            for (journal, pending, attempt) in attempts {
+                if manager.is_closing() {
+                    break;
+                }
+                manager
+                    .finish_recovery(&store, journal, pending, attempt)
+                    .await;
+            }
+        });
+        // Dropping the JoinHandle only stops waiting. Never race a second
+        // rollback against a worker still inside a filesystem call.
+        let joined = if let Some(deadline) = deadline {
+            let Ok(joined) = tokio::time::timeout_at(deadline.into(), task).await else {
+                tracing::warn!("finishing interrupted file restores in the background");
+                return Ok(());
+            };
+            joined
+        } else {
+            task.await
+        };
+        if let Err(error) = joined {
+            tracing::error!(%error, "interrupted file restores remain held until the next start");
+        }
         Ok(())
+    }
+
+    async fn finish_recovery(
+        &self,
+        store: &crate::fs::SnapshotStore,
+        journal: crate::rewind::PendingJournal,
+        pending: Result<crate::rewind::PendingRestore, String>,
+        attempt: Arc<()>,
+    ) {
+        let restore_id = journal.restore_id().to_owned();
+        // An unreadable journal is not an uncommitted one. Refuse to roll
+        // anything back, keep every journal, and surface the failure: the
+        // daemon must not guess about bytes it cannot read, and one bad
+        // journal must not keep the whole daemon down.
+        let pending = match pending {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::error!(
+                    %restore_id,
+                    thread_id = ?journal.thread_id(),
+                    %error,
+                    "a restore journal cannot be read; leaving its files and journal alone"
+                );
+                self.notice_restore_left_alone(
+                        journal.thread_id().cloned(),
+                        format!(
+                            "an interrupted file restore could not be read, so nothing was rolled back: {error}"
+                        ),
+                    )
+                    .await;
+                return;
+            }
+        };
+        let thread_id = pending.thread_id().clone();
+        // The journal's folder must still be the checkout the thread was
+        // created in: the same git dir and common dir. A moved worktree
+        // whose old path holds another checkout must never be written to.
+        let (expected, target) = match self.inner.handle(&thread_id).await {
+            Ok(handle) => {
+                let record = handle.lock().await;
+                (
+                    record.meta.worktree_identity.clone(),
+                    crate::worktrees::create::restore::Target::of(&record.meta),
+                )
+            }
+            Err(error) => {
+                tracing::error!(
+                    %restore_id,
+                    %thread_id,
+                    %error,
+                    "an interrupted restore's thread cannot be loaded; leaving its files and journal alone"
+                );
+                self.notice_restore_left_alone(
+                        Some(thread_id.clone()),
+                        "an interrupted file restore belongs to a thread that cannot be loaded, so its files were left alone"
+                            .into(),
+                    )
+                    .await;
+                return;
+            }
+        };
+        // Whether the cut committed is in the thread's journal. A journal
+        // that cannot be read answers nothing, so the files are left
+        // alone rather than rolled back on a guess.
+        let committed = match self.inner.journal.read_wire_since(&thread_id, 0).await {
+            Ok(events) => events.iter().any(|wire| {
+                matches!(
+                    &wire.event,
+                    Event::ThreadRewound {
+                        restore_id: Some(id),
+                        ..
+                    } if id == &restore_id
+                )
+            }),
+            Err(error) => {
+                tracing::error!(
+                    %restore_id,
+                    %thread_id,
+                    %error,
+                    "the thread's journal cannot be read; leaving its interrupted restore alone"
+                );
+                self.notice_restore_left_alone(
+                        Some(thread_id.clone()),
+                        "an interrupted file restore could not be checked against the thread's history, so nothing was rolled back"
+                            .into(),
+                    )
+                    .await;
+                return;
+            }
+        };
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let store = store.clone();
+        let running = Arc::downgrade(&self.inner);
+        let worker = std::thread::Builder::new()
+            .name("restore-startup".into())
+            .spawn(move || {
+                let current = crate::worktrees::create::restore::identity_now(target.as_ref(), pending.workspace());
+                let result = if expected.is_none() || expected != current {
+                    Err(format!(
+                        "The folder {} is no longer this thread's worktree, so nothing was rolled back.",
+                        pending.workspace().display()
+                    ))
+                } else {
+                    crate::rewind::recover_while_open(&store, &pending, committed, || {
+                        running.upgrade().is_some_and(|inner| !inner.closed.load(Ordering::SeqCst))
+                    })
+                };
+                drop(attempt);
+                let _ = send.send(result);
+            });
+        let recovered = match worker {
+            Ok(_) => receive
+                .await
+                .unwrap_or_else(|_| Err("The restore worker stopped.".into())),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = recovered {
+            tracing::error!(
+                %restore_id,
+                %error,
+                "could not recover an interrupted file restore; its journal is kept for the next startup"
+            );
+            self.notice_restore_left_alone(
+                Some(thread_id.clone()),
+                format!("An interrupted file restore still holds this checkout. {error}"),
+            )
+            .await;
+        } else {
+            self.inner.release_journal(journal.path());
+        }
     }
 
     pub(crate) fn restore_problem(&self, workspace: &Path) -> Option<String> {
@@ -70227,10 +70295,29 @@ mod tests {
         std::fs::create_dir_all(&worktree).expect("replacement");
         std::fs::write(worktree.join("README.md"), "sentinel\n").expect("sentinel");
 
+        // The worker cannot get past the thread lock. Even if the
+        // shared deadline has elapsed it must already own this journal.
+        let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+        let locked = handle.lock().await;
         manager
-            .recover_pending_restores()
+            .recover_restores_before(Some(std::time::Instant::now()))
             .await
             .expect("recovery runs");
+        assert!(
+            manager
+                .restore_problem(&worktree)
+                .unwrap()
+                .contains("background")
+        );
+        assert!(
+            manager
+                .inner
+                .set_rewinds_aside(&worktree, &created.thread_id)
+                .await
+                .is_err()
+        );
+        drop(locked);
+        assert!(next_error(&mut events).await.contains("no longer"));
         assert_eq!(
             std::fs::read_to_string(worktree.join("README.md")).expect("readme"),
             "sentinel\n",
@@ -70272,10 +70359,10 @@ mod tests {
         std::fs::remove_file(&dir).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("unidentified.json"), "{").unwrap();
-        assert!(manager.try_restore_scan(&store).await.is_err());
+        assert!(manager.try_restore_scan(&store, None).await.is_err());
         assert!(manager.restore_problem(data.path()).is_some());
         std::fs::remove_file(dir.join("unidentified.json")).unwrap();
-        manager.try_restore_scan(&store).await.unwrap();
+        manager.try_restore_scan(&store, None).await.unwrap();
         assert!(manager.restore_problem(data.path()).is_none());
         manager.shutdown().await;
     }

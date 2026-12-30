@@ -872,6 +872,7 @@ pub(crate) fn set_aside(
     store: &SnapshotStore,
     workspace: &Path,
     thread: &ThreadId,
+    recovering: &HashSet<PathBuf>,
 ) -> Result<Vec<(ThreadId, PathBuf)>, String> {
     use crate::worktrees::git::norm_listed;
     let workspace = norm_listed(workspace);
@@ -882,6 +883,9 @@ pub(crate) fn set_aside(
             Err(_) if journal.thread_id.as_ref() == Some(thread) => thread.clone(),
             _ => continue,
         };
+        if recovering.contains(journal.path()) {
+            return Err("Rein is still recovering a file restore in this checkout. Check that the drive is connected and try again.".into());
+        }
         let kept = journal.path.with_extension("json.aside");
         fs::rename(&journal.path, &kept)
             .map_err(|error| error.to_string())
@@ -936,11 +940,27 @@ pub(crate) fn read_pending_restore(
 /// A committed cut keeps the files it wrote; an uncommitted one is put back.
 /// The journal is removed only once the rollback is on disk, so a failed one
 /// is retried by the next startup.
+#[cfg(test)]
 pub(crate) fn recover_restore(
     store: &SnapshotStore,
     pending: &PendingRestore,
     committed: bool,
 ) -> Result<(), String> {
+    recover_while_open(store, pending, committed, || true)
+}
+
+pub(crate) fn recover_while_open(
+    store: &SnapshotStore,
+    pending: &PendingRestore,
+    committed: bool,
+    open: impl Fn() -> bool,
+) -> Result<(), String> {
+    let check = || {
+        open()
+            .then_some(())
+            .ok_or_else(|| "File recovery stopped for shutdown.".to_string())
+    };
+    check()?;
     if !committed {
         // The journal's entry paths are relative to the root it recorded, but
         // recovery writes them. That root must still be the workspace's own
@@ -952,8 +972,9 @@ pub(crate) fn recover_restore(
                 pending.workspace().display()
             ));
         }
-        rollback_record(store, &pending.record)?;
+        rollback_record(store, &pending.record, &check)?;
     }
+    check()?;
     remove_file_durable(&pending.path)
 }
 
@@ -1101,7 +1122,11 @@ fn rollback_path(
 
 /// Check the entire set before changing any file, then check each path again
 /// beside its write. Already rolled back paths need no further work.
-fn rollback_record(store: &SnapshotStore, record: &RestoreRecord) -> Result<(), String> {
+fn rollback_record(
+    store: &SnapshotStore,
+    record: &RestoreRecord,
+    check: &impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
     let base = record.base();
     for entry in &record.entries {
         if rollback_target(base, entry)?.is_some()
@@ -1120,11 +1145,18 @@ fn rollback_record(store: &SnapshotStore, record: &RestoreRecord) -> Result<(), 
         let Some(absolute) = rollback_target(base, entry)? else {
             continue;
         };
-        let still_applied = || rollback_target(base, entry).map(|path| path.is_some());
+        let still_applied = || {
+            let needed = rollback_target(base, entry)?.is_some();
+            check()?;
+            Ok(needed)
+        };
         match &entry.backup {
             BackupRecord::Absent => match absolute.symlink_metadata() {
-                Ok(_) => remove_file_durable(&absolute)
-                    .map_err(|error| format!("could not put {} back: {error}", entry.path))?,
+                Ok(_) => {
+                    check()?;
+                    remove_file_durable(&absolute)
+                        .map_err(|error| format!("could not put {} back: {error}", entry.path))?;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     return Err(format!("could not inspect {}: {error}", entry.path));
@@ -2488,6 +2520,28 @@ mod tests {
         assert_eq!(read(&fixture.repo, "a.txt"), "before a");
         assert_eq!(read(&fixture.repo, "b.txt"), "new work");
         assert!(prepared.record_path.exists());
+    }
+
+    #[test]
+    fn closing_between_rollback_writes_leaves_a_recoverable_journal() {
+        let fixture = Fixture::new(&[("a.txt", "before a"), ("b.txt", "before b")]);
+        fixture.checkpoint("turn_1");
+        write(&fixture.repo, "a.txt", "after a");
+        write(&fixture.repo, "b.txt", "after b");
+        let prepared = fixture.prepare(&["turn_1"]).expect("prepare");
+        apply_restore(&prepared).unwrap();
+        let pending = read_pending_restore(&fixture.store, prepared.restore_id()).unwrap();
+        let interrupted = recover_while_open(&fixture.store, &pending, false, || {
+            read(&fixture.repo, "a.txt") != "after a"
+        });
+        assert!(interrupted.unwrap_err().contains("shutdown"));
+        assert_eq!(read(&fixture.repo, "a.txt"), "after a");
+        assert_eq!(read(&fixture.repo, "b.txt"), "before b");
+        assert!(prepared.record_path.exists());
+        recover_restore(&fixture.store, &pending, false).expect("resume");
+        assert_eq!(read(&fixture.repo, "a.txt"), "after a");
+        assert_eq!(read(&fixture.repo, "b.txt"), "after b");
+        assert!(!prepared.record_path.exists());
     }
 
     #[test]
