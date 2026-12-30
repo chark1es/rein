@@ -22584,11 +22584,14 @@ Each page carries the cursor for continuing where it left off.
 
 Queued work checks the device's permission, engine and thread again after
 waiting and before replying. An account-backed read verifies its account
-generation when publishing. Link changes keep their arrival order. Lists
-wait only for preceding changes, so one slow list never delays another.
-Forge, Linear and Jira changes have separate queues within the same
-connection budgets and leave Stop and typing free. Account setup and
-account listings follow that service's queue. A connection must still have
+generation when publishing. Link changes keep their arrival order. Link
+lists wait only for preceding link changes. Within a connection, edits to
+one issue, pull request or device flow keep their order. A stack change
+reserves each named layer. Changes to credentials and project mappings
+stay in order with writes using them. Independent changes share the
+connection's existing budget and leave Stop and typing free. Account and
+mapping lists return the current snapshot, so a caller that needs to see
+a change requests the list after its answer. A connection must still have
 permission to save credentials after validation. If a publication check
 withholds the result of a dispatched write, the client learns the outcome
 is uncertain. Publish a new forge account only after its metadata is saved.

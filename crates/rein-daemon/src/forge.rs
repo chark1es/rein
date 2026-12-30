@@ -2836,7 +2836,7 @@ impl ForgeService {
 
 /// The session cache key of one repository: forge, host, and the owner and
 /// name without case, as the forges compare them.
-fn repo_info_key(repo: &ForgeRepoRef) -> String {
+pub(crate) fn repo_info_key(repo: &ForgeRepoRef) -> String {
     format!(
         "{:?}|{}|{}/{}",
         repo.forge,

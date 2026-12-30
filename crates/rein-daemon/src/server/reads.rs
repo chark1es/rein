@@ -1,5 +1,6 @@
 //! Bounded work admitted after the handshake, scope and host checks.
 use super::*;
+mod changes;
 mod shared;
 pub(super) use shared::group as path_group;
 
@@ -195,9 +196,8 @@ pub(super) enum Kind {
     CancelClone,
     Import,
     Forge,
-    ForgeChange,
-    LinearChange,
-    JiraChange,
+    ServiceChange,
+    ServiceList,
     LinkChange,
     LinkList,
     Tools,
@@ -254,33 +254,30 @@ impl<'a> Job<'a> {
             | LinkIssue { .. }
             | UnlinkIssue { .. } => (Kind::LinkChange, None),
             ForgeHandPrToAgent { target, .. } => {
-                (Kind::ForgeChange, target.as_ref().map(|t| &t.host))
+                (Kind::ServiceChange, target.as_ref().map(|t| &t.host))
             }
-            ForgeListAccounts
-            | ForgeAddAccount { .. }
+            ForgeListAccounts | LinearListAccounts | LinearProjectTeams | JiraListAccounts
+            | JiraProjectBindings => (Kind::ServiceList, None),
+            ForgeAddAccount { .. }
             | ForgeDeviceFlowStart { .. }
             | ForgeDeviceFlowPoll { .. }
             | ForgeImportCli { .. }
             | ForgeRemoveAccount { .. }
             | ForgeRerunChecks { .. }
             | ForgeCreateIssue { .. }
-            | ForgeUpdateIssue { .. } => (Kind::ForgeChange, None),
-            LinearListAccounts
+            | ForgeUpdateIssue { .. }
             | LinearConnect { .. }
             | LinearRemoveAccount { .. }
-            | LinearProjectTeams
             | LinearSetProjectTeam { .. }
             | LinearCreateIssue { .. }
-            | LinearCommentIssue { .. } => (Kind::LinearChange, None),
-            JiraListAccounts
+            | LinearCommentIssue { .. }
             | JiraConnect { .. }
             | JiraRemoveAccount { .. }
-            | JiraProjectBindings
             | JiraSetProjectBinding { .. }
             | JiraCreateIssue { .. }
             | JiraUpdateIssue { .. }
             | JiraTransitionIssue { .. }
-            | JiraCommentIssue { .. } => (Kind::JiraChange, None),
+            | JiraCommentIssue { .. } => (Kind::ServiceChange, None),
             _ if handlers::forge::independent_read(body) => (Kind::Forge, None),
             _ => return None,
         };
@@ -393,9 +390,7 @@ pub(super) struct Work {
     pub(super) pages: Tail,
     projects: Tail,
     links: Tail,
-    forge_changes: Tail,
-    linear_changes: Tail,
-    jira_changes: Tail,
+    pub(super) changes: changes::Changes,
     cancel_slots: Arc<Semaphore>,
     cancel_input: Arc<Semaphore>,
     slots: Arc<Semaphore>,
@@ -416,9 +411,7 @@ impl Default for Work {
             pages: None,
             projects: None,
             links: None,
-            forge_changes: None,
-            linear_changes: None,
-            jira_changes: None,
+            changes: changes::Changes::default(),
             cancel_slots: Arc::new(Semaphore::new(4)),
             cancel_input: Arc::new(Semaphore::new(64 * 1024)),
             slots: Arc::new(Semaphore::new(32)),
@@ -460,9 +453,6 @@ impl Work {
             // An unlink must follow the slow lookup that creates the link.
             Kind::LinkChange => append(&mut self.links),
             Kind::LinkList => (self.links.clone(), None),
-            Kind::ForgeChange => append(&mut self.forge_changes),
-            Kind::LinearChange => append(&mut self.linear_changes),
-            Kind::JiraChange => append(&mut self.jira_changes),
             _ => (None, None),
         }
     }
@@ -537,9 +527,8 @@ impl Work {
         self.pages = None;
         self.projects = None;
         self.links = None;
-        self.forge_changes = None;
-        self.linear_changes = None;
-        self.jira_changes = None;
+        // Dispatched service writes finish even after a replacement.
+        // Their successors must still wait for those same objects.
     }
 }
 
@@ -889,17 +878,6 @@ impl Gate {
 // Streams, interactive input and their queues always belong to the viewer.
 fn durable_write(body: &ClientRequest) -> bool {
     use ClientRequest::*;
-    // These lists follow earlier account changes but belong to the viewer.
-    if matches!(
-        body,
-        ForgeListAccounts
-            | LinearListAccounts
-            | LinearProjectTeams
-            | JiraListAccounts
-            | JiraProjectBindings
-    ) {
-        return false;
-    }
     matches!(
         body,
         FsWrite { .. }
@@ -941,7 +919,7 @@ fn durable_write(body: &ClientRequest) -> bool {
             | InstallAcpRegistryAgent { .. }
     ) || matches!(
         Job::of(body).map(|job| job.kind),
-        Some(Kind::LinkChange | Kind::ForgeChange | Kind::LinearChange | Kind::JiraChange)
+        Some(Kind::LinkChange | Kind::ServiceChange)
     )
 }
 
@@ -1067,6 +1045,7 @@ impl Connection {
         let limit = self.frame_limit();
         let permission = gate.work_permission(&body);
         let write = durable_write(&body);
+        let change = self.reads.changes.arrive(&body, &gate);
         let replies = self.reads.replies.clone();
         // Reserve a settings ticket at admission, before any asynchronous work.
         enum Task {
@@ -1083,7 +1062,10 @@ impl Connection {
             let _permits = tokio::select! {
                 biased;
                 _ = cancel.changed() => return,
-                permits = saved => permits,
+                permits = async {
+                    change.wait().await;
+                    saved.await
+                } => permits,
             };
             let mut dispatched_write = false;
             let result = checked_task(permission, async {
@@ -1138,6 +1120,7 @@ impl Connection {
                 )
                 .await
             {
+                drop(change);
                 let _ = accepted.await;
             }
         });
@@ -1160,6 +1143,7 @@ impl Connection {
             return Some(busy(id));
         };
         let (previous, done) = work.order(kind);
+        let change = work.changes.arrive(&body, &gate);
         let write = durable_write(&body);
         let permission = gate.work_permission(&body);
         let file_turn = workspace(&body).map(|path| (work.turn(write), path.to_owned()));
@@ -1191,6 +1175,7 @@ impl Connection {
                     if let Some(mut previous) = previous {
                         let _ = previous.changed().await;
                     }
+                    change.wait().await;
                     match file_turn {
                         Some((turn, path)) => Some(turn.enter(path).await),
                         None => None,
@@ -1263,10 +1248,7 @@ impl Connection {
                         };
                         state.mcp.handle(request).await
                     }
-                    Kind::LinkChange
-                    | Kind::ForgeChange
-                    | Kind::LinearChange
-                    | Kind::JiraChange => {
+                    Kind::LinkChange | Kind::ServiceChange | Kind::ServiceList => {
                         handlers::forge::change(&state, &origin, viewer, current, body).await
                     }
                     Kind::Forge | Kind::LinkList => {
@@ -1331,7 +1313,7 @@ impl Connection {
             else {
                 return;
             };
-            drop((access, done));
+            drop((access, done, change));
             // Hold the charge through the actual write, including a
             // fragmented reply. A replacement drops the old writer.
             if accepted.await.is_err() || !matches!(cancel.has_changed(), Ok(false)) {
@@ -1524,25 +1506,18 @@ fn forge_changes_keep_their_host_check_and_grant_after_dispatch() {
 }
 
 #[test]
-fn a_stalled_tracker_blocks_only_changes_to_its_own_service() {
-    let mut work = Work::default();
-    let jira = ClientRequest::JiraTransitionIssue {
-        account_id: "jira".into(),
-        issue_id: "OPS-3".into(),
-        transition_id: "2".into(),
-    };
-    let linear = ClientRequest::LinearCommentIssue {
-        account_id: "linear".into(),
-        issue_id: "ENG-4".into(),
-        body: "Done".into(),
-    };
-    let (_, held) = work.order(Job::of(&jira).unwrap().kind);
-    assert!(work.order(Job::of(&linear).unwrap().kind).0.is_none());
-    assert!(work.order(Kind::ForgeChange).0.is_none());
-    let next = work.order(Job::of(&jira).unwrap().kind).0.unwrap();
-    assert!(!next.has_changed().unwrap());
-    drop(held);
-    assert!(next.has_changed().is_err());
+fn account_and_project_lists_are_cancellable_snapshots() {
+    use ClientRequest::*;
+    for request in [
+        ForgeListAccounts,
+        LinearListAccounts,
+        LinearProjectTeams,
+        JiraListAccounts,
+        JiraProjectBindings,
+    ] {
+        assert!(matches!(Job::of(&request).unwrap().kind, Kind::ServiceList));
+        assert!(!durable_write(&request));
+    }
 }
 
 #[test]
