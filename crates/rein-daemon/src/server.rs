@@ -9150,6 +9150,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn losing_an_account_after_dispatch_never_invites_a_duplicate_write() {
+        let (_data, mut state, _) = replay_fixture().await;
+        let (_server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;
+        state.forge = forge;
+        let (conn, mut rx) = replay_connection(&state, 4);
+        let request = ClientRequest::ForgeCommentIssue {
+            account_id: None,
+            repo,
+            number: 7,
+            body: "once".into(),
+        };
+        let gate = reads::Gate::new(&conn, &request).unwrap();
+        gate.ready().await.unwrap();
+        state.forge.remove_account("acct_pr").unwrap();
+        for dispatched in [true, false] {
+            assert!(
+                gate.charged_reply(
+                    1,
+                    "private result".into(),
+                    &conn.reads.replies,
+                    dispatched,
+                    false,
+                )
+                .await
+                .is_none()
+            );
+            let Some(Outbound::Text(text)) = rx.recv().await else {
+                panic!("missing answer")
+            };
+            assert!(!text.contains("private result"));
+            let ServerFrame::Response { result: Err(e), .. } = serde_json::from_str(&text).unwrap()
+            else {
+                panic!("{text}")
+            };
+            assert_eq!(e.code == ProtoErrorCode::DeliveryUnclear, dispatched);
+        }
+    }
+
+    #[tokio::test]
     async fn linked_reads_recheck_accounts_before_publishing() {
         let (_data, mut state, thread_id) = replay_fixture().await;
         let (_server, _dir, forge, _repo) = crate::forge::tests::service_with_pr("abcd").await;

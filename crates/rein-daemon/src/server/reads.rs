@@ -757,17 +757,17 @@ impl Gate {
     }
 
     pub(super) async fn answer(&self, id: u64, text: String) -> Result<(), ()> {
-        self.enqueue(id, text, false, None).await
+        self.enqueue(id, text, false, None, false).await
     }
 
     // Keep the byte charge through the last fragment or until the queued
     // reply is dropped. A full queue can refuse a read, never a landed write.
-    async fn charged_reply<'a>(
+    pub(super) async fn charged_reply<'a>(
         &self,
         id: u64,
         mut text: String,
         replies: &'a Semaphore,
-        write: bool,
+        dispatched_write: bool,
         bulk: bool,
     ) -> Option<(tokio::sync::SemaphorePermit<'a>, oneshot::Receiver<()>)> {
         if text.len() > BYTES {
@@ -783,7 +783,7 @@ impl Gate {
         let budget = match replies.try_acquire_many(text.len() as u32) {
             Ok(permit) => permit,
             Err(_) => {
-                if !write {
+                if !dispatched_write {
                     text = busy(id);
                 }
                 tokio::select! {
@@ -793,7 +793,9 @@ impl Gate {
             }
         };
         let (written, accepted) = oneshot::channel();
-        self.enqueue(id, text, bulk, Some(written)).await.ok()?;
+        self.enqueue(id, text, bulk, Some(written), dispatched_write)
+            .await
+            .ok()?;
         Some((budget, accepted))
     }
 
@@ -803,7 +805,22 @@ impl Gate {
         text: String,
         bulk: bool,
         written: Option<oneshot::Sender<()>>,
+        dispatched_write: bool,
     ) -> Result<(), ()> {
+        // Neither publication check can turn a possibly completed change
+        // into a refusal. Do not reveal the old account's result either.
+        let withheld = |error| {
+            let error = if dispatched_write {
+                ProtoError::new(
+                    ProtoErrorCode::DeliveryUnclear,
+                    "The change may have been made, but its answer is no longer available.",
+                    "Check the destination before trying again",
+                )
+            } else {
+                error
+            };
+            self.tx.reply(error_frame(id, error))
+        };
         let mut session = self.generation.clone();
         let room = tokio::select! {
             biased;
@@ -814,7 +831,7 @@ impl Gate {
             if !matches!(session.has_changed(), Ok(false)) {
                 return Err(());
             }
-            room.send(self.tx.reply(error_frame(id, e)));
+            room.send(withheld(e));
             return Err(());
         }
         self.account.publish(&self.state, |result| match result {
@@ -833,7 +850,7 @@ impl Gate {
                 Ok(())
             }
             Err(error) => {
-                room.send(self.tx.reply(error_frame(id, error)));
+                room.send(withheld(error));
                 Err(())
             }
         })
@@ -1030,8 +1047,10 @@ impl Connection {
                 _ = cancel.changed() => return,
                 permits = saved => permits,
             };
+            let mut dispatched_write = false;
             let result = checked_task(permission, async {
                 let workspace = gate.ready_workspace().await?;
+                dispatched_write = write;
                 match task {
                     Task::Worktree(deferred) => {
                         handlers::worktrees::handle_deferred(&state, deferred).await
@@ -1072,7 +1091,13 @@ impl Connection {
             })
             .await;
             if let Some((_budget, accepted)) = gate
-                .charged_reply(id, outcome_frame(id, result, limit), &replies, write, false)
+                .charged_reply(
+                    id,
+                    outcome_frame(id, result, limit),
+                    &replies,
+                    dispatched_write,
+                    false,
+                )
                 .await
             {
                 let _ = accepted.await;
@@ -1137,11 +1162,13 @@ impl Connection {
             let current = || gate.check().is_ok();
             // Once writing, a save finishes and is audited even if the socket goes away.
             let mut pending = None;
+            let mut dispatched_write = false;
             let execute = async {
                 if timed && tokio::time::Instant::now() >= deadline {
                     return Err(read_timeout());
                 }
                 gate.ready().await?;
+                dispatched_write = write;
                 match kind {
                     Kind::Read | Kind::Write => file(&state, &origin, device, limit, body).await,
                     Kind::Import => {
@@ -1252,7 +1279,13 @@ impl Connection {
             drop(input);
             let text = outcome_frame(id, outcome, limit);
             let Some((budget, accepted)) = gate
-                .charged_reply(id, text, &replies, write, matches!(kind, Kind::History))
+                .charged_reply(
+                    id,
+                    text,
+                    &replies,
+                    dispatched_write,
+                    matches!(kind, Kind::History),
+                )
                 .await
             else {
                 return;
