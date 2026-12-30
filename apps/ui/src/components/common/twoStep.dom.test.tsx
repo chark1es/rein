@@ -69,6 +69,23 @@ describe("a button that asks for a second press", () => {
     expect(armed()).toBe(true);
   });
 
+  it("takes no press for an answer that began before it asked, however late it ends", async () => {
+    // Two fingers go down together; the first one's click asks.
+    fireEvent.pointerDown(button(), { pointerId: 1 });
+    fireEvent.pointerDown(button(), { pointerId: 2 });
+    fireEvent.click(button(), { detail: 1 });
+    expect(armed()).toBe(true);
+    await wait(SECOND_PRESS_MS * 2);
+    fireEvent.click(button(), { detail: 1 });
+    expect(send).not.toHaveBeenCalled();
+    expect(armed()).toBe(true);
+    // One that begins now is an answer.
+    await wait(SECOND_PRESS_MS);
+    fireEvent.pointerDown(button(), { pointerId: 1 });
+    fireEvent.click(button(), { detail: 1 });
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it("is not worn down by quick presses: each one starts the pause again", async () => {
     for (let press = 0; press < 10; press += 1) {
       fireEvent.click(button(), { detail: 0 });

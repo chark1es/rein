@@ -11,6 +11,7 @@ import type {
   ForgePrActions,
   ForgeRepoRef,
   ForgeReviewThread,
+  GitThreadStatus,
   ResponseBody,
   ThreadSummary,
 } from "@/gen";
@@ -215,6 +216,7 @@ vi.mock("@/lib/store/appStore", async () => ({
     mock.clientListeners.add(listener);
     return () => mock.clientListeners.delete(listener);
   },
+  onMachineReady: () => () => undefined,
   limitThreadReads: () => mock.state.slow,
   connectedMachines: () => ["local"],
   resolvedTheme: () => "light",
@@ -230,6 +232,7 @@ vi.mock("./store", async (load) => {
 });
 
 import type { ReinClient } from "@/lib/client/client";
+import { deliverWorkspaceUpdate } from "@/lib/client/workspaceUpdates";
 import { openNewThread, openThread, pushToast } from "@/lib/store/appStore";
 import { pauseBeforeConfirming } from "@/test/twoStep";
 import { forgetAccountDrafts } from "./commentDrafts";
@@ -1036,8 +1039,43 @@ function withThreads(
         info: { repo: request.repo, default_branch: "trunk", parent: null },
       };
     }
+    if (request.type === "git_status") {
+      return { type: "git_status", status: statusOf(request.thread_id) };
+    }
     return mock.defaultRequest(request);
   });
+}
+
+const HEAD = "a".repeat(40);
+/** What the thread has checked out, pushed to the repository its folder is a clone of. */
+function statusOf(threadId: string): GitThreadStatus {
+  const { branch, workspace_path } = mock.state.threads[threadId] as ThreadSummary;
+  const to = workspace_path === "/code/widget" ? repo : other;
+  const none = { count: 0, paths: [], truncated: false };
+  return {
+    head_commit: HEAD,
+    branch: branch ?? null,
+    upstream: null,
+    ahead: 0,
+    behind: 0,
+    staged: none,
+    unstaged: none,
+    untracked: none,
+    operation: null,
+    default_branch: "trunk",
+    remote_count: 1,
+    push_target: {
+      remote: "origin",
+      url: `https://github.com/acme/${to.repo}.git`,
+      repo: to,
+      branch: branch ?? "",
+      remote_branch_exists: false,
+      ahead: 0,
+      behind: 0,
+      default_branch: "trunk",
+      ahead_of_default: 1,
+    },
+  };
 }
 
 function sent<K extends ClientRequest["type"]>(type: K): Extract<ClientRequest, { type: K }>[] {
@@ -1066,6 +1104,68 @@ describe("the thread a pull request goes to", () => {
     expect(await screen.findByRole("option", { name: /Widget docs/ })).toBeTruthy();
     expect(screen.queryByRole("option", { name: /Gadget work/ })).toBeNull();
   });
+
+  it.each(["Hand PR to agent", "Hand to agent"])(
+    "%s: goes to nobody when the thread changed while the button was down",
+    async (name) => {
+      const talk: ForgeReviewThread = {
+        thread_id: "PRRT_1",
+        path: "a.ts",
+        line: 2,
+        side: "right",
+        resolved: false,
+        outdated: false,
+        comments: [],
+      };
+      let answer: () => void = () => undefined;
+      const lookup = new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      withThreads(
+        [thread("On its branch", { branch: "alice/fix" }), thread("Linked", { branch: "docs" })],
+        (request) => {
+          switch (request.type) {
+            case "list_pr_threads":
+              return lookup.then(() => ({
+                type: "pr_threads",
+                repo,
+                number: 7,
+                threads: [{ thread_id: "Linked", title: "Linked", watching: false }],
+              }));
+            case "forge_list_pr_comments":
+              return {
+                type: "forge_comments",
+                page: {
+                  repo,
+                  number: 7,
+                  comments: [],
+                  threads: [talk],
+                  reviews: [],
+                  has_more: false,
+                },
+              };
+            case "forge_hand_pr_to_agent":
+              return handoff(request.thread_id ?? "");
+            default:
+              return null;
+          }
+        },
+      );
+      await openPr();
+      const hand = await screen.findByRole<HTMLButtonElement>("button", { name });
+      await waitFor(() => expect(hand.disabled).toBe(false));
+      fireEvent.pointerDown(hand);
+      // The linked thread is found, and takes the place of the one on the branch.
+      await act(async () => answer());
+      await screen.findByRole("combobox", { name: "Agent thread: Linked" });
+      fireEvent.click(hand, { detail: 1 });
+      expect(requestsOfType("forge_hand_pr_to_agent")).toBe(0);
+      // Pressed again, it goes to the one that is named now.
+      await waitFor(() => expect(hand.disabled).toBe(false));
+      fireEvent.click(hand);
+      await waitFor(() => expect(sent("forge_hand_pr_to_agent")[0]?.thread_id).toBe("Linked"));
+    },
+  );
 
   it("hands it to the thread on its branch in this repository", async () => {
     withThreads(
@@ -1207,7 +1307,10 @@ describe("a pull request being written", () => {
     await screen.findByLabelText("Pull request title");
     type(title(), "My title");
     type(body(), "My description");
+    await readable();
   }
+  /** The thread's checkout was read, so what would be sent is on screen. */
+  const readable = () => waitFor(() => expect(submit().disabled).toBe(false));
   const a = (branch: string) => thread("A", { branch, last_activity: "2026-02-01T00:00:00Z" });
   const b = thread("B", { branch: "feat/b", last_activity: "2026-01-01T00:00:00Z" });
 
@@ -1233,11 +1336,120 @@ describe("a pull request being written", () => {
     fireEvent.click(await screen.findByRole("option", { name: /B/ }));
     await screen.findByRole("heading", { name: "Open a pull request from feat/b" });
     expect(title().value).toBe("My title");
+    await readable();
     fireEvent.click(submit());
     await waitFor(() => expect(requestsOfType("forge_open_pr")).toBe(1));
     expect(sent("forge_open_pr")).toMatchObject([
       { thread_id: "B", title: "My title", body: "My description" },
     ]);
+  });
+
+  it("shows the commit and where it goes, and holds the daemon to both", async () => {
+    await write([a("feat/a")]);
+    expect(
+      screen.getByText("feat/a · aaaaaaa → origin (https://github.com/acme/widget.git)"),
+    ).toBeTruthy();
+    fireEvent.click(submit());
+    await waitFor(() => expect(requestsOfType("forge_open_pr")).toBe(1));
+    expect(sent("forge_open_pr")[0]?.expect).toEqual({
+      head_commit: HEAD,
+      branch: "feat/a",
+      push_remote: "origin",
+      push_url: "https://github.com/acme/widget.git",
+      base_repo: repo,
+    });
+  });
+
+  it("sends nothing for a commit that came in behind it, until the person looks again", async () => {
+    let head = HEAD;
+    await write([a("feat/a")], (request) =>
+      request.type === "git_status"
+        ? {
+            type: "git_status",
+            status: { ...statusOf(request.thread_id), head_commit: head },
+          }
+        : null,
+    );
+    head = "b".repeat(40);
+    await act(async () => {
+      deliverWorkspaceUpdate(mock.client, {
+        kind: "git_status_changed",
+        workspace: "/code/widget",
+      });
+    });
+    await screen.findByText(/another latest commit now/);
+    fireEvent.click(submit());
+    expect(requestsOfType("forge_open_pr")).toBe(0);
+    fireEvent.click(screen.getByRole("button", { name: "Look again" }));
+    await screen.findByText(/feat\/a · bbbbbbb/);
+    expect(body().value).toBe("My description");
+    fireEvent.click(submit());
+    await waitFor(() => expect(sent("forge_open_pr")[0]?.expect?.head_commit).toBe(head));
+  });
+
+  it("leaves another thread's reading alone when the first one is refused late", async () => {
+    let refuse: () => void = () => undefined;
+    let answer: () => void = () => undefined;
+    const refused = new Promise<void>((resolve) => {
+      refuse = resolve;
+    });
+    const read = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    await write([a("feat/a"), b], (request) => {
+      if (request.type === "forge_open_pr") {
+        return refused.then(() => {
+          throw new ReinRequestError(protoError("conflict", "changed since"));
+        });
+      }
+      if (request.type !== "git_status" || request.thread_id !== "B") return null;
+      return read.then(() => ({ type: "git_status", status: statusOf("B") }));
+    });
+    fireEvent.click(submit());
+    await waitFor(() => expect(requestsOfType("forge_open_pr")).toBe(1));
+    fireEvent.click(screen.getByRole("combobox", { name: /^Thread/ }));
+    fireEvent.click(await screen.findByRole("option", { name: /B/ }));
+    await screen.findByText("Reading what would be pushed…");
+    await act(async () => refuse());
+    await act(async () => answer());
+    // B's own answer is shown, not a reading that never ends.
+    await screen.findByText(/^feat\/b · aaaaaaa/);
+    await readable();
+  });
+
+  it("opens nothing here from a branch that is pushed to another repository", async () => {
+    withThreads([a("feat/a")], (request) => {
+      if (request.type !== "git_status") return null;
+      const status = statusOf(request.thread_id);
+      const push_target = {
+        ...(status.push_target as NonNullable<GitThreadStatus["push_target"]>),
+        repo: other,
+        url: "https://github.com/acme/gadget.git",
+      };
+      return { type: "git_status", status: { ...status, push_target } };
+    });
+    render(<PullRequestsPage />);
+    await waitFor(() => expect(button().matches(":disabled, [aria-disabled]")).toBe(false));
+    await act(async () => undefined);
+    fireEvent.click(button());
+    await screen.findByText(/pushes to https:\/\/github\.com\/acme\/gadget\.git, not to this/);
+    expect(submit().disabled).toBe(true);
+  });
+
+  it("opens as before with a daemon that names neither commit nor place", async () => {
+    await write([a("feat/a")], (request) => {
+      if (request.type !== "git_status") return null;
+      const {
+        head_commit: _head,
+        push_target: _target,
+        remote_count: _count,
+        ...older
+      } = statusOf(request.thread_id);
+      return { type: "git_status", status: older };
+    });
+    fireEvent.click(submit());
+    await waitFor(() => expect(requestsOfType("forge_open_pr")).toBe(1));
+    expect(sent("forge_open_pr")[0]).not.toHaveProperty("expect");
   });
 
   it("keeps the dialog and the text when no thread is left", async () => {
@@ -1277,6 +1489,7 @@ describe("a pull request being written", () => {
     fireEvent.click(button());
     expect(title().value).toBe("My title");
     expect(body().value).toBe("My description");
+    await readable();
     fireEvent.click(submit());
     await waitFor(() => expect(requestsOfType("forge_open_pr")).toBe(1));
     await waitFor(() => expect(submit().disabled).toBe(false));
@@ -1523,6 +1736,48 @@ describe("acting on a pull request", () => {
       action: { type: "merge", method: "squash" },
     });
     await waitFor(() => expect(vi.mocked(pushToast).mock.calls[0]?.[0].title).toBe("Merged #7."));
+  });
+
+  it.each([
+    ["a double click", [1, 1], [1, 2]],
+    ["a double tap", [1, 2], [1, 1]],
+  ])("takes %s for one press, and says nothing about it", async (_what, ids, details) => {
+    serve(allowed);
+    await openPr();
+    const merge = await screen.findByRole("button", { name: "Squash and merge" });
+    ids.forEach((pointerId, at) => {
+      fireEvent.pointerDown(merge, { pointerId });
+      fireEvent.pointerUp(merge, { pointerId });
+      fireEvent.click(merge, { detail: details[at] ?? 1 });
+    });
+    expect(screen.getByRole("button", { name: "Confirm merge" })).toBe(merge);
+    expect(sent()).toHaveLength(0);
+    expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("says nothing when a second finger was down before it asked, and merges nothing", async () => {
+    serve(allowed);
+    await openPr();
+    const merge = await screen.findByRole("button", { name: "Squash and merge" });
+    fireEvent.pointerDown(merge, { pointerId: 1, pointerType: "touch" });
+    fireEvent.pointerDown(merge, { pointerId: 2, pointerType: "touch" });
+    const click = (pointerId: number) =>
+      fireEvent(
+        merge,
+        new PointerEvent("click", {
+          bubbles: true,
+          cancelable: true,
+          detail: 1,
+          pointerId,
+          pointerType: "touch",
+        }),
+      );
+    click(1);
+    expect(merge.textContent).toContain("Confirm merge");
+    await pauseBeforeConfirming();
+    click(2);
+    expect(sent()).toHaveLength(0);
+    expect(pushToast).not.toHaveBeenCalled();
   });
 
   it("leaves merging and closing to the side column, and the rest to the header", async () => {
