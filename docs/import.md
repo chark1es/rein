@@ -15,9 +15,11 @@ that holds the conversation. Ask a full-access agent to find it with
 `conversation_import_scan`. The first call lists projects. A second call
 with the chosen `project_key` lists individual sessions. Pass that key and
 the exact `session_id` to `conversation_import`. Omitting the ID picks the
-most recent session in the project. Named imports use the newest matching
-Codex rewind. If the full transcript names another session or project,
-rein stops before creating a thread or sending the optional prompt.
+most recent session in the project. If the full transcript names another
+session or project, rein stops before creating a thread or sending the
+optional prompt. When a session was imported earlier, rein also checks
+that the existing thread still belongs to the selected checkout before
+returning it.
 
 A new thread starts with approvals required. An optional `prompt` continues
 the conversation, so finish any work in the original app first. Repeating
@@ -50,14 +52,17 @@ against both active and retired sessions.
   request. A later import leaves the existing thread's name alone.
 
 rein scans both folders together and sorts the combined results by last write
-time, newest first. Conversations are grouped by the folder they ran in. A git checkout groups all of
+time, newest first. A Codex rewind takes precedence over the original when
+their write times are equal. Conversations are grouped by the folder they
+ran in. A git checkout groups all of
 its conversations, including those in linked worktrees, under the main checkout;
 a GitHub `origin` names the group `owner/name`. Folders that are not git
 repositories are listed under "Other folders". Conversations under
 `~/Downloads` are not offered, including when that folder is a symlink or the
 path is spelled with a Windows extended-length prefix. The working folder the
-full parse finds is checked against that rule too, not just the one its first
-record named.
+full parse finds is checked against that rule too. Both project and individual
+imports skip transcripts that switch between different checkouts. A change
+of subdirectory or linked worktree within one project is allowed.
 
 An imported conversation from a linked worktree keeps the worktree as its
 working folder, because that is where a native resume has to run. It is listed
@@ -79,8 +84,8 @@ Import is best effort and keeps the useful conversation without tool noise:
 
 Leading Claude commands and context blocks do not take the first request’s
 place in a long conversation. If a conversation exceeds 200 visible
-messages, a notice at each gap names
-the omitted message numbers and the original total. These notices remain in
+messages, a notice at each gap names the omitted message numbers and the
+original total. These notices remain in
 the thread after a restart. Search and agent handoffs skip them.
 
 Tool calls, attachments, reasoning and harness setup context are left out. For
@@ -131,17 +136,21 @@ its file.
 Each import attempt reads at most 100 conversations and 4 GiB per project,
 newest first. Only conversations with a visible request or reply that have
 yet to be imported count toward these limits. Discovery
-looks past the first 200 records when it has seen only setup or commands.
+looks past the first 200 records when it has seen only setup or commands,
+or when a Claude transcript has yet to name its session. A renamed copy
+therefore appears under its original session ID when one is available.
 Command-only files leave room for older requests and are checked again on
 the next scan. If the full read or import fails, the daemon gives untried
 files priority on the next project import, then retries failures in order
 of their last attempt, oldest first. It remembers up to 2,000 failed
-attempts until restart. A change in size or modification time makes a
-file eligible as a new revision.
+file revisions per project until restart. A change in size or modification
+time makes a file eligible as a new revision.
 
-Once a project's quota is full, the rest of its Claude Code transcripts are
-not read at all; one already imported is still recognised and keeps its place in
-the project's count, including one that names no session id. A path-keyed
+Once a project's quota is full, rein normally stops reading heads in that
+Claude Code folder. If the retry history fills up, rein checks the remaining
+heads to find where that project left off. The full import still has the
+same limits. Previously imported transcripts still count toward the project
+total, including those that name no session ID. A path-keyed
 transcript counts only while its size and content fingerprint still match what
 was imported, so one that grew or was rewritten is not counted as the old file;
 every claim stored for the path is checked, so a transcript imported, rewritten
@@ -160,8 +169,8 @@ reached.
 shows everything, with **Select all** and **Select none**. A project that is
 already in rein is not checked again.
 
-Starting an import adds any project that is new and creates one thread per
-conversation. Each source file's identity (its session id, or its path with size
+An import creates one thread per conversation. A new project is added only
+after its first thread is created. Each source file's identity (its session id, or its path with size
 and content fingerprint when it names none) is recorded, so running the import
 again only adds conversations rein has not seen. The stored identity names the
 kind of claim it is — `session:` before a session id, `path:` before a file — so
