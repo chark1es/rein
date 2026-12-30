@@ -1288,12 +1288,12 @@ last three rows for the commit in the header.
 
 | Action | Comes back when these were read |
 |---|---|
-| Merge, close, reopen, mark ready, approve, request changes | pull request, what the account may do, and the files if any are on screen |
-| Merge, merge when ready, merge queue, merge a stack | the same as its place on the page needs, and every review |
-| The header's menu, stack merge and restack | pull request, their own list, and the files if any are on screen |
+| Close, reopen, mark ready, approve, request changes | pull request, what the account may do, and the files if any are on screen |
+| Merge | the same, and every review |
+| The header's menu, stack merge and restack | pull request, their own list, and the files if any are on screen; what merges also needs every review |
 | Submit a review with line comments | pull request, review tools, and the files if any are on screen |
 | Comment on a line, mark as viewed | pull request and files |
-| Work on this PR | as for a merge, and the folder it starts in |
+| Work on this PR | as for closing it, and the folder it starts in |
 | Resolve a conversation | pull request, conversation, and what the account may do |
 | Re-run failed checks | pull request and checks |
 | Reply, comment | pull request and conversation |
