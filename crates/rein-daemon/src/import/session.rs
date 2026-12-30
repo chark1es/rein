@@ -345,13 +345,24 @@ fn claimed_session(source: ImportSource, claim: &str) -> Option<String> {
 }
 
 /// Whether a transcript's file name carries `id`: Claude Code names the file
-/// after the session, Codex ends the name with it.
+/// after the session. A Codex rewind adds a rollout id after the session
+/// id, so both the original and its rewinds must keep their mtime order.
 fn file_names_session(path: &Path, id: &str) -> bool {
-    path.file_name()
+    let Some(stem) = path
+        .file_name()
         .and_then(|name| name.to_str())
         .and_then(codex::rollout_stem)
-        .and_then(|stem| stem.strip_suffix(id))
-        .is_some_and(|rest| rest.is_empty() || rest.ends_with(['-', '_']))
+    else {
+        return false;
+    };
+    let names_id = |name: &str| {
+        name.strip_suffix(id)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with(['-', '_']))
+    };
+    names_id(stem)
+        || stem
+            .rsplit_once('_')
+            .is_some_and(|(base, rollout)| !rollout.is_empty() && names_id(base))
 }
 
 fn runs_in_rein() -> ProtoError {

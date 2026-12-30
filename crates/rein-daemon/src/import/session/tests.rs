@@ -694,8 +694,42 @@ fn a_file_name_carries_the_whole_session_id() {
     assert!(named("/p/rollout-2026-11-20T10-00-00-abc.jsonl", "abc"));
     assert!(named("/p/base_abc.jsonl", "abc"));
     assert!(named("/p/base_abc.jsonl.zst", "abc"));
+    assert!(named("/p/rollout-abc_rewound.jsonl.zst", "abc"));
+    assert!(!named("/p/rollout-xabc_rewound.jsonl", "abc"));
     assert!(!named("/p/xabc.jsonl", "abc"));
     assert!(!named("/p/abc-2.jsonl", "abc"));
+}
+
+#[tokio::test]
+async fn importing_by_id_uses_the_rewind_shown_in_the_picker() {
+    for compressed in [false, true] {
+        let fixture = Fixture::new().await;
+        let original = fixture.codex(Some("T"), "After rewind", 10);
+        let rewind = original.with_file_name("rollout-2026-11-20T10-00-00-T_R.jsonl");
+        std::fs::rename(&original, &rewind).unwrap();
+        if compressed {
+            let archive = input::compressed_copy(&rewind);
+            std::fs::remove_file(&rewind).unwrap();
+            if let Err(SkipReason::MissingDecoder) =
+                codex::peek(&archive, &Budget::new(MAX_FILE_BYTES))
+            {
+                fixture.manager.shutdown().await;
+                return;
+            }
+        }
+        fixture.codex(Some("T"), "Discarded", 300);
+        let page = fixture.page(0, 10).await;
+        assert_eq!(ids(&page), ["T"]);
+        assert_eq!(page.sessions[0].title.as_deref(), Some("After rewind"));
+        let imported = fixture.import(Some("T")).await;
+        let meta = fixture
+            .manager
+            .thread_meta(&imported.thread_id)
+            .await
+            .unwrap();
+        assert_eq!(meta.title, "After rewind");
+        fixture.manager.shutdown().await;
+    }
 }
 
 #[tokio::test]
