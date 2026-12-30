@@ -9,6 +9,7 @@
  * Loaded only while there is something old, or a computer that gave way to
  * another one at its address.
  */
+import { onAccountTeardown } from "@/features/remote/accountTeardown";
 import { getRemoteState, remoteStore } from "@/features/remote/remoteStore";
 import { accountHost } from "./accountHost";
 import {
@@ -21,9 +22,15 @@ import {
   splitHost,
 } from "./keptHost";
 import { namedComputers, onConnectionReady, proofsOf, reachableOwners } from "./store/appStore";
-import { accountMark, hereSince } from "./store/cache/instance";
-import { areOneComputer, isOfDevice, keptComputers, type Proofs } from "./store/keptComputers";
-import { machineKeyFor } from "./store/machines";
+import { accountMark, hereSince, signedOutElsewhere } from "./store/cache/instance";
+import {
+  areOneComputer,
+  isOfDevice,
+  keptComputers,
+  type Proofs,
+  rememberComputer,
+} from "./store/keptComputers";
+import { machineIdOf, machineKeyFor } from "./store/machines";
 
 /**
  * One computer, by everything that proves it (`keptComputers.ts`), its owner's name
@@ -61,6 +68,32 @@ function knownComputers(): Known[] | null {
     add(proofsOf(key) ?? [key], [accountHost(machine)]);
   }
   return known;
+}
+
+/**
+ * The account is about to leave this device, and its list with it. A computer on it that
+ * has the name of old words can be the one they are for, also one that was not reached
+ * since this build came. So it is remembered, and this device's own of that name is not
+ * the only one afterwards.
+ */
+function rememberListed(): void {
+  // Another window signed out before: what is stored is no longer this account's to note.
+  if (signedOutElsewhere()) return;
+  // This device's own computer may be on the list too, which it says once it answers.
+  const isOwnUnknown = namedComputers().some(
+    ({ key, hosts }) => machineIdOf(key) === null && hosts.length === 0,
+  );
+  const known = knownComputers();
+  const { phase, machines, linkedMachines } = getRemoteState();
+  if (known === null || isOwnUnknown || phase !== "signed_in") return;
+  const old = new Set(oldEntries().map(({ host }) => host));
+  for (const machine of [...machines, ...linkedMachines]) {
+    const [key, host] = [machineKeyFor(machine.id), accountHost(machine)];
+    const computer = known.find(({ proofs }) => proofs.includes(key));
+    if (!old.has(host) || !computer || isOfDevice(computer.proofs)) continue;
+    const about = { way: key, name: machine.name, hosts: [host], after: accountMark() };
+    rememberComputer(proofsOf(key) ?? [key], about);
+  }
 }
 
 /** Words that cannot be tied to one computer: the host they are under, and what to call it. */
@@ -149,4 +182,5 @@ export function start(): void {
   onConnectionReady(soon);
   remoteStore.subscribe(soon);
   onKeptTaken(soon);
+  onAccountTeardown(rememberListed);
 }
