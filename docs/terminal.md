@@ -5,8 +5,12 @@ that opens it sees the same shell (ADR-007).
 
 ## How long a terminal lives
 
-Only the **X** on a terminal's tab ends it, on every device at once. Opening another thread, Inbox or
-Settings, reloading or closing the app, and losing the connection all leave it running, with
+The **X** on a terminal's tab asks before ending the shell and its jobs on every device. **Cancel**
+has focus first. A shell that is still opening gets the same question. A tab whose shell has ended
+goes away immediately. The **X** on the panel just hides it.
+
+Opening another thread, Inbox or Settings, reloading or closing the app, and losing the connection
+all leave the shell running, with
 whatever runs in it. When you come back to the thread, on this device or another, its running
 terminals are there as tabs, on the one you had in front (after a reload, the newest). A device
 only takes part in a terminal's size once it has shown its tab. Any device paired with terminal
@@ -36,8 +40,16 @@ your other threads and terminals keep working. When more than 1 MiB is waiting, 
 input until the program catches up. Everything you send meanwhile, Ctrl+C too, waits behind the
 stuck paste until the program reads it; closing the terminal always works (ADR-206).
 
-When several devices view one terminal, a question the program asks the terminal (its size, its
-colours) gets exactly one answer (ADR-192).
+A paste belongs to the terminal where you asked for it. If you leave, hide the panel or interrupt
+the program while rein is reading the clipboard, a notice says the paste was cancelled. With an
+updated app and daemon, typing on another device waits until the whole paste has arrived. If the
+sending device disconnects or stops sending for 15 seconds, the daemon ends the paste and lets the
+other input through (ADR-307).
+
+When several devices view one terminal, a question the program asks the terminal (its cursor
+position, its colours) gets one answer, even when a device falls behind and gets a new copy of the
+screen (ADR-192, ADR-307). When you finish dragging a divider, rein sends the new grid size to the
+computer.
 
 ### Keys
 
@@ -60,7 +72,9 @@ applies to the next character you type or arrow you tap, so `Ctrl` then `c` inte
 - A web address opens in your browser. `localhost` means the terminal's computer, so it opens inside
   rein, like the same link in a message; hold `Ctrl` or `⌘` for your browser instead.
 - `path:line` (also `path(line,column)` and Python's `File "path", line n`) opens the file in the IDE
-  at that line, when the file is in the thread's workspace. Paths are read against the workspace, not
+  at that line, when the file is in the thread's workspace. Paths with spaces can be quoted, with
+  the position inside or outside the quotes (`"my dir/index.ts:12"` or `"my dir/index.ts":12`).
+  Paths are read against the workspace, not
   the folder you have changed to, and files Git ignores are not linked. The phone has no IDE, so it
   links no files.
 - Select output and choose **Add to chat** to put it in the thread's draft as a code block. In the IDE,
@@ -135,7 +149,8 @@ affected.
 
 A program that asks the terminal a question before your device has attached (its device type or
 cursor position) is answered by the daemon, the way xterm.js would answer it. Once a device has
-attached, that device answers.
+attached, that device normally answers. When it skips output while catching up, the daemon can
+answer from the cursor position at the time the program asked.
 
 On macOS and Linux the daemon watches the shell itself, so `exit` is reported within about half a
 second even when a background job you started is still running; that job is then ended, as when
