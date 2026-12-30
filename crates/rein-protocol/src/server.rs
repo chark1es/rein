@@ -1151,6 +1151,10 @@ pub enum ResponseBody {
         /// More files match than `paths` holds, or the workspace has more
         /// files than the daemon looks at.
         truncated: bool,
+        /// A scan is in progress. Repeat the current query until this clears.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        scanning: Option<bool>,
     },
     /// A file's bytes follow as binary `blob_chunk` frames (ADR-256).
     ///

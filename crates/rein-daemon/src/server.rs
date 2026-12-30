@@ -5280,11 +5280,13 @@ async fn git_backed_fs(
             workspace,
             query,
             limit,
+            progressive,
             ..
         } => fs
-            .find_files(workspace, query, limit)
+            .find_page(workspace, query, limit, progressive.unwrap_or_default())
             .await
-            .map(|found| ResponseBody::FsFiles {
+            .map(|(found, scanning)| ResponseBody::FsFiles {
+                scanning: progressive.map(|_| scanning),
                 paths: found.paths,
                 truncated: found.truncated,
             })

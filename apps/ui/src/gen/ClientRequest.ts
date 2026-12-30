@@ -884,7 +884,11 @@ query: string,
 /**
  * Result cap; the daemon clamps it.
  */
-limit: number, } | { "type": "fs_download", 
+limit: number, 
+/**
+ * Accept partial or previous results during a scan with search_details.
+ */
+progressive?: boolean, } | { "type": "fs_download", 
 /**
  * Host that owns the filesystem.
  */

@@ -81,6 +81,42 @@ struct Root {
     canonical: PathBuf,
 }
 
+/// Both the authorized spelling and the open directory identify a cached
+/// result. A replacement at the same path must start with an empty cache.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PickerRoot {
+    path: PathBuf,
+    identity: Arc<same_file::Handle>,
+}
+
+impl PickerRoot {
+    fn open(path: PathBuf) -> Result<Self, FsError> {
+        let identity =
+            Arc::new(same_file::Handle::from_path(&path).map_err(|e| FsError::Io(e.to_string()))?);
+        Ok(Self { path, identity })
+    }
+}
+
+static PICKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(12);
+static WALKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// Cancellation or a client deadline must not admit more blocking work
+/// while the previous syscall is still in the kernel.
+async fn picker_job<T: Send + 'static>(
+    pool: &'static tokio::sync::Semaphore,
+    work: impl FnOnce() -> Result<T, FsError> + Send + 'static,
+) -> Result<T, FsError> {
+    let slot = pool
+        .try_acquire()
+        .map_err(|_| FsError::Io("Too many searches in progress. Try again.".into()))?;
+    blocking(crate::server::checked_worker(move || {
+        let _slot = slot;
+        check_permission()?;
+        work()
+    }))
+    .await
+}
+
 /// The daemon's filesystem + git service.
 pub struct FsService {
     data_dir: PathBuf,
@@ -99,7 +135,7 @@ pub struct FsService {
     files: Arc<find::FileLists>,
     /// One walk per workspace at a time for them. `None` is a walk that
     /// failed, which answers nobody after it.
-    file_walks: Arc<Coalescer<PathBuf, Option<Arc<find::FileList>>>>,
+    file_walks: Arc<Coalescer<PickerRoot, Option<Arc<find::FileList>>>>,
 }
 
 pub(crate) struct PendingBadges {
@@ -810,13 +846,13 @@ impl FsService {
         if target.exists() {
             return Err(FsError::Conflict(format!("{rel:?} already exists")));
         }
-        check_write()?;
+        check_permission()?;
         match kind {
             FsCreateKind::File => {
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent).map_err(|error| FsError::Io(error.to_string()))?;
                 }
-                check_write()?;
+                check_permission()?;
                 fs::File::create_new(&target).map_err(|error| FsError::Io(error.to_string()))?;
             }
             FsCreateKind::Directory => {
@@ -842,11 +878,11 @@ impl FsService {
         if target.exists() {
             return Err(FsError::Conflict(format!("{to:?} already exists")));
         }
-        check_write()?;
+        check_permission()?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|error| FsError::Io(error.to_string()))?;
         }
-        check_write()?;
+        check_permission()?;
         fs::rename(&source, &target).map_err(|error| FsError::Io(error.to_string()))?;
         let rel_path = relative_of(&root, &target);
         let _ = self.audit(device, "rename", &root, &rel_path, "ok");
@@ -1002,38 +1038,104 @@ impl FsService {
         query: String,
         limit: u32,
     ) -> Result<FoundFiles, FsError> {
-        let this = Arc::clone(self);
-        let root = blocking(move || this.workspace(&workspace)).await?;
-        let list = match self.files.get(&root) {
-            Some(list) => list,
-            None => self.walk_files(root).await?,
-        };
-        blocking(move || Ok(list.find(&query, limit as usize))).await
+        self.find_page(workspace, query, limit, false)
+            .await
+            .map(|(found, _)| found)
     }
 
-    /// Walks `root` for [`Self::find_files`], once for everyone waiting.
-    async fn walk_files(self: &Arc<Self>, root: PathBuf) -> Result<Arc<find::FileList>, FsError> {
+    async fn picker_root(self: &Arc<Self>, workspace: String) -> Result<PickerRoot, FsError> {
+        let this = self.clone();
+        picker_job(&PICKERS, move || {
+            PickerRoot::open(this.workspace(&workspace)?)
+        })
+        .await
+    }
+
+    async fn check_picker(
+        self: &Arc<Self>,
+        workspace: String,
+        root: &PickerRoot,
+    ) -> Result<(), FsError> {
+        if &self.picker_root(workspace).await? != root {
+            return Err(FsError::Conflict(
+                "The workspace changed. Search again.".into(),
+            ));
+        }
+        check_permission()
+    }
+
+    pub(crate) async fn find_page(
+        self: &Arc<Self>,
+        workspace: String,
+        query: String,
+        limit: u32,
+        progressive: bool,
+    ) -> Result<(FoundFiles, bool), FsError> {
+        let root = self.picker_root(workspace.clone()).await?;
+        let (list, scanning) = match self.files.get(&root) {
+            Some(list) => (list, false),
+            None => self.walk_files(root.clone(), progressive).await?,
+        };
+        check_permission()?;
+        let (interest, waiting) = tokio::sync::oneshot::channel::<()>();
+        let found = picker_job(&PICKERS, move || {
+            Ok(list.find_while(&query, limit as usize, || !interest.is_closed()))
+        })
+        .await?;
+        drop(waiting);
+        self.check_picker(workspace, &root).await?;
+        Ok((found, scanning))
+    }
+
+    /// A timed-out waiter leaves the shared walk running. Late arrivals
+    /// recheck the completed list before starting another filesystem walk.
+    async fn walk_files(
+        self: &Arc<Self>,
+        root: PickerRoot,
+        progressive: bool,
+    ) -> Result<(Arc<find::FileList>, bool), FsError> {
         let this = Arc::clone(self);
         let target = root.clone();
-        self.file_walks
-            .get_within(root, None, move || {
-                let this = Arc::clone(&this);
+        let permission = crate::server::current_permission();
+        let wait = progressive.then_some(Duration::from_millis(75));
+        let result = self
+            .file_walks
+            .get_within(root.clone(), wait, move || {
+                let this = this.clone();
                 let root = target.clone();
+                let permission = permission.clone();
                 async move {
-                    tokio::task::spawn_blocking(move || {
-                        // A caller that waited for a walk started before it
-                        // arrived finds that walk's list here.
-                        this.files
-                            .get(&root)
-                            .unwrap_or_else(|| this.files.walk(&root, this.watcher.subscribe()))
-                    })
-                    .await
-                    .ok()
+                    if let Some(list) = this.files.get(&root) {
+                        return Some(list);
+                    }
+                    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+                    let walk = picker_job(&WALKS, move || {
+                        let active = || {
+                            std::time::Instant::now() < deadline
+                                && permission.as_ref().is_none_or(|p| p.check().is_ok())
+                        };
+                        if !active()
+                            || PickerRoot::open(root.path.clone())? != root
+                            || root.path.canonicalize().ok().as_ref() != Some(&root.path)
+                        {
+                            return Ok(None);
+                        }
+                        Ok(this.files.walk(&root, this.watcher.subscribe(), active))
+                    });
+                    tokio::time::timeout_at(deadline.into(), walk)
+                        .await
+                        .ok()?
+                        .ok()?
                 }
             })
-            .await
-            .flatten()
-            .ok_or_else(|| FsError::Io("the workspace's files could not be listed".into()))
+            .await;
+        match result {
+            Some(Some(list)) => Ok((list, false)),
+            None if progressive => Ok((self.files.preview(&root), true)),
+            _ => Err(FsError::Io(
+                "The workspace's files could not be listed.".into(),
+            )),
+        }
     }
 
     /// Opens one file to be sent as it is, up to [`MAX_DOWNLOAD_BYTES`].
@@ -1630,7 +1732,7 @@ fn kibibytes(bytes: u64) -> String {
     format!("{} KiB", bytes.div_ceil(1024))
 }
 
-fn check_write() -> Result<(), FsError> {
+fn check_permission() -> Result<(), FsError> {
     crate::server::check_effect().map_err(|e| FsError::Forbidden(e.message))
 }
 
@@ -1644,7 +1746,7 @@ fn atomic_write(
         .parent()
         .ok_or_else(|| FsError::Invalid("file has no parent directory".into()))?;
     let io = |error: std::io::Error| FsError::Io(error.to_string());
-    check_write()?;
+    check_permission()?;
     fs::create_dir_all(parent).map_err(io)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
     temp.write_all(bytes).map_err(io)?;
@@ -1654,7 +1756,7 @@ fn atomic_write(
         temp.as_file().set_permissions(permissions).map_err(io)?;
     }
     check()?;
-    check_write()?;
+    check_permission()?;
     if create_only {
         // Something appeared at the path since it was shown as missing: the
         // same conflict as an etag mismatch, never a raw OS error.
@@ -1820,6 +1922,51 @@ fn first_symlink(root: &Path, rel: &str) -> Result<Option<String>, FsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn progressive_readers_join_an_in_progress_walk_then_see_the_completed_list() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let service = Arc::new(FsService::new(data.path()).unwrap());
+        let path = service.allow_root(folder.path()).unwrap();
+        let workspace = path.display().to_string();
+        let root = PickerRoot::open(path).unwrap();
+        let walk = service.clone();
+        let paused = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let started = paused.clone();
+        let finish = resume.clone();
+        let task = tokio::spawn(async move {
+            let files = walk.files.clone();
+            let changes = walk.watcher.subscribe();
+            walk.file_walks
+                .get(root.clone(), move || {
+                    let (started, finish, files, root, changes) = (
+                        started.clone(),
+                        finish.clone(),
+                        files.clone(),
+                        root.clone(),
+                        changes.resubscribe(),
+                    );
+                    async move {
+                        started.notify_one();
+                        finish.notified().await;
+                        files.walk(&root, changes, || true)
+                    }
+                })
+                .await
+        });
+        paused.notified().await;
+        let search = || service.find_page(workspace.clone(), "late".into(), 10, true);
+        let (a, b) = tokio::join!(search(), search());
+        assert!(a.unwrap().1 && b.unwrap().1);
+        std::fs::write(folder.path().join("late.txt"), "ok").unwrap();
+        resume.notify_one();
+        task.await.unwrap().unwrap();
+        let (answer, scanning) = search().await.unwrap();
+        assert!(!scanning);
+        assert_eq!(answer.paths, ["late.txt"]);
+    }
 
     #[tokio::test]
     async fn only_an_opted_in_listing_separates_its_badges() {

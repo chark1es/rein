@@ -1022,6 +1022,10 @@ pub enum ClientRequest {
         query: String,
         /// Result cap; the daemon clamps it.
         limit: u32,
+        /// Accept partial or previous results during a scan with search_details.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        progressive: Option<bool>,
     },
     /// Stream one file's bytes as binary `blob_chunk` frames (ADR-256).
     ///
@@ -4753,6 +4757,7 @@ mod tests {
                     workspace: "/w".into(),
                     query: "a".into(),
                     limit: 10,
+                    progressive: None,
                 },
                 Files,
             ),

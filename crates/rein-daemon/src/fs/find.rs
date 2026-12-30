@@ -6,7 +6,7 @@
 //! (`node_modules`, a Rust `target`), so while a workspace is watched every
 //! file that appears in the list's scope is heard of.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use tokio::sync::broadcast::error::TryRecvError;
 use unicode_normalization::UnicodeNormalization as _;
 
 use super::watcher::{self, FsChange};
-use super::{relative_of, search};
+use super::{PickerRoot, relative_of, search};
 
 /// Most files one workspace's list holds.
 const MAX_FILES: usize = 200_000;
@@ -40,7 +40,7 @@ const MAX_MATCHES: usize = 500;
 const MAX_MATCH_BYTES: usize = 64 * 1024;
 
 /// Every file of one workspace, as workspace-relative paths.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct FileList {
     /// The paths one after another, each ended by a NUL, which no path holds.
     paths: String,
@@ -59,11 +59,22 @@ pub struct FoundFiles {
 
 impl FileList {
     /// Lists `root`. Links are left out: they may lead outside it.
-    pub(super) fn walk(root: &Path) -> Self {
+    #[cfg(test)]
+    fn walk(root: &Path) -> Self {
         Self::walk_up_to(root, MAX_FILES)
     }
 
+    #[cfg(test)]
     fn walk_up_to(root: &Path, max: usize) -> Self {
+        Self::scan(root, max, |_| {}, || true).unwrap()
+    }
+
+    fn scan(
+        root: &Path,
+        max: usize,
+        mut publish: impl FnMut(&Self),
+        active: impl Fn() -> bool,
+    ) -> Option<Self> {
         let walk = search::walker(root)
             .filter_entry(|entry| {
                 entry
@@ -74,7 +85,17 @@ impl FileList {
             .build();
         let mut list = Self::default();
         let mut files = 0;
-        for entry in walk.flatten() {
+        for (index, entry) in walk.enumerate() {
+            if index % 256 == 0 && !active() {
+                return None;
+            }
+            let Ok(entry) = entry else { continue };
+            let Some(path) = entry.path().to_str() else {
+                continue;
+            };
+            if cfg!(unix) && path.contains('\\') {
+                continue;
+            }
             if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                 continue;
             }
@@ -85,19 +106,36 @@ impl FileList {
             files += 1;
             list.paths.push_str(&relative_of(root, entry.path()));
             list.paths.push('\0');
+            // Copy a few bounded prefixes, never the whole growing list on
+            // every refresh or query.
+            if matches!(files, 1 | 128 | 2048 | 16384) && list.paths.len() <= 2 * 1024 * 1024 {
+                publish(&list);
+            }
         }
-        list
+        active().then_some(list)
     }
 
     /// The best matches for `query`, at most `limit`.
-    pub(super) fn find(&self, query: &str, limit: usize) -> FoundFiles {
+    #[cfg(test)]
+    fn find(&self, query: &str, limit: usize) -> FoundFiles {
+        self.find_while(query, limit, || true)
+    }
+
+    pub(super) fn find_while(
+        &self,
+        query: &str,
+        limit: usize,
+        active: impl Fn() -> bool,
+    ) -> FoundFiles {
         let mut needle = String::new();
         fold(query.trim(), &mut needle);
         let mut lower = String::new();
         let mut scored: Vec<(i64, &str)> = self
             .paths
             .split_terminator('\0')
-            .filter_map(|path| Some((score(&needle, path, &mut lower)?, path)))
+            .enumerate()
+            .take_while(|(i, _)| i % 256 != 0 || active())
+            .filter_map(|(_, path)| Some((score(&needle, path, &mut lower)?, path)))
             .collect();
         let order = |left: &(i64, &str), right: &(i64, &str)| {
             right
@@ -205,7 +243,8 @@ fn score(needle: &str, path: &str, lower: &mut String) -> Option<i64> {
 
 /// One kept list and what has been heard of its workspace since the walk began.
 struct Kept {
-    root: PathBuf,
+    root: PickerRoot,
+    partial: bool,
     list: Arc<FileList>,
     /// When the walk ended: a walk can take longer than a list is used for.
     walked: Instant,
@@ -218,8 +257,8 @@ impl Kept {
         loop {
             match self.changes.try_recv() {
                 Ok(change) => {
-                    self.changed |=
-                        change.workspace == self.root && change.change != FsChangeKind::Modified;
+                    self.changed |= change.workspace == self.root.path
+                        && change.change != FsChangeKind::Modified;
                 }
                 // Something was missed; it may have been here.
                 Err(TryRecvError::Lagged(_)) => self.changed = true,
@@ -249,11 +288,12 @@ impl FileLists {
     }
 
     /// The kept list of `root`, unless it is stale.
-    pub(super) fn get(&self, root: &Path) -> Option<Arc<FileList>> {
+    pub(super) fn get(&self, root: &PickerRoot) -> Option<Arc<FileList>> {
         let mut kept = self.lock();
-        let at = kept.iter().position(|entry| entry.root == root)?;
+        let at = kept.iter().position(|entry| &entry.root == root)?;
         let mut entry = kept.remove(at);
-        if !entry.usable() {
+        if entry.partial || !entry.usable() {
+            kept.push(entry);
             return None;
         }
         let list = Arc::clone(&entry.list);
@@ -261,32 +301,55 @@ impl FileLists {
         Some(list)
     }
 
-    /// Walks `root` and keeps its list. `changes` was subscribed before, so
-    /// what changes during the walk is noticed.
-    pub(super) fn walk(
-        &self,
-        root: &Path,
-        changes: broadcast::Receiver<FsChange>,
-    ) -> Arc<FileList> {
-        self.keep(root, changes, || FileList::walk(root))
+    pub(super) fn preview(&self, root: &PickerRoot) -> Arc<FileList> {
+        self.lock()
+            .iter()
+            .find(|entry| &entry.root == root)
+            .map(|entry| entry.list.clone())
+            .unwrap_or_default()
     }
 
-    /// [`Self::walk`] with the walk itself given, so a test can have a slow one.
-    fn keep(
+    pub(super) fn walk(
         &self,
-        root: &Path,
+        root: &PickerRoot,
         changes: broadcast::Receiver<FsChange>,
-        walk: impl FnOnce() -> FileList,
+        active: impl Fn() -> bool,
+    ) -> Option<Arc<FileList>> {
+        let list = FileList::scan(
+            &root.path,
+            MAX_FILES,
+            |prefix| {
+                self.store(root, changes.resubscribe(), prefix.clone(), true);
+            },
+            active,
+        )?;
+        Some(self.store(root, changes, list, false))
+    }
+
+    fn store(
+        &self,
+        root: &PickerRoot,
+        changes: broadcast::Receiver<FsChange>,
+        list: FileList,
+        partial: bool,
     ) -> Arc<FileList> {
-        let list = Arc::new(walk());
+        let list = Arc::new(list);
         let walked = Instant::now();
         let mut kept = self.lock();
-        kept.retain(|entry| entry.root != root);
+        if partial
+            && let Some(previous) = kept
+                .iter()
+                .find(|entry| &entry.root == root && !entry.partial)
+        {
+            return previous.list.clone();
+        }
+        kept.retain(|entry| &entry.root != root);
         if kept.len() >= MAX_LISTS {
             kept.remove(0);
         }
         kept.push(Kept {
-            root: root.to_path_buf(),
+            root: root.clone(),
+            partial,
             list: Arc::clone(&list),
             walked,
             changes,
@@ -407,13 +470,32 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_list_is_dropped_once_files_come_or_go() {
+    fn cold_prefixes_and_previous_snapshots_are_never_final_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = PickerRoot::open(dir.path().to_owned()).unwrap();
+        let lists = FileLists::default();
+        let (events, _) = broadcast::channel(8);
+        lists.store(&root, events.subscribe(), list(&["early"]), true);
+        assert!(lists.get(&root).is_none());
+        assert_eq!(lists.preview(&root).find("early", 1).paths, ["early"]);
+        lists.store(&root, events.subscribe(), list(&["early", "late"]), false);
+        lists.lock()[0].walked = Instant::now().checked_sub(UNCHANGED_FOR).unwrap();
+        assert!(lists.get(&root).is_none());
+        lists.store(&root, events.subscribe(), list(&["new"]), true);
+        assert_eq!(lists.preview(&root).find("late", 1).paths, ["late"]);
+        lists.store(&root, events.subscribe(), list(&["new"]), false);
+        assert!(lists.get(&root).unwrap().find("late", 1).paths.is_empty());
+    }
+
+    #[test]
+    fn a_kept_list_goes_stale_once_files_come_or_go() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         write(root, "a.txt");
         let (sender, _) = broadcast::channel(8);
         let lists = FileLists::default();
-        lists.walk(root, sender.subscribe());
+        let key = PickerRoot::open(root.to_owned()).unwrap();
+        lists.walk(&key, sender.subscribe(), || true).unwrap();
         let change = |workspace: &Path, change| FsChange {
             workspace: workspace.to_path_buf(),
             path: "a.txt".into(),
@@ -423,18 +505,18 @@ mod tests {
             lists.lock()[0].walked = Instant::now().checked_sub(by).expect("an earlier time");
         };
         age(CHANGED_FOR);
-        assert!(lists.get(root).is_some(), "nothing changed");
+        assert!(lists.get(&key).is_some(), "nothing changed");
         sender.send(change(root, FsChangeKind::Modified)).unwrap();
         sender
             .send(change(Path::new("/elsewhere"), FsChangeKind::Created))
             .unwrap();
-        assert!(lists.get(root).is_some(), "no file came or went here");
+        assert!(lists.get(&key).is_some(), "no file came or went here");
         sender.send(change(root, FsChangeKind::Created)).unwrap();
-        assert!(lists.get(root).is_none(), "a new file");
+        assert!(lists.get(&key).is_none(), "a new file");
 
-        lists.walk(root, sender.subscribe());
+        lists.walk(&key, sender.subscribe(), || true).unwrap();
         sender.send(change(root, FsChangeKind::Deleted)).unwrap();
-        assert!(lists.get(root).is_some(), "a walk this recent is reused");
+        assert!(lists.get(&key).is_some(), "a walk this recent is reused");
     }
 
     /// Whoever waited for a slow walk uses its list, although a file came
@@ -445,19 +527,25 @@ mod tests {
         let root = dir.path();
         let (sender, _) = broadcast::channel(8);
         let lists = FileLists::default();
-        lists.keep(root, sender.subscribe(), || {
-            sender
-                .send(FsChange {
-                    workspace: root.to_path_buf(),
-                    path: "new.txt".into(),
-                    change: FsChangeKind::Created,
-                })
-                .unwrap();
-            std::thread::sleep(CHANGED_FOR + Duration::from_millis(100));
-            list(&["a.txt"])
-        });
-        assert!(lists.get(root).is_some(), "the walk only just ended");
+        let key = PickerRoot::open(root.to_owned()).unwrap();
+        lists.store(
+            &key,
+            sender.subscribe(),
+            {
+                sender
+                    .send(FsChange {
+                        workspace: root.to_path_buf(),
+                        path: "new.txt".into(),
+                        change: FsChangeKind::Created,
+                    })
+                    .unwrap();
+                std::thread::sleep(CHANGED_FOR + Duration::from_millis(100));
+                list(&["a.txt"])
+            },
+            false,
+        );
+        assert!(lists.get(&key).is_some(), "the walk only just ended");
         lists.lock()[0].walked = Instant::now().checked_sub(CHANGED_FOR).unwrap();
-        assert!(lists.get(root).is_none(), "the new file is not in it");
+        assert!(lists.get(&key).is_none(), "the new file is not in it");
     }
 }
