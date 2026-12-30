@@ -1936,6 +1936,10 @@ fn a_running_pre_push_hook_is_cancellable_and_a_push_is_never_replayed() {
         cancel.cancel();
         let error = worker.join().unwrap().unwrap_err();
         assert!(error.to_string().contains("may have landed"), "{error}");
+        assert_eq!(
+            error.into_proto().code,
+            rein_protocol::ProtoErrorCode::DeliveryUnclear
+        );
     });
     assert_eq!(repo.read("hook.log"), "started\n");
     assert!(!ref_exists(bare.path(), "refs/heads/main"));
@@ -2527,6 +2531,10 @@ fn a_remote_changed_during_push_warns_that_the_push_may_have_landed() {
     );
     let error = push_blocking(repo.path(), true).unwrap_err();
     assert!(error.to_string().contains("may have landed"), "{error}");
+    assert_eq!(
+        error.into_proto().code,
+        rein_protocol::ProtoErrorCode::DeliveryUnclear
+    );
     assert_eq!(bare_head(bare.path(), "main"), repo.head());
 }
 
@@ -3781,6 +3789,10 @@ mod lock_retry_unix {
             error.to_string().contains("may or may not have reached"),
             "{error}"
         );
+        assert_eq!(
+            error.into_proto().code,
+            rein_protocol::ProtoErrorCode::DeliveryUnclear
+        );
     }
 
     #[test]
@@ -3797,6 +3809,10 @@ mod lock_retry_unix {
         assert!(
             error.to_string().contains("may or may not have reached"),
             "{error}"
+        );
+        assert_eq!(
+            error.into_proto().code,
+            rein_protocol::ProtoErrorCode::DeliveryUnclear
         );
     }
 
