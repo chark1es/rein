@@ -69,8 +69,16 @@ const RULES_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 
 
 #[derive(Default)]
 struct Snapshot {
-    pr: tokio::sync::OnceCell<Result<Value>>,
-    reviews: tokio::sync::OnceCell<Result<Vec<ForgeReview>>>,
+    pr: Arc<tokio::sync::OnceCell<Result<Value>>>,
+    reviews: Arc<tokio::sync::OnceCell<Result<Vec<ForgeReview>>>>,
+}
+
+fn pending<T>(part: &Arc<tokio::sync::OnceCell<T>>) -> Arc<tokio::sync::OnceCell<T>> {
+    if part.initialized() {
+        Arc::default()
+    } else {
+        part.clone()
+    }
 }
 
 type SnapshotKey = (String, Option<std::time::Instant>, bool, u64);
@@ -172,7 +180,7 @@ impl GitHubClient {
 
     // An account owns its own map. Ordinary panel requests share only
     // in-flight reads. No completed response survives the last reader.
-    fn snapshot(&self, repo: &ForgeRepoRef, number: u32, reviews_only: bool) -> Arc<Snapshot> {
+    fn snapshot(&self, repo: &ForgeRepoRef, number: u32) -> Arc<Snapshot> {
         let generation = READ.try_with(|(id, _)| *id).unwrap_or_default();
         let key = (
             format!("{}/pulls/{number}", self.repo_url(repo)),
@@ -183,17 +191,15 @@ impl GitHubClient {
         let mut map = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, snapshot| snapshot.strong_count() > 0);
         let slot = map.entry(key).or_default();
-        if let Some(snapshot) = slot.upgrade()
-            && (generation != 0
-                || if reviews_only {
-                    !snapshot.reviews.initialized()
-                } else {
-                    !snapshot.pr.initialized()
-                })
-        {
-            return snapshot;
-        }
-        let snapshot = Arc::new(Snapshot::default());
+        let snapshot = match slot.upgrade() {
+            // Only an explicit multi-section read may use finished parts.
+            Some(snapshot) if generation != 0 => return snapshot,
+            Some(previous) => Arc::new(Snapshot {
+                pr: pending(&previous.pr),
+                reviews: pending(&previous.reviews),
+            }),
+            None => Arc::new(Snapshot::default()),
+        };
         *slot = Arc::downgrade(&snapshot);
         let _ = READ.try_with(|(_, held)| {
             held.lock()
@@ -1124,7 +1130,7 @@ impl Forge for GitHubClient {
 
     async fn get_pr(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgePullRequest> {
         validate_repo(repo)?;
-        let snapshot = self.snapshot(repo, number, false);
+        let snapshot = self.snapshot(repo, number);
         let (value, reviews) = tokio::join!(
             snapshot.pr.get_or_init(|| self.fetch_pr(repo, number)),
             optional_read(
@@ -1177,7 +1183,7 @@ impl Forge for GitHubClient {
     async fn list_comments(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeCommentPage> {
         validate_repo(repo)?;
         let base = self.repo_url(repo);
-        let snapshot = self.snapshot(repo, number, true);
+        let snapshot = self.snapshot(repo, number);
         let url = format!("{base}/issues/{number}/comments?per_page=100");
         let (general, reviews, threads) = tokio::join!(
             self.get_all(&url, 5),
@@ -1211,7 +1217,7 @@ impl Forge for GitHubClient {
 
     async fn list_checks(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeChecks> {
         validate_repo(repo)?;
-        let snapshot = self.snapshot(repo, number, false);
+        let snapshot = self.snapshot(repo, number);
         let pr = snapshot
             .pr
             .get_or_init(|| self.fetch_pr(repo, number))
@@ -2187,5 +2193,30 @@ fn map_status_context(value: &Value) -> ForgeCheck {
         duration_ms: duration_ms(created_at.as_ref(), updated_at.as_ref()),
         started_at: created_at,
         completed_at: updated_at,
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_new_detail_read_shares_a_pending_head_but_not_finished_reviews() {
+        let client = GitHubClient::new("https://github.com", "", 120).unwrap();
+        let repo = ForgeRepoRef {
+            forge: ForgeKind::GitHub,
+            base_url: "https://github.com".into(),
+            owner: "test".into(),
+            repo: "repo".into(),
+        };
+        let first = client.snapshot(&repo, 7);
+        first.reviews.set(Ok(Vec::new())).unwrap();
+        let next = client.snapshot(&repo, 7);
+        assert!(Arc::ptr_eq(&first.pr, &next.pr));
+        assert!(!next.reviews.initialized());
+        next.pr.set(Ok(serde_json::Value::Null)).unwrap();
+        let last = client.snapshot(&repo, 7);
+        assert!(!last.pr.initialized());
+        assert!(Arc::ptr_eq(&next.reviews, &last.reviews));
     }
 }
