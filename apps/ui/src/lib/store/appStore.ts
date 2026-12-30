@@ -5431,13 +5431,16 @@ function noteRefusedBy(key: MachineKey): void {
   if (sshIdOf(key) === null) retryRefusedLater();
 }
 
-/** One this tab is connected to accepts this device, whatever another tab was told. */
-function endRefusalsOfConnected(): void {
+/**
+ * What another tab was told. One this tab is connected to accepts this device all the
+ * same; of any other nothing stays on the screen here either.
+ */
+function followRefusals(): void {
   for (const key of connectedMachines()) {
     if (sliceFor(key)?.connection.status === "online" && refuses(key)) noteAccepted(key);
   }
 }
-onRefusalsChange(endRefusalsOfConnected);
+onRefusalsChange(followRefusals);
 
 let sweepTimer: ReturnType<typeof setTimeout> | null = null;
 /** The longest a due deletion waits for the clock to be looked at again. */

@@ -103,12 +103,41 @@ const shared = sharedKey<Refusals>({
   format: (refusals) => (Object.keys(refusals).length === 0 ? null : JSON.stringify(refusals)),
 });
 
+/**
+ * Whether another tab signed this device out: the stored list is the next account's then
+ * (ADR-321). The cache says so; it is loaded after this.
+ */
+let isSignedOutElsewhere = () => false;
+
+export function setSignedOutElsewhere(ask: () => boolean): void {
+  isSignedOutElsewhere = ask;
+}
+
+/** What this tab knew last. After such a sign-out it goes on with that, and stores nothing. */
+let own: Refusals = NONE;
+let isApart = false;
+
 /** Read each time: another tab may have been refused, or accepted, meanwhile. */
-const read = shared.read;
+function read(): Refusals {
+  if (!isSignedOutElsewhere()) {
+    isApart = false;
+    own = shared.read();
+  } else if (!isApart) {
+    isApart = true;
+    // What storage did not take yet must not come there now.
+    shared.reset();
+  }
+  return own;
+}
 
 /** `next` can run again, on what storage turns out to hold. */
 function change(next: (latest: Refusals) => Refusals): void {
-  shared.change(next);
+  const latest = read();
+  if (isApart) own = next(latest);
+  else {
+    shared.change(next);
+    own = shared.read();
+  }
   announce();
 }
 
@@ -293,6 +322,10 @@ export function useRefusals(): Refusals {
 
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("storage", (event) => {
-    if (event.key === null || event.key === KEY) announce();
+    // The mark of a sign-out comes by another key.
+    if (event.key === null || event.key === KEY || isSignedOutElsewhere()) {
+      read();
+      announce();
+    }
   });
 }

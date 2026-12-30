@@ -16,6 +16,7 @@ import {
   refuses,
   setKeptDataTarget,
   setKnownComputers,
+  setSignedOutElsewhere,
 } from "./refusals";
 
 const ATLAS = "machine:atlas";
@@ -51,6 +52,43 @@ describe("what may be done with the data of a computer that refuses this device 
     expect(keptDataAccess(ATLAS, 999 + REFUSED_KEEP_MS)).toBe("hide");
     expect(keptDataAccess(ATLAS, 1_000 + REFUSED_KEEP_MS)).toBe("delete");
     expect(expiredTargets(1_000 + REFUSED_KEEP_MS)).toEqual([ATLAS]);
+  });
+
+  it("goes on for itself in a tab whose account another tab signed out", () => {
+    let isOut = false;
+    setSignedOutElsewhere(() => isOut);
+    const { localStorage } = window;
+    noteRefusal(ATLAS, about);
+    // The other tab clears the list for the next account.
+    isOut = true;
+    localStorage.removeItem("rein.refused.computers");
+    expect(refuses(ATLAS)).toBe(true);
+    noteRefusal("machine:orion", { name: "orion", host: null });
+    expect(refuses("machine:orion")).toBe(true);
+    noteAccepted(ATLAS);
+    expect(refuses(ATLAS)).toBe(false);
+    expect(localStorage.getItem("rein.refused.computers")).toBeNull();
+    // Somebody signs in here: the stored list is this tab's again.
+    isOut = false;
+    expect(refuses("machine:orion")).toBe(false);
+    setSignedOutElsewhere(() => false);
+  });
+
+  it("stores nothing after that which storage had refused before", () => {
+    let isOut = false;
+    setSignedOutElsewhere(() => isOut);
+    const { localStorage } = window;
+    const setItem = vi.spyOn(localStorage, "setItem").mockImplementation(() => {
+      throw new Error("full");
+    });
+    noteRefusal(ATLAS, about);
+    isOut = true;
+    expect(refuses(ATLAS)).toBe(true);
+    setItem.mockRestore();
+    isOut = false;
+    expect(refuses(ATLAS)).toBe(false);
+    expect(localStorage.getItem("rein.refused.computers")).toBeNull();
+    setSignedOutElsewhere(() => false);
   });
 
   it("starts over with one connection the computer accepts", () => {
