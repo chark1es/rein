@@ -767,7 +767,7 @@ describe("what the panel sends is what it shows", () => {
     expect(note?.querySelector("button")?.textContent).toBe("Look again");
     // Beside the files, which are still there, and limited in height.
     expect(note?.contains(screen.getByText("src/widget.ts"))).toBe(false);
-    const css = readFileSync(new URL("../../styles/projectDialogs.css", import.meta.url), "utf8");
+    const css = readFileSync("src/styles/projectDialogs.css", "utf8");
     const rule = /\.q-git-notes \{([^}]*)\}/.exec(css)?.[1];
     expect(rule).toMatch(/max-height: \d+px/);
     expect(rule).toMatch(/overflow: auto/);
