@@ -9,7 +9,7 @@
  * same rule, each in a database of its own.
  */
 
-import { endRefusals, expiredTargets, noteLeft, targetExpired } from "../refusals";
+import { endRefusals, expiredTargets, forgetRefusal, noteLeft, targetExpired } from "../refusals";
 import { IMAGES, indexedDbBackend } from "./backend";
 import type { Pass } from "./fence";
 import { tellThreadsForgotten } from "./forgotten";
@@ -226,7 +226,7 @@ export async function forgetSavedThreads(): Promise<void> {
  * replaces it.
  */
 export async function forgetSavedTarget(target: string): Promise<void> {
-  endRefusals((refused) => refused === target);
+  forgetRefusal(target);
   const work = forgetWorkOf(target, null);
   tellThreadsForgotten((forgotten) => forgotten === target);
   // Storage that refuses the delete refused the writes too.

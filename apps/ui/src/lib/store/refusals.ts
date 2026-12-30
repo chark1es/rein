@@ -226,6 +226,15 @@ export function noteAccepted(computer: MachineKey): void {
   endRefusals((target) => target === targetOf(computer));
 }
 
+/**
+ * What was saved of `target` goes: so does its record, but not the one that
+ * another pairing took its place. That one names the words left for it, and the
+ * transport forgets a replaced pairing once more with every handshake.
+ */
+export function forgetRefusal(target: string): void {
+  endRefusals((refused) => refused === target && read()[target]?.replaced !== true);
+}
+
 /** Ends the record of each target `gone` picks: its data went another way, or is back. */
 export function endRefusals(gone: (target: string) => boolean): void {
   const refusals = read();
