@@ -177,6 +177,7 @@ pub(super) enum Kind {
     Listing,
     Browse,
     Project,
+    CancelClone,
     Import,
     Forge,
     Tools,
@@ -205,6 +206,7 @@ impl<'a> Job<'a> {
             | FsRename { host, .. } => (Kind::Write, Some(host)),
             ScanSessionImports { host } | ImportSessions { host, .. } => (Kind::Import, Some(host)),
             BrowseDirectories { host, .. } => (Kind::Browse, Some(host)),
+            CancelProjectClone { host, .. } => (Kind::CancelClone, Some(host)),
             request if handlers::projects::host(request).is_some() => {
                 (Kind::Project, handlers::projects::host(request))
             }
@@ -333,6 +335,8 @@ pub(super) struct Work {
     active: Vec<Access>,
     pub(super) pages: Tail,
     projects: Tail,
+    cancel_slots: Arc<Semaphore>,
+    cancel_input: Arc<Semaphore>,
     slots: Arc<Semaphore>,
     requests: Arc<Semaphore>,
     pub(super) replies: Arc<Semaphore>,
@@ -348,6 +352,8 @@ impl Default for Work {
             active: Vec::new(),
             pages: None,
             projects: None,
+            cancel_slots: Arc::new(Semaphore::new(4)),
+            cancel_input: Arc::new(Semaphore::new(64 * 1024)),
             slots: Arc::new(Semaphore::new(32)),
             requests: Arc::new(Semaphore::new(BYTES)),
             replies: Arc::new(Semaphore::new(BYTES)),
@@ -363,6 +369,31 @@ type Permits = (
 );
 
 impl Work {
+    // Cancelling a known clone touches no registry state and cannot
+    // wait on an offline drive or compete with the ordinary read budget.
+    fn admit(&self, kind: Kind, size: usize) -> Option<Permits> {
+        let (slots, requests) = if matches!(kind, Kind::CancelClone) {
+            (&self.cancel_slots, &self.cancel_input)
+        } else {
+            (&self.slots, &self.requests)
+        };
+        Some((
+            slots.clone().try_acquire_owned().ok()?,
+            requests
+                .clone()
+                .try_acquire_many_owned(size.try_into().ok()?)
+                .ok()?,
+        ))
+    }
+
+    fn order(&mut self, kind: Kind) -> (Tail, Option<oneshot::Sender<()>>) {
+        match kind {
+            Kind::History => append(&mut self.pages),
+            Kind::Project => append(&mut self.projects),
+            _ => (None, None),
+        }
+    }
+
     pub(super) fn turn(&mut self, write: bool) -> Turn {
         self.active.retain(|item| item.root.has_changed().is_ok());
         let before = self
@@ -974,23 +1005,10 @@ impl Connection {
             Err(error) => return Some(error_frame(id, error)),
         };
         let work = &mut self.reads;
-        let Ok(slot) = work.slots.clone().try_acquire_owned() else {
+        let Some((slot, input)) = work.admit(kind, size) else {
             return Some(busy(id));
         };
-        let Ok(input) = work
-            .requests
-            .clone()
-            .try_acquire_many_owned(u32::try_from(size).ok().unwrap_or(u32::MAX))
-        else {
-            return Some(busy(id));
-        };
-        let (previous, done) = if matches!(kind, Kind::History) {
-            append(&mut work.pages)
-        } else if matches!(kind, Kind::Project) {
-            append(&mut work.projects)
-        } else {
-            (None, None)
-        };
+        let (previous, done) = work.order(kind);
         let write = durable_write(&body);
         let permission = gate.work_permission(&body);
         let file_turn = workspace(&body).map(|path| (work.turn(write), path.to_owned()));
@@ -1041,7 +1059,7 @@ impl Connection {
                     Kind::Import => {
                         handlers::import::deferred(&state.import, body, || gate.check()).await
                     }
-                    Kind::Project => {
+                    Kind::Project | Kind::CancelClone => {
                         handlers::projects::deferred(state.projects.clone(), body).await
                     }
                     Kind::Browse => {
@@ -1212,6 +1230,32 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_has_room_and_no_predecessor_even_with_a_stuck_project_list() {
+        let mut work = Work::default();
+        let (_, held) = work.order(Kind::Project);
+        let _slots = work.slots.clone().try_acquire_many_owned(32).unwrap();
+        let _bytes = work
+            .requests
+            .clone()
+            .try_acquire_many_owned(BYTES as u32)
+            .unwrap();
+        let request = ClientRequest::CancelProjectClone {
+            host: rein_protocol::HostId::new("here"),
+            clone_id: "cln_running".into(),
+        };
+        let kind = Job::of(&request).unwrap().kind;
+        assert!(work.admit(kind, 100).is_some());
+        assert!(work.order(kind).0.is_none());
+        assert!(work.admit(Kind::Project, 100).is_none());
+        let mut next = work.order(Kind::Project).0.unwrap();
+        assert!(matches!(
+            next.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(held);
+    }
 
     #[tokio::test]
     async fn abandoned_reads_keep_the_worker_limit_until_the_syscall_returns() {

@@ -112,6 +112,8 @@ pub struct ProjectService {
     /// The managed folder the person chose; `None` is `~/rein`.
     managed_root: std::sync::Mutex<Option<PathBuf>>,
     clones: std::sync::Mutex<BTreeMap<String, CloneJob>>,
+    // Serializes destination reservation with reclaim, never with Cancel.
+    destinations: std::sync::Mutex<()>,
     /// [`UNFINISHED_FILE`], as loaded and kept up to date.
     unfinished: std::sync::Mutex<Vec<Unfinished>>,
     clone_events: broadcast::Sender<ProjectCloneEvent>,
@@ -158,6 +160,7 @@ impl ProjectService {
             unfinished: std::sync::Mutex::new(unfinished),
             managed_root: std::sync::Mutex::new(file.managed_root.map(PathBuf::from)),
             clones: std::sync::Mutex::new(BTreeMap::new()),
+            destinations: std::sync::Mutex::new(()),
             clone_events: broadcast::channel(256).0,
             #[cfg(test)]
             clone_config: None,
@@ -690,6 +693,7 @@ impl ProjectService {
         let (cancel, cancel_rx) = watch::channel(false);
         let (ended_tx, ended) = watch::channel(false);
         {
+            let _reservation = lock(&self.destinations);
             let mut jobs = lock(&self.clones);
             prune(&mut jobs);
             // Checked again under the lock: two starts for one folder race.
@@ -794,7 +798,7 @@ impl ProjectService {
 
     /// Removes rein's own half-finished clone so a new clone can go there.
     ///
-    /// The check and the removal happen under the clone list's lock, the
+    /// The check and the removal happen under the destination lock, the
     /// lock a new clone is registered under, so a folder that belongs to a
     /// running clone (one that started after the caller looked) is never
     /// removed.
@@ -806,10 +810,13 @@ impl ProjectService {
         if !holds_only_git(&leftover.path) {
             return false;
         }
-        let jobs = lock(&self.clones);
-        if jobs.values().any(|job| {
-            job.clone.state == CloneState::Running && same_folder(&job.path, &leftover.path)
-        }) {
+        let _reservation = lock(&self.destinations);
+        let running: Vec<_> = lock(&self.clones)
+            .values()
+            .filter(|job| job.clone.state == CloneState::Running)
+            .map(|job| job.path.clone())
+            .collect();
+        if running.iter().any(|path| same_folder(path, &leftover.path)) {
             return false;
         }
         if self.refuse_chats_root(&leftover.path).is_err() {
