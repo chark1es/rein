@@ -47,14 +47,7 @@ export function boundViewed(prs: ViewedPrs, max = MAX_VIEWED_FILES): ViewedPrs {
 const listeners = new Set<() => void>();
 const setting = storedSetting<ViewedPrs>({
   key: VIEWED_KEY,
-  read: () => {
-    try {
-      return parseViewed(window.localStorage.getItem(VIEWED_KEY));
-    } catch {
-      return {};
-    }
-  },
-  write: (value) => window.localStorage.setItem(VIEWED_KEY, JSON.stringify(value)),
+  parse: parseViewed,
   onChange: () => {
     for (const listener of listeners) listener();
   },

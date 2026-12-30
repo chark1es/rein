@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DRAFT_MAX_AGE_MS } from "./drafts";
+import { isBusy } from "./platform/otaSafeApply";
 import { createSideDrafts } from "./sideDrafts";
 import { endRefusals, noteRefusal } from "./store/refusals";
 
@@ -37,6 +38,21 @@ describe("side drafts", () => {
     expect(store().read(["h", "t"])).toBeNull();
     window.dispatchEvent(new Event("pagehide"));
     expect(store().read(["h", "t"])).toBe("typed");
+  });
+
+  it("hold a reload back while storage refuses them", () => {
+    const drafts = store();
+    drafts.write(["h", "t"], "typed");
+    // Stored when asked, so there is nothing to lose.
+    expect(isBusy()).toBe(false);
+    expect(store().read(["h", "t"])).toBe("typed");
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    drafts.write(["h", "t"], "typed more");
+    expect(isBusy()).toBe(true);
+    full.mockRestore();
+    expect(isBusy()).toBe(false);
   });
 
   it("are dropped after a month, and when they cannot be read", () => {

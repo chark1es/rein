@@ -7,14 +7,8 @@ const listeners = new Set<() => void>();
 // Presentation is local to this device and independent of the machine being read.
 const grouped = storedSetting<boolean>({
   key,
-  read: () => {
-    try {
-      return window.localStorage.getItem(key) !== "false";
-    } catch {
-      return true;
-    }
-  },
-  write: (value) => window.localStorage.setItem(key, String(value)),
+  parse: (stored) => stored !== "false",
+  format: String,
   onChange: () => {
     for (const listener of listeners) listener();
   },

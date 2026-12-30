@@ -18,6 +18,7 @@
  */
 
 import type { HostSummary, MachineColor, ThreadSummary } from "@/gen";
+import { changeKey, readKey, recordIn } from "../sharedKey";
 import { type PatchedThreads, shownThreads } from "./pendingPatches";
 
 /**
@@ -376,22 +377,18 @@ function storage(): Storage | null {
   }
 }
 
-function readRecord(key: string): Record<string, unknown> {
-  try {
-    const raw = storage()?.getItem(key);
-    const parsed: unknown = raw ? JSON.parse(raw) : {};
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
+/** Notes `value` for one computer, null for nothing; what is noted for the others stays. */
+function noteFor(key: string, machine: MachineKey, value: boolean | string | null): void {
+  changeKey(key, (stored) => {
+    const { [machine]: _before, ...others } = recordIn(stored);
+    return JSON.stringify(value === null ? others : { ...others, [machine]: value });
+  });
 }
 
 /** The last answer each computer gave about being usually on. */
 export function readAlwaysOn(): Record<MachineKey, boolean> {
   const out: Record<MachineKey, boolean> = {};
-  for (const [key, value] of Object.entries(readRecord(ALWAYS_ON_KEY))) {
+  for (const [key, value] of Object.entries(recordIn(readKey(ALWAYS_ON_KEY) ?? null))) {
     if (typeof value === "boolean") out[key] = value;
   }
   return out;
@@ -399,14 +396,8 @@ export function readAlwaysOn(): Record<MachineKey, boolean> {
 
 /** Remembers a computer's answer; `null` forgets it. */
 export function writeAlwaysOn(key: MachineKey, alwaysOn: boolean | null): void {
-  const record = readAlwaysOn();
-  if (alwaysOn === null) delete record[key];
-  else record[key] = alwaysOn;
-  try {
-    storage()?.setItem(ALWAYS_ON_KEY, JSON.stringify(record));
-  } catch {
-    // The answer is asked again at the next hello.
-  }
+  // Not stored, the answer is asked again at the next hello.
+  noteFor(ALWAYS_ON_KEY, key, alwaysOn);
 }
 
 const MACHINE_COLORS_KEY = "rein.machines.colors";
@@ -422,7 +413,7 @@ const COLOR_NAMES: ReadonlySet<string> = new Set<MachineColor>([
 /** The colour each computer last said it wears (ADR-150). */
 export function readMachineColors(): Record<MachineKey, MachineColor> {
   const out: Record<MachineKey, MachineColor> = {};
-  for (const [key, value] of Object.entries(readRecord(MACHINE_COLORS_KEY))) {
+  for (const [key, value] of Object.entries(recordIn(readKey(MACHINE_COLORS_KEY) ?? null))) {
     if (typeof value === "string" && COLOR_NAMES.has(value)) out[key] = value as MachineColor;
   }
   return out;
@@ -430,14 +421,8 @@ export function readMachineColors(): Record<MachineKey, MachineColor> {
 
 /** Remembers a computer's colour; `null` forgets it. */
 export function writeMachineColor(key: MachineKey, color: MachineColor | null): void {
-  const record = readMachineColors();
-  if (color === null) delete record[key];
-  else record[key] = color;
-  try {
-    storage()?.setItem(MACHINE_COLORS_KEY, JSON.stringify(record));
-  } catch {
-    // The colour is said again at the next hello.
-  }
+  // Not stored, the colour is said again at the next hello.
+  noteFor(MACHINE_COLORS_KEY, key, color);
 }
 
 /** The computer the last new thread was started on, on this device. */

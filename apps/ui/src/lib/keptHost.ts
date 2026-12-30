@@ -473,6 +473,15 @@ export function threadPlace(host: string, threadId: string): [host: string, thre
 }
 
 /**
+ * {@link threadPlace} for words that are read or written after a wait. Asked for at
+ * the press, it names that same place from then on, whichever computer is in front.
+ */
+export function fixedThreadPlace(host: string, threadId: string): [host: string, id: string] {
+  const [place, id] = threadPlace(host, threadId);
+  return [storedHost(place), id];
+}
+
+/**
  * The host the next thread's words are kept under, on the computer in front. Asked
  * for once, when a box opens on it: from then on the answer is its place, and
  * another computer of the same name is another one.

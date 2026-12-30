@@ -99,14 +99,7 @@ export function parseReviews(raw: string | null): DraftReviews {
 const listeners = new Set<() => void>();
 const setting = storedSetting<DraftReviews>({
   key: REVIEWS_KEY,
-  read: () => {
-    try {
-      return parseReviews(window.localStorage.getItem(REVIEWS_KEY));
-    } catch {
-      return {};
-    }
-  },
-  write: (value) => window.localStorage.setItem(REVIEWS_KEY, JSON.stringify(value)),
+  parse: parseReviews,
   onChange: () => {
     for (const listener of listeners) listener();
     askBeforeLeaving(!setting.isStored());
@@ -133,7 +126,10 @@ function change(key: string, next: (review: DraftReview) => DraftReview): void {
   setting.update(changed(key, next));
 }
 
-/** Writes a comment into the review. False, with nothing changed, when storage refuses it. */
+/**
+ * Writes a comment into the review. False, with nothing changed, when storage refuses
+ * it or does not say which reviews it has: written then, it would replace them.
+ */
 function write(key: string, forNow: boolean, next: (review: DraftReview) => DraftReview): boolean {
   if (!forNow) return setting.save(changed(key, next));
   change(key, next);
@@ -152,6 +148,8 @@ export function forgetReviews(
   const there = only && prKey({ ...only, owner: "", repo: "" }, 0).slice(0, -"/#0".length);
   const gone = (key: string) =>
     isOwned(key) ? ownerOf(key) === account : there !== null && key.startsWith(there);
+  // The page may not have been able to read them when it opened.
+  setting.sync();
   if (!Object.keys(setting.get()).some(gone)) return;
   setting.update((latest) =>
     Object.fromEntries(Object.entries(latest).filter(([key]) => !gone(key))),
@@ -243,11 +241,14 @@ export function useDraftReview(pull: string, account?: string | null): ReviewDra
   );
   const lines = useMemo<DraftLines>(
     () => ({
-      add: (comment, forNow = false) =>
-        write(key, forNow, (before) => ({
+      add: (comment, forNow = false) => {
+        // Named once: the change can run again on what storage turns out to hold.
+        const added = { ...comment, id: draftId() };
+        return write(key, forNow, (before) => ({
           ...before,
-          comments: [...before.comments, { ...comment, id: draftId() }],
-        })),
+          comments: [...before.comments, added],
+        }));
+      },
       edit: (id, body, forNow = false) =>
         write(key, forNow, (before) => ({
           ...before,

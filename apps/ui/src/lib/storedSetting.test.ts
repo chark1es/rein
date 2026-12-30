@@ -1,13 +1,20 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { toggleFavorite } from "@/features/models/favorites";
 import {
   getNotificationSettings,
   reloadNotificationSettings,
   setNotificationSetting,
 } from "@/features/notifications/settings";
 import { getProjectsState, setProjectSort, setThreadSort } from "@/features/projects/store";
+import { removeMachineHere } from "@/features/remote/removedMachines";
+import { toggleGroup } from "@/features/threads/groups";
 import { applyRebind, bindingFor, reloadKeybindings } from "@/lib/keybindings";
+import { changeKey, readKey } from "@/lib/sharedKey";
+import { noteKeptComputer } from "@/lib/store/keptComputers";
+import { writeMachineColor } from "@/lib/store/machines";
+import { noteRefusal } from "@/lib/store/refusals";
 import { storedSetting } from "@/lib/storedSetting";
 import {
   reloadThreadRowLayout,
@@ -31,6 +38,14 @@ function stored(key: string): unknown {
   return raw === null ? null : JSON.parse(raw);
 }
 
+const numbers = (raw: string | null) => JSON.parse(raw ?? "{}") as Record<string, number>;
+
+/** Storage refuses every call of one kind until the answer is restored. */
+const refuse = (call: "getItem" | "setItem") =>
+  vi.spyOn(Storage.prototype, call).mockImplementation(() => {
+    throw new Error("the disk is busy");
+  });
+
 beforeEach(() => {
   window.localStorage.clear();
   reloadKeybindings();
@@ -40,6 +55,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   window.localStorage.clear();
 });
 
@@ -48,8 +64,7 @@ describe("storedSetting", () => {
     let changes = 0;
     const setting = storedSetting<Record<string, number>>({
       key,
-      read: () => (stored(key) as Record<string, number> | null) ?? {},
-      write: (value) => window.localStorage.setItem(key, JSON.stringify(value)),
+      parse: numbers,
       onChange: () => {
         changes += 1;
       },
@@ -78,46 +93,123 @@ describe("storedSetting", () => {
   });
 
   it("keeps a change storage refused for the session, and builds on it", () => {
-    let refuse = true;
-    const setting = storedSetting<Record<string, number>>({
-      key: "test.refused",
-      read: () => (stored("test.refused") as Record<string, number> | null) ?? {},
-      write: (value) => {
-        if (refuse) throw new Error("quota");
-        window.localStorage.setItem("test.refused", JSON.stringify(value));
-      },
-      onChange: () => undefined,
-    });
+    const { setting } = counter("test.refused");
+    const full = refuse("setItem");
     setting.update((latest) => ({ ...latest, a: 1 }));
     expect(setting.get()).toEqual({ a: 1 });
-    refuse = false;
+    full.mockRestore();
     setting.update((latest) => ({ ...latest, b: 2 }));
     expect(stored("test.refused")).toEqual({ a: 1, b: 2 });
   });
 
   it("saves all or nothing: a refused change is not made", () => {
-    let refuse = false;
-    const setting = storedSetting<Record<string, number>>({
-      key: "test.saved",
-      read: () => (stored("test.saved") as Record<string, number> | null) ?? {},
-      write: (value) => {
-        if (refuse) throw new Error("quota");
-        window.localStorage.setItem("test.saved", JSON.stringify(value));
-      },
-      onChange: () => undefined,
-    });
+    const { setting } = counter("test.saved");
     expect(setting.save((latest) => ({ ...latest, a: 1 }))).toBe(true);
-    refuse = true;
+    const full = refuse("setItem");
     expect(setting.save((latest) => ({ ...latest, b: 2 }))).toBe(false);
     expect(setting.get()).toEqual({ a: 1 });
     expect(setting.isStored()).toBe(true);
     // What was taken for the session goes along with the next save that works.
     setting.update((latest) => ({ ...latest, c: 3 }));
     expect(setting.isStored()).toBe(false);
-    refuse = false;
+    full.mockRestore();
     expect(setting.save((latest) => ({ ...latest, b: 2 }))).toBe(true);
     expect(stored("test.saved")).toEqual({ a: 1, b: 2, c: 3 });
     expect(setting.isStored()).toBe(true);
+  });
+});
+
+describe("a store that does not say what it holds", () => {
+  it("is not taken for an empty one: nothing is written over what is there", () => {
+    window.localStorage.setItem("test.unread", '{"a":1,"b":2}');
+    const busy = refuse("getItem");
+    const setting = storedSetting({
+      key: "test.unread",
+      parse: numbers,
+      onChange: () => undefined,
+    });
+    expect(setting.save((latest) => ({ ...latest, c: 3 }))).toBe(false);
+    expect(setting.get()).toEqual({});
+    // Taken for this session, it is shown, and goes on top of the rest later.
+    setting.update((latest) => ({ ...latest, b: 5 }));
+    expect(setting.get()).toEqual({ b: 5 });
+    expect(setting.isStored()).toBe(false);
+    busy.mockRestore();
+    expect(stored("test.unread")).toEqual({ a: 1, b: 2 });
+    setting.update((latest) => ({ ...latest, d: 4 }));
+    expect(stored("test.unread")).toEqual({ a: 1, b: 5, d: 4 });
+    expect(setting.get()).toEqual({ a: 1, b: 5, d: 4 });
+    expect(setting.isStored()).toBe(true);
+  });
+
+  it("keeps the shortcuts that are bound when one is changed then", () => {
+    otherTabWrites("rein.keybindings", { "thread.new": "mod+shift+u" });
+    const busy = refuse("getItem");
+    expect(applyRebind("palette.toggle", "mod+shift+y")).toEqual({ ok: true });
+    busy.mockRestore();
+    expect(bindingFor("palette.toggle")).toBe("mod+shift+y");
+    expect(stored("rein.keybindings")).toEqual({ "thread.new": "mod+shift+u" });
+    expect(applyRebind("theme.toggle", "mod+alt+y")).toEqual({ ok: true });
+    expect(stored("rein.keybindings")).toEqual({
+      "thread.new": "mod+shift+u",
+      "palette.toggle": "mod+shift+y",
+      "theme.toggle": "mod+alt+y",
+    });
+  });
+
+  it("changes no key, also where access to the storage itself throws", () => {
+    window.localStorage.setItem("test.key", "[1]");
+    const change = vi.fn(() => "[2]");
+    const blocked = vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
+      throw new DOMException("denied", "SecurityError");
+    });
+    expect(readKey("test.key")).toBeUndefined();
+    expect(changeKey("test.key", change)).toBe(false);
+    blocked.mockRestore();
+    const busy = refuse("getItem");
+    expect(changeKey("test.key", change)).toBe(false);
+    busy.mockRestore();
+    expect(change).not.toHaveBeenCalled();
+    expect(changeKey("test.key", change)).toBe(true);
+    expect(readKey("test.key")).toBe("[2]");
+    expect(changeKey("test.key", () => null)).toBe(true);
+    expect(readKey("test.key")).toBeNull();
+  });
+
+  // One of each kind of place that changes a part of what a key holds.
+  it.each<[string, string, unknown, () => void]>([
+    [
+      "a computer's colour",
+      "rein.machines.colors",
+      { a: "teal" },
+      () => writeMachineColor("b", "rose"),
+    ],
+    ["closed groups", "rein.threadGroups.closed", ["g_1"], () => toggleGroup("g_2")],
+    ["removed computers", "rein.machines.removed", ["m_1"], () => removeMachineHere("m_2")],
+    [
+      "starred models",
+      "rein.modelFavorites.v1",
+      [{ provider: "p", model: "a" }],
+      () => toggleFavorite("p", "b"),
+    ],
+    [
+      "computers that refuse",
+      "rein.refused.computers",
+      { "machine:a": { computer: "machine:a", since: 1, name: "a", host: null } },
+      () => noteRefusal("machine:b", { name: "b", host: null }),
+    ],
+    [
+      "computers known by their words",
+      "rein.kept.computers",
+      { "machine:a": { proofs: ["machine:a"], way: "machine:a", name: "a", hosts: [], at: 1 } },
+      () => noteKeptComputer(["machine:b"], { way: "machine:b", name: "b", hosts: [] }),
+    ],
+  ])("loses no %s", (_what, key, held, change) => {
+    otherTabWrites(key, held);
+    const busy = refuse("getItem");
+    change();
+    busy.mockRestore();
+    expect(stored(key)).toEqual(held);
   });
 });
 
@@ -133,16 +225,19 @@ describe("a full store", () => {
       }),
     );
     // Storage refuses the setting while a spare copy takes the room.
-    const setting = storedSetting<Record<string, number>>({
-      key: "test.full",
-      read: () => (stored("test.full") as Record<string, number> | null) ?? {},
-      write: (value) => {
-        if (window.localStorage.getItem(tray)?.includes('"data"')) throw new Error("quota");
-        window.localStorage.setItem("test.full", JSON.stringify(value));
-      },
-      onChange: () => undefined,
+    const setting = storedSetting({ key: "test.full", parse: numbers, onChange: () => undefined });
+    const setItem = Storage.prototype.setItem;
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      const isFull = this.getItem(tray)?.includes('"data"');
+      if (key === "test.full" && isFull) throw new DOMException("full", "QuotaExceededError");
+      setItem.call(this, key, value);
     });
     setting.update((latest) => ({ ...latest, a: 1 }));
+    full.mockRestore();
     expect(stored("test.full")).toEqual({ a: 1 });
     expect(stored(tray)).toEqual({
       updatedAt: 1,

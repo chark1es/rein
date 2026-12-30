@@ -44,14 +44,7 @@ const listeners = new Set<() => void>();
 
 const setting = storedSetting<Choices>({
   key: ROUTES_KEY,
-  read: () => {
-    try {
-      return parseChoices(window.localStorage.getItem(ROUTES_KEY));
-    } catch {
-      return {};
-    }
-  },
-  write: (value) => window.localStorage.setItem(ROUTES_KEY, JSON.stringify(value)),
+  parse: parseChoices,
   onChange: () => {
     for (const listener of listeners) listener();
   },

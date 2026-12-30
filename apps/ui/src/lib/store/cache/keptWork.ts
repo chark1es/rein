@@ -690,8 +690,10 @@ export type KeptEntry<T> = {
  * - `gone`: another window claimed or removed it first.
  * - `changed`: another window changed it, and nothing was changed here. This one
  *   shows those words in a moment.
+ * - `unsure`: storage did not answer, or refused the claim, and another window can
+ *   have the entry. It must not be handed on.
  */
-export type Claimed = "mine" | "gone" | "changed";
+export type Claimed = "mine" | "gone" | "changed" | "unsure";
 
 export type KeptWork<T> = {
   /** The stored entries whose key starts with `parts`, oldest first. */
@@ -712,7 +714,11 @@ export type KeptWork<T> = {
   purge: (owner: WorkOwner, parts: readonly string[]) => void;
   /** Whether the last value written is stored, so that a reload finds it. */
   holds: (owner: WorkOwner, parts: readonly string[]) => boolean;
-  /** Claims entries for this window, to hand them on: whether each is still its to give. */
+  /**
+   * Claims entries for this window, to hand them on: whether each is still its to
+   * give. Never rejects. Without an answer only an entry whose row was never read
+   * or written here is `mine`.
+   */
   claim: (owner: WorkOwner, entries: readonly (readonly string[])[]) => Promise<Claimed[]>;
   /** Writes what waits; settles once each write landed or was refused. */
   flush: () => Promise<void>;
@@ -733,6 +739,8 @@ type Options<T> = {
    * as {@link KeptEntry.take} does.
    */
   onElsewhere?: (hostKey: string, parts: string[], value: T | null) => boolean;
+  /** The entry another one is about: writing that one starts the month of this one anew. */
+  renews?: (parts: readonly string[]) => readonly string[] | null;
   /** The person threw an entry away from the list of what was not sent. */
   onDiscard?: (hostKey: string, parts: string[]) => void;
 };
@@ -743,7 +751,16 @@ type Options<T> = {
  */
 export function createKeptWork<T>(
   kind: string,
-  { maxChars, sizeOf, mayKeep = () => true, split, join, onElsewhere, onDiscard }: Options<T>,
+  {
+    maxChars,
+    sizeOf,
+    mayKeep = () => true,
+    split,
+    join,
+    onElsewhere,
+    renews,
+    onDiscard,
+  }: Options<T>,
 ): KeptWork<T> {
   type Pending = { owner: WorkOwner; value: T | null; whoever?: boolean };
   /** Values not stored yet, and entries not removed yet (null). */
@@ -751,6 +768,12 @@ export function createKeptWork<T>(
   const saving = new Map<string, { entry: Pending; done: Promise<void> }>();
   /** The revision of the row this page read or wrote, by key, and whose it is. */
   const seen = new Map<string, { revision: string; owner: Whose }>();
+  /**
+   * The entries another window can have: a row of theirs was read, or a write of one
+   * was tried, whatever became of it. Only for one that is not here it is certain
+   * that no other window knows it.
+   */
+  const shared = new Set<string>();
   /** When this page last changed an entry, in its own order of events. */
   const touched = new Map<string, number>();
   let clock = 0;
@@ -834,12 +857,19 @@ export function createKeptWork<T>(
           updatedAt: Date.now(),
           ...(isStripped ? { stripped: true } : {}),
         };
-        const words = split(value, partsOf(key)?.parts ?? []);
+        const parts = partsOf(key)?.parts ?? [];
+        const words = split(value, parts);
+        const about = renews?.(parts);
+        const renewed = about ? all.find((other) => other.key === keyOf(owner, about)) : undefined;
+        shared.add(key);
         const stored: WorkRow = { key, ...words, ...(isStripped ? { origin: null } : {}) };
         return {
           put: [
             { store: "workIndex", row },
             { store: "work", row: stored },
+            ...(renewed
+              ? [{ store: "workIndex" as const, row: { ...renewed, updatedAt: Date.now() } }]
+              : []),
           ],
         };
       });
@@ -903,6 +933,7 @@ export function createKeptWork<T>(
       .sort((a, b) => a.row.updatedAt - b.row.updatedAt)
       .flatMap(({ row, rest, value }) => {
         if (value === null) return [];
+        shared.add(row.key);
         const take = () => {
           if ((touched.get(row.key) ?? 0) > asOf) return false;
           seen.set(row.key, { revision: row.revision, owner });
@@ -929,6 +960,7 @@ export function createKeptWork<T>(
     if (row?.revision === seen.get(key)?.revision) return;
     seen.delete(key);
     const value = stored ? join(stored) : null;
+    if (row) shared.add(key);
     if (onElsewhere?.(at.hostKey, at.parts, value) && row) {
       seen.set(key, { revision: row.revision, owner: row });
     }
@@ -939,7 +971,7 @@ export function createKeptWork<T>(
       if (timer !== null) clearTimeout(timer);
       timer = null;
       waitingSince = null;
-      for (const map of [pending, saving, seen, touched]) map.clear();
+      for (const map of [pending, saving, seen, touched, shared]) map.clear();
     },
     forgotten(gone) {
       for (const [key, { owner }] of [...pending]) if (gone(owner)) pending.delete(key);
@@ -1021,31 +1053,40 @@ export function createKeptWork<T>(
     async claim(owner, entries) {
       await flush();
       const keys = entries.map((parts) => keyOf(owner, parts));
-      let answers = keys.map((): Claimed => "mine");
-      const generations = await owner.pass();
-      const claimed = await inTurn(({ backend }) =>
-        backend.change("workIndex", (rows) => {
-          if (!allows(rows, generations)) return null;
-          const all = work(rows);
-          const found = keys.map((key) => all.find((row) => row.key === key));
-          answers = found.map((row, place) => {
-            // Never stored: no other window knows of it.
-            if (!row) return seen.has(keys[place] ?? "") ? "gone" : "mine";
-            const isFree = !row.takenBy || row.takenBy === page;
-            if (!isFree && Date.now() - (row.takenAt ?? 0) < CLAIM_MS) return "gone";
-            // Words of its own that could not be stored beside the other window's.
-            return isSeen(row) || pending.has(row.key) ? "mine" : "changed";
-          });
-          const put = found.flatMap((row, place) => {
-            if (!row || answers[place] !== "mine" || !isSeen(row)) return [];
-            seen.set(row.key, { revision: row.revision, owner });
-            const taken = { ...row, takenBy: page, takenAt: Date.now() };
-            return [{ store: "workIndex" as const, row: taken }];
-          });
-          return { put };
-        }),
-      );
-      if (claimed) tellWindows(keys.filter((_, place) => answers[place] === "mine"));
+      const given: { answers?: Claimed[] } = {};
+      const ask = async () => {
+        const generations = await owner.pass();
+        return inTurn(({ backend }) =>
+          backend.change("workIndex", (rows) => {
+            if (!allows(rows, generations)) return null;
+            const all = work(rows);
+            const found = keys.map((key) => all.find((row) => row.key === key));
+            const answers = found.map((row, place): Claimed => {
+              // Never stored: no other window knows of it.
+              if (!row) return seen.has(keys[place] ?? "") ? "gone" : "mine";
+              const isFree = !row.takenBy || row.takenBy === page;
+              if (!isFree && Date.now() - (row.takenAt ?? 0) < CLAIM_MS) return "gone";
+              // Words of its own that could not be stored beside the other window's.
+              return isSeen(row) || pending.has(row.key) ? "mine" : "changed";
+            });
+            const put = found.flatMap((row, place) => {
+              if (!row || answers[place] !== "mine" || !isSeen(row)) return [];
+              seen.set(row.key, { revision: row.revision, owner });
+              const taken = { ...row, takenBy: page, takenAt: Date.now() };
+              return [{ store: "workIndex" as const, row: taken }];
+            });
+            given.answers = answers;
+            return { put };
+          }),
+        );
+      };
+      // Refused, or without an answer: then nothing says that the claim is there.
+      const isClaimed = await ask().catch(() => null);
+      const { answers } = given;
+      if (isClaimed === null || !answers) {
+        return keys.map((key) => (shared.has(key) ? "unsure" : "mine"));
+      }
+      if (isClaimed) tellWindows(keys.filter((_, place) => answers[place] === "mine"));
       return answers;
     },
     flush,

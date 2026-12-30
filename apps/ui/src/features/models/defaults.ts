@@ -31,9 +31,9 @@ function valid(row: Partial<DefaultModel> | null): row is DefaultModel {
   );
 }
 
-function read() {
+function parse(stored: string | null) {
   try {
-    const rows = JSON.parse(localStorage.getItem(KEY) ?? "[]");
+    const rows = JSON.parse(stored ?? "[]");
     return Array.isArray(rows) ? rows.filter(valid) : empty;
   } catch {
     return empty;
@@ -42,8 +42,7 @@ function read() {
 
 const defaults = storedSetting<DefaultModel[]>({
   key: KEY,
-  read,
-  write: (rows) => localStorage.setItem(KEY, JSON.stringify(rows)),
+  parse,
   onChange: () => {
     for (const listener of listeners) listener();
   },

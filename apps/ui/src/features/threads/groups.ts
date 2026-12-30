@@ -19,6 +19,7 @@ import { i18n, translateNamespace } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { isSettled } from "@/lib/inbox";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
+import { changeKey, readKey, textsIn } from "@/lib/sharedKey";
 import {
   type Answer,
   type AppState,
@@ -808,15 +809,6 @@ const RETRY_MS = 15_000;
 /** When each paused request may go again, by its send key. */
 const retryAt = new Map<string, number>();
 
-function readJson<T>(key: string, fallback: T): T {
-  try {
-    const raw = window.localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
 /** Saves `value`; answers whether it was saved. */
 function writeJson(key: string, value: unknown): boolean {
   try {
@@ -827,7 +819,7 @@ function writeJson(key: string, value: unknown): boolean {
   }
 }
 
-let closed = new Set<string>(readJson<string[]>(CLOSED_KEY, []));
+let closed = new Set<string>(textsIn(readKey(CLOSED_KEY) ?? null));
 const closedListeners = new Set<() => void>();
 
 /** Opens or closes a group's heading on this device. */
@@ -835,8 +827,12 @@ export function toggleGroup(id: string): void {
   closed = new Set(closed);
   if (closed.has(id)) closed.delete(id);
   else closed.add(id);
+  const isClosed = closed.has(id);
   // A locked-down webview keeps it for this session only.
-  writeJson(CLOSED_KEY, [...closed]);
+  changeKey(CLOSED_KEY, (stored) => {
+    const others = textsIn(stored).filter((each) => each !== id);
+    return JSON.stringify(isClosed ? [...others, id] : others);
+  });
   for (const listener of [...closedListeners]) listener();
 }
 
@@ -859,7 +855,7 @@ export function closedGroups(): ReadonlySet<string> {
 
 /** Re-reads storage; tests use it after seeding `localStorage`. */
 export function reloadClosedGroups(): void {
-  closed = new Set(readJson<string[]>(CLOSED_KEY, []));
+  closed = new Set(textsIn(readKey(CLOSED_KEY) ?? null));
   for (const listener of [...closedListeners]) listener();
 }
 

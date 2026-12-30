@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   HELD_REPLY_MAX_AGE_MS,
   HELD_REPLY_RESEND_MS,
@@ -36,7 +36,10 @@ const reply = (id: string, since = 1_000): HeldReply => ({
 });
 
 describe("held replies (ADR-093)", () => {
-  afterEach(() => setHeldReplyStorageForTests(undefined));
+  afterEach(() => {
+    setHeldReplyStorageForTests(undefined);
+    vi.unstubAllGlobals();
+  });
 
   it("keeps every reply of a thread, however many could not be sent", () => {
     setHeldReplyStorageForTests(memoryStorage());
@@ -142,11 +145,9 @@ describe("held replies (ADR-093)", () => {
       if (key === LIST) throw new Error("the disk is busy");
       return getItem(key);
     };
-    let unread = 0;
-    const threads = readAllHeldReplies(2_000, () => {
-      unread += 1;
-    });
-    expect(unread).toBe(1);
+    const unread: (string | null)[] = [];
+    const threads = readAllHeldReplies(2_000, (threadId) => unread.push(threadId));
+    expect(unread).toEqual(["th"]);
     expect(threads[0]?.replies.map((held) => held.clientMessageId)).toEqual(["b"]);
     store.getItem = getItem;
     expect(ids()).toEqual(["a", "b"]);
@@ -166,6 +167,68 @@ describe("held replies (ADR-093)", () => {
     // The mark goes with the entry it was for.
     expect(store.length).toBe(1);
     expect(ids()).toEqual(["b"]);
+  });
+
+  it.each([
+    ["the browser refuses to read", null],
+    ["is damaged", "{"],
+    ["a later version wrote", JSON.stringify({ from: "a later version" })],
+  ])("brings no reply back from the old list whose own record %s", (_what, damaged) => {
+    const store = memoryStorage();
+    const getItem = store.getItem;
+    setHeldReplyStorageForTests(store);
+    store.setItem(LIST, JSON.stringify([reply("a"), reply("b", 1_100)]));
+    // It gave up since: only its record says so.
+    saveHeldReply("h", "th", { ...reply("a"), status: "gaveUp" });
+    const record = `${LIST}.a`;
+    if (damaged !== null) store.setItem(record, damaged);
+    store.getItem = (key) => {
+      if (key === record && damaged === null) throw new Error("the disk is busy");
+      return getItem(key);
+    };
+    expect(ids()).toEqual(["b"]);
+    store.getItem = getItem;
+    // The list keeps it for when the record can be read.
+    expect(JSON.parse(store.getItem(LIST) ?? "")).toHaveLength(2);
+    if (damaged !== null) return;
+    expect(readAllHeldReplies(2_000)[0]?.replies.map((held) => held.status)).toEqual([
+      "gaveUp",
+      "waiting",
+    ]);
+  });
+
+  it("says when it cannot even tell which replies there are, but not where storage is blocked", () => {
+    const store = memoryStorage();
+    setHeldReplyStorageForTests(store);
+    saveHeldReply("h", "th", reply("a"));
+    store.key = () => {
+      throw new Error("the disk is busy");
+    };
+    const unread = vi.fn();
+    readAllHeldReplies(2_000, unread);
+    expect(unread.mock.calls).toEqual([[null]]);
+
+    setHeldReplyStorageForTests(undefined);
+    const access = (error: Error) => ({
+      get localStorage() {
+        throw error;
+      },
+    });
+    vi.stubGlobal("window", access(new Error("the disk is busy")));
+    readAllHeldReplies(2_000, unread);
+    expect(unread.mock.calls).toEqual([[null], [null]]);
+    // A browser that keeps the page from its storage kept nothing there either.
+    vi.stubGlobal("window", access(new DOMException("denied", "SecurityError")));
+    readAllHeldReplies(2_000, unread);
+    expect(unread).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the order they were written in when their clocks say something else", () => {
+    setHeldReplyStorageForTests(memoryStorage());
+    // A start gave the first one a new clock, and it was stored with that.
+    saveHeldReply("h", "th", { ...reply("a", 1_900), order: 1_000 });
+    saveHeldReply("h", "th", { ...reply("b", 1_100), order: 1_100 });
+    expect(ids()).toEqual(["a", "b"]);
   });
 
   it("leaves what it does not know in an old list as it was", () => {

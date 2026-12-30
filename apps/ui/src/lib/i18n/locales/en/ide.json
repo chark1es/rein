@@ -225,6 +225,9 @@
     "added_one": "{{count, number}} review comment added to the draft",
     "added_other": "{{count, number}} review comments added to the draft",
     "addedBody": "They send when you press Send in the composer.",
+    "notClaimed_one": "{{count, number}} review comment was not added",
+    "notClaimed_other": "{{count, number}} review comments were not added",
+    "notClaimedBody": "This device’s storage didn’t answer, so another window may be sending the same ones. They stay here.",
     "sentElsewhere": "Already sent from another window",
     "sentElsewhereBody": "These comments are in that window's draft, or were deleted there."
   },

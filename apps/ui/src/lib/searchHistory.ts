@@ -1,4 +1,5 @@
 import { fold } from "@/lib/palette";
+import { changeKey, readKey, recordIn } from "@/lib/sharedKey";
 import { accountMark, signedOutElsewhere } from "@/lib/store/cache/instance";
 
 /**
@@ -31,14 +32,10 @@ const historyListeners = new Set<() => void>();
 export function readSearchHistory(): string[] {
   if (signedOutElsewhere()) return NONE;
   if (historyCache) return historyCache;
-  try {
-    const parsed: unknown = JSON.parse(window.localStorage.getItem(HISTORY_KEY) ?? "null");
-    historyCache = ownSearches(parsed)
-      .filter((entry): entry is string => typeof entry === "string")
-      .slice(0, HISTORY_LIMIT);
-  } catch {
-    historyCache = NONE;
-  }
+  const stored = readKey(HISTORY_KEY);
+  // Asked again the next time, rather than taken for none.
+  if (stored === undefined) return NONE;
+  historyCache = ownSearches(stored);
   return historyCache;
 }
 
@@ -46,21 +43,11 @@ export function readSearchHistory(): string[] {
  * What is stored, if it is this account's. An older build's bare list does not say
  * whose it is, and an account may have signed out there without a trace: it goes.
  */
-function ownSearches(stored: unknown): unknown[] {
-  if (Array.isArray(stored)) window.localStorage.removeItem(HISTORY_KEY);
-  const { after, searches } = (stored ?? {}) as { after?: unknown; searches?: unknown };
-  return Array.isArray(searches) && after === accountMark() ? searches : [];
-}
-
-function writeSearchHistory(next: string[]): void {
-  historyCache = next;
-  try {
-    const stored = { after: accountMark(), searches: next };
-    window.localStorage.setItem(HISTORY_KEY, JSON.stringify(stored));
-  } catch {
-    // Private windows and full storage keep the list for this session only.
-  }
-  for (const listener of historyListeners) listener();
+function ownSearches(stored: string | null): string[] {
+  if (stored?.startsWith("[")) changeKey(HISTORY_KEY, () => null);
+  const { after, searches } = recordIn(stored);
+  if (!Array.isArray(searches) || after !== accountMark()) return NONE;
+  return searches.filter((entry) => typeof entry === "string").slice(0, HISTORY_LIMIT);
 }
 
 /** Remembers a search the person used (they opened one of its results). */
@@ -68,7 +55,13 @@ export function rememberSearch(query: string): void {
   // The person is signed out, or somebody else is signed in: this window has not been loaded since.
   if (signedOutElsewhere()) return;
   const next = rememberQuery(readSearchHistory(), query);
-  if (next.join("\u0000") !== readSearchHistory().join("\u0000")) writeSearchHistory(next);
+  if (next.join("\u0000") === readSearchHistory().join("\u0000")) return;
+  const isStored = changeKey(HISTORY_KEY, (stored) =>
+    JSON.stringify({ after: accountMark(), searches: rememberQuery(ownSearches(stored), query) }),
+  );
+  // Private windows and full storage keep the list for this session only.
+  historyCache = isStored ? null : next;
+  for (const listener of historyListeners) listener();
 }
 
 /**

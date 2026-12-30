@@ -19,6 +19,7 @@
  */
 import type { MachineSummary } from "@/gen";
 import { machineEnabled } from "@/lib/host-switch";
+import { changeKey, readKey, textsIn } from "@/lib/sharedKey";
 import { signedOutElsewhere } from "@/lib/store/cache/instance";
 
 const OFF_KEY = "rein.remote.switched-off";
@@ -26,35 +27,13 @@ const OFF_KEY = "rein.remote.switched-off";
 /** How long a dial waits for the first machine read before using the cache. */
 export const FIRST_READ_WAIT_MS = 6_000;
 
-function storage(): Storage | null {
-  try {
-    return typeof window === "undefined" ? null : window.localStorage;
-  } catch {
-    return null;
-  }
-}
+const cacheText = (ids: ReadonlySet<string>) => (ids.size === 0 ? null : JSON.stringify([...ids]));
 
-function readCache(): Set<string> {
-  try {
-    const raw = storage()?.getItem(OFF_KEY);
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    return new Set(
-      Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string") : [],
-    );
-  } catch {
-    return new Set();
-  }
-}
+const readCache = (): ReadonlySet<string> => new Set(textsIn(readKey(OFF_KEY) ?? null));
 
-function writeCache(off: ReadonlySet<string>): void {
-  // Another tab signed this device out: the stored answer is the next account's.
-  if (signedOutElsewhere()) return;
-  try {
-    if (off.size === 0) storage()?.removeItem(OFF_KEY);
-    else storage()?.setItem(OFF_KEY, JSON.stringify([...off]));
-  } catch {
-    // A locked-down webview keeps the answer for this page load only.
-  }
+/** Another tab signed this device out: the stored answer is the next account's. */
+function changeCache(change: (stored: string | null) => string | null): void {
+  if (!signedOutElsewhere()) changeKey(OFF_KEY, change);
 }
 
 let off = readCache();
@@ -67,17 +46,21 @@ let firstRead = new Promise<void>((resolve) => {
 /** Machines whose main host Connect confirmed off, from a full machine read. */
 export function noteMachines(machines: readonly MachineSummary[]): void {
   off = new Set(machines.filter((machine) => !machineEnabled(machine)).map(({ id }) => id));
-  writeCache(off);
+  // A locked-down webview keeps the answer for this page load only.
+  changeCache(() => cacheText(off));
   noteReadSettled();
 }
 
 /** One machine's main host, as Connect saved it after a switch. */
 export function noteMachineSwitch(machineId: string, enabled: boolean): void {
-  const next = new Set(off);
-  if (enabled) next.delete(machineId);
-  else next.add(machineId);
-  off = next;
-  writeCache(off);
+  const switched = (ids: Iterable<string>) => {
+    const next = new Set(ids);
+    if (enabled) next.delete(machineId);
+    else next.add(machineId);
+    return next;
+  };
+  off = switched(off);
+  changeCache((stored) => cacheText(switched(textsIn(stored))));
 }
 
 /**
@@ -128,7 +111,11 @@ export function noteMachineRefused(machineId: string): void {
 /** Forgets what this account had switched off (sign-out). */
 export function resetSwitchGate(): void {
   off = new Set();
-  writeCache(off);
+  try {
+    if (!signedOutElsewhere()) window.localStorage.removeItem(OFF_KEY);
+  } catch {
+    // This page holds none all the same.
+  }
 }
 
 /** Test hook: back to a fresh start, re-reading the cache. */

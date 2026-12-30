@@ -725,6 +725,11 @@
       "title": "This device can’t store unsent replies.",
       "description": "They wait for the connection only while rein stays open."
     },
+    "unread": {
+      "title": "A message kept on this device can’t be read.",
+      "behind": "It stays here. What was waiting after it in the same thread was not sent, so nothing goes out of order: Retry sends it.",
+      "alone": "It stays here. rein tries again the next time it opens."
+    },
     "notSent": {
       "title": "A reply wasn’t sent.",
       "description": "{{host}} stayed out of reach for two minutes. The reply stays in the thread, marked Not sent, so you can retry it.",

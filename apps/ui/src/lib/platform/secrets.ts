@@ -26,6 +26,7 @@ import {
   legacyKey,
   OLDEST_KEYCHAIN_SERVICE,
 } from "@/lib/legacy";
+import { changeKey, readKey, textsIn } from "../sharedKey";
 import type { BootDaemonLink } from "./daemonLink";
 import { hostedRefusesPairing, hostedRefusesSavedPairing, isHostedWeb } from "./hosted";
 
@@ -886,40 +887,21 @@ function withDeadline<T>(work: (live: () => boolean) => Promise<T>, fallback: T)
 const TOMBSTONE_KEY = "rein.secrets.cleared-legacy";
 
 function readTombstones(): Set<string> {
-  if (typeof window === "undefined") return new Set();
-  try {
-    const raw = window.localStorage.getItem(TOMBSTONE_KEY);
-    const parsed: unknown = raw === null ? [] : JSON.parse(raw);
-    return new Set(Array.isArray(parsed) ? parsed.filter((v) => typeof v === "string") : []);
-  } catch {
-    return new Set();
-  }
+  return new Set(textsIn(readKey(TOMBSTONE_KEY) ?? null));
 }
 
+/** With nowhere durable to record it the in-memory delete still holds for this load. */
 function addTombstone(oldName: string): void {
-  if (typeof window === "undefined") return;
-  try {
-    const names = readTombstones();
-    names.add(oldName);
-    window.localStorage.setItem(TOMBSTONE_KEY, JSON.stringify([...names]));
-  } catch {
-    // Nowhere durable to record it; the in-memory delete still holds for this load.
-  }
+  changeKey(TOMBSTONE_KEY, (stored) => JSON.stringify([...new Set([...textsIn(stored), oldName])]));
 }
 
-/** Drops `done` from the tombstone list; names added meanwhile stay. */
+/** Drops `done` from the tombstone list; names added meanwhile stay. The next start tries again. */
 function removeTombstones(done: Iterable<string>): void {
-  try {
-    const names = readTombstones();
-    for (const name of done) names.delete(name);
-    if (names.size === 0) {
-      window.localStorage.removeItem(TOMBSTONE_KEY);
-    } else {
-      window.localStorage.setItem(TOMBSTONE_KEY, JSON.stringify([...names]));
-    }
-  } catch {
-    // Ignore: the list is retried on the next start.
-  }
+  const over = new Set(done);
+  changeKey(TOMBSTONE_KEY, (stored) => {
+    const left = textsIn(stored).filter((name) => !over.has(name));
+    return left.length === 0 ? null : JSON.stringify(left);
+  });
 }
 
 /** Whether 1.x's secret database exists, without creating it by opening it. */

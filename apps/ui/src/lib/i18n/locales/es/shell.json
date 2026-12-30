@@ -742,6 +742,11 @@
       "title": "Este dispositivo no puede guardar respuestas sin enviar.",
       "description": "Esperan la conexión solo mientras rein siga abierto."
     },
+    "unread": {
+      "title": "No se puede leer un mensaje guardado en este dispositivo.",
+      "behind": "Sigue aquí. Lo que esperaba después en el mismo hilo no se envió, para que nada salga fuera de orden: Reintentar lo envía.",
+      "alone": "Sigue aquí. rein lo intentará de nuevo la próxima vez que se abra."
+    },
     "notSent": {
       "title": "Una respuesta no se envió.",
       "description": "{{host}} estuvo inaccesible durante dos minutos. La respuesta se queda en el hilo, marcada como No enviado, para que puedas reintentarla.",

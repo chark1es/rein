@@ -16,8 +16,10 @@ import type { Attachment } from "@/gen";
 import { parseReferences } from "@/lib/composerReferences";
 import { installDraftFlushHandlers } from "@/lib/drafts";
 import { type KeptSlot, parseKeptKey } from "@/lib/keptHost";
+import { addBusyCheck } from "@/lib/platform/otaSafeApply";
 import { parsePullStart } from "@/lib/pullStart";
 import { isRuntimeMode } from "@/lib/runtimeMode";
+import { readKey } from "@/lib/sharedKey";
 import { setFreeingSpares } from "@/lib/spareBytes";
 import {
   type Draft,
@@ -105,13 +107,7 @@ export function parseStashes(raw: string | null): PromptStash[] {
   }
 }
 
-function readRaw(key: string): string | null {
-  try {
-    return storage()?.getItem(key) ?? null;
-  } catch {
-    return null;
-  }
-}
+const readRaw = (key: string): string | null => readKey(key) ?? null;
 
 /**
  * The draft's stashed prompts, oldest first. Read from storage every time,
@@ -149,9 +145,14 @@ function write(key: string, entries: readonly PromptStash[]): boolean {
   return true;
 }
 
-/** Puts `stash` in the stored list at `at`; false, changing nothing, when it cannot be read back. */
+/**
+ * Puts `stash` in the stored list at `at`; false, changing nothing, when it cannot be
+ * read back, or storage does not say what the list has: it would be replaced then.
+ */
 function insert(key: string, stash: PromptStash, at?: number): boolean {
-  const entries = parseStashes(readRaw(key));
+  const stored = readKey(key);
+  if (stored === undefined) return false;
+  const entries = parseStashes(stored);
   const index = at ?? entries.length;
   if (!write(key, [...entries.slice(0, index), stash, ...entries.slice(index)])) return false;
   const after = parseStashes(readRaw(key));
@@ -223,7 +224,9 @@ export function popStash(
     else heldBack.set(key, held.slice(0, -1));
     tell(key);
   } else if (stored(newest)) {
-    write(key, parseStashes(readRaw(key)).slice(0, -1));
+    const list = readKey(key);
+    // One that cannot be read now keeps its copy.
+    if (list !== undefined) write(key, parseStashes(list).slice(0, -1));
   }
   return newest;
 }
@@ -239,6 +242,9 @@ function subscribe(key: string, listener: () => void): () => void {
     set?.delete(listener);
   };
 }
+
+// What the page holds because storage did not take it goes with the page.
+addBusyCheck(() => [...heldBack.keys()].map(storeHeld).includes(false));
 
 // Another tab's stash or restore shows here too.
 if (typeof window !== "undefined") {

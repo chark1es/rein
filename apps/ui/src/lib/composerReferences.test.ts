@@ -15,6 +15,7 @@ import {
   subscribeReferences,
   writeReferences,
 } from "@/lib/composerReferences";
+import { isBusy } from "@/lib/platform/otaSafeApply";
 import type { ThreadLog } from "@/lib/store/projection";
 import { latestReply, serializeMessage, threadIdFromLink } from "./referenceText";
 
@@ -31,6 +32,29 @@ const prRef: ComposerReference = {
   url: "https://github.com/o/r/pull/7",
   repo: "o/r",
 };
+
+describe("chips that storage does not say", () => {
+  it("are not replaced by one added meanwhile", () => {
+    window.localStorage.clear();
+    resetReferenceMemory();
+    const key = referencesKey("thread", "h", "t");
+    writeReferences(key, [threadRef]);
+    resetReferenceMemory();
+    const busy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("the disk is busy");
+    });
+    expect(readReferences(key)).toEqual([]);
+    writeReferences(key, [prRef]);
+    expect(readReferences(key)).toEqual([prRef]);
+    expect(isBusy()).toBe(true);
+    busy.mockRestore();
+    // Asked before a reload, it is stored beside what was there.
+    expect(isBusy()).toBe(false);
+    expect(readReferences(key)).toEqual([threadRef, prRef]);
+    resetReferenceMemory();
+    expect(readReferences(key)).toEqual([threadRef, prRef]);
+  });
+});
 
 const words = {
   thread: (v: { title: string; id: string; harness: string; workspace: string }) =>

@@ -5,7 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadId } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import { forgetSavedThreads } from "@/lib/store/cache/instance";
-import { dropWorkOrigins, resetKeptWorkForTests } from "@/lib/store/cache/keptWork";
+import {
+  dropWorkFromBefore,
+  dropWorkOrigins,
+  resetKeptWorkForTests,
+} from "@/lib/store/cache/keptWork";
 import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
 import { reachDaemon } from "@/test/workOwner";
 import {
@@ -278,13 +282,89 @@ describe("review comments kept on this device", () => {
     if (!first) throw new Error("no comment");
     const mine = claimReviewComments([first]);
     // A second press while the first is asked sends nothing twice.
-    expect(claimReviewComments([first])).toEqual([]);
+    expect(claimReviewComments([first])).toEqual({ mine: [], unsure: [] });
     const [here, theirs] = await Promise.all([mine, other.claimReviewComments(there())]);
-    expect([...here, ...theirs].map((comment) => comment.text).sort()).toEqual([
+    expect([...here.mine, ...theirs.mine].map((comment) => comment.text).sort()).toEqual([
       "Keep it const.",
       "Second.",
     ]);
     await vi.waitFor(() => expect([...words(), ...there()]).toHaveLength(2));
+  });
+
+  it("stay in both windows while storage refuses the claim, and go from one after that", async () => {
+    await open();
+    addReviewComment(input);
+    await settled();
+    vi.resetModules();
+    const other = await import("./reviewComments");
+    const modules = {
+      ...(await import("@/lib/store/cache/keptWork")),
+      ...(await import("@/lib/store/cache/instance")),
+    };
+    await other.restoreReviewComments(reachDaemon(HOST, "local", "local", modules), thread);
+    const there = () => other.listReviewComments(thread, HOST);
+    const claims = async () => {
+      const both = await Promise.all([
+        claimReviewComments(listReviewComments(thread, HOST)),
+        other.claimReviewComments(there()),
+      ]);
+      const count = (of: "mine" | "unsure") => both.flatMap((claimed) => claimed[of]).length;
+      return { mine: count("mine"), unsure: count("unsure") };
+    };
+
+    idb.failWrites("rein-kept-work", "workIndex");
+    expect(await claims()).toEqual({ mine: 0, unsure: 2 });
+    expect([words(), there().length]).toEqual([["Keep it const."], 1]);
+    idb.allowWrites("rein-kept-work", "workIndex");
+    expect(await claims()).toEqual({ mine: 1, unsure: 0 });
+  });
+
+  it("may go without a claim where nothing was ever stored", async () => {
+    vi.stubGlobal("indexedDB", undefined);
+    await open();
+    addReviewComment(input);
+    const claimed = await claimReviewComments(listReviewComments(thread, HOST));
+    expect(claimed.mine.map((comment) => comment.text)).toEqual(["Keep it const."]);
+    expect(claimed.unsure).toEqual([]);
+  });
+
+  it("have their month anew with every change of their edit", async () => {
+    const day = 24 * 60 * 60 * 1000;
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    await open();
+    const { id } = addReviewComment(input);
+    await settled();
+    clock.mockReturnValue(start + 29 * day);
+    editReviewComment(id, "Keep it const, or");
+    await settled();
+    // The comment itself was not touched for longer than a month by now.
+    clock.mockReturnValue(start + 31 * day);
+    await restart();
+    expect(words()).toEqual(["Keep it const."]);
+    expect(renderHook(() => useReviewEdit(id)).result.current).toBe("Keep it const, or");
+    // And both go once nobody changed either for a month.
+    clock.mockReturnValue(start + 60 * day);
+    resetReviewComments();
+    await open();
+    expect(words()).toEqual([]);
+  });
+
+  it("are stored again with their edit when they ran out while it was open", async () => {
+    await open();
+    const { id } = addReviewComment(input);
+    editReviewComment(id, "Keep it");
+    await settled();
+    await dropWorkFromBefore(HOST, Date.now() + 1);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(rows()).toEqual([]);
+    editReviewComment(id, "Keep it const, or");
+    // The app is ended here: nothing asks the page before it goes.
+    resetReviewComments();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await open();
+    expect(words()).toEqual(["Keep it const."]);
+    expect(renderHook(() => useReviewEdit(id)).result.current).toBe("Keep it const, or");
   });
 
   it("go at sign-out, and are not written back from the page", async () => {

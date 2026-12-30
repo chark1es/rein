@@ -2,7 +2,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Attachment } from "@/gen";
+import { isBusy } from "@/lib/platform/otaSafeApply";
 import {
+  keepStash,
   MAX_STASHES,
   type PromptStash,
   parseStashes,
@@ -47,6 +49,20 @@ describe("prompt stash", () => {
   beforeEach(() => {
     window.localStorage.clear();
     resetStashMemory();
+  });
+
+  it("replaces no list that cannot be read, and holds a reload back for what waits", () => {
+    const key = stashKey("thread", "h", "t");
+    pushStash(key, entry("first"));
+    const unread = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("the disk is busy");
+    });
+    expect(pushStash(key, entry("second", 2))).toBe(false);
+    expect(keepStash(key, entry("third", 3))).toBe(false);
+    expect(isBusy()).toBe(true);
+    unread.mockRestore();
+    expect(isBusy()).toBe(false);
+    expect(readStashes(key).map(({ text }) => text)).toEqual(["first", "third"]);
   });
 
   it("keeps a new-thread draft's pull request with its text", () => {

@@ -22985,6 +22985,8 @@ covered only a browser tab, and not a process that is killed.
    that the account does not name any more, removed on another device, is on the same list with its own
    reason (`noteLeft`) and is `delete` at once. Either way the words are offered with the drafts and
    replies that were not sent (`HiddenComputers.tsx`). They go by their own age once the computer left.
+   A comment's edit is a change of the comment: storing it starts the comment's month anew in the same
+   transaction, since an edit without its comment could not come back.
 5. **An edit comes back as an unsaved tab with the etag it was based on.** The file is then read like any
    other tab's, and the conflict checks that were there decide the rest. An edit whose base was dropped
    carries an etag no file has, so its save is always a conflict. Only a whole text confirms an edit: a
@@ -22992,7 +22994,10 @@ covered only a browser tab, and not a process that is killed.
 6. **Windows do not overwrite each other.** A row carries a revision, and a window changes or removes only
    the row it read or wrote. When two hold different text for one file, the first keeps the row and the
    second asks before it is left. A comment is claimed in a transaction before it is sent, so only one
-   window sends it. Its row goes, by its id, once the draft that has it is stored.
+   window sends it. Its row goes, by its id, once the draft that has it is stored. A claim that storage
+   refuses, does not answer, or that a newer generation ends is nobody's: the comment stays in the pane and
+   can be sent again. Only one whose row was never read or written here goes without a claim, as no other
+   window can know it. The draft a comment goes to is named at the press, before the claim is asked for.
    Within a window a removal wins over every write asked for before it: an entry has one latest word, the
    database hears them in order, and a row the window wrote is its own even when the answer to the write
    was lost. Bringing work back is no change, so it does not start the month anew.
@@ -23040,7 +23045,7 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   same for somebody who was writing.
 - **What a press starts belongs to the text it was pressed on,** and to its computer, which is named
   before anything waits. A send carries the chips there when its file check ends, as before, until
-  the draft is written again, even with the same words, or with some that are erased again. From then a chip added belongs to the next
+  the draft is written again, here or in another window, even with the same words, or with some that are erased again. From then a chip added belongs to the next
   message. A `/goal` that has to go as a message goes with nothing beside it. A recording is for the draft or the queued message that had the box. If another text
   has it when the words arrive, they join the thread's draft. Dropping them loses speech, and T3
   Code's owner per target needs a place to show words for a text that is closed.
@@ -23095,9 +23100,18 @@ turn, because every place rein keeps is a row, and a turn is one row.
 
 - **Each held reply has a record of its own,** so keeping one never reads another. The old list is still
   read, and written only after it was read whole. What this build does not know in it stays. A reply that is
-  over with while the list cannot be changed leaves a mark, so that it cannot come back and go twice. A read
+  over with while the list cannot be changed leaves a mark, so that it cannot come back and go twice. A record,
+  also one that cannot be read, hides the same reply in the old list: it may say that the reply gave up. A read
   the browser refuses is tried again for half a minute, and a write it refuses is said once. The limit of 20
   kept replies is gone: it deleted words nobody had sent. The limit on how many wait at once stays.
+- **Nothing goes out for a thread before its replies are all back.** One that cannot be read yet may have been
+  written first. Each reply keeps its place in the thread, apart from the clock that a start gives it anew, so one
+  that comes back late goes before those written after it. If a reply is still unreadable after that half minute, the
+  hold ends: what waited in that thread is kept as Not sent, a notice says why, and Retry sends it. Sending it by
+  itself would have put it before the missing one, and holding it on would have stopped the thread for good. What the
+  person writes from then on goes. The unreadable reply stays stored, and the next start asks for it again. Where the
+  browser cannot even list what is stored, every thread is held for the same time, and then goes on. A browser that
+  keeps the page from its storage altogether kept nothing there, so nothing is held.
 - **A refusal asks the box, not the caller.** That somebody waits for the answer says nothing about what the
   box holds. If the draft, its files and its chips are all still there, the box keeps them. If not, the
   message stays in the thread as Not sent. There is always one copy, and nothing is sent again by itself.
@@ -23167,7 +23181,10 @@ page one.
 - **Only a person's request reloads the page for missing code,** and only while nothing is lost by it. What
   is fetched ahead may fail quietly, its code and each of its texts by itself. A field somebody typed in
   counts as unsaved until it is empty or gone, unless it says that its words are kept (`typedWords.ts`):
-  asking each form would miss one. The screen then offers Retry, and the browser asks before that reloads.
+  asking each form would miss one. What says so answers for it: the stores of drafts, chips, stashed prompts, answers,
+  forms and waiting replies store what waits, and count as unsaved while storage refuses any of it, or while a thread
+  that is still starting has a draft. So does a recalled prompt, in every message box.
+  The screen then offers Retry, and the browser asks before that reloads.
   A phone's downloaded interface waits for the same. A start that fails has its own guard in `theme-boot.js`, a plain script, since nothing of
   the app is there to help. The bundle stays the page's own module script: a loader before it would
   cost every start a request.
@@ -23266,7 +23283,11 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   wait a round trip. The cost is that a message sent before a refusal came back runs in the old mode, which may
   be the looser one. That was so before; now the control at least never said otherwise.
 - **A line comment is saved or it is not.** `storedSetting` has `save` beside `update`: a change storage
-  refuses is not made in memory either. The editor stays open and says why. Where storage is blocked for good,
+  refuses is not made in memory either. The editor stays open and says why. A read the browser refuses counts as
+  that too: it says nothing about what is stored, and taken for an empty key it had one new comment replace every
+  other review. Whatever changes a part of what one key holds goes through `sharedKey.ts`, which writes nothing then.
+  Choices that are not all or nothing apply for the session, and go on top of the stored ones once those can be read.
+  Where storage is blocked for good,
   nobody could review at all, so **Keep until reload** takes the comment anyway, and a browser tab asks before
   it is left. That question now covers everything of a started review that is not stored.
 - **The latest thing opened stays in front.** An image link notes what is open at the press: the view, the

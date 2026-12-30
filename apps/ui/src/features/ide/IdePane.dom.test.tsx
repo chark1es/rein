@@ -51,6 +51,8 @@ const mock = vi.hoisted(() => {
     phone: false,
     /** Titles of the notices shown. */
     toasts: [] as string[],
+    /** What their buttons do. */
+    toastActions: [] as (() => void)[],
     /** Daemon events the pane listens to. */
     events: new Set<(envelope: { event: unknown }) => void>(),
     /** A file's text on disk, when it is not what {@link after} says. */
@@ -192,7 +194,10 @@ vi.mock("@/lib/store/appStore", async () => {
     ensureThread: () => undefined,
     navigate: () => undefined,
     openNewThread: () => undefined,
-    pushToast: (toast: { title: string }) => mock.toasts.push(toast.title),
+    pushToast: (toast: { title: string; action?: { onClick: () => void } }) => {
+      mock.toasts.push(toast.title);
+      if (toast.action) mock.toastActions.push(toast.action.onClick);
+    },
     setIdeActivePath: (path: string | null) => {
       mock.state.ui.ideActivePath = path;
     },
@@ -237,9 +242,13 @@ vi.mock("./CodeEditor", () => ({
   },
 }));
 
+import { resetKeptHostsForTests, setKeptHosts } from "@/lib/keptHost";
+import { resetKeptWorkForTests } from "@/lib/store/cache/keptWork";
+import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
 import { expectSkeletonLoad } from "@/test/loading";
+import { reachDaemon } from "@/test/workOwner";
 import { IdePane } from "./IdePane";
-import { listReviewComments, resetReviewComments } from "./reviewComments";
+import { addReviewComment, listReviewComments, resetReviewComments } from "./reviewComments";
 import { sourceDescription } from "./sources";
 
 // The screen's own production preload list, not a hand-written superset.
@@ -566,6 +575,7 @@ beforeEach(() => {
   mock.editor = null;
   mock.conflict = null;
   mock.toasts = [];
+  mock.toastActions = [];
   mock.disk = {};
   mock.state.ui.pendingIdePath = null;
   mock.state.ui.pendingIdeLine = null;
@@ -1353,6 +1363,86 @@ describe("comments are keyed on the turn, not its label", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send to agent" }));
     await waitFor(() => expect(listReviewComments(thread)).toHaveLength(0));
     expect(readThreadDraft(host, thread)).toContain("turn 0192f0c1");
+  });
+});
+
+describe("comments sent while another computer comes to the front", () => {
+  /** Two computers named alike have a thread of this id; `front` is the one on screen. */
+  const twoComputers = () => {
+    const at = { front: "machine:a" };
+    setKeptHosts({
+      ofThread: (_host, _thread, machine) => machine ?? at.front,
+      ofComputer: (machine) => machine ?? at.front,
+      ofClient: () => null,
+      front: () => at.front,
+      countOf: () => 2,
+      hasThread: () => true,
+      remember: () => undefined,
+    });
+    return at;
+  };
+  const draftOn = (machine: string) => readThreadDraft(`${host}@@${machine}`, thread);
+  const comment = () =>
+    addReviewComment({
+      computer: "journal:a",
+      threadId: thread,
+      path: "a.ts",
+      side: "new",
+      startLine: 1,
+      endLine: 1,
+      lines: [{ number: 1, sign: "+", text: "plan of A" }],
+      text: "Only for A.",
+      scope: "head",
+      source: "head",
+      sourceLabel: "HEAD",
+    });
+  let idb: FakeIndexedDb;
+
+  beforeEach(async () => {
+    await resetKeptWorkForTests();
+    window.localStorage.clear();
+    idb = fakeIndexedDb();
+    vi.stubGlobal("indexedDB", idb.factory);
+    reachDaemon("journal:a");
+  });
+  afterEach(async () => {
+    resetReviewComments();
+    await resetKeptWorkForTests();
+    vi.unstubAllGlobals();
+    resetKeptHostsForTests();
+  });
+
+  it("go to the draft of the computer they were written for", async () => {
+    const at = twoComputers();
+    await mount();
+    await openDiff();
+    act(() => void comment());
+    fireEvent.click(screen.getByRole("button", { name: "Send to agent" }));
+    // Before the claim is answered.
+    at.front = "machine:b";
+    await waitFor(() => expect(listReviewComments(thread, "journal:a")).toHaveLength(0));
+    expect(draftOn("machine:a")).toContain("Only for A.");
+    expect(draftOn("machine:b")).toBe("");
+  });
+
+  it("stay, and can be sent again, when they could not be claimed", async () => {
+    twoComputers();
+    await mount();
+    await openDiff();
+    act(() => void comment());
+    // It is stored, so another window can show it as well.
+    await waitFor(() => expect(idb.rows("rein-kept-work", "work")?.size).toBe(1), {
+      timeout: 3_000,
+    });
+    idb.failWrites("rein-kept-work", "workIndex");
+    fireEvent.click(screen.getByRole("button", { name: "Send to agent" }));
+    await waitFor(() => expect(mock.toasts).toContain("1 review comment was not added"));
+    expect(listReviewComments(thread, "journal:a")).toHaveLength(1);
+    expect(draftOn("machine:a")).toBe("");
+    idb.allowWrites("rein-kept-work", "workIndex");
+    act(() => mock.toastActions.at(-1)?.());
+    await waitFor(() => expect(listReviewComments(thread, "journal:a")).toHaveLength(0));
+    expect(draftOn("machine:a")).toContain("Only for A.");
   });
 });
 
