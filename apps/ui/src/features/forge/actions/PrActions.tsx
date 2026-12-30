@@ -41,6 +41,7 @@ import type {
   ForgePrSummary,
 } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
+import { usePress } from "@/hooks/use-press";
 import { formatList } from "@/lib/i18n";
 import { pushToast } from "@/lib/store/appStore";
 import type { Press } from "../reads";
@@ -143,6 +144,7 @@ export function PrActions({
     if (taken) setAsking(false);
   }, [taken]);
 
+  const hold = usePress();
   if (error !== null) {
     return (
       <Tip label={error} type="description">
@@ -240,6 +242,7 @@ export function PrActions({
           busy={busy}
           locked={locked}
           waits={waits(primary.kind === "blocked" ? "merge" : primary.kind)}
+          head={shown ?? lifecycle.head_sha}
           onPick={setPicked}
           onStart={start}
         />
@@ -265,7 +268,9 @@ export function PrActions({
                     // The menu's button keeps the focus while an action runs.
                     disabled={locked || waits(item.action.type)}
                     description={waits(item.action.type) ? t("reviewsPartial.held") : null}
-                    onSelect={() => start(item.action)}
+                    {...hold.item(JSON.stringify([shown ?? lifecycle.head_sha, item.action]), () =>
+                      start(item.action),
+                    )}
                   >
                     {label(item.action)}
                   </MenuItem>
@@ -330,6 +335,7 @@ function PrimaryControl({
   busy,
   locked,
   waits,
+  head,
   onPick,
   onStart,
 }: {
@@ -339,10 +345,14 @@ function PrimaryControl({
   locked: boolean;
   /** It merges, and not every review could be read. */
   waits: boolean;
+  /** The commit on screen. */
+  head: string;
   onPick: (method: ForgeLifecycleMergeMethod) => void;
   onStart: (action: ForgePrLifecycleAction) => void;
 }) {
   const { t } = useTranslation("pullRequests");
+  const hold = usePress();
+  const about = JSON.stringify([head, primary, method]);
   const icon = (idle: ReactNode) =>
     busy === primary.kind ? (
       <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
@@ -351,10 +361,13 @@ function PrimaryControl({
     );
 
   if (primary.kind === "blocked" || waits) {
-    const words =
-      primary.kind === "enable_auto_merge" || primary.kind === "join_merge_queue"
-        ? t(`lifecycle.${primary.kind}`)
-        : t(`lifecycle.method.${(primary.kind === "merge" && method) || "merge"}`);
+    // Another reading can offer another of these in the same place.
+    const words = [
+      t(`lifecycle.method.${(primary.kind === "merge" && method) || "merge"}`),
+      t("lifecycle.enable_auto_merge"),
+      t("lifecycle.join_merge_queue"),
+    ];
+    const which = ["enable_auto_merge", "join_merge_queue"].indexOf(primary.kind) + 1;
     // Focusable, so the reason reaches a keyboard and a screen reader too.
     return (
       <Tip
@@ -367,7 +380,7 @@ function PrimaryControl({
       >
         <button type="button" className="q-btn secondary q-pr-blocked" aria-disabled="true">
           <GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {words}
+          <SwapLabel labels={words} on={which} />
         </button>
       </Tip>
     );
@@ -377,7 +390,7 @@ function PrimaryControl({
       <ActButton
         className="q-btn secondary"
         disabled={locked}
-        onClick={() => onStart({ type: "mark_ready" })}
+        {...hold.button(about, { onClick: () => onStart({ type: "mark_ready" }) })}
       >
         {icon(<CheckCheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         {t("lifecycle.mark_ready")}
@@ -390,7 +403,7 @@ function PrimaryControl({
       <ActButton
         className="q-btn secondary"
         disabled={locked}
-        onClick={() => onStart({ type: kind })}
+        {...hold.button(about, { onClick: () => onStart({ type: kind }) })}
       >
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         {t(`lifecycle.${kind}`)}
@@ -414,7 +427,11 @@ function PrimaryControl({
   };
   if (primary.methods.length < 2) {
     return (
-      <ActButton className="q-btn secondary" disabled={locked} onClick={start}>
+      <ActButton
+        className="q-btn secondary"
+        disabled={locked}
+        {...hold.button(about, { onClick: start })}
+      >
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         {text}
       </ActButton>
@@ -422,7 +439,11 @@ function PrimaryControl({
   }
   return (
     <fieldset className="q-git-split" aria-label={t("lifecycle.group")}>
-      <ActButton className="q-btn q-git-part main" disabled={locked} onClick={start}>
+      <ActButton
+        className="q-btn q-git-part main"
+        disabled={locked}
+        {...hold.button(about, { onClick: start })}
+      >
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         <span className="q-clabel">{text}</span>
       </ActButton>
@@ -453,7 +474,7 @@ function PrimaryControl({
 
 function ActionQuestion({
   open,
-  asked: { action },
+  asked,
   summary,
   lifecycle,
   confirmLabel,
@@ -469,6 +490,7 @@ function ActionQuestion({
   onConfirm: () => void;
 }) {
   const { t } = useTranslation("pullRequests");
+  const { action } = asked;
   const names = {
     number: summary.number,
     base: summary.base_branch,
@@ -515,6 +537,7 @@ function ActionQuestion({
       title={title}
       description={description}
       confirmLabel={confirmLabel}
+      about={JSON.stringify([asked.head, action])}
       tone={action.type === "delete_branch" ? "destructive" : "default"}
       onOpenChange={(next) => {
         if (!next) onClose();

@@ -3618,6 +3618,7 @@ function PrDetail({
                                 actions={offered}
                                 acting={acting}
                                 disabled={commentBusy || !deciding}
+                                head={summary?.head_sha ?? null}
                                 body={trimMessage(commentDraft)}
                                 why={reviewWhy}
                                 onAct={(action) => void act(action)}
