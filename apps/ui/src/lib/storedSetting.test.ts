@@ -189,6 +189,21 @@ describe("a store that does not say what it holds", () => {
     expect(commandRunBy("mod+shift+y")).toBeNull();
   });
 
+  it("gives a freed default back to its command, and never to Approve by a late write", () => {
+    const pins = bindingFor("thread.pin");
+    otherTabWrites("rein.keybindings", { "thread.pin": "mod+shift+u" });
+    reloadKeybindings();
+    const full = refuse("setItem");
+    expect(applyRebind("approval.approve", pins)).toEqual({ ok: true });
+    full.mockRestore();
+    // Another window resets Pin before the choice here could be stored.
+    otherTabWrites("rein.keybindings", {});
+    expect(applyRebind("theme.toggle", "mod+alt+y")).toEqual({ ok: true });
+    expect(stored("rein.keybindings")).toEqual({ "theme.toggle": "mod+alt+y" });
+    expect(commandRunBy(pins)).toBe("thread.pin");
+    expect(chordTakenFrom("approval.approve")).toEqual({ binding: pins, by: "thread.pin" });
+  });
+
   it("runs a refused change on what another tab stored since", () => {
     const setting = storedSetting({ key: "test.late", parse: numbers, onChange: () => undefined });
     const full = refuse("setItem");
