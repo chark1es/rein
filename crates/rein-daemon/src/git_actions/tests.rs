@@ -212,6 +212,7 @@ fn branch_preflight_never_walks_files_and_empty_remotes_skip_push_config() {
     let commands = git::invocations(repo.path());
     assert_eq!(commands.len() - start, 1);
     assert!(commands.last().unwrap().contains("REVERT_HEAD"));
+    assert!(commands.last().unwrap().contains("--git-path\0index"));
     let status = status_blocking(repo.path()).unwrap();
     assert!(status.push_target.is_none());
     assert_eq!(status.untracked.count, 1);
@@ -4341,6 +4342,67 @@ fn a_rejected_commit_puts_the_index_back() {
     std::fs::remove_file(repo.path().join(".git/hooks/pre-commit")).expect("remove the hook");
     commit_blocking(repo.path(), "Accepted", true, None).expect("commit");
     assert_eq!(porcelain(&repo), "");
+}
+
+#[test]
+fn a_signing_failure_without_hooks_restores_the_original_staging() {
+    let repo = Repo::new();
+    repo.write("a.txt", "partial\n");
+    repo.git(&["add", "a.txt"]);
+    repo.write("a.txt", "whole\n");
+    repo.write("new.txt", "new\n");
+    repo.git(&["config", "commit.gpgsign", "true"]);
+    repo.git(&["config", "gpg.format", "openpgp"]);
+    repo.git(&["config", "gpg.program", "rein-missing-signer"]);
+    let start = git::spawns_under(repo.path());
+    let head = repo.head();
+    commit_blocking(repo.path(), "Unsigned", true, None).unwrap_err();
+    let commands = git::invocations(repo.path());
+    assert!(
+        commands[start..]
+            .iter()
+            .any(|line| line.contains("\0commit\0") && !line.contains("--dry-run"))
+    );
+    assert_eq!(repo.head(), head);
+    assert_eq!(repo.git(&["show", ":a.txt"]), "partial");
+    assert_eq!(repo.git(&["ls-files", "new.txt"]), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_covers_every_batch_and_keeps_files_staged_by_a_one_time_hook() {
+    for hook in [false, true] {
+        let repo = Repo::new();
+        let limit = Duration::from_secs(30);
+        repo.write("a.txt", "first\n");
+        repo.write("b.txt", "second\n");
+        if hook {
+            install_hook(
+                &repo,
+                "post-index-change",
+                "rm .git/hooks/post-index-change; echo extra > extra; git add extra",
+            );
+        }
+        let mut backup = git::IndexBackup::take(repo.path(), limit).unwrap();
+        for file in ["a.txt", "b.txt"] {
+            let args = ["add", file];
+            backup.prepare_add(repo.path(), &args, None, limit);
+            assert!(backup.unchanged());
+            repo.git(&args);
+            backup.staged();
+        }
+        assert_eq!(repo.git(&["show", ":a.txt"]), "first");
+        assert_eq!(repo.git(&["show", ":b.txt"]), "second");
+        let result = backup.restore(repo.path(), limit, || true);
+        if hook {
+            assert_eq!(result, git::Restore::Partial);
+            assert_eq!(repo.git(&["show", ":extra"]), "extra");
+        } else {
+            assert_eq!(result, git::Restore::Restored);
+        }
+        assert_eq!(repo.git(&["show", ":a.txt"]), "one");
+        assert_eq!(repo.git(&["show", ":b.txt"]), "two");
+    }
 }
 
 /// Another git can stage files between rein's copy of the index and its own

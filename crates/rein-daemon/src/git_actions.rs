@@ -1335,7 +1335,7 @@ fn ensure_commit_target(
     budget: &CommitBudget,
     action: &str,
 ) -> Result<(), GitActionError> {
-    operation_guard(workspace, action, budget)?;
+    operation_guard(workspace, action, budget, false)?;
     if commit_target(workspace, budget)? != *target {
         return Err(target_changed());
     }
@@ -3272,16 +3272,19 @@ fn push_command_args(branch: &str, remote: &str) -> Vec<String> {
 /// Check the operation markers without a file scan. Unlike a best-effort
 /// status label, an unreadable marker must stop the action.
 fn network_guard(workspace: &Path, action: &str) -> Result<(), GitActionError> {
-    reads::wait_for_index(workspace)?;
-    operation_guard(workspace, action, &CommitBudget::start())
+    operation_guard(workspace, action, &CommitBudget::start(), true)
 }
 
 fn operation_guard(
     workspace: &Path,
     action: &str,
     budget: &CommitBudget,
+    wait_for_index: bool,
 ) -> Result<(), GitActionError> {
     let mut args = vec!["rev-parse", "--is-inside-work-tree"];
+    if wait_for_index {
+        args.extend(["--git-path", "index"]);
+    }
     for name in [
         "rebase-merge",
         "rebase-apply",
@@ -3298,6 +3301,10 @@ fn operation_guard(
     let mut lines = text.lines();
     if lines.next() != Some("true") {
         return Err(invalid());
+    }
+    if wait_for_index {
+        let index = lines.next().filter(|p| !p.is_empty()).ok_or_else(invalid)?;
+        reads::wait_for_lock(&workspace.join(index))?;
     }
     let mut exists = || {
         let path = lines

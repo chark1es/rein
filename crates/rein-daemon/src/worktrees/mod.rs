@@ -1692,6 +1692,33 @@ fn is_real_dir(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
 }
 
+/// A missing ancestor, an empty mount point or a failed directory read
+/// cannot tell us that someone deleted a repository. Forget only the
+/// tracking row when its parent still lists other entries but no such name.
+fn repository_removed(repo: &Path) -> bool {
+    if !repo
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+    let (Some(parent), Some(name)) = (repo.parent(), repo.file_name()) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    let mut populated = false;
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        if entry.file_name() == name {
+            return false;
+        }
+        populated = true;
+    }
+    populated
+}
+
 /// [`compute_listing`] without the thread workspaces.
 #[cfg(test)]
 pub(crate) fn compute(input: &ListInput, with_dirty: bool) -> (Vec<TrackedWorktree>, Vec<String>) {
@@ -1914,10 +1941,10 @@ pub(crate) fn compute_listing(
         let path = PathBuf::from(&stored.path);
         // A row of a subagent's worktree is derived live, unless the subagent
         // never started. An inaccessible repository may be an unmounted
-        // volume. Only a successful registration listing can forget its row.
+        // volume. A missing name in a readable parent is stronger evidence.
         let derived = path.starts_with(&input.subagents_root)
             && (stored.origin != WorktreeOrigin::Subagent || index.contains_key(&path));
-        if derived {
+        if derived || repository_removed(Path::new(&stored.repo)) {
             gone.push(stored.path.clone());
             continue;
         }
