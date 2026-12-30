@@ -125,7 +125,7 @@ export function RightPanel({
   const panel = useRef<HTMLElement>(null);
   usePanelFocusReturn(panel);
   const ideActivePath = useApp((state) => state.ui.ideActivePath);
-  const ideShownPath = useApp((state) => state.ui.ideShownPath ?? null);
+  const ideShown = useApp((state) => state.ui.ideShown ?? null);
   // Diffs only for the Changes tab's own diff stream; the IDE reads files itself.
   // The Files tab names the turn's files and lines, so it keeps the list fresh too.
   const changes = usePanelChanges(
@@ -133,11 +133,15 @@ export function RightPanel({
     tab === "changes" && !ide ? "near" : "none",
     tab === "changes" || tab === "files",
   );
-  // What the IDE had on screen was shown as well as what neared the view here.
+  // What the IDE had on screen was shown as well as what neared the view here. It can
+  // still name the last thread's file when this one is drawn first.
   const { showNear } = changes;
+  const isOwn =
+    ideShown?.threadId === thread.thread_id && ideShown.workspace === thread.workspace_path;
+  const ideShownPath = ide && isOwn ? ideShown.path : null;
   useEffect(() => {
-    if (ide && ideShownPath !== null) showNear([ideShownPath]);
-  }, [ide, ideShownPath, showNear]);
+    if (ideShownPath !== null) showNear([ideShownPath]);
+  }, [ideShownPath, showNear]);
   const changeCount = changes.changes?.files.length ?? 0;
   const subagents = useSubagentCount(thread.thread_id);
   const subagentTotal = subagents.total;

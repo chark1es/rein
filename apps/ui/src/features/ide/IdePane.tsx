@@ -252,11 +252,17 @@ export function IdePane() {
   const { diff } = state;
   const hasDiff = diff && !state.diffLoading && !state.diffError && !diff.binary && !diff.too_large;
   const hasText = active && !active.loading && !active.error && !active.binary && !active.truncated;
-  const ideShownPath =
-    panel === "diff" ? (hasDiff ? diff.path : null) : hasText ? active.path : null;
+  const onScreen = panel === "diff" ? (hasDiff ? diff.path : null) : hasText ? active.path : null;
+  // Until another thread's folder is in place, what is drawn is still the last one's.
+  const ideShownPath = sessionReady ? onScreen : null;
+  const shownFolder = workspace?.path ?? null;
   useEffect(() => {
-    setIdeActivePath(ideActivePath, ideShownPath);
-  }, [ideActivePath, ideShownPath]);
+    const isWhole = ideShownPath !== null && threadId !== null && shownFolder !== null;
+    setIdeActivePath(
+      ideActivePath,
+      isWhole ? { path: ideShownPath, threadId, workspace: shownFolder } : null,
+    );
+  }, [ideActivePath, ideShownPath, threadId, shownFolder]);
 
   useEffect(() => () => setIdeActivePath(null), []);
 

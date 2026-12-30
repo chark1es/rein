@@ -34,6 +34,8 @@ const mock = vi.hoisted(() => {
       pendingIdeLine: null as number | null,
       ideActivePath: null as string | null,
       ideShownPath: null as string | null,
+      /** Everything said to be on screen, with whose it is. */
+      shown: [] as { path: string; threadId: string; workspace: string }[],
       layout: { terminalOpen: false, panelOpen: false, view: "ide", sidebarOpen: true },
     },
   };
@@ -199,9 +201,13 @@ vi.mock("@/lib/store/appStore", async () => {
       mock.toasts.push(toast.title);
       if (toast.action) mock.toastActions.push(toast.action.onClick);
     },
-    setIdeActivePath: (path: string | null, shownPath: string | null = null) => {
+    setIdeActivePath: (
+      path: string | null,
+      shown: { path: string; threadId: string; workspace: string } | null = null,
+    ) => {
       mock.state.ui.ideActivePath = path;
-      mock.state.ui.ideShownPath = shownPath;
+      mock.state.ui.ideShownPath = shown?.path ?? null;
+      if (shown) mock.state.ui.shown.push(shown);
     },
     setPanelTab: () => undefined,
     setView: () => undefined,
@@ -692,6 +698,27 @@ describe("which file the IDE says is on screen", () => {
     expect(ui.ideShownPath).toBeNull();
     await act(async () => answer());
     await waitFor(() => expect(ui.ideShownPath).toBe("b.ts"));
+  });
+
+  it("names no file of the last thread for the next one", async () => {
+    await chooseHeld(Promise.resolve());
+    await waitFor(() => expect(ui.ideShownPath).toBe("b.ts"));
+    ui.shown = [];
+    const other = "thread-elsewhere" as ThreadId;
+    const folder = `${workspacePath}-elsewhere`;
+    act(() => {
+      mock.state.threads = {
+        ...mock.state.threads,
+        [other]: threadRow(other, folder, "Another task"),
+      };
+      ui.selectedThreadId = other;
+      mock.notify();
+    });
+    await waitFor(() => expect(ui.shown.length).toBeGreaterThan(0));
+    // Its own folder opens on a.ts; b.ts was the other thread's.
+    for (const shown of ui.shown) {
+      expect(shown).toEqual({ path: "a.ts", threadId: other, workspace: folder });
+    }
   });
 
   it("names none when the file could not be read", async () => {

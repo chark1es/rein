@@ -259,6 +259,7 @@ export class TerminalController {
   readonly clipboard = new TerminalClipboard(
     (text) => this.paste(text),
     () => this.reservePaste(),
+    () => (this.reading?.length ?? 0) > 0,
   );
   private client: ReinClient | null = null;
   private term: Terminal | null = null;

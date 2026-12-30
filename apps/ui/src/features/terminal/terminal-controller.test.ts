@@ -724,33 +724,40 @@ describe("terminal controller query replies", () => {
     }
   });
 
-  it("keeps the keys behind a paste that comes late where reading is refused", async () => {
-    vi.useFakeTimers();
-    toasts.pushed.length = 0;
-    const readText = async () => Promise.reject(new Error("denied"));
-    vi.stubGlobal("navigator", { platform: "Win32", clipboard: { readText } });
-    try {
-      const sent: BinaryFrame[] = [];
-      const input = surface();
-      const { controller, term } = await startController(sent, 0, { view: { element: input } });
-      Object.assign(term, { textarea: input });
-      term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
-      term.input("\r");
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(sent).toEqual([]);
-      input.dispatchEvent(
-        Object.assign(new Event("paste", { cancelable: true }), {
-          clipboardData: { getData: () => "ls" },
-        }),
-      );
-      expect(sent.map(payload)).toEqual(["ls", "\r"]);
-      expect(toasts.pushed).toEqual([]);
-      controller.dispose();
-    } finally {
-      vi.unstubAllGlobals();
-      vi.useRealTimers();
-    }
-  });
+  it.each([true, false])(
+    "pastes a late event alone where reading is refused, without the keys typed since (%s)",
+    async (hasKeys) => {
+      vi.useFakeTimers();
+      toasts.pushed.length = 0;
+      const readText = async () => Promise.reject(new Error("denied"));
+      vi.stubGlobal("navigator", { platform: "Win32", clipboard: { readText } });
+      try {
+        const sent: BinaryFrame[] = [];
+        const input = surface();
+        const { controller, term } = await startController(sent, 0, { view: { element: input } });
+        Object.assign(term, { textarea: input });
+        term.keyHandler?.({ type: "keydown", key: "v", ctrlKey: true } as KeyboardEvent);
+        if (hasKeys) term.input("\r");
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(sent).toEqual([]);
+        // The browser's own, or one from a native menu: it does not say.
+        input.dispatchEvent(
+          Object.assign(new Event("paste", { cancelable: true }), {
+            clipboardData: { getData: () => "ls" },
+          }),
+        );
+        expect(sent.map(payload)).toEqual(["ls"]);
+        expect(toasts.pushed.map(({ title }) => title)).toEqual(hasKeys ? ["Paste cancelled"] : []);
+        term.input("z");
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(sent.map(payload)).toEqual(["ls", "z"]);
+        controller.dispose();
+      } finally {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it.each(["pointerdown", "contextmenu"])(
     "gives a paste from a menu no Enter of a refused one (%s)",
