@@ -772,6 +772,7 @@ impl HarnessSession for OpenCodeSession {
         // Order Stop and the start of the POST under the same lock. In
         // particular, a Stop during JSON encoding still wins. Never wait
         // for the HTTP reply with the parser locked.
+        let writing = Arc::new(());
         let mut write = std::pin::pin!(async move { request.send().await });
         let first = std::future::poll_fn(|cx| {
             let mut parser = lock(&self.parser);
@@ -791,6 +792,7 @@ impl HarnessSession for OpenCodeSession {
             }
             // Registered before the POST: the SSE receipt can precede its
             // reply.
+            parser.steer_write = Arc::downgrade(&writing);
             parser.admission.begin(id.clone(), steer_id.to_owned());
             std::task::Poll::Ready(Ok(write.as_mut().poll(cx)))
         })
@@ -2859,6 +2861,10 @@ mod tests {
             &json!({"type":"session.inbox.delivered","data":{"sessionID":"ses_test","inboxID":id}}),
         );
         assert_eq!(delivered, vec![receipt(true)]);
+        assert!(
+            parser.turn_probe().is_some(),
+            "a gap can still be reconciled"
+        );
         let end = parser.push_value(
             &json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}),
         );

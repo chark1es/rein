@@ -127,6 +127,8 @@ const STATUS_ATTEMPTS: u8 = 3;
 #[derive(Debug)]
 pub struct OpenCodeParser {
     pub(super) admission: crate::admission::Admission,
+    /// An inbox read cannot rule out a POST still on its way.
+    pub(super) steer_write: std::sync::Weak<()>,
     session_id: Option<String>,
     model: Option<String>,
     started: bool,
@@ -280,6 +282,7 @@ impl OpenCodeParser {
             declined_forms: Vec::new(),
             declining: HashMap::new(),
             admission: crate::admission::Admission::persistent_inbox(),
+            steer_write: std::sync::Weak::new(),
             pending_limit: None,
             progress: crate::progress::ProgressThrottle::default(),
             windows: HashMap::new(),
@@ -389,6 +392,12 @@ impl OpenCodeParser {
         }
         let receipts = match event_type {
             "session.inbox.delivered" if own_steer => {
+                if self.turn_done && self.admission.holds() {
+                    // The next execution can lose its start and end too.
+                    self.reset_turn();
+                    self.open_turn(event_ms(created));
+                    self.messages.insert(inbox.to_owned());
+                }
                 self.turn_done = false;
                 vec![(inbox.to_owned(), true)]
             }
@@ -493,7 +502,7 @@ impl OpenCodeParser {
         }
         let mut known = false;
         for id in messages.iter().filter_map(|message| message["id"].as_str()) {
-            if self.messages.contains(id) {
+            if self.messages.contains(id) || self.admission.is_pending(id) {
                 return Some(true);
             }
             if self.retired.contains(id) {
@@ -703,11 +712,31 @@ impl OpenCodeParser {
         Some(HarnessEvent::TextDelta { text })
     }
 
+    /// A success can close the parser turn while its completion still
+    /// waits for inbox receipts. Snapshot both the execution and its writes.
+    pub(super) fn held_inbox(&self) -> Option<(u64, Vec<String>)> {
+        (self.turn_done
+            && !self.turn_open
+            && self.admission.holds()
+            && self.steer_write.upgrade().is_none())
+        .then(|| {
+            (
+                self.turn_generation,
+                self.admission.pending_ids().map(str::to_owned).collect(),
+            )
+        })
+    }
+
     /// A fresh idle needs a prompt read. For a still-running execution
     /// double the delay between checks, up to sixteen settle intervals.
     pub(super) fn take_reconcile_request(&mut self) -> Option<u32> {
         if std::mem::take(&mut self.wants_reconcile) {
             return Some(1);
+        }
+        if self.turn_done && self.admission.holds() {
+            let delay = 1 << self.busy_checks;
+            self.busy_checks = (self.busy_checks + 1).min(4);
+            return Some(delay);
         }
         self.checking_end().then(|| 1 << self.busy_checks)
     }
@@ -1880,6 +1909,7 @@ impl OpenCodeParser {
         self.retired.extend(self.execution.take());
         self.retired.extend(self.messages.drain());
         self.turn_open = false;
+        self.busy_checks = 0;
         self.may_have_missed_start = false;
         self.reply.clear();
         self.finished_tools.clear();

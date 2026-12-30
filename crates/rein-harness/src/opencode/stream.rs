@@ -448,11 +448,12 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
     };
     // What is shown before anything is read: an approval raised live during
     // the reads is not in OpenCode's older list, and must not be withdrawn.
-    let (probe, checking, own_before, declining_before) = {
+    let (probe, checking, inbox, own_before, declining_before) = {
         let parser = lock(&ctx.parser);
         (
             parser.turn_probe(),
             parser.checking_end(),
+            parser.held_inbox(),
             parser.open_approvals(),
             parser.declining(),
         )
@@ -474,6 +475,12 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
             return Err(reason);
         }
     };
+
+    if let Some(snapshot) = inbox
+        && !active.contains(&own)
+    {
+        return ctx.settle_inbox(&own, snapshot).await;
+    }
 
     // A terminal event without a reliable identity arrived. A busy
     // session still belongs to the newer turn. Recheck until idle or a
@@ -809,6 +816,58 @@ impl StreamContext {
             return Cancelled::Gone;
         }
         Cancelled::Failed(status.to_string())
+    }
+
+    /// A steer can be waiting for the next execution even while the session
+    /// is idle. Check the inbox first, then look for positive receipts and
+    /// confirm that no new execution began during the reads.
+    async fn settle_inbox(
+        &self,
+        session: &str,
+        snapshot: (u64, Vec<String>),
+    ) -> Result<Vec<HarnessEvent>, String> {
+        let inbox = self
+            .get_json(&format!("/api/session/{session}/inbox"), &[])
+            .await?;
+        let items = inbox["data"].as_array().ok_or("the inbox had no data")?;
+        for item in items {
+            let id = item["id"].as_str().ok_or("inbox item without an id")?;
+            if snapshot.1.iter().any(|pending| pending == id) {
+                return Ok(Vec::new());
+            }
+        }
+        let history = self
+            .get_json(
+                &format!("/api/session/{session}/message"),
+                &[("order", "desc"), ("limit", &HISTORY_PAGE.to_string())],
+            )
+            .await?;
+        let mut messages = history["data"]
+            .as_array()
+            .ok_or("the message list had no data")?
+            .iter()
+            .filter(|m| matches!(m["type"].as_str(), Some("idle" | "user" | "assistant")));
+        // A newer prompt or reply may already be running without its SSE
+        // start. Never attach that execution's receipts to the held end.
+        if !messages
+            .next()
+            .is_some_and(|m| m["type"] == "idle" && m["outcome"] == "succeeded")
+        {
+            return Ok(Vec::new());
+        }
+        let delivered = messages
+            .take_while(|m| m["type"] != "idle")
+            .filter(|m| m["type"] == "user")
+            .filter_map(|m| m["id"].as_str().map(str::to_owned))
+            .collect();
+        if self.active_sessions().await?.contains(session) {
+            return Ok(Vec::new());
+        }
+        let mut parser = lock(&self.parser);
+        if parser.held_inbox().as_ref() != Some(&snapshot) {
+            return Ok(Vec::new());
+        }
+        Ok(parser.admission.settle_idle(&delivered))
     }
 
     /// The newest execution end in a session's history, when it is no older
@@ -1219,6 +1278,50 @@ mod tests {
     /// t3code #39134: the end OpenCode sent while the stream was down is
     /// read back from history after the resubscribe, with the reply the
     /// stream never carried, and the reconnect itself raises nothing.
+    #[tokio::test]
+    async fn a_recovered_success_checks_the_inbox_even_after_the_parser_closed_the_turn() {
+        let fake = fake(Arc::new(|path, nth| match path {
+            "/api/event" => Reply::Events {
+                events: vec![connected()],
+                hold: true,
+            },
+            "/api/session/active" => Reply::Json(200, json!({"data":{}})),
+            "/api/session/ses_own/inbox" if nth == 1 => page(vec![json!({"id":"waiting"})]),
+            "/api/session/ses_own/message" => page(vec![
+                idle("succeeded", 500),
+                json!({"id":"delivered","type":"user","time":{"created":300}}),
+            ]),
+            _ => page(vec![]),
+        }))
+        .await;
+        let mut running = follow(&fake.url, Some(100));
+        {
+            let mut parser = lock(&running.parser);
+            parser.admission.begin("waiting".into(), "uncertain".into());
+            parser
+                .admission
+                .begin("delivered".into(), "confirmed".into());
+        }
+        let events = collect(&mut running.rx, Duration::from_secs(5), is_end).await;
+        assert!(
+            matches!(events.as_slice(), [
+            HarnessEvent::SteerReceipt { steer_id, accepted: true },
+            HarnessEvent::TurnCompleted { status: TurnStatus::Completed, .. }
+        ] if steer_id == "confirmed"),
+            "{events:?}"
+        );
+        assert_eq!(
+            lock(&fake.log)
+                .iter()
+                .filter(|p| p.ends_with("/inbox"))
+                .count(),
+            2
+        );
+        let mut parser = lock(&running.parser);
+        assert!(parser.turn_ended());
+        assert!(parser.take_reconcile_request().is_none());
+    }
+
     #[tokio::test]
     async fn an_end_lost_in_a_reconnect_settles_from_history_without_an_error() {
         let since = now() - 1_000;
