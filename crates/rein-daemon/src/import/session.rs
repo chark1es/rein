@@ -445,16 +445,6 @@ impl ImportService {
         found: FoundSession,
     ) -> Result<ImportedSession, ProtoError> {
         let _one_at_a_time = self.single.lock().await;
-        let existing = |thread_id: &ThreadId| ImportedSession {
-            thread_id: thread_id.clone(),
-            created: false,
-            warnings: Vec::new(),
-        };
-        let imported = self.claims().await?;
-        // A new claim at the same path might belong to another session.
-        if let Some(thread_id) = imported.threads.get(&found.identity()) {
-            return Ok(existing(thread_id));
-        }
         let mut remaining = MAX_PROJECT_BYTES;
         let request = prepare(&found.file, &self.host, &self.home, &mut remaining)
             .await
@@ -471,7 +461,9 @@ impl ImportService {
         let key = request.source_key.clone();
         let imported = self.claims().await?;
         if let Some(thread_id) = imported.threads.get(&key) {
-            return Ok(existing(thread_id));
+            return self
+                .reuse_import(thread_id.clone(), &found.file.project)
+                .await;
         }
         if let Some(id) = request.resume_id.as_deref()
             && self
@@ -514,10 +506,49 @@ impl ImportService {
                 runs_in_rein()
             }
         })?;
+        if !created {
+            return self.reuse_import(thread_id, &found.file.project).await;
+        }
         Ok(ImportedSession {
             thread_id,
             created,
             warnings,
+        })
+    }
+
+    /// A rewind can carry the original id into a different checkout. The
+    /// caller may send a prompt to the returned thread, so verify its actual
+    /// workspace as well as the project recorded for the sidebar.
+    async fn reuse_import(
+        &self,
+        thread_id: ThreadId,
+        project: &ProjectLocation,
+    ) -> Result<ImportedSession, ProtoError> {
+        let meta = self
+            .threads
+            .thread_meta(&thread_id)
+            .await
+            .ok_or_else(changed_session)?;
+        let grouping = meta.project_path();
+        let project = project.clone();
+        let home = self.home.clone();
+        tokio::task::spawn_blocking(move || {
+            project
+                .verify(Path::new(&meta.workspace_path), &home)
+                .map_err(|_| changed_session())?;
+            if let Some(path) = grouping
+                && normalise_path(Path::new(&path)) != normalise_path(&project.root)
+            {
+                return Err(changed_session());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(internal)??;
+        Ok(ImportedSession {
+            thread_id,
+            created: false,
+            warnings: Vec::new(),
         })
     }
 

@@ -314,6 +314,41 @@ async fn overlapping_imports_of_one_conversation_make_one_thread() {
 }
 
 #[tokio::test]
+async fn a_claim_cannot_send_a_rewinds_prompt_to_a_different_project() {
+    let fixture = Fixture::new().await;
+    let original = fixture.codex(Some("T"), "Original", 200);
+    fixture.import(Some("T")).await;
+    let elsewhere = fixture.home.join("other");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let other_key = format!("path:{}", elsewhere.display());
+    let rewind = original.with_file_name("rollout-2026-11-20T10-00-00-T_R.jsonl");
+    write(
+        &rewind,
+        &[
+            serde_json::json!({"type":"session_meta","payload":{"id":"T","cwd":elsewhere}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Other"}}),
+        ],
+        10,
+    );
+    let found = fixture
+        .import
+        .find_session(&other_key, Some("T"), &fixture.caller)
+        .await
+        .unwrap();
+    let error = fixture.import.import_session(found).await.unwrap_err();
+    assert_eq!(error.code, ProtoErrorCode::Conflict);
+    assert_eq!(fixture.threads().await, 1);
+    // Even when the claim and head agree, verify the rest before reuse.
+    let found = fixture.find(Some("T")).await.unwrap();
+    let body = std::fs::read_to_string(&original).unwrap();
+    let last = serde_json::json!({"type":"turn_context","payload":{"cwd":elsewhere}});
+    std::fs::write(original, format!("{body}{last}\n")).unwrap();
+    let error = fixture.import.import_session(found).await.unwrap_err();
+    assert_eq!(error.code, ProtoErrorCode::Conflict);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_batch_rejects_other_projects_even_in_the_middle_of_a_transcript() {
     let fixture = Fixture::new().await;
     let elsewhere = fixture.home.join("other");
