@@ -1745,6 +1745,43 @@ describe("following only the threads on this device (ADR-114)", () => {
     expect(sent("list_threads")).toHaveLength(2);
   });
 
+  it("reads the list on a warm resume when another number of threads cannot be read (ADR-302)", async () => {
+    const list = (damaged: number): ResponseBody => ({
+      type: "threads",
+      threads: [],
+      damaged_thread_count: damaged,
+    });
+    fake.answers.set("list_threads", () => list(2));
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ resumedFrom: null, damagedThreads: 2 }));
+    await flush();
+    connect(ready({ reconnected: true, resumedFrom: 52, damagedThreads: 2 }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(1);
+
+    // One was repaired from another device meanwhile: no event brought its row.
+    fake.answers.set("list_threads", () => list(1));
+    connect(ready({ reconnected: true, resumedFrom: 60, damagedThreads: 1 }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(2);
+    connect(ready({ reconnected: true, resumedFrom: 61, damagedThreads: 1 }));
+    await flush();
+    expect(sent("list_threads")).toHaveLength(2);
+    expect(app.getState().damagedThreads).toBe(1);
+  });
+
+  it("says nothing of one computer's unreadable threads once another takes its place", async () => {
+    fake.answers.set("list_threads", () => new Promise(() => undefined));
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready({ damagedThreads: 2 }));
+    await flush();
+    expect(app.getState().damagedThreads).toBe(2);
+    fake.active.current = { machineId: "m_2" };
+    app.restartConnection();
+    expect(app.getState().damagedThreads).toBeNull();
+    expect(app.getState().daemonBootId).toBeNull();
+  });
+
   it("reads the list again after the daemon restarted, or from one that names no boot", async () => {
     const app = await boot(new ThreadCache(memoryBackend()));
     connect(ready({ resumedFrom: null }));

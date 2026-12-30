@@ -89,6 +89,7 @@ export const DIALOG_NAMESPACES = {
   renameComputerDialog: ["settings", "dialogs"],
   promptLinkReview: ["navigation"],
   unsentDialog: [],
+  unreadableDialog: ["dialogs"],
 } as const satisfies Record<string, readonly Namespace[]>;
 
 const commandPalette = lazyPane(
@@ -199,6 +200,12 @@ const promptLinkReview = lazyPane(
 export const unsentDialog = lazyPane(
   () => import("@/components/shell/UnsentDialog").then((module) => module?.UnsentDialog),
   DIALOG_NAMESPACES.unsentDialog,
+);
+
+/** Opened by the line that says how many conversations could not be read. */
+export const unreadableDialog = lazyPane(
+  () => import("@/features/threads/UnreadableDialog").then((module) => module?.UnreadableDialog),
+  DIALOG_NAMESPACES.unreadableDialog,
 );
 
 /** Warms a dialog's code; resolves either way (a failure shows on open, with Retry). */

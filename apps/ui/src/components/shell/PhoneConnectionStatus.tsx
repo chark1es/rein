@@ -162,7 +162,7 @@ export function PhoneConnectionStatus({ threadsOnScreen }: { threadsOnScreen: bo
               className="q-btn secondary mt-3"
               onClick={() => {
                 close();
-                if (failed) retryThreadList(target);
+                if (failed) void retryThreadList(target);
                 else if (slow) clientFor(target)?.reconnectNow();
                 else runConnectionAction(action);
               }}

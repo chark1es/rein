@@ -860,5 +860,9 @@
     "side": "サイドチャットのメッセージ",
     "form": "フォームの入力",
     "discard": "破棄"
+  },
+  "unreadable": {
+    "line_other": "{{count, number}} 件の会話を読み取れませんでした",
+    "title": "読み取れなかった会話"
   }
 }

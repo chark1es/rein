@@ -282,6 +282,8 @@ type AnswerTypes = {
   link_pull_request: "thread_pull_request";
   list_thread_pull_requests: "thread_pull_requests";
   list_pr_threads: "pr_threads";
+  list_damaged_threads: "damaged_threads";
+  export_damaged_thread: "damaged_thread_export";
 };
 
 type ResponseOfTable<T extends ClientRequest["type"]> = T extends keyof AnswerTypes
@@ -954,6 +956,7 @@ function bulkRead(type: ClientRequest["type"]): boolean {
     type === "get_thread" ||
     type === "list_threads" ||
     type === "get_blob" ||
+    type === "export_damaged_thread" ||
     type === "fs_download"
   );
 }
@@ -3114,6 +3117,7 @@ export class ReinClient {
         continueAfterRestart: hello.continue_after_restart ?? null,
         threadGroups: hello.thread_groups ?? null,
         threadMoves: hello.thread_moves ?? null,
+        damagedThreads: hello.thread_recovery ? (hello.damaged_thread_count ?? 0) : null,
         // Unknown until the daemon measured two days, and from an older one.
         alwaysOn: hello.always_on ?? null,
         computerName: hello.computer_name ?? null,
