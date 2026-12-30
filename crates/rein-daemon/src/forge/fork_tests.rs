@@ -742,6 +742,7 @@ async fn split_fetch_and_push_urls_mark_the_remote_counts_unknown() {
     // The fork is level with local main except for this commit.
     let target = repo.status().push_target.expect("a push target");
     assert_eq!(target.behind, 1, "what origin/main alone would say");
+    assert!(target.fetches_elsewhere);
     assert!(target.counts_unknown, "origin/main is the main project's");
     open_into_parent(&repo, "main", "main").await;
 }
@@ -813,13 +814,14 @@ async fn open_in_fork(repo: &Fork, plan: &PinnedOpen, head: &str) {
 /// branch is pushed to, and a pin naming the parent is refused.
 #[tokio::test]
 async fn with_labs_off_every_fork_layout_opens_on_the_push_repository_as_before() {
-    for (name, repo) in [
-        ("pushurl", Fork::via_pushurl()),
-        ("upstream remote", Fork::via_upstream_remote()),
+    for (name, repo, split) in [
+        ("pushurl", Fork::via_pushurl(), true),
+        ("upstream remote", Fork::via_upstream_remote(), false),
     ] {
         let target = repo.status_with(false).push_target.expect("a push target");
         assert!(target.pr_candidates.is_empty(), "{name}: no candidates");
         assert!(!target.counts_unknown, "{name}: counts as before");
+        assert_eq!(target.fetches_elsewhere, split, "{name}: possible PR push");
         assert_eq!(target.repo, Some(github("alice", "fork")), "{name}");
         let refused = repo
             .decide_with(&repo.pin(&github("acme", "parent")), None, false)
@@ -899,10 +901,12 @@ async fn split_urls_that_are_not_two_forge_repositories_keep_their_counts() {
     repo.feature();
     let target = repo.status_with(true).push_target.expect("a push target");
     assert!(!target.counts_unknown);
+    assert!(!target.fetches_elsewhere);
     assert!(target.pr_candidates.is_empty());
     // A forge push URL with an unrecognised fetch host is not one either.
     repo.git(&["remote", "set-url", "--push", "origin", FORK_URL]);
     let target = repo.status_with(true).push_target.expect("a push target");
     assert_eq!(target.repo, Some(github("alice", "fork")));
     assert!(!target.counts_unknown);
+    assert!(!target.fetches_elsewhere);
 }

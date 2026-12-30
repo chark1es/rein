@@ -58,6 +58,7 @@ import {
   type Moved,
   movedFrom,
   movedSince,
+  openingMayPush,
   placeKey,
   pullRequestBase,
   pushDefaultUnknown,
@@ -556,7 +557,7 @@ function ThreadGitActions({
       const pinnedForge = options.pinnedForge ?? forge;
       if (!pinned || running || status?.index_lock || pinned.index_lock) return;
       // Opening alone can still push when the remote probe finds missing commits.
-      const mayPush = action === "pr" && pinned.push_target?.counts_unknown;
+      const mayPush = action === "pr" && openingMayPush(pinned.push_target);
       if (!options.confirmed && (mayPush || pushesToDefaultBranch(pinned, action, pinnedForge))) {
         setConfirming({ action, status: pinned, forge: pinnedForge });
         return;
@@ -900,7 +901,7 @@ function ThreadGitActions({
   // In a fork the push updates the fork's own default branch; say whose.
   const confirmTarget = confirming?.status.push_target ?? null;
   const possiblePush =
-    confirming?.action === "pr" && confirmTarget?.counts_unknown
+    confirming?.action === "pr" && openingMayPush(confirmTarget)
       ? actionText("createPr", confirming.forge)
       : null;
   const confirmRepo =
