@@ -7299,9 +7299,8 @@ impl ThreadRecord {
     /// A session whose settings differ is kept while it runs work the thread
     /// waits on (a background agent, a marked task, a wake-up): ending it
     /// would kill that work and lose its result (ADR-228, T3 Code #14726).
-    /// Two cases still replace it, because keeping it would be unsafe: a
-    /// revoked tool token, and a capped turn that would otherwise run on a
-    /// session more permissive than its cap.
+    /// Replace even then for a revoked tool token, a newly untrusted
+    /// workspace or a capped turn that could inherit too much access.
     fn stale_session(&self, ceiling: Option<RuntimeMode>) -> StaleSession {
         if self
             .active
@@ -7343,8 +7342,10 @@ impl ThreadRecord {
         if let Some(ceiling) = ceiling {
             wanted.runtime_mode = wanted.runtime_mode.clamped_to(ceiling);
         }
-        // An unanswered switch can have raised access. Do not reuse it
-        // for a new prompt on the strength of the old settings alone.
+        // An unanswered switch can have raised access. Treat the session
+        // as stale even if the saved settings match. Background work can
+        // still keep it for automatic prompts within the cap (ADR-228).
+        // A person's send is refused while the session is kept for work.
         let uncertain = self.session.access().filter(|access| access.uncertain);
         if started == &wanted && uncertain.is_none() {
             // The folder it runs in was removed, or is only just back: a fresh
