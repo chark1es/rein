@@ -688,10 +688,12 @@ pub(crate) fn check_target(
             )));
         }
         if let Some(url) = &expect.push_url {
-            let now = effective_push_url(workspace, remote).map(|url| redact_url_credentials(&url));
+            // A client has only the public form. Never echo its input: even
+            // a malformed request may have supplied a credential.
+            let now = effective_push_url(workspace, remote).map(|url| display_remote(&url));
             if now.as_deref() != Some(url.as_str()) {
                 return Err(GitActionError::Conflict(format!(
-                    "{remote} now pushes to {}, not {url}, so nothing was {done}; run the action again to use the new address",
+                    "{remote} now pushes to {}, so nothing was {done}. Run the action again to use the new address.",
                     now.as_deref().unwrap_or("nowhere"),
                 )));
             }
@@ -1504,7 +1506,7 @@ fn push_target_on(workspace: &Path, branch: &str, remote: String) -> Option<GitP
         });
     Some(GitPushTarget {
         remote,
-        url: redact_url_credentials(&url),
+        url: display_remote(&url),
         repo: None,
         branch: branch.to_owned(),
         remote_branch_exists,
@@ -3788,13 +3790,25 @@ fn validate_new_branch(workspace: &Path, name: &str) -> Result<(), GitActionErro
     )))
 }
 
+/// A remote is one field. In particular, never leave the second half of
+/// a password behind by splitting at a space. Git's scp shorthand already
+/// carries the SSH login and has no password field.
+fn display_remote(value: &str) -> String {
+    if value.contains("://") {
+        redact_one_url(value)
+    } else {
+        value.to_owned()
+    }
+}
+
 /// Removes the credential-carrying parts of every URL in `text`.
 ///
 /// Git echoes a failing URL whole, and a push URL can carry a credential in
 /// its userinfo (`user:token@host`) or in its query (`?access_token=…`). The
 /// token shapes [`rein_forge::redact`] knows are covered there; this covers
-/// credentials with no recognisable shape by dropping the userinfo, the query
-/// and the fragment, which never carry anything the message needs.
+/// credentials with no recognisable shape by dropping passwords, queries
+/// and fragments. HTTP user names can be tokens. SSH logins identify the
+/// destination, particularly for home-relative paths.
 ///
 /// The host is kept, because it is what tells the person which remote failed,
 /// and it may be an IPv4 address, an IPv6 literal in brackets, a hostname, or
@@ -3948,7 +3962,7 @@ fn trim_prose_end(text: &str) -> usize {
     trimmed
 }
 
-/// One URL without its userinfo, query and fragment.
+/// One URL without credentials, query or fragment.
 ///
 /// A URL the parser cannot read is replaced whole rather than trimmed by
 /// guesswork: guessing its end is exactly how a token used to survive.
@@ -3960,12 +3974,15 @@ fn redact_one_url(url: &str) -> String {
 }
 
 /// A parsed URL rebuilt from the parts that can be shown: scheme, host, port
-/// and path; the userinfo, query and fragment become markers.
+/// and path, plus the SSH login when present.
 fn redact_parsed_url(parsed: &url::Url) -> String {
     let mut output = String::with_capacity(parsed.as_str().len());
     output.push_str(parsed.scheme());
     output.push_str("://");
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if parsed.scheme() == "ssh" && !parsed.username().is_empty() {
+        output.push_str(parsed.username());
+        output.push('@');
+    } else if !parsed.username().is_empty() || parsed.password().is_some() {
         output.push_str("[redacted]@");
     }
     match parsed.host() {

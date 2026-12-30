@@ -1850,6 +1850,55 @@ fn the_open_pull_request_budget_fits_inside_the_client_wait() {
     assert_eq!(pr_push_budget(&expired), Duration::ZERO);
 }
 
+#[test]
+fn only_ssh_logins_are_part_of_the_public_destination() {
+    for (address, shown) in [
+        ("ssh://alice@host/~/repo", "ssh://alice@host/~/repo"),
+        (
+            "ssh://alice:hidden@host:2200/~/repo",
+            "ssh://alice@host:2200/~/repo",
+        ),
+        ("alice@host:~/repo", "alice@host:~/repo"),
+        ("http://hidden@host/a/b", "http://[redacted]@host/a/b"),
+        (
+            "https://hidden:secret@host/a/b",
+            "https://[redacted]@host/a/b",
+        ),
+    ] {
+        assert_eq!(display_remote(address), shown);
+        assert_eq!(
+            redact_url_credentials(&format!("fatal: '{address}'")),
+            format!("fatal: '{shown}'")
+        );
+    }
+}
+
+#[test]
+fn changing_only_the_ssh_login_refuses_publication() {
+    let (repo, _bare) = repo_with_remote();
+    repo.git(&["remote", "set-url", "origin", "ssh://alice@host/~/repo"]);
+    let target = push_target_blocking(repo.path(), "main").unwrap();
+    let mut pin = GitTarget {
+        head_commit: Some(repo.head()),
+        branch: "main".into(),
+        push_remote: Some(target.remote),
+        push_url: Some(target.url),
+        base_repo: None,
+    };
+    check_target(repo.path(), &pin, "pushed").unwrap();
+    repo.git(&["remote", "set-url", "origin", "ssh://bob@host/~/repo"]);
+    let error = push_pinned(repo.path(), true, Some(&pin)).unwrap_err();
+    assert!(matches!(error, GitActionError::Conflict(_)), "{error}");
+    assert!(error.to_string().contains("bob@host"));
+    pin.push_url = Some("https://untrusted-token@host/~/repo".into());
+    assert!(
+        !check_target(repo.path(), &pin, "pushed")
+            .unwrap_err()
+            .to_string()
+            .contains("untrusted-token")
+    );
+}
+
 /// A credential with no recognisable token shape is still removed from an
 /// echoed URL: both the userinfo and the query can carry one.
 #[test]

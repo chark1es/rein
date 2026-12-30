@@ -474,8 +474,10 @@ request asked for it (`set_upstream`), and never moved off another remote. A pus
 (only a [stack restack](forges.md#pull-request-stacks) replaces published commits): when the
 remote has commits the branch does not, the panel says so and asks you to pull
 or rebase. A rejected credential is reported as a credential problem, not a
-generic failure, and any credential-shaped text git prints — including the
-userinfo or query of an echoed URL — is redacted. A URL git prints with raw
+generic failure. Rein hides passwords, URL queries and HTTP user names, which
+can contain tokens. SSH user names stay visible, since changing the login can
+send a push to a different home directory. Changing only the SSH login also
+requires a fresh confirmation. A URL git prints with raw
 whitespace inside its quoted field is replaced whole: no real URL contains raw
 whitespace, and splitting at it would leave the rest of the token in the
 message.
