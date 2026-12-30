@@ -197,6 +197,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { userSeed } from "@/lib/entities";
 import { formatAge, formatList, formatNumber, formatRelativeTime } from "@/lib/i18n";
+import { trimMessage } from "@/lib/messageText";
 import { useBackLayer } from "@/lib/platform/backStack";
 import { formDrafts } from "@/lib/sideDrafts";
 import { isImeKey } from "@/lib/softwareKeyboard";
@@ -3539,7 +3540,7 @@ function PrDetail({
                                 actions={offered}
                                 acting={acting}
                                 disabled={commentBusy || !deciding}
-                                body={commentDraft.trim()}
+                                body={trimMessage(commentDraft)}
                                 why={reviewWhy}
                                 onAct={(action) => void act(action)}
                               />
