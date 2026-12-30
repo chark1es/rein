@@ -2127,7 +2127,8 @@ impl PrLinkService {
         let mut threads = HashMap::new();
         let mut next = vec![Vec::<usize>::new(); jobs.len()];
         let mut waiting = vec![0usize; jobs.len()];
-        let mut ready = VecDeque::new();
+        let hosts: Vec<_> = jobs.iter().map(|(key, _)| poll_host(&key.repo)).collect();
+        let mut ready = PollQueue::default();
         for (index, (key, generations)) in jobs.iter().enumerate() {
             for previous in accounts.insert(&key.account_id, index).into_iter().chain(
                 generations
@@ -2138,14 +2139,14 @@ impl PrLinkService {
                 waiting[index] += 1;
             }
             if waiting[index] == 0 {
-                ready.push_back(index);
+                ready.push(&hosts[index], index);
             }
         }
         const PARALLEL_POLLS: usize = 4;
         let mut running = FuturesUnordered::new();
         loop {
             while running.len() < PARALLEL_POLLS {
-                let Some(index) = ready.pop_front() else {
+                let Some(index) = ready.pop() else {
                     break;
                 };
                 let (key, generations) = &jobs[index];
@@ -2160,7 +2161,7 @@ impl PrLinkService {
             for &index in &next[done] {
                 waiting[index] -= 1;
                 if waiting[index] == 0 {
-                    ready.push_back(index);
+                    ready.push(&hosts[index], index);
                 }
             }
         }
@@ -2547,6 +2548,41 @@ struct PrStateCheck {
     failures: u32,
     /// The last read found the PR open (not cached across restarts).
     open: bool,
+}
+
+/// Self-hosted forges can have several accounts or base paths on one host.
+fn poll_host(repo: &ForgeRepoRef) -> String {
+    url::Url::parse(&repo.base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_lowercase))
+        .unwrap_or_else(|| repo.base_url.to_lowercase())
+}
+
+/// Give each ready host a turn before spending a second slot on it.
+#[derive(Default)]
+struct PollQueue<'a> {
+    hosts: VecDeque<&'a str>,
+    jobs: HashMap<&'a str, VecDeque<usize>>,
+}
+
+impl<'a> PollQueue<'a> {
+    fn push(&mut self, host: &'a str, index: usize) {
+        let jobs = self.jobs.entry(host).or_default();
+        if jobs.is_empty() {
+            self.hosts.push_back(host);
+        }
+        jobs.push_back(index);
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        let host = self.hosts.pop_front()?;
+        let jobs = self.jobs.get_mut(host)?;
+        let next = jobs.pop_front();
+        if !jobs.is_empty() {
+            self.hosts.push_back(host);
+        }
+        next
+    }
 }
 
 /// Identity of one watched PR.
@@ -5622,6 +5658,29 @@ pub(crate) mod tests {
             assert_eq!(source.get_pr_calls(), 2);
             assert_eq!(sink.wakes().len(), 2);
         }
+    }
+
+    #[test]
+    fn four_accounts_on_one_host_leave_room_for_the_next_host() {
+        let mut queues = PollQueue::default();
+        let hosts: Vec<_> = (0..5)
+            .map(|index| {
+                let mut repo = repo();
+                repo.base_url = if index == 4 {
+                    "https://second.test".into()
+                } else {
+                    format!("https://FIRST.test/forge/{index}")
+                };
+                poll_host(&repo)
+            })
+            .collect();
+        for (i, host) in hosts.iter().enumerate() {
+            queues.push(host, i);
+        }
+        assert_eq!(
+            std::iter::from_fn(|| queues.pop()).collect::<Vec<_>>(),
+            [0, 4, 1, 2, 3]
+        );
     }
 
     #[tokio::test]
