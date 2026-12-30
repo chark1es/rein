@@ -575,7 +575,17 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
             ("permission.asked", "permission", false),
             ("form.created", "form", true),
         ] {
-            match ctx.requests(session, list).await {
+            // The stream may send only heartbeats until the person answers.
+            // Retry just this list within the reconcile's overall deadline.
+            let mut result = ctx.requests(session, list).await;
+            for backoff in [1, 2] {
+                if result.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(ctx.timing.retry.saturating_mul(backoff)).await;
+                result = ctx.requests(session, list).await;
+            }
+            match result {
                 Ok(requests) => {
                     ids.extend(
                         requests
@@ -2006,6 +2016,54 @@ mod tests {
         json!({ "id": id, "sessionID": OWN, "title": "Questions", "fields": [
             { "key": "q0", "type": "string", "title": "Color", "hidden": hidden, "custom": true },
         ] })
+    }
+
+    #[tokio::test]
+    async fn reconnect_retries_the_missing_lists_for_parent_and_child() {
+        let server = fake(Arc::new(|path, nth| match path {
+            "/api/session/active" => Reply::Json(200, json!({"data":{OWN:{}, "ses_child":{}}})),
+            "/api/session/ses_own/permission" | "/api/session/ses_child/form" if nth == 1 => {
+                Reply::Json(503, json!({}))
+            }
+            "/api/session/ses_own/permission" => page(vec![
+                json!({"id":"per_new","sessionID":OWN,"action":"edit","resources":["a.rs"]}),
+            ]),
+            "/api/session/ses_child/form" => {
+                let mut form = question("frm_new", false);
+                form["sessionID"] = json!("ses_child");
+                page(vec![form])
+            }
+            "/api/session/ses_own/form" => Reply::Json(503, json!({})),
+            _ => page(vec![]),
+        }))
+        .await;
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        let ctx = history_context(parser, &server);
+        route_value(
+            &ctx.parser,
+            &ctx.subagents,
+            &ev(
+                "session.created",
+                json!({"sessionID":"ses_child","parentID":OWN}),
+            ),
+        );
+        let events = reconcile_now(&ctx).await.unwrap();
+        let asks: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ApprovalRequested {
+                    approval_id,
+                    native_subagent,
+                    ..
+                } => Some((approval_id.as_str(), native_subagent.as_deref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asks, [("per_new", None), ("frm_new", Some("ses_child"))]);
+        assert_eq!(server.count("/api/session/ses_own/form"), 3);
+        assert_eq!(server.count("/api/session/ses_child/permission"), 1);
     }
 
     /// A question OpenCode asked during the gap is raised; one shown that it
