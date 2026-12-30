@@ -4684,11 +4684,13 @@ it on the main project from `alice:feature` into `acme/parent:main`.
   an upstream on the same remote (`origin/main` to `origin/feature`, as before) and never moves
   one off another remote, which had moved the push target under the chain's own pin.
 - **Readiness is the push repository's.** With `pushurl`, the push remote's refs mirror the fetch
-  repository; the status marks them `counts_unknown`, and the client never reads them as behind:
-  the daemon's push probe decides. Unknown is never safe: while the forge has not answered, a
-  request to another repository is off, the dialog will not open one, and every push asks first
-  until the fork's own default branch is known. With unknown counts, even Create PR
-  asks about a possible push before the daemon checks the remote.
+  repository. With fork routing on, the status marks them `counts_unknown` and the
+  client leaves the decision to the daemon's push probe. Until the forge names the
+  fork's default branch, every push asks first and a request to another repository
+  stays off. With either setting, `fetches_elsewhere` identifies a remote that fetches
+  and pushes to different forge repositories. Only Create PR uses this flag, to ask
+  about a possible push before the daemon checks the remote. The app also asks when
+  an older daemon reports only `counts_unknown`.
 - **The base is a parent the forge confirms.** Local configuration cannot prove a fork: an
   `upstream` may be unrelated, a branch's remote may be a collaborator's fork, and with `pushurl`
   the remote's `HEAD` is the fetch repository's default, not the fork's. The status therefore
@@ -4719,9 +4721,10 @@ it on the main project from `alice:feature` into `acme/parent:main`.
   differs from the push repository. The push precedence and upstream rules above are git-compat
   fixes and apply either way. Three council rounds left races specific to split remotes; those
   are the follow-ups below, and fixing them is the condition for leaving Labs.
-- **Unknown counts need two forge repositories.** `counts_unknown` is set only when the push
-  remote's fetch and push URLs both name forge repositories and they differ; split https/ssh
-  URLs, an unknown host or a mirror path are not a fork, and marking them made every push ask.
+- **Compare repositories, not transports.** Different HTTPS and SSH URLs for the same
+  repository, an unknown host or a mirror path do not establish a split. If Git cannot
+  read the fetch URL, fork routing still treats the counts as unknown, but the daemon
+  omits `fetches_elsewhere` until it can identify both repositories.
 
 Follow-ups before it leaves Labs:
 
@@ -4729,9 +4732,6 @@ Follow-ups before it leaves Labs:
   `refs/remotes/origin/main` to the fork's commit, so the parent's count reads
   zero and **Create PR** greys out. Compare against a fetch-only parent ref or
   ask the forge for the comparison.
-- **Create PR** can push the fork's default branch without the confirmation:
-  the guard only looks at chains with an explicit push step, and the open
-  pushes first. Confirm once the push probe says a write is needed.
 - An open pull request plus new local commits on a split remote shows
   **View PR** and offers no push.
 - Without a confirmed parent, the base on a split remote is the fetch

@@ -684,6 +684,35 @@ describe("GitActions button", () => {
     expect(request.mock.calls.some(([body]) => body.type === "forge_detect_repo")).toBe(false);
   });
 
+  // With Labs off the daemon still identifies a split origin, but sends
+  // neither parent candidates nor counts_unknown.
+  const splitOrigin = {
+    fetch_url: "https://github.com/acme/parent.git",
+    fetches_elsewhere: true,
+  };
+
+  it("pushes a feature branch without an extra question on a split origin with Labs off", async () => {
+    daemon({ status: retarget(COMMITTED_STATUS, splitOrigin) });
+    renderButton();
+    await screen.findByRole("button", { name: "Push & create PR" });
+    fireEvent.click(screen.getByRole("button", { name: "Git action options" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^Push/ }));
+    await waitFor(() => expect(writes()).toEqual(["git_push"]));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("keeps Create PR and asks about its possible push on a split origin with Labs off", async () => {
+    daemon({ status: retarget(PUSHED_STATUS, splitOrigin) });
+    renderButton();
+    fireEvent.click(await screen.findByRole("button", { name: "Create PR" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByText(/may push feature\/widget/)).toBeTruthy();
+    expect(writes()).toEqual([]);
+    fireEvent.click(dialog.getByRole("button", { name: "Create PR" }));
+    await waitFor(() => expect(writes()).toContain("forge_open_pr"));
+    expect(request.mock.calls.some(([body]) => body.type === "forge_repo_info")).toBe(false);
+  });
+
   it.each([false, true])("asks about a possible push (counts unknown: %s)", async (unknown) => {
     // origin pushes to alice/fork; `upstream` fetches acme/parent, and the
     // forge confirms it is the fork's parent.

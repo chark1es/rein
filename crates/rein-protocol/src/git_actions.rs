@@ -328,8 +328,12 @@ pub struct GitPushTarget {
     /// default branch itself or without a default branch.
     #[ts(type = "number | null")]
     pub ahead_of_default: Option<u32>,
-    /// Whether the push remote fetches a different repository than it pushes
-    /// to (`pushurl` naming a fork). Its remote-tracking refs then describe
+    /// The remote fetches and pushes to different forge repositories.
+    /// Create PR may push first, even with fork routing off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub fetches_elsewhere: bool,
+    /// With fork routing enabled, the remote-tracking refs may describe
     /// the fetch repository, so `remote_branch_exists`, `ahead`, `behind`,
     /// `default_branch` and `ahead_of_default` say nothing about the push
     /// repository: a client treats them as unknown and lets the daemon's push

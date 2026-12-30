@@ -555,6 +555,11 @@ export function buildMenuItems(
   return items;
 }
 
+/** Older daemons only report split repositories when fork routing is on. */
+export function openingMayPush(target: GitPushTarget | null | undefined): boolean {
+  return target?.fetches_elsewhere === true || target?.counts_unknown === true;
+}
+
 /**
  * Whether running `action` would push to the push remote's default branch,
  * which asks for a confirmation first, as T3 Code does.

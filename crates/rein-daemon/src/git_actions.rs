@@ -1711,6 +1711,7 @@ fn push_target_on(workspace: &Path, branch: &str, remote: String) -> Option<GitP
         ahead_of_default,
         pr_candidates: Vec::new(),
         counts_unknown: false,
+        fetches_elsewhere: false,
     })
 }
 
@@ -1723,9 +1724,9 @@ fn push_target_on(workspace: &Path, branch: &str, remote: String) -> Option<GitP
 /// bytes travel. The fetch URL is never used, so a remote that fetches from
 /// the parent and pushes to a fork names the fork.
 ///
-/// Fork routing (`counts_unknown`, `pr_candidates`) is reported only with
-/// the Labs switch `fork_prs` on; off, the target is exactly what a pull
-/// request on the push repository needs, as before forks were routed.
+/// Only fork routing uses `counts_unknown` and `pr_candidates`. A request
+/// on the push repository can also push first, so report a split remote
+/// independently of the Labs switch.
 pub(crate) fn resolve_push_repo(
     workspace: &Path,
     target: &mut GitPushTarget,
@@ -1738,14 +1739,11 @@ pub(crate) fn resolve_push_repo(
             detect(url).or_else(|| configured_push_url(workspace, &target.remote).and_then(detect))
         })
         .map(|remote| remote.repo);
-    if !fork_prs {
-        target.counts_unknown = false;
-        target.pr_candidates = Vec::new();
-        return;
-    }
-    target.counts_unknown = fetches_elsewhere(workspace, target, hosts);
+    let split = fetches_elsewhere(workspace, target, hosts);
+    target.fetches_elsewhere = split == Some(true);
+    target.counts_unknown = fork_prs && split.unwrap_or(true);
     target.pr_candidates = match target.repo.as_ref() {
-        Some(repo) if repo.forge.opens_pr_from_fork() => {
+        Some(repo) if fork_prs && repo.forge.opens_pr_from_fork() => {
             pr_candidates(workspace, target, repo, hosts)
         }
         _ => Vec::new(),
@@ -1758,23 +1756,23 @@ pub(crate) fn resolve_push_repo(
 /// a host the table does not know, or a mirror path are not a fork, and
 /// marking them unknown would make every push ask about a default branch
 /// nobody can name. Its `refs/remotes/<remote>/*` then mirror the fetch
-/// repository and say nothing about the one a push updates.
+/// repository and say nothing about the one a push updates. If Git fails
+/// to read the fetch URL, keep the counts unknown for fork routing without
+/// claiming that a different repository was identified.
 fn fetches_elsewhere(
     workspace: &Path,
     target: &GitPushTarget,
     hosts: &rein_forge::ForgeHosts,
-) -> bool {
+) -> Option<bool> {
     let detect = |url: String| rein_forge::detect_remote(&target.remote, &url, hosts);
-    let Some(url) = fetch_url(workspace, &target.remote) else {
-        return true;
-    };
+    let url = fetch_url(workspace, &target.remote)?;
     let fetch_repo = detect(url)
         .or_else(|| configured_fetch_url(workspace, &target.remote).and_then(detect))
         .map(|remote| remote.repo);
-    match (&target.repo, &fetch_repo) {
+    Some(match (&target.repo, &fetch_repo) {
         (Some(push), Some(fetched)) => !same_repo(push, fetched),
         _ => false,
-    }
+    })
 }
 
 /// Most remotes read as pull request candidates, so a workspace with many

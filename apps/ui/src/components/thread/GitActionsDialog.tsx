@@ -58,6 +58,7 @@ import {
   type Moved,
   movedFrom,
   movedSince,
+  openingMayPush,
   placeKey,
   pullRequestBase,
   stillChanged,
@@ -1048,6 +1049,7 @@ export function CreatePullRequestDialog({
   // the same record the git button decides from. A daemon without it falls
   // back to the first detected forge remote, as before.
   const target = status?.push_target ?? null;
+  const mayPush = openingMayPush(target);
   const [asked, setAsked] = useState<ForgeContext | null>(null);
   const hasCandidates = (target?.pr_candidates ?? []).length > 0;
   useEffect(() => {
@@ -1321,7 +1323,7 @@ export function CreatePullRequestDialog({
           ) : goesTo ? (
             <p className="q-git-note q-git-place">{goesTo}</p>
           ) : null}
-          {target?.counts_unknown && !moved ? (
+          {target && mayPush && !moved ? (
             <p className="q-git-note" role="status">
               {t("gitButton.confirm.mayPush", { branch: target.branch })}
             </p>
@@ -1420,16 +1422,7 @@ export function CreatePullRequestDialog({
           <ActButton
             className={buttonVariants()}
             {...press.button(
-              JSON.stringify([
-                placeKey(status),
-                moved,
-                repo,
-                title,
-                body,
-                base,
-                draft,
-                target?.counts_unknown,
-              ]),
+              JSON.stringify([placeKey(status), moved, repo, title, body, base, draft, mayPush]),
               { onClick: () => void create() },
             )}
             disabled={
