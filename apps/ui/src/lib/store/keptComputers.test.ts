@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { draftStorageKey } from "../drafts";
 import { ownedHost } from "../keptHost";
-import { keptComputers, noteKeptComputer, ownersOf } from "./keptComputers";
+import { keptComputers, noteKeptComputer, ownersOf, settleKeptComputer } from "./keptComputers";
 import { endRefusals, hostRefused, noteRefusal } from "./refusals";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -30,6 +30,13 @@ describe("the computers words are kept for (ADR-323)", () => {
     expect(noteKeptComputer("journal:a", { ...studio, pinned: "machine:m_1" })).toEqual([
       "machine:m_1",
     ]);
+    // Its words could not move: they are offered, and it is asked for again.
+    settleKeptComputer("machine:m_1", false);
+    expect(keptComputers()["machine:m_1"]?.replaced).toBe(true);
+    expect(noteKeptComputer("journal:a", { ...studio, pinned: "machine:m_1" })).toEqual([
+      "machine:m_1",
+    ]);
+    settleKeptComputer("machine:m_1", true);
     expect(Object.keys(keptComputers())).toEqual(["journal:a"]);
   });
 

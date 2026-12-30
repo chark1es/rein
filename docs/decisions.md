@@ -23189,8 +23189,8 @@ gives itself. That is made from the host's name. Two computers named alike had o
   computer's name. They say which refusal is about it. They also say that a computer whose journal has another
   name is the same one, and then its words move with it.
 - **A daemon that names no journal goes by its pinned key.** One that has neither can only be reached at an address,
-  and any computer can answer there. Its words are kept under a random name of the browser tab, which no other
-  computer ever gets. In another tab, or after a restart, they are offered.
+  and any computer can answer there. Its words are kept under a random name for that one connection, which nothing
+  else ever gets. After a restart they are offered.
 - **A thread says whose its words are.** Its id is on one computer, so which one is in front does not matter. For the
   next thread, the box asks once which computer it is on, when it opens. What was pressed there stays that one's.
 - **Old entries move when it is certain.** That is when their thread is on a computer, or when only one computer

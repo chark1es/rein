@@ -2191,7 +2191,7 @@ describe("whose a person's words are (ADR-323)", () => {
     expect(newThreadHost("host_a")).toBe("host_a@@machine:m_1");
   });
 
-  it("is this run's alone for a daemon that says nothing, at an address", async () => {
+  it("is one connection's alone for a daemon that says nothing, at an address", async () => {
     fake.config.remote = false;
     fake.active.current = null;
     const first = async () => {
@@ -2201,7 +2201,7 @@ describe("whose a person's words are (ADR-323)", () => {
       return (await import("@/lib/keptHost")).newThreadHost("host_a");
     };
     const one = await first();
-    expect(one).toMatch(/^host_a@@tab:/);
+    expect(one).toMatch(/^host_a@@once:/);
     vi.resetModules();
     expect(await first()).not.toBe(one);
   });

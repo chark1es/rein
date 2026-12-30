@@ -112,8 +112,8 @@ export function unsureHosts(): UnsureHost[] {
     const { host: bare, owner } = splitHost(host);
     if (found.has(host)) continue;
     if (owner !== null) {
-      // Another computer answers where this one did, or the browser tab is gone
-      // that alone knew it.
+      // Another computer answers where this one did, the connection is gone that
+      // alone knew it, or its words found others in their place.
       const computer = computers[owner];
       if (reachable.has(owner) || computer?.replaced !== true) continue;
       found.set(host, { host, name: computer.name || plainName(bare) });

@@ -86,7 +86,6 @@ import { trimMessage } from "@/lib/messageText";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
 import { isConversationWindow } from "@/lib/platform/conversationWindow";
 import { isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
-import { readSessionState, writeSessionState } from "@/lib/platform/sessionState";
 import type { PullRequestStart } from "@/lib/pullStart";
 import { forgetVisits, rememberVisit, renameVisit } from "@/lib/recentThreads";
 import {
@@ -171,7 +170,7 @@ import {
   removeHeldReply,
   saveHeldReply,
 } from "./heldReplies";
-import { noteKeptComputer } from "./keptComputers";
+import { noteKeptComputer, settleKeptComputer } from "./keptComputers";
 import { knownNotKept } from "./keptMachines";
 import {
   defaultNewThreadMachine,
@@ -3996,29 +3995,20 @@ function ownerOf(key: MachineKey): string | null {
   return isFront ? viewHostKey : (getState().elsewhere[key]?.savedData?.hostKey ?? null);
 }
 
-/** Names this tab for a daemon that says nothing of itself. */
-const TAB_KEY = "rein.kept.tab";
-let tabName: string | null = null;
-function tabOwner(): string {
-  tabName ??= readSessionState(TAB_KEY);
-  if (tabName === null) {
-    tabName = `tab:${newStartId()}`;
-    writeSessionState(TAB_KEY, tabName);
-  }
-  return tabName;
-}
-
 /**
  * Notes whose words the computer that just answered has. A daemon from before
  * journals had a name goes by the key it is pinned by. One without either, at an
- * address, could be any computer: its words are this browser tab's, which no
- * other computer's ever are, and are offered once the tab is gone.
+ * address, could be any computer: its words are this one connection's, under a
+ * name nothing else ever gets, and are offered once that is gone.
  */
 function noteOwner(app: ReinClient, key: MachineKey, info: ReadyInfo): void {
   if (isDemoMode() || readBootConfig().mock) return;
   const pinned = cacheTargetFor(key) ?? (sshIdOf(key) === null ? null : key);
   const owner =
-    hostKeyFor(info.journalId ?? null, info.daemonMachineId) ?? pinned ?? `${tabOwner()} ${key}`;
+    hostKeyFor(info.journalId ?? null, info.daemonMachineId) ??
+    pinned ??
+    ownerBy.get(app) ??
+    `once:${newStartId()}`;
   ownerBy.set(app, owner);
   const own = info.hosts.find(({ host_id }) => host_id === info.localHostId);
   const hosts = [info.localHostId, ...info.hosts.map(({ host_id }) => host_id)];
@@ -4028,7 +4018,7 @@ function noteOwner(app: ReinClient, key: MachineKey, info: ReadyInfo): void {
     name: getState().machines[key]?.name || (own?.name ?? ""),
     hosts: hosts.filter((host) => host !== null),
   });
-  for (const other of before) renameOwner(other, owner);
+  for (const other of before) settleKeptComputer(other, renameOwner(other, owner));
 }
 
 /** Words typed while a thread was starting go under its real id, on its own computer. */

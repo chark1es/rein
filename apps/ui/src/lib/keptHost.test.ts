@@ -217,7 +217,7 @@ describe("a computer whose journal has another name", () => {
     twoStudios();
     drafts.writeThreadDraft(HOST, "t_a", "still here");
     drafts.flush();
-    renameOwner(A, "journal:a2");
+    expect(renameOwner(A, "journal:a2")).toBe(true);
     expect(keptEntries().map(({ host }) => host)).toEqual([ownedHost(HOST, "journal:a2")]);
   });
 });

@@ -402,15 +402,18 @@ export function placeOnComputer(host: string, machine: string): string {
 /**
  * A computer goes by another owner from now on: its daemon was updated and names
  * its journal, or began a new one. The pinned key says that it is the same one.
+ * False when some words had to stay under the old one.
  */
-export function renameOwner(from: string, to: string): void {
+export function renameOwner(from: string, to: string): boolean {
+  let isAll = true;
   const entries = keptEntries().filter(({ host }) => splitHost(host).owner === from);
   for (const name of new Set(entries.map(({ host }) => splitHost(host).host))) {
     const own = entries.filter(({ host }) => splitHost(host).host === name);
-    moveEntries(own, ownedHost(name, to));
+    if (moveEntries(own, ownedHost(name, to)) !== "moved") isAll = false;
   }
   met.clear();
   settled.clear();
+  return isAll;
 }
 
 /** Forgets what this page knows; for tests. */

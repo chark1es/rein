@@ -22,7 +22,10 @@ export type KeptComputer = {
   /** The host names it reported. */
   hosts: string[];
   at: number;
-  /** Another one answers at its way in now, and no key says whether it is the same. */
+  /**
+   * Another owner took its place: at an address, where no key says whether it is
+   * the same computer, or with words of its own where this one's would have gone.
+   */
   replaced?: true;
 };
 type Computers = Record<string, KeptComputer>;
@@ -63,7 +66,9 @@ export function keptComputers(): Readonly<Computers> {
 
 /**
  * A computer answered as `owner`. Returns the owners it went by before, as its
- * pinned key says: their words are this one's.
+ * pinned key says: their words are this one's. Each is remembered until it is told
+ * how that went ({@link settleKeptComputer}), so a move that failed is made again
+ * at the next hello.
  */
 export function noteKeptComputer(
   owner: string,
@@ -84,7 +89,11 @@ export function noteKeptComputer(
   const next: Computers = {};
   let words: Set<string | null> | null = null;
   for (const [other, computer] of Object.entries(all)) {
-    if (other === owner || same.includes(other)) continue;
+    if (other === owner) continue;
+    if (same.includes(other)) {
+      next[other] = computer;
+      continue;
+    }
     if (now - computer.at >= KEEP_MS) {
       words ??= new Set(keptEntries().map(({ host }) => splitHost(host).owner));
       if (!words.has(other)) continue;
@@ -103,6 +112,12 @@ export function noteKeptComputer(
   };
   write(next);
   return same;
+}
+
+/** The words of a former owner moved, or some had to stay: those are offered then. */
+export function settleKeptComputer(owner: string, isMoved: boolean): void {
+  const { [owner]: former, ...others } = read();
+  if (former) write(isMoved ? others : { ...others, [owner]: { ...former, replaced: true } });
 }
 
 /** The owners of the words kept for what a refusal names: a target, or an owner itself. */
