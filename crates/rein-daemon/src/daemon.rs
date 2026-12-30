@@ -620,7 +620,8 @@ impl DaemonBuilder {
         manager.set_project_folders(Arc::clone(&project_folders));
         // What an older version left to tell whose a worktree is by. Interrupted
         // rewinds, watches, scheduled tasks and queued messages all ask.
-        crate::worktrees::tell_older_threads(&manager, &self.config.data_dir).await;
+        let deadline = startup.deadline();
+        crate::worktrees::tell_older_threads(&manager, &self.config.data_dir, Some(deadline)).await;
         crate::worktrees::sweep_unfinished_creates(&manager, &self.config.data_dir, &startup).await;
 
         // File restore is a Labs feature, off by default. The store owns the
