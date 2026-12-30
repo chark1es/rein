@@ -99,7 +99,9 @@
     "answerFailed": "No se pudo responder a esa aprobación.",
     "callBlocked": "La llamada sigue bloqueada.",
     "answerUnclear": "Puede que tu respuesta no haya llegado.",
-    "answerUnclearHint": "Si la solicitud sigue aquí, respóndela de nuevo."
+    "answerUnclearHint": "Si la solicitud sigue aquí, respóndela de nuevo.",
+    "answerOver": "Esa solicitud ya no está pendiente.",
+    "answerOverHint": "Se respondió en otro dispositivo o caducó."
   },
   "skills": {
     "folderKept": "{{name}} está en Apartadas",

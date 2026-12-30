@@ -143,9 +143,12 @@ export class StreamFollow {
     const onTouchMove = (event: TouchEvent) => {
       const y = event.touches[0]?.clientY;
       if (y === undefined) return;
-      // A finger moving down drags the content down: back up the thread.
-      if (this.touchY !== null && y > this.touchY + 2) this.leaveIfCanScrollUp(event.target);
-      this.touchY = y;
+      // A finger moving down drags the content down: back up the thread. Measured
+      // from the highest place it had, so a slow one counts as well.
+      if (this.touchY !== null && y > this.touchY + 2) {
+        this.leaveIfCanScrollUp(event.target);
+        this.touchY = y;
+      } else this.touchY = Math.min(y, this.touchY ?? y);
       // Reading back: the keyboard would keep half of a phone's screen.
       if (this.dragTop !== null && this.dragTop - element.scrollTop > KEYBOARD_CLOSE_PX) {
         this.dragTop = null;
@@ -316,16 +319,15 @@ export class StreamFollow {
     // it. Rows measured above move both alike, and content that shrank moves
     // the reader up. Where nothing is left to scroll there is no way down.
     const nearer = top > this.lastTop && (toEnd < this.lastToEnd || toEnd <= 1);
-    if (toEnd <= AT_END_PX) {
-      if (nearer || end <= 0) this.set(true);
-    }
     // An upward scroll the stream did not make (a scrollbar drag, focus
     // moving to an earlier row, assistive technology) is the reader's. A slow
-    // drag moves a pixel at a time, so its place counts and not its step.
-    else if (
-      (top < this.lastTop - 1 && this.now() >= this.settleUntil) ||
-      (this.following && this.abovePin(top, end))
-    ) {
+    // drag moves a pixel at a time, so its place counts and not its step, also
+    // while it is still near the end.
+    const isBack = nearer && toEnd <= AT_END_PX;
+    if (this.following && !isBack && this.abovePin(top, end)) this.release({ cancel: true });
+    else if (toEnd <= AT_END_PX) {
+      if (isBack || end <= 0) this.set(true);
+    } else if (top < this.lastTop - 1 && this.now() >= this.settleUntil) {
       this.release({ cancel: true });
     }
     this.lastTop = top;

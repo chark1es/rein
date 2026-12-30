@@ -175,6 +175,17 @@ describe("an open editor beside other changes", () => {
     expect(form.agentTaken).toBe(1);
   });
 
+  it("takes a field put back while its save is on its way for a change", () => {
+    const sent = written({ enabled: false, name: "Morning" });
+    const back = { ...sent, sending: sent.draft, draft: { ...sent.draft, enabled: true } };
+    // The task as the save made it, before the save itself is answered.
+    const form = followTask(back, now({ enabled: false, name: "Morning", prompt: "Theirs." }));
+    expect(form.draft).toMatchObject({ enabled: true, name: "Morning", prompt: "Theirs." });
+    expect(form.base.enabled).toBe(false);
+    // What was sent and left alone is not given up for a change from elsewhere.
+    expect(followTask(back, now({ prompt: "Theirs." })).draft.name).toBe("Morning");
+  });
+
   it("takes its own save as the new start, but for what was written since", () => {
     const sent = written({ name: "Morning", prompt: "First." });
     const since = { ...sent, draft: { ...sent.draft, prompt: "First, and more." } };

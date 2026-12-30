@@ -22214,7 +22214,8 @@ early, through one overlay for the whole list.
   the person when an answer comes (send and next, a fork or a side chat that is ready) leaves them where they
   are writing too.
 - **Undo comes with the action.** It shows the old place at once and sends its requests after the action's
-  own answer. A patch over a field an earlier patch still holds is not judged until that one ends, so an
+  own answer. Ctrl/Cmd+Z is for it only while no key was pressed and nothing typed since the action, however late the
+  notice comes. A patch over a field an earlier patch still holds is not judged until that one ends, so an
   Undo never reads as done before the action it undoes was seen.
 - **Bulk actions show together,** with at most four requests waiting on each computer. Pins carry order
   keys picked at the press, so the order they land in does not matter. Joining a group still goes one by
@@ -22225,7 +22226,9 @@ early, through one overlay for the whole list.
   yet. A later cutoff for the whole group would take out what other devices added in between. If the second one
   fails, what is kept for the retry has the thread and its time too. A daemon that does not read `thread_ids`
   (no `hello.ungroup_members`) is not asked: the thread stays in the group, in sight. An ungroup names the group,
-  so a thread that another device moved to another group meanwhile stays there.
+  so a thread that another device moved to another group meanwhile stays there. Taking one thread out goes the
+  same way: it names the group on screen at the press. An older daemon, which has no such request, is asked only
+  after a look at which group the thread is in.
 
 ### Consequences
 
@@ -23730,8 +23733,13 @@ hold, buttons that did nothing.
   script decides when. What was in view with nothing over it is kept as ranges, which have to join without
   a gap from the top: a jump to the end does not count what it passed. When the text is laid out anew before all
   of it was read, reading begins again, and nothing is taken for seen that was not looked at.
-  The chord and the palette's Approve wait for the last line. Deny never waits, and the card's own Approve
+  A plan's code wraps, and a table that still goes on past its side counts as unread: nobody can tell what was
+  seen sideways. The chord and the palette's Approve wait for the last line. Deny never waits, and the card's own Approve
   button works as before: whoever aims at it has the shaded edge right above it.
+- **A double click is one answer.** When the first press takes its button away, the next request can stand in the
+  same place before the second one comes down. `usePress` remembers the last press that counted outside any one
+  card, and lets nothing begun within 600 ms at that place act on another button. The chords have the same
+  pause between two requests.
 - **An answer is decided when its press begins** (`usePress`, ADR-301), also when its card has given way to
   another by the release. The approval's card, a question's choices, a guest's message, a shared tool's card and
   the phone's sheet use it, and so do the other answers: a waiting device, an outside agent's sign-in, an app's

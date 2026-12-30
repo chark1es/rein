@@ -9,6 +9,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SECOND_PRESS_MS } from "@/lib/secondPress";
 import { pushToast } from "@/lib/store/appStore";
 
 type ButtonProps = {
@@ -27,7 +28,29 @@ type Press = {
   over?: boolean;
   /** Let go: its click is on its way, or never comes. */
   up?: boolean;
+  /** Where and when a pointer went down; a script's or a screen reader's has no place. */
+  down?: { x: number; y: number; at: number };
 };
+
+/** The last pointer press that did something, whichever component it was in. */
+let lastPress: { on: Node; x: number; y: number; at: number } | null = null;
+/** How far apart the two presses of a double click or a double tap may be, in px. */
+const SAME_PLACE_PX = 24;
+
+/**
+ * Whether `press` is the second half of a double click whose first half took its
+ * button away: what stands there now came under the pointer, unread (the next
+ * request of a queue). It is kept outside the hook, since the component that knew
+ * of the first press went with it. By the events' own times: on a busy page both
+ * presses may be delivered late. Every such press starts the wait again.
+ */
+function isSecondHalf({ on, down }: Press, now: number): boolean {
+  if (!lastPress || !down || on === lastPress.on || lastPress.on.isConnected) return false;
+  if (down.at - lastPress.at >= SECOND_PRESS_MS) return false;
+  if (Math.hypot(down.x - lastPress.x, down.y - lastPress.y) > SAME_PLACE_PX) return false;
+  lastPress = { ...lastPress, at: now };
+  return true;
+}
 
 /** A click follows its pointer at once, or after the wait for a double tap. */
 const CLICK_LATE_MS = 1_000;
@@ -96,7 +119,8 @@ function pointerOf(event: Event): number | "some" | null {
  * control it is on, so two at once never answer for each other. A click that
  * none of them began (a screen reader's, a script's) counts as one that began
  * just now, unless something else is down on the same control, or its pointer
- * went down on another one.
+ * went down on another one. The second press of a double click never counts for
+ * what took the first one's place.
  */
 export function usePress() {
   const { t } = useTranslation("common");
@@ -197,7 +221,13 @@ export function usePress() {
   const kept = (about: string, on: Node | null, event?: Event): boolean => {
     const { ended, others } = take(on, event);
     const fresh = !others && !(event && beganElsewhere(on, event));
-    if (ended.length > 0 ? ended.every((press) => press.about === about) : fresh) return true;
+    const pointer = ended.find((press) => press.down);
+    const now = event?.timeStamp ?? pointer?.down?.at ?? 0;
+    const second = pointer !== undefined && isSecondHalf(pointer, now);
+    if (!second && (ended.length > 0 ? ended.every((press) => press.about === about) : fresh)) {
+      if (pointer?.down) lastPress = { ...pointer.down, on: pointer.on, at: now };
+      return true;
+    }
     pushToast({ title: t("pressChanged"), variant: "info" });
     return false;
   };
@@ -205,7 +235,10 @@ export function usePress() {
   /** Notes where a press on this control begins; `kept` ends it. */
   const begins = (about: string) => ({
     onPointerDown: (event: PointerEvent<HTMLElement>) => {
-      if (!event.button) pointers.current.set(event.pointerId, { on: event.currentTarget, about });
+      if (event.button) return;
+      const { clientX: x, clientY: y, currentTarget: on, timeStamp: at } = event;
+      const down = x || y ? { down: { x, y, at } } : {};
+      pointers.current.set(event.pointerId, { on, about, ...down });
     },
     onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
       if (event.key !== "Enter" && event.key !== " ") return;

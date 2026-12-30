@@ -1,5 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { pendingMcpApprovals, useMcp } from "@/features/mcp/inventory";
+import { hubNow, pendingMcpApprovals, useMcp } from "@/features/mcp/inventory";
 import type { McpShareApproval } from "@/gen";
 
 /** The longest delay `setTimeout` keeps; a longer one fires at once. */
@@ -21,7 +21,7 @@ export function usePendingMcpApprovals(): McpShareApproval[] {
   // biome-ignore lint/correctness/useExhaustiveDependencies: `checked` arms the timer again when it came early or was capped
   useEffect(() => {
     if (next === null) return;
-    const wait = Math.min(Math.max(0, next - Date.now()), MAX_TIMEOUT_MS);
+    const wait = Math.min(Math.max(0, next - hubNow()), MAX_TIMEOUT_MS);
     const timer = window.setTimeout(() => setChecked((count) => count + 1), wait);
     return () => window.clearTimeout(timer);
   }, [next, checked]);

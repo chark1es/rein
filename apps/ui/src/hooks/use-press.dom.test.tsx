@@ -121,6 +121,35 @@ describe("several presses at once", () => {
       }),
     );
 
+  it("never takes the second half of a double click for what took the button's place", () => {
+    /** A whole press at a place and a time of its own, down and up on what is there now. */
+    const tap = (at: number, clientX = 50) => {
+      const where = { pointerId: 9, clientX, clientY: 50, detail: 1 };
+      for (const make of [createEvent.pointerDown, createEvent.pointerUp, createEvent.click]) {
+        const event = make(button(), where);
+        Object.defineProperty(event, "timeStamp", { value: at });
+        fireEvent(button(), event);
+      }
+    };
+    const view = render(<Merge key="a" commit="a" />);
+    tap(1_000);
+    // The same button pressed twice is the person's own business.
+    tap(1_200);
+    expect(send.mock.calls).toEqual([["a"], ["a"]]);
+    view.rerender(<Merge key="b" commit="b" />);
+    tap(1_400);
+    // Still pressing: the wait starts again.
+    tap(1_900);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(pushToast).toHaveBeenCalledTimes(2);
+    tap(2_600);
+    expect(send).toHaveBeenLastCalledWith("b");
+    // Somewhere else is no double click.
+    view.rerender(<Merge key="c" commit="c" />);
+    tap(2_700, 200);
+    expect(send).toHaveBeenLastCalledWith("c");
+  });
+
   it("does not let a key answer for the mouse", () => {
     const view = render(<Merge commit="a" />);
     fireEvent.pointerDown(button(), { pointerId: 1 });

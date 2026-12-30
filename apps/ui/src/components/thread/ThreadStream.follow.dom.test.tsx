@@ -237,6 +237,31 @@ describe("ThreadStream leaves the end on the reader's intent", () => {
     expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
   });
 
+  it("leaves on the first small step of a scrollbar drag, with a token after it", () => {
+    const { scroller, column, rerender } = mount();
+    rerender(stream("Hello, and more"));
+    runFrames();
+    virtual.scrollToEnd.mockClear();
+    // No wheel, finger or key says so: only the place does.
+    layout(scroller, { top: 4_496 });
+    fireEvent.scroll(scroller);
+    expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+    rerender(stream("Hello, and more, and more"));
+    resized(column);
+    runFrames();
+    expect(virtual.scrollToEnd).not.toHaveBeenCalled();
+  });
+
+  it("leaves for a finger however slowly it moves, and not for one that goes on up", () => {
+    const { scroller } = mount();
+    const touch = (clientY: number) => ({ touches: [{ clientY }] });
+    fireEvent.touchStart(scroller, touch(300));
+    for (const y of [298, 299, 300]) fireEvent.touchMove(scroller, touch(y));
+    expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+    fireEvent.touchMove(scroller, touch(301));
+    expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+  });
+
   it.each([
     ["a row above was measured taller", { top: 4_596, height: 5_100 }],
     ["content under the reader shrank", { top: 4_494, height: 4_994 }],

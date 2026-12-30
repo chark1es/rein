@@ -820,6 +820,25 @@ describe("scheduled tasks settings", () => {
       expect(field("Task name").value).toBe("Weekly digest");
     });
 
+    it("keeps a switch put back while its save was on its way", async () => {
+      const computer = await open([task({ enabled: false })]);
+      let answer = () => {};
+      computer.hold = new Promise((resolve) => {
+        answer = resolve;
+      });
+      await edit("Nightly review");
+      const enabled = () => screen.getByRole("switch", { name: "Task enabled" });
+      fireEvent.click(enabled());
+      await press("Save task");
+      expect(computer.saved[0]?.enabled).toBe(true);
+      fireEvent.click(enabled());
+      await act(async () => answer());
+      expect(enabled().getAttribute("aria-checked")).toBe("false");
+      computer.hold = null;
+      await press("Save task");
+      expect(computer.saved[1]?.enabled).toBe(false);
+    });
+
     it("stays for the same task too, once it was closed and opened again", async () => {
       const computer = await open([task()]);
       let answer = () => {};

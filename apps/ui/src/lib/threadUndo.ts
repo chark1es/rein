@@ -116,7 +116,12 @@ export async function executeThreadUndo(
 // Claims: a newer action invalidates an older Undo for the same thread.
 // ---------------------------------------------------------------------------
 
-export type UndoClaim = { isCurrent: () => boolean; finish: () => void };
+export type UndoClaim = {
+  isCurrent: () => boolean;
+  finish: () => void;
+  /** Whether nothing was typed or pressed since the action, so mod+z can only mean it. */
+  isLatest: () => boolean;
+};
 
 const currentActions = new Map<string, symbol>();
 const claimListeners = new Set<() => void>();
@@ -135,8 +140,10 @@ export function beginUndoClaim(kind: UndoKind, threadId: string): UndoClaim {
   currentActions.set(key, token);
   notifyClaims();
   const isCurrent = () => currentActions.get(key) === token;
+  const pressedAt = releases;
   return {
     isCurrent,
+    isLatest: () => releases === pressedAt,
     finish: () => {
       if (!isCurrent()) return;
       currentActions.delete(key);
@@ -180,8 +187,11 @@ let live: UndoEntry[] = [];
 let shown: UndoNotice | null = null;
 let expiry: ReturnType<typeof setTimeout> | undefined;
 // A new notice owns mod+z even inside a text field, until the person presses
-// another key or edits text; after that mod+z is the field's own undo again.
+// another key or edits text; after that mod+z is the field's own undo again. That
+// counts from the action: a notice that waited for a computer's answer comes late.
 let shortcutClaimed = false;
+/** How often a key or an edit has handed mod+z back so far. */
+let releases = 0;
 
 /** The store wires the toast in once; tests pass a recorder. */
 export function setUndoNoticeView(next: NoticeView): void {
@@ -231,7 +241,7 @@ export function showUndoNotices(entries: readonly UndoEntry[]): void {
   const current = entries.filter((entry) => entry.claim.isCurrent());
   if (current.length === 0) return;
   live.push(...current);
-  shortcutClaimed = true;
+  if (current.some((entry) => entry.claim.isLatest())) shortcutClaimed = true;
   refresh();
   clearTimeout(expiry);
   expiry = setTimeout(() => {
@@ -265,6 +275,7 @@ export function undoClaimsShortcut(): boolean {
 
 /** Any other key press or text edit hands mod+z back to text fields. */
 export function releaseUndoShortcut(): void {
+  releases += 1;
   shortcutClaimed = false;
 }
 

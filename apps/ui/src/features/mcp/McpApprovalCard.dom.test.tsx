@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, createEvent, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { McpApprovalAnnouncer, McpApprovalsAway } from "@/components/shell/McpApprovalNotice";
-import { clientProto, ReinRequestError } from "@/lib/client/errors";
+import { clientProto, protoError, ReinRequestError } from "@/lib/client/errors";
 import { keepFocus } from "@/lib/focus";
 import { ensureNamespaces } from "@/lib/i18n";
-import { getState, store } from "@/lib/store/appStore";
+import { getClient, getState, store } from "@/lib/store/appStore";
 import { lastToast } from "@/test/toasts";
 import { foldMcpApproval, unfoldMcpApprovals } from "./approvals";
 import { McpApprovalCard } from "./McpApprovalCard";
@@ -88,6 +88,52 @@ describe("a second request behind the first", () => {
       ]);
     } finally {
       stop();
+    }
+  });
+});
+
+describe("a double click on a request", () => {
+  it("does not approve the next one, which took its place unread", async () => {
+    render(<McpApprovalCard />);
+    arrive(request("twice_1", "read_file"), request("twice_2", "delete_repo"));
+    const tap = (at: number) =>
+      act(async () => {
+        const button = approve();
+        const where = { pointerId: 4, clientX: 80, clientY: 90, detail: 1 };
+        for (const make of [createEvent.pointerDown, createEvent.pointerUp, createEvent.click]) {
+          const event = make(button, where);
+          Object.defineProperty(event, "timeStamp", { value: at });
+          fireEvent(button, event);
+        }
+      });
+    await tap(1_000_000);
+    expect(screen.getByText("github__delete_repo")).toBeTruthy();
+    await tap(1_000_200);
+    expect(answered).toEqual([
+      { type: "respond_approval", approval_id: "twice_1", decision: "approve" },
+    ]);
+    // Read by now, and pressed again.
+    await tap(1_005_000);
+    expect(answered).toHaveLength(2);
+  });
+});
+
+describe("a computer whose clock runs behind this device's", () => {
+  it("has its requests shown for as long as they wait there", () => {
+    const behind = 180_000;
+    const clock = vi.spyOn(getClient(), "toDaemonClock");
+    clock.mockImplementation((ms = Date.now()) => ms - behind);
+    try {
+      render(<McpApprovalCard />);
+      // Two minutes left there, and over by the time here.
+      arrive(request("slow_clock", "read_file", 120_000 - behind));
+      expect(screen.queryByText("github__read_file")).not.toBeNull();
+      act(() => vi.advanceTimersByTime(119_000));
+      expect(screen.queryByText("github__read_file")).not.toBeNull();
+      act(() => vi.advanceTimersByTime(1_500));
+      expect(screen.queryByText("github__read_file")).toBeNull();
+    } finally {
+      clock.mockRestore();
     }
   });
 });
@@ -198,6 +244,25 @@ describe("answers that fail", () => {
       description: "If the request is still here, answer it again.",
     });
     expect(queue()).toContain("b");
+  });
+
+  it("makes no promise about a request another device answered first, and reads the queue", async () => {
+    const left = request("d", "read_file");
+    setMcpRequesterForTests((body) =>
+      body.type === "respond_approval"
+        ? Promise.reject(new ReinRequestError(protoError("not_found", "no longer pending", null)))
+        : Promise.resolve({ type: "mcp_approvals", approvals: [left] } as never),
+    );
+    expect(await respondMcpApproval("a", "deny")).toBe(false);
+    expect(lastToast()).toMatchObject({
+      variant: "info",
+      title: "That request is no longer waiting.",
+      description: "It was answered on another device, or it ran out.",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(queue()).toEqual(["d"]);
   });
 
   it("brings back nothing else that left the queue meanwhile", async () => {

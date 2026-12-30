@@ -759,7 +759,9 @@ const dropped = new Map<CommandId, { binding: string; by: CommandId }>();
 /**
  * A chord chosen while storage did not take it was checked against the bindings of
  * then. Those stored by now decide: one that another command has runs that command,
- * never both, so the one chosen here goes back to what is stored for it.
+ * never both, so the one chosen here goes back to what is stored for it. What another
+ * command has is judged without the one chosen here, which would else take its default
+ * from it: another window may have given that default back meanwhile.
  */
 function withoutClashes(
   value: Record<string, unknown>,
@@ -771,7 +773,10 @@ function withoutClashes(
     const clash = COMMANDS.flatMap(({ id }) => {
       const binding = now[id];
       if (binding === undefined || made[id] === stored[id]) return [];
-      const other = COMMANDS.find((each) => each.id !== id && bindingIn(now, each.id) === binding);
+      const { [id]: _chosen, ...others } = now;
+      const other = COMMANDS.find(
+        (each) => each.id !== id && bindingIn(others, each.id) === binding,
+      );
       return other ? [{ id, binding, by: other.id }] : [];
     })[0];
     if (!clash) return made;
