@@ -6,9 +6,9 @@ use super::*;
 static FILES: Semaphore = Semaphore::const_new(8);
 static FOLDERS: Semaphore = Semaphore::const_new(4);
 static ROOTS: Semaphore = Semaphore::const_new(8);
-const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+pub(super) const READ_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
-fn read_timeout() -> ProtoError {
+pub(super) fn read_timeout() -> ProtoError {
     ProtoError::new(
         ProtoErrorCode::RateLimited,
         "The filesystem did not respond in time.",
@@ -16,7 +16,7 @@ fn read_timeout() -> ProtoError {
     )
 }
 
-async fn bounded_read<T: Send + 'static>(
+pub(super) async fn bounded_read<T: Send + 'static>(
     slots: &'static Semaphore,
     work: impl FnOnce() -> Result<T, ProtoError> + Send + 'static,
 ) -> Result<T, ProtoError> {

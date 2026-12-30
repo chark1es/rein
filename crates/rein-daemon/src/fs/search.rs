@@ -71,10 +71,10 @@ pub fn spawn(
 
     std::thread::Builder::new()
         .name("rein-fssearch".into())
-        .spawn(move || {
+        .spawn(crate::server::checked_worker(move || {
             let _slot = slot;
             run(&id, &options, &matcher, &tx);
-        })
+        }))
         .map_err(|error| FsError::Io(format!("spawn search worker: {error}")))?;
 
     Ok(rx)
@@ -110,6 +110,9 @@ fn run(
     matcher: &RegexMatcher,
     tx: &mpsc::Sender<rein_protocol::FsSearchBatch>,
 ) -> usize {
+    let Ok(root) = super::PickerRoot::open(options.workspace.clone()) else {
+        return 0;
+    };
     let mut builder = walker(&options.workspace);
     builder
         .max_filesize(Some(MAX_FILE_BYTES))
@@ -149,6 +152,9 @@ fn run(
     for entry in builder.build() {
         // Nobody listens any more: stop before the next file, not after
         // the next full batch (which a rare query may never fill).
+        if visited % 256 == 0 && crate::server::check_effect().is_err() {
+            return visited;
+        }
         if truncated || tx.is_closed() {
             break;
         }
@@ -196,7 +202,8 @@ fn run(
         let Ok(resolved) = path.canonicalize() else {
             continue;
         };
-        if !resolved.starts_with(&options.workspace)
+        if resolved != path
+            || root.check().is_err()
             || same_file::Handle::from_path(resolved).ok().as_ref() != Some(&opened)
         {
             continue;
@@ -223,6 +230,10 @@ fn run(
         }
     }
 
+    if !batch.is_empty() && root.check().is_err() {
+        batch.clear();
+        truncated = true;
+    }
     let _ = tx.blocking_send(rein_protocol::FsSearchBatch {
         search_id: id.to_owned(),
         results: batch,
@@ -507,6 +518,25 @@ mod tests {
         let (found, truncated) = collect(rx);
         assert_eq!(found.len(), 10);
         assert!(truncated);
+    }
+
+    #[test]
+    fn a_cancelled_search_stops_on_the_first_match_inside_a_file() {
+        let matcher = matcher(&options(Path::new("."), "hit", 500)).unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        let mut sink = MatchSink {
+            cancelled: Some(&tx),
+            relative: "a".into(),
+            matcher: &matcher,
+            matches: vec![],
+            budget: 500,
+        };
+        drop(rx);
+        SearcherBuilder::new()
+            .build()
+            .search_slice(&matcher, b"hit\nhit\n", &mut sink)
+            .unwrap();
+        assert!(sink.matches.is_empty());
     }
 
     #[test]
