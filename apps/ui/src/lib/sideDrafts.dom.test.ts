@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DRAFT_MAX_AGE_MS } from "./drafts";
 import { isBusy } from "./platform/otaSafeApply";
-import { createSideDrafts } from "./sideDrafts";
+import { createSideDrafts, isSaidBy, queuedEdits } from "./sideDrafts";
 import { endRefusals, noteRefusal } from "./store/refusals";
 
 const PREFIX = "rein.test-side.v1.";
@@ -38,6 +38,25 @@ describe("side drafts", () => {
     expect(store().read(["h", "t"])).toBeNull();
     window.dispatchEvent(new Event("pagehide"));
     expect(store().read(["h", "t"])).toBe("typed");
+  });
+
+  it("are there for another window as soon as this one is left", () => {
+    vi.useFakeTimers();
+    const drafts = store();
+    drafts.write(["h", "t"], "typed");
+    window.dispatchEvent(new Event("blur"));
+    expect(store().read(["h", "t"])).toBe("typed");
+  });
+
+  it("are taken by one window only", () => {
+    const [one, two] = [store(), store()];
+    one.write(["h", "t"], "typed");
+    one.flush();
+    expect(two.read(["h", "t"])).toBe("typed");
+    expect(one.take(["h", "t"])).toBe("typed");
+    // The other one has not heard of it yet.
+    expect(two.take(["h", "t"])).toBeNull();
+    expect(two.read(["h", "t"])).toBeNull();
   });
 
   it("hold a reload back while storage refuses them", () => {
@@ -112,5 +131,40 @@ describe("side drafts", () => {
     refuse.mockRestore();
     drafts.flush();
     expect(store().read(["h", "t"])).toBe("typed");
+  });
+});
+
+describe("unsaved edits of queued messages", () => {
+  const edit = (messageId: string, text: string) => ({ messageId, originalText: "before", text });
+
+  it("are each their message's, whichever window writes when", () => {
+    queuedEdits.write(["h", "t", "one"], edit("one", "words for one"));
+    queuedEdits.write(["h", "t", "two"], edit("two", "words for two"));
+    expect(queuedEdits.read(["h", "t", "one"])?.text).toBe("words for one");
+    expect(queuedEdits.list(["h", "t"]).map(({ rest }) => rest)).toEqual([["one"], ["two"]]);
+    for (const id of ["one", "two"]) queuedEdits.write(["h", "t", id], null);
+  });
+
+  it("are found where an older build kept the one of a thread", () => {
+    queuedEdits.write(["h", "old"], edit("one", "kept before"));
+    expect(queuedEdits.read(["h", "old", "two"])).toBeNull();
+    expect(queuedEdits.list(["h", "old"])).toEqual([
+      { rest: ["one"], value: edit("one", "kept before") },
+    ]);
+    queuedEdits.write(["h", "old", "one"], edit("one", "typed on"));
+    expect(queuedEdits.list(["h", "old"])).toEqual([
+      { rest: ["one"], value: edit("one", "typed on") },
+    ]);
+    expect(queuedEdits.take(["h", "old", "one"])?.text).toBe("typed on");
+    expect(queuedEdits.list(["h", "old"])).toEqual([]);
+  });
+
+  it("are over only when the message certainly says them", () => {
+    const sent = { ...edit("one", "saved"), sent: { text: "saved" } };
+    expect(isSaidBy(sent, undefined)).toBe(false);
+    expect(isSaidBy(sent, "saved")).toBe(true);
+    expect(isSaidBy({ ...sent, text: "before" }, undefined)).toBe(false);
+    expect(isSaidBy({ ...sent, text: "before" }, "before")).toBe(true);
+    expect(isSaidBy(edit("one", "before"), undefined)).toBe(true);
   });
 });

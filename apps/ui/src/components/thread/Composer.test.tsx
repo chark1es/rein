@@ -231,6 +231,7 @@ vi.mock("@/lib/store/appStore", () => ({
     },
   }),
   sliceFor: () => mock.state,
+  clientItemId: (id: string) => `item_client_${id}`,
   store: {
     subscribe: (listener: () => void) => {
       mock.storeListeners.add(listener);
@@ -606,7 +607,7 @@ beforeEach(() => {
   resetRefusedSendsForTests();
   resetReferenceMemory();
   resetStashMemory();
-  for (const thread of [THREAD, "thread_other"]) queuedEdits.write([HOST, thread], null);
+  for (const { parts } of queuedEdits.all()) queuedEdits.write(parts, null);
   mock.addFiles.mockReset();
   mock.refuseFiles.mockReset();
   mock.pushToast.mockReset();
@@ -3402,7 +3403,10 @@ describe("follow-up behaviour and queued messages", () => {
     view.rerender(showQueued({}, [theirs]));
     expect(input.value).toBe("my words");
     // A reload goes on from the version that was seen.
-    expect(queuedEdits.read([HOST, THREAD])).toMatchObject({ text: "my words", revision: 3 });
+    expect(queuedEdits.read([HOST, THREAD, "qm_one"])).toMatchObject({
+      text: "my words",
+      revision: 3,
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() =>
@@ -3429,14 +3433,14 @@ describe("follow-up behaviour and queued messages", () => {
     showQueued({}, [{ ...row, text: "B", revision: 1 }]);
     await act(async () => answer(true));
     const kept = { originalText: "B", revision: 1 };
-    expect(queuedEdits.read([HOST, THREAD])).toMatchObject({ ...kept, text: "A" });
+    expect(queuedEdits.read([HOST, THREAD, "qm_one"])).toMatchObject({ ...kept, text: "A" });
     fireEvent.change(input, { target: { value: "C" } });
     fireEvent.change(input, { target: { value: "A" } });
-    expect(queuedEdits.read([HOST, THREAD])).toMatchObject({ ...kept, text: "A" });
+    expect(queuedEdits.read([HOST, THREAD, "qm_one"])).toMatchObject({ ...kept, text: "A" });
   });
 
   describe("a Save whose box was closed before the answer", () => {
-    const place = [HOST, THREAD];
+    const place = [HOST, THREAD, "qm_one"];
     /** Saves "saved words" over `row`, types `then`, and closes the box. */
     const saveAndLeave = async (row: ReturnType<typeof queuedMessage>, then: string | null) => {
       let answer: (ok: boolean) => void = () => undefined;
@@ -3525,7 +3529,7 @@ describe("follow-up behaviour and queued messages", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Save" })).toBeNull());
     expect(screen.queryByText(/Changed elsewhere since/)).toBeNull();
-    expect(queuedEdits.read([HOST, THREAD])).toBeNull();
+    expect(queuedEdits.read([HOST, THREAD, "qm_one"])).toBeNull();
   });
 
   it.each([
@@ -3544,7 +3548,7 @@ describe("follow-up behaviour and queued messages", () => {
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
       await waitFor(() => expect(screen.getByText(/Changed elsewhere since/)).toBeTruthy());
       expect(input.value).toBe(mine);
-      expect(queuedEdits.read([HOST, THREAD])).toMatchObject({ text: mine });
+      expect(queuedEdits.read([HOST, THREAD, "qm_one"])).toMatchObject({ text: mine });
     },
   );
 
@@ -3949,13 +3953,13 @@ describe("follow-up behaviour and queued messages", () => {
   it("forgets an edit that was saved or cancelled", async () => {
     render(showQueued({}, [queuedMessage("qm_one", "queued words")]));
     editNewest("saved words");
-    expect(queuedEdits.read([HOST, THREAD])?.text).toBe("saved words");
+    expect(queuedEdits.read([HOST, THREAD, "qm_one"])?.text).toBe("saved words");
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(queuedEdits.read([HOST, THREAD])).toBeNull());
+    await waitFor(() => expect(queuedEdits.read([HOST, THREAD, "qm_one"])).toBeNull());
 
     editNewest("other words");
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(queuedEdits.read([HOST, THREAD])).toBeNull();
+    expect(queuedEdits.read([HOST, THREAD, "qm_one"])).toBeNull();
   });
 
   it("stashes a changed edit whose message went while a draft was waiting", () => {
@@ -3979,7 +3983,7 @@ describe("follow-up behaviour and queued messages", () => {
     render(showQueued({}, []));
     expect(textarea().value).toBe("changed elsewhere");
     expect(readThreadDraft(HOST, THREAD)).toBe("changed elsewhere");
-    expect(queuedEdits.read([HOST, THREAD])).toBeNull();
+    expect(queuedEdits.read([HOST, THREAD, "qm_one"])).toBeNull();
   });
 
   /** Hands the thread words, as Add to chat, Quote and a rewind do. */
@@ -4003,7 +4007,7 @@ describe("follow-up behaviour and queued messages", () => {
     mock.state.ui.composerRestores = [];
 
     expect(input.value).toBe("half an edit");
-    expect(queuedEdits.read([HOST, THREAD])?.text).toBe("half an edit");
+    expect(queuedEdits.read([HOST, THREAD, "qm_one"])?.text).toBe("half an edit");
     expect(readThreadDraft(HOST, THREAD)).toBe("a draft\n\nterminal output\n\nmore output");
     // Nothing on screen changed, so it is said.
     expect(mock.toastAddedToDraft).toHaveBeenCalledTimes(1);
@@ -4028,8 +4032,8 @@ describe("follow-up behaviour and queued messages", () => {
     mock.state.ui.composerRestores = [];
     expect(textarea().value).toBe("a quote");
     expect(readThreadDraft(HOST, "thread_other")).toBe("a quote");
-    expect(queuedEdits.read([HOST, "thread_other"])).toBeNull();
-    expect(queuedEdits.read([HOST, THREAD])?.text).toBe("half an edit");
+    expect(queuedEdits.list([HOST, "thread_other"])).toEqual([]);
+    expect(queuedEdits.read([HOST, THREAD, "qm_one"])?.text).toBe("half an edit");
     writeThreadDraft(HOST, "thread_other", "");
   });
 
@@ -4114,17 +4118,19 @@ describe("follow-up behaviour and queued messages", () => {
     ["a Save", () => fireEvent.click(screen.getByRole("button", { name: "Save" }))],
     ["a letter", () => fireEvent.change(textarea(), { target: { value: "changed further" } })],
     ["Cancel", () => fireEvent.click(screen.getByRole("button", { name: "Cancel" }))],
-  ])("loses no edit of another message that another window left, by %s", async (what, act_) => {
-    render(showQueued({}, two()));
-    editNewest("changed second");
-    // The other window writes to the place both share.
-    const theirs = { messageId: "qm_one", originalText: "first queued", text: "changed there" };
-    queuedEdits.write([HOST, THREAD], theirs);
-    act_();
-    await settleSends();
-    if (what === "Cancel") expect(queuedEdits.read([HOST, THREAD])).toEqual(theirs);
-    else expect(stashed()).toEqual(["changed there"]);
-  });
+  ])(
+    "leaves the edit of another message to the window it is open in, by %s",
+    async (_what, act_) => {
+      render(showQueued({}, two()));
+      editNewest("changed second");
+      const theirs = { messageId: "qm_one", originalText: "first queued", text: "changed there" };
+      queuedEdits.write([HOST, THREAD, "qm_one"], theirs);
+      act_();
+      await settleSends();
+      expect(queuedEdits.read([HOST, THREAD, "qm_one"])).toEqual(theirs);
+      expect(stashed()).toEqual([]);
+    },
+  );
 
   it("stashes them also once that Save had no answer", async () => {
     let answer: (ok: boolean) => void = () => undefined;
@@ -4142,24 +4148,91 @@ describe("follow-up behaviour and queued messages", () => {
     expect(stashed()).toEqual(["second queued"]);
   });
 
-  it("leaves another window's words of the same message with Cancel, and takes its own", () => {
-    const view = render(showQueued({}, two()));
-    editNewest("changed here");
-    const theirs = { messageId: "qm_two", originalText: "second queued", text: "changed there" };
-    queuedEdits.write([HOST, THREAD], theirs);
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(queuedEdits.read([HOST, THREAD])).toEqual(theirs);
-    view.unmount();
-    // Opened again, they are this box's.
-    render(showQueued({}, two()));
-    expect(textarea().value).toBe("changed there");
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(queuedEdits.read([HOST, THREAD])).toBeNull();
+  describe("the same message open in another window", () => {
+    const place = [HOST, THREAD, "qm_two"];
+    /** What the other window stores of it, or null when it saved or gave up the edit. */
+    const there = (text: string | null) => {
+      const key = Object.keys(window.localStorage).find((each) => each.endsWith(".qm_two")) ?? "";
+      const value = { messageId: "qm_two", originalText: "second queued", text };
+      const newValue = text === null ? null : JSON.stringify({ value, updatedAt: Date.now() });
+      if (newValue === null) window.localStorage.removeItem(key);
+      else window.localStorage.setItem(key, newValue);
+      act(() => void window.dispatchEvent(new StorageEvent("storage", { key, newValue })));
+    };
+
+    it("shows the words typed there, and goes on from them", () => {
+      render(showQueued({}, two()));
+      const input = editNewest("typed here");
+      window.dispatchEvent(new Event("blur"));
+      there("typed here, and there");
+      expect(input.value).toBe("typed here, and there");
+      fireEvent.change(input, { target: { value: "typed here, and there, and here" } });
+      expect(queuedEdits.read(place)?.text).toBe("typed here, and there, and here");
+      expect(stashed()).toEqual([]);
+    });
+
+    it("is closed here once it was saved or given up there", () => {
+      writeThreadDraft(HOST, THREAD, "the draft");
+      render(showQueued({}, two()));
+      const input = editNewest("typed here");
+      window.dispatchEvent(new Event("blur"));
+      there(null);
+      expect(input.value).toBe("the draft");
+      expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+      expect(stashed()).toEqual([]);
+    });
+  });
+
+  describe("a Save without an answer, whose message then starts", () => {
+    /** Saves "saved words" with no answer, types `then`, and lets the message start with `said`. */
+    const start = async (then: string | null, said: string | null) => {
+      vi.useFakeTimers();
+      mock.editQueuedMessage.mockResolvedValueOnce(false);
+      const row = { ...queuedMessage("qm_one", "queued words"), client_message_id: "cm_1" };
+      const view = render(showQueued({}, [row]));
+      const input = editNewest("saved words");
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      if (then !== null) fireEvent.change(input, { target: { value: then } });
+      await act(async () => undefined);
+      if (said !== null) {
+        const started = log([said]);
+        for (const turn of started.turns) {
+          for (const item of turn.items)
+            if (item.kind === "message") item.itemId = "item_client_cm_1";
+        }
+        mock.state.logs[THREAD] = started;
+      }
+      view.rerender(showQueued({}, []));
+      act(() => void vi.advanceTimersByTime(6_000));
+      return input;
+    };
+    afterEach(() => {
+      vi.useRealTimers();
+      delete mock.state.logs[THREAD];
+      writeThreadDraft(HOST, THREAD, "");
+    });
+
+    it.each([
+      ["nothing, when it said them", null, "saved words", ""],
+      ["them, when it said the words from before", null, "queued words", "saved words"],
+      [
+        "the words from before, typed again, when it said the saved ones",
+        "queued words",
+        "saved words",
+        "queued words",
+      ],
+      ["nothing, when it said just those", "queued words", "queued words", ""],
+      ["them, when nothing tells what it said", null, null, "saved words"],
+    ])("hands back %s", async (_what, then, said, left) => {
+      expect((await start(then, said)).value).toBe(left);
+      expect(readThreadDraft(HOST, THREAD)).toBe(left);
+      expect(queuedEdits.list([HOST, THREAD])).toEqual([]);
+    });
   });
 
   it("keeps an edit that reopened while the draft's send was on its way", async () => {
     writeThreadDraft(HOST, THREAD, "the draft");
-    queuedEdits.write([HOST, THREAD], {
+    queuedEdits.write([HOST, THREAD, "qm_one"], {
       messageId: "qm_one",
       originalText: "queued words",
       text: "half an edit",

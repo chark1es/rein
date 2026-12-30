@@ -23240,11 +23240,17 @@ Others came from keys read too loosely: any Enter with Alt, any arrow while a me
   has it when the words arrive, they join the thread's draft. Dropping them loses speech, and T3
   Code's owner per target needs a place to show words for a text that is closed.
 - **One save of a queued message at a time, per thread.** The claim lives outside the composer, so
-  leaving and coming back cannot save twice. Newer words stay in the box. Two windows share one place for an unsaved
-  edit: one of another message that is there is stashed, never written over or deleted. Of the same message the
-  later words count, and Cancel deletes only what its own box wrote or read there. What became of the edit is read from
+  leaving and coming back cannot save twice. Newer words stay in the box. What became of the edit is read from
   what is kept of it, under the place named at the press, never from the box: that can be closed by the time of the
   answer, and whichever box shows the thread then is told.
+- **An unsaved edit belongs to its queued message, not to a window,** as a draft belongs to its thread. Each message
+  has a place of its own for it, so edits of two messages never meet, whichever window they are typed in. Every window
+  with the same message open shows the same words, goes on from them, and closes the edit when it was saved or given up
+  in another one. What is typed is stored as soon as a window loses the focus, so the next one finds it.
+- **An edit is over only when its message says those words.** The queue says that while the message waits, and
+  the transcript once it started. So a Save whose answer was lost is noted with the edit. Words the message does not
+  say, also the ones from before typed again, are handed back, by one window: as the draft, or in the stash beside
+  one. Where nothing tells what the message said, as when it was removed, they are handed back too.
 - **Typed words that an answer leaves out go to the message box.** Every way to answer goes through
   `answerApproval`, which notes the words the answer carried. Once the approval is resolved the
   others are handed back. A lost reply decides nothing, so until then they stay on the card. A plan's
