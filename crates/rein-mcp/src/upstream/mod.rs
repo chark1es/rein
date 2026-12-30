@@ -914,11 +914,17 @@ impl UpstreamManager {
         tool: &str,
         arguments: Value,
         context: &ToolCallContext,
+        revision: Option<&str>,
     ) -> Result<(CallToolResult, Option<String>), UpstreamError> {
         let entry = self
             .get_entry(name)
             .await
             .ok_or_else(|| UpstreamError::Unavailable(format!("no MCP server named \"{name}\"")))?;
+        if entry.revision.as_deref() != revision {
+            return Err(UpstreamError::Unavailable(format!(
+                "MCP server {name} changed during discovery"
+            )));
+        }
         let result = entry.call_tool(self, tool, arguments, context).await?;
         Ok((result, entry.revision.clone()))
     }
@@ -1412,15 +1418,17 @@ impl Managed {
             );
             state.attempts
         };
-        let connected = manager
-            .factory
-            .connect(
+        let connected = tokio::time::timeout(
+            manager.limits.request_timeout,
+            manager.factory.connect(
                 &self.name,
                 &self.config,
                 &manager.limits,
                 manager.events.clone(),
-            )
-            .await;
+            ),
+        )
+        .await
+        .unwrap_or(Err(UpstreamError::Timeout));
         let mut state = self.state.lock().await;
         if state.retired {
             drop(state);

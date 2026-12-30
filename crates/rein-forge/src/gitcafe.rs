@@ -637,6 +637,7 @@ fn map_pr_summary(repo: &ForgeRepoRef, value: &Value) -> Option<ForgePrSummary> 
         })
         .collect::<Vec<_>>();
     Some(ForgePrSummary {
+        reviews_incomplete: None,
         repo: repo.clone(),
         number,
         title: text(value, "title"),

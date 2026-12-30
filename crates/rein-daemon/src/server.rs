@@ -58,6 +58,7 @@ use crate::threads::ThreadManager;
 mod cli_appearance;
 mod forward;
 mod handlers;
+mod reads;
 mod thread_watch;
 
 /// Capacity of one connection's outbound queue.
@@ -1612,6 +1613,8 @@ struct Connection {
     origin: SessionOrigin,
     /// One filesystem watcher subscription per requested workspace.
     watches: HashMap<String, JoinHandle<()>>,
+    reads: reads::Work,
+    git_view: handlers::git_actions::View,
     /// Workspace searches still forwarding results, by search id. Ending a
     /// task drops its receiver, which stops the search's walk (ADR-209).
     searches: HashMap<String, JoinHandle<()>>,
@@ -2247,6 +2250,8 @@ async fn handle_socket<S, E>(
         tx: tx.clone(),
         origin,
         watches: HashMap::new(),
+        reads: reads::Work::default(),
+        git_view: Default::default(),
         searches: HashMap::new(),
         downloads: tokio::task::JoinSet::new(),
         blob_sends: tokio::task::JoinSet::new(),
@@ -2359,6 +2364,7 @@ async fn handle_socket<S, E>(
     for handle in service_forwards {
         handle.abort();
     }
+    connection.reads.cancel();
     // Before the writer is awaited: a tunnel open still checking or dialling
     // holds a sender of the writer's queue, so only this stops it (ADR-158).
     connection.local_servers.close();
@@ -2427,6 +2433,9 @@ async fn ordered_lane(
             // The new client watches its workspaces again once it is ready,
             // and cannot cancel a search whose id it never heard.
             connection.stop_watches();
+            connection.reads.cancel();
+            connection.git_view.clear();
+            connection.state.forge.forget_reads(connection.viewer_id);
             connection.downloads = tokio::task::JoinSet::new();
             connection.blob_sends = tokio::task::JoinSet::new();
             connection.chunks.clear();
@@ -2749,39 +2758,8 @@ impl Connection {
             return None;
         }
 
-        // A commit hook, a remote or a model can take a while. Answer git
-        // actions from their own task so this socket keeps serving frames.
-        if handlers::Service::of(&body) == Some(handlers::Service::GitActions)
-            && handlers::git_actions::defers_reply(&body)
-        {
-            let state = self.state.clone();
-            let origin = self.origin.clone();
-            let tx = self.replies();
-            let frame_limit = self.frame_limit();
-            tokio::spawn(async move {
-                let frame =
-                    match handlers::git_actions::handle_deferred(&state, &origin, body).await {
-                        Ok(body) => response_frame(id, body, frame_limit),
-                        Err(error) => error_frame(id, error),
-                    };
-                let _ = tx.send(frame).await;
-            });
-            return None;
-        }
-
-        if handlers::forge::defers_reply(&body) {
-            let state = self.state.clone();
-            let origin = self.origin.clone();
-            let tx = self.replies();
-            let frame_limit = self.frame_limit();
-            tokio::spawn(async move {
-                let frame = match handlers::forge::handle_deferred(&state, &origin, body).await {
-                    Ok(body) => response_frame(id, body, frame_limit),
-                    Err(error) => error_frame(id, error),
-                };
-                let _ = tx.send(frame).await;
-            });
-            return None;
+        if reads::waits_for_saves(&body) {
+            return self.after_saves(id, text.len(), body);
         }
 
         // A dev-server watch waits for a scan, and a tunnel for a dial
@@ -2861,35 +2839,26 @@ impl Connection {
             return None;
         }
 
-        // A folder listing runs `git status` for its badges, and the review
-        // reads run git over the whole branch; answer them from their own
-        // task so this socket keeps serving frames (ADR-125).
-        if let Some(host) = git_backed_fs_host(&body) {
-            if let Some(error) = self.local_host_error(host) {
+        if let Some(job) = reads::Job::of(&body) {
+            if let Some(error) = job.host().and_then(|host| self.local_host_error(host)) {
                 return Some(refused(timer, id, error));
             }
-            let fs = Arc::clone(&self.state.fs);
-            let tx = self.replies();
-            let frame_limit = self.frame_limit();
-            tokio::spawn(async move {
-                let frame = match git_backed_fs(fs, body).await {
-                    Ok(body) => response_frame(id, body, frame_limit),
-                    Err(error) => error_frame(id, error),
-                };
-                let _ = tx.send(frame).await;
-            });
-            return None;
+            return self.start_read(id, job.kind, body, text.len());
         }
 
         // A file's bytes take as long as the link needs; they go out from
         // their own task, behind everything else (ADR-256).
         if let ClientRequest::FsDownload {
-            host,
-            workspace,
-            path,
+            ref host,
+            ref workspace,
+            ref path,
         } = body
         {
-            if let Some(error) = self.local_host_error(&host) {
+            let gate = match reads::Gate::new(self, &body) {
+                Ok(gate) => gate,
+                Err(e) => return Some(error_frame(id, e)),
+            };
+            if let Some(error) = self.local_host_error(host) {
                 return Some(error_frame(id, error));
             }
             while self.downloads.try_join_next().is_some() {}
@@ -2906,37 +2875,14 @@ impl Connection {
             self.downloads.spawn(send_download(
                 id,
                 Arc::clone(&self.state.fs),
-                workspace,
-                path,
+                workspace.clone(),
+                path.clone(),
                 self.state.blobs.next_stream_id(),
                 self.tx.clone(),
                 self.page_queue.clone(),
+                self.reads.turn(false),
+                gate,
             ));
-            return None;
-        }
-
-        // A start with a client start id answers from its own task: it may wait
-        // minutes for a fetch, or join a start that is already running, and
-        // the connection keeps serving frames meanwhile. A start on a pull
-        // request always fetches.
-        if matches!(
-            &body,
-            ClientRequest::CreateThread {
-                start_id: Some(_),
-                ..
-            } | ClientRequest::StartOnPullRequest { .. }
-        ) {
-            let state = self.state.clone();
-            let origin = self.origin.clone();
-            let tx = self.replies();
-            let frame_limit = self.frame_limit();
-            tokio::spawn(async move {
-                let frame = match create_thread_for_client(&state, &origin, body).await {
-                    Ok(body) => response_frame(id, body, frame_limit),
-                    Err(error) => error_frame(id, error),
-                };
-                let _ = tx.send(frame).await;
-            });
             return None;
         }
 
@@ -2953,23 +2899,6 @@ impl Connection {
                 tokio::spawn(async move {
                     let frame = match handlers::account_limits::handle_deferred(&state, body).await
                     {
-                        Ok(body) => response_frame(id, body, frame_limit),
-                        Err(error) => error_frame(id, error),
-                    };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
-            // A worktree listing, clear or settings save runs git in every
-            // tracked checkout or project; the thread list and everything
-            // else on this socket must not wait for it (ADR-099).
-            Some(_) if handlers::worktrees::defers_reply(&body) => {
-                let state = self.state.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                let deferred = handlers::worktrees::Deferred::arrive(&state, body);
-                tokio::spawn(async move {
-                    let frame = match handlers::worktrees::handle_deferred(&state, deferred).await {
                         Ok(body) => response_frame(id, body, frame_limit),
                         Err(error) => error_frame(id, error),
                     };
@@ -3002,23 +2931,6 @@ impl Connection {
                 tokio::spawn(async move {
                     let frame =
                         match handlers::pr_actions::handle_deferred(&state, &origin, body).await {
-                            Ok(body) => response_frame(id, body, frame_limit),
-                            Err(error) => error_frame(id, error),
-                        };
-                    let _ = tx.send(frame).await;
-                });
-                return None;
-            }
-            // A restack fetches, rebases and pushes; a stack merge is one
-            // guarded merge after the other.
-            Some(_) if handlers::pr_stacks::defers_reply(&body) => {
-                let state = self.state.clone();
-                let origin = self.origin.clone();
-                let tx = self.replies();
-                let frame_limit = self.frame_limit();
-                tokio::spawn(async move {
-                    let frame =
-                        match handlers::pr_stacks::handle_deferred(&state, &origin, body).await {
                             Ok(body) => response_frame(id, body, frame_limit),
                             Err(error) => error_frame(id, error),
                         };
@@ -3179,6 +3091,7 @@ impl Connection {
                             daemon_now: Some(chrono::Utc::now()),
                             mcp_edits: true,
                             thread_tail: true,
+                            workspace_updates: true,
                             idempotent_actions: true,
                             subagent_launch: true,
                             pr_actions: true,
@@ -3319,21 +3232,7 @@ impl Connection {
                     } else {
                         self.state.manager.get_thread(&thread_id, since_seq).await
                     };
-                    page.map(|snapshot| ResponseBody::Thread {
-                        summary: snapshot.summary,
-                        events: snapshot
-                            .events
-                            .into_iter()
-                            .map(|event| SeqEvent {
-                                seq: event.seq,
-                                event: event.event,
-                            })
-                            .collect(),
-                        next_seq: snapshot.next_seq,
-                        more: snapshot.more,
-                        earlier: snapshot.earlier,
-                    })
-                    .map_err(crate::threads::ManagerError::into_proto)
+                    thread_response(page)
                 }
                 request @ ClientRequest::CreateThread { .. } => {
                     create_thread_for_client(&self.state, &self.origin, request).await
@@ -3773,134 +3672,6 @@ impl Connection {
                 // Every path is resolved daemon-side; the client never sends an
                 // absolute target.
                 // ------------------------------------------------------------------
-                ClientRequest::FsRead {
-                    host,
-                    workspace,
-                    path,
-                    bytes_base64,
-                    max_bytes,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(refused(timer, id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    let frame_limit = self.frame_limit();
-                    fs_block(fs, move |fs| {
-                        fs.read_with(&workspace, &path, bytes_base64, max_bytes, frame_limit)
-                    })
-                    .await
-                    .map(|file| ResponseBody::FsFile { file })
-                }
-                ClientRequest::FsWrite {
-                    host,
-                    workspace,
-                    path,
-                    content,
-                    revert,
-                    base_etag,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(refused(timer, id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    let device = self.device_id().map(|id| id.as_str().to_owned());
-                    let audit_path = path.clone();
-                    let audit_workspace = workspace.clone();
-                    let written = fs_block(fs, move |fs| {
-                        fs.write_checked(
-                            &workspace,
-                            &path,
-                            &content,
-                            base_etag.as_deref(),
-                            device.as_deref(),
-                            revert.as_ref(),
-                        )
-                    })
-                    .await;
-                    if written.is_ok() {
-                        self.audit(
-                            "file.written",
-                            Some("file"),
-                            Some(&audit_path),
-                            json!({"workspace": audit_workspace}),
-                        );
-                    }
-                    written.map(|result| ResponseBody::FsWritten { result })
-                }
-                ClientRequest::FsCreate {
-                    host,
-                    workspace,
-                    path,
-                    kind,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(refused(timer, id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    let device = self.device_id().map(|id| id.as_str().to_owned());
-                    fs_block(fs, move |fs| {
-                        fs.create(&workspace, &path, kind, device.as_deref())
-                    })
-                    .await
-                    .map(|entry| ResponseBody::FsEntryCreated { entry })
-                }
-                ClientRequest::FsRename {
-                    host,
-                    workspace,
-                    from,
-                    to,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(refused(timer, id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    let device = self.device_id().map(|id| id.as_str().to_owned());
-                    fs_block(fs, move |fs| {
-                        fs.rename(&workspace, &from, &to, device.as_deref())
-                    })
-                    .await
-                    .map(|entry| ResponseBody::FsEntryCreated { entry })
-                }
-                ClientRequest::FsDelete {
-                    host,
-                    workspace,
-                    path,
-                    revert,
-                    base_etag,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(refused(timer, id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    let device = self.device_id().map(|id| id.as_str().to_owned());
-                    fs_block(fs, move |fs| {
-                        fs.delete_checked(
-                            &workspace,
-                            &path,
-                            base_etag.as_deref(),
-                            device.as_deref(),
-                            revert.as_ref(),
-                        )
-                    })
-                    .await
-                    .map(|result| ResponseBody::FsDeleted { result })
-                }
-                ClientRequest::FsRestore {
-                    host,
-                    workspace,
-                    trash_id,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(refused(timer, id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    let device = self.device_id().map(|id| id.as_str().to_owned());
-                    fs_block(fs, move |fs| {
-                        fs.restore(&workspace, &trash_id, device.as_deref())
-                    })
-                    .await
-                    .map(|path| ResponseBody::FsRestored { path })
-                }
                 ClientRequest::FsSearch {
                     host,
                     workspace,
@@ -3913,45 +3684,90 @@ impl Connection {
                     if let Some(error) = self.local_host_error(&host) {
                         return Some(refused(timer, id, error));
                     }
-                    let fs = Arc::clone(&self.state.fs);
-                    let searched = tokio::task::spawn_blocking(move || {
-                        fs.search(
-                            &workspace,
-                            &query,
-                            regex,
-                            case_sensitive,
-                            glob.as_deref(),
-                            max_results,
-                        )
-                    })
-                    .await;
-                    let (search_id, rx) = match searched {
-                        Ok(Ok(value)) => value,
-                        Ok(Err(error)) => return Some(refused(timer, id, error.into_proto())),
-                        Err(error) => {
-                            return Some(refused(
-                                timer,
-                                id,
-                                ProtoError::plain(
-                                    ProtoErrorCode::Internal,
-                                    format!("search task failed: {error}"),
-                                ),
-                            ));
-                        }
+                    let request = ClientRequest::FsSearch {
+                        host,
+                        workspace,
+                        query,
+                        regex,
+                        case_sensitive,
+                        glob,
+                        max_results,
                     };
-
+                    let gate = match reads::Gate::new(self, &request) {
+                        Ok(gate) => gate,
+                        Err(e) => return Some(error_frame(id, e)),
+                    };
+                    let saved = match self.reads.after_saves(id, text.len(), &request, &gate) {
+                        Ok(saved) => saved,
+                        Err(frame) => return Some(frame),
+                    };
+                    let fs = Arc::clone(&self.state.fs);
+                    let search_id = fs.next_search_id();
                     let response_id = search_id.clone();
+                    let tx = self.replies();
+                    let seq = self.last_seq.load(Ordering::Relaxed);
+                    let limit = self.frame_limit();
                     self.searches.retain(|_, handle| !handle.is_finished());
-                    let forwarder = tokio::spawn(forward_search(
-                        search_id.clone(),
-                        rx,
-                        self.tx.clone(),
-                        self.last_seq.load(Ordering::Relaxed),
-                    ));
+                    if self.searches.len() >= 32 {
+                        return Some(reads::busy(id));
+                    }
+                    let forwarder = tokio::spawn(async move {
+                        saved.await;
+                        if let Err(error) = gate.ready().await {
+                            let _ = tx.send(error_frame(id, error)).await;
+                            return;
+                        }
+                        let sid = response_id.clone();
+                        let result = fs_block(fs, move |fs| {
+                            let ClientRequest::FsSearch {
+                                workspace,
+                                query,
+                                regex,
+                                case_sensitive,
+                                glob,
+                                max_results,
+                                ..
+                            } = request
+                            else {
+                                unreachable!()
+                            };
+                            fs.search_named(
+                                sid,
+                                &workspace,
+                                &query,
+                                regex,
+                                case_sensitive,
+                                glob.as_deref(),
+                                max_results,
+                            )
+                        })
+                        .await;
+                        let rx = match result {
+                            Ok((_, rx)) => rx,
+                            Err(error) => {
+                                let _ = tx.send(error_frame(id, error)).await;
+                                return;
+                            }
+                        };
+                        if gate
+                            .answer(
+                                id,
+                                response_frame(
+                                    id,
+                                    ResponseBody::FsSearchStarted {
+                                        search_id: response_id.clone(),
+                                    },
+                                    limit,
+                                ),
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            forward_search(response_id, rx, tx.tx, seq, Some(gate)).await;
+                        }
+                    });
                     self.searches.insert(search_id, forwarder);
-                    Ok(ResponseBody::FsSearchStarted {
-                        search_id: response_id,
-                    })
+                    return None;
                 }
                 ClientRequest::FsSearchCancel { search_id } => {
                     if let Some(handle) = self.searches.remove(&search_id) {
@@ -4078,22 +3894,6 @@ impl Connection {
                         handle.abort();
                     }
                     Ok(ResponseBody::Ack)
-                }
-                ClientRequest::FsTurnChanges {
-                    host,
-                    workspace,
-                    thread_id,
-                    turn_id,
-                } => {
-                    if let Some(error) = self.local_host_error(&host) {
-                        return Some(refused(timer, id, error));
-                    }
-                    let fs = Arc::clone(&self.state.fs);
-                    fs_block(fs, move |fs| {
-                        fs.turn_changes(&workspace, &thread_id, &turn_id)
-                    })
-                    .await
-                    .map(|changes| ResponseBody::FsTurnChanges { changes })
                 }
                 ClientRequest::BeginUpload {
                     name,
@@ -4719,19 +4519,32 @@ impl DownloadQueue {
     }
 
     async fn send(&self, bytes: Vec<u8>) -> Result<(), ()> {
+        self.send_checked(bytes, None).await
+    }
+
+    async fn send_checked(&self, bytes: Vec<u8>, gate: Option<&reads::Gate>) -> Result<(), ()> {
+        let check = || gate.map(|g| g.check()).transpose().map_err(|_| ());
         match self {
-            Self::Plain(queue) => queue.send(Outbound::Binary(bytes)).await.map_err(|_| ()),
+            Self::Plain(queue) => {
+                let room = queue.reserve().await.map_err(|_| ())?;
+                check()?;
+                room.send(Outbound::Binary(bytes));
+            }
             Self::Paired { sender, queue } => {
-                // Stop reading even if the replacement has yet to say hello.
                 sender.check_engine().map_err(|_| ())?;
-                queue.send((sender.clone(), bytes)).await.map_err(|_| ())
+                let room = queue.reserve().await.map_err(|_| ())?;
+                sender.check_engine().map_err(|_| ())?;
+                check()?;
+                room.send((sender.clone(), bytes));
             }
         }
+        Ok(())
     }
 }
 
 /// A deferred reply belongs to the engine that requested it, even if a
 /// replacement reuses the same request id before the work completes.
+#[derive(Clone)]
 struct ReplySender {
     tx: mpsc::Sender<Outbound>,
     paired: Option<SessionSender>,
@@ -5094,6 +4907,7 @@ async fn forward_search(
     mut batches: mpsc::Receiver<rein_protocol::FsSearchBatch>,
     tx: mpsc::Sender<Outbound>,
     seq: u64,
+    gate: Option<reads::Gate>,
 ) {
     let mut done = false;
     while !done {
@@ -5119,9 +4933,11 @@ async fn forward_search(
         let Ok(text) = serde_json::to_string(&frame) else {
             continue;
         };
-        if tx.send(Outbound::Text(text)).await.is_err() {
+        let Ok(room) = tx.reserve().await else { return };
+        if gate.as_ref().is_some_and(|g| g.check().is_err()) {
             return;
         }
+        room.send(Outbound::Text(text));
     }
 }
 
@@ -5135,6 +4951,7 @@ const MAX_DOWNLOADS: usize = 8;
 
 /// Answers `FsDownload` on `tx`, then sends the file's bytes on `queue` once
 /// that answer is written.
+#[allow(clippy::too_many_arguments)]
 async fn send_download(
     id: u64,
     fs: Arc<FsService>,
@@ -5143,8 +4960,23 @@ async fn send_download(
     stream_id: u32,
     tx: mpsc::Sender<Outbound>,
     queue: DownloadQueue,
+    turn: reads::Turn,
+    gate: reads::Gate,
 ) {
-    let download = match fs_block(fs, move |fs| fs.open_download(&workspace, &path)).await {
+    let turn = turn.enter(workspace.clone()).await;
+    if let Err(error) = gate.ready().await {
+        let _ = tx
+            .send(ReplySender::message(
+                queue.paired(),
+                error_frame(id, error),
+                false,
+            ))
+            .await;
+        return;
+    }
+    let opened = fs_block(fs, move |fs| fs.open_download(&workspace, &path)).await;
+    drop(turn);
+    let download = match opened {
         Ok(download) => download,
         Err(error) => {
             let reply = ReplySender::message(queue.paired(), error_frame(id, error), false);
@@ -5160,7 +4992,17 @@ async fn send_download(
     // One name and two numbers: no frame limit applies.
     let text = response_frame(id, reply, None);
     let (written, announced) = oneshot::channel();
-    if tx.send(queue.announcement(text, written)).await.is_err() || announced.await.is_err() {
+    let Ok(room) = tx.reserve().await else { return };
+    if let Err(error) = gate.ready().await {
+        room.send(ReplySender::message(
+            queue.paired(),
+            error_frame(id, error),
+            false,
+        ));
+        return;
+    }
+    room.send(queue.announcement(text, written));
+    if announced.await.is_err() || gate.check().is_err() {
         return;
     }
     send_chunks(
@@ -5169,6 +5011,7 @@ async fn send_download(
         download,
         |file, len| file.next_chunk(len),
         &queue,
+        Some(&gate),
     )
     .await;
 }
@@ -5208,7 +5051,15 @@ async fn send_blob(
             return;
         }
     };
-    send_chunks(stream_id, size, reader, BlobReader::next_chunk, &queue).await;
+    send_chunks(
+        stream_id,
+        size,
+        reader,
+        BlobReader::next_chunk,
+        &queue,
+        None,
+    )
+    .await;
 }
 
 /// One piece of a download; an empty one says that the rest will not come.
@@ -5230,6 +5081,7 @@ async fn send_chunks<S, E>(
     mut source: S,
     next: fn(&mut S, usize) -> Result<Vec<u8>, E>,
     queue: &DownloadQueue,
+    gate: Option<&reads::Gate>,
 ) where
     S: Send + 'static,
     E: std::fmt::Display + Send + 'static,
@@ -5256,41 +5108,43 @@ async fn send_chunks<S, E>(
             }
         };
         left = left.saturating_sub(chunk.len() as u64);
-        if queue.send(blob_chunk(stream_id, seq, chunk)).await.is_err() {
+        if queue
+            .send_checked(blob_chunk(stream_id, seq, chunk), gate)
+            .await
+            .is_err()
+        {
             return;
         }
         seq += 1;
     }
 }
 
-/// The host of a filesystem request that runs git or walks a whole workspace,
-/// which [`git_backed_fs`] answers off the connection's loop.
-fn git_backed_fs_host(body: &ClientRequest) -> Option<&rein_protocol::HostId> {
-    match body {
-        ClientRequest::FsList { host, .. }
-        | ClientRequest::FsFindFiles { host, .. }
-        | ClientRequest::FsDiff { host, .. }
-        | ClientRequest::FsDiffFiles { host, .. }
-        | ClientRequest::FsDiffCommits { host, .. }
-        | ClientRequest::FsBranches { host, .. } => Some(host),
-        _ => None,
-    }
+fn thread_response(
+    page: Result<crate::threads::ThreadSnapshot, crate::threads::ManagerError>,
+) -> Result<ResponseBody, ProtoError> {
+    page.map(|snapshot| ResponseBody::Thread {
+        summary: snapshot.summary,
+        events: snapshot
+            .events
+            .into_iter()
+            .map(|event| SeqEvent {
+                seq: event.seq,
+                event: event.event,
+            })
+            .collect(),
+        next_seq: snapshot.next_seq,
+        more: snapshot.more,
+        earlier: snapshot.earlier,
+    })
+    .map_err(crate::threads::ManagerError::into_proto)
 }
 
-/// Answers one filesystem request that runs git (see
-/// [`git_backed_fs_host`]); the host was checked by the caller.
+/// The host was checked before dispatch.
 async fn git_backed_fs(
     fs: Arc<FsService>,
     body: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match body {
-        ClientRequest::FsList {
-            workspace, path, ..
-        } => fs
-            .list_async(workspace, path, crate::fs::LIST_STATUS_WAIT)
-            .await
-            .map(|listing| ResponseBody::FsListing { listing })
-            .map_err(FsError::into_proto),
         ClientRequest::FsFindFiles {
             workspace,
             query,
@@ -7743,6 +7597,8 @@ mod tests {
             tx: tx.clone(),
             origin: SessionOrigin::local(),
             watches: HashMap::new(),
+            reads: reads::Work::default(),
+            git_view: Default::default(),
             searches: HashMap::new(),
             downloads: tokio::task::JoinSet::new(),
             blob_sends: tokio::task::JoinSet::new(),
@@ -8382,6 +8238,494 @@ mod tests {
         assert!(seqs.is_empty());
     }
 
+    #[tokio::test]
+    async fn stop_passes_blocked_files_and_older_pages_but_a_read_follows_its_save() {
+        let (data, state, thread_id) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 8);
+        let workspace = state
+            .fs
+            .allow_root(data.path())
+            .unwrap()
+            .display()
+            .to_string();
+        let host = rein_protocol::HostId::new("host_replay_test");
+        let path = "saved.txt".to_owned();
+        let frame = |id, body| serde_json::to_string(&ClientFrame { id, body }).unwrap();
+        let (files, wait) = oneshot::channel();
+        connection.reads.files = Some(wait);
+        let (pages, wait) = oneshot::channel();
+        connection.reads.pages = Some(wait);
+        for request in [
+            frame(
+                1,
+                ClientRequest::FsWrite {
+                    host: host.clone(),
+                    workspace: workspace.clone(),
+                    path: path.clone(),
+                    content: "new text".into(),
+                    base_etag: None,
+                    revert: None,
+                },
+            ),
+            frame(
+                2,
+                ClientRequest::FsRead {
+                    host,
+                    workspace,
+                    path,
+                    bytes_base64: false,
+                    max_bytes: None,
+                },
+            ),
+            frame(
+                3,
+                ClientRequest::GetThread {
+                    thread_id: thread_id.clone(),
+                    since_seq: 0,
+                    skip_summaries: false,
+                    tail_turns: Some(1),
+                    before_seq: Some(10),
+                },
+            ),
+        ] {
+            assert!(connection.handle_text(&request).await.is_none());
+        }
+        let stop = frame(
+            4,
+            ClientRequest::Interrupt {
+                thread_id,
+                turn_id: None,
+            },
+        );
+        assert!(
+            within("Stop", connection.handle_text(&stop))
+                .await
+                .is_some()
+        );
+        assert!(rx.try_recv().is_err());
+        drop(files);
+        for id in [1, 2] {
+            let Some(Outbound::Reply { text, .. }) = within("file", rx.recv()).await else {
+                panic!("file reply")
+            };
+            let ServerFrame::Response {
+                id: actual,
+                result: Ok(body),
+            } = serde_json::from_str(&text).unwrap()
+            else {
+                panic!("{text}")
+            };
+            assert_eq!(id, actual);
+            if id == 2 {
+                let ResponseBody::FsFile { file } = body else {
+                    panic!("expected file")
+                };
+                assert_eq!(file.content.as_deref(), Some("new text"));
+            }
+        }
+        connection.reads.cancel();
+        drop(pages);
+        drop(connection);
+        assert!(within("cancelled page", rx.recv()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn terminal_input_and_stop_reach_dispatch_while_the_forge_is_waiting() {
+        use wiremock::{Mock, Request, ResponseTemplate, matchers::path};
+
+        let (_data, mut state, thread_id) = replay_fixture().await;
+        let (server, _dir, forge, repo) = crate::forge::tests::service_with_pr("abcd").await;
+        state.forge = forge;
+        let started = Arc::new(Notify::new());
+        let reached = started.clone();
+        Mock::given(path("/api/v3/repos/acme/widget/pulls/8"))
+            .respond_with(move |_: &Request| {
+                reached.notify_one();
+                ResponseTemplate::new(404).set_delay(Duration::from_secs(20))
+            })
+            .mount(&server)
+            .await;
+        let (connection, mut rx) = replay_connection(&state, 4);
+        let (tx, requests) = mpsc::channel(4);
+        let task = tokio::spawn(ordered_lane(connection, requests, Arc::default()));
+        let text = |id, body| {
+            Message::Text(
+                serde_json::to_string(&ClientFrame { id, body })
+                    .unwrap()
+                    .into(),
+            )
+        };
+        tx.send((
+            0,
+            text(
+                1,
+                ClientRequest::ForgeGetPr {
+                    account_id: Some("acct_pr".into()),
+                    repo,
+                    number: 8,
+                },
+            ),
+        ))
+        .await
+        .unwrap();
+        within("forge request", started.notified()).await;
+        // An unattached stream must be refused by the terminal handler.
+        // Seeing that refusal proves the input reached it.
+        let mut key = BinaryFrame::new(BinaryKind::PtyInput, 123, 0);
+        key.payload = b"x".to_vec();
+        tx.send((1, Message::Binary(key.encode().into())))
+            .await
+            .unwrap();
+        tx.send((
+            2,
+            text(
+                2,
+                ClientRequest::Interrupt {
+                    thread_id,
+                    turn_id: None,
+                },
+            ),
+        ))
+        .await
+        .unwrap();
+        drop(tx);
+        let mut connection = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("dispatch held by forge")
+            .unwrap();
+        assert!(matches!(rx.recv().await, Some(Outbound::Text(_))));
+        let Some(Outbound::Text(stop)) = rx.recv().await else {
+            panic!("no Stop reply")
+        };
+        assert!(matches!(
+            serde_json::from_str::<ServerFrame>(&stop).unwrap(),
+            ServerFrame::Response { id: 2, .. }
+        ));
+        connection.reads.cancel();
+        drop(connection);
+        assert!(within("cancelled forge read", rx.recv()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_folder_read_and_download_see_the_file_just_created() {
+        let (_data, state, _thread_id) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 4);
+        let root = tempfile::tempdir().unwrap();
+        let workspace = state
+            .fs
+            .allow_root(root.path())
+            .unwrap()
+            .display()
+            .to_string();
+        let host = rein_protocol::HostId::new("host_replay_test");
+        let (gate, wait) = oneshot::channel();
+        connection.reads.files = Some(wait);
+        let save = ClientRequest::FsWrite {
+            host: host.clone(),
+            workspace: workspace.clone(),
+            path: "added.txt".into(),
+            content: "new".into(),
+            revert: None,
+            base_etag: None,
+        };
+        let download = ClientRequest::FsDownload {
+            host: host.clone(),
+            workspace: workspace.clone(),
+            path: "added.txt".into(),
+        };
+        let list = ClientRequest::FsList {
+            host,
+            workspace,
+            path: String::new(),
+            listing_id: Some("fresh".into()),
+        };
+        for (id, body) in [(1, save), (2, list), (3, download)] {
+            let request = serde_json::to_string(&ClientFrame { id, body }).unwrap();
+            assert!(connection.handle_text(&request).await.is_none());
+        }
+        drop(gate);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let Some(Outbound::Reply { text, .. }) = within("reply", rx.recv()).await else {
+                panic!("missing reply")
+            };
+            let ServerFrame::Response {
+                id,
+                result: Ok(body),
+            } = serde_json::from_str(&text).unwrap()
+            else {
+                panic!("{text}")
+            };
+            seen.push(id);
+            if id == 3 {
+                assert!(matches!(body, ResponseBody::FsDownload { size: 3, .. }));
+            }
+            if id == 2 {
+                let ResponseBody::FsListing { listing } = body else {
+                    panic!("{text}")
+                };
+                assert!(
+                    listing
+                        .entries
+                        .iter()
+                        .any(|entry| entry.name == "added.txt")
+                );
+            }
+        }
+        assert_eq!(seen[0], 1);
+        seen.sort();
+        assert_eq!(seen, [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn a_worktree_request_waiting_on_save_loses_its_device_rights() {
+        let (_data, state, _) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 4);
+        let key = [78u8; 32];
+        let mut settings = state.worktree_settings.get();
+        let before = settings.branch_prefix.clone();
+        settings.branch_prefix = "must-not-apply/".into();
+        let body = ClientRequest::SetWorktreeSettings { settings };
+        state
+            .devices
+            .insert_scoped("dev_wait", key, vec![body.required_scope()])
+            .unwrap();
+        connection.origin = SessionOrigin::secure(key);
+        let held = connection.reads.turn(true);
+        let request = serde_json::to_string(&ClientFrame { id: 1, body }).unwrap();
+        assert!(connection.handle_text(&request).await.is_none());
+        state.devices.remove_key(&key).1.unwrap();
+        drop(held);
+        let Some(Outbound::Text(text)) = rx.recv().await else {
+            panic!("missing refusal")
+        };
+        assert_eq!(state.worktree_settings.get().branch_prefix, before);
+        assert!(
+            matches!(serde_json::from_str::<ServerFrame>(&text).unwrap(),ServerFrame::Response{result:Err(error),..} if error.code==ProtoErrorCode::Forbidden),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_and_search_wait_for_an_accepted_save_without_holding_the_socket() {
+        let (root, state, thread_id) = replay_fixture().await;
+        let workspace = state
+            .fs
+            .allow_root(root.path())
+            .unwrap()
+            .display()
+            .to_string();
+        let (mut connection, mut rx) = replay_connection(&state, 8);
+        let host = rein_protocol::HostId::new("host_replay_test");
+        let (gate, wait) = oneshot::channel();
+        connection.reads.files = Some(wait);
+        let save = ClientRequest::FsWrite {
+            host: host.clone(),
+            workspace: workspace.clone(),
+            path: "a.txt".into(),
+            content: "needle".into(),
+            base_etag: None,
+            revert: None,
+        };
+        let search = ClientRequest::FsSearch {
+            host,
+            workspace,
+            query: "needle".into(),
+            case_sensitive: true,
+            regex: false,
+            glob: None,
+            max_results: None,
+        };
+        let git = ClientRequest::GitStatus {
+            thread_id,
+            updates: false,
+        };
+        for (id, body) in [(1, save), (2, search), (3, git)] {
+            let request = serde_json::to_string(&ClientFrame { id, body }).unwrap();
+            assert!(connection.handle_text(&request).await.is_none());
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
+                .await
+                .is_err()
+        );
+        drop(gate);
+        let mut found = false;
+        let mut git = false;
+        while !found || !git {
+            let text = match within("save and dependent replies", rx.recv()).await {
+                Some(Outbound::Text(text) | Outbound::Reply { text, .. }) => text,
+                _ => panic!("response expected"),
+            };
+            match serde_json::from_str::<ServerFrame>(&text).unwrap() {
+                ServerFrame::Response { id: 3, .. } => git = true,
+                ServerFrame::Event {
+                    event: Event::FsSearchBatch { results, .. },
+                    ..
+                } => found |= !results.is_empty(),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn listing_mcp_tools_uses_the_bounded_read_queue_while_stop_stays_inline() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 2);
+        let tools = ClientFrame {
+            id: 1,
+            body: ClientRequest::Mcp {
+                request: rein_protocol::McpRequest::ListTools {
+                    name: "unknown".into(),
+                },
+            },
+        };
+        assert!(
+            connection
+                .handle_text(&serde_json::to_string(&tools).unwrap())
+                .await
+                .is_none()
+        );
+        let stop = ClientFrame {
+            id: 2,
+            body: ClientRequest::Interrupt {
+                thread_id,
+                turn_id: None,
+            },
+        };
+        assert!(
+            connection
+                .handle_text(&serde_json::to_string(&stop).unwrap())
+                .await
+                .is_some()
+        );
+        assert!(matches!(
+            within("tools", rx.recv()).await,
+            Some(Outbound::Reply { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_full_read_queue_refuses_more_work_without_holding_stop() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 4);
+        let (gate, wait) = oneshot::channel();
+        connection.reads.pages = Some(wait);
+        for id in 1..=33 {
+            let frame = ClientFrame {
+                id,
+                body: ClientRequest::GetThread {
+                    thread_id: thread_id.clone(),
+                    since_seq: 0,
+                    skip_summaries: false,
+                    tail_turns: Some(1),
+                    before_seq: Some(10),
+                },
+            };
+            let result = connection
+                .handle_text(&serde_json::to_string(&frame).unwrap())
+                .await;
+            if id == 33 {
+                let frame: ServerFrame = serde_json::from_str(&result.unwrap()).unwrap();
+                assert!(matches!(
+                    frame,
+                    ServerFrame::Response {
+                        id: 33,
+                        result: Err(ProtoError {
+                            code: ProtoErrorCode::RateLimited,
+                            ..
+                        })
+                    }
+                ));
+            } else {
+                assert!(result.is_none());
+            }
+        }
+        let stop = ClientFrame {
+            id: 34,
+            body: ClientRequest::Interrupt {
+                thread_id,
+                turn_id: None,
+            },
+        };
+        let text = serde_json::to_string(&stop).unwrap();
+        assert!(
+            within("Stop", connection.handle_text(&text))
+                .await
+                .is_some()
+        );
+        connection.reads.cancel();
+        drop(connection);
+        assert!(within("no obsolete answers", rx.recv()).await.is_none());
+        drop(gate);
+    }
+
+    #[tokio::test]
+    async fn only_an_opted_in_viewer_hears_about_another_viewers_git_change() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let (mut connection, mut rx) = replay_connection(&state, 4);
+        let path = state
+            .manager
+            .thread_meta(&thread_id)
+            .await
+            .unwrap()
+            .workspace_path;
+        let request = ClientRequest::GitStatus {
+            thread_id: thread_id.clone(),
+            updates: true,
+        };
+        let key = [79u8; 32];
+        state
+            .devices
+            .insert_scoped("git_view", key, vec![request.required_scope()])
+            .unwrap();
+        connection.origin = SessionOrigin::secure(key);
+        let task = handlers::git_actions::spawn(&connection);
+        let tx = connection.replies();
+        connection
+            .git_view
+            .arrive(Some(path.clone()), &request, &tx);
+        let other = connection.viewer_id + 1;
+        state
+            .fs
+            .git_changes
+            .send((other, "elsewhere".into()))
+            .unwrap();
+        state
+            .fs
+            .git_changes
+            .send((connection.viewer_id, path.clone()))
+            .unwrap();
+        state.fs.git_changes.send((other, path.clone())).unwrap();
+        let Some(Outbound::Text(text)) = within("git invalidation", rx.recv()).await else {
+            panic!("no hint")
+        };
+        assert_eq!(
+            serde_json::from_str::<ServerFrame>(&text).unwrap(),
+            ServerFrame::GitStatusChanged {
+                workspace: path.clone()
+            }
+        );
+
+        // Hold the lookup until the notification has been dequeued and
+        // the device loses access. A second event fences the first.
+        let held = state.manager.hold_thread_record(&thread_id).await.unwrap();
+        let changes = &state.fs.git_changes;
+        let drained = || async {
+            while !changes.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        };
+        changes.send((other, path)).unwrap();
+        within("started Git lookup", drained()).await;
+        state.devices.remove_key(&key).1.unwrap();
+        drop(held);
+        changes.send((other, "elsewhere".into())).unwrap();
+        within("finished Git lookup", drained()).await;
+        assert!(rx.try_recv().is_err());
+        task.abort();
+    }
+
     /// A workspace watcher runs only while a connection watches it: the
     /// last FsUnwatch or a closed connection stops it (ADR-123).
     #[tokio::test]
@@ -8529,7 +8873,7 @@ mod tests {
             .display()
             .to_string();
         // A queue of one: the forwarder blocks, so the search stays live.
-        let (mut connection, _rx) = replay_connection(&state, 1);
+        let (mut connection, mut rx) = replay_connection(&state, 1);
         let frame = |id: u64, body: ClientRequest| {
             serde_json::to_string(&ClientFrame { id, body }).expect("frame")
         };
@@ -8547,7 +8891,10 @@ mod tests {
                 },
             )
         };
-        let answer = connection.handle_frame(&search(1)).await.expect("answer");
+        assert!(connection.handle_frame(&search(1)).await.is_none());
+        let Some(Outbound::Text(answer)) = within("search admitted", rx.recv()).await else {
+            panic!("no search reply")
+        };
         let ServerFrame::Response { result, .. } = serde_json::from_str(&answer).expect("frame")
         else {
             panic!("not a response: {answer}");
@@ -8579,7 +8926,7 @@ mod tests {
             .expect("answer");
         assert!(answer.contains("\"ack\""), "{answer}");
 
-        connection.handle_frame(&search(4)).await.expect("answer");
+        assert!(connection.handle_frame(&search(4)).await.is_none());
         assert_eq!(connection.searches.len(), 1);
         connection.stop_watches();
         assert!(
@@ -8604,7 +8951,7 @@ mod tests {
             .await
             .expect("a batch");
         drop(batches);
-        forward_search("search-7".into(), rx, tx, 0).await;
+        forward_search("search-7".into(), rx, tx, 0, None).await;
         let mut ends = Vec::new();
         while let Some(Outbound::Text(text)) = out.recv().await {
             let frame: ServerFrame = serde_json::from_str(&text).expect("a server frame");
@@ -9004,6 +9351,61 @@ mod tests {
         assert!(!snapshot);
         assert!(seqs.len() > count);
         assert_eq!(seqs, journal_seqs(&state, head).await);
+    }
+
+    #[tokio::test]
+    async fn earlier_pages_on_loopback_continue_from_the_last_returned_event() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let mut since_seq = state.manager.journal_head().await.unwrap();
+        state
+            .manager
+            .append_wire_only(&thread_id, filler(&thread_id, 6, THREAD_PAGE_BYTES / 2))
+            .await
+            .unwrap();
+        let before = state.manager.journal_head().await.unwrap() + 1;
+        let (mut connection, mut rx) = replay_connection(&state, 8);
+        assert!(connection.frame_limit().is_none());
+        let mut pages = 0;
+        loop {
+            let body = ClientRequest::GetThread {
+                thread_id: thread_id.clone(),
+                since_seq,
+                before_seq: Some(before),
+                tail_turns: None,
+                skip_summaries: false,
+            };
+            let frame = serde_json::to_string(&ClientFrame { id: 1, body }).unwrap();
+            assert!(connection.handle_frame(&frame).await.is_none());
+            let Some(Outbound::Reply { text, .. }) = within("history page", rx.recv()).await else {
+                panic!("no page")
+            };
+            let ServerFrame::Response {
+                result:
+                    Ok(ResponseBody::Thread {
+                        events,
+                        more,
+                        next_seq,
+                        ..
+                    }),
+                ..
+            } = serde_json::from_str(&text).unwrap()
+            else {
+                panic!("bad page")
+            };
+            assert!(next_seq > since_seq);
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event.seq > since_seq && event.seq <= next_seq)
+            );
+            pages += 1;
+            since_seq = next_seq;
+            if !more {
+                break;
+            }
+        }
+        assert!(pages > 1);
+        assert_eq!(since_seq, before - 1);
     }
 
     #[tokio::test]

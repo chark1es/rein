@@ -5347,7 +5347,7 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
     expect(mock.sendMessage).not.toHaveBeenCalled();
   });
 
-  it("keeps Send, disabled with the tray's reason, while a file uploads or failed", () => {
+  it("keeps Send, disabled with the tray's reason, while a file uploads or failed", async () => {
     for (const phase of ["uploading", "failed"] as const) {
       mock.tray.pending.splice(0, mock.tray.pending.length, {
         key: `pending-${phase}`,
@@ -5363,7 +5363,21 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
       const send = sendSlot(view);
       expect(send.getAttribute("data-action"), phase).toBe("queue");
       expect(send.disabled, phase).toBe(true);
-      expect(send.title, phase).toBe(mock.tray.blockedReason);
+      // Heard on the button, and shown over the spot around it: a disabled button
+      // may get no pointer.
+      expect(send.getAttribute("aria-description"), phase).toBe(mock.tray.blockedReason);
+      const spot = send.parentElement as HTMLElement;
+      fireEvent.pointerEnter(spot, { pointerType: "mouse" });
+      fireEvent.pointerMove(spot, { pointerType: "mouse" });
+      // The file's own Remove has a tip as well.
+      await waitFor(
+        () =>
+          expect(
+            screen.getAllByRole("tooltip", { hidden: true }).map((tip) => tip.textContent),
+            phase,
+          ).toContain(mock.tray.blockedReason),
+        { timeout: 3_000 },
+      );
       cleanup();
     }
   });
@@ -5632,7 +5646,11 @@ describe("Desktop composer layout guard (ADR-165 leaves it alone)", () => {
     const model = footer.querySelector("[data-model-picker-trigger]") as HTMLElement;
     expect(model.querySelector(".truncate")?.textContent).toBe("claude-sonnet-4-5");
     expect(footer.querySelector("[data-permission-trigger]")).toBeTruthy();
-    expect(footer.lastElementChild?.classList.contains("q-send")).toBe(true);
+    // Send is the last control, alone in the spot its tip shows over.
+    const send = Array.from(footer.querySelectorAll("button")).at(-1);
+    expect(send?.classList.contains("q-send")).toBe(true);
+    expect(footer.lastElementChild?.children).toHaveLength(1);
+    expect(footer.lastElementChild?.firstElementChild).toBe(send);
   });
 });
 

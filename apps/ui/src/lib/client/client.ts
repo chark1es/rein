@@ -64,6 +64,7 @@ import type {
   Transport,
   TransportHandlers,
 } from "./types";
+import { deliverWorkspaceUpdate } from "./workspaceUpdates";
 import { WebSocketTransport } from "./ws";
 
 /** Requests only a daemon that reports `hello.account_limits` understands. */
@@ -1550,6 +1551,7 @@ export class ReinClient {
   private mcpEditsSupported = false;
   /** Whether the daemon reads a thread's newest turns first (`hello.thread_tail`, ADR-229). */
   private threadTailSupported = false;
+  workspaceUpdatesSupported = false;
   /**
    * Whether a Stop naming its turn and an approval answer may be resent after
    * a drop (`hello.idempotent_actions`, ADR-210).
@@ -2528,6 +2530,9 @@ export class ReinClient {
 
     const id = ++this.frameId;
     const frame: ClientFrame = { id, body };
+    if (frame.body.type === "git_status" && this.workspaceUpdatesSupported) {
+      frame.body = { ...frame.body, updates: true };
+    }
     if (body.type === "subscribe") {
       // Remember the request so a late answer (after the request's own
       // timeout) can still close the replay at the boundary it names.
@@ -2845,6 +2850,7 @@ export class ReinClient {
       this.pingSupported = hello.ping ?? false;
       this.mcpEditsSupported = hello.mcp_edits ?? false;
       this.threadTailSupported = hello.thread_tail ?? false;
+      this.workspaceUpdatesSupported = hello.workspace_updates ?? false;
       this.idempotentActionsSupported = hello.idempotent_actions ?? false;
       this.daemonBootIdNow = hello.daemon_boot_id ?? null;
 
@@ -3322,6 +3328,11 @@ export class ReinClient {
         return;
       }
       emit(this.availableListeners, frame.available_version);
+      return;
+    }
+
+    if (frame.kind === "folder_badges" || frame.kind === "git_status_changed") {
+      if (this.workspaceUpdatesSupported) deliverWorkspaceUpdate(this, frame);
       return;
     }
 

@@ -22465,6 +22465,48 @@ thread. A native rewind and a provider-specific prompt suggestion each need a ke
 A missing boundary still means a handoff. An interrupted write can invalidate the thread
 row cache without ever reconstructing or replacing provider history from memory.
 
+## ADR-301: Slow reads leave the connection ready for Stop and typing
+
+**Status:** accepted. Extends ADR-099, ADR-125 and ADR-229.
+
+### Context
+
+Moving a file read to the blocking pool frees an async worker. The connection
+can still wait for the read before dispatching the next keystroke or Stop.
+Older history pages and independent pull request sections had the same effect.
+
+### Decision
+
+Admit work after the handshake, host and scope checks. A connection accepts
+up to 32 of these jobs, with separate 32 MiB budgets for requests and queued
+replies. At most three diff readers per connection can use Git at once.
+Each file operation records earlier conflicting operations at admission.
+The daemon compares canonical workspace roots, including aliases and nested
+folders. Unrelated roots can proceed independently. A bulk operation without
+a known folder waits for all earlier saves. Git and search wait for saves
+in their workspace. Older pages
+have a separate ordered queue with event and byte limits on every connection.
+Each page carries the cursor for continuing where it left off.
+
+Queued work checks the device's permission, engine and thread again after
+waiting and before replying. An account-backed read verifies its account
+generation when publishing. Disconnect and engine replacement cancel
+outstanding reads. A save already writing finishes in order and is audited. The old engine cannot install a new PR reader or reply through the new
+engine. A blocking system call already in progress can still finish.
+
+A hello with `workspace_updates` lets a client request late Git badges with a
+listing id and opt into status invalidations. The client matches badges to
+the current listing in that workspace. A successful Git action sends other
+interested viewers a hint to read fresh status, with each thread's own setup
+state. Older clients continue to get the single listing and no extra frames.
+
+### Consequences
+
+Replies for unrelated requests can arrive out of order. Request ids identify
+them. Overload can return a retryable refusal. Workspace hints are best effort,
+so focus and manual refresh remain available. The daemon need not poll idle
+workspaces to keep this feature running.
+
 ## ADR-304: The shells bound the wait for a usable first screen
 
 **Status** Accepted. Extends ADR-120, ADR-221 and ADR-261.
