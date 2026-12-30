@@ -13,7 +13,7 @@ import { cn } from "@/lib/utils";
 import { ActButton, SwapLabel } from "../SwapLabel";
 import { useReturnFocus } from "../useReturnFocus";
 import { editDraft } from "./keptText";
-import { errorText, isConflict, type PrDiscussion } from "./usePrDiscussion";
+import { EditedMeanwhile, errorText, type PrDiscussion } from "./usePrDiscussion";
 import "./discussion.css";
 
 const EMOJI: Record<ForgeReaction, string> = {
@@ -48,7 +48,6 @@ function TextEditor({
   line = false,
   mayBeEmpty = false,
   save,
-  latest,
   onClose,
 }: {
   /** Where the typed text is kept until it is saved or cancelled. */
@@ -61,7 +60,6 @@ function TextEditor({
   line?: boolean;
   mayBeEmpty?: boolean;
   save: (edit: ForgeTextEdit) => Promise<unknown>;
-  latest: () => Promise<string | null>;
   onClose: () => void;
 }) {
   const { t } = useTranslation(["pullRequests", "common"]);
@@ -98,10 +96,11 @@ function TextEditor({
       kept.clear(sent);
       onClose();
     } catch (cause) {
-      const now = isConflict(cause) ? await latest() : null;
-      if (now !== null && now !== before) {
-        kept.type({ text: draft, before: now });
-        setTheirs(now);
+      if (cause instanceof EditedMeanwhile && cause.theirs !== before) {
+        // Only what the edit is made from changes, and only while the words are
+        // the ones that were sent. Newer ones, or none any more, are left alone.
+        if (kept.read() === sent) kept.type({ before: cause.theirs });
+        setTheirs(cause.theirs);
         setError(t("discussion.changedMeanwhile"));
       } else {
         setError(errorText(cause));
@@ -311,7 +310,6 @@ export function SubjectText({
         text={text}
         mayBeEmpty={pullRequest}
         save={(edit) => discussion.write(change(edit))}
-        latest={() => discussion.latest(subject, "body")}
         onClose={() => setEditing(false)}
       />
     );
@@ -365,7 +363,6 @@ export function SubjectTitle({
         text={title}
         line
         save={(edit) => discussion.write({ type: "edit", title: edit, body: null })}
-        latest={() => discussion.latest(PULL_REQUEST, "title")}
         onClose={() => setEditing(false)}
       />
     );

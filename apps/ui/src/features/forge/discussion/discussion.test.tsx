@@ -13,6 +13,7 @@ import type {
 } from "@/gen";
 import { protoError, ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
+import { formDrafts } from "@/lib/sideDrafts";
 
 const mock = vi.hoisted(() => ({
   request: vi.fn<(request: ClientRequest) => Promise<ResponseBody>>(),
@@ -31,7 +32,15 @@ import { forgetAccountDrafts } from "../commentDrafts";
 import { parsePatch } from "../store";
 import { DiffLines } from "./DiffLines";
 import { reloadReviews, useDraftReview } from "./draftReview";
-import { isOnRow, keptLines, prScope, useKeptLines } from "./keptText";
+import {
+  aboutLine,
+  editDraft,
+  isOnRow,
+  keptLines,
+  lineDraft,
+  prScope,
+  useKeptLines,
+} from "./keptText";
 import { LINE_PAGE } from "./linePages";
 import { ResolveThread } from "./ResolveThread";
 import { ReviewButton } from "./ReviewForm";
@@ -527,5 +536,77 @@ describe("words that are not finished", () => {
     expect(keptLines(prScope("acct_1", repo, 7))).toHaveLength(1);
     forgetAccountDrafts("acct_1");
     expect(keptLines(prScope("acct_1", repo, 7))).toEqual([]);
+  });
+
+  it("are left alone by a late answer about older ones", async () => {
+    let refuse: () => void = () => undefined;
+    serve({
+      write: () =>
+        new Promise((_, reject) => {
+          refuse = () => reject(new ReinRequestError(protoError("conflict", "changed")));
+        }),
+    });
+    render(<Page />);
+    await press("Edit comment");
+    type("Comment", "First");
+    await press("Save");
+    // Typed in another window while the answer is on its way.
+    const at = editDraft(prScope("acct_1", repo, 7), "comment:5", "body");
+    act(() => formDrafts.write(at, { text: "Newer", before: "Mine" }));
+    await act(async () => refuse());
+    expect(await screen.findByText("Theirs")).toBeTruthy();
+    expect(formDrafts.read(at)).toEqual({ text: "Newer", before: "Mine" });
+  });
+
+  it("are not brought back by a late answer once the account is removed", async () => {
+    let refuse: () => void = () => undefined;
+    serve({
+      write: () =>
+        new Promise((_, reject) => {
+          refuse = () => reject(new ReinRequestError(protoError("conflict", "changed")));
+        }),
+    });
+    render(<Page />);
+    await press("Edit comment");
+    type("Comment", "First");
+    await press("Save");
+    act(() => forgetAccountDrafts("acct_1"));
+    await act(async () => refuse());
+    expect(formDrafts.list(["pr-edit", "acct_1"])).toEqual([]);
+  });
+
+  it("change a drafted comment only on the line and the commit they were typed on", () => {
+    const comment = {
+      id: "c1",
+      path: "a.ts",
+      previousPath: null,
+      oldLine: null,
+      newLine: 2,
+      line: "added",
+      head: HEAD,
+      body: "Why?",
+    };
+    const place = { path: "a.ts", head: HEAD, oldLine: null, newLine: 2 };
+    const parts = lineDraft(prScope("acct_1", repo, 7), place, "c1");
+    formDrafts.write(parts, { ...aboutLine(place, "added"), text: "Why so?" });
+    const [kept] = keptLines(prScope("acct_1", repo, 7));
+    const draw = (patch: string, head: string) => (
+      <DiffLines
+        file={{ ...file, patch }}
+        rows={parsePatch(patch)}
+        drafted={[comment]}
+        draft={{ add: vi.fn(), edit: vi.fn(), remove: vi.fn() }}
+        scope={prScope("acct_1", repo, 7)}
+        unfinished={kept ? [kept.line] : []}
+        head={head}
+        writable
+      />
+    );
+    const view = render(draw(file.patch ?? "", HEAD));
+    expect(box("Comment").value).toBe("Why so?");
+    // Other code under the same number: neither the comment nor its change is there.
+    view.rerender(draw("@@ -1 +1,2 @@\n keep\n+something else", NEWER));
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.queryByText("Why?")).toBeNull();
   });
 });

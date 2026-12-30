@@ -6,8 +6,8 @@ import { useFormDraft } from "@/hooks/use-form-draft";
 import type { FormDraft } from "@/lib/sideDrafts";
 import type { PatchRow } from "../store";
 import { useReturnFocus } from "../useReturnFocus";
-import { type DraftComment, type DraftLines, isAt } from "./draftReview";
-import { aboutLine, isOnRow, type KeptLine, lineDraft, NEW } from "./keptText";
+import { type DraftComment, type DraftLines, sitsOn } from "./draftReview";
+import { aboutLine, isOnRow, type KeptLine, type LineAt, lineDraft, NEW } from "./keptText";
 import { LINE_PAGE, type LineRange, mountedRanges } from "./linePages";
 import "./discussion.css";
 
@@ -103,23 +103,28 @@ function DraftedComment({
   scope,
   draft,
   comment,
+  at,
+  line,
   kept,
 }: {
   scope: readonly string[];
   draft: DraftLines;
   comment: DraftComment;
-  /** A change to it was typed and not saved. */
-  kept: boolean;
+  /** The row it is shown on, which may be of a later commit than the comment. */
+  at: LineAt;
+  line: string;
+  /** A change to it that was typed on this very row and not saved. */
+  kept: KeptLine | undefined;
 }) {
   const { t } = useTranslation(["pullRequests", "common"]);
   const [pressed, setEditing] = useState(false);
-  const editing = pressed || kept;
+  const editing = pressed || kept !== undefined;
   const opener = useReturnFocus(editing);
   if (editing) {
     return (
       <LineEditor
-        parts={lineDraft(scope, comment, comment.id)}
-        about={aboutLine(comment, comment.line)}
+        parts={kept?.parts ?? lineDraft(scope, at, comment.id)}
+        about={aboutLine(at, line)}
         focus={pressed}
         label={t("discussion.commentText")}
         body={comment.body}
@@ -225,13 +230,13 @@ export function DiffLines({
   const write = useCallback((key: string) => setWriting(key), []);
 
   const at = (index: number) => rows[index] as PatchRow;
-  const keptOn = (row: PatchRow) =>
-    unfinished.find((line) => line.what === NEW && isOnRow(line, row));
+  const keptOn = (row: PatchRow, what: string = NEW) =>
+    unfinished.find((line) => line.what === what && isOnRow(line, row));
   const pinned = rows.flatMap((row, index) =>
     index >= LINE_PAGE &&
     row.kind !== "hunk" &&
     (lineKey(row) === writing ||
-      drafted.some((comment) => isAt(comment, row)) ||
+      drafted.some((comment) => sitsOn(comment, row, head)) ||
       keptOn(row) !== undefined)
       ? [index]
       : [],
@@ -273,7 +278,7 @@ export function DiffLines({
       );
     }
     const key = lineKey(row);
-    const here = drafted.filter((comment) => isAt(comment, row));
+    const here = drafted.filter((comment) => sitsOn(comment, row, head));
     const kept = keptOn(row);
     const spot = { path: file.path, head: head ?? "", oldLine: row.oldLine, newLine: row.newLine };
     const open = kept !== undefined || (writing === key && head !== null);
@@ -288,7 +293,9 @@ export function DiffLines({
                 scope={scope}
                 draft={draft}
                 comment={comment}
-                kept={unfinished.some((line) => line.what === comment.id)}
+                at={spot}
+                line={row.text}
+                kept={keptOn(row, comment.id)}
               />
             ))}
             {open ? (

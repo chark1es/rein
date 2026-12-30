@@ -14,6 +14,7 @@ import { i18n } from "@/lib/i18n";
 import { hasNoActions } from "../actions/plan";
 import type { ReadStamp } from "../reads";
 import { usePrApi } from "../route/usePrRoute";
+import type { ForgeApi } from "../store";
 import { prScope } from "./keptText";
 
 export type PrDiscussion = {
@@ -28,11 +29,22 @@ export type PrDiscussion = {
   reload: () => void;
   /** The tools of one comment or of the pull request itself. */
   subject: (subject: ForgePrSubject) => ForgePrSubjectTools | null;
-  /** Sends one change once. A refusal or a lost answer is thrown. */
+  /**
+   * Sends one change once. A refusal or a lost answer is thrown, and for an edit
+   * of a text somebody else changed, {@link EditedMeanwhile} with that text.
+   */
   write: (write: ForgePrWrite) => Promise<ForgePrWritten>;
-  /** A subject's text on the forge now, or null when it cannot be read. */
-  latest: (subject: ForgePrSubject, field: "title" | "body") => Promise<string | null>;
 };
+
+/** An edit was refused, because the forge has other words by now: `theirs`. */
+export class EditedMeanwhile extends Error {
+  constructor(
+    readonly theirs: string,
+    cause: unknown,
+  ) {
+    super(errorText(cause), { cause });
+  }
+}
 
 const NO_STAMP = () => null;
 const ALWAYS = () => true;
@@ -47,6 +59,33 @@ export function errorText(cause: unknown): string {
 /** The forge has something else by now than the page showed. */
 export function isConflict(cause: unknown): boolean {
   return cause instanceof ReinRequestError && cause.proto.code === "conflict";
+}
+
+/** What the forge has now for the text `change` edits, or null when it cannot be read. */
+async function textNow(
+  api: ForgeApi,
+  repo: ForgeRepoRef,
+  number: number,
+  accountId: string | null,
+  change: ForgePrWrite,
+): Promise<string | null> {
+  try {
+    if (change.type === "edit") {
+      const pr = await api.getPr(repo, number, accountId);
+      return change.title ? pr.summary.title : pr.body;
+    }
+    if (change.type !== "edit_comment") return null;
+    const { subject } = change;
+    if (subject.type === "pull_request") return null;
+    const page = await api.comments(repo, number, accountId);
+    const comments =
+      subject.type === "comment"
+        ? page.comments
+        : page.threads.flatMap((thread) => thread.comments);
+    return comments.find((item) => item.comment_id === subject.comment_id)?.body ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -127,10 +166,17 @@ export function usePrDiscussion({
   const write = useCallback(
     async (change: ForgePrWrite) => {
       if (!page.current.allow(change)) throw new Error(i18n.t("pullRequests:notReadYet"));
+      const at = api();
       try {
-        const written = await api().writePr(repo, number, accountId, change);
+        const written = await at.writePr(repo, number, accountId, change);
         onWritten(change.type);
         return written;
+      } catch (cause) {
+        // Asked of the same computer and account that refused it.
+        const theirs = isConflict(cause)
+          ? await textNow(at, repo, number, accountId, change)
+          : null;
+        throw theirs === null ? cause : new EditedMeanwhile(theirs, cause);
       } finally {
         // After a refusal too: something changed, or is not allowed any more.
         reload();
@@ -138,29 +184,9 @@ export function usePrDiscussion({
     },
     [api, repo, number, accountId, onWritten, reload],
   );
-  const latest = useCallback(
-    async (wanted: ForgePrSubject, field: "title" | "body") => {
-      try {
-        if (wanted.type === "pull_request") {
-          const pr = await api().getPr(repo, number, accountId);
-          return field === "title" ? pr.summary.title : pr.body;
-        }
-        const page = await api().comments(repo, number, accountId);
-        const comments =
-          wanted.type === "comment"
-            ? page.comments
-            : page.threads.flatMap((thread) => thread.comments);
-        return comments.find((item) => item.comment_id === wanted.comment_id)?.body ?? null;
-      } catch {
-        return null;
-      }
-    },
-    [api, repo, number, accountId],
-  );
-
   const scope = useMemo(() => prScope(account, repo, number), [account, repo, number]);
   return useMemo(
-    () => ({ scope, tools, read, error, reload, subject, write, latest }),
-    [scope, tools, read, error, reload, subject, write, latest],
+    () => ({ scope, tools, read, error, reload, subject, write }),
+    [scope, tools, read, error, reload, subject, write],
   );
 }

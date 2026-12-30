@@ -59,8 +59,8 @@ import { PrArtifacts } from "@/features/forge/artifacts";
 import { draftPlace, useCommentDrafts } from "@/features/forge/commentDrafts";
 import {
   type DraftComment,
-  isAt,
   rowsOf,
+  sitsOn,
   useDraftReview,
 } from "@/features/forge/discussion/draftReview";
 import { type KeptPlace, type KeptText, KeptTexts } from "@/features/forge/discussion/KeptTexts";
@@ -2589,8 +2589,8 @@ function PrDetail({
   const unfinishedByPath = useMemo(() => {
     const byPath = new Map<string, KeptLine[]>();
     for (const line of unfinished) {
-      // A new comment belongs to the commit it was typed on, and to no other.
-      if (line.what === NEW && !sameCommit(line.head, filesHead)) continue;
+      // Each belongs to the commit it was typed on, and to no other.
+      if (!sameCommit(line.head, filesHead)) continue;
       byPath.set(line.path, [...(byPath.get(line.path) ?? []), line]);
     }
     return byPath;
@@ -2611,17 +2611,19 @@ function PrDetail({
     switch (item.kind) {
       case "line": {
         const { line } = item;
-        if (line.what === NEW) {
-          if (files && filesHead && !sameCommit(line.head, filesHead)) return "gone";
-          return onScreen(line.path, (row) => isOnRow(line, row));
-        }
-        const comment = draftReview.review.comments.find(({ id }) => id === line.what);
-        return comment ? onScreen(comment.path, (row) => isAt(comment, row)) : "gone";
+        if (files && filesHead && !sameCommit(line.head, filesHead)) return "gone";
+        // A change to a drafted comment shows inside it, so it needs that, too.
+        const inside = draftReview.review.comments.find(({ id }) => id === line.what);
+        if (line.what !== NEW && !inside) return "gone";
+        return onScreen(
+          line.path,
+          (row) => isOnRow(line, row) && (!inside || sitsOn(inside, row, filesHead)),
+        );
       }
       case "drafted":
         // The review itself lists them, wherever one can be opened.
         return discussion.tools?.verdicts.length === 0
-          ? onScreen(item.comment.path, (row) => isAt(item.comment, row))
+          ? onScreen(item.comment.path, (row) => sitsOn(item.comment, row, filesHead))
           : "here";
       case "reply":
         if (!talk.read) return noTalk;
