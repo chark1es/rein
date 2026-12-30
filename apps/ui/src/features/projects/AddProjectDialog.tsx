@@ -1,3 +1,5 @@
+import "@/styles/projectDialogs.css";
+
 import { Radio, RadioGroup } from "@ui-sdk/react/radio";
 import {
   ArrowDownToLineIcon,

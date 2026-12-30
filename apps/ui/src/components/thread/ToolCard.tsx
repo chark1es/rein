@@ -1,3 +1,5 @@
+import "@/styles/toolRows.css";
+
 import {
   BotIcon,
   BrainIcon,

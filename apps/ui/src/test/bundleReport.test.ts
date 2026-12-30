@@ -1,11 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build as viteBuild } from "vite";
 import { afterEach, describe, expect, it } from "vitest";
 
+import budget from "../../scripts/bundle-budget.json";
 import { emitBundleModulesPlugin } from "../../vite.config";
 
 /*
@@ -153,6 +154,20 @@ describe("bundle-report", () => {
       },
     });
     expect(report(goodDist).status).toBe(0);
+  });
+
+  it("keeps screen styles out of startup even when CSS imports are inlined", () => {
+    // Tailwind can inline an @import without leaving the imported module ID in a chunk.
+    const styles = budget.forbiddenInStartup.find((rule) => rule.id === "lazy-styles");
+    expect(styles?.modules).toContain("src/styles/usage.css");
+    const root = new URL("../../", import.meta.url);
+    const startup = ["globals", "quiet", "tokens", "phone"]
+      .map((name) => readFileSync(new URL(`src/styles/${name}.css`, root), "utf8"))
+      .join("\n")
+      .replace(/\/\*[\s\S]*?\*\//g, "");
+    for (const path of styles?.modules ?? []) {
+      expect(startup).not.toContain(path.slice(path.lastIndexOf("/") + 1));
+    }
   });
 
   it("catches a real forbidden static import in a Vite build while allowing a dynamic import of the same module", async () => {

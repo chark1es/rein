@@ -52,6 +52,21 @@
       "reason": "File tree belongs in the lazy RightPanel / WorkspaceFiles chunk"
     },
     {
+      "id": "lazy-styles",
+      "modules": [
+        "src/styles/draftAttachments.css",
+        "src/styles/imageViewer.css",
+        "src/styles/projectDialogs.css",
+        "src/styles/ssh.css",
+        "src/styles/subagents.css",
+        "src/styles/threadArrangement.css",
+        "src/styles/threadDetails.css",
+        "src/styles/toolRows.css",
+        "src/styles/usage.css"
+      ],
+      "reason": "Screen and dialog styles load with their owners, leaving shell and skeleton rules in quiet.css"
+    },
+    {
       "id": "device-push",
       "modules": ["src/features/notifications/devicePush.ts"],
       "reason": "The phone notification watcher starts with bootWatchers. Only registration cleanup is needed for sign-out"
