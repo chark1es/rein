@@ -23140,7 +23140,8 @@ them also found the same faults in forms the source checks could not see.
 - **An embedded app is not seen before its height is known,** for at most 1.5 s, since an app need not say one. It
   is transparent rather than hidden: it has to be laid out to measure itself. It is inert until then, so the
   keyboard does not reach what nobody can see. Its height is kept per
-  width, up to four. At a width it was never shown at, its place starts from the last height.
+  width, up to four. At a width it was never shown at, its place starts from the last height. A width that changes
+  before the app is there counts the same: the height kept for the new one, or a wait for the app's own.
 - **A tip can live only while it shows** (`Tip lazy`), so a row of a long list costs one more component and no more
   elements. A screen reader hears it as `aria-description`, unless it repeats the name.
 - **A button held back is `HeldButton`:** `aria-disabled`, with its reason as the tip. Send stays natively
