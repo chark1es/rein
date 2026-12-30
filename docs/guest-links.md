@@ -77,6 +77,9 @@ absolute path never leaves the machine.
 a command's output. Tool output is part of the conversation. Share only threads
 you are comfortable showing to that person.
 
+`⌘↵`/`Ctrl+↵` sends the guest's message. What they write or attach while it is on
+its way stays in the box for the next one.
+
 ## One browser
 
 The first browser that reads the link's state claims it with a `Secure;

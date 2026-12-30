@@ -22131,3 +22131,47 @@ list.
 
 A turn is still one row, so a turn with hundreds of replies mounts all of them. Splitting it needs a
 profile first: saved places, Find, the timeline and the turn shortcuts all count rows as turns.
+
+## ADR-310: Writing a message never loses, changes or sends something by accident
+
+**Status:** accepted. Extends ADR-119, ADR-180, ADR-260 and ADR-282.
+
+### Context
+
+A review of T3 Code's fixes against rein found small ways to lose words, or to send them early. Most
+had one cause: something that ended later acted on what the box held by then, not on what it was
+started for. A chip added for the second question left with the first. Words dictated for a new prompt
+landed in a queued message opened meanwhile. A guest's next message went with the answer to the last.
+Others came from keys read too loosely: any Enter with Alt, any arrow while a menu was open.
+
+### Decision
+
+- **What a press starts belongs to the text it was pressed on.** A send carries the chips there when
+  its file check ends, as before, until the person writes on. From then a chip added belongs to the
+  next message. A recording is for the draft or the queued message that had the box. If another text
+  has it when the words arrive, they join the thread's draft. Dropping them loses speech, and T3
+  Code's owner per target needs a place to show words for a text that is closed.
+- **One save of a queued message at a time, per thread.** The claim lives outside the composer, so
+  leaving and coming back cannot save twice. Newer words stay in the box.
+- **Typed words that an answer leaves out go to the message box.** Skip, or a suggestion picked over
+  typed words, sends the answer and hands the words back once it is confirmed. A plan's feedback is
+  not handed back after **Approve plan**: it was about a plan that is settled.
+- **A menu owns plain keys only.** With a modifier, arrows select text, Tab moves on and Enter is a
+  send chord. `Alt+Enter` sends nothing anywhere.
+- **Text that only looks like a trigger opens nothing:** Markdown code, a finished `file:line`, a
+  first word with a second slash. A stray backtick does not count as code. An open mention goes on
+  past a space only while a known name has those words, so prose closes it.
+- **Undo is the browser's first.** rein remembers each draft's edits in memory and steps in only when
+  the key changed nothing. Replacing the native undo would have meant owning every platform's
+  grouping, menus and input methods. A history whose last text is not the box's is not used, which is
+  also what keeps a sent message from coming back.
+- **A copy that failed says so.** Without the clipboard API, or refused by it, the browser's copy
+  command is tried first.
+
+### Consequences
+
+`Ctrl+Enter` with a mention menu open now sends the half-typed mention as text. Curly and straight
+apostrophes are one character wherever rein searches, since they share one folding.
+
+The store still trims a message whole when it sends it. `lib/messageText.ts` has the rule that keeps
+the first line's indentation, and new threads and recall use it already.
