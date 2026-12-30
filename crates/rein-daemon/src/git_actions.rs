@@ -2281,22 +2281,19 @@ fn stage_and_commit(
             }
         };
         for (run, input) in &runs {
-            check()?;
-            if let Some(backup) = backup.as_mut() {
-                backup.before_add();
-            }
+            let mut prepare = || {
+                if let Some(backup) = backup.as_mut() {
+                    backup.preview_add(workspace, run, input.as_deref(), budget.read()?);
+                }
+                check()
+            };
+            prepare()?;
             git_write_input(
                 workspace,
                 run,
                 input.as_deref(),
                 git::failed_on_lock,
-                || {
-                    check()?;
-                    if let Some(backup) = backup.as_mut() {
-                        backup.before_add();
-                    }
-                    Ok(())
-                },
+                prepare,
                 budget,
             )?;
             if let Some(backup) = backup.as_mut() {

@@ -534,12 +534,14 @@ fn restore_paths(
     dir: &Path,
     index: &Path,
     before: &KeptIndex,
+    expected: &[u8],
     staged: &[u8],
     current: &[u8],
     left: impl Fn() -> Duration,
 ) -> Option<KeptIndex> {
     let original = entries(dir, &before.0, left())?;
     let before = by_path(&original)?;
+    let expected = by_path(expected)?;
     let staged = by_path(staged)?;
     let mut desired = by_path(current)?;
     let mut input = Vec::new();
@@ -562,7 +564,8 @@ fn restore_paths(
     for &path in changed {
         let old = before.get(path).copied();
         let ours = staged.get(path).copied();
-        if old == ours || desired.get(path).copied() != ours {
+        if old == ours || expected.get(path).copied() != ours || desired.get(path).copied() != ours
+        {
             continue;
         }
         if [old, ours]
@@ -615,6 +618,9 @@ pub(crate) struct IndexBackup {
     /// The index before rein staged anything; `None` when there was none yet
     /// (an unborn repository).
     before: Option<KeptIndex>,
+    /// What the same pathspec staged without repository hooks, starting
+    /// from the original index. Never infer this from the real index.
+    expected: Option<KeptIndex>,
     /// The index right after rein's own staging; `None` until it staged.
     staged: Option<KeptIndex>,
     /// Another git wrote the index between two of rein's `add` runs, so what
@@ -654,6 +660,7 @@ impl IndexBackup {
         Some(Self {
             index,
             before,
+            expected: None,
             staged: None,
             shared: false,
         })
@@ -673,6 +680,44 @@ impl IndexBackup {
             }
             Some(staged) => self.shared = self.shared || !current(staged),
         }
+    }
+
+    /// A post-index-change hook can stage work of its own before add
+    /// returns. Predict each batch from the previous hook-free batch.
+    /// If a filter fails or produces different output we cannot attribute
+    /// that entry to rein. Do not repeat filters during recovery.
+    pub(crate) fn preview_add(
+        &mut self,
+        dir: &Path,
+        args: &[&str],
+        input: Option<&[u8]>,
+        limit: Duration,
+    ) {
+        self.before_add();
+        let predict = || -> Option<KeptIndex> {
+            let copy = match &self.staged {
+                Some(_) => KeptIndex::of(&self.expected.as_ref()?.0)?,
+                None => match &self.before {
+                    Some(old) => KeptIndex::of(&old.0)?,
+                    None if self.index.try_exists().ok()? => return None,
+                    None => {
+                        let copy = KeptIndex(private_path(&self.index));
+                        if copy.0.try_exists().ok()? {
+                            return None;
+                        }
+                        copy
+                    }
+                },
+            };
+            let mut add = command(dir);
+            add.env("GIT_INDEX_FILE", &copy.0)
+                .args(REFRESH_CONFIG)
+                .args(args);
+            let result = run_raw_command_with_input(&mut add, input, limit);
+            let _ = std::fs::remove_file(with_suffix(&copy.0, ".lock"));
+            result.ok()?.0.success().then_some(copy)
+        };
+        self.expected = predict();
     }
 
     /// Called right after each `add` that succeeded.
@@ -775,17 +820,32 @@ impl IndexBackup {
         }
         // A commit rewrites the index when it refreshes it, so what it stages
         // is compared, not the file.
-        let Some(expected) = entries(dir, &staged.0, left()) else {
+        let Some(expected) = self
+            .expected
+            .as_ref()
+            .and_then(|copy| entries(dir, &copy.0, left()))
+        else {
+            return Restore::Changed;
+        };
+        let Some(observed) = entries(dir, &staged.0, left()) else {
             return Restore::Failed;
         };
         let Some(current) = entries(dir, &self.index, left()) else {
             return Restore::Failed;
         };
-        let partial = if expected == current {
+        let partial = if expected == observed && expected == current {
             None
         } else {
             let Some(candidate) = self.before.as_ref().and_then(|before| {
-                restore_paths(dir, &self.index, before, &expected, &current, left)
+                restore_paths(
+                    dir,
+                    &self.index,
+                    before,
+                    &expected,
+                    &observed,
+                    &current,
+                    left,
+                )
             }) else {
                 return Restore::Changed;
             };

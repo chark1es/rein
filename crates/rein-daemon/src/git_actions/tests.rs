@@ -3512,7 +3512,7 @@ mod lock_retry_unix {
         executable(
             &fake,
             &format!(
-                "#!/bin/sh\ngit \"$@\" || exit $?\ncase \" $* \" in *' add '*) git -C '{}' symbolic-ref HEAD refs/heads/other;; esac\n",
+                "#!/bin/sh\ngit \"$@\" || exit $?\n[ -n \"$GIT_INDEX_FILE\" ] && exit 0\ncase \" $* \" in *' add '*) git -C '{}' symbolic-ref HEAD refs/heads/other;; esac\n",
                 repo.path().display()
             ),
         );
@@ -3594,7 +3594,7 @@ mod lock_retry_unix {
             &format!(
                 "#!/bin/sh\ncase \" $* \" in *' --git-path '*|*' symbolic-ref '*)\n\
                  if [ -e '{released}' ] && [ ! -e '{slowed}' ]; then : > '{slowed}'; sleep 10; fi;;\n\
-                 esac\ngit \"$@\"\nrc=$?\ncase \" $* \" in *' add '*) echo add >> '{adds}'\n\
+                 esac\ngit \"$@\"\nrc=$?\n[ -n \"$GIT_INDEX_FILE\" ] && exit $rc\ncase \" $* \" in *' add '*) echo add >> '{adds}'\n\
                  if [ $rc -ne 0 ] && [ ! -e '{released}' ]; then : > '{released}'; rm -f '{lock}'; fi;;\n\
                  esac\nexit $rc\n",
                 released = released.display(),
@@ -4212,7 +4212,7 @@ fn staging_that_lands_before_reins_own_is_kept() {
         porcelain(&repo)
     };
 
-    backup.before_add();
+    backup.preview_add(repo.path(), &["add", "-A"], None, limit);
     repo.git(&["add", "-A"]);
     backup.staged();
     assert_ne!(porcelain(&repo), before);
@@ -4224,7 +4224,7 @@ fn staging_that_lands_before_reins_own_is_kept() {
 
     // Between two of rein's runs it can no longer be told apart.
     let mut backup = git::IndexBackup::take(repo.path(), limit).expect("backup");
-    backup.before_add();
+    backup.preview_add(repo.path(), &["add", "a.txt"], None, limit);
     repo.git(&["add", "a.txt"]);
     backup.staged();
     repo.write("later.txt", "staged meanwhile\n");
@@ -4234,6 +4234,50 @@ fn staging_that_lands_before_reins_own_is_kept() {
         backup.restore(repo.path(), limit, || true),
         git::Restore::Changed
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn rejected_commit_restores_only_explained_staging() {
+    // A was partially staged by the person, then fully staged by rein.
+    // The two hooks can amend that path or stage other paths.
+    for (during_add, before_commit, a, b, c) in [
+        ("", "", "partial", "two", false),
+        ("b.txt", "", "partial", "post", false),
+        ("b.txt", "c.txt", "partial", "post", true),
+        ("a.txt", "c.txt", "post", "two", true),
+        ("b.txt", "a.txt", "pre", "post", false),
+        ("b.txt", "b.txt", "partial", "pre", false),
+    ] {
+        let repo = Repo::new();
+        repo.write("a.txt", "partial\n");
+        repo.git(&["add", "a.txt"]);
+        repo.write("a.txt", "all\n");
+        if !during_add.is_empty() {
+            install_hook(
+                &repo,
+                "post-index-change",
+                &format!(
+                    "if mkdir .git/once 2>/dev/null; then echo post > {during_add}; git add {during_add}; fi"
+                ),
+            );
+        }
+        let change = if before_commit.is_empty() {
+            String::new()
+        } else {
+            format!("echo pre > {before_commit}; git add {before_commit};")
+        };
+        install_hook(
+            &repo,
+            "pre-commit",
+            &format!("{change} echo refused >&2; exit 1"),
+        );
+        let error = commit_blocking(repo.path(), "Rejected", true, None).unwrap_err();
+        assert!(error.to_string().contains("refused"), "{error}");
+        assert_eq!(repo.git(&["show", ":a.txt"]), a);
+        assert_eq!(repo.git(&["show", ":b.txt"]), b);
+        assert_eq!(repo.try_git(&["show", ":c.txt"]).status.success(), c);
+    }
 }
 
 /// What a hook staged itself is not rein's to undo.
@@ -4290,8 +4334,8 @@ fn rollback_rechecks_the_checkout_after_taking_the_lock() {
     let repo = Repo::new();
     let limit = Duration::from_secs(30);
     let mut backup = git::IndexBackup::take(repo.path(), limit).unwrap();
-    backup.before_add();
     repo.write("a.txt", "staged\n");
+    backup.preview_add(repo.path(), &["add", "a.txt"], None, limit);
     repo.git(&["add", "a.txt"]);
     backup.staged();
     assert_eq!(
