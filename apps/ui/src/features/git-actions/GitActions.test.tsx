@@ -1073,7 +1073,7 @@ describe("only what the person saw goes out", () => {
       // Taken back for now, so the question is asked without it.
       const status = { ...ON_MAIN, head_commit: SEEN, staged_renames: [] };
       pinning(status);
-      editCommitDraft("th_1", {
+      editCommitDraft(draftOf("th_1"), {
         excluded: ["private.env"],
         excludedOn: { workspace: "/work/widget", branch: "main" },
       });

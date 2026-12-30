@@ -331,6 +331,7 @@ export function referenceMemorySizes(): { listeners: number; memory: number } {
 
 /** Test hook: forget what this module read. */
 export function resetReferenceMemory(): void {
+  for (const key of memory.keys()) loadedAs.forget(key);
   memory.clear();
   unstored.clear();
   unread.clear();

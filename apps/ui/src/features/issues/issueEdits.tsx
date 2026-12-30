@@ -128,10 +128,11 @@ export function useIssueEdits({
     });
     if (done.length > 0) draft.type(Object.fromEntries(done.map((field) => [field, undefined])));
   });
-  const read = tracker !== null;
+  // Each text it has, not only the first: two reads can be drawn as one.
+  const known = tracker && JSON.stringify(ISSUE_FIELDS.map((field) => tracker[field]));
   useEffect(() => {
-    if (read) settleRead.current();
-  }, [read]);
+    if (known !== null) settleRead.current();
+  }, [known]);
 
   const saveOf = (fields: readonly IssueField[]): IssueSave | null => {
     const kept = draft.read();

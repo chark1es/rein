@@ -131,7 +131,10 @@ describe("useMessageSearch", () => {
       result.current.searchOlder();
       await vi.runAllTimersAsync();
     });
-    expect(mock.request).toHaveBeenCalledWith(expect.objectContaining({ before_seq: 900 }));
+    expect(mock.request).toHaveBeenCalledWith(
+      expect.objectContaining({ before_seq: 900 }),
+      expect.anything(),
+    );
     expect(result.current.hits.map((h) => h.thread_id)).toEqual(["th_new", "th_old"]);
     expect(result.current.more).toBe(false);
   });

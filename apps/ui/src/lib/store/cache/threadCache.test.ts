@@ -1191,8 +1191,9 @@ describe("whose a saved host is (ADR-323)", () => {
       const backend = memoryBackend();
       await savedBefore(backend);
       const closed = new Error("the app was closed");
+      const real = backend.change;
       vi.spyOn(backend, "change")
-        .mockImplementationOnce(backend.change)
+        .mockImplementationOnce(real)
         .mockRejectedValueOnce(closed)
         .mockRejectedValueOnce(closed);
       const cache = new ThreadCache(backend);

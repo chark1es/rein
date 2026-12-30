@@ -638,7 +638,12 @@ describe("work kept on this device", () => {
     await two.kept.flush();
     expect(stored()).toEqual(["second window"]);
     await vi.waitFor(() => expect(one.kept.holds(mine, ["a.ts"])).toBe(false));
-    expect(one.elsewhere).toHaveBeenLastCalledWith("journal:a", ["a.ts"], "second window");
+    expect(one.elsewhere).toHaveBeenLastCalledWith(
+      "journal:a",
+      ["a.ts"],
+      "second window",
+      expect.anything(),
+    );
   });
 
   describe("a removal wins over every write asked for before it", () => {

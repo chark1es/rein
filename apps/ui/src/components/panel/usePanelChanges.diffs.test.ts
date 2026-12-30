@@ -589,7 +589,10 @@ describe("Revert with a daemon that names the version of a diff", () => {
     mock.etags["b.ts"] = "2";
     vi.useFakeTimers();
     const { result } = renderHook(() => usePanelChanges(thread, "all"));
-    await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS * 10));
+    // Step by step: an effect that starts the next wait runs between two of them.
+    for (let step = 0; step < 10; step += 1) {
+      await act(() => vi.advanceTimersByTimeAsync(REFRESH_MS));
+    }
     expect(result.current.moved.has("b.ts")).toBe(true);
     expect(listRequests()).toBe(2);
   });

@@ -2093,7 +2093,7 @@ describe("NewThreadView drafts", () => {
     fireEvent.change(textarea(), { target: { value: "for the first" } });
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
-    expect(textarea().disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Starting…" })).toBeTruthy();
 
     mock.state.hosts = { host_b: host("host_b", "nova") };
     mock.state.localHostId = "host_b";

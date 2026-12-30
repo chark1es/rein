@@ -3004,7 +3004,7 @@ describe("acting only on what was read", () => {
   it("does not call a comment refused when its answer was lost", async () => {
     await openPr();
     const box = await screen.findByLabelText<HTMLTextAreaElement>("Comment on #7");
-    fireEvent.change(box, { target: { value: "Once" } });
+    fireEvent.change(box, { target: { value: "Whose answer is lost" } });
     await usable("Comment");
     const served = mock.client.request.getMockImplementation() ?? mock.defaultRequest;
     mock.client.request.mockImplementation(async (request: ClientRequest) => {
