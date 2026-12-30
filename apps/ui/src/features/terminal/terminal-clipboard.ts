@@ -12,7 +12,8 @@ const LATE_PASTE_MS = 1500;
 /** A clipboard read belongs to one gesture in one terminal, including its phone key row. */
 export class TerminalClipboard {
   private finish: ((cancelled: boolean, text?: string) => void) | null = null;
-  private sent = false;
+  /** Ends the wait for an event of a gesture that is over with. */
+  private late: (() => void) | null = null;
 
   constructor(
     private readonly paste: (text: string) => void,
@@ -31,6 +32,7 @@ export class TerminalClipboard {
       event.stopImmediatePropagation();
       const text = event.clipboardData?.getData("text/plain") ?? "";
       if (this.finish) this.finish(false, text);
+      else if (this.late) this.late();
       else if (text) this.paste(text);
     };
     const drag = (event: DragEvent) => {
@@ -49,12 +51,40 @@ export class TerminalClipboard {
       surface.removeEventListener("paste", native, true);
       surface.removeEventListener("dragover", drag, true);
       surface.removeEventListener("drop", drag, true);
+      this.late?.();
     };
+  }
+
+  /**
+   * Some webviews deliver the native paste after keyup, even after the asynchronous
+   * fallback has finished, or the person cancelled it. That one event is not pasted,
+   * whatever is typed meanwhile, unless another way to paste is taken first.
+   */
+  private ignoreLate(area: HTMLElement): void {
+    const end = () => {
+      if (this.late !== end) return;
+      this.late = null;
+      clearTimeout(timer);
+      window.removeEventListener("pointerdown", end, true);
+      window.removeEventListener("contextmenu", end, true);
+      document.removeEventListener("pointerleave", end);
+      area.removeEventListener("beforeinput", command, true);
+    };
+    const command = (event: InputEvent) => {
+      if (event.inputType === "insertFromPaste") end();
+    };
+    const timer = setTimeout(end, LATE_PASTE_MS);
+    this.late = end;
+    window.addEventListener("pointerdown", end, true);
+    window.addEventListener("contextmenu", end, true);
+    document.addEventListener("pointerleave", end);
+    area.addEventListener("beforeinput", command, true);
   }
 
   /** A keyboard paste gives the browser first chance. The key row reads immediately. */
   start(area: HTMLElement, input?: HTMLTextAreaElement): void {
     this.cancel();
+    this.late?.();
     if (document.hidden) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const resolve = this.reserve?.() ?? ((text: string | null) => text && this.paste(text));
@@ -62,21 +92,13 @@ export class TerminalClipboard {
       if (this.finish !== finish) return;
       this.finish = null;
       clearTimeout(timer);
-      window.removeEventListener("keydown", nextGesture, true);
-      window.removeEventListener("pointerdown", nextGesture, true);
-      window.removeEventListener("contextmenu", nextGesture, true);
-      document.removeEventListener("pointerleave", nextGesture);
-      area.removeEventListener("beforeinput", command, true);
       window.removeEventListener("blur", cancel);
       document.removeEventListener("visibilitychange", visibility);
       document.removeEventListener("focusin", focus, true);
       area.removeEventListener("blur", blur, true);
-      const pending = !this.sent;
-      this.sent = false;
-      if (pending) resolve(text ?? null);
-      if (cancelled && pending) {
-        pushToast({ title: i18n.t("thread:terminal.pasteCancelled") });
-      }
+      if (cancelled && input) this.ignoreLate(area);
+      resolve(text ?? null);
+      if (cancelled) pushToast({ title: i18n.t("thread:terminal.pasteCancelled") });
     };
     const cancel = () => finish(true);
     const visibility = () => {
@@ -88,15 +110,6 @@ export class TerminalClipboard {
     const blur = (event: FocusEvent) => {
       if (!event.relatedTarget || !area.contains(event.relatedTarget as Node)) cancel();
     };
-    // Some webviews deliver the native paste after keyup, even after
-    // the asynchronous fallback has finished. Ignore that one event
-    // unless a new gesture or an explicit paste command comes first.
-    const nextGesture = () => {
-      if (this.sent) finish();
-    };
-    const command = (event: InputEvent) => {
-      if (event.inputType === "insertFromPaste") nextGesture();
-    };
     const read = async () => {
       timer = setTimeout(cancel, READ_LIMIT_MS);
       let text: string;
@@ -105,6 +118,8 @@ export class TerminalClipboard {
       } catch {
         if (this.finish !== finish) return;
         finish(!!input);
+        // Only the browser can bring it now.
+        this.late?.();
         if (!input) {
           pushToast({
             title: i18n.t("thread:terminal.pasteFailed"),
@@ -122,24 +137,15 @@ export class TerminalClipboard {
       ) {
         return cancel();
       }
-      if (!input || !text) return finish(false, text);
-      clearTimeout(timer);
-      this.sent = true;
-      timer = setTimeout(finish, LATE_PASTE_MS);
-      resolve(text);
+      if (input && text) this.ignoreLate(area);
+      finish(false, text);
     };
     this.finish = finish;
     window.addEventListener("blur", cancel);
     document.addEventListener("visibilitychange", visibility);
     document.addEventListener("focusin", focus, true);
     area.addEventListener("blur", blur, true);
-    if (input) {
-      window.addEventListener("keydown", nextGesture, true);
-      window.addEventListener("pointerdown", nextGesture, true);
-      window.addEventListener("contextmenu", nextGesture, true);
-      document.addEventListener("pointerleave", nextGesture);
-      area.addEventListener("beforeinput", command, true);
-      timer = setTimeout(read, PASTE_EVENT_WAIT_MS);
-    } else void read();
+    if (input) timer = setTimeout(read, PASTE_EVENT_WAIT_MS);
+    else void read();
   }
 }
