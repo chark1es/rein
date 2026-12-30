@@ -4185,10 +4185,13 @@ describe("follow-up behaviour and queued messages", () => {
 
   describe("a Save without an answer, whose message then starts", () => {
     /** Saves "saved words" with no answer, types `then`, and lets the message start with `said`. */
-    const start = async (then: string | null, said: string | null) => {
+    const start = async (then: string | null, said: string | null, isNamed = true) => {
       vi.useFakeTimers();
       mock.editQueuedMessage.mockResolvedValueOnce(false);
-      const row = { ...queuedMessage("qm_one", "queued words"), client_message_id: "cm_1" };
+      const row = {
+        ...queuedMessage("qm_one", "queued words"),
+        ...(isNamed ? { client_message_id: "cm_1" } : {}),
+      };
       const view = render(showQueued({}, [row]));
       const input = editNewest("saved words");
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -4226,6 +4229,11 @@ describe("follow-up behaviour and queued messages", () => {
     ])("hands back %s", async (_what, then, said, left) => {
       expect((await start(then, said)).value).toBe(left);
       expect(readThreadDraft(HOST, THREAD)).toBe(left);
+      expect(queuedEdits.list([HOST, THREAD])).toEqual([]);
+    });
+
+    it("knows the saved words in the newest turn of an older computer, which names no id", async () => {
+      expect((await start(null, "saved words", false)).value).toBe("");
       expect(queuedEdits.list([HOST, THREAD])).toEqual([]);
     });
   });

@@ -225,22 +225,30 @@ function editBase(
 const STARTED_WAIT_MS = 5_000;
 
 /**
- * Tells what the message with the transcript id `item` said when it started. Undefined
- * where nothing says it: it was removed, or is not among what this app has read.
+ * Tells what the message of a Save without an answer said when it started. Undefined
+ * where nothing says it: it was removed, or is not among what this app has read. At once
+ * where there was no such Save, as nothing has to be known then.
  */
 function whenSaid(
   threadId: string,
-  item: string | undefined,
+  sent: QueuedEdit["sent"],
   tell: (text: string | undefined) => void,
 ): () => void {
   const look = () => {
-    for (const { items } of getState().logs[threadId]?.turns ?? []) {
-      for (const each of items) if (each.kind === "message" && each.itemId === item) return each;
+    const turns = getState().logs[threadId]?.turns ?? [];
+    // An older computer names no id for it. There the saved words in the newest turn are it.
+    for (const { items } of sent?.item === undefined ? turns.slice(-1) : turns) {
+      for (const each of items) {
+        if (each.kind !== "message" || each.role !== "user") continue;
+        if (sent?.item === undefined ? each.text === sent?.text : each.itemId === sent.item) {
+          return each;
+        }
+      }
     }
     return undefined;
   };
-  const found = item === undefined ? undefined : look();
-  if (item === undefined || found) {
+  const found = sent && look();
+  if (!sent || found) {
     tell(found?.text);
     return () => undefined;
   }
@@ -253,7 +261,7 @@ function whenSaid(
     if (getState().logs[threadId]?.loaded !== false) finish(undefined);
     else timer = setTimeout(giveUp, STARTED_WAIT_MS);
   };
-  let timer = setTimeout(giveUp, STARTED_WAIT_MS);
+  let timer: ReturnType<typeof setTimeout> = setTimeout(giveUp, STARTED_WAIT_MS);
   const unsubscribe = store.subscribe(() => {
     const said = look();
     if (said) finish(said.text);
@@ -279,7 +287,7 @@ function keepEdit(
   return edit;
 }
 
-/** Whether a message that still waits says all of an edit. A Save without an answer can have changed it. */
+/** Whether a message that still waits certainly says all of an edit. */
 const isSaidInQueue = (edit: QueuedEdit, message: QueuedMessage) =>
   isSaidBy({ ...edit, originalText: message.text }, undefined);
 
@@ -1623,7 +1631,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const others = isAll ? queuedEdits.list(place).flatMap(({ rest: [id = ""] }) => id) : [];
     const gone = new Set([...(open === null ? [] : [open]), ...others.filter(isGone)]);
     const stops = [...gone].map((id) =>
-      whenSaid(summary.thread_id, queuedEdits.read([...place, id])?.sent?.item, (said) => {
+      whenSaid(summary.thread_id, queuedEdits.read([...place, id])?.sent, (said) => {
         const left = queuedEdits.take([...place, id]);
         const isDraft = left !== null && !isSaidBy(left, said) && handBack(left.text);
         if (id === open) endEdit();
