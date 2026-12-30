@@ -22743,3 +22743,60 @@ page one.
   still replaced. Closing that needs the daemon to compare what the change was made to.
 - A refresh after an edit costs one request per loaded page. Linking an issue costs none any more.
 - The desktop app cannot take back an alert it has shown; a browser can.
+
+## ADR-318: The last places where something moves by itself, or looks unlike its neighbours
+
+**Status:** accepted. Continues ADR-299, and extends ADR-295 and ADR-149.
+
+### Context
+
+ADR-299 set the rules and left lists of files still to do. A check of the finished code found what stood on
+them: button labels that still changed width, lists that shifted with a scrollbar, a few parts drawn late,
+native titles beside styled tips, and state set a frame after the size it follows. Reading for
+them also found the same faults in forms the source checks could not see.
+
+### Decision
+
+- **The label check has no files still to do.** It now also follows a label held in a constant, any name a file
+  gives its translator, and a spinner that comes beside the words. What stays on its list are choices that
+  cannot change while the button is on screen, each by its condition and with its reason. An entry whose
+  button is gone fails too. Pull requests had a `SwapLabel` of their own whose stylesheet, once loaded,
+  moved every other one; there is one now.
+- **Every scroller whose content changes while it is open keeps the bar's room,** `.q-scroll` included, and
+  takes it from its padding where it has some. The pull request list keeps it on both sides, since its
+  rows are centred under a header outside the scroller. A popover that hides its overflow and scrolls a list
+  inside keeps none, or there would be two gaps. Menus keep none: their rows are there when they open.
+  Neither does code, which starts at the left edge with or without a bar.
+- **What does not depend on an answer is drawn for real while it is waited for.** The pull request list's
+  filters and tools stand there out of reach, so the header has its height on a phone. Devices in Labs
+  stands there until the hello says that the computer has none.
+- **A part read late gets one height, and scrolls inside it.** The Commit dialog's files share one box in every state,
+  a failed read included, instead of three lists that each grew.
+- **An embedded app is not seen before its height is known,** for at most 1.5 s, since an app need not say one. It
+  is transparent rather than hidden: it has to be laid out to measure itself. Its height is kept per
+  width, up to four. At a width it was never shown at, its place starts from the last height.
+- **A tip can live only while it shows** (`Tip lazy`), so a row of a long list costs one more component and no more
+  elements. A screen reader hears it as `aria-description`, unless it repeats the name.
+- **A button held back is `HeldButton`:** `aria-disabled`, with its reason as the tip. Send stays natively
+  disabled, since it is off whenever the box is empty and would be a Tab stop that does nothing.
+  `SpotTip` shows its reason from around it.
+- **A size is followed in its own frame only where a late one can be seen.** `observeResize` measures and draws
+  before the paint. The shell's split, the segment tabs and the draft's heading use it. The native
+  browser page does not: the shell places it a message later in any case. Neither do a phone's
+  heading, which changes width only when the phone is turned, and the browser's demo page.
+- **A chosen editor tab is not bolder,** since the tabs after it would move. Rows that stand under each other may be.
+
+### Alternatives
+
+- **`scrollbar-gutter` on every scroller, by a global rule.** It also applies to `overflow: hidden`, so popovers and
+  clipped boxes would show a gap nobody can explain.
+- **Fading a late part in.** It is still not there when the person aims at it.
+- **`aria-disabled` on Send as well.** Every empty composer would have one more stop on the way through the page.
+
+### Consequences
+
+- With classic scrollbars, lists end a bar's width before their edge also while they are short. With overlay bars
+  nothing changes.
+- The Commit dialog is as tall for one changed file as for many.
+- A sign-in button still gets wider once, when the relay says which provider it is for. Nobody knows the name before.
+- An app that never says its height appears 1.5 s after it has loaded.
