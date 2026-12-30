@@ -1971,6 +1971,42 @@ describe("terminal controller query replies", () => {
       return bytes;
     };
 
+    it.each(["accept", "refuse", "disconnect", "timeout", "single"])(
+      "holds only this viewer's typing until paste confirmation (%s)",
+      async (outcome) => {
+        vi.useFakeTimers();
+        toasts.pushed.length = 0;
+        const sent: BinaryFrame[] = [];
+        const { client, link } = linkedClient(sent);
+        client.terminalPasteAck = true;
+        const { controller, term } = await startController(sent, 0, { client });
+        term.input("x");
+        expect(sent.map(payload)).toEqual(["x"]);
+        controller.paste(outcome === "single" ? "a" : "a".repeat(INPUT_CHUNK_BYTES + 1));
+        const final = sent.at(-1) as BinaryFrame;
+        expect(final.seq % 16).toBe(outcome === "single" ? 10 : 12);
+        term.input("\r");
+        controller.send("reply", { position: 1, ordinal: 0 });
+        expect(payload(sent.at(-1) as BinaryFrame)).toBe("reply");
+        const result = (seq: number, success: boolean) =>
+          pushFrame(link.binary, BinaryKind.PtyPasteResult, seq, success ? "\x01" : "\x00");
+        result(final.seq + 16, true);
+        expect(sent.map(payload)).not.toContain("\r");
+        const ok = outcome === "accept" || outcome === "single";
+        if (outcome === "disconnect") {
+          link.drop();
+          link.hello();
+          await flush();
+        } else if (outcome === "timeout") await vi.advanceTimersByTimeAsync(21_000);
+        else result(final.seq, ok);
+        result(final.seq, true);
+        term.input("z");
+        expect(sent.map(payload).slice(-2)).toEqual([ok ? "\r" : "reply", "z"]);
+        expect(toasts.pushed).toHaveLength(ok ? 0 : 1);
+        controller.dispose();
+      },
+    );
+
     it.each([true, false])("marks one multi-frame paste only if announced (%s)", async (on) => {
       const sent: BinaryFrame[] = [];
       const { client } = linkedClient(sent);

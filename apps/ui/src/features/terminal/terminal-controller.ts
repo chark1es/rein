@@ -124,6 +124,8 @@ const PASTE_BEGIN = 2;
 const PASTE_MORE = 4;
 const PASTE_LAST = 6;
 const PASTE_ABORT = 8;
+const PASTE_SINGLE_ACK = 10;
+const PASTE_LAST_ACK = 12;
 let nextPasteId = 0;
 
 /**
@@ -151,6 +153,7 @@ export function splitUtf8(bytes: Uint8Array, max: number): Uint8Array[] {
 /** Input waiting to be sent, in the order it was typed or pasted. */
 type InputItem = {
   chunks: Uint8Array[];
+  pasted: boolean;
   /** The flag word for the frame (a marked query answer, or 0). */
   seq: number;
   /** The same bytes as the chunks, for an older daemon on reconnect. */
@@ -291,6 +294,12 @@ export class TerminalController {
   private inputBusySince: number | null = null;
   /** Release a refused paste before sending another key. */
   private pasteAbort: number | null = null;
+  private pasting = false;
+  private confirmation: {
+    seq: number;
+    held: InputItem[];
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
   /** Tells a stale re-attach answer from the current one. */
   private attachGeneration = 0;
   /** The attached status to return to when the same connection recovers. */
@@ -472,8 +481,10 @@ export class TerminalController {
       const armed = this.ctrlArmed;
       this.ctrlArmed = false;
       try {
+        this.pasting = true;
         this.term.paste(clean);
       } finally {
+        this.pasting = false;
         this.ctrlArmed = armed;
       }
     } else this.send(clean);
@@ -530,7 +541,12 @@ export class TerminalController {
       this.inputTimer = null;
     }
     const chunks = splitUtf8(bytes, INPUT_CHUNK_BYTES);
-    this.input.push({ bytes, chunks, seq, sent: 0, paste: 0, started: 0 });
+    const item = { bytes, chunks, seq, sent: 0, paste: 0, started: 0, pasted: this.pasting };
+    if (!seq && this.confirmation) {
+      this.confirmation.held.push(item);
+      return;
+    }
+    this.input.push(item);
     this.pumpInput();
   }
 
@@ -570,7 +586,8 @@ export class TerminalController {
       }
       const chunk = item.chunks[item.sent];
       if (chunk) {
-        if (!item.sent && !item.seq && item.chunks.length > 1) {
+        const confirm = this.client?.terminalPasteAck && !item.seq;
+        if (!item.sent && !item.seq && (item.chunks.length > 1 || (confirm && item.pasted))) {
           item.paste = ++nextPasteId * 16;
         }
         let seq = item.seq;
@@ -579,17 +596,44 @@ export class TerminalController {
           // Enter behind a tail the daemon will refuse.
           if (item.sent && Date.now() - item.started >= INPUT_BUSY_LIMIT_MS) return "failed";
           const last = item.sent + 1 === item.chunks.length;
-          seq = item.paste + (item.sent === 0 ? PASTE_BEGIN : last ? PASTE_LAST : PASTE_MORE);
+          if (last && confirm) {
+            seq = item.paste + (item.sent === 0 ? PASTE_SINGLE_ACK : PASTE_LAST_ACK);
+          } else {
+            seq = item.paste + (item.sent === 0 ? PASTE_BEGIN : last ? PASTE_LAST : PASTE_MORE);
+          }
         }
         const result = this.sendFrame(chunk, seq);
         if (result !== "sent") return result;
         if (item.paste && !item.sent) item.started = Date.now();
         this.inputBusySince = null;
         item.sent += 1;
+        if (item.paste && confirm && item.sent === item.chunks.length) {
+          this.input.shift();
+          // A query answer is independent of typing. Keep it moving
+          // while this viewer waits for the daemon to accept the paste.
+          const held = this.input.filter((queued) => !queued.seq);
+          this.input = this.input.filter((queued) => queued.seq);
+          const timer = setTimeout(() => this.finishPaste(false), 20_000);
+          this.confirmation = { seq, held, timer };
+          continue;
+        }
       }
       if (item.sent >= item.chunks.length) this.input.shift();
     }
     return null;
+  }
+
+  private finishPaste(accepted: boolean): void {
+    const pending = this.confirmation;
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.confirmation = null;
+    if (!accepted) {
+      pushToast({ title: i18n.t("thread:terminal.pasteUnconfirmed") });
+      return;
+    }
+    this.input.push(...pending.held);
+    this.pumpInput();
   }
 
   private sendFrame(payload: Uint8Array, seq: number): "sent" | "busy" | "failed" {
@@ -702,6 +746,7 @@ export class TerminalController {
     if (this.disposed) return;
     this.clipboard.cancel();
     this.disposed = true;
+    this.finishPaste(false);
     for (const dispose of this.disposers) dispose();
     this.disposers = [];
     this.resizeObserver?.disconnect();
@@ -889,6 +934,12 @@ export class TerminalController {
       this.client.onBinary((data) => {
         const frame = decodeBinaryFrame(data);
         if (!frame) return;
+        if (frame.kind === BinaryKind.PtyPasteResult) {
+          if (frame.streamId === this.streamId && frame.seq === this.confirmation?.seq) {
+            this.finishPaste(frame.payload.length === 1 && frame.payload[0] === 1);
+          }
+          return;
+        }
         if (!this.tracker) {
           if (this.status.phase !== "exited") this.hold(frame);
           return;
@@ -944,6 +995,7 @@ export class TerminalController {
     this.pasteAbort = null;
     this.exit = exit;
     this.writeExitLine(exit);
+    this.finishPaste(false);
     this.emit({
       phase: "exited",
       message: exit.signal
@@ -1129,6 +1181,7 @@ export class TerminalController {
   }
 
   private clearViewer(): void {
+    this.finishPaste(false);
     // Even a fresh attach on this connection discards the old viewer's
     // paste slot. Never send its tail, an abort or a queued Enter to the
     // replacement. Keep input that has not started sending.
@@ -1229,6 +1282,7 @@ export class TerminalController {
 
   /** The terminal ended while this view was away (#18444). */
   private closedWhileAway(): void {
+    this.finishPaste(false);
     this.liveStatus = null;
     this.failed = true;
     this.input = [];

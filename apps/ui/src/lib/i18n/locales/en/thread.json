@@ -597,6 +597,7 @@
     "endTitle": "End {{name}}?",
     "endHint": "This ends the shell and its running jobs on every device.",
     "end": "End terminal",
+    "pasteUnconfirmed": "Paste unconfirmed. Input typed after it was discarded.",
     "pasteCleaned": "Removed control characters from the paste",
     "pasteCancelled": "Paste cancelled",
     "pasteFailed": "Can’t read the clipboard",
