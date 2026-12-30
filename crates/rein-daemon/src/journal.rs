@@ -3163,6 +3163,21 @@ impl SqliteJournal {
         .execute(&self.pool)
         .await?;
 
+        // A restored copy can be opened by an older daemon first. Its
+        // inserts omit the marker and invalidate the open boot atomically,
+        // before an upgrade can mistake its new head for the old boot's.
+        // The constant 1 takes no payload bytes in SQLite. Existing rows
+        // need neither a backfill nor a scan.
+        self.ensure_columns("daemon_wire_events", &[("boot_tracked", "INTEGER")])
+            .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS daemon_open_boot ON daemon_boots(through_seq) WHERE through_seq IS NULL")
+            .execute(&self.pool).await?;
+        sqlx::query(
+            "CREATE TRIGGER IF NOT EXISTS daemon_untracked_writer AFTER INSERT ON daemon_wire_events
+             WHEN NEW.boot_tracked IS NOT 1
+             BEGIN DELETE FROM daemon_boots WHERE through_seq IS NULL; END",
+        ).execute(&self.pool).await?;
+
         self.ensure_headers().await?;
 
         // Each thread's lifecycle log folded up to `through_seq` (ADR-263), so
@@ -4312,7 +4327,7 @@ async fn append_wire_on(
     for event in wire {
         let event_json = stored_event_json(event)?;
         let result = sqlx::query(
-            "INSERT INTO daemon_wire_events (thread_id, event_json, recorded_at) VALUES (?, ?, ?)",
+            "INSERT INTO daemon_wire_events (thread_id, event_json, recorded_at, boot_tracked) VALUES (?, ?, ?, 1)",
         )
         .bind(thread_id.as_str())
         .bind(event_json)
@@ -9676,6 +9691,34 @@ mod tests {
         assert_eq!(journal.boot_end("restored").await.unwrap(), Some(125));
         assert_eq!(journal.boot_end("before").await.unwrap(), Some(100));
         assert_eq!(journal.boot_end("unknown").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_older_writer_after_a_restore_cannot_extend_the_previous_boot() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        journal.begin_boot("original").await.unwrap();
+        journal
+            .append(
+                &meta("thread"),
+                &[],
+                &vec![summary_for("thread", "original"); 100],
+            )
+            .await
+            .unwrap();
+        // An older daemon opens this backup first. Its INSERT doesn't
+        // know about boot tracking and reuses the original's numbers.
+        sqlx::query(
+            "INSERT INTO daemon_wire_events(thread_id,event_json,recorded_at)
+                     SELECT thread_id,event_json,recorded_at FROM daemon_wire_events LIMIT 25",
+        )
+        .execute(&journal.pool)
+        .await
+        .unwrap();
+        assert_eq!(journal.head().await.unwrap(), 125);
+        journal.begin_boot("upgrade").await.unwrap();
+        assert_eq!(journal.boot_end("original").await.unwrap(), None);
+        journal.begin_boot("next").await.unwrap();
+        assert_eq!(journal.boot_end("upgrade").await.unwrap(), Some(125));
     }
 
     #[tokio::test]

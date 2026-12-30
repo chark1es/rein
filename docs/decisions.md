@@ -23602,7 +23602,9 @@ sequence numbers a device remembers, even with the same journal id.
 - At startup, before recovery writes, the journal records the last sequence still present for
   the preceding boot and opens the new one in the same transaction. A cursor from that boot
   counts only through that boundary. A cursor from an unknown boot asks for a snapshot too.
-  This costs a write at startup and no extra writes per event.
+  Inserts from this daemon include a marker. An older writer omits it, so a SQLite trigger
+  invalidates the open boot with that insert. An upgrade then asks for one fresh snapshot.
+  Normal appends require no extra writes.
 - The running turn's permission mode comes from its session, within its ceiling. A launch uses
   the mode in its launch request. Codex takes its policy with the prompt. Other sessions take
   a live change when the adapter confirms it. A deferred choice belongs to a later session.
