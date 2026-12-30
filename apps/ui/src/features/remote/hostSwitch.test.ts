@@ -42,6 +42,7 @@ import { memoryStorage } from "@/lib/platform/storageNamespace";
 import { type ActiveRemote, readActiveRemote } from "./active";
 import {
   activateMachine,
+  applyComputerName,
   getRemoteState,
   refresh,
   refreshMachines,
@@ -263,6 +264,23 @@ describe("a host switched off elsewhere", () => {
       expect(readActiveRemote()?.machineId).toBe("machine-other");
       expect(getRemoteState().activeMachineId).toBeNull();
       expect(host.forgotten).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("leaves another tab's computer alone while it uses this device's own", async () => {
+    signedIn(false);
+    vi.stubGlobal("window", { localStorage: memoryStorage() });
+    const record = JSON.stringify(ACTIVE);
+    window.localStorage.setItem("rein.remote.active", record);
+    try {
+      setConnectClient(fakeClient([{ ...ATLAS, addresses: ["10.0.0.9:47800"] }]) as never);
+      expect(await refreshMachines()).toBe(true);
+      applyComputerName(ATLAS.id, "atlas two");
+      expect(getRemoteState().active).toBeNull();
+      expect(getRemoteState().activeMachineId).toBeNull();
+      expect(window.localStorage.getItem("rein.remote.active")).toBe(record);
     } finally {
       vi.unstubAllGlobals();
     }
