@@ -94,11 +94,13 @@ export function PrActionsPanel({
   // Declining on Bitbucket is final, and the forge says so beforehand.
   const closeIsFinal = actions?.reopen.block === "unsupported";
   // A second press confirms what the first one showed, never something that
-  // changed in between.
+  // changed in between. A hold takes the first press back as well: what is there
+  // once it ends was read again, and may have changed twice (ADR-322).
   const step = useTwoStep<"merge" | "close">(
     JSON.stringify([
       [pr.head_sha, pr.state, pr.base_branch, moved, doubt],
       [actions !== null, method, block, closeIsFinal],
+      [settling, acting, error !== null],
     ]),
   );
 
