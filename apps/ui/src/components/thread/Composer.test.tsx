@@ -326,7 +326,7 @@ vi.mock("@/features/voice/DictationButton", () => ({
 
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import { quoteBlock } from "@/features/composer/cite";
-import { resetDraftUndo } from "@/features/composer/draftUndo";
+import { forgetDraftEdits } from "@/features/composer/draftUndo";
 import { resetMenuSourceCaches } from "@/features/composer/menuSources";
 import {
   clearWorkspaceFilesCache,
@@ -592,7 +592,7 @@ beforeEach(() => {
   resetMenuSourceCaches();
   resetPendingSends();
   resetEditSaves();
-  resetDraftUndo();
+  forgetDraftEdits();
   mock.loadEarlierUntil.mockReset();
   mock.loadEarlierUntil.mockResolvedValue(undefined);
   mock.front.key = null;

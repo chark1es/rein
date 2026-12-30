@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
+import { recordEdit, stepEdit } from "@/features/composer/draftUndo";
+
 import { memoryBackend } from "./backend";
 import {
   forgetRemovedMachines,
   forgetSavedTarget,
+  forgetSavedThreads,
   noteLiveIdentity,
   replaceSavedThreads,
   savedThreadsEpoch,
@@ -87,5 +90,38 @@ describe("forgetRemovedMachines", () => {
     forgetRemovedMachines(["m_1"]);
     expect(savedThreadsEpoch()).toBe(epoch);
     expect(await cache.loadHost("journal:jrn_a")).not.toBeNull();
+  });
+});
+
+describe("a draft's edits, which hold words that were deleted", () => {
+  const edited = () => {
+    recordEdit("draft", { text: "a secret", caret: 0 }, { text: "", caret: 0 });
+    return () => stepEdit("draft", "", "undo") !== null;
+  };
+
+  it("go with the account, and with a computer removed here", async () => {
+    let there = edited();
+    await forgetSavedThreads();
+    expect(there()).toBe(false);
+    there = edited();
+    await forgetSavedTarget("machine:m_1");
+    expect(there()).toBe(false);
+  });
+
+  it("go where this browser saves no threads", async () => {
+    replaceSavedThreads(null);
+    const there = edited();
+    await forgetSavedThreads();
+    expect(there()).toBe(false);
+  });
+
+  it("go with a computer removed elsewhere, and stay when its list is only read again", () => {
+    forgetRemovedMachines(["m_1", "m_2"]);
+    const there = edited();
+    forgetRemovedMachines(["m_2", "m_1", "m_3"]);
+    expect(there()).toBe(true);
+    recordEdit("draft", { text: "a secret", caret: 0 }, { text: "", caret: 0 });
+    forgetRemovedMachines(["m_1", "m_3"]);
+    expect(there()).toBe(false);
   });
 });

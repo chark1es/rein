@@ -4,9 +4,13 @@
  * rein puts text in it. This keeps the edits of each draft in memory, for the
  * undo that finds the browser's own history empty.
  *
- * Nothing here is stored: a restart forgets it, as it always did.
+ * Nothing here is stored: a restart forgets it, as it always did. Leaving the
+ * account and removing a computer forget it too (`forgetDraftEdits`): it holds
+ * words that were deleted, which no saved draft shows.
  */
+import { threadTrayKey } from "@/features/attachments/persistence";
 import { setBounded } from "@/lib/boundedMap";
+import { onThreadDraftDiscarded, onThreadDraftMoved } from "@/lib/drafts";
 
 /** The text after an edit, and where the caret was. */
 export type DraftStep = { text: string; caret: number };
@@ -50,6 +54,28 @@ function trim(key: string, history: History): void {
     chars -= dropped?.text.length ?? 0;
   }
 }
+
+/** Forgets every draft's edits: the account was left, or a computer removed. */
+export function forgetDraftEdits(): void {
+  histories.clear();
+}
+
+/** The part of a thread's key: its draft's, or a queued message's in it. */
+const ofThread = (key: string, tray: string) =>
+  key === tray || key.startsWith(JSON.stringify([tray]).slice(0, -1));
+
+// A thread that never came to be leaves nothing; one that got its real id
+// keeps its edits under it.
+onThreadDraftDiscarded((host, threadId) => {
+  const tray = threadTrayKey(host, threadId);
+  for (const key of [...histories.keys()]) if (ofThread(key, tray)) histories.delete(key);
+});
+onThreadDraftMoved((host, from, to) => {
+  const history = histories.get(threadTrayKey(host, from));
+  if (!history) return;
+  histories.delete(threadTrayKey(host, from));
+  histories.set(threadTrayKey(host, to), history);
+});
 
 /**
  * Remembers that `before` became `after`. A draft that is not where its history
@@ -122,9 +148,4 @@ export function stepEdit(key: string, shown: string, direction: "undo" | "redo")
   history.at = at;
   history.typedAt = Number.NEGATIVE_INFINITY;
   return step;
-}
-
-/** Forgets every draft's edits; for tests. */
-export function resetDraftUndo(): void {
-  histories.clear();
 }

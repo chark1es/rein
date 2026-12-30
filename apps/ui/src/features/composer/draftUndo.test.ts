@@ -1,12 +1,14 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
+import { threadTrayKey } from "@/features/attachments/persistence";
+import { drafts } from "@/lib/drafts";
 import {
   type DraftStep,
   followNative,
+  forgetDraftEdits,
   MAX_CHARS,
   MAX_STEPS,
   recordEdit,
-  resetDraftUndo,
   stepEdit,
 } from "./draftUndo";
 
@@ -23,7 +25,7 @@ function undoAll(key: string, text: string): string[] {
   return texts;
 }
 
-beforeEach(resetDraftUndo);
+beforeEach(forgetDraftEdits);
 
 describe("the edits of a draft", () => {
   it("go back and forward, with the caret", () => {
@@ -111,5 +113,13 @@ describe("the edits of a draft", () => {
       shown = text;
     }
     expect(kept(shown)).toBe(1);
+  });
+
+  it("follow a new thread to its real id, and go with one that never came to be", () => {
+    edit(threadTrayKey("h", "local-thread-1"), "", "words");
+    drafts.moveThreadDraft("h", "local-thread-1", "t1");
+    expect(stepEdit(threadTrayKey("h", "t1"), "words", "undo")?.text).toBe("");
+    drafts.clearThreadDraft("h", "t1");
+    expect(stepEdit(threadTrayKey("h", "t1"), "", "redo")).toBeNull();
   });
 });
