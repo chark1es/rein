@@ -830,20 +830,11 @@ impl HarnessSession for OpenCodeSession {
                 message: "OpenCode did not confirm the steer".into(),
             },
         };
-        let held = {
-            let mut parser = lock(&self.parser);
-            parser
-                .admission
-                .withdraw(&id)
-                .map(|end| (parser.flush_unplaced(), end))
-        };
-        if let Some((tail, end)) = held
-            && let Some(tx) = self.completion.as_ref().and_then(|tx| tx.upgrade())
-        {
-            if let Some(tail) = tail {
-                let _ = tx.send(tail).await;
+        let released = lock(&self.parser).withdraw_steer(&id);
+        if let Some(tx) = self.completion.as_ref().and_then(|tx| tx.upgrade()) {
+            for event in released {
+                let _ = tx.send(event).await;
             }
-            let _ = tx.send(end).await;
         }
         Err(error)
     }
@@ -2884,6 +2875,39 @@ mod tests {
             &json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}),
         );
         assert!(completes(&end), "the steer's own execution ends the turn");
+    }
+
+    #[tokio::test]
+    async fn a_failed_steer_write_releases_words_even_without_a_held_end() {
+        for status in [400, 503] {
+            let mut session = test_session("http://127.0.0.1:9".into());
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            session.completion = Some(tx.downgrade());
+            let parser = session.parser.clone();
+            lock(&parser).begin_post(100, Some("original".into()));
+            lock(&parser).posted();
+            let (url, _) = recording_server(move |_, _| {
+                let mut parser = lock(&parser);
+                parser.reconnected().unwrap();
+                parser.push_value(&json!({
+                    "type":"session.text.delta","data":{"assistantMessageID":"a","delta":"held"}
+                }));
+                (status, json!({}))
+            })
+            .await;
+            session.base_url = url;
+            assert!(session.steer_tagged(prompt(), "qm_steer").await.is_err());
+            assert!(
+                matches!(rx.try_recv(), Ok(HarnessEvent::TextDelta { text }) if text == "held")
+            );
+            assert!(rx.try_recv().is_err());
+            let next = lock(&session.parser).push_value(&json!({
+                "type":"session.text.delta","data":{"assistantMessageID":"b","delta":"live"}
+            }));
+            assert!(
+                matches!(next.as_slice(), [HarnessEvent::TextDelta { text }] if text == "live")
+            );
+        }
     }
 
     #[tokio::test]
