@@ -670,8 +670,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   );
   const suggestion = useOfferedSuggestion(summary, {
     empty: text.length === 0 && attachments.attachments.length === 0 && references.length === 0,
-    blocked:
-      editing !== null || running || !reachable || sending || onItsWay || newThreadOpen,
+    blocked: editing !== null || running || !reachable || sending || onItsWay || newThreadOpen,
   });
   /**
    * Why Send (or an edit's Save) is off although there is something to send,
