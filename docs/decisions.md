@@ -23851,8 +23851,12 @@ still receive complete file and branch answers within the existing result limits
   three sorted snapshots are reused for 30 seconds, each built from up to 100,000 refs and 8 MiB
   of names. A `next_cursor` belongs to one snapshot and filter. On conflict, start at page one.
 - A cached directory has both a canonical path and an open file identity. The daemon checks both
-  after waiting. Clients must discard answers for a previous connection, computer, workspace,
-  query or page. Without the hello flag, omit the new request fields.
+  after waiting. A sweep every 30 seconds releases expired snapshots and idle directory
+  handles even if the picker stays closed. Clients must discard answers for a previous
+  connection, computer, workspace, query or page. Without the hello flag, omit the new
+  request fields.
+- Content searches send up to 50 verified matches at once. The first hit starts a one-second
+  flush deadline so a stalled walk cannot strand results in an unfinished batch.
 - Folder browsing gives links and Git badges separate budgets. The worker holds its permit until
   the operating system returns, even if a deadline passes or a client disconnects. Callers can
   retry. An offline drive can still occupy a worker. It cannot create an unlimited backlog.
@@ -23861,8 +23865,9 @@ still receive complete file and branch answers within the existing result limits
 
 A slow link or badge can be absent until the folder is opened again. The picker must pass the
 original path through on selection, drop, Enter and blur. An empty input still opens home.
-The daemon refuses a selected or canonical folder ending in whitespace while clients trim
-workspace keys. That keeps two differently named folders from sharing a project or draft.
+The daemon refuses a selected or canonical folder ending in a character that either
+Rust or JavaScript trims, including U+0085 and U+FEFF. This keeps two differently named
+folders from sharing a project or draft.
 
 ### Requests and replies for the app
 
@@ -23922,13 +23927,19 @@ for the current filter without the cursor. Never append an old page to a new sna
 ### Folder safety and admission
 
 Compare the resolved parents of proposed and reserved folders even before the first chat
-exists. A background clone writes its id in temporary local Git configuration. Remove
-the marker on success and keep the entire checkout even if registration fails. A failed
-clone may remove its own marked Git metadata and an empty folder it created. Leave
+exists. A clone writes its id in local Git configuration. A marked checkout is incomplete
+even if HEAD resolves. Check the directory identity before and after clearing the marker
+and again at registration. Keep the checkout even if registration fails. A failed clone
+may remove its own marked Git metadata and an empty folder it created. Leave
 unmarked older partial clones and any folder with other entries for manual inspection.
 Recheck Files access after waits and before creating, initializing or registering a project.
 
+Registry changes keep their arrival order. Clone cancellation has reserved capacity
+and can pass a waiting project list. If reading remote names takes more than 300 ms,
+return the registered projects and try the optional names again on the next request.
+
 Simultaneous identical editor reads and directory listings share only the running operation.
+A caller waiting for room has the same 15-second deadline as other reads.
 At most half of each pool can serve one path group. Determine that group without waiting on
 a filesystem call, using a Windows volume or share, or the first two Unix path components.
 Different aliases of one drive may fall in separate groups. Every caller still needs access
