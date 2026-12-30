@@ -744,7 +744,7 @@
     },
     "unread": {
       "title": "No se puede leer un mensaje guardado en este dispositivo.",
-      "behind": "Sigue aquí. Lo que esperaba después en el mismo hilo no se envió, para que nada salga fuera de orden: Reintentar lo envía.",
+      "behind": "Sigue aquí, y rein intentará leerlo de nuevo la próxima vez que se abra. Lo que esperaba después en el mismo hilo no se envió, para que nada salga fuera de orden: Reintentar lo envía.",
       "alone": "Sigue aquí. rein lo intentará de nuevo la próxima vez que se abra."
     },
     "notSent": {

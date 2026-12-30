@@ -23129,7 +23129,11 @@ turn, because every place rein keeps is a row, and a turn is one row.
   that comes back late goes before those written after it. If a reply is still unreadable after that half minute, the
   hold ends: what waited in that thread is kept as Not sent, a notice says why, and Retry sends it. Sending it by
   itself would have put it before the missing one, and holding it on would have stopped the thread for good. What the
-  person writes from then on goes. The unreadable reply stays stored, and the next start asks for it again. Where the
+  person writes from then on goes. The unreadable reply stays stored, and the next start asks for it again. The
+  notice says so, as it is sent by itself then. A stored copy that cannot be read at the moment of a send is not
+  taken for one that never left, by a press on Retry neither: another window may have noted there that it went. It is
+  not written over, and a daemon that takes repeats twice gets nothing until it can be read. After two minutes the
+  reply is May have been delivered, and only Send again sends it. Where the
   browser cannot even list what is stored, every thread is held for the same time, and then goes on. A browser that
   keeps the page from its storage altogether kept nothing there, so nothing is held.
 - **A refusal asks the box, not the caller.** That somebody waits for the answer says nothing about what the
@@ -23141,8 +23145,8 @@ turn, because every place rein keeps is a row, and a turn is one row.
 - **A message in the transcript is sent.** Its item carries the id it was sent with, on its own computer and
   thread, so the wait for the answer ends there, and what the answer says later changes nothing. Equal words
   prove nothing. A steer still waits for its answer: it can be in the transcript while the computer does not
-  know whether the agent read it. A message that goes to the queue waits too, since a queue row does not say
-  which send it came from.
+  know whether the agent read it. A message that goes to the queue is settled by its queue row in the same way,
+  since that names the send it came from (ADR-325). An older daemon's row does not, and there it waits.
 - **An answered question keeps its answer as it was read,** labels and typed words, in its place in the turn.
   The raw answer names suggestions by opaque ids and is not kept. The saved copy goes through the same
   redaction as the question. Nothing of a permission or a withdrawn question is kept.

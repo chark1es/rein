@@ -177,12 +177,12 @@ import {
 } from "./cache/threadCache";
 import {
   type ComputerIdentity,
+  type HeldCopy,
   type HeldStatus,
   type HeldThread,
   heldOrder,
+  heldReplyCopy,
   heldReplyIdIn,
-  heldReplyIsOver,
-  heldReplySent,
   readAllHeldReplies,
   removeHeldReply,
   saveHeldReply,
@@ -8653,6 +8653,8 @@ type OutboxEntry = {
   leave?: "repeats" | "once" | undefined;
   /** Its stored copy was written or read here: where that is gone, another window settled it. */
   stored?: boolean;
+  /** The stored copy says that it may have been sent because this window put that there. */
+  marked?: boolean;
   /**
    * A copy with this id was stored at some time, so another window can have it, now
    * or later. One that never was is this window's alone.
@@ -8660,6 +8662,8 @@ type OutboxEntry = {
   known?: boolean;
   /** An earlier run of the app, or another window, had it. */
   restored?: boolean;
+  /** Its stored copy could not be read at the last look, so nobody knows whether it left. */
+  isUnread?: boolean;
   /** It got its id just now, in this very step: nothing else can have sent it. */
   pressed?: boolean;
   /** The person sent it again under the id it had: another window may have it as well. */
@@ -8781,6 +8785,14 @@ function persistHeld(
   inFlight?: { deduplicates: boolean },
 ): boolean {
   if (!entry.held) return true;
+  // What another window noted there is never written over: that it was sent is taken
+  // over, and a copy that cannot be read stays as it is.
+  const there = entry.known && !entry.marked ? copyOf(entry) : "over";
+  if (there === "unread") return false;
+  if (there !== "over") {
+    entry.maybeSent ||= there.maybeSent;
+    entry.maybeSentUnkeyed ||= there.maybeSentUnkeyed;
+  }
   const stored = saveHeldReply(entry.host, entry.threadId, {
     clientMessageId: entry.clientMessageId,
     text: entry.text,
@@ -8796,7 +8808,10 @@ function persistHeld(
     status,
     ...(entry.steer ? { steer: true, observedTurn: entry.observedTurn ?? null } : {}),
   });
-  if (stored) entry.stored = entry.known = true;
+  if (stored) {
+    entry.stored = entry.known = true;
+    entry.marked = inFlight !== undefined;
+  }
   if (stored || memoryOnlySaid) return stored;
   memoryOnlySaid = true;
   pushToast({
@@ -8824,12 +8839,11 @@ function hold(entry: OutboxEntry): void {
  * (`mayReplyGo`, `isReplyOver`); this is all there is without one.
  */
 function isOverElsewhere(entry: OutboxEntry): boolean {
-  return (
-    entry.held &&
-    entry.stored === true &&
-    heldReplyIsOver(entry.host, entry.threadId, entry.clientMessageId)
-  );
+  return entry.held && entry.stored === true && copyOf(entry) === "over";
 }
+
+const copyOf = ({ host, threadId, clientMessageId }: OutboxEntry): HeldCopy =>
+  heldReplyCopy(host, threadId, clientMessageId);
 
 /** Takes a reply out of this window that is over with in another one. */
 function dropSettled(entry: OutboxEntry): void {
@@ -9169,7 +9183,8 @@ async function pumpOutbox(
       const left = entry.since + OUTBOX_GIVE_UP_MS - Date.now();
       if (left <= 0) {
         // The host stayed out of reach. The message is kept, never dropped.
-        const uncertain = !mayResend(entry, outboxClient(machine)?.clientMessageIds ?? false);
+        const deduplicates = outboxClient(machine)?.clientMessageIds ?? false;
+        const uncertain = entry.isUnread === true || !mayResend(entry, deduplicates);
         const host = hostLabel(machine, threadId);
         if (!report(entry, "queued")) {
           pushToast({
@@ -9231,13 +9246,20 @@ async function pumpOutbox(
         continue;
       }
       // Another window sent it, and could not say so in the database.
-      const sent =
-        entry.held && !entry.maybeSent
-          ? heldReplySent(entry.host, threadId, entry.clientMessageId)
-          : null;
-      if (sent) {
+      const copy = entry.held && entry.known && !entry.maybeSent ? copyOf(entry) : "over";
+      if (copy === "unread" && !deduplicates) {
+        // It may say that it left already, and this daemon would take it twice. It
+        // waits for the answer, and is the person's to decide where none comes.
+        report(entry, "queued");
+        patchPending(machine, threadId, entry.localId, { waiting: true });
+        await pause(Math.min(OUTBOX_RETRY_PAUSE_MS, left));
+        entry.isUnread = true;
+        continue;
+      }
+      entry.isUnread = false;
+      if (copy !== "over" && copy !== "unread" && copy.maybeSent) {
         entry.maybeSent = true;
-        entry.maybeSentUnkeyed ||= sent.maybeSentUnkeyed;
+        entry.maybeSentUnkeyed ||= copy.maybeSentUnkeyed;
         continue;
       }
       // Every window that read the stored copy has the reply. One of them may have
@@ -9258,7 +9280,7 @@ async function pumpOutbox(
           // Discarded meanwhile.
           if (!outbox.includes(entry)) continue;
           // No database to ask. The person did ask, and other windows look at the
-          // copy then, which says that it left right before it does (`heldReplySent`).
+          // copy then, which says that it left right before it does (`heldReplyCopy`).
           const isAsked = answer === "none" && entry.byHand === true;
           if (answer === "mine" || (isAsked && persistHeld(entry, "waiting"))) {
             // The connection may be another one by now. Else it goes in this very
@@ -9565,15 +9587,7 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
   // A new id is a new message: the old stored copy goes, the new one is held.
   if (fresh) release(entry);
   // Before anything the outbox asks about it: this press comes after a discard.
-  else {
-    void reviveReply(entry.clientMessageId);
-    // Before this window writes its own copy over what another one noted there.
-    const sent = heldReplySent(entry.host, threadId, entry.clientMessageId);
-    if (sent) {
-      entry.maybeSent = true;
-      entry.maybeSentUnkeyed ||= sent.maybeSentUnkeyed;
-    }
-  }
+  else void reviveReply(entry.clientMessageId);
   const clientMessageId = fresh ? newStartId() : entry.clientMessageId;
   const nextLocalId = fresh ? clientItemId(clientMessageId) : localId;
   patchPending(machine, threadId, localId, {
@@ -9594,6 +9608,7 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
     claimed: fresh ? false : (entry.claimed ?? false),
     // It is this window's from here on, whatever became of the copy before.
     stored: false,
+    marked: false,
     known: fresh ? false : (entry.known ?? false),
     byHand: !fresh,
     restored: false,
