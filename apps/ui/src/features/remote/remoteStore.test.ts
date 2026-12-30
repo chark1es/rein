@@ -34,6 +34,7 @@ vi.mock("@/lib/store/appStore", () => ({
 
 import type { ConnectDevice, MachineSummary, PairingInfo } from "@/gen";
 import { setLocalePreference } from "@/lib/i18n";
+import { letGoOfSecret, rememberSecret } from "@/lib/platform/secrets";
 import { hereSince } from "@/lib/store/cache/instance";
 import {
   clearActiveRemote,
@@ -61,6 +62,7 @@ import {
   removeMachineFromAccount,
   setAsideCodeCheck,
 } from "./remoteStore";
+import { CREDENTIALS_SECRET } from "./secretStore";
 import { setConnectClient } from "./session";
 import { addVerified, clearVerified, forgetVerifiedForTests, verifiedMachines } from "./verified";
 
@@ -1337,6 +1339,32 @@ describe("since when the account is here, for words an older build kept", () => 
         expect(hereSince()).toBeGreaterThan(Date.parse(created));
       }
     } finally {
+      remoteStore.setState(before);
+    }
+  });
+
+  it("is known from the saved session while the account is still being read", () => {
+    const before = remoteStore.getState();
+    const created = "2026-05-04T10:00:00Z";
+    const loading = { ...before, phase: "loading" as const, device: null };
+    try {
+      remoteStore.setState({ ...loading, verified: null });
+      expect(hereSince()).toBeNull();
+      // No session is saved, and this device checked computers for an account that left.
+      remoteStore.setState({ ...loading, verified: { deviceId: "phone", machines: {} } });
+      expect(hereSince()).toBeGreaterThan(Date.parse(created));
+      rememberSecret(
+        CREDENTIALS_SECRET,
+        JSON.stringify({
+          connectUrl: "https://connect.example",
+          device: { id: "phone", created_at: created },
+          tokens: { access_token: "a", refresh_token: "r", expires_in: 60, token_type: "Bearer" },
+          expires_at: 0,
+        }),
+      );
+      expect(hereSince()).toBe(Date.parse(created) + 60 * 60_000);
+    } finally {
+      letGoOfSecret(CREDENTIALS_SECRET);
       remoteStore.setState(before);
     }
   });

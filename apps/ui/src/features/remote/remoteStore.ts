@@ -134,6 +134,7 @@ import {
   listProviders,
   normalizeTokens,
   onDeviceRevoked,
+  peekCredentials,
   pollDeviceGrant,
   type RemoteCredentials,
   type RemovalReceipt,
@@ -303,11 +304,13 @@ const CLOCK_AHEAD_MS = 60 * 60_000;
 /** See `hereSince`: this device's row in the account dates from its sign-in. */
 setAccountArrival(() => {
   const { phase, device, verified } = getRemoteState();
-  if (phase === "signed_in") {
-    const came = Date.parse(device?.created_at ?? "");
+  // As the app starts, threads can open before the account is read: the saved session
+  // says already whose it will be.
+  const saved = phase === "loading" ? peekCredentials() : null;
+  if (phase === "signed_in" || saved !== null) {
+    const came = Date.parse((saved?.device ?? device)?.created_at ?? "");
     return Number.isNaN(came) ? null : came + CLOCK_AHEAD_MS;
   }
-  if (phase === "loading") return null;
   // Computers were checked for an account that is gone, whoever's it was: also when a
   // sign-in is on its way or failed, and when a revoked device emptied the record.
   return verified !== null ? Date.now() : null;
