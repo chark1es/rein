@@ -668,7 +668,9 @@ export function placeKey(status: GitThreadStatus | null): string {
  * while a button is held down is one nobody pressed for.
  */
 export function changesKey(status: GitThreadStatus | null): string {
-  return JSON.stringify(status && [status.staged, status.unstaged, status.untracked]);
+  return JSON.stringify(
+    status && [status.staged, status.unstaged, status.untracked, status.staged_renames ?? []],
+  );
 }
 
 /** Whether both are on the same branch and push it to the same place. */

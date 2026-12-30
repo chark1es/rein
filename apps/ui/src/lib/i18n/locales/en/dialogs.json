@@ -364,6 +364,7 @@
       "bodyForkPr": "{{branch}} is the default branch of your fork, {{repo}}. This pushes to it directly, and then opens a pull request into {{into}}.",
       "bodyUnknown": "rein could not confirm which branch is the default of {{repo}}, so {{branch}} may be it. This pushes to it directly, without a pull request.",
       "mayPush": "rein can’t tell which commits are already on the remote. It may push {{branch}} before opening the pull request.",
+      "checkFiles": "Review the files on the new branch. rein couldn’t confirm that the list stayed the same.",
       "bodyUnknownPr": "rein could not confirm which branch is the default of {{repo}}, so {{branch}} may be it. This pushes to it directly, and then opens a pull request into {{into}}.",
       "newBranch": "New branch",
       "createBranch": "Create branch & open PR",

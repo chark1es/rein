@@ -658,6 +658,9 @@ function ThreadGitActions({
   const continueOnNewBranch = async (pending: Pinned, name: string) => {
     const target = chainTarget(pending.status, "push");
     if (!target) return;
+    // The question follows workspace updates until the press. A checkout
+    // hook can change even a clean tree before Git returns the new status.
+    const before = status ?? pending.status;
     const created = await runStep("creating_branch", pending.status, target, () =>
       git.createBranch(threadId, name, target),
     );
@@ -681,12 +684,35 @@ function ThreadGitActions({
       });
       return;
     }
+    const pinned =
+      target.head_commit === undefined
+        ? created
+        : { ...created, branch: name, head_commit: target.head_commit };
+    const incomplete = [created.staged, created.unstaged, created.untracked].some(
+      (list) => list.truncated || list.count !== list.paths.length,
+    );
+    if (incomplete || changesKey(before) !== changesKey(created)) {
+      const reason = t("gitButton.confirm.checkFiles");
+      if (hasChanges(created)) {
+        ask({
+          kind: "message",
+          action: "commit_push_pr",
+          status: pinned,
+          forge: pending.forge,
+          error: reason,
+        });
+      } else {
+        pushToast({
+          title: reason,
+          variant: "info",
+          action: lookAction({ kind: "look", from: before }),
+        });
+      }
+      return;
+    }
     void runChain(hasChanges(created) ? "commit_push_pr" : "push_pr", {
       confirmed: true,
-      pinned:
-        target.head_commit === undefined
-          ? created
-          : { ...created, branch: name, head_commit: target.head_commit },
+      pinned,
       pinnedForge: pending.forge,
     });
   };

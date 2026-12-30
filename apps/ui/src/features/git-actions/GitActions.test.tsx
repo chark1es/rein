@@ -368,6 +368,24 @@ describe("GitActions button", () => {
     expect(writes()).toEqual([]);
   });
 
+  it("asks again before committing a file added by a checkout hook", async () => {
+    daemon({ status: ON_MAIN });
+    const answer = request.getMockImplementation() as (body: Body) => Promise<unknown>;
+    request.mockImplementation(async (body: Body) => {
+      const reply = (await answer(body)) as { status: GitThreadStatus };
+      if (body.type === "git_create_branch") {
+        reply.status.untracked = { count: 1, paths: ["hook.log"], truncated: false };
+      }
+      return reply;
+    });
+    render(<WithPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "Commit & push" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Create branch & open PR" }));
+    await screen.findByText(/Review the files on the new branch/);
+    expect(screen.getByText("hook.log")).toBeTruthy();
+    expect(writes()).toEqual(["git_create_branch"]);
+  });
+
   it("takes work off the default branch: new branch, commit, push and PR", async () => {
     daemon({ status: ON_MAIN });
     renderButton();
