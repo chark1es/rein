@@ -2,15 +2,7 @@ import { KeyRoundIcon } from "lucide-react";
 import { useEffect, useMemo, useReducer, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogBody,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { LazyModalOverlay, unsentDialog } from "@/components/shell/lazyDialogs";
 import { machineName } from "@/hooks/use-inbox-input";
 import { drafts, subscribeDraftChanges } from "@/lib/drafts";
 import {
@@ -21,9 +13,7 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { keptDataAccess, type Refusal, useRefusals } from "@/lib/store/refusals";
-
-/** Words the person wrote for a computer that never got them. */
-type Unsent = { id: string; kind: "reply" | "draft"; text: string; discard: () => void };
+import type { Unsent } from "./UnsentDialog";
 
 function useUnsent(refusal: Refusal): { unsent: Unsent[]; changed: () => void } {
   const { computer, host } = refusal;
@@ -112,62 +102,13 @@ function HiddenComputer({ refusal }: { refusal: Refusal }) {
           {t("hiddenComputer.unsent", { count: unsent.length })}
         </button>
       ) : null}
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent size="md">
-          <DialogHeader>
-            <DialogTitle>{t("hiddenComputer.title", { name })}</DialogTitle>
-            <DialogDescription>
-              {t(unsent.length > 0 ? "hiddenComputer.body" : "hiddenComputer.empty", { name })}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogBody>
-            <ul className="flex flex-col gap-3">
-              {unsent.map((words) => (
-                <UnsentRow
-                  key={words.id}
-                  words={words}
-                  onDiscard={() => {
-                    words.discard();
-                    changed();
-                  }}
-                />
-              ))}
-            </ul>
-          </DialogBody>
-        </DialogContent>
-      </Dialog>
+      <LazyModalOverlay
+        pane={unsentDialog}
+        open={open}
+        title={t("hiddenComputer.title", { name })}
+        onClose={() => setOpen(false)}
+        props={{ open, onOpenChange: setOpen, name, unsent, onDiscarded: changed }}
+      />
     </div>
-  );
-}
-
-function UnsentRow({ words, onDiscard }: { words: Unsent; onDiscard: () => void }) {
-  const { t } = useTranslation(["shell", "common"]);
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 1_500);
-    return () => clearTimeout(timer);
-  }, [copied]);
-  const copy = () => {
-    void navigator.clipboard?.writeText(words.text).then(
-      () => setCopied(true),
-      () => undefined,
-    );
-  };
-  return (
-    <li className="flex flex-col gap-1.5 rounded-lg border border-line p-3">
-      <span className="text-small text-fg-2">{t(`hiddenComputer.${words.kind}`)}</span>
-      <p className="max-h-48 overflow-y-auto text-sm break-words whitespace-pre-wrap" dir="auto">
-        {words.text}
-      </p>
-      <div className="flex justify-end gap-2">
-        <Button type="button" variant="ghost" size="sm" onClick={onDiscard}>
-          {t("hiddenComputer.discard")}
-        </Button>
-        <Button type="button" variant="secondary" size="sm" onClick={copy}>
-          {copied ? t("connection.copied") : t("common:copy")}
-        </Button>
-      </div>
-    </li>
   );
 }
