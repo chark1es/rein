@@ -50,7 +50,7 @@ const GENERATE_TIMEOUT_MS = 40_000;
 /** The daemon gives a fetch a minute; the status read follows it. */
 const FETCH_TIMEOUT_MS = 100_000;
 /** A hook or a remote may take minutes; keep the socket open for it. */
-export const ACTION_TIMEOUT_MS = 200_000;
+export const ACTION_TIMEOUT_MS = 32 * 60_000;
 
 /**
  * The daemon gives a whole commit request one 30-minute budget, shared by its
@@ -64,10 +64,9 @@ export const COMMIT_BUDGET_MS = 30 * 60_000;
 export const COMMIT_TIMEOUT_MS = COMMIT_BUDGET_MS + 2 * 60_000;
 
 /**
- * Opening a pull request shares one 220 s budget on the daemon (lookup, push
- * and forge call); this leaves a 20 s transport margin around it.
+ * Allow a 30-minute hook, the remote lookup and the forge request (ADR-311).
  */
-export const OPEN_PR_TIMEOUT_MS = 240_000;
+export const OPEN_PR_TIMEOUT_MS = 36 * 60_000;
 
 export class GitActionsApi {
   constructor(private readonly request: GitActionsRequest) {}
