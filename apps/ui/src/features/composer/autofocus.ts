@@ -6,6 +6,7 @@
  * reached with the keys.
  */
 import { isAltGraph } from "@/lib/keybindings";
+import { OPEN_LAYER } from "@/lib/openLayer";
 
 /** How long after a press or a key something that opens still answers it, in ms. */
 export const PERSON_MS = 1_500;
@@ -45,9 +46,6 @@ if (typeof document !== "undefined") {
   );
 }
 
-/** A dialog, menu or list open over the page. */
-export const OPEN_LAYER =
-  '[aria-modal="true"], :is([role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"])[data-open]';
 /** An approval's card whose shortcuts work: it needs no caret beside it. */
 const WAITS = "[data-approval-answerable]";
 /** Whatever has focus in here is using it. */

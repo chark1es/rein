@@ -3,7 +3,6 @@ import { type RefObject, useCallback, useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next";
 
 import { Tip } from "@/components/ui/tooltip";
-import { OPEN_LAYER } from "@/features/composer/autofocus";
 import {
   getLocalSpeech,
   hostCanTranscribe,
@@ -12,6 +11,7 @@ import {
 } from "@/features/localSpeech/store";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { titleWithShortcut } from "@/lib/keybindings";
+import { OPEN_LAYER } from "@/lib/openLayer";
 import { isImeKey } from "@/lib/softwareKeyboard";
 import { navigate, pushToast } from "@/lib/store/appStore";
 import type { ToastId } from "@/lib/toast";

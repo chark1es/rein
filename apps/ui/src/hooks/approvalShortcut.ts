@@ -6,8 +6,9 @@
  * same keys send and delete words. They act on the approval whose card is on
  * screen and takes an answer now, with nothing open over its thread.
  */
-import { OPEN_LAYER } from "@/features/composer/autofocus";
+
 import { getThreadFind } from "@/features/threadFind/store";
+import { OPEN_LAYER } from "@/lib/openLayer";
 import { answerableApprovalIn, getState } from "@/lib/store/appStore";
 
 /** What a person writes in. A page or a terminal has fields of its own, out of sight from here. */

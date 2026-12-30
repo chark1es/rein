@@ -7,9 +7,8 @@
  * began in an older epoch is dropped.
  */
 
-import { forgetDraftEdits } from "@/features/composer/draftUndo";
-
 import { indexedDbBackend } from "./backend";
+import { tellThreadsForgotten } from "./forgotten";
 import { ThreadCache } from "./threadCache";
 
 /** The store; `undefined` until first asked for, `null` where there is none. */
@@ -56,7 +55,7 @@ export function savedThreadsEpoch(): number {
  */
 export async function forgetSavedThreads(): Promise<void> {
   epoch += 1;
-  forgetDraftEdits();
+  tellThreadsForgotten();
   const cache = savedThreads();
   if (!cache) return;
   try {
@@ -73,7 +72,7 @@ export async function forgetSavedThreads(): Promise<void> {
  */
 export async function forgetSavedTarget(target: string): Promise<void> {
   epoch += 1;
-  forgetDraftEdits();
+  tellThreadsForgotten();
   const cache = savedThreads();
   if (!cache) return;
   const connected = live !== null && live.target === target ? live.hostKey : null;
@@ -95,7 +94,7 @@ let listedMachines: ReadonlySet<string> = new Set();
 export function forgetRemovedMachines(machineIds: Iterable<string>): void {
   const keep = new Set(machineIds);
   // Every refresh of the list comes here: only a computer that went counts.
-  if ([...listedMachines].some((id) => !keep.has(id))) forgetDraftEdits();
+  if ([...listedMachines].some((id) => !keep.has(id))) tellThreadsForgotten();
   listedMachines = keep;
   const cache = savedThreads();
   if (!cache) return;

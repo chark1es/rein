@@ -4,7 +4,6 @@
  * screens, never at start.
  */
 
-import { forgetDraftEdits } from "@/features/composer/draftUndo";
 import { decodeDirectPairing } from "@/lib/client/secure";
 import { forgetSecret } from "@/lib/platform/secrets";
 import { type SshAdded, type SshFailure, type SshShell, sshShell } from "@/lib/platform/sshShell";
@@ -18,6 +17,7 @@ import {
   sliceFor,
   store,
 } from "@/lib/store/appStore";
+import { tellThreadsForgotten } from "@/lib/store/cache/forgotten";
 import { sshMachineKey } from "@/lib/store/machines";
 
 import { sshSessionKey } from "./sshClient";
@@ -117,7 +117,7 @@ export function waitForSshHello(
  */
 async function forgetLocally(id: string): Promise<void> {
   const key = sshMachineKey(id);
-  forgetDraftEdits();
+  tellThreadsForgotten();
   await forgetSavedThreadsOf(key);
   forgetPendingPairing(id);
   forgetSecret(sshSessionKey(id));

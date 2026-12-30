@@ -11,6 +11,7 @@
 import { threadTrayKey } from "@/features/attachments/persistence";
 import { setBounded } from "@/lib/boundedMap";
 import { onThreadDraftDiscarded, onThreadDraftMoved } from "@/lib/drafts";
+import { onThreadsForgotten } from "@/lib/store/cache/forgotten";
 
 /** The text after an edit, and where the caret was. */
 export type DraftStep = { text: string; caret: number };
@@ -59,6 +60,7 @@ function trim(key: string, history: History): void {
 export function forgetDraftEdits(): void {
   histories.clear();
 }
+onThreadsForgotten(forgetDraftEdits);
 
 /** The part of a thread's key: its draft's, or a queued message's in it. */
 const ofThread = (key: string, tray: string) =>
