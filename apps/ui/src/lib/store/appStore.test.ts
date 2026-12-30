@@ -2369,8 +2369,11 @@ describe("queued messages", () => {
       expect(actions().map((body) => body.expected_revision)).toEqual([7]);
     });
 
-    it("holds an action back where that row turns out to be another one", async () => {
-      fake.request.mockResolvedValueOnce(queueNow(versioned("their newer words", 7)));
+    it.each([
+      ["one with other words", versioned("their newer words", 7)],
+      ["one that may have arrived", { ...versioned("first", 7), delivery_unknown: true }],
+    ])("holds an action back where that row turns out to be %s", async (_, row) => {
+      fake.request.mockResolvedValueOnce(queueNow(row));
       expect(await sendQueuedNow("queue_thread", "qm_one")).toBe(false);
       expect(actions()).toEqual([]);
       expect(lastToast()?.title).toBe("This message was changed somewhere else.");

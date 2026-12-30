@@ -10093,8 +10093,9 @@ async function runQueueAction(
   let expected = app?.queueRevisions ? revision : undefined;
   const rowNow = () =>
     sliceFor(key)?.queues[own]?.queued.find((row) => row.message_id === messageId);
-  const wordsOf = ({ text, attachments }: QueuedMessage) =>
-    JSON.stringify([text, attachments.map(({ id }) => id)]);
+  // Send means Send again on one that may have arrived meanwhile.
+  const wordsOf = ({ text, attachments, delivery_unknown }: QueuedMessage) =>
+    JSON.stringify([text, attachments.map(({ id }) => id), delivery_unknown === true]);
   const refuse = (now: QueuedMessage): QueuedMessage => {
     // One's own words, whose first Save was not answered, are no news.
     if (action.type !== "edit" || trimMessage(action.text) !== trimMessage(now.text)) {
