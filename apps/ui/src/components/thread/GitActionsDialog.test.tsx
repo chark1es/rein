@@ -438,6 +438,7 @@ describe("GitActionsDialog", () => {
     });
     renderActions();
     await screen.findByText(/detached HEAD/);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Generate" }).disabled).toBe(true);
     // The thread's old branch name is not shown as if it were checked out.
     expect(screen.queryByText("feature/widget")).toBeNull();
     expect((screen.getByRole("button", { name: "Push" }) as HTMLButtonElement).disabled).toBe(true);

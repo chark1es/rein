@@ -23545,7 +23545,8 @@ leaving it untouched can lose a person's earlier selection of hunks.
 Compare the captured branch, tip and applicable remote with the confirmation.
 When a dialog or an automatic chain asks for commit or pull request text,
 check that target before and after reading Git input. If it moved, discard
-the input before calling the model. Older apps can omit the target.
+the input before calling the model. Generate stays off without a branch
+to check. Older apps can omit the target.
 Status includes the redacted fetch address when it differs from the push
 address. Pull requires that separate confirmation before fetching, so an
 older client can only pull from a remote with one shared address. The button's

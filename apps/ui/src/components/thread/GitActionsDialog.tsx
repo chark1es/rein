@@ -863,6 +863,7 @@ export function GitActionsDialog({
                     generating ||
                     loading ||
                     status === null ||
+                    detached ||
                     busy !== null ||
                     newer !== null ||
                     unchosen !== null ||
@@ -1333,7 +1334,7 @@ export function CreatePullRequestDialog({
                 className="q-btn ghost"
                 onClick={() => void generate()}
                 // It would describe what is checked out by now, and send that to a model.
-                disabled={generating || busy || moved !== null}
+                disabled={generating || busy || moved !== null || !status?.branch}
               >
                 <PenLineIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 <SwapLabel labels={[t("git.generate"), t("git.generating")]} on={generating} />
