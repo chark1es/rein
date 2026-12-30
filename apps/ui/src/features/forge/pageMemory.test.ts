@@ -31,6 +31,15 @@ describe("what the page remembers", () => {
     expect(prMemory(one, { machine: "local", host: "h2" })).not.toBe(memory);
   });
 
+  it("is not another computer's, though the host is still the last one's", () => {
+    const one = client();
+    const memory = prMemory(one);
+    // Read while it was not in front: the same client, so the same computer.
+    expect(prMemory(one, { machine: null, host: null })).toBe(memory);
+    expect(prMemory(one, { machine: null, host: "h1" })).toBe(memory);
+    expect(prMemory(one, { machine: "studio", host: "h1" })).not.toBe(memory);
+  });
+
   it("goes when an account may do something else, and stays when nothing changed", () => {
     const memory = prMemory(client());
     const first = memory.keepAccess({ accounts: [account(["repo"])], capabilities: [] });
