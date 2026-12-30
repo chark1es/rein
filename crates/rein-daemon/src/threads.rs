@@ -23731,6 +23731,26 @@ impl Inner {
                     Err(error) => return Err(ManagerError::Internal(error.to_string())),
                 }
             };
+            // An older daemon could edit the same message without storing a
+            // revision. Give each restored image a fresh guard before any
+            // claim can return to the queue, and keep it across later boots.
+            let mut assigned = 0;
+            for row in meta
+                .queued
+                .iter_mut()
+                .chain(meta.claimed.iter_mut().map(|claim| &mut claim.message))
+            {
+                if row.message.revision == 0 {
+                    assigned = next_queue_row_revision(assigned, Utc::now());
+                    row.message.revision = assigned;
+                }
+            }
+            if assigned != 0 {
+                self.journal
+                    .upsert_thread(&meta)
+                    .await
+                    .map_err(|error| ManagerError::Internal(error.to_string()))?;
+            }
             // A row written before imports learned to carry their history has
             // no flag. A conversation that was imported with no native resume
             // to spend owes the same handoff, so the upgrade adds it here; an
@@ -60854,6 +60874,10 @@ mod tests {
             promoted: true,
             from_queue: true,
         });
+        let mut waiting = meta.claimed[0].message.clone();
+        waiting.message.message_id = QueuedMessageId::new_uuid_v7();
+        waiting.message.text = "unversioned queue row".into();
+        meta.queued.push(waiting);
         journal.upsert_thread(&meta).await.expect("the claim image");
         let stored = serde_json::to_string(&meta.claimed).expect("the claims");
         let legacy = stored.replace(",\"from_queue\":true", "");
@@ -60863,15 +60887,19 @@ mod tests {
             .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path))
             .await
             .expect("a raw connection");
-        sqlx::query("UPDATE daemon_threads SET claimed_json = ? WHERE thread_id = ?")
-            .bind(legacy)
-            .bind(created.thread_id.as_str())
-            .execute(&pool)
-            .await
-            .expect("write the legacy claim image");
+        sqlx::query(
+            "UPDATE daemon_threads SET claimed_json = json_remove(?, '$[0].revision'),
+             queued_json = json_remove(queued_json, '$[0].revision') WHERE thread_id = ?",
+        )
+        .bind(legacy)
+        .bind(created.thread_id.as_str())
+        .execute(&pool)
+        .await
+        .expect("write the legacy claim image");
         pool.close().await;
 
-        let restarted = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+        let restarted =
+            open_test_manager_with_journal(FakeHarness::new(), host, journal.clone()).await;
         let queue = restarted
             .thread_queue(&created.thread_id, 0)
             .await
@@ -60882,9 +60910,18 @@ mod tests {
                 .iter()
                 .map(|message| (message.text.as_str(), message.delivery_unknown))
                 .collect::<Vec<_>>(),
-            [("from an older daemon", false)],
+            [
+                ("from an older daemon", false),
+                ("unversioned queue row", false)
+            ],
             "the legacy claim was dropped at startup instead of queued"
         );
+        let saved = journal.list_threads().await.unwrap().remove(0);
+        for (index, row) in queue.queued.iter().enumerate() {
+            assert_ne!(row.revision, 0);
+            assert_eq!(row.revision, saved.queued[index].message.revision);
+        }
+        assert_ne!(queue.queued[0].revision, queue.queued[1].revision);
         restarted.shutdown().await;
     }
 
