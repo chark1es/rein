@@ -668,7 +668,8 @@
       "project": "Escanear también una carpeta de proyecto",
       "scan": "Escanear",
       "problems": {
-        "partial": "Algunos servidores no se importaron."
+        "partial": "Algunos servidores no se importaron.",
+        "taken": "rein ya tiene un servidor con ese nombre: {{names}}."
       }
     },
     "share": {
