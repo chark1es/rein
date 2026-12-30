@@ -3783,13 +3783,10 @@ fn add_moved_gitlink(repo: &Repo) {
     nested_git(&["commit", "-qam", "two"]);
 }
 
-/// Porcelain `git diff` applies `diff.renames` (on by default) and
-/// `diff.ignoreSubmodules` by itself; plumbing does not. A moved file staged
-/// with `add -N` is one rename, as porcelain shows it, and a submodule the
-/// config ignores is left out of the status, the commit's change list and
-/// the commit input.
+/// A moved file remains one rename. A pointer a commit would include
+/// must remain visible even if porcelain hides the whole submodule.
 #[test]
-fn working_tree_reads_follow_the_rename_and_submodule_config() {
+fn working_tree_reads_follow_renames_and_always_show_moved_gitlinks() {
     let repo = Repo::new();
     let body: String = (0..20).map(|n| format!("line {n}\n")).collect();
     repo.write("long.txt", &body);
@@ -3805,7 +3802,13 @@ fn working_tree_reads_follow_the_rename_and_submodule_config() {
     let default = unstaged();
     assert_eq!(
         default,
-        porcelain(&["diff", "--relative", "--name-status", "-z"])
+        porcelain(&[
+            "diff",
+            "--ignore-submodules=dirty",
+            "--relative",
+            "--name-status",
+            "-z"
+        ])
     );
     assert_eq!(default, ["moved.txt", "nested"]);
 
@@ -3813,9 +3816,15 @@ fn working_tree_reads_follow_the_rename_and_submodule_config() {
     let ignored = unstaged();
     assert_eq!(
         ignored,
-        porcelain(&["diff", "--relative", "--name-status", "-z"])
+        porcelain(&[
+            "diff",
+            "--ignore-submodules=dirty",
+            "--relative",
+            "--name-status",
+            "-z"
+        ])
     );
-    assert_eq!(ignored, ["moved.txt"]);
+    assert_eq!(ignored, ["moved.txt", "nested"]);
     let changes: Vec<String> = commit_changes_blocking(repo.path(), true, None)
         .expect("changes")
         .into_iter()
@@ -3826,24 +3835,31 @@ fn working_tree_reads_follow_the_rename_and_submodule_config() {
         porcelain(&[
             "diff",
             "HEAD",
+            "--ignore-submodules=dirty",
             "--name-status",
             "-z",
             "--no-renames",
             "--relative"
         ])
     );
-    assert!(!changes.contains(&"nested".to_owned()), "{changes:?}");
+    assert!(changes.contains(&"nested".to_owned()), "{changes:?}");
     let input = commit_input_blocking(repo.path(), true, None).expect("input");
-    assert!(!input.diff.contains("nested"), "{}", input.diff);
-    assert!(!input.diff.contains("Subproject"), "{}", input.diff);
+    assert!(input.diff.contains("nested"), "{}", input.diff);
+    assert!(input.diff.contains("Subproject"), "{}", input.diff);
 
     repo.git(&["config", "diff.renames", "false"]);
     let unpaired = unstaged();
     assert_eq!(
         unpaired,
-        porcelain(&["diff", "--relative", "--name-status", "-z"])
+        porcelain(&[
+            "diff",
+            "--ignore-submodules=dirty",
+            "--relative",
+            "--name-status",
+            "-z"
+        ])
     );
-    assert_eq!(unpaired, ["long.txt", "moved.txt"]);
+    assert_eq!(unpaired, ["long.txt", "moved.txt", "nested"]);
 }
 
 /// A status with nothing but the working tree: `git status --porcelain`.
@@ -4620,6 +4636,26 @@ fn an_ignored_submodule_still_counts_as_staged() {
     add_moved_gitlink(&repo);
     repo.git(&["config", "diff.ignoreSubmodules", "all"]);
     repo.git(&["add", "nested"]);
+    repo.git(&["config", "diff.submodule", "log"]);
+    repo.write("nested/n.txt", "nested edit only\n");
+    let status = status_blocking(repo.path()).unwrap();
+    assert_eq!(status.staged.paths, ["nested"]);
+    assert_eq!(status.unstaged.count, 0);
+    let draft = commit_input_blocking(repo.path(), false, None).unwrap();
+    assert!(draft.diff.contains("Subproject commit"), "{}", draft.diff);
+    repo.write("a.txt", "also staged\n");
+    repo.git(&["add", "a.txt"]);
+    let draft = commit_input_blocking(repo.path(), false, None).unwrap();
+    assert!(draft.diff.contains("Subproject commit") && draft.diff.contains("also staged"));
+    let limited = commit_input_blocking(repo.path(), false, Some(&["a.txt".into()])).unwrap();
+    assert!(!limited.diff.contains("nested"));
+    repo.git(&[
+        "restore",
+        "--source=HEAD",
+        "--staged",
+        "--worktree",
+        "a.txt",
+    ]);
     let head = repo.head();
     repo.write("new.txt", "selected\n");
     let mut selection = vec!["new.txt".to_owned()];

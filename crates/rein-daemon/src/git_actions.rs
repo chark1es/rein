@@ -771,9 +771,10 @@ fn commit_changes_blocking(
         args.extend([
             worktree_diff_command(read_index.as_ref(), "diff-index"),
             base.as_str(),
+            "--ignore-submodules=dirty",
         ]);
     } else {
-        args.extend(["diff", "--cached"]);
+        args.extend(["diff", "--cached", "--ignore-submodules=none"]);
     }
     // Plumbing prints `--raw` records, so a stat-only change can be dropped
     // the way porcelain drops it ([`git::content_changes`]).
@@ -783,9 +784,7 @@ fn commit_changes_blocking(
         "--name-status"
     };
     args.extend([format, "-z", "--no-renames", "--relative"]);
-    if let Some(index) = &read_index {
-        args.extend(index.worktree_args());
-    }
+    args.push("--submodule=short");
     // `diff` has no pathspec file: a selection too long for one command line
     // is read in batches, merged back into git's own order with each file
     // once (a folder in one batch and a file under it in another both match
@@ -1364,7 +1363,14 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
                 git::GIT_PROGRAM.with(|p| *p.borrow_mut() = program);
                 let staged = git_bytes(
                     workspace,
-                    &["diff", "--cached", "--relative", "--name-status", "-z"],
+                    &[
+                        "diff",
+                        "--cached",
+                        "--ignore-submodules=none",
+                        "--relative",
+                        "--name-status",
+                        "-z",
+                    ],
                     STATUS_TIMEOUT,
                 )?;
                 let staged_renames = name_status_renames(&staged);
@@ -1372,14 +1378,14 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
                 // Plumbing through a refreshed private index: porcelain `git diff` saves
                 // its stat refresh under `index.lock` even with optional locks off, and
                 // an agent's `git add` or `commit` then fails on that lock (ADR-207).
-                // Plumbing ignores the `diff.renames` and `diff.ignoreSubmodules` that
-                // porcelain applies by itself, so they are passed along.
+                // Show changed submodule pointers even under ignore=all.
+                // Files inside a nested checkout are not part of this commit.
                 let read_index = git::refreshed_index(workspace, STATUS_TIMEOUT);
                 let unstaged = match &read_index {
                     Some(index) => {
                         let mut args = vec!["diff-files", "--relative", "--raw", "-z"];
                         args.extend(index.rename_args());
-                        args.extend(index.worktree_args());
+                        args.push("--ignore-submodules=dirty");
                         let raw = git::run_bytes_with_index(
                             workspace,
                             index.path(),
@@ -1394,7 +1400,13 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
                     }
                     None => name_status_paths(git_bytes(
                         workspace,
-                        &["diff", "--relative", "--name-status", "-z"],
+                        &[
+                            "diff",
+                            "--ignore-submodules=dirty",
+                            "--relative",
+                            "--name-status",
+                            "-z",
+                        ],
                         STATUS_TIMEOUT,
                     )?),
                 };
@@ -4667,9 +4679,10 @@ fn commit_input_blocking(
         args.extend([
             worktree_diff_command(read_index.as_ref(), "diff-index"),
             base.as_str(),
+            "--ignore-submodules=dirty",
         ]);
     } else {
-        args.extend(["diff", "--cached"]);
+        args.extend(["diff", "--cached", "--ignore-submodules=none"]);
     }
     args.extend([
         "--no-color",
@@ -4678,9 +4691,7 @@ fn commit_input_blocking(
         "--no-renames",
         "--relative",
     ]);
-    if let Some(index) = &read_index {
-        args.extend(index.worktree_args());
-    }
+    args.push("--submodule=short");
     // Plan from the per-file line counts first: a staged lockfile rewrite,
     // SQL dump or minified bundle is named, never read into memory only to
     // be cut to the first 12k characters.
@@ -4883,6 +4894,8 @@ fn pull_request_input_with(
         &[
             "diff",
             "--stat",
+            "--ignore-submodules=none",
+            "--submodule=short",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",

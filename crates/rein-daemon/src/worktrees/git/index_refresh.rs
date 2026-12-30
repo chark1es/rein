@@ -119,9 +119,6 @@ enum Renames {
 struct DiffPolicy {
     /// `diff.renames` (on unless set false, as in git since 2.9).
     renames: Renames,
-    /// `diff.ignoreSubmodules`, as the option that applies it (none for
-    /// `none` or unset: plumbing then honours each submodule's own `ignore`).
-    ignore_submodules: &'static [&'static str],
     /// `core.autocrlf` is `true` or `input`: any text file may be converted.
     autocrlf: bool,
 }
@@ -131,7 +128,6 @@ impl DiffPolicy {
     /// as one git may convert (which only costs a read).
     const UNKNOWN: Self = Self {
         renames: Renames::On,
-        ignore_submodules: &[],
         autocrlf: true,
     };
 
@@ -140,7 +136,7 @@ impl DiffPolicy {
         config.args([
             "config",
             "--get-regexp",
-            r"^(diff\.(renames|ignoresubmodules)|core\.autocrlf)$",
+            r"^(diff\.renames|core\.autocrlf)$",
         ]);
         match run_raw_command(&mut config, limit) {
             Ok((status, stdout, _)) if status.success() => {
@@ -158,7 +154,6 @@ impl DiffPolicy {
     fn parse(text: &str) -> Self {
         let mut policy = Self {
             renames: Renames::On,
-            ignore_submodules: &[],
             autocrlf: false,
         };
         for line in text.lines() {
@@ -173,14 +168,6 @@ impl DiffPolicy {
                         Some("copies" | "copy") => Renames::Copies,
                         Some(value) if config_false(value) => Renames::Off,
                         _ => Renames::On,
-                    };
-                }
-                "diff.ignoresubmodules" => {
-                    policy.ignore_submodules = match lower.as_deref() {
-                        Some("untracked") => &["--ignore-submodules=untracked"],
-                        Some("dirty") => &["--ignore-submodules=dirty"],
-                        Some("all") => &["--ignore-submodules=all"],
-                        _ => &[],
                     };
                 }
                 "core.autocrlf" => {
@@ -227,12 +214,6 @@ impl ReadIndex {
     /// together they take no longer than the one porcelain read they replace.
     pub(crate) fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
-    }
-
-    /// Options for every plumbing read of the working tree: the
-    /// `diff.ignoreSubmodules` porcelain applies by itself.
-    pub(crate) fn worktree_args(&self) -> &'static [&'static str] {
-        self.policy.ignore_submodules
     }
 
     /// The rename detection porcelain `git diff` applies by itself
@@ -1547,7 +1528,7 @@ mod tests {
         let read = refreshed_index(workspace, Duration::from_secs(20)).expect("private index");
         let mut args = vec!["diff-files", "--relative", "--raw", "-z"];
         args.extend(read.rename_args());
-        args.extend(read.worktree_args());
+        args.push("--ignore-submodules=dirty");
         let raw = run_bytes_with_index(workspace, read.path(), &args, read.remaining())
             .expect("diff-files");
         let mut paths: Vec<String> = content_changes(workspace, &read, &raw)
@@ -1815,10 +1796,9 @@ mod tests {
     fn diff_config_is_read_as_porcelain_reads_it() {
         let parse = |text: &str| {
             let policy = DiffPolicy::parse(text);
-            (policy.renames, policy.ignore_submodules, policy.autocrlf)
+            (policy.renames, policy.autocrlf)
         };
-        let none: &[&str] = &[];
-        assert_eq!(parse(""), (Renames::On, none, false));
+        assert_eq!(parse(""), (Renames::On, false));
         assert_eq!(parse("diff.renames false\n").0, Renames::Off);
         assert_eq!(parse("diff.renames 0\n").0, Renames::Off);
         assert_eq!(parse("diff.renames copies\n").0, Renames::Copies);
@@ -1827,17 +1807,8 @@ mod tests {
             parse("diff.renames false\ndiff.renames yes\n").0,
             Renames::On
         );
-        assert_eq!(
-            parse("diff.ignoresubmodules all\n").1,
-            ["--ignore-submodules=all"]
-        );
-        assert_eq!(
-            parse("diff.ignoresubmodules dirty\n").1,
-            ["--ignore-submodules=dirty"]
-        );
-        assert_eq!(parse("diff.ignoresubmodules none\n").1, none);
-        assert!(parse("core.autocrlf input\n").2);
-        assert!(parse("core.autocrlf true\n").2);
-        assert!(!parse("core.autocrlf false\n").2);
+        assert!(parse("core.autocrlf input\n").1);
+        assert!(parse("core.autocrlf true\n").1);
+        assert!(!parse("core.autocrlf false\n").1);
     }
 }
