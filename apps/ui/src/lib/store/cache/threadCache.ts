@@ -65,6 +65,8 @@ export type SavedHost = {
   savedAt: number;
   /** The journal position the list and cursor were saved at. */
   cursor: number;
+  /** The daemon run that issued the cursor (ADR-325); none when an older build saved it. */
+  bootId?: string;
   threads: ThreadSummary[];
   threadSeqs: Record<ThreadId, number>;
   hosts: HostSummary[];
@@ -79,6 +81,8 @@ export type HostSnapshot = {
   journalId: string | null;
   machineId: string | null;
   cursor: number;
+  /** The daemon run that issued the cursor. */
+  bootId?: string | undefined;
   threads: ThreadSummary[];
   threadSeqs: Record<ThreadId, number>;
   hosts: HostSummary[];
@@ -99,6 +103,7 @@ type HostRow = CacheRow & {
   savedAt: number;
   usedAt: number;
   cursor: number;
+  bootId?: string | undefined;
   listBytes: number;
   logs: Record<ThreadId, LogEntry>;
   /** Which writing of the list this is: a cursor is only of its own list. */
@@ -612,6 +617,7 @@ export class ThreadCache {
       machineId: row.machineId,
       savedAt: row.savedAt,
       cursor: row.cursor,
+      ...(row.bootId ? { bootId: row.bootId } : {}),
       threads: list.threads,
       threadSeqs: list.threadSeqs,
       hosts: list.hosts,
@@ -721,6 +727,7 @@ export class ThreadCache {
           savedAt: now,
           usedAt: now,
           cursor: snapshot.cursor,
+          bootId: snapshot.bootId,
           listBytes,
           logs: existing?.logs ?? {},
           list: written,
@@ -759,12 +766,13 @@ export class ThreadCache {
     hostKey: string,
     cursor: number,
     pass: Pass = this.reach(null, hostKey),
+    bootId?: string,
   ): Promise<boolean> {
     return this.withPass(pass, (generations) =>
       this.save(hostKey, generations, (row) => {
         if (!row || row.list !== this.lists.get(hostKey)) return {};
         const now = this.now();
-        const host: HostRow = { ...row, cursor, savedAt: now, usedAt: now };
+        const host: HostRow = { ...row, cursor, bootId, savedAt: now, usedAt: now };
         return { put: [{ store: "hosts", row: host }] };
       }),
     );
@@ -818,6 +826,22 @@ export class ThreadCache {
       await this.evict();
       return true;
     });
+  }
+
+  /** Drops every saved log of a host, whose computer no longer has what they hold. */
+  dropLogs(hostKey: string, pass: Pass): Promise<boolean> {
+    return this.withPass(pass, (generations) =>
+      this.save(hostKey, generations, (row) => {
+        if (!row) return {};
+        return {
+          put: [{ store: "hosts", row: { ...row, logs: {} } as HostRow }],
+          drop: Object.keys(row.logs).map((id) => ({
+            store: "logs" as const,
+            key: logKeyIn(row, id),
+          })),
+        };
+      }),
+    );
   }
 
   /**

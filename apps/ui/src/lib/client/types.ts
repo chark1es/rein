@@ -149,6 +149,11 @@ export type ReadyInfo = {
    */
   snapshotRequired: boolean;
   /**
+   * With `snapshotRequired`: the daemon's journal ends before this device's cursor, so
+   * what was read after that end is not in it any more (a restored backup).
+   */
+  historyReplaced?: boolean;
+  /**
    * The cursor this socket's subscribe resumed from, which the daemon
    * accepted on `journalId` and replayed after; null when it started at the
    * live edge, skipped the gap or did not answer. A transcript is only
@@ -174,8 +179,9 @@ export type ReadyInfo = {
 /**
  * A cursor saved by an earlier run (ADR-094): the first subscribe resumes
  * from `seq` instead of the live edge, but only on the journal it came from.
+ * `bootId` is the daemon run that issued it, where that was saved (ADR-325).
  */
-export type CursorSeed = { journalId: string; seq: number };
+export type CursorSeed = { journalId: string; seq: number; bootId?: string };
 
 export type EventEnvelope = {
   seq: number;

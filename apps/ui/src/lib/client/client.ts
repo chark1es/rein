@@ -1313,6 +1313,17 @@ export class ReinClient {
    * frames that arrive live after the reply.
    */
   private ackSeq = 0;
+  /**
+   * The daemon run (`hello.daemon_boot_id`) that issued the two cursors above, once
+   * its subscribe was answered; null when none is known. A new hello never changes it:
+   * the daemon that comes back has to say itself whether it still has what that run
+   * wrote (ADR-325).
+   */
+  private cursorBootId: string | null = null;
+  /** This socket's subscribe was accepted: the cursors above are this daemon run's. */
+  private subscribeAccepted = false;
+  /** That answer's journal ends before the cursor asked from: what was read above it is gone. */
+  private historyReplaced = false;
   /** Events between socket open and the subscribe reply, sorted on flush. */
   private replaying = false;
   private replayBuffer: EventEnvelope[] = [];
@@ -1667,9 +1678,16 @@ export class ReinClient {
     );
   }
 
-  /** The journal position this client has caught up to, for saving with its threads. */
-  cursor(): { journalId: string | null; seq: number } {
-    return { journalId: this.journalId, seq: Math.max(this.lastSeq, this.ackSeq) };
+  /**
+   * The journal position this client has caught up to, for saving with its threads,
+   * and the daemon run that issued it.
+   */
+  cursor(): { journalId: string | null; seq: number; bootId?: string } {
+    return {
+      journalId: this.journalId,
+      seq: Math.max(this.lastSeq, this.ackSeq),
+      ...(this.cursorBootId === null ? {} : { bootId: this.cursorBootId }),
+    };
   }
 
   start(): void {
@@ -2815,6 +2833,7 @@ export class ReinClient {
       // verifies `journal_id` and `thread_watch` so a stale/changed journal can
       // never flush wrong-journal events to listeners (ADR-094, ADR-178).
       this.skippedReplay = false;
+      this.subscribeAccepted = false;
       this.holdingSubscribeFinish = false;
       this.deferredSubscribeResult = null;
       let pipelinedSubscribe: {
@@ -2822,6 +2841,7 @@ export class ReinClient {
         followedThreads: string[] | null;
         sinceSeq: number | null;
         seedJournalId: string | null;
+        bootId: string | null;
       } | null = null;
 
       const existingCursor = Math.max(this.lastSeq, this.ackSeq);
@@ -2860,6 +2880,7 @@ export class ReinClient {
           followedThreads,
           sinceSeq,
           seedJournalId,
+          bootId: existingCursor > 0 ? this.cursorBootId : (settledSeed?.bootId ?? null),
         };
       }
 
@@ -2952,6 +2973,7 @@ export class ReinClient {
       if (journalId !== null && this.journalId !== null && journalId !== this.journalId) {
         this.lastSeq = 0;
         this.ackSeq = 0;
+        this.cursorBootId = null;
         journalChanged = true;
         this.snapshotPending = true;
       }
@@ -2977,10 +2999,18 @@ export class ReinClient {
         pipelinedSubscribe === null ||
         pipelinedSubscribe.seedJournalId === null ||
         (journalId !== null && pipelinedSubscribe.seedJournalId === journalId);
+      // The daemon was started again since the cursor was issued, perhaps on a
+      // restored backup whose journal grew past it with other turns. Only the daemon
+      // can tell, from the run the cursor names (ADR-325), and whether it reads that
+      // is said by its hello, so the subscribe sent with the hello could not ask. It
+      // is asked again; a restart that kept its history still replays only the gap.
+      const cursorNeedsBoot = (bootId: string | null) =>
+        hello.resume_boot_ids === true && bootId !== null && bootId !== this.daemonBootIdNow;
       const pipelinedMatches =
         pipelinedSubscribe !== null &&
         !journalChanged &&
         seedJournalMatches &&
+        !(pipelinedSubscribe.sinceSeq !== null && cursorNeedsBoot(pipelinedSubscribe.bootId)) &&
         JSON.stringify(pipelinedSubscribe.followedThreads) === JSON.stringify(desiredFollowed);
 
       // Events have no subscription id. Keep the old replay quarantined
@@ -3052,6 +3082,7 @@ export class ReinClient {
             if (saved && saved.journalId === journalId && saved.seq > 0) {
               this.lastSeq = saved.seq;
               this.ackSeq = saved.seq;
+              this.cursorBootId = saved.bootId ?? null;
               resumeFrom = saved.seq;
             }
           }
@@ -3065,6 +3096,9 @@ export class ReinClient {
               type: "subscribe",
               topics: this.options.topics ?? ["all"],
               since_seq: resumeFrom > 0 ? resumeFrom : null,
+              ...(resumeFrom > 0 && hello.resume_boot_ids && this.cursorBootId !== null
+                ? { since_boot_id: this.cursorBootId }
+                : {}),
               accepts_snapshot: true,
               ...(followedThreads ? { thread_ids: followedThreads } : {}),
             },
@@ -3132,6 +3166,8 @@ export class ReinClient {
 
       const snapshotPending = this.snapshotPending;
       this.snapshotPending = false;
+      const historyReplaced = this.historyReplaced;
+      this.historyReplaced = false;
       const reconnected = this.readySent;
       this.readySent = true;
       const ready: ReadyInfo = {
@@ -3159,6 +3195,7 @@ export class ReinClient {
         daemonMachineId: hello.daemon_machine_id ?? null,
         journalId,
         snapshotRequired: snapshotPending,
+        ...(snapshotPending && historyReplaced ? { historyReplaced } : {}),
         resumedFrom: snapshotPending ? null : resumedFrom,
         followedThreads,
         daemonBootId: hello.daemon_boot_id ?? null,
@@ -3655,6 +3692,11 @@ export class ReinClient {
   private applySubscribeResult(result: Extract<ServerFrame, { kind: "response" }>["result"]): void {
     if ("Ok" in result) {
       const answer = result.Ok;
+      if (answer.type === "subscribed" || answer.type === "ack") {
+        // From here on the cursors move with what this run of the daemon sends.
+        this.cursorBootId = this.daemonBootIdNow;
+        this.subscribeAccepted = true;
+      }
       if (answer.type === "subscribed") {
         const head = answer.replay_through ?? 0;
         // A head below the cursor asked from means this journal never
@@ -3671,6 +3713,7 @@ export class ReinClient {
           this.subscribeSince = null;
           this.skippedReplay = true;
           this.snapshotPending = true;
+          if (behind) this.historyReplaced = true;
         }
         this.finishSubscribe(answer.replay_through ?? null, true);
       } else if (answer.type === "ack") {

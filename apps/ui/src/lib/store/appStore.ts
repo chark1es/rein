@@ -3460,17 +3460,23 @@ function wireClient(app: ReinClient): void {
     resetThreadUndo();
     syncThreadWatch();
     if (keepList) prefetchedLists.delete(app);
+    // Nothing of what was read before counts any more: the end of the conversation on
+    // screen is asked for ahead of the list, which can be long (ADR-325).
+    const route = getState().ui.route;
+    if (info.snapshotRequired && route.kind === "thread" && getState().logs[route.threadId]?.loaded)
+      void loadThread(route.threadId, 0, { fresh: true });
     void (keepList ? keepThreadList() : loadThreads()).then(() => {
       // Another computer came to the front meanwhile: this one's logs are
       // caught up when it is back.
       if (app !== client) return;
       const current = getState();
       const catchUp = (threadId: ThreadId, log: ThreadLog) => {
-        // The daemon skipped the gap: no log on screen can follow on from its
-        // own cursor, so each is rebuilt whole (ADR-094).
-        if (info.snapshotRequired && log.loaded) void loadThread(threadId, 0, { fresh: true });
-        // A log that is not live catches up from a confirmed cursor, or whole.
-        else if (log.cached) void catchUpLog(threadId, log);
+        // A log that is not live catches up from a confirmed cursor, or whole. When the
+        // daemon skipped the gap, no log can follow on from its own cursor, so each is
+        // marked to be rebuilt (`outdatedLogs`, ADR-094).
+        if (log.cached) void catchUpLog(threadId, log);
+        // One that is live was read since then.
+        else if (info.snapshotRequired) return;
         // It has the whole gap already, and is still live.
         else if (unbroken.has(threadId) && isLiveLog(log)) return;
         // A live log asks for the gap since its last event on this journal.
@@ -3756,6 +3762,7 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
   const scope = { target: cacheTargetFor(key), hostKey };
   entry.savedPass = passForSaves(key, scope.target, hostKey);
   if (entry.saved.refused) entry.saved = newSavedMarks();
+  if (info.historyReplaced) dropSavedLogs(key, hostKey, entry.savedPass);
   noteWorkOf(key, scope.target, hostKey);
   if (!keepList) {
     entry.listed = false;
@@ -3984,7 +3991,12 @@ async function showSavedBackground(key: MachineKey, app: ReinClient): Promise<Cu
   }
   if (savedReads === 0) showSavedLists();
   else if (saved) savedShowTimer ??= setTimeout(showSavedLists, SAVED_LISTS_WAIT_MS);
-  return saved?.journalId ? { journalId: saved.journalId, seq: saved.cursor } : null;
+  return saved ? seedOf(saved) : null;
+}
+
+/** The cursor a saved list goes on from, with the daemon run that issued it. */
+function seedOf({ journalId, cursor, bootId }: SavedHost): CursorSeed | null {
+  return journalId ? { journalId, seq: cursor, ...(bootId ? { bootId } : {}) } : null;
 }
 
 /** Puts a computer's saved list on its own copy, or in front if it came there meanwhile. */
@@ -4918,7 +4930,8 @@ type SavedMarks = {
   threads: Record<ThreadId, ThreadSummary> | null;
   /** The rest of the saved list, beside the threads. */
   listParts: readonly unknown[];
-  cursor: number;
+  /** The cursor and the daemon run that issued it. */
+  cursor: string | null;
   /**
    * The log last written per thread. Only threads whose log is still in
    * memory are named: a dropped log is forgotten here too, so this never keeps
@@ -4936,7 +4949,7 @@ type SavedMarks = {
 };
 
 function newSavedMarks(): SavedMarks {
-  return { threads: null, listParts: [], cursor: -1, logs: new Map(), logAt: new Map() };
+  return { threads: null, listParts: [], cursor: null, logs: new Map(), logAt: new Map() };
 }
 
 /** The marks of the computer in front; each one behind it keeps its own. */
@@ -5085,9 +5098,7 @@ async function showSavedThreads(
   } catch {
     return null;
   }
-  return saved && showSavedInFront(app, target, saved) && saved.journalId
-    ? { journalId: saved.journalId, seq: saved.cursor }
-    : null;
+  return saved && showSavedInFront(app, target, saved) ? seedOf(saved) : null;
 }
 
 /**
@@ -5260,6 +5271,19 @@ function adoptLiveHost(info: ReadyInfo): void {
   }
   livePass = passForSaves(key, liveTarget, hostKey);
   if (frontSaved.refused) frontSaved = newSavedMarks();
+  if (info.historyReplaced) dropSavedLogs(key, hostKey, livePass);
+}
+
+/**
+ * The computer went back to a backup from before what this device last read of it: the
+ * transcripts kept here can hold turns it no longer has. They are read again as they
+ * are opened. A gap that was only too long to replay drops none (ADR-325).
+ */
+function dropSavedLogs(key: MachineKey | null, hostKey: string | null, pass: Pass | null): void {
+  if (hostKey === null || pass === null) return;
+  void cacheFor(key)
+    ?.dropLogs(hostKey, pass)
+    .catch(() => undefined);
 }
 
 /** Leave to save `key`'s threads, from this hello on; null when none are saved. */
@@ -5454,7 +5478,7 @@ type SavedView = {
   machineId: string | null;
   /** From its hello: a forget since then, in any tab, stops the write. */
   pass: Pass;
-  cursor: { journalId: string | null; seq: number };
+  cursor: ReturnType<ReinClient["cursor"]>;
   slice: MachineSlice;
   /** Threads read ahead and never opened. */
   warm: readonly ThreadId[];
@@ -5494,13 +5518,15 @@ async function writeSaved(
     state.threads !== marks.threads ||
     listParts.length !== marks.listParts.length ||
     listParts.some((part, index) => part !== marks.listParts[index]);
-  if (!listChanged && cursor.seq !== marks.cursor) {
-    marks.cursor = cursor.seq;
-    writes.push(cache.saveCursor(hostKey, cursor.seq, pass));
+  // A cursor is only good with the run that issued it: the two are written together.
+  const at = `${cursor.seq} ${cursor.bootId ?? ""}`;
+  if (!listChanged && at !== marks.cursor) {
+    marks.cursor = at;
+    writes.push(cache.saveCursor(hostKey, cursor.seq, pass, cursor.bootId));
   } else if (listChanged) {
     marks.threads = state.threads;
     marks.listParts = listParts;
-    marks.cursor = cursor.seq;
+    marks.cursor = at;
     writes.push(
       cache.saveHost(
         target,
@@ -5509,6 +5535,7 @@ async function writeSaved(
           journalId: cursor.journalId,
           machineId,
           cursor: cursor.seq,
+          bootId: cursor.bootId,
           threads: Object.values(state.threads).filter(
             (summary) => !pendingIds.has(summary.thread_id),
           ),
@@ -9939,6 +9966,7 @@ export async function loadThreadQueue(threadId: ThreadId): Promise<void> {
         offset,
       });
       if (response.type !== "thread_queue" || refusesNow(app)) return;
+      if (sliceFor(key)?.daemonBootId !== boot) return;
       page = response;
     } catch {
       // The next summary with a newer revision retries this; a toast for a

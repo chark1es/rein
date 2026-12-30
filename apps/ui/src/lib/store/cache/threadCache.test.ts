@@ -913,6 +913,17 @@ describe("ThreadCache", () => {
       expect((await here.loadHost("journal:jrn_a"))?.cursor).toBe(20);
     });
 
+    it("keeps a cursor with the run that issued it (ADR-325)", async () => {
+      const { here } = tabs();
+      await here.saveHost(
+        "machine:m_1",
+        snapshot("journal:jrn_a", { cursor: 50, bootId: "boot_A" }),
+      );
+      expect((await here.loadHost("journal:jrn_a"))?.bootId).toBe("boot_A");
+      await here.saveCursor("journal:jrn_a", 60, undefined, "boot_B");
+      expect(await here.loadHost("journal:jrn_a")).toMatchObject({ cursor: 60, bootId: "boot_B" });
+    });
+
     it("is saved again by both once both know it left the account, and it is back", async () => {
       const { here, there } = tabs();
       await here.reach("machine:m_1", "journal:jrn_a")();

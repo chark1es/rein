@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClientFrame, ResponseBody, ServerFrame } from "@/gen";
 
 import { ReinClient } from "./client";
@@ -10,11 +10,14 @@ import type { CursorSeed, EventEnvelope, ReadyInfo, Transport, TransportHandlers
  */
 
 type Subscribe = Extract<ClientFrame["body"], { type: "subscribe" }>;
+type Hello = Extract<ResponseBody, { type: "hello" }>;
 
 class Daemon implements Transport {
   readonly kind = "mock" as const;
   handlers: TransportHandlers | null = null;
   readonly subscribes: Subscribe[] = [];
+  /** What this daemon's hello says besides. */
+  offers: Partial<Hello> = {};
 
   constructor(
     private readonly journalId: string | null,
@@ -41,6 +44,7 @@ class Daemon implements Transport {
         hosts: [],
         daemon_timezone: "Europe/Berlin",
         ...(this.journalId ? { journal_id: this.journalId } : {}),
+        ...this.offers,
       });
       return;
     }
@@ -264,5 +268,130 @@ describe("snapshot required", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("the run that issued a cursor (ADR-325)", () => {
+  const run = (
+    bootId: string,
+    answer: (subscribe: Subscribe) => ResponseBody,
+    before?: (daemon: Daemon) => void,
+    offers: Partial<Hello> = { resume_boot_ids: true },
+  ) => {
+    const daemon = new Daemon("jrn_a", answer, before);
+    daemon.offers = { daemon_boot_id: bootId, ...offers };
+    return daemon;
+  };
+  /** A first run that issued cursor 90, then `next` in its place. */
+  async function restart(next: Daemon, first = run("boot_A", () => replayed(90))) {
+    const booted = boot([first, next]);
+    booted.client.start();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(booted.client.cursor()).toEqual({ journalId: "jrn_a", seq: 90, bootId: "boot_A" });
+    first.drop();
+    await vi.advanceTimersByTimeAsync(20);
+    return booted;
+  }
+  /** A journal that went back to 80 and has other work up to 125 by now. */
+  const restored = (offers?: Partial<Hello>) =>
+    run(
+      "boot_B",
+      ({ since_boot_id }) =>
+        since_boot_id
+          ? { type: "subscribed", replay_through: 125, snapshot_required: true }
+          : replayed(125),
+      (socket) => socket.emit(100),
+      offers,
+    );
+
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+
+  it("is named to another run, which then says that its history was replaced", async () => {
+    const next = restored();
+    const { client, events, ready } = await restart(next);
+
+    // The first went out with the hello, which had not offered it yet.
+    expect(next.subscribes[0]).not.toHaveProperty("since_boot_id");
+    expect(next.subscribes[1]).toMatchObject({ since_seq: 90, since_boot_id: "boot_A" });
+    expect(ready[1]).toMatchObject({ snapshotRequired: true, resumedFrom: null });
+    // Nothing of the other history was taken for the gap.
+    expect(events).toEqual([]);
+    expect(client.cursor()).toEqual({ journalId: "jrn_a", seq: 125, bootId: "boot_B" });
+    client.stop();
+  });
+
+  it("replays only the gap after an ordinary restart, once", async () => {
+    const next = run(
+      "boot_B",
+      () => replayed(95),
+      (socket) => socket.emit(95),
+    );
+    const { client, events, ready } = await restart(next);
+    expect(events).toEqual([expect.objectContaining({ seq: 95, replayed: true })]);
+    expect(ready[1]).toMatchObject({ snapshotRequired: false, resumedFrom: 90 });
+    expect(client.cursor()).toEqual({ journalId: "jrn_a", seq: 95, bootId: "boot_B" });
+    client.stop();
+  });
+
+  it("asks once where the same run answers, and where none is offered", async () => {
+    const same = run("boot_A", () => replayed(90));
+    const again = await restart(same);
+    expect(same.subscribes).toHaveLength(1);
+    again.client.stop();
+
+    const older = restored({});
+    const { client, ready } = await restart(older);
+    expect(older.subscribes).toHaveLength(1);
+    expect(older.subscribes[0]).not.toHaveProperty("since_boot_id");
+    expect(ready[1]).toMatchObject({ snapshotRequired: false, resumedFrom: 90 });
+    client.stop();
+  });
+
+  it("stays the one that issued it until another has answered", async () => {
+    const first = run("boot_A", () => replayed(90));
+    // Its hello arrives, and the socket goes before it answered.
+    const lost = run("boot_B", () => replayed(0));
+    lost.send = (data) => {
+      const frame = JSON.parse(String(data)) as ClientFrame;
+      if (frame.body.type === "hello") Daemon.prototype.send.call(lost, data);
+      else queueMicrotask(() => lost.drop());
+    };
+    const next = restored();
+    const { client } = boot([first, lost, next]);
+    client.start();
+    await vi.advanceTimersByTimeAsync(1);
+    first.drop();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(next.subscribes.at(-1)).toMatchObject({ since_seq: 90, since_boot_id: "boot_A" });
+    client.stop();
+  });
+
+  it("comes back with a cursor saved on this device", async () => {
+    const next = restored();
+    const { client, ready } = boot([next]);
+    client.seedCursor(
+      Promise.resolve<CursorSeed>({ journalId: "jrn_a", seq: 90, bootId: "boot_A" }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    client.start();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(next.subscribes.at(-1)).toMatchObject({ since_seq: 90, since_boot_id: "boot_A" });
+    expect(ready[0]?.snapshotRequired).toBe(true);
+    client.stop();
+  });
+
+  it("says when the journal ends before the cursor", async () => {
+    const next = run("boot_B", () => ({
+      type: "subscribed",
+      replay_through: 80,
+      snapshot_required: true,
+    }));
+    const { client, ready } = await restart(next);
+    expect(ready[1]?.historyReplaced).toBe(true);
+    client.stop();
+    const longGap = await restart(restored());
+    expect(longGap.ready[1]?.historyReplaced).toBeUndefined();
+    longGap.client.stop();
   });
 });
