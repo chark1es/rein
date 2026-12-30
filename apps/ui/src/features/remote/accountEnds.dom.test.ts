@@ -12,12 +12,13 @@ vi.mock("@/lib/store/appStore", () => ({
   bringMachineToFront: () => false,
   focusMachine: () => false,
   releaseMachine: () => undefined,
-  pushToast: () => undefined,
+  pushToast: toast,
   navigate: () => undefined,
   getState: () => ({ focus: null, elsewhere: {}, connection: { status: "offline" } }),
   restartConnection: () => undefined,
 }));
 const reload = vi.hoisted(() => vi.fn());
+const toast = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/platform/staleChunks", async (original) => ({
   ...(await original<typeof import("@/lib/platform/staleChunks")>()),
   reloadPage: reload,
@@ -276,6 +277,26 @@ describe("a window whose session ends after somebody else signed in", { timeout:
     const after = await stored();
     expect(after).toEqual({ ...before, local: expect.objectContaining(before.local) });
     expect(two.signedOutElsewhere()).toBe(false);
+  });
+
+  it("removes no computer of the next account's by halves, and offers to load the window again", async () => {
+    const one = await signedIn("a");
+    const two = await openWindow();
+    await two.loadConnectClient();
+    await two.signOut();
+    await signIn(two, "b");
+    await store(two, "b");
+    const before = await stored();
+
+    toast.mockClear();
+    one.removeMachine("m_b");
+    expect(toast).toHaveBeenCalledTimes(1);
+    const asked = toast.mock.calls[0]?.[0] as { title: string; action: { onClick: () => void } };
+    expect(asked.title).toBe("Reload this window first");
+    expect(await stored()).toEqual({ ...before, local: expect.objectContaining(before.local) });
+    expect(reload).not.toHaveBeenCalled();
+    asked.action.onClick();
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 
   it("does so too when the other one signed in over it, without a sign-out", async () => {

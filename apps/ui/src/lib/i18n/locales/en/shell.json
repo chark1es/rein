@@ -919,6 +919,10 @@
     "form": "Typed in a form",
     "discard": "Discard"
   },
+  "leftOver": {
+    "title": "Reload this window first",
+    "description": "You signed out in another window after this one was loaded, so nothing was changed. Reload it, then try again."
+  },
   "unreadable": {
     "line_one": "{{count, number}} conversation could not be read",
     "line_other": "{{count, number}} conversations could not be read",

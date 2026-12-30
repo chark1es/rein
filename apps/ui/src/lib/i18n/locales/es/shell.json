@@ -950,6 +950,10 @@
     "form": "Escrito en un formulario",
     "discard": "Descartar"
   },
+  "leftOver": {
+    "title": "Primero vuelve a cargar esta ventana",
+    "description": "Cerraste sesión en otra ventana después de cargar esta, así que no se cambió nada. Vuelve a cargarla e inténtalo de nuevo."
+  },
   "unreadable": {
     "line_one": "No se pudo leer {{count, number}} conversación",
     "line_many": "No se pudieron leer {{count, number}} conversaciones",

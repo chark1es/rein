@@ -1151,6 +1151,8 @@ async function finishCallback(
     if (readPendingLogin()?.state !== state) return null;
     await establish(pending.connectUrl, result.tokens, result.user, result.device);
     clearPendingLogin(state);
+    // The redirect loads the page again; the link leaves this one as it is.
+    if (deepLink && isLeftOver()) reloadPage();
     return pending.returnTo;
   } catch (failure) {
     // A sign-in that was given up reports nothing and replaces no key.
@@ -2808,6 +2810,22 @@ export async function activateMachine(machineId: string): Promise<boolean> {
 }
 
 /**
+ * Whether this window is left over from a session that ended in another one. What is
+ * stored of a computer is the next session's then, and would stay: the person is asked
+ * to load the window again, and nothing is changed (ADR-321).
+ */
+function asksForReload(): boolean {
+  if (!isLeftOver()) return false;
+  pushToast({
+    variant: "info",
+    title: i18n.t("shell:leftOver.title"),
+    description: i18n.t("shell:leftOver.description"),
+    action: { label: i18n.t("common:crash.reload"), onClick: () => reloadPage() },
+  });
+  return true;
+}
+
+/**
  * Removes the computer in front from this device (ADR-115): it is no longer
  * connected here, its saved threads go (ADR-094), and another connected
  * computer comes to the front. It stays on the account and on every other
@@ -2831,6 +2849,7 @@ export function forgetMachine(
  * in the background. Its saved threads go with it (ADR-094).
  */
 export function removeMachine(machineId: string): void {
+  if (asksForReload()) return;
   forgetSavedMachine(machineId);
   removeMachineHere(machineId);
   void forgetSavedTarget(`machine:${machineId}`);

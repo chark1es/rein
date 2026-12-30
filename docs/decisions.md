@@ -23709,6 +23709,8 @@ deletes reads it again and decides.
   transaction, so nothing that waited since before the sign-out reads, writes or deletes either. The list of what was
   not sent shows nothing there. A sign-in in that window opens the rest of the storage at once, and loads the page
   again for the databases, asking first where words would be lost. Until then nothing is stored there, and it says so.
+  Removing a computer or replacing the pairing in such a window changes nothing: it asks to load the window again
+  first, since what is stored could not go along.
   The claims on waiting replies stay open to it: they name a reply and nobody, and keep it from being sent twice.
 - **A switched-off computer is disconnected, and its threads and unsent work stay.** Only Remove on this device
   deletes them.
