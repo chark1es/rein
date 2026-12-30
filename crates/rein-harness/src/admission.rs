@@ -76,26 +76,26 @@ impl Admission {
         }
     }
 
-    /// The execution has ended and none of our writes remain in the
-    /// persistent inbox. A user message in history confirms delivery
-    /// *before* this completion. Silence is not a refusal: the daemon will
-    /// mark any unanswered writes uncertain when it receives the end.
-    pub(crate) fn settle_idle(&mut self, delivered: &HashSet<String>) -> Vec<HarnessEvent> {
+    /// History confirms delivery inside the execution we already finished.
+    /// Keep its completion until any later executions have been recovered.
+    pub(crate) fn confirm_delivered(&mut self, delivered: &HashSet<String>) -> Vec<HarnessEvent> {
         debug_assert!(self.persistent_inbox && self.holds());
         let mut events = Vec::new();
-        for (id, tag) in std::mem::take(&mut self.pending) {
-            if delivered.contains(&id) {
-                events.push(HarnessEvent::SteerReceipt {
-                    steer_id: tag,
-                    accepted: true,
-                });
+        self.pending.retain(|(id, tag)| {
+            if !delivered.contains(id) {
+                return true;
             }
-        }
-        events.extend(self.release());
+            events.push(HarnessEvent::SteerReceipt {
+                steer_id: tag.clone(),
+                accepted: true,
+            });
+            false
+        });
         events
     }
 
-    /// The transport closed. Release any held completion after the receipts.
+    /// The transport closed or the persistent inbox is empty and idle.
+    /// Unanswered persistent writes stay uncertain when the daemon sees the end.
     pub(crate) fn close(&mut self) -> Vec<HarnessEvent> {
         let mut events = self.finish_pending();
         events.extend(self.release());

@@ -894,19 +894,7 @@ impl StreamContext {
             {
                 return Ok(None);
             }
-            let segment = &messages[index + 1..];
-            let count = segment
-                .iter()
-                .take_while(|message| message["type"] != "idle")
-                .count();
-            match lock(&self.parser).history_matches(&messages[index], &segment[..count]) {
-                Some(true) => return Ok(history_end(messages, None)),
-                Some(false) => return Ok(None),
-                None if messages[index]["time"]["created"].as_f64() == Some(since as f64) => {
-                    return Ok(None);
-                }
-                None => {}
-            }
+            return Ok(lock(&self.parser).open_history_end(&messages[index..], since));
         }
         Ok(history_end(messages, since_ms))
     }
@@ -1271,6 +1259,118 @@ mod tests {
         assert!(fake.count("/api/event") >= 2);
     }
 
+    async fn idle_history(parser: OpenCodeParser, history: Vec<Value>) -> StreamContext {
+        let fake = fake(Arc::new(move |path, _| match path {
+            "/api/session/active" => Reply::Json(200, json!({"data":{}})),
+            "/api/session/ses_own/message" => page(history.clone()),
+            _ => page(vec![]),
+        }))
+        .await;
+        let (tx, _rx) = mpsc::channel(1);
+        StreamContext {
+            http: reqwest::Client::new(),
+            base_url: fake.url.clone(),
+            password: "pw".into(),
+            parser: Arc::new(Mutex::new(parser)),
+            subagents: Arc::default(),
+            rules: Arc::new(SessionRules::new(
+                reqwest::Client::new(),
+                fake.url,
+                "pw".into(),
+                "/work".into(),
+                tx.downgrade(),
+            )),
+            timing: timing(),
+        }
+    }
+
+    #[tokio::test]
+    async fn missed_ends_restore_the_open_reply_then_each_steer_in_order() {
+        for (ids, count) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
+            let mut parser = OpenCodeParser::new();
+            parser.adopt_session(OWN);
+            parser.begin_send(100);
+            parser.push_value(&ev(
+                "session.execution.started",
+                json!({"sessionID":OWN,"executionID":"run0"}),
+            ));
+            parser.push_value(&ev(
+                "session.text.delta",
+                json!({"sessionID":OWN,"assistantMessageID":"a0","delta":"open"}),
+            ));
+            let mut history = Vec::new();
+            for run in (0..=count).rev() {
+                let mut end = idle("succeeded", 200 + run);
+                end["id"] = json!(format!("idle{run}"));
+                if ids {
+                    end["executionID"] = json!(format!("run{run}"));
+                }
+                history.push(end);
+                let reply = if run == 0 {
+                    "open tail".into()
+                } else {
+                    format!("reply{run}")
+                };
+                history.push(json!({"id":format!("a{run}"),"type":"assistant",
+                    "content":[{"type":"text","text":reply}]}));
+                history.push(json!({"id":format!("u{run}"),"type":"user"}));
+            }
+            let mut expected = vec![" tail".to_string()];
+            for run in 1..=count {
+                parser
+                    .admission
+                    .begin(format!("u{run}"), format!("tag{run}"));
+                expected.extend([format!("tag{run}"), format!("reply{run}")]);
+            }
+            let ctx = idle_history(parser, history).await;
+            let mut events = reconcile_now(&ctx).await.unwrap();
+            assert!(ended(&events).is_empty());
+            assert!(lock(&ctx.parser).held_inbox().is_some());
+            events.extend(reconcile_now(&ctx).await.unwrap());
+            let restored: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    HarnessEvent::TextDelta { text } => Some(text.clone()),
+                    HarnessEvent::SteerReceipt {
+                        steer_id,
+                        accepted: true,
+                    } => Some(steer_id.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(restored, expected);
+            assert_eq!(ended(&events), [TurnStatus::Completed]);
+            assert!(is_end(events.last().unwrap()));
+            assert!(lock(&ctx.parser).take_reconcile_request().is_none());
+        }
+    }
+
+    #[test]
+    fn a_full_failed_page_without_a_receipt_leaves_delivery_uncertain_and_stops_polling() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        parser.admission.begin("steer".into(), "tag".into());
+        parser.push_value(&own("session.execution.succeeded"));
+        let mut page = vec![idle("failed", 500)];
+        page.resize(HISTORY_PAGE, json!({"type":"assistant","id":"unrelated"}));
+        for _ in 0..2 {
+            assert!(parser.settle_inbox_history(&page).is_empty());
+        }
+        let events = parser.settle_inbox_history(&page);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                HarnessEvent::Notice { .. },
+                HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Completed,
+                    ..
+                }
+            ]
+        ));
+        assert!(parser.take_reconcile_request().is_none());
+    }
+
     #[tokio::test]
     async fn a_steer_delivered_and_finished_while_disconnected_recovers_its_own_run() {
         for (outcome, status) in [
@@ -1302,28 +1402,7 @@ mod tests {
                 json!({"type":"idle","id":"previous","outcome":"succeeded"}),
                 json!({"type":"assistant","content":[{"type":"text","text":"old answer"}]}),
             ];
-            let fake = fake(Arc::new(move |path, _| match path {
-                "/api/session/active" => Reply::Json(200, json!({"data":{}})),
-                "/api/session/ses_own/message" => page(history.clone()),
-                _ => page(vec![]),
-            }))
-            .await;
-            let (tx, _rx) = mpsc::channel(1);
-            let ctx = StreamContext {
-                http: reqwest::Client::new(),
-                base_url: fake.url.clone(),
-                password: "pw".into(),
-                parser: Arc::new(Mutex::new(parser)),
-                subagents: Arc::default(),
-                rules: Arc::new(SessionRules::new(
-                    reqwest::Client::new(),
-                    fake.url,
-                    "pw".into(),
-                    "/work".into(),
-                    tx.downgrade(),
-                )),
-                timing: timing(),
-            };
+            let ctx = idle_history(parser, history).await;
             let events = reconcile_now(&ctx).await.unwrap();
             assert!(
                 matches!(events.as_slice(), [
