@@ -10111,16 +10111,18 @@ export function startRunning(startId: string): boolean {
 /**
  * Waits after a start lost its answer: resolves `true` once the daemon's
  * `thread_upserted` has replaced the row, or `false` when the start can be
- * asked again (the connection is up; after a disconnect, after a short pause).
+ * asked again (the connection is up, and to the start's own computer; after a
+ * disconnect, after a short pause).
  */
 function untilStartCanResend(
   key: MachineKey | null,
   tempId: ThreadId,
   immediate: boolean,
+  isItsComputer: () => boolean = () => true,
 ): Promise<boolean> {
   const settled = () =>
     !(sliceFor(key)?.pendingCreates ?? []).some((pending) => pending.tempId === tempId);
-  const online = () => sliceFor(key)?.connection.status === "online";
+  const online = () => sliceFor(key)?.connection.status === "online" && isItsComputer();
   if (settled()) return Promise.resolve(true);
   if (immediate && online()) return Promise.resolve(false);
   return new Promise((resolve) => {
@@ -10274,6 +10276,10 @@ async function runStart(
     return { ok: false, error: route.error };
   }
   const { machine: key, client: app } = route;
+  // At a plain address another computer can answer later. It knows nothing of this
+  // start, and would run it a second time (ADR-062).
+  const startedOn = unprovenOwners.get(app);
+  const isItsComputer = () => unprovenOwners.get(app) === startedOn;
   // Where new chats and this project start next is decided by choices the
   // person makes, at the moment they make them (ADR-134), never by a reply:
   // pressing Start is one only for the start screen's own draft (or no
@@ -10367,6 +10373,16 @@ async function runStart(
       ),
     });
   };
+  let saidOther = false;
+  const waitsForItsComputer = () => {
+    if (saidOther) return;
+    saidOther = true;
+    pushToast({
+      variant: "info",
+      title: i18n.t("shell:start.stillStarting", { host: hostName() }),
+      description: i18n.t("shell:start.otherComputerHint"),
+    });
+  };
   const done = (): StartThreadResult => {
     if (
       input.fromDraft &&
@@ -10379,6 +10395,11 @@ async function runStart(
   };
 
   for (;;) {
+    if (!isItsComputer()) {
+      waitsForItsComputer();
+      if (await untilStartCanResend(key, tempId, false, isItsComputer)) return done();
+      continue;
+    }
     try {
       const create: ClientRequest = {
         type: "create_thread",
@@ -10409,7 +10430,10 @@ async function runStart(
               thread: create,
             }
           : create,
-        input.worktree || input.pull ? { timeoutMs: WORKTREE_START_TIMEOUT_MS } : {},
+        {
+          ...(input.worktree || input.pull ? { timeoutMs: WORKTREE_START_TIMEOUT_MS } : {}),
+          ...(startedOn === undefined ? {} : { isForDaemon: isItsComputer }),
+        },
       );
       if (response.type === "thread_created") {
         reconcileCreatedThread(key, tempId, response.thread_id, response.summary);
@@ -10418,7 +10442,9 @@ async function runStart(
     } catch (error) {
       const proto = toProtoError(error);
       const timedOut = clientSource(proto)?.kind === "requestTimeout";
-      if (startId !== undefined && startIdsSupported() && outcomeUnknown(error)) {
+      // What the computer that answers there now supports says nothing of the first one.
+      const isKeyed = startId !== undefined && (startIdsSupported() || !isItsComputer());
+      if (isKeyed && outcomeUnknown(error)) {
         // The daemon may have the start, or may finish it later: ask again
         // with the same id rather than guess. It joins or answers it.
         stillStarting(timedOut);

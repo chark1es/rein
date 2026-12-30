@@ -4158,3 +4158,84 @@ describe("leaving the IDE's own page", () => {
     expect(getState().ui.layout.view).toBe("thread");
   });
 });
+
+describe("a start at a plain address (ADR-062)", () => {
+  afterEach(() => {
+    fake.request.mockReset();
+    fake.request.mockImplementation(async () => fake.response.current);
+  });
+
+  it("waits for its own computer when another one answers at that address", async () => {
+    const setConnection = (status: "online" | "offline") => {
+      const state = getState();
+      store.setState({ ...state, connection: { ...state.connection, status } });
+    };
+    /** A daemon with this journal answers at the address. */
+    const answers = (journalId: string) => {
+      fake.ready.current?.({
+        reconnected: false,
+        hosts: [hostSummary("start_host")],
+        localHostId: "start_host",
+        daemonTimezone: "",
+        threadLifecycle: 5,
+        serverVersion: "test",
+        selfUpdate: null,
+        deviceId: "device_test",
+        daemonMachineId: null,
+        journalId,
+        snapshotRequired: false,
+        resumedFrom: null,
+        followedThreads: null,
+        daemonBootId: null,
+      });
+      setConnection("online");
+    };
+    const starts = () =>
+      fake.request.mock.calls.filter(
+        ([body]) => (body as { type: string }).type === "create_thread",
+      );
+    let isLost = true;
+    fake.request.mockImplementation(async (body: unknown) => {
+      const asked = body as { type: string; start_id: string };
+      if (asked.type !== "create_thread") return { type: "threads", threads: [] };
+      if (!isLost) {
+        const summary = {
+          ...threadSummary({ threadId: "th_first", host: "start_host" }),
+          start_id: asked.start_id,
+        };
+        return { type: "thread_created", thread_id: "th_first", turn_id: "turn_1", summary };
+      }
+      setConnection("offline");
+      throw new ReinRequestError(clientProto("internal", "closed"));
+    });
+    restartConnection();
+    answers("jrn_first");
+    const started = startThread({
+      host: "start_host",
+      harness: "claude_code",
+      workspacePath: "/tmp/project",
+      model: "default",
+      prompt: "one draft",
+      startId: "start-elsewhere",
+    });
+    await vi.waitFor(() => expect(starts()).toHaveLength(1));
+
+    isLost = false;
+    answers("jrn_second");
+    // It says so instead of asking the second one.
+    await vi.waitFor(
+      () =>
+        expect(shownToasts().map(({ description }) => description)).toContainEqual(
+          expect.stringContaining("Another computer answers at this address"),
+        ),
+      { timeout: 5_000 },
+    );
+    expect(starts()).toHaveLength(1);
+    expect(getState().pendingCreates).toMatchObject([{ startId: "start-elsewhere" }]);
+
+    answers("jrn_first");
+    expect(await started).toEqual({ ok: true });
+    expect(starts()).toHaveLength(2);
+    expect(getState().threads.th_first).toBeDefined();
+  });
+});
