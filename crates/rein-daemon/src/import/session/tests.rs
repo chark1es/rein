@@ -1403,3 +1403,38 @@ async fn an_invisible_claude_sidechain_cannot_claim_the_main_transcripts_id() {
     assert_eq!(f.import.status().await.unwrap().imported, 1);
     f.manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn refusing_a_replacement_refreshes_the_project_even_with_an_unchanged_stamp() {
+    let f = Fixture::new().await;
+    let other = f.home.join("code/web");
+    std::fs::create_dir(&other).unwrap();
+    let path = f.claude("copy", Some("T"), "Help", 10);
+    let stamp = std::fs::metadata(&path).unwrap();
+    let found = f.find(Some("T")).await.unwrap();
+    f.claude_in(&other, "copy", Some("T"), "Help", 10);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), stamp.len());
+    let file = File::options().write(true).open(&path).unwrap();
+    file.set_modified(stamp.modified().unwrap()).unwrap();
+    assert_eq!(
+        f.import.import_session(found).await.unwrap_err().code,
+        ProtoErrorCode::Conflict
+    );
+    let scan = f.import.scan().await;
+    assert_eq!(scan.projects.len(), 1);
+    let key = format!("path:{}", other.display());
+    assert_eq!(scan.projects[0].key, key);
+    // A second replacement cannot even be parsed. Clear that preview too.
+    let found = f
+        .import
+        .find_session(&key, Some("T"), &f.caller)
+        .await
+        .unwrap();
+    let body = std::fs::read(&path).unwrap();
+    std::fs::write(&path, vec![b' '; body.len()]).unwrap();
+    file.set_modified(stamp.modified().unwrap()).unwrap();
+    assert!(f.import.import_session(found).await.is_err());
+    assert!(f.import.scan().await.projects.is_empty());
+    assert_eq!(f.threads().await, 0);
+    f.manager.shutdown().await;
+}

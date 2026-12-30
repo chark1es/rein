@@ -1267,6 +1267,8 @@ async fn add_project(projects: &ProjectService, path: String, name: &str) -> Opt
         .map(|error| format!("Could not add {name}: {}", error.message))
 }
 
+type Prepared = (NewImportedThread, Option<&'static str>);
+
 /// Parses one transcript into the thread it becomes, with every check an
 /// import makes. `None` when it has nothing importable.
 async fn prepare(
@@ -1275,16 +1277,28 @@ async fn prepare(
     home: &Path,
     remaining: &mut u64,
     cache: &cache::HeadCache,
-) -> Result<Option<(NewImportedThread, Option<&'static str>)>, ImportFailure> {
+) -> Result<Option<Prepared>, ImportFailure> {
+    let result = prepare_thread(file, host, home, remaining).await;
+    // A replacement can have the cached size and timestamp, even if it
+    // now fails before supplying a session id or an identifiable checkout.
+    if !matches!(result, Ok(Some(_))) {
+        cache.forget(&file.candidate);
+    }
+    result
+}
+
+async fn prepare_thread(
+    file: &ConversationFile,
+    host: &HostId,
+    home: &Path,
+    remaining: &mut u64,
+) -> Result<Option<Prepared>, ImportFailure> {
     // Parsing streams a whole transcript from disk. It runs off the async
     // runtime, the same way a discovery scan does, so a long conversation
     // cannot hold a worker thread that other requests need.
     let path = file.candidate.path.clone();
     let source = file.candidate.source;
-    let parsed = match parse_off_runtime(source, path, remaining, file.codex_names.clone()).await {
-        Ok(parsed) => parsed,
-        Err(failure) => return Err(failure),
-    };
+    let parsed = parse_off_runtime(source, path, remaining, file.codex_names.clone()).await?;
     // A replacement file may name a different checkout than discovery did.
     let cwd = parsed.cwd.clone();
     let home = home.to_path_buf();
@@ -1328,7 +1342,6 @@ async fn prepare(
         file.candidate.size,
     );
     if file.identity != Some(blake3::hash(claim_key.as_bytes())) {
-        cache.forget(&file.candidate);
         return Err(ImportFailure::Skipped(SkipReason::DifferentSession));
     }
     let warning = parsed.skipped_folder.then_some(FOLDER_WARNING);
