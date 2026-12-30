@@ -119,11 +119,9 @@ enum Renames {
 struct DiffPolicy {
     /// `diff.renames` (on unless set false, as in git since 2.9).
     renames: Renames,
-    /// `diff.ignoreSubmodules`, as the option that applies it (none for
-    /// `none` or unset: plumbing then honours each submodule's own `ignore`).
-    ignore_submodules: &'static [&'static str],
     /// `core.autocrlf` is `true` or `input`: any text file may be converted.
     autocrlf: bool,
+    reuse: bool,
 }
 
 impl DiffPolicy {
@@ -131,8 +129,8 @@ impl DiffPolicy {
     /// as one git may convert (which only costs a read).
     const UNKNOWN: Self = Self {
         renames: Renames::On,
-        ignore_submodules: &[],
         autocrlf: true,
+        reuse: false,
     };
 
     fn read(dir: &Path, limit: Duration) -> Self {
@@ -140,7 +138,7 @@ impl DiffPolicy {
         config.args([
             "config",
             "--get-regexp",
-            r"^(diff\.(renames|ignoresubmodules)|core\.autocrlf)$",
+            r"^(diff\.renames|core\.(autocrlf|checkstat|trustctime))$",
         ]);
         match run_raw_command(&mut config, limit) {
             Ok((status, stdout, _)) if status.success() => {
@@ -158,8 +156,8 @@ impl DiffPolicy {
     fn parse(text: &str) -> Self {
         let mut policy = Self {
             renames: Renames::On,
-            ignore_submodules: &[],
             autocrlf: false,
+            reuse: true,
         };
         for line in text.lines() {
             let (key, value) = match line.split_once(' ') {
@@ -175,13 +173,9 @@ impl DiffPolicy {
                         _ => Renames::On,
                     };
                 }
-                "diff.ignoresubmodules" => {
-                    policy.ignore_submodules = match lower.as_deref() {
-                        Some("untracked") => &["--ignore-submodules=untracked"],
-                        Some("dirty") => &["--ignore-submodules=dirty"],
-                        Some("all") => &["--ignore-submodules=all"],
-                        _ => &[],
-                    };
+                "core.checkstat" if lower.as_deref() != Some("default") => policy.reuse = false,
+                "core.trustctime" if lower.as_deref().is_some_and(config_false) => {
+                    policy.reuse = false
                 }
                 "core.autocrlf" => {
                     policy.autocrlf = match lower.as_deref() {
@@ -229,12 +223,6 @@ impl ReadIndex {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
-    /// Options for every plumbing read of the working tree: the
-    /// `diff.ignoreSubmodules` porcelain applies by itself.
-    pub(crate) fn worktree_args(&self) -> &'static [&'static str] {
-        self.policy.ignore_submodules
-    }
-
     /// The rename detection porcelain `git diff` applies by itself
     /// (`diff.renames`): a moved file staged with `add -N` is one rename.
     pub(crate) fn rename_args(&self) -> &'static [&'static str] {
@@ -262,7 +250,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// The checkout's index file, absolute.
-fn index_path(dir: &Path, limit: Duration) -> Option<PathBuf> {
+pub(crate) fn index_path(dir: &Path, limit: Duration) -> Option<PathBuf> {
     let mut lookup = command(dir);
     lookup.args(["rev-parse", "--path-format=absolute", "--git-path", "index"]);
     let (status, stdout, _) = run_raw_command(&mut lookup, limit).ok()?;
@@ -346,6 +334,115 @@ fn fault() -> Option<Fault> {
 /// index's mtime (a read-only mount, where git could not save a refresh
 /// either). The caller then reads the porcelain way.
 pub(crate) fn refreshed_index(dir: &Path, budget: Duration) -> Option<ReadIndex> {
+    refresh(dir, budget, true)
+}
+
+/// A passive read never contends with a writer for the real index lock.
+pub(crate) fn private_index(dir: &Path, budget: Duration) -> Option<ReadIndex> {
+    refresh(dir, budget, false)
+}
+
+// A private refresh is useful on the next read too. Cache the two index
+// images, never a list of changed files. Git still stats the worktree on
+// every read, including the racily-clean check against the private mtime.
+// Bytes keep the cache bounded and leave no files behind on daemon exit.
+const CACHE_BYTES: usize = 32 * 1024 * 1024;
+const CACHE_SLOTS: usize = 16;
+struct CachedRefresh {
+    index: PathBuf,
+    source: Stamp,
+    original: Vec<u8>,
+    refreshed: Vec<u8>,
+    modified: SystemTime,
+}
+
+static PRIVATE: Mutex<Vec<std::sync::Arc<CachedRefresh>>> = Mutex::new(Vec::new());
+
+fn image(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let size = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if size > CACHE_BYTES / 2 {
+        return None;
+    }
+    let mut bytes = vec![0; size];
+    file.take(size as u64).read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn seed(index: &Path, path: &Path) -> Option<(Stamp, Stamp)> {
+    use std::io::Write;
+    let source = Stamp::of(index).ok()?;
+    let cached = PRIVATE
+        .lock()
+        .ok()?
+        .iter()
+        .find(|item| item.index == index && item.source == source)?
+        .clone();
+    if image(index)? != cached.original {
+        return None;
+    }
+    let mut options = std::fs::File::options();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut copy = options.create_new(true).write(true).open(path).ok()?;
+    let write = copy
+        .write_all(&cached.refreshed)
+        .and_then(|()| copy.set_modified(cached.modified));
+    drop(copy);
+    if write.is_ok()
+        && let Ok(stamp) = Stamp::of(path)
+        && stamp.modified == Some(cached.modified)
+        && Stamp::of(index).ok() == Some(source)
+    {
+        return Some((source, stamp));
+    }
+    let _ = std::fs::remove_file(path);
+    None
+}
+
+fn remember(
+    dir: &Path,
+    index: &Path,
+    source: Stamp,
+    private: &Path,
+    initial: Stamp,
+    limit: Duration,
+) -> Option<()> {
+    let after = Stamp::of(private).ok()?;
+    if initial == after
+        || source.size > CACHE_BYTES as u64 / 2
+        || after.size > CACHE_BYTES as u64 / 2
+        || !same_entries(dir, index, private, limit)
+    {
+        return None;
+    }
+    let item = CachedRefresh {
+        index: index.to_owned(),
+        source,
+        original: image(index)?,
+        refreshed: image(private)?,
+        modified: after.modified?,
+    };
+    if Stamp::of(index).ok() != Some(source) || Stamp::of(private).ok() != Some(after) {
+        return None;
+    }
+    let mut cache = PRIVATE.lock().ok()?;
+    cache.retain(|old| old.index != index);
+    cache.push(std::sync::Arc::new(item));
+    while cache.len() > CACHE_SLOTS
+        || cache
+            .iter()
+            .map(|i| i.original.len() + i.refreshed.len())
+            .sum::<usize>()
+            > CACHE_BYTES
+    {
+        cache.remove(0);
+    }
+    Some(())
+}
+
+fn refresh(dir: &Path, budget: Duration, publish: bool) -> Option<ReadIndex> {
     let started = Instant::now();
     let refresh_by = started + budget / 2;
     let left = || refresh_by.saturating_duration_since(Instant::now());
@@ -368,7 +465,14 @@ pub(crate) fn refreshed_index(dir: &Path, budget: Duration) -> Option<ReadIndex>
     // A filesystem without hard links (FAT, some network shares) gets a
     // copy: still private, but it is never swapped in. A link is the same
     // file as the index, so it is the version it was linked from.
-    let linked = if links && std::fs::hard_link(&index, &read.path).is_ok() {
+    let cached = if publish || !policy.reuse {
+        None
+    } else {
+        seed(&index, &read.path)
+    };
+    let linked = if cached.is_some() {
+        None
+    } else if links && std::fs::hard_link(&index, &read.path).is_ok() {
         Some(Stamp::of(&read.path).ok())
     } else {
         copy_keeping_mtime(&index, &read.path).ok()?;
@@ -398,8 +502,15 @@ pub(crate) fn refreshed_index(dir: &Path, budget: Duration) -> Option<ReadIndex>
     if !read.refreshed {
         tracing::debug!("a status read's index refresh did not finish; reading unrefreshed");
     }
-    if let (true, Some(Some(stamp))) = (read.refreshed, linked) {
+    if publish && let (true, Some(Some(stamp))) = (read.refreshed, linked) {
         save_refresh(dir, &index, stamp, &read.path, left());
+    } else if !publish
+        && policy.reuse
+        && read.refreshed
+        && let Some((source, initial)) =
+            cached.or_else(|| linked.flatten().map(|stamp| (stamp, stamp)))
+    {
+        let _ = remember(dir, &index, source, &read.path, initial, left());
     }
     Some(read)
 }
@@ -475,12 +586,64 @@ fn entries(dir: &Path, index: &Path, limit: Duration) -> Option<Vec<u8>> {
     }
 }
 
+// Unlike ls-files --stage, an intent-to-add entry is absent from this
+// diff. Together the two views distinguish it from a staged empty blob.
+fn visible(dir: &Path, index: &Path, limit: Duration) -> Option<Vec<u8>> {
+    let mut diff = command(dir);
+    diff.env("GIT_INDEX_FILE", index).args([
+        "diff",
+        "--cached",
+        "--ita-invisible-in-index",
+        "--no-renames",
+        "--raw",
+        "--no-abbrev",
+        "--no-relative",
+        "--ignore-submodules=none",
+        "-z",
+    ]);
+    let (status, bytes, _) = run_raw_command(&mut diff, limit).ok()?;
+    status.success().then_some(bytes)
+}
+
 /// A private name for one version of an index: a hard link, or a copy with
 /// the index's mtime where the filesystem takes no links. Removed on drop.
 #[derive(Debug)]
 struct KeptIndex(PathBuf);
 
 impl KeptIndex {
+    fn matches(&self, index: &Path) -> bool {
+        use std::io::Read;
+        let (Ok(a), Ok(b)) = (Stamp::of(&self.0), Stamp::of(index)) else {
+            return false;
+        };
+        #[cfg(unix)]
+        if a == b {
+            return true;
+        }
+        // A filesystem without links gives the backup a different inode.
+        if a.size != b.size || a.modified != b.modified {
+            return false;
+        }
+        let (Ok(mut original), Ok(mut current)) =
+            (std::fs::File::open(&self.0), std::fs::File::open(index))
+        else {
+            return false;
+        };
+        let (mut first, mut second) = ([0; 8192], [0; 8192]);
+        let mut left = a.size;
+        while left > 0 {
+            let n = left.min(8192) as usize;
+            if original.read_exact(&mut first[..n]).is_err()
+                || current.read_exact(&mut second[..n]).is_err()
+                || first[..n] != second[..n]
+            {
+                return false;
+            }
+            left -= n as u64;
+        }
+        Stamp::of(index).ok() == Some(b)
+    }
+
     fn of(index: &Path) -> Option<Self> {
         let kept = Self(private_path(index));
         // One a crashed daemon with this same process id left behind.
@@ -519,6 +682,111 @@ fn place(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+// Parse only ordinary stage-zero entries. For a sparse, unmerged or
+// otherwise ambiguous index we keep the conservative refusal.
+fn by_path(listing: &[u8]) -> Option<HashMap<&[u8], &[u8]>> {
+    let mut paths = HashMap::new();
+    for line in listing
+        .split(|&byte| byte == 0)
+        .filter(|line| !line.is_empty())
+    {
+        let tab = line.iter().position(|&byte| byte == b'\t')?;
+        let info = line[..tab].strip_prefix(b"H ")?;
+        let path = &line[tab + 1..];
+        if !info.ends_with(b" 0") || path.is_empty() || paths.insert(path, info).is_some() {
+            return None;
+        }
+    }
+    Some(paths)
+}
+
+// Rebuild only entries whose staged contents are still our own. The
+// candidate starts at the latest index so a hook's changes remain staged.
+// Listing it again also catches file/directory collisions and case folding.
+fn restore_paths(
+    dir: &Path,
+    index: &Path,
+    before: &KeptIndex,
+    expected: &[u8],
+    staged: &[u8],
+    current: &[u8],
+    left: impl Fn() -> Duration,
+) -> Option<KeptIndex> {
+    let original = entries(dir, &before.0, left())?;
+    let before = by_path(&original)?;
+    let expected = by_path(expected)?;
+    let staged = by_path(staged)?;
+    let mut desired = by_path(current)?;
+    let mut input = Vec::new();
+    // An intent-to-add entry is listed like a staged empty blob. Do not
+    // reconstruct or remove it using --index-info, which loses that flag.
+    let mut hash = command(dir);
+    hash.args(["hash-object", "--stdin"])
+        .stdin(std::process::Stdio::null());
+    let (status, out, _) = run_raw_command(&mut hash, left()).ok()?;
+    if !status.success() {
+        return None;
+    }
+    let empty = out
+        .strip_suffix(b"\n")
+        .filter(|oid| matches!(oid.len(), 40 | 64))?;
+    let remove = format!("0 {}\t", "0".repeat(empty.len()));
+    let changed = before
+        .keys()
+        .chain(staged.keys().filter(|path| !before.contains_key(*path)));
+    for &path in changed {
+        let old = before.get(path).copied();
+        let ours = staged.get(path).copied();
+        if old == ours || expected.get(path).copied() != ours || desired.get(path).copied() != ours
+        {
+            continue;
+        }
+        if [old, ours]
+            .into_iter()
+            .flatten()
+            .any(|info| info.split(|&b| b == b' ').nth(1) == Some(empty))
+        {
+            return None;
+        }
+        if let Some(info) = old {
+            input.extend_from_slice(info);
+            input.push(b'\t');
+            desired.insert(path, info);
+        } else {
+            input.extend_from_slice(remove.as_bytes());
+            desired.remove(path);
+        }
+        input.extend_from_slice(path);
+        input.push(0);
+    }
+    if input.is_empty() {
+        return None;
+    }
+    let candidate = KeptIndex::of(index)?;
+    let root = super::toplevel_within(dir, left())?;
+    let mut update = command(&root);
+    update
+        .env("GIT_INDEX_FILE", &candidate.0)
+        .args(REFRESH_CONFIG)
+        .args(["update-index", "-z", "--index-info"]);
+    let result = run_raw_command_with_input(&mut update, Some(&input), left());
+    let _ = std::fs::remove_file(with_suffix(&candidate.0, ".lock"));
+    if !result.ok()?.0.success() {
+        return None;
+    }
+    let actual = entries(dir, &candidate.0, left())?;
+    (by_path(&actual)? == desired).then_some(candidate)
+}
+
+/// Only a successful hook-free add can serve as its own prediction.
+/// An unavailable preview is never interchangeable with a hook-free add.
+#[derive(Debug, Default)]
+enum Prediction {
+    #[default]
+    HookFree,
+    Preview(Option<KeptIndex>),
+}
+
 /// The index as it was before rein staged files for a commit, to put back
 /// when that commit fails (t3code #48959). Staging everything flattens hunks
 /// chosen with `git add -p` and stages untracked files, which the next plain
@@ -532,6 +800,10 @@ pub(crate) struct IndexBackup {
     /// The index before rein staged anything; `None` when there was none yet
     /// (an unborn repository).
     before: Option<KeptIndex>,
+    /// Prediction through the last successful batch. A retry must start
+    /// from here, not from the result of a batch that failed.
+    expected: Prediction,
+    pending: Prediction,
     /// The index right after rein's own staging; `None` until it staged.
     staged: Option<KeptIndex>,
     /// Another git wrote the index between two of rein's `add` runs, so what
@@ -544,6 +816,8 @@ pub(crate) struct IndexBackup {
 pub(crate) enum Restore {
     /// The index stages what it did before rein staged anything.
     Restored,
+    /// Unambiguous paths were restored, keeping other staging intact.
+    Partial,
     /// Something else staged or unstaged files since, so the index is left
     /// as it is.
     Changed,
@@ -558,10 +832,10 @@ pub(crate) enum Restore {
 
 impl IndexBackup {
     /// Remembers `dir`'s index. `None` when it cannot be named, or its folder
-    /// takes neither a link nor a copy; the commit then goes on without one.
+    /// takes neither a link nor a copy. An absent index needs no backup.
     pub(crate) fn take(dir: &Path, limit: Duration) -> Option<Self> {
         let index = index_path(dir, limit)?;
-        let before = if index.exists() {
+        let before = if index.try_exists().ok()? {
             Some(KeptIndex::of(&index)?)
         } else {
             None
@@ -569,6 +843,8 @@ impl IndexBackup {
         Some(Self {
             index,
             before,
+            expected: Prediction::HookFree,
+            pending: Prediction::HookFree,
             staged: None,
             shared: false,
         })
@@ -578,20 +854,182 @@ impl IndexBackup {
     /// another git may have staged files since the index was kept, which are
     /// not rein's to undo.
     pub(crate) fn before_add(&mut self) {
-        let now = Stamp::of(&self.index).ok();
-        let current = |kept: &KeptIndex| now.is_some() && Stamp::of(&kept.0).ok() == now;
+        let current = |kept: &KeptIndex| kept.matches(&self.index);
         match &self.staged {
             None if self.before.as_ref().is_some_and(current) => {}
             None => {
                 self.before = KeptIndex::of(&self.index);
-                self.shared = self.shared || (self.before.is_none() && self.index.exists());
+                self.shared = self.shared
+                    || (self.before.is_none() && !matches!(self.index.try_exists(), Ok(false)));
             }
             Some(staged) => self.shared = self.shared || !current(staged),
         }
     }
 
+    /// Only a hook that can stage or reject justifies hashing the
+    /// worktree twice. Resolve hooks through Git, including core.hooksPath
+    /// relative to the worktree root, and allow configured hooks too.
+    fn needs_preview(dir: &Path, limit: Duration) -> bool {
+        let start = Instant::now();
+        let mut settings = command(dir);
+        settings.args(["config", "--get-regexp", r"^hook\..*\.command$"]);
+        if !matches!(run_raw_command(&mut settings,limit), Ok((status,_,_)) if status.code()==Some(1))
+        {
+            return true;
+        }
+        let Some(root) = super::toplevel_within(dir, limit.saturating_sub(start.elapsed())) else {
+            return true;
+        };
+        let mut lookup = command(&root);
+        lookup.args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "hooks/pre-commit",
+        ]);
+        let Ok((status, out, _)) =
+            run_raw_command(&mut lookup, limit.saturating_sub(start.elapsed()))
+        else {
+            return true;
+        };
+        let Ok(hooks) = path_output(out) else {
+            return true;
+        };
+        let Some(hooks) = hooks.parent() else {
+            return true;
+        };
+        !status.success()
+            || !hooks.is_absolute()
+            || [
+                "post-index-change",
+                "pre-commit",
+                "prepare-commit-msg",
+                "commit-msg",
+            ]
+            .iter()
+            .any(|name| match std::fs::metadata(hooks.join(name)) {
+                Ok(meta) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        meta.permissions().mode() & 0o111 != 0
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        meta.is_file()
+                    }
+                }
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            })
+    }
+
+    pub(crate) fn prepare_add(
+        &mut self,
+        dir: &Path,
+        args: &[&str],
+        input: Option<&[u8]>,
+        limit: Duration,
+    ) {
+        let start = Instant::now();
+        self.before_add();
+        // Once any batch required a preview, keep using its independent
+        // result even if the hook removes itself.
+        if matches!(self.expected, Prediction::Preview(_)) || Self::needs_preview(dir, limit) {
+            self.preview_add(dir, args, input, limit.saturating_sub(start.elapsed()));
+        } else {
+            self.pending = Prediction::HookFree;
+        }
+    }
+
+    /// Immediately before the real add, also on a lock retry. An index
+    /// installed during the preview may contain a new selection of hunks.
+    pub(crate) fn unchanged(&self) -> bool {
+        !self.shared
+            && match self.staged.as_ref().or(self.before.as_ref()) {
+                Some(baseline) => baseline.matches(&self.index),
+                None => matches!(self.index.try_exists(), Ok(false)),
+            }
+    }
+
+    /// A post-index-change hook can stage work of its own before add
+    /// returns. Predict each batch from the previous hook-free batch.
+    /// A filter can be expensive or have side effects. Make it required
+    /// and unavailable in the preview: if Git would use one, leave all
+    /// staging alone on failure. Only the real add runs the filter.
+    pub(crate) fn preview_add(
+        &mut self,
+        dir: &Path,
+        args: &[&str],
+        input: Option<&[u8]>,
+        limit: Duration,
+    ) {
+        self.pending = Prediction::Preview(self.predict_add(dir, args, input, limit));
+    }
+
+    fn predict_add(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        input: Option<&[u8]>,
+        limit: Duration,
+    ) -> Option<KeptIndex> {
+        let copy = match &self.staged {
+            Some(staged) => match &self.expected {
+                Prediction::HookFree => KeptIndex::of(&staged.0)?,
+                Prediction::Preview(copy) => KeptIndex::of(&copy.as_ref()?.0)?,
+            },
+            None => match &self.before {
+                Some(old) => KeptIndex::of(&old.0)?,
+                None if self.index.try_exists().ok()? => return None,
+                None => {
+                    let copy = KeptIndex(private_path(&self.index));
+                    if copy.0.try_exists().ok()? {
+                        return None;
+                    }
+                    copy
+                }
+            },
+        };
+        let started = Instant::now();
+        let mut settings = command(dir);
+        settings.args([
+            "config",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            r"^(filter\..*\.(clean|process)|hook\..*\.command)$",
+        ]);
+        let (status, names, _) = run_raw_command(&mut settings, limit).ok()?;
+        if !status.success() && status.code() != Some(1) {
+            return None;
+        }
+        let mut add = command(dir);
+        add.env("GIT_INDEX_FILE", &copy.0).args(REFRESH_CONFIG);
+        for name in std::str::from_utf8(&names).ok()?.split_terminator('\0') {
+            let (key, _) = name.rsplit_once('.')?;
+            if key.contains('=') {
+                return None;
+            }
+            if key.starts_with("filter.") {
+                for setting in ["process=", "clean=", "required=true"] {
+                    add.arg("-c").arg(format!("{key}.{setting}"));
+                }
+            } else if key.starts_with("hook.") {
+                add.arg("-c").arg(format!("{key}.enabled=false"));
+            } else {
+                return None;
+            }
+        }
+        add.args(args);
+        let result =
+            run_raw_command_with_input(&mut add, input, limit.saturating_sub(started.elapsed()));
+        let _ = std::fs::remove_file(with_suffix(&copy.0, ".lock"));
+        result.ok()?.0.success().then_some(copy)
+    }
+
     /// Called right after each `add` that succeeded.
     pub(crate) fn staged(&mut self) {
+        self.expected = std::mem::take(&mut self.pending);
         self.staged = KeptIndex::of(&self.index);
         self.shared = self.shared || self.staged.is_none();
     }
@@ -654,10 +1092,29 @@ impl IndexBackup {
         (!found || !self.shared).then_some(found)
     }
 
-    /// Puts the index back, when it still stages exactly what rein's own
-    /// staging left. The lock is held for one rename, taken the way git takes
-    /// it and never removed from another git.
-    pub(crate) fn restore(&self, dir: &Path, limit: Duration) -> Restore {
+    pub(crate) fn recovery(&self, root: &Path) -> Option<String> {
+        let before = self.before.as_ref()?;
+        Some(
+            match crate::worktrees::staging::save(root, &self.index, &before.0) {
+                Ok(path) => {
+                    let path = path.to_string_lossy().replace('\'', "'\\''");
+                    format!(
+                        "To inspect the original staging from this checkout, run in Git Bash or a POSIX shell: GIT_INDEX_FILE='{path}' git diff --cached"
+                    )
+                }
+                Err(error) => format!("Could not save the original index for inspection: {error}"),
+            },
+        )
+    }
+
+    /// Prepare rollback on a private index, then revalidate both the checkout
+    /// and the current index while holding Git's index lock.
+    pub(crate) fn restore(
+        &self,
+        dir: &Path,
+        limit: Duration,
+        unchanged: impl FnOnce() -> bool,
+    ) -> Restore {
         let started = Instant::now();
         let left = || limit.saturating_sub(started.elapsed());
         if self.shared {
@@ -674,7 +1131,7 @@ impl IndexBackup {
             return Restore::Changed;
         };
         if let Some(before) = &self.before {
-            if Stamp::of(&before.0).is_ok_and(|before| before == now) {
+            if before.matches(&self.index) {
                 // The staging changed nothing.
                 return Restore::Restored;
             }
@@ -686,18 +1143,55 @@ impl IndexBackup {
         }
         // A commit rewrites the index when it refreshes it, so what it stages
         // is compared, not the file.
-        let Some(expected) = entries(dir, &staged.0, left()) else {
+        let Some(observed) = entries(dir, &staged.0, left()) else {
             return Restore::Failed;
         };
-        match entries(dir, &self.index, left()) {
-            Some(current) if current == expected => {}
-            Some(_) => return Restore::Changed,
-            None => return Restore::Failed,
-        }
+        let preview = match &self.expected {
+            Prediction::HookFree => None,
+            Prediction::Preview(None) => return Restore::Changed,
+            Prediction::Preview(Some(copy)) => {
+                let Some(listing) = entries(dir, &copy.0, left()) else {
+                    return Restore::Failed;
+                };
+                Some((copy, listing))
+            }
+        };
+        let expected = preview.as_ref().map_or(&observed, |(_, listing)| listing);
+        let Some(current) = entries(dir, &self.index, left()) else {
+            return Restore::Failed;
+        };
+        let Some(visible_now) = visible(dir, &self.index, left()) else {
+            return Restore::Failed;
+        };
+        let partial = if *expected == observed && observed == current {
+            if preview.as_ref().is_some_and(|(copy, _)| {
+                visible(dir, &copy.0, left()).as_ref() != Some(&visible_now)
+            }) || visible(dir, &staged.0, left()).as_ref() != Some(&visible_now)
+            {
+                return Restore::Changed;
+            }
+            None
+        } else {
+            let Some(candidate) = self.before.as_ref().and_then(|before| {
+                restore_paths(
+                    dir,
+                    &self.index,
+                    before,
+                    expected,
+                    &observed,
+                    &current,
+                    left,
+                )
+            }) else {
+                return Restore::Changed;
+            };
+            Some(candidate)
+        };
+        let replacement = partial.as_ref().or(self.before.as_ref());
         let lock = with_suffix(&self.index, ".lock");
         let mut retry = LockRetry::new(left());
         loop {
-            let taken = match &self.before {
+            let taken = match replacement {
                 Some(before) => place(&before.0, &lock),
                 None => std::fs::File::options()
                     .write(true)
@@ -717,11 +1211,16 @@ impl IndexBackup {
         }
         // Under the lock no other git replaces the index; it must still be
         // the version compared above.
-        if !Stamp::of(&self.index).is_ok_and(|current| current == now) {
+        if Stamp::of(&self.index).ok() != Some(now)
+            || index_path(dir, left()).as_deref() != Some(self.index.as_path())
+            || entries(dir, &self.index, left()).as_ref() != Some(&current)
+            || visible(dir, &self.index, left()).as_ref() != Some(&visible_now)
+            || !unchanged()
+        {
             let _ = std::fs::remove_file(&lock);
             return Restore::Changed;
         }
-        let restored = if self.before.is_some() {
+        let restored = if replacement.is_some() {
             std::fs::rename(&lock, &self.index)
         } else {
             std::fs::remove_file(&self.index).and_then(|()| std::fs::remove_file(&lock))
@@ -730,7 +1229,11 @@ impl IndexBackup {
             let _ = std::fs::remove_file(&lock);
             return Restore::Failed;
         }
-        Restore::Restored
+        if partial.is_some() {
+            Restore::Partial
+        } else {
+            Restore::Restored
+        }
     }
 }
 
@@ -1256,6 +1759,74 @@ mod tests {
     }
 
     #[test]
+    fn absent_and_copied_indexes_can_be_used_for_staging() {
+        let empty = tempfile::tempdir().unwrap();
+        run(empty.path(), ["init", "-q"]).unwrap();
+        let limit = Duration::from_secs(10);
+        let mut first = IndexBackup::take(empty.path(), limit).unwrap();
+        assert!(first.before.is_none());
+        first.before_add();
+        assert!(first.unchanged());
+        let repo = touched_repo();
+        inject(Some(Fault::NoHardLinks));
+        let mut backup = IndexBackup::take(repo.path(), limit).unwrap();
+        backup.before_add();
+        inject(None);
+        assert!(backup.unchanged());
+        run(repo.path(), ["add", "b.txt"]).unwrap();
+        assert!(!backup.unchanged());
+    }
+
+    #[test]
+    fn reduced_stat_checks_cannot_hide_a_same_size_replacement() {
+        for (key, value) in [("core.checkStat", "minimal"), ("core.trustctime", "false")] {
+            let dir = touched_repo();
+            let repo = dir.path();
+            let read = || {
+                let index = private_index(repo, Duration::from_secs(10)).unwrap();
+                unstaged(repo, Some(index.path()))
+            };
+            assert_eq!(read(), "b.txt");
+            run(repo, ["config", key, value]).unwrap();
+            std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+            touch(&repo.join("a.txt"));
+            assert_eq!(read(), "a.txt\nb.txt");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn passive_refresh_reuses_filter_results_until_files_or_staging_change() {
+        let dir = touched_repo();
+        let repo = dir.path();
+        let index = index_of(repo);
+        std::fs::write(repo.join(".gitattributes"), "a.txt filter=count\n").unwrap();
+        run(
+            repo,
+            [
+                "config",
+                "filter.count.clean",
+                "echo hit >> .git/count; cat",
+            ],
+        )
+        .unwrap();
+        let before = std::fs::read(&index).unwrap();
+        let read = || {
+            let copy = private_index(repo, Duration::from_secs(10)).unwrap();
+            unstaged(repo, Some(copy.path()))
+        };
+        assert_eq!(read(), "b.txt");
+        let hits = std::fs::read(repo.join(".git/count")).unwrap();
+        assert_eq!(read(), "b.txt");
+        assert_eq!(std::fs::read(repo.join(".git/count")).unwrap(), hits);
+        assert_eq!(std::fs::read(&index).unwrap(), before);
+        std::fs::write(repo.join("a.txt"), "a new edit\n").unwrap();
+        assert_eq!(read(), "a.txt\nb.txt");
+        run(repo, ["add", "a.txt"]).unwrap();
+        assert_eq!(read(), "b.txt");
+    }
+
+    #[test]
     fn a_due_refresh_is_swapped_in_and_releases_the_lock() {
         let dir = touched_repo();
         let repo = dir.path();
@@ -1431,7 +2002,7 @@ mod tests {
         let read = refreshed_index(workspace, Duration::from_secs(20)).expect("private index");
         let mut args = vec!["diff-files", "--relative", "--raw", "-z"];
         args.extend(read.rename_args());
-        args.extend(read.worktree_args());
+        args.push("--ignore-submodules=dirty");
         let raw = run_bytes_with_index(workspace, read.path(), &args, read.remaining())
             .expect("diff-files");
         let mut paths: Vec<String> = content_changes(workspace, &read, &raw)
@@ -1699,10 +2270,9 @@ mod tests {
     fn diff_config_is_read_as_porcelain_reads_it() {
         let parse = |text: &str| {
             let policy = DiffPolicy::parse(text);
-            (policy.renames, policy.ignore_submodules, policy.autocrlf)
+            (policy.renames, policy.autocrlf)
         };
-        let none: &[&str] = &[];
-        assert_eq!(parse(""), (Renames::On, none, false));
+        assert_eq!(parse(""), (Renames::On, false));
         assert_eq!(parse("diff.renames false\n").0, Renames::Off);
         assert_eq!(parse("diff.renames 0\n").0, Renames::Off);
         assert_eq!(parse("diff.renames copies\n").0, Renames::Copies);
@@ -1711,17 +2281,8 @@ mod tests {
             parse("diff.renames false\ndiff.renames yes\n").0,
             Renames::On
         );
-        assert_eq!(
-            parse("diff.ignoresubmodules all\n").1,
-            ["--ignore-submodules=all"]
-        );
-        assert_eq!(
-            parse("diff.ignoresubmodules dirty\n").1,
-            ["--ignore-submodules=dirty"]
-        );
-        assert_eq!(parse("diff.ignoresubmodules none\n").1, none);
-        assert!(parse("core.autocrlf input\n").2);
-        assert!(parse("core.autocrlf true\n").2);
-        assert!(!parse("core.autocrlf false\n").2);
+        assert!(parse("core.autocrlf input\n").1);
+        assert!(parse("core.autocrlf true\n").1);
+        assert!(!parse("core.autocrlf false\n").1);
     }
 }

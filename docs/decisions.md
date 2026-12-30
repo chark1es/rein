@@ -23130,6 +23130,68 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
   storage refused is.
 - The forges' own trimming of a review's text, and a guest's, are the daemon's and stay as they are.
 
+## ADR-311: Git writes use the checkout and branch the person confirmed
+
+**Status** Accepted. Extends ADR-125, ADR-194, ADR-207, ADR-208 and ADR-301.
+
+### Context
+
+Two branches can point at the same commit. A terminal can switch between them
+while a dialog is open. A hook can also stage unrelated changes before
+rejecting a commit. Restoring the entire index would lose that work, while
+leaving it untouched can lose a person's earlier selection of hunks.
+
+### Decision
+
+Compare the captured branch, tip and applicable remote with the confirmation.
+Check again at the write, including the first attempt. Push one explicit object
+to the named branch. Never repeat a real push after an uncertain result.
+Record the original commit with a transaction-specific reflog action. Enable
+reflogs for that command even where logging is off. A hook can amend the
+commit, so a match on its parent alone is insufficient. The app pins any
+subsequent push to the original ID.
+Pre-push hooks get the cancellable 30-minute safety ceiling for long writes.
+A forge request after a push retains its own time allowance.
+
+For a rejected commit, compare four versions of the index. Start with the
+original, predict what add would stage without hooks, then inspect the real
+post-add result and the latest index. With no staging or rejecting hooks,
+use the post-add result as the prediction. Each batch pays for a config
+probe and two path lookups, then one real add. With post-index-change,
+pre-commit, prepare-commit-msg, commit-msg or configured hooks, add one
+configuration read and one private add per batch from then on. Check the
+real index again before staging. Make external filters unavailable and required for
+the prediction so only the real add runs them. If Git needs a filter, leave
+the index alone after failure.
+Keep newer staging. Restore only unambiguous entries on a private copy with
+hooks disabled, verify the result, then recheck the index and checkout under
+the index lock before installing it. Compare intent-to-add separately from
+empty blobs. For incomplete recovery keep the latest three original indexes
+per checkout in the data directory, expiring after 28 days. Give a command
+to inspect one. Never install one automatically.
+Show changed submodule pointers even if the repository's display settings
+would hide what the commit includes.
+
+Admit at most eight shared Git read jobs at a time across workspaces. Passive
+jobs take at most four slots. A blocking worker owns its slot until it exits.
+Passive status reads back off on the actual worktree's index lock and never
+install their private refresh. A persistent lock leaves status readable with
+writes disabled. Cache up to 16 validated private refreshes within 32 MiB.
+Check the original index bytes and stamp, preserve the private mtime and let
+Git recheck working files on every read. Disable reuse when ctime is
+untrusted or stat checks are minimal. Watch the directory containing HEAD for clients
+that already request Git status updates. A switch or an index unlock prompts
+a new read. Focus refresh remains available when watching fails.
+
+### Consequences
+
+An external writer can still race Git between a final check and the command.
+The checks narrow that window. They do not create a transaction with another
+program. Unsupported staging states and an interrupted push can require a
+person to check the index or remote. Long pushes require the optional
+`long_push` flag in both the hello and request. Older clients keep their
+existing time limits. A lost push reply prompts a fresh status read.
+
 ## ADR-320: Styles and texts only a later screen uses are not in the first load
 
 **Status:** accepted. Extends ADR-114.

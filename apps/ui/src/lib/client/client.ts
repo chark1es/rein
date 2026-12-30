@@ -1587,6 +1587,7 @@ export class ReinClient {
   terminalPaste = false;
   terminalPasteAck = false;
   workspaceUpdatesSupported = false;
+  private longPushSupported = false;
   /**
    * Whether a Stop naming its turn and an approval answer may be resent after
    * a drop (`hello.idempotent_actions`, ADR-210).
@@ -2577,6 +2578,13 @@ export class ReinClient {
     if (frame.body.type === "git_status" && this.workspaceUpdatesSupported) {
       frame.body = { ...frame.body, updates: true };
     }
+    if (
+      this.longPushSupported &&
+      ((frame.body.type === "git_push" && (options.timeoutMs ?? 0) >= 31 * 60_000) ||
+        (frame.body.type === "forge_open_pr" && (options.timeoutMs ?? 0) >= 35 * 60_000))
+    ) {
+      frame.body = { ...frame.body, long_push: true };
+    }
     if (body.type === "subscribe") {
       // Remember the request so a late answer (after the request's own
       // timeout) can still close the replay at the boundary it names.
@@ -2900,6 +2908,7 @@ export class ReinClient {
       this.terminalPaste = hello.terminal_paste ?? false;
       this.terminalPasteAck = hello.terminal_paste_ack ?? false;
       this.workspaceUpdatesSupported = hello.workspace_updates ?? false;
+      this.longPushSupported = hello.long_push ?? false;
       this.idempotentActionsSupported = hello.idempotent_actions ?? false;
       this.daemonBootIdNow = hello.daemon_boot_id ?? null;
 

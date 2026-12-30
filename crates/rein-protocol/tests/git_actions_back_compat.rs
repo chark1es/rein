@@ -40,7 +40,11 @@ fn git_commit_without_optional_fields_keeps_its_defaults() {
 fn git_push_defaults_to_not_creating_an_upstream() {
     let body = request(r#"{"id":1,"body":{"type":"git_push","thread_id":"th_1"}}"#);
     match body {
-        ClientRequest::GitPush { set_upstream, .. } => assert!(!set_upstream),
+        ClientRequest::GitPush {
+            set_upstream,
+            long_push: false,
+            ..
+        } => assert!(!set_upstream),
         other => panic!("unexpected request: {other:?}"),
     }
 }
@@ -51,7 +55,11 @@ fn an_older_forge_open_pr_is_not_a_draft() {
         r#"{"id":1,"body":{"type":"forge_open_pr","thread_id":"th_1","repo":null,"title":"T","body":"B","base":"main"}}"#,
     );
     match body {
-        ClientRequest::ForgeOpenPr { draft, .. } => assert!(!draft),
+        ClientRequest::ForgeOpenPr {
+            draft,
+            long_push: false,
+            ..
+        } => assert!(!draft),
         other => panic!("unexpected request: {other:?}"),
     }
 }

@@ -172,6 +172,7 @@ pub(crate) async fn handle_deferred(
             body,
             base,
             draft,
+            long_push,
             expect,
         } => {
             let result = state
@@ -186,6 +187,7 @@ pub(crate) async fn handle_deferred(
                     draft,
                     expect.as_ref(),
                     state.git_settings.fork_prs(),
+                    long_push,
                 )
                 .await;
             if let Ok(pr) = &result {

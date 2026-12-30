@@ -7247,6 +7247,7 @@ async fn opening_a_pr_from_a_thread_links_it() {
     };
     let opened = client
         .request(ClientRequest::ForgeOpenPr {
+            long_push: false,
             thread_id: summary.thread_id.clone(),
             repo: Some(repo.clone()),
             title: "Add PR watch".into(),
@@ -7346,6 +7347,7 @@ async fn a_draft_the_forge_did_not_make_is_linked_and_audited_as_open() {
 
     let opened = client
         .request(ClientRequest::ForgeOpenPr {
+            long_push: false,
             thread_id: summary.thread_id.clone(),
             repo: Some(rein_protocol::ForgeRepoRef {
                 forge: rein_protocol::ForgeKind::GitHub,
@@ -7849,6 +7851,7 @@ async fn a_pull_request_opened_from_the_git_actions_dialog_is_linked_to_its_thre
 
     let opened = client
         .request(ClientRequest::ForgeOpenPr {
+            long_push: false,
             thread_id: summary.thread_id.clone(),
             repo: None,
             title: "Fix the widget".into(),
@@ -8053,6 +8056,7 @@ async fn a_pinned_git_chain_refuses_every_write_once_the_workspace_moves() {
     };
     let refused = client
         .request(ClientRequest::ForgeOpenPr {
+            long_push: false,
             thread_id: summary.thread_id.clone(),
             repo: Some(mirror_repo),
             title: "Feature".into(),
@@ -8112,6 +8116,7 @@ async fn a_pinned_git_chain_refuses_every_write_once_the_workspace_moves() {
     );
     let push = client
         .request(ClientRequest::GitPush {
+            long_push: false,
             thread_id: summary.thread_id.clone(),
             set_upstream: true,
             expect: Some(pinned),
