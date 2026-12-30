@@ -8,7 +8,14 @@ import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { foldMcpApproval, unfoldMcpApprovals } from "./approvals";
 import { McpApprovalCard } from "./McpApprovalCard";
-import { applyMcpEvent, resetMcpStore, setMcpRequesterForTests } from "./store";
+import {
+  applyMcpEvent,
+  getMcpState,
+  loadMcpApprovals,
+  resetMcpStore,
+  respondMcpApproval,
+  setMcpRequesterForTests,
+} from "./store";
 
 await ensureNamespaces(["library", "shell"]);
 
@@ -124,6 +131,58 @@ describe("a request nobody can answer", () => {
     expect(screen.getByText("github__write_file")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "1 tool approval waiting" }));
     expect(screen.getByText("github__read_file")).toBeTruthy();
+  });
+});
+
+describe("answers that fail", () => {
+  const refuse = new Map<string, () => void>();
+  const queue = () => getMcpState().approvals.map((approval) => approval.approval_id);
+  const resolved = (id: string) =>
+    applyMcpEvent({ type: "mcp_share_approval_resolved", approval_id: id, decision: "deny" });
+
+  beforeEach(() => {
+    refuse.clear();
+    setMcpRequesterForTests((body) => {
+      if (body.type !== "respond_approval") {
+        return Promise.resolve({ type: "mcp_approvals", approvals: [] } as never);
+      }
+      return new Promise((_resolve, reject) => {
+        refuse.set(body.approval_id, () => reject(new Error("not now")));
+      });
+    });
+    arrive(request("a", "read_file", 60_000), request("b", "write_file"), request("c", "ls"));
+  });
+
+  it("puts back each request, whichever answers were on their way together", async () => {
+    const first = respondMcpApproval("a", "approve");
+    const second = respondMcpApproval("b", "approve");
+    expect(queue()).toEqual(["c"]);
+    refuse.get("a")?.();
+    expect(await first).toBe(false);
+    expect(queue()).toEqual(["a", "c"]);
+    refuse.get("b")?.();
+    expect(await second).toBe(false);
+    expect(queue()).toEqual(["a", "b", "c"]);
+  });
+
+  it("brings back nothing else that left the queue meanwhile", async () => {
+    const answer = respondMcpApproval("b", "approve");
+    resolved("c");
+    refuse.get("b")?.();
+    await answer;
+    expect(queue()).toEqual(["a", "b"]);
+  });
+
+  it.each([
+    ["was answered elsewhere", () => resolved("a")],
+    ["ran out", () => vi.advanceTimersByTime(61_000)],
+    ["is no longer listed by the computer", () => loadMcpApprovals()],
+  ])("leaves out a request that %s meanwhile", async (_what, happens) => {
+    const answer = respondMcpApproval("a", "approve");
+    await happens();
+    refuse.get("a")?.();
+    expect(await answer).toBe(false);
+    expect(queue()).not.toContain("a");
   });
 });
 
