@@ -66,30 +66,65 @@ function partInView(asks: HTMLElement) {
   return { left, top, right, bottom, whole };
 }
 
+/** Half a line: a text is looked at in bands of this height. */
+const BAND_PX = 10;
+/** Nothing that lies over a page is narrower than this. */
+const COLUMN_PX = 100;
+
 /**
- * How far each request's text has been scrolled through, in its own pixels: the
- * parts that were in view. A long command goes on below its box's edge.
+ * The part of `asks` in view, band by band in its text's own pixels, and whether
+ * nothing lies over each. It asks the browser what is there, not which kinds of
+ * notices there are (ADR-322); of one that cannot say nothing is in view.
+ */
+function bandsInView(asks: HTMLElement): { from: number; to: number; clear: boolean }[] {
+  const { left, top, right, bottom, whole } = partInView(asks);
+  const [width, height] = [right - left, bottom - top];
+  if (typeof document.elementFromPoint !== "function" || width < 1 || height < 1) return [];
+  // Inside the rounded corners.
+  const inset = Math.min(8, width / 4);
+  const columns = Math.max(2, Math.ceil(width / COLUMN_PX));
+  const xs = Array.from(
+    { length: columns + 1 },
+    (_, column) => left + inset + (column * (width - 2 * inset)) / columns,
+  );
+  const rows = Math.ceil(height / BAND_PX);
+  const intoText = asks.scrollTop - whole.top;
+  return Array.from({ length: rows }, (_, row) => {
+    const from = top + (row * height) / rows;
+    const y = from + height / rows / 2;
+    return {
+      from: from + intoText,
+      to: from + height / rows + intoText,
+      clear: xs.every((x) => asks.contains(document.elementFromPoint(x, y))),
+    };
+  });
+}
+
+/**
+ * Which parts of each request's text were in view with nothing over them, in its
+ * own pixels. A long command goes on below its box's edge.
  */
 const reads = new WeakMap<
   Element,
-  { text: string; height: number; parts: [number, number][]; all: boolean }
+  { text: string; height: number; width: number; parts: [number, number][]; all: boolean }
 >();
 
-/** Counts what of `asks` is in view as read; whether all of it has been by now. */
+/**
+ * Counts what of `asks` is in view as read; whether all of it has been by now, from
+ * the top without a gap. Only what was looked at counts: nothing is taken for
+ * granted of what may have been there before.
+ */
 function readToEnd(asks: HTMLElement): boolean {
-  const { top, bottom, whole } = partInView(asks);
   const text = asks.textContent ?? "";
-  const height = asks.scrollHeight;
+  const { scrollHeight: height, clientWidth: width } = asks;
   let read = reads.get(asks);
   // Other words, or the same ones on other lines: what was read is not known.
-  if (read?.text !== text || (!read.all && read.height !== height)) {
-    // It starts at its top, and this may be the first scroll away from there.
-    read = { text, height, parts: [[0, Math.max(0, bottom - top)]], all: false };
+  if (read?.text !== text || (!read.all && (read.height !== height || read.width !== width))) {
+    read = { text, height, width, parts: [], all: false };
     reads.set(asks, read);
   }
   if (read.all) return true;
-  const from = asks.scrollTop + top - whole.top;
-  if (bottom > top) read.parts.push([from, from + bottom - top]);
+  for (const { from, to, clear } of bandsInView(asks)) if (clear) read.parts.push([from, to]);
   read.parts.sort((a, b) => a[0] - b[0]);
   const joined: [number, number][] = [];
   for (const [start, end] of read.parts) {
@@ -99,42 +134,38 @@ function readToEnd(asks: HTMLElement): boolean {
     else joined.push([start, end]);
   }
   read.parts = joined;
-  read.all = (joined[0]?.[1] ?? 0) >= height - 2;
+  const [first] = joined;
+  read.all = first !== undefined && first[0] <= 1 && first[1] >= height - 2;
   return read.all;
 }
 
 if (typeof window !== "undefined") {
-  // The text's own box scrolls, or its card around it.
-  const onScroll = ({ target }: Event) => {
+  const look = ({ target }: Event) => {
     // Every scroll of the app comes by here; mostly nothing waits for an answer.
-    if (answers.size === 0 || !(target instanceof HTMLElement)) return;
-    const asks = target.matches("[data-approval-asks]")
-      ? target
-      : target.querySelector<HTMLElement>(":scope > [data-approval-asks]");
+    if (answers.size === 0 || !(target instanceof Element)) return;
+    const asks = target
+      .closest("[data-approval-answerable]")
+      ?.querySelector<HTMLElement>("[data-approval-asks]");
     if (asks) readToEnd(asks);
   };
-  window.addEventListener("scroll", onScroll, { capture: true, passive: true });
+  // The text's own box scrolls, or its card around it. What begins a scroll comes
+  // before it, while the lines it leaves are still there.
+  for (const type of ["scroll", "wheel", "pointerdown", "keydown"]) {
+    window.addEventListener(type, look, { capture: true, passive: true });
+  }
 }
 
 /**
- * Whether what `card` asks can be read where it is: the points of the part that
- * is not scrolled or cut away belong to it, and to nothing that lies over it. It
- * asks the browser what is there, not which kinds of notices there are (ADR-322).
- * A browser that cannot say makes it unseen; the card's own buttons still work.
+ * Whether what `card` asks can be read where it is: about two lines of it show, and
+ * nothing lies over any of what shows. The card's own buttons work without it.
  */
 function canBeRead(card: HTMLElement): boolean {
   const asks = card.querySelector<HTMLElement>("[data-approval-asks]");
-  if (!asks || typeof document.elementFromPoint !== "function") return false;
-  const { left, top, right, bottom, whole } = partInView(asks);
-  const height = whole.bottom - whole.top;
-  if (right - left < 1 || bottom - top < Math.max(1, Math.min(height, SEEN_PX))) return false;
-  // Inside the rounded corners.
-  const [inX, inY] = [Math.min(8, (right - left) / 4), Math.min(6, (bottom - top) / 4)];
-  const [xs, ys] = [
-    [left + inX, (left + right) / 2, right - inX],
-    [top + inY, (top + bottom) / 2, bottom - inY],
-  ];
-  return ys.every((y) => xs.every((x) => asks.contains(document.elementFromPoint(x, y))));
+  if (!asks) return false;
+  const bands = bandsInView(asks);
+  const shown = (bands.at(-1)?.to ?? 0) - (bands[0]?.from ?? 0);
+  const enough = Math.min(asks.getBoundingClientRect().height, SEEN_PX);
+  return bands.length > 0 && shown >= enough - 1 && bands.every(({ clear }) => clear);
 }
 
 /** The card of the open thread's approval that takes an answer now, if it can be read. */
