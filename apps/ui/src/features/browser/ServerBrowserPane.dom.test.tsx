@@ -139,6 +139,15 @@ describe("the browser on the thread's computer", () => {
     expect(open).toHaveBeenCalledWith({ thread_id: "t1", url: "https://example.com/" });
   });
 
+  it("does not open an address with the Enter that confirms a word", () => {
+    pane(view());
+    const address = screen.getByLabelText("Address");
+    // The browser sends the form for an Enter nobody took.
+    expect(fireEvent.keyDown(address, { key: "Enter", isComposing: true })).toBe(false);
+    expect(fireEvent.keyDown(address, { key: "Enter", keyCode: 229 })).toBe(false);
+    expect(fireEvent.keyDown(address, { key: "Enter", keyCode: 13 })).toBe(true);
+  });
+
   it("says why a device without terminal access sees nothing", () => {
     pane(view({ control: false }));
     expect(screen.getByText("This device can't see the browser")).toBeTruthy();
