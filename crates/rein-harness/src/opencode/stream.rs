@@ -459,7 +459,7 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
         let tracker = lock(&ctx.subagents);
         (tracker.live_children(), tracker.open_approvals())
     };
-    if checking && lock(&ctx.parser).awaiting_post() {
+    if lock(&ctx.parser).awaiting_post() {
         return Ok(Vec::new());
     }
     let mut active = match ctx.active_sessions().await {
@@ -479,6 +479,12 @@ async fn reconcile_now(ctx: &StreamContext) -> Result<Vec<HarnessEvent>, String>
     if checking && let Some(probe) = &probe {
         if active.contains(&own) {
             return Ok(lock(&ctx.parser).confirm_status(probe, true));
+        }
+        {
+            let mut parser = lock(&ctx.parser);
+            if parser.turn_probe().as_ref() != Some(probe) || !parser.mark_ending(&own, probe) {
+                return Ok(Vec::new());
+            }
         }
         if let Ok(Some(end)) = ctx.history_end(&own, Some(probe.since_ms)).await {
             return Ok(lock(&ctx.parser).settle_from_history(probe, &end));
@@ -1953,13 +1959,21 @@ mod tests {
         for kind in ["started", "succeeded", "failed", "interrupted"] {
             let late = json!({"type":format!("session.execution.{kind}"), "created":300, "data":{"sessionID":OWN}});
             assert!(parser.push_value(&late).is_empty());
-            assert_eq!(parser.turn_probe().as_ref(), Some(&probe));
+            assert_eq!(parser.turn_probe().unwrap().generation, probe.generation);
         }
         assert!(parser.checking_end());
-        assert!(parser.confirm_status(&probe, true).is_empty());
+        // A status read from before those late events cannot apply them.
+        assert!(parser.confirm_status(&probe, false).is_empty());
+        let checking = parser.turn_probe().unwrap();
+        assert!(parser.confirm_status(&checking, true).is_empty());
         assert!(!parser.turn_ended());
+        assert!(parser.confirm_status(&checking, false).is_empty());
+        parser.push_value(&own("session.execution.started"));
+        parser.push_value(&own("session.execution.succeeded"));
+        let current = parser.turn_probe().unwrap();
+        assert!(parser.confirm_status(&checking, false).is_empty());
         assert_eq!(
-            ended(&parser.confirm_status(&probe, false)),
+            ended(&parser.confirm_status(&current, false)),
             [TurnStatus::Completed]
         );
     }
@@ -1969,14 +1983,41 @@ mod tests {
         let mut parser = OpenCodeParser::new();
         parser.adopt_session(OWN);
         parser.begin_send(100);
-        let probe = parser.turn_probe().unwrap();
         let ambiguous =
             json!({"type":"session.execution.succeeded","created":100,"data":{"sessionID":OWN}});
         assert!(parser.push_value(&ambiguous).is_empty());
+        let probe = parser.turn_probe().unwrap();
         assert!(parser.status_failed(&probe).is_empty());
         assert!(parser.status_failed(&probe).is_empty());
         assert_eq!(ended(&parser.status_failed(&probe)), [TurnStatus::Failed]);
         assert!(parser.turn_probe().is_none());
+    }
+
+    #[test]
+    fn a_status_reply_never_settles_a_new_post_or_a_different_end() {
+        let mut parser = OpenCodeParser::new();
+        parser.adopt_session(OWN);
+        parser.begin_send(100);
+        let end = |kind: &str| {
+            json!({"type":format!("session.execution.{kind}"),
+            "created":100,"data":{"sessionID":OWN}})
+        };
+        parser.push_value(&end("failed"));
+        let old = parser.turn_probe().unwrap();
+        parser.begin_post(100);
+        assert!(parser.awaiting_post());
+        parser.push_value(&end("interrupted"));
+        let first = parser.turn_probe().unwrap();
+        assert!(parser.confirm_status(&first, false).is_empty());
+        parser.posted();
+        assert!(parser.confirm_status(&old, false).is_empty());
+        parser.push_value(&end("succeeded"));
+        let current = parser.turn_probe().unwrap();
+        assert!(parser.confirm_status(&first, false).is_empty());
+        assert_eq!(
+            ended(&parser.confirm_status(&current, false)),
+            [TurnStatus::Completed]
+        );
     }
 
     #[test]

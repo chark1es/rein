@@ -42,6 +42,8 @@ pub(super) struct TurnProbe {
     /// Changes whenever a new turn opens, so a reconcile never settles a
     /// turn other than the one it read history for.
     pub(super) generation: u64,
+    /// Another candidate end invalidates an in-flight status read.
+    revision: u64,
     /// Fallback for older servers that omit all message identities.
     pub(super) since_ms: i64,
 }
@@ -147,6 +149,8 @@ pub struct OpenCodeParser {
     retired: HashSet<String>,
     /// An unidentifiable end must wait for the server to confirm idle.
     unconfirmed: Option<Value>,
+    end_revision: u64,
+    require_history: bool,
     recovered: bool,
     sending: bool,
     sent: bool,
@@ -252,6 +256,8 @@ impl OpenCodeParser {
             messages: HashSet::new(),
             retired: HashSet::new(),
             unconfirmed: None,
+            end_revision: 0,
+            require_history: false,
             recovered: false,
             sending: false,
             sent: false,
@@ -328,6 +334,11 @@ impl OpenCodeParser {
             return Vec::new();
         }
         if self.needs_status(value) {
+            self.end_revision = self.end_revision.wrapping_add(1);
+            // With no event from our new prompt yet, an old end can arrive
+            // before the POST has even reached the server.
+            self.require_history =
+                self.recovered && !self.execution_seen && self.messages.is_empty();
             self.unconfirmed = Some(value.clone());
             self.ending = true;
             return Vec::new();
@@ -492,8 +503,12 @@ impl OpenCodeParser {
         }
     }
 
-    pub(super) fn awaiting_post(&self) -> bool {
-        self.sending && !self.execution_seen
+    pub(super) fn awaiting_post(&mut self) -> bool {
+        if self.sending && !self.execution_seen {
+            self.wants_reconcile = true;
+            return true;
+        }
+        false
     }
 
     pub(super) fn status_failed(&mut self, probe: &TurnProbe) -> Vec<HarnessEvent> {
@@ -518,10 +533,17 @@ impl OpenCodeParser {
         if self.turn_probe().as_ref() != Some(probe) || self.sending {
             return Vec::new();
         }
-        self.status_errors = 0;
         if active {
+            // This end did not describe the execution still running. An
+            // idle check later can recover its real end from history, but
+            // can never revive the discarded outcome.
+            self.status_errors = 0;
+            self.require_history = true;
             self.ending = false;
             return Vec::new();
+        }
+        if self.require_history {
+            return self.status_failed(probe);
         }
         let Some(event) = self.unconfirmed.take() else {
             return Vec::new();
@@ -585,6 +607,13 @@ impl OpenCodeParser {
     pub(super) fn begin_send(&mut self, now_ms: i64) -> u64 {
         // A new prompt is a new turn, even if its `execution.started` is
         // lost: nothing of the last turn carries into it.
+        // A new dispatch invalidates reads of an abandoned or unconfirmed
+        // execution even if its end never made it onto the stream.
+        if self.turn_open {
+            self.turn_open = false;
+            self.retired.extend(self.execution.take());
+            self.retired.extend(self.messages.drain());
+        }
         self.reset_turn();
         self.sent = true;
         self.turn_seq = None;
@@ -630,7 +659,10 @@ impl OpenCodeParser {
     /// Stop accepting new steers before waiting for missing history. The
     /// execution already ended even though the journal is still catching up.
     pub(super) fn mark_ending(&mut self, session: &str, probe: &TurnProbe) -> bool {
-        if self.session_id() != Some(session) || self.turn_probe().as_ref() != Some(probe) {
+        if self.session_id() != Some(session)
+            || !self.turn_open
+            || self.turn_generation != probe.generation
+        {
             return false;
         }
         self.ending = true;
@@ -641,6 +673,7 @@ impl OpenCodeParser {
     pub(super) fn turn_probe(&self) -> Option<TurnProbe> {
         self.turn_open.then_some(TurnProbe {
             generation: self.turn_generation,
+            revision: self.end_revision,
             since_ms: self.turn_since_ms,
         })
     }
@@ -688,8 +721,7 @@ impl OpenCodeParser {
         let Some(event) = end.event(&own) else {
             return Vec::new();
         };
-        if self.sending && !self.execution_seen {
-            self.wants_reconcile = true;
+        if self.awaiting_post() {
             return Vec::new();
         }
         let mut events = self.recover_before_end(probe, end);
@@ -706,7 +738,7 @@ impl OpenCodeParser {
         probe: &TurnProbe,
         end: &HistoryEnd,
     ) -> Vec<HarnessEvent> {
-        if self.turn_probe().as_ref() != Some(probe) {
+        if !self.turn_open || self.turn_generation != probe.generation {
             return Vec::new();
         }
         let mut events = Vec::new();
