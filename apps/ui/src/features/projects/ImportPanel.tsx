@@ -5,6 +5,7 @@
  * checked, and shows the progress of the run it started. A person can close
  * the dialog and the daemon keeps importing; its end comes as a toast.
  */
+import "@/styles/importPanel.css";
 import { ArrowDownToLineIcon, CheckIcon, FolderGit2Icon, FolderIcon } from "lucide-react";
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";

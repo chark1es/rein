@@ -23316,7 +23316,11 @@ startup code names one text in seven.
 ### Consequences
 
 - Some rules of the composer and the pages remain in `quiet.css` away from the rest of their block.
-- A screen that uses a shared class has to import its sheet. `styles/screenSheets.test.ts` says which.
+- A screen that uses a class of a sheet that loads later has to import that sheet. `styles/screenSheets.test.ts`
+  says which, for every such sheet. At first it only looked at the five, and missed two components drawn on a
+  second screen: the import list on Welcome, and the head of a code block on the pages. A component drawn on
+  several screens imports a sheet of its own (`importPanel.css`, `codeBlock.css`), so it comes along anywhere.
+- A text that startup code needs goes in `threadShell`; `bundle:check` fails when it reads `thread`.
 
 ## ADR-321: What the app keeps names whose it is, and every late step checks that
 

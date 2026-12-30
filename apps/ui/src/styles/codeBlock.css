@@ -1,0 +1,23 @@
+/* A code block's header, wherever Markdown is drawn. In the thread Copy stays in
+   reach through a long block. Opaque, since the code passes under it. */
+.q-cb-head {
+  background: var(--bg-sunk);
+}
+.q-stream .q-cb-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+/* No hover to show it. */
+@media (hover: none) {
+  .q-cb-copy {
+    opacity: 1;
+  }
+}
+@media (pointer: coarse) {
+  .q-cb-copy:last-child {
+    align-self: stretch;
+    margin-inline-end: -10px;
+    padding-inline: 10px;
+  }
+}
