@@ -1,5 +1,5 @@
 {
-  "about": "Added and removed line counts the daemon (src/fs/line_count.rs) and the review pane (apps/ui/src/features/ide/diff.ts) must both report. null is a side that does not exist.",
+  "about": "Added and removed line counts the daemon (src/fs/line_count.rs) and the review pane (apps/ui/src/features/ide/diff.ts) must both report. null is a side that does not exist. For long sides, concatenate [text, repetitions] pairs.",
   "cases": [
     { "name": "unchanged", "before": "a\nb\n", "after": "a\nb\n", "added": 0, "removed": 0 },
     { "name": "one line edited", "before": "a\nb\nc\n", "after": "a\nB\nc\n", "added": 1, "removed": 1 },
@@ -17,6 +17,48 @@
     { "name": "bare CR at the end is text", "before": "value\r", "after": "value", "added": 1, "removed": 1 },
     { "name": "a CR inside a line is text", "before": "a\rb\n", "after": "a\nb\n", "added": 2, "removed": 1 },
     { "name": "unterminated CRLF tail", "before": "a\r\nb", "after": "a\nb", "added": 0, "removed": 0 },
-    { "name": "moved block", "before": "a\nb\nc\nd\n", "after": "c\nd\na\nb\n", "added": 2, "removed": 2 }
+    { "name": "moved block", "before": "a\nb\nc\nd\n", "after": "c\nd\na\nb\n", "added": 2, "removed": 2 },
+    {
+      "name": "6,000 lines rewritten with 500 surviving lines between edits",
+      "before": [["old\n", 2750], ["kept\r\n", 500], ["old\n", 2750]],
+      "after": [["new\n", 3000], ["kept\n", 500], ["new\n", 2500]],
+      "added": 5500, "removed": 5500
+    },
+    {
+      "name": "repeated lines compete for matches and the last line loses its newline",
+      "before": [["old\n", 2100], ["a\nb\na\ntail\r\n", 1]],
+      "after": "new\nb\r\na\nb\r\ntail",
+      "added": 3, "removed": 2102
+    },
+    {
+      "name": "a moved block amid one-sided changes",
+      "before": [["old\n", 2001], ["a\nb\nc\nd\ne\n", 1]],
+      "after": "d\ne\na\nb\nc\nnew\n",
+      "added": 3, "removed": 2003
+    },
+    {
+      "name": "an empty side opposite a long file",
+      "before": "",
+      "after": [["new\r\n", 3000], ["last\r", 1]],
+      "added": 3001, "removed": 0
+    },
+    {
+      "name": "even after filtering, swapping two blocks exceeds the edit budget",
+      "before": [["head\nold\n", 1], ["a\n", 1001], ["b\n", 1001], ["end", 1]],
+      "after": [["head\n", 1], ["b\n", 1001], ["a\n", 1001], ["new\n", 2], ["end", 1]],
+      "added": 2004, "removed": 2003
+    },
+    {
+      "name": "the work budget counts only lines with possible matches",
+      "before": [["old\n", 26000], ["a\n", 600], ["b\n", 600]],
+      "after": [["b\n", 600], ["a\n", 600], ["new\n", 26000]],
+      "added": 26600, "removed": 26600
+    },
+    {
+      "name": "a long middle exceeds the work budget within 2,000 edits",
+      "before": [["a\n", 26000], ["b\n", 1]],
+      "after": [["b\n", 1], ["a\n", 24999]],
+      "added": 25000, "removed": 26001
+    }
   ]
 }

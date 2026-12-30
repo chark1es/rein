@@ -22256,3 +22256,32 @@ Buttons and the header's state are a little wider at rest than the words they sh
 translation is long. A floating card covers part of the page until it is answered or dismissed. On a
 system with classic scrollbars, centred pages lose a bar's width on both sides. WebKit reports no layout
 shifts, so macOS and iOS are covered only by what they share with Chromium.
+
+## ADR-306: Rewritten files keep the lines that survived
+
+**Status:** accepted.
+
+### Context
+
+The review pane and the daemon used the same bounded search for a shortest diff. Replacing
+5,500 lines of a 6,000-line file could exhaust the search and hide all 500 surviving lines.
+A different choice between equally short diffs can also move a hunk a person is reviewing.
+
+### Decision
+
+After matching the ends, try up to 16 edits directly so small changes need no sets. Then
+keep every occurrence of each line found on both sides of the middle. A common subsequence
+cannot use any other line. Run Myers with the existing edit and work limits on those
+candidates. Restore the skipped lines in order between matches, removals before additions.
+The daemon adds their number to the edit distance. Both use the same line keys as before,
+including the final newline.
+
+If the reduced search needs edits and the full distance fits the original budget, the pane
+uses the original search to break ties. When every candidate matches, the pairing is fixed.
+
+### Consequences
+
+An ambiguous diff within the original budget can need a second search. If the candidates
+alone exceed the budget, both sides still count the whole middle as replaced. The shared
+fixture covers both limits. The wire format stays the same. With different versions, a
+file list can report a different total from the IDE bar, which counts the displayed diff.
