@@ -3317,14 +3317,17 @@ impl InputQueue {
                 state.legacy.insert(id, PASTE_END.len());
                 return Err(ViewerInputError::Backpressure);
             }
-            // After a complete marker a real continuation must fill a
-            // frame or end in another marker. Let ordinary keys through,
-            // but still refuse a command with embedded line breaks.
+            // A fresh, complete bracket pair can go through the ordinary
+            // paste filter. An unbracketed tail must still be refused.
+            let complete = item.data.starts_with(PASTE_START) && item.data.ends_with(PASTE_END);
             if state.legacy.get(&id) == Some(&PASTE_END.len())
                 && item.data.len() < SHORTEST_FULL_FRAME
-                && !item.data.ends_with(PASTE_END)
+                && (complete || !item.data.ends_with(PASTE_END))
             {
-                if item.data.len() > 1 && item.data.iter().any(|&b| matches!(b, b'\r' | b'\n')) {
+                if !complete
+                    && item.data.len() > 1
+                    && item.data.iter().any(|&b| matches!(b, b'\r' | b'\n'))
+                {
                     return Err(ViewerInputError::Backpressure);
                 }
                 state.legacy.remove(&id);
@@ -5517,9 +5520,15 @@ mod tests {
     }
 
     #[test]
-    fn a_full_legacy_end_does_not_consume_the_next_key() {
+    fn a_full_legacy_end_does_not_consume_the_next_key_or_complete_paste() {
         for bytes in 32765..=32768 {
-            for key in [b"k".as_slice(), b"\r", b"\x1b[A", "試".as_bytes()] {
+            for key in [
+                b"k".as_slice(),
+                b"\r",
+                b"\x1b[A",
+                "試".as_bytes(),
+                b"\x1b[200~echo ok\r\x1b[201~",
+            ] {
                 let queue = InputQueue::default();
                 let send = |data: &[u8]| {
                     queue.push(InputItem {
