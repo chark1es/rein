@@ -4,14 +4,18 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { ForgeFileDiff } from "@/gen";
+import { prKey } from "../review/key";
 import {
   asLineComment,
   type DraftComment,
+  forgetReviews,
   missingFrom,
   parseReviews,
   placeOf,
   REVIEWS_KEY,
   reloadReviews,
+  reviewsIn,
+  unclaimedReviews,
   useDraftReview,
 } from "./draftReview";
 
@@ -29,6 +33,12 @@ const file: ForgeFileDiff = {
   truncated: false,
 };
 
+const github = {
+  forge: "github" as const,
+  base_url: "https://github.com",
+  owner: "acme",
+  repo: "widget",
+};
 const comment: Omit<DraftComment, "id"> = {
   path: "a.ts",
   previousPath: null,
@@ -59,8 +69,77 @@ describe("a started review", () => {
     expect(result.current.review.comments).toEqual([]);
 
     rerender({ key: "a#1" });
-    act(() => result.current.clear());
+    act(() => result.current.submitted(result.current.review));
     expect(window.localStorage.getItem(REVIEWS_KEY)).toBe("{}");
+  });
+
+  it("keeps what was written after it was sent", () => {
+    const { result } = renderHook(() => useDraftReview("a#1", "acct_1"));
+    act(() => result.current.add(comment));
+    act(() => result.current.setSummary("First"));
+    const sent = result.current.review;
+    act(() => result.current.add({ ...comment, body: "Later" }));
+    act(() => result.current.edit(sent.comments[0]?.id ?? "", "Changed since"));
+    act(() => result.current.setSummary("Second"));
+    act(() => result.current.submitted(sent));
+    expect(result.current.review.comments.map(({ body }) => body)).toEqual([
+      "Changed since",
+      "Later",
+    ]);
+    expect(result.current.review.summary).toBe("Second");
+    act(() => result.current.submitted(result.current.review));
+    expect(result.current.review.comments).toEqual([]);
+  });
+
+  it("goes with the account that started it", () => {
+    const { result } = renderHook(() => useDraftReview("a#1", "acct_1"));
+    act(() => result.current.add(comment));
+    act(() => forgetReviews("acct_2"));
+    expect(result.current.review.comments).toHaveLength(1);
+    act(() => forgetReviews("acct_1"));
+    expect(result.current.review.comments).toEqual([]);
+  });
+
+  it("is one account's: another one neither reads nor submits it", () => {
+    const mine = renderHook(() => useDraftReview("a#1", "acct_1")).result;
+    const theirs = renderHook(() => useDraftReview("a#1", "acct_2")).result;
+    act(() => mine.current.add(comment));
+    act(() => mine.current.setSummary("Mine"));
+    expect(theirs.current.review).toMatchObject({ summary: "", comments: [] });
+    act(() => theirs.current.setSummary("Theirs"));
+    expect(mine.current.review.summary).toBe("Mine");
+    act(() => forgetReviews("acct_1"));
+    expect(theirs.current.review.summary).toBe("Theirs");
+  });
+
+  it("from before that shows no words until somebody says whose it is", () => {
+    const pull = prKey(github, 7);
+    const old = { at: 1, summary: "Old words", comments: [drafted] };
+    window.localStorage.setItem(REVIEWS_KEY, JSON.stringify({ [pull]: old }));
+    act(() => reloadReviews());
+    const mine = renderHook(() => useDraftReview(pull, "acct_1")).result;
+    act(() => mine.current.setSummary("New words"));
+    expect(reviewsIn("acct_1", github, 7).map(({ review }) => review.summary)).toEqual([
+      "New words",
+    ]);
+    expect(unclaimedReviews(github, null)).toHaveLength(1);
+    act(() => unclaimedReviews(github, 7)[0]?.claim("acct_1"));
+    expect(mine.current.review.summary).toBe("New words\n\nOld words");
+    expect(mine.current.review.comments).toEqual([drafted]);
+    expect(unclaimedReviews(github, 7)).toEqual([]);
+  });
+
+  it("from before that goes with an account only where it can have no other author", () => {
+    const old = { at: 1, summary: "Old words", comments: [] };
+    const elsewhere = prKey({ ...github, base_url: "https://git.example" }, 7);
+    const stored = JSON.stringify({ [prKey(github, 7)]: old, [elsewhere]: old });
+    window.localStorage.setItem(REVIEWS_KEY, stored);
+    act(() => reloadReviews());
+    act(() => forgetReviews("acct_1"));
+    expect(unclaimedReviews(github, 7)).toHaveLength(1);
+    act(() => forgetReviews("acct_1", github));
+    expect(unclaimedReviews(github, 7)).toEqual([]);
+    expect(window.localStorage.getItem(REVIEWS_KEY)).toContain("git.example");
   });
 
   it("drops what storage holds in another shape", () => {

@@ -3,6 +3,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { pushToast } from "@/lib/store/appStore";
+import { ActButton, SwapLabel } from "../SwapLabel";
 import { errorText, type PrDiscussion } from "./usePrDiscussion";
 
 /** Resolves an open review thread or opens a resolved one again. */
@@ -35,15 +36,14 @@ export function ResolveThread({
   };
   const Icon = open ? CheckIcon : RotateCcwIcon;
   return (
-    <button
-      type="button"
+    <ActButton
       className="q-btn secondary"
-      disabled={busy}
-      aria-busy={busy || undefined}
+      busy={busy}
+      disabled={!discussion.can({ type: "resolve_thread" })}
       onClick={() => void toggle()}
     >
       <Icon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-      {t(open ? "discussion.resolve" : "discussion.reopen")}
-    </button>
+      <SwapLabel on={open ? 0 : 1} labels={[t("discussion.resolve"), t("discussion.reopen")]} />
+    </ActButton>
   );
 }

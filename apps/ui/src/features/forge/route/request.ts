@@ -16,7 +16,7 @@ import { ForgeApi } from "../store";
 /** How long a request waits for a reconnect that is already under way. */
 const REACH_MS = 3_000;
 
-const READS: ReadonlySet<ClientRequest["type"]> = new Set<ClientRequest["type"]>([
+export const READS: ReadonlySet<ClientRequest["type"]> = new Set<ClientRequest["type"]>([
   "forge_list_accounts",
   "forge_list_prs",
   "forge_repo_info",
@@ -35,7 +35,7 @@ const READS: ReadonlySet<ClientRequest["type"]> = new Set<ClientRequest["type"]>
   "forge_read_pr_artifact",
 ]);
 
-const WRITES: ReadonlySet<ClientRequest["type"]> = new Set<ClientRequest["type"]>([
+export const WRITES: ReadonlySet<ClientRequest["type"]> = new Set<ClientRequest["type"]>([
   "forge_act_on_pr",
   "forge_apply_pr_lifecycle",
   "forge_merge_pr_stack",
@@ -47,7 +47,7 @@ const WRITES: ReadonlySet<ClientRequest["type"]> = new Set<ClientRequest["type"]
 ]);
 
 /** Writes that belong to a thread, so they stay on the thread's computer. */
-const THREAD_WRITES: ReadonlySet<ClientRequest["type"]> = new Set<ClientRequest["type"]>([
+export const THREAD_WRITES: ReadonlySet<ClientRequest["type"]> = new Set<ClientRequest["type"]>([
   "forge_open_pr",
   "forge_hand_pr_to_agent",
 ]);
@@ -123,6 +123,9 @@ export function computerApi(machine: MachineKey, name: string): ForgeApi {
         computer: getState().machines[machine]?.name || name,
       }),
     );
+  // Held as in `frontApi`: a computer that was paired again is another client,
+  // and what was asked of the old one is not asked of it.
+  const held = clientFor(machine);
   return new ForgeApi((request, options) => {
     const write = WRITES.has(request.type);
     if (!write && !READS.has(request.type)) {
@@ -131,7 +134,7 @@ export function computerApi(machine: MachineKey, name: string): ForgeApi {
       return Promise.reject(new Error(`${request.type} cannot go through another computer`));
     }
     const client = clientFor(machine);
-    if (!client) return Promise.reject(offline());
+    if (!client || client !== held) return Promise.reject(offline());
     const send = async (): Promise<ResponseBody> => {
       if (!(await client.reachableWithin(REACH_MS))) throw offline();
       // The computer was removed or paired again while this waited.

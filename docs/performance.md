@@ -40,6 +40,7 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Saving a streaming thread | `apps/ui/src/lib/store/cache/threadCache.test.ts` | A save redacts more than the turns that changed, or its byte count differs from the saved JSON. |
 | Saving the thread list | `threadCache.test.ts` (`saving a list`), `appStore.cache.test.ts` (`saving a live view`) | A list save encodes a summary that did not change, its byte count differs from the saved JSON, or the timed save writes a log whose turn is still running. |
 | Per-update store work | `appStore.cache.test.ts` (`works the followed set out again…`), `features/notifications/tabTitle.test.ts` | A store update that leaves the logs alone works out the followed thread set again, or one that leaves the thread map alone recounts unread threads for the tab title. |
+| Pull request files | `apps/ui/src/features/forge/PullRequestsPage.test.tsx` (`reads no patch again…`), `apps/ui/src/features/forge/discussion/discussion.test.tsx` (`a long diff`) | A change to an unrelated thread, or marking a file as viewed, parses a patch again, or a file of 10,000 lines mounts more than one page of them. |
 | Fork lookup | `apps/ui/src/lib/fork.test.ts` | Finding the newest forkable turn reads each row more than a fixed number of times. |
 | Secure transport tick | `apps/ui/src/lib/client/secure.test.ts` | A quiet connection ticks faster than every 250 ms (500 ms hidden), or traffic does not bring the 50 ms tick back. |
 | Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget (524 KB gzip) and `forbiddenInStartup` module-ID / startup-i18n / per-screen namespace guards in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the 524 KB gzip budget, a forbidden heavy module or lazy locale catalogue leaks into the static startup graph, a startup module references a non-startup i18n namespace, a lazy screen reads a namespace its loader does not await, or the report could not find the files it names. |
@@ -107,6 +108,11 @@ otherwise load it lazily (see below).
   thread's change redraws one row and a selection change redraws two. The inbox reads the merged
   rows (`mergedRows`), not `elsewhere`, so another computer streaming into its open threads does not
   redraw the sidebar at all.
+- **Pull requests and Issues draw before they read (ADR-298).** Both pages keep a bounded copy of what they
+  showed last, in memory and per computer, and read it again behind it. Workspace remotes are read four at a
+  time, and a resumed connection reads nothing. In a pull request's Files tab each file is memoised, parses its
+  patch only while unfolded and mounts 2,000 lines at a time. The page reads threads through a selector
+  (`features/forge/prThreads.ts`), so an agent working elsewhere does not redraw it.
 - **Saving costs what changed.** The saved list is sized from each summary's remembered size, so a
   save encodes only the summaries that changed and never the whole list. A thread whose turn is
   still running is saved when the turn ends, or when the app is put away, a computer switched or the

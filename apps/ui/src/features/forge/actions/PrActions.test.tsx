@@ -17,6 +17,7 @@ vi.mock("@/lib/store/appStore", () => ({
   pushToast: mock.toast,
 }));
 
+import { frontApi } from "../route/request";
 import { PrActions } from "./PrActions";
 
 await ensureNamespaces(PANE_NAMESPACES.pullRequests);
@@ -87,10 +88,30 @@ function serve(change: Partial<ForgePrLifecycle>, refusal?: Error) {
   });
 }
 
-function mount() {
-  const calls = { onChanged: vi.fn(), onHeadMoved: vi.fn(), onOpenPr: vi.fn() };
-  render(<PrActions summary={summary} accountId="acct_1" signal="a" {...calls} />);
-  return calls;
+function mount(props: { press?: () => null } = {}) {
+  const calls = {
+    onChanged: vi.fn(),
+    onHeadMoved: vi.fn(),
+    onOpenPr: vi.fn(),
+    press: () => ({ api: frontApi() }),
+  };
+  const draw = (held: boolean, about = "") => (
+    <PrActions
+      summary={summary}
+      accountId="acct_1"
+      signal="a"
+      about={about}
+      held={held}
+      {...calls}
+      {...props}
+    />
+  );
+  const view = render(draw(false));
+  return {
+    ...calls,
+    hold: () => view.rerender(draw(true)),
+    move: () => view.rerender(draw(false, "2")),
+  };
 }
 
 const sent = () =>
@@ -135,6 +156,35 @@ describe("merging", () => {
         action: { type: "merge", method: "merge" },
       },
     ]);
+  });
+
+  it("takes an open question back once the controls are held", async () => {
+    serve({ actions: ["merge"] });
+    const { hold } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Squash and merge" }));
+    await screen.findByRole("alertdialog");
+    hold();
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(sent()).toHaveLength(0);
+  });
+
+  it("asks again when a confirmed action is sent", async () => {
+    serve({ actions: ["merge"] });
+    mount({ press: () => null });
+    fireEvent.click(await screen.findByRole("button", { name: "Squash and merge" }));
+    await confirm("Squash and merge");
+    await waitFor(() => expect(mock.toast).toHaveBeenCalled());
+    expect(sent()).toHaveLength(0);
+  });
+
+  it("offers nothing that was read for an earlier round until it was read again", async () => {
+    serve({ actions: ["merge"] });
+    const { move } = mount();
+    const merge = () => screen.getByRole<HTMLButtonElement>("button", { name: "Squash and merge" });
+    await screen.findByRole("button", { name: "Squash and merge" });
+    move();
+    expect(merge().disabled).toBe(true);
+    await waitFor(() => expect(merge().disabled).toBe(false));
   });
 
   it("sends nothing when the question is cancelled", async () => {

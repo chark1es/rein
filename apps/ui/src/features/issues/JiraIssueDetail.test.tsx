@@ -18,9 +18,10 @@ import { JiraApi, jiraIssueRow } from "./jira";
 await ensureNamespaces(["issues"]);
 
 const toast = vi.hoisted(() => vi.fn());
+const client = vi.hoisted(() => ({ request: vi.fn() }));
 
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request: vi.fn() }),
+  getClient: () => client,
   pushToast: toast,
 }));
 

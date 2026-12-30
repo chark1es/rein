@@ -22264,6 +22264,93 @@ order until all have caught up was left out: rows are named relative to the comp
 can name the wrong thread after a switch, and letting go of it on a touch moves the rows under the finger.
 Settling and snoozing while a computer is offline still fail; queueing them would be a new promise.
 
+## ADR-298: Pull requests and Issues show what they last read, and act only on what they read now
+
+**Status:** Accepted (2026-12-29). Extends ADR-266 (nothing is done to a state nobody confirmed) and ADR-260
+(what Back closes).
+
+**Problem.** Both pages kept everything in component state. Each visit began with placeholders, then read the
+accounts, then every workspace's remotes one after another, and only then the list. Opening a row replaced a title
+that was already on screen with bars. A refresh or a reconnect emptied loaded tabs, and closing a pull request lost
+the loaded pages and the scroll position. Turning a phone started the page again.
+
+### Decision
+
+- **One bounded memory per client** (`features/forge/pageMemory.ts`, `features/issues/pageMemory.ts`). It is a
+  `WeakMap` by client, so a sign-in, a pairing or another computer starts empty and the old copy goes with its
+  client. The computer's key and its daemon's host id are compared as well. Rows and details are keyed by account.
+  For pull requests it holds 12 lists of up to 500 rows, 20 pull requests and 3 million characters of patches. For
+  issues it holds the last listing, up to 300 rows per tracker, and 20 issues.
+- **It is cleared when access may have changed:** the account list or a capability differs, the person picks another
+  account, or the list or a pull request is answered with `unauthorized`, `forbidden` or `not_found`. A refusal
+  clears everything of that repository and account, whichever of the two reads it was, and what was asked for before
+  it lands nowhere. A refused comment, check, commit or diff read clears that part only: a token can lack the scope
+  for one of them.
+- **Every part has a stamp, and one function decides** (`features/forge/reads.ts`). The header, the account's actions,
+  the diff, checks, comments, discussion tools and the thread or folder a hand-over goes to each carry the client,
+  account, pull request, refusal count, round, head and base they were read with. What is remembered, or comes from a
+  row, has no stamp. `mayAct` has a rule per action that names the parts it needs, and compares their stamps with the
+  page's and with the header's. An action that decides over a commit also needs its parts to be from the same round, and
+  no part, and nothing the forge's list or an event has said since, to name a newer head.
+- **The header settles which commit is newer.** Two commit ids do not say which came first, so the header keeps the ones
+  that were named when it was asked for. A commit it did not know is news: it holds the actions, and the header is read
+  once for it. A part that names one the header outlived is late: it is read once more, and holds only what needs it. So
+  each commit costs a bounded number of reads, and every hold ends (`docs/forges.md` lists them).
+- **What was captured at the press is what is sent.** A button asks the rule when it is drawn, and `press` asks it again
+  when it is sent. `press` is the only way to a write: it hands out an API that holds on to one client, with the stamp of
+  that moment, and the answer counts only where that stamp still does. The Issues page has the same
+  (`features/issues/press.ts`), and so have the rows of the list, which ask again once they know the full commit. An open
+  question is taken back when its action is held. `everyAction.test.ts` lists every request that changes something and
+  fails for one that is not on the list, or goes round the press. Viewed marks and drafted line comments change only this
+  device, so they are asked about when they are drawn and not again.
+- **A diff counts only for a commit that was known when it was asked for.** The answer does not name one. The page asks
+  with the row's commit and base at once, and again if the pull request then names another commit or base. Files of
+  another commit or base stay on screen meanwhile, so the page does not jump, but nothing is decided over them. If
+  their replacement cannot be read, they go.
+- **Only a press reads ahead.** `ForgeGetPr` puts the pull request on the daemon's checks poll for 30 minutes, and no
+  request a client can send reads one without that. A press starts the read, one at a time, and the page takes it over
+  if it began less than 10 seconds before. A write to that pull request discards it.
+- **A new issue goes where the person saw it go.** Linear and Jira are asked for a project, and the daemon picks the
+  team or project mapped by then. The dialog accepts only a mapping read on this visit, reads it once more when it
+  sends, and asks when it is another one. It never changes the target by itself.
+- **Typed words belong to their exact place, or to a list** (`features/forge/discussion/keptText.ts`). An unfinished line
+  comment, a change to a drafted one, and an edit of the title, description or a comment are form drafts (ADR-260), keyed
+  by account, repository, pull request, commit, path, side and line, or by what is edited. A checksum of the line is kept
+  with it, never the code. It is shown on its line only where commit, numbers and checksum all match, and otherwise in
+  **Text you have not sent**. A refusal shows that list without paths. An entry goes when its text entered the review,
+  when the forge confirmed it or already has it, when the person discards it, or with the account. A submitted review
+  clears the comments and the summary it sent, and leaves what was written since. Replies stay in the comment store of
+  ADR-260, which has the same rules and also follows words on their way. Only newer words of the person replace older
+  ones: a late refusal or a late lookup does not, and it does not bring back what went with an account.
+- **A drafted review belongs to the account that wrote it.** Reviews started before this change do not say whose they
+  are. They are kept, and the page asks before it shows one: the person says that it is from this account, or leaves it.
+- **The list stays mounted under the pull request.** It is not read while hidden. When the pull request closes, it reads
+  as many pages as it had and replaces them at once.
+- **The open pull request or issue is kept for a change of layout only.** The page remembers it while the route is still
+  its own. A visit from elsewhere starts at the list.
+
+### Consequences
+
+- A remembered row can be out of date for as long as the read takes. The page says **Refreshing…** when that takes
+  more than a moment.
+- Closing a pull request after several **Load more** presses costs one request per loaded page.
+- A mapping that changes between that last read and the daemon's write still wins. Closing that gap needs the expected
+  team in the request.
+- Unfinished text follows the side drafts' limits (ADR-260): 30 days, and the newest 100 form drafts. Someone who leaves
+  more than 100 forms unfinished loses the oldest.
+- Removing an account also removes the older reviews at its forge when they can only be its own: no other account at
+  that address, and no second computer known on this device. Otherwise they stay until somebody says whose they are.
+- A push that an event or the list reports holds Merge, reviews and re-runs until the page has read the new commit.
+- A refresh to newer commits holds Merge and Approve until the diff has arrived, where before they were offered as soon
+  as the pull request had been read.
+- Issues are not read ahead: the row fills the pane's header, and the read starts with the press.
+
+**Rejected.** Saving the copy on the device (private code would outlive the session, and rows would be older); showing
+actions on remembered rows and relying on the daemon's head check (it protects a merge, not a close or a comment
+made on a state that has changed); a flag per case (a review found six holes, one for each way the flags could disagree); moving an unfinished comment
+to the line that looks the same after a push (it would be about code its author never saw); reading a
+pull request when the pointer rests on its row (each glance at a list would add polls); blanking the files on every refresh (it loses the reader's place).
+
 ## ADR-299: Nothing on screen moves by itself
 
 **Status:** accepted. Extends ADR-072, ADR-102, ADR-114 and ADR-131, and replaces where ADR-092's desktop

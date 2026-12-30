@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { ActButton } from "@/features/forge/SwapLabel";
 import type { ForgeIssueUpdate, HostId } from "@/gen";
 import { useFormDraft } from "@/hooks/use-form-draft";
 import { useLatest } from "@/hooks/use-latest";
@@ -159,8 +160,8 @@ export function useIssueEdits({
   };
 
   return {
-    /** What a field shows. */
-    text: (field: IssueField): string => typed(field) ?? tracker?.[field] ?? "",
+    /** What a field shows: `known` while the tracker is read again. */
+    text: (field: IssueField, known = ""): string => typed(field) ?? tracker?.[field] ?? known,
     type: (field: IssueField, text: string): void => {
       const before: string | undefined = draft.read()[field];
       draft.type({ [field]: text === tracker?.[field] ? undefined : text });
@@ -234,11 +235,10 @@ export function UnsavedEdits({
   return (
     <div className="q-issues-actions">
       <span className="q-faint">{t("unsavedChanges")}</span>
-      <button type="button" className="q-btn ghost" disabled={busy} onClick={edits.reset}>
+      <ActButton className="q-btn ghost" disabled={busy} onClick={edits.reset}>
         {t("reset")}
-      </button>
-      <button
-        type="button"
+      </ActButton>
+      <ActButton
         className="q-btn secondary"
         disabled={busy || save === null}
         onClick={() => {
@@ -246,7 +246,7 @@ export function UnsavedEdits({
         }}
       >
         {t("save")}
-      </button>
+      </ActButton>
     </div>
   );
 }

@@ -2,7 +2,7 @@ import { BookmarkIcon } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
   DialogBody,
@@ -21,6 +21,7 @@ import {
   MenuSeparator,
   MenuTrigger,
 } from "@/components/ui/menu";
+import { ActButton, SwapLabel } from "@/features/forge/SwapLabel";
 import type { ForgeIssueFilter, SavedIssueFilter } from "@/gen";
 import { pushToast } from "@/lib/store/appStore";
 
@@ -173,9 +174,15 @@ export function SavedFilters({
             <Button variant="ghost" onClick={() => setNaming(false)}>
               {t("common:cancel")}
             </Button>
-            <Button disabled={!wanted || busy} onClick={() => void save()}>
-              {taken ? t("saved.replace") : t("common:save")}
-            </Button>
+            <ActButton
+              className={buttonVariants()}
+              busy={busy}
+              disabled={!wanted}
+              onClick={() => void save()}
+            >
+              {/* The word changes while the name is typed. */}
+              <SwapLabel on={taken ? 1 : 0} labels={[t("common:save"), t("saved.replace")]} />
+            </ActButton>
           </DialogFooter>
         </DialogContent>
       </Dialog>
