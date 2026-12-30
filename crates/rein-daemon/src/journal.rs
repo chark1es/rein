@@ -3208,11 +3208,18 @@ impl SqliteJournal {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS daemon_boots (
                 boot_id TEXT PRIMARY KEY,
-                through_seq INTEGER
+                through_seq INTEGER,
+                closed_at INTEGER
             )",
         )
         .execute(&self.pool)
         .await?;
+
+        self.ensure_columns("daemon_boots", &[("closed_at", "INTEGER")])
+            .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS daemon_boot_expiry ON daemon_boots(closed_at)")
+            .execute(&self.pool)
+            .await?;
 
         // A restored copy can be opened by an older daemon first. Its
         // inserts omit the marker and invalidate the open boot atomically,
@@ -4734,7 +4741,45 @@ const REPLACED_SUMMARIES: &str = "SELECT old.seq, old.thread_id FROM daemon_wire
             AND json_extract(newer.event_json, '$.type') = 'thread_upserted')
      LIMIT ?2";
 
+// The app keeps its list and cursor for 30 days after last use. Count
+// from closure, since a long-running daemon may have served a cursor
+// just before it stopped. Also keep the latest runs across clock jumps.
+const CURSOR_LIFETIME: chrono::TimeDelta = chrono::TimeDelta::days(30);
+const RECENT_BOOTS: i64 = 128;
+
 impl SqliteJournal {
+    async fn begin_boot_at(&self, id: &str, now: DateTime<Utc>) -> Result<(), JournalError> {
+        // A backup contains one open run. Its last provable event is the
+        // head in that copy, even if the original kept appending afterwards.
+        let mut tx = self.pool.begin().await?;
+        // On upgrade give undated boundaries a full window, without
+        // extending the sequence any of them already certified.
+        sqlx::query(
+            "UPDATE daemon_boots SET closed_at = ?, through_seq = COALESCE(
+                 through_seq, (SELECT COALESCE(MAX(seq), 0) FROM daemon_wire_events))
+             WHERE closed_at IS NULL",
+        )
+        .bind(now.timestamp_millis())
+        .execute(&mut *tx)
+        .await?;
+        // There is no open row until the INSERT below. A busy month can
+        // span more than RECENT_BOOTS restarts. Only older runs may go.
+        sqlx::query(
+            "DELETE FROM daemon_boots WHERE closed_at < ?
+             AND rowid <= (SELECT rowid FROM daemon_boots ORDER BY rowid DESC LIMIT 1 OFFSET ?)",
+        )
+        .bind((now - CURSOR_LIFETIME).timestamp_millis())
+        .bind(RECENT_BOOTS)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO daemon_boots (boot_id) VALUES (?)")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     fn compaction_holds(&self) -> std::sync::Arc<HashSet<ThreadId>> {
         self.compaction_holds
             .read()
@@ -5776,17 +5821,7 @@ impl Journal for SqliteJournal {
     }
 
     async fn begin_boot(&self, id: &str) -> Result<(), JournalError> {
-        // A backup contains one open run. Its last provable event is the
-        // head in that copy, even if the original kept appending afterwards.
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("UPDATE daemon_boots SET through_seq = (SELECT COALESCE(MAX(seq),0) FROM daemon_wire_events) WHERE through_seq IS NULL")
-            .execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO daemon_boots (boot_id) VALUES (?)")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(())
+        self.begin_boot_at(id, Utc::now()).await
     }
 
     async fn boot_end(&self, id: &str) -> Result<Option<u64>, JournalError> {
@@ -10007,6 +10042,52 @@ mod tests {
         // Back to the old metadata: the row must be rewritten.
         journal.append(&old, &[], &[]).await.unwrap();
         assert_eq!(journal.list_threads().await.unwrap()[0].title, old.title);
+    }
+
+    #[tokio::test]
+    async fn boot_pruning_keeps_the_cursor_window_and_recent_boundaries() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        let now = Utc::now();
+        // An existing journal has no closure dates. Its bounds must not
+        // be replaced by today's head when the dates are filled in.
+        sqlx::query("INSERT INTO daemon_boots(boot_id, through_seq) VALUES ('legacy', 7)")
+            .execute(&journal.pool)
+            .await
+            .unwrap();
+        journal.begin_boot_at("long", now).await.unwrap();
+        let closed = now + chrono::TimeDelta::days(60);
+        journal.begin_boot_at("first", closed).await.unwrap();
+        assert_eq!(journal.boot_end("legacy").await.unwrap(), Some(7));
+        // Many restarts while a saved cursor can still be in use.
+        for index in 0..RECENT_BOOTS {
+            journal
+                .begin_boot_at(&format!("run-{index}"), closed + CURSOR_LIFETIME)
+                .await
+                .unwrap();
+        }
+        assert_eq!(journal.boot_end("legacy").await.unwrap(), None);
+        assert_eq!(journal.boot_end("long").await.unwrap(), Some(0));
+        journal
+            .begin_boot_at(
+                "next",
+                closed + CURSOR_LIFETIME + chrono::TimeDelta::seconds(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(journal.boot_end("long").await.unwrap(), None);
+        assert_eq!(journal.boot_end("first").await.unwrap(), Some(0));
+        journal
+            .begin_boot_at("current", closed + chrono::TimeDelta::days(90))
+            .await
+            .unwrap();
+        let closed_runs: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM daemon_boots WHERE through_seq IS NOT NULL")
+                .fetch_one(&journal.pool)
+                .await
+                .unwrap();
+        assert_eq!(closed_runs, RECENT_BOOTS);
+        assert_eq!(journal.boot_end("next").await.unwrap(), Some(0));
+        assert_eq!(journal.boot_end("current").await.unwrap(), None);
     }
 
     #[tokio::test]
