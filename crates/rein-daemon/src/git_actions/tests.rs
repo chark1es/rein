@@ -4021,7 +4021,10 @@ fn staging_that_lands_before_reins_own_is_kept() {
     repo.git(&["add", "-A"]);
     backup.staged();
     assert_ne!(porcelain(&repo), before);
-    assert_eq!(backup.restore(repo.path(), limit), git::Restore::Restored);
+    assert_eq!(
+        backup.restore(repo.path(), limit, || true),
+        git::Restore::Restored
+    );
     assert_eq!(porcelain(&repo), before);
 
     // Between two of rein's runs it can no longer be told apart.
@@ -4032,7 +4035,10 @@ fn staging_that_lands_before_reins_own_is_kept() {
     repo.write("later.txt", "staged meanwhile\n");
     repo.git(&["add", "later.txt"]);
     backup.before_add();
-    assert_eq!(backup.restore(repo.path(), limit), git::Restore::Changed);
+    assert_eq!(
+        backup.restore(repo.path(), limit, || true),
+        git::Restore::Changed
+    );
 }
 
 /// What a hook staged itself is not rein's to undo.
@@ -4041,8 +4047,9 @@ fn staging_that_lands_before_reins_own_is_kept() {
 fn a_rejected_commit_keeps_what_the_hook_staged() {
     let repo = Repo::new();
     repo.write("a.txt", "changed\n");
-    repo.write("generated.txt", "by the hook\n");
+    repo.write("generated.txt", "untracked\n");
     repo.git(&["add", "a.txt"]);
+    repo.write("a.txt", "newer work\n");
     install_hook(
         &repo,
         "pre-commit",
@@ -4051,7 +4058,55 @@ fn a_rejected_commit_keeps_what_the_hook_staged() {
     let error = commit_blocking(repo.path(), "Rejected", true, None).expect_err("rejected");
     assert!(error.to_string().contains("are still staged"), "{error}");
     assert_eq!(repo.git(&["show", ":b.txt"]), "two\nmore");
-    assert!(porcelain(&repo).contains("A  generated.txt"));
+    assert_eq!(repo.git(&["show", ":a.txt"]), "changed");
+    assert!(porcelain(&repo).contains("?? generated.txt"));
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("a.txt")).unwrap(),
+        "newer work\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_preserves_newer_staging_on_the_same_path_and_restores_a_deleted_sibling() {
+    let repo = Repo::new();
+    std::fs::create_dir(repo.path().join("nested")).unwrap();
+    repo.write("nested/a", "base\n");
+    repo.write("nested/gone", "base\n");
+    repo.git(&["add", "nested"]);
+    repo.git(&["commit", "-m", "nested"]);
+    repo.write("nested/gone", "partial\n");
+    repo.git(&["add", "nested/gone"]);
+    std::fs::remove_file(repo.path().join("nested/gone")).unwrap();
+    repo.write("nested/a", "ours\n");
+    install_hook(
+        &repo,
+        "pre-commit",
+        "echo hook > nested/a; git add nested/a; exit 1",
+    );
+    commit_blocking(&repo.path().join("nested"), "Rejected", true, None).unwrap_err();
+    assert_eq!(repo.git(&["show", ":nested/a"]), "hook");
+    assert_eq!(repo.git(&["show", ":nested/gone"]), "partial");
+    assert!(!repo.path().join("nested/gone").exists());
+}
+
+#[test]
+fn rollback_rechecks_the_checkout_after_taking_the_lock() {
+    let repo = Repo::new();
+    let limit = Duration::from_secs(30);
+    let mut backup = git::IndexBackup::take(repo.path(), limit).unwrap();
+    backup.before_add();
+    repo.write("a.txt", "staged\n");
+    repo.git(&["add", "a.txt"]);
+    backup.staged();
+    assert_eq!(
+        backup.restore(repo.path(), limit, || {
+            assert!(repo.path().join(".git/index.lock").exists());
+            false
+        }),
+        git::Restore::Changed
+    );
+    assert_eq!(repo.git(&["show", ":a.txt"]), "staged");
 }
 
 /// The branch moved while a hook ran, so the index is left alone, and the

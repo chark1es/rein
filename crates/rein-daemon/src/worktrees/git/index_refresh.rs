@@ -519,6 +519,99 @@ fn place(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+// Parse only ordinary stage-zero entries. For a sparse, unmerged or
+// otherwise ambiguous index we keep the conservative refusal.
+fn by_path(listing: &[u8]) -> Option<HashMap<&[u8], &[u8]>> {
+    let mut paths = HashMap::new();
+    for line in listing
+        .split(|&byte| byte == 0)
+        .filter(|line| !line.is_empty())
+    {
+        let tab = line.iter().position(|&byte| byte == b'\t')?;
+        let info = line[..tab].strip_prefix(b"H ")?;
+        let path = &line[tab + 1..];
+        if !info.ends_with(b" 0") || path.is_empty() || paths.insert(path, info).is_some() {
+            return None;
+        }
+    }
+    Some(paths)
+}
+
+// Rebuild only entries whose staged contents are still our own. The
+// candidate starts at the latest index so a hook's changes remain staged.
+// Listing it again also catches file/directory collisions and case folding.
+fn restore_paths(
+    dir: &Path,
+    index: &Path,
+    before: &KeptIndex,
+    staged: &[u8],
+    current: &[u8],
+    left: impl Fn() -> Duration,
+) -> Option<KeptIndex> {
+    let original = entries(dir, &before.0, left())?;
+    let before = by_path(&original)?;
+    let staged = by_path(staged)?;
+    let mut desired = by_path(current)?;
+    let mut input = Vec::new();
+    // An intent-to-add entry is listed like a staged empty blob. Do not
+    // reconstruct or remove it using --index-info, which loses that flag.
+    let mut hash = command(dir);
+    hash.args(["hash-object", "--stdin"])
+        .stdin(std::process::Stdio::null());
+    let (status, out, _) = run_raw_command(&mut hash, left()).ok()?;
+    if !status.success() {
+        return None;
+    }
+    let empty = out
+        .strip_suffix(b"\n")
+        .filter(|oid| matches!(oid.len(), 40 | 64))?;
+    let remove = format!("0 {}\t", "0".repeat(empty.len()));
+    let changed = before
+        .keys()
+        .chain(staged.keys().filter(|path| !before.contains_key(*path)));
+    for &path in changed {
+        let old = before.get(path).copied();
+        let ours = staged.get(path).copied();
+        if old == ours || desired.get(path).copied() != ours {
+            continue;
+        }
+        if [old, ours]
+            .into_iter()
+            .flatten()
+            .any(|info| info.split(|&b| b == b' ').nth(1) == Some(empty))
+        {
+            return None;
+        }
+        if let Some(info) = old {
+            input.extend_from_slice(info);
+            input.push(b'\t');
+            desired.insert(path, info);
+        } else {
+            input.extend_from_slice(remove.as_bytes());
+            desired.remove(path);
+        }
+        input.extend_from_slice(path);
+        input.push(0);
+    }
+    if input.is_empty() {
+        return None;
+    }
+    let candidate = KeptIndex::of(index)?;
+    let root = super::toplevel_within(dir, left())?;
+    let mut update = command(&root);
+    update
+        .env("GIT_INDEX_FILE", &candidate.0)
+        .args(REFRESH_CONFIG)
+        .args(["update-index", "-z", "--index-info"]);
+    let result = run_raw_command_with_input(&mut update, Some(&input), left());
+    let _ = std::fs::remove_file(with_suffix(&candidate.0, ".lock"));
+    if !result.ok()?.0.success() {
+        return None;
+    }
+    let actual = entries(dir, &candidate.0, left())?;
+    (by_path(&actual)? == desired).then_some(candidate)
+}
+
 /// The index as it was before rein staged files for a commit, to put back
 /// when that commit fails (t3code #48959). Staging everything flattens hunks
 /// chosen with `git add -p` and stages untracked files, which the next plain
@@ -544,6 +637,8 @@ pub(crate) struct IndexBackup {
 pub(crate) enum Restore {
     /// The index stages what it did before rein staged anything.
     Restored,
+    /// Unambiguous paths were restored, keeping other staging intact.
+    Partial,
     /// Something else staged or unstaged files since, so the index is left
     /// as it is.
     Changed,
@@ -654,10 +749,14 @@ impl IndexBackup {
         (!found || !self.shared).then_some(found)
     }
 
-    /// Puts the index back, when it still stages exactly what rein's own
-    /// staging left. The lock is held for one rename, taken the way git takes
-    /// it and never removed from another git.
-    pub(crate) fn restore(&self, dir: &Path, limit: Duration) -> Restore {
+    /// Prepare rollback on a private index, then revalidate both the checkout
+    /// and the current index while holding Git's index lock.
+    pub(crate) fn restore(
+        &self,
+        dir: &Path,
+        limit: Duration,
+        unchanged: impl FnOnce() -> bool,
+    ) -> Restore {
         let started = Instant::now();
         let left = || limit.saturating_sub(started.elapsed());
         if self.shared {
@@ -689,15 +788,24 @@ impl IndexBackup {
         let Some(expected) = entries(dir, &staged.0, left()) else {
             return Restore::Failed;
         };
-        match entries(dir, &self.index, left()) {
-            Some(current) if current == expected => {}
-            Some(_) => return Restore::Changed,
-            None => return Restore::Failed,
-        }
+        let Some(current) = entries(dir, &self.index, left()) else {
+            return Restore::Failed;
+        };
+        let partial = if expected == current {
+            None
+        } else {
+            let Some(candidate) = self.before.as_ref().and_then(|before| {
+                restore_paths(dir, &self.index, before, &expected, &current, left)
+            }) else {
+                return Restore::Changed;
+            };
+            Some(candidate)
+        };
+        let replacement = partial.as_ref().or(self.before.as_ref());
         let lock = with_suffix(&self.index, ".lock");
         let mut retry = LockRetry::new(left());
         loop {
-            let taken = match &self.before {
+            let taken = match replacement {
                 Some(before) => place(&before.0, &lock),
                 None => std::fs::File::options()
                     .write(true)
@@ -717,11 +825,15 @@ impl IndexBackup {
         }
         // Under the lock no other git replaces the index; it must still be
         // the version compared above.
-        if !Stamp::of(&self.index).is_ok_and(|current| current == now) {
+        if Stamp::of(&self.index).ok() != Some(now)
+            || index_path(dir, left()).as_deref() != Some(self.index.as_path())
+            || entries(dir, &self.index, left()).as_ref() != Some(&current)
+            || !unchanged()
+        {
             let _ = std::fs::remove_file(&lock);
             return Restore::Changed;
         }
-        let restored = if self.before.is_some() {
+        let restored = if replacement.is_some() {
             std::fs::rename(&lock, &self.index)
         } else {
             std::fs::remove_file(&self.index).and_then(|()| std::fs::remove_file(&lock))
@@ -730,7 +842,11 @@ impl IndexBackup {
             let _ = std::fs::remove_file(&lock);
             return Restore::Failed;
         }
-        Restore::Restored
+        if partial.is_some() {
+            Restore::Partial
+        } else {
+            Restore::Restored
+        }
     }
 }
 

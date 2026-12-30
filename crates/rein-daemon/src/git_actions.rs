@@ -2128,7 +2128,8 @@ fn undo_staging(
             None => error.with_note(MAYBE_STAGED),
         };
     }
-    match backup.restore(workspace, STATUS_TIMEOUT) {
+    match backup.restore(workspace, budget.deadline.saturating_duration_since(Instant::now()), || commit_target(workspace,&budget).is_ok_and(|now|now==*target)) {
+        git::Restore::Partial => error.with_note("Other changes are still staged. Review the index before retrying."),
         git::Restore::Restored => error,
         git::Restore::Changed => error.with_note(
             "The files rein staged for this commit are still staged, because something else (a hook, say) changed what is staged as well.",
