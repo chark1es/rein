@@ -1183,13 +1183,14 @@ describe("idempotent starts (ADR-062)", () => {
     );
 
     it("looks for as long as the list takes to come", async () => {
+      clearToasts();
       vi.useFakeTimers();
       try {
         const { summary } = created("th_slow_list", "start-slow-list");
         store.setState({ ...getState(), lastSyncAt: null, loadingThreads: true });
         const started = startThread({ ...input, startId: "start-slow-list", sentTo: "run_0" });
         await vi.advanceTimersByTimeAsync(10_500);
-        expect(lastToast()?.title).toBe("Still starting on start_host.");
+        expect(toastsOnScreen()).toEqual(["Still starting on start_host."]);
         await vi.advanceTimersByTimeAsync(60_000);
         expect(getState().pendingCreates).toMatchObject([{ startId: "start-slow-list" }]);
         // The connection goes once more before the list is there.

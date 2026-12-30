@@ -131,6 +131,8 @@ function sidebarOpen(page: Page): Promise<boolean> {
 async function dismissNotices(page: Page): Promise<void> {
   const answer = page.locator(".q-device-notice .q-btn.secondary, .q-device-notice .q-btn.primary");
   for (let i = 0; i < 8 && (await answer.count()) > 0; i++) {
+    // A press in the first moment is for what was in its place before.
+    await page.waitForTimeout(700);
     await answer.first().click();
     await page.waitForTimeout(150);
   }
