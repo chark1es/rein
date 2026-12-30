@@ -207,9 +207,16 @@ function writeList(store: HeldReplyStorage, key: string, list: readonly unknown[
   else store.setItem(key, JSON.stringify(list));
 }
 
+/** The copy that is there, with what became of the reply and nothing else. */
+function asItWas(there: HeldReply, { maybeSent, maybeSentUnkeyed, status }: HeldReply): HeldReply {
+  const { sentTo: _run, ...kept } = there;
+  return { ...kept, maybeSent, maybeSentUnkeyed, status };
+}
+
 /**
  * Writes (or rewrites) one held reply. False when the browser refused: the
- * reply is then only in memory, and goes when the app closes.
+ * reply is then only in memory, and goes when the app closes. False as well when it may
+ * have left, and the old list still says to an older build that it never did.
  */
 export function saveHeldReply(host: string, threadId: ThreadId, reply: HeldReply): boolean {
   try {
@@ -222,12 +229,9 @@ export function saveHeldReply(host: string, threadId: ThreadId, reply: HeldReply
       // A full storage takes what is no longer than before: that it left is what counts.
       const there = readKey(store, key);
       if (!reply.maybeSent || !isHeldReply(there)) throw error;
-      const { sentTo: _run, ...kept } = there;
-      const { maybeSent, maybeSentUnkeyed, status } = reply;
-      store.setItem(key, JSON.stringify({ ...kept, maybeSent, maybeSentUnkeyed, status }));
+      store.setItem(key, JSON.stringify(asItWas(there, reply)));
     }
-    noteInList(store, threadKey(host, threadId), reply);
-    return true;
+    return noteInList(store, threadKey(host, threadId), reply) || !reply.maybeSent;
   } catch {
     return false;
   }
@@ -236,22 +240,33 @@ export function saveHeldReply(host: string, threadId: ThreadId, reply: HeldReply
 /**
  * A build from before ADR-315 reads the old list alone. Where that has the reply, it says
  * the same as the record: that it left already, or such a build would send it once more.
+ * False where the list has it and could not be written.
  */
-function noteInList(store: HeldReplyStorage, key: string, reply: HeldReply): void {
+function noteInList(store: HeldReplyStorage, key: string, reply: HeldReply): boolean {
+  let list: unknown[];
   try {
-    const list = readList(store, key);
-    const isIt = (held: unknown) =>
-      isHeldReply(held) && held.clientMessageId === reply.clientMessageId;
-    if (list.some(isIt)) {
+    list = readList(store, key);
+  } catch {
+    // Nothing says that it is in there. The record says it, for this build.
+    return true;
+  }
+  const isIt = (held: unknown): held is HeldReply =>
+    isHeldReply(held) && held.clientMessageId === reply.clientMessageId;
+  if (!list.some(isIt)) return true;
+  const written = (next: (held: HeldReply) => HeldReply): boolean => {
+    try {
       writeList(
         store,
         key,
-        list.map((held) => (isIt(held) ? reply : held)),
+        list.map((held) => (isIt(held) ? next(held) : held)),
       );
+      return true;
+    } catch {
+      return false;
     }
-  } catch {
-    // The record says it, for this build.
-  }
+  };
+  // A full storage takes what is no longer than before.
+  return written(() => reply) || written((held) => asItWas(held, reply));
 }
 
 /** Forgets one held reply: the daemon accepted it, or the person discarded it. */

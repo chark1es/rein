@@ -30,7 +30,7 @@ import {
   type Proofs,
   rememberComputer,
 } from "./store/keptComputers";
-import { machineIdOf, machineKeyFor } from "./store/machines";
+import { machineKeyFor } from "./store/machines";
 
 /**
  * One computer, by everything that proves it (`keptComputers.ts`), its owner's name
@@ -74,18 +74,15 @@ function knownComputers(): Known[] | null {
  * The account is about to leave this device, and its list with it. A computer on it that
  * has the name of old words can be the one they are for, also one that was not reached
  * since this build came. So it is remembered, and this device's own of that name is not
- * the only one afterwards.
+ * the only one afterwards. If this device's own has not answered yet, the entry can be its
+ * own: that is unsure then, until it says so.
  */
 function rememberListed(): void {
   // Another window signed out before: what is stored is no longer this account's to note.
   if (signedOutElsewhere()) return;
-  // This device's own computer may be on the list too, which it says once it answers.
-  const isOwnUnknown = namedComputers().some(
-    ({ key, hosts }) => machineIdOf(key) === null && hosts.length === 0,
-  );
   const known = knownComputers();
   const { phase, machines, linkedMachines } = getRemoteState();
-  if (known === null || isOwnUnknown || phase !== "signed_in") return;
+  if (known === null || phase !== "signed_in") return;
   const old = new Set(oldEntries().map(({ host }) => host));
   for (const machine of [...machines, ...linkedMachines]) {
     const [key, host] = [machineKeyFor(machine.id), accountHost(machine)];

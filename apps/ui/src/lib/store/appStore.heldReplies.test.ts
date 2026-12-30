@@ -238,6 +238,19 @@ describe("the computer a waiting reply is for", () => {
     await vi.waitFor(() => expect(other.sent()).toEqual(["still to send"]));
   });
 
+  it("is named on its row also where the answer was lost before the other one came", async () => {
+    fake.pinned.current = null;
+    const identity = { target: null, hostKey: "journal:jrn_a" };
+    keep({ identity, maybeSent: true, maybeSentUnkeyed: true });
+    const other = await openWindow();
+    other.connect("jrn_b");
+    await settled();
+    expect(other.sent()).toEqual([]);
+    expect(other.rows()).toMatchObject([
+      { unsent: true, uncertain: true, why: expect.stringContaining("another computer") },
+    ]);
+  });
+
   it("is not taken for the same one where the daemon is too old to say which it is", async () => {
     fake.pinned.current = null;
     keep({ identity: { target: null, hostKey: null } });
@@ -248,6 +261,30 @@ describe("the computer a waiting reply is for", () => {
     expect(page.rows()).toMatchObject([
       { unsent: true, uncertain: false, why: expect.stringContaining("Update rein there") },
     ]);
+    page.app.retryUnsentMessage("t_1", page.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));
+  });
+
+  it("stays unknown for one that may have arrived, where the daemon is that old", async () => {
+    fake.pinned.current = null;
+    keep({ identity: { target: null, hostKey: null }, maybeSent: true });
+    const page = await openWindow();
+    page.connect(null);
+    await settled();
+    expect(page.sent()).toEqual([]);
+    expect(page.rows()).toMatchObject([
+      { unsent: true, uncertain: true, why: expect.stringContaining("Update rein there") },
+    ]);
+  });
+
+  it("is the one in front at the first press of Send again, also where the daemon is that old", async () => {
+    fake.pinned.current = null;
+    const identity = { target: null, hostKey: null };
+    keep({ identity, maybeSent: true, maybeSentUnkeyed: true });
+    const page = await openWindow();
+    page.connect(null);
+    await settled();
+    expect(page.rows()).toMatchObject([{ unsent: true, uncertain: true }]);
     page.app.retryUnsentMessage("t_1", page.rows()[0]?.id ?? "");
     await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));
   });
@@ -471,6 +508,28 @@ describe("a daemon that takes a repeat as a second message", () => {
     await vi.waitFor(() =>
       expect(page.rows()).toMatchObject([{ unsent: true, why: expect.stringContaining("store") }]),
     );
+    expect(page.sent()).toEqual([]);
+    page.app.retryUnsentMessage("t_1", page.rows()[0]?.id ?? "");
+    await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));
+  });
+
+  it("gets no reply by itself that an older build's list would still send, and gets it on Retry", async () => {
+    keep();
+    const list = `${HELD}host.t_1`;
+    localStorage.setItem(list, `[${localStorage.getItem(`${list}.c_1`)}]`);
+    const page = await openWindow();
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+      value: string,
+    ) {
+      if (key === list) throw new DOMException("full", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+    page.connect("jrn_a");
+    // It never left, and its own copy says so again.
+    await vi.waitFor(() => expect(page.rows()).toMatchObject([{ unsent: true, uncertain: false }]));
     expect(page.sent()).toEqual([]);
     page.app.retryUnsentMessage("t_1", page.rows()[0]?.id ?? "");
     await vi.waitFor(() => expect(page.sent()).toEqual(["still to send"]));

@@ -763,7 +763,7 @@
       "description": "Esperan la conexión solo mientras rein siga abierto."
     },
     "tooOldForRepeat": "rein en {{host}} es demasiado antiguo para decir si esto llegó. Mira el hilo antes de enviarlo de nuevo. Con un rein más reciente allí, se resuelve automáticamente.",
-    "tooOldToName": "rein en {{host}} es demasiado antiguo para decir qué equipo es, así que no se envió automáticamente. Actualízalo allí o envíala de nuevo si es el equipo correcto.",
+    "tooOldToName": "rein en {{host}} es demasiado antiguo para decir qué equipo es, así que no se envió automáticamente. Actualiza rein allí, o envía la respuesta de nuevo si es el equipo correcto.",
     "otherComputer": "La escribiste para otro equipo que estaba antes en esta dirección. Si la envías de nuevo, irá al que está aquí ahora.",
     "unread": {
       "title": "No se puede leer un mensaje guardado en este dispositivo.",

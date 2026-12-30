@@ -8765,6 +8765,8 @@ type OutboxEntry = {
   pressed?: boolean;
   /** The person sent it again under the id it had: another window may have it as well. */
   byHand?: boolean;
+  /** The person pressed Retry or Send again: it goes at that press, under whichever id. */
+  asked?: boolean;
   /**
    * The composer waiting on this send's first answer. A refusal it hears
    * leaves the draft in the composer; one heard later keeps the row instead.
@@ -8866,9 +8868,11 @@ const otherComputer = (): string => i18n.t("shell:composerToasts.otherComputer")
 
 /**
  * Whether the daemon there said nothing that tells it from another one of the same host
- * name: too old to name its journal, and at a plain address.
+ * name: too old to name its journal, and at a plain address. One that this device added
+ * over SSH, runs in WSL or is itself is told by its way in.
  */
 function isUnnamed(machine: MachineKey | null): boolean {
+  if ((proofsOf(machine ?? getState().focus ?? frontKey()) ?? []).length > 0) return false;
   const app = outboxClient(machine);
   const reached = app ? reachedBy.get(app) : undefined;
   return reached !== undefined && reached.target === null && reached.hostKey === null;
@@ -8965,6 +8969,10 @@ function persistHeld(
   if (stored) {
     entry.stored = entry.known = true;
     entry.marked = inFlight !== undefined;
+  } else if (inFlight && entry.known) {
+    // Its own copy can say it all the same, where only an older build's list does not.
+    const now = copyOf(entry);
+    if (now !== "over" && now !== "unread" && now.maybeSent) entry.marked = true;
   }
   if (stored || memoryOnlySaid) return stored;
   memoryOnlySaid = true;
@@ -9224,7 +9232,8 @@ async function answerOrArrival(
 /**
  * Keeps a message as a row with its text: Not sent, or May have been
  * delivered when it may already be in the thread. `why` is said with a row the
- * computer refused.
+ * computer refused. Where another computer answers there by now, that is said instead,
+ * as that is where the next press sends it.
  */
 function keepUnsent(entry: OutboxEntry, reason: UnsentReason, why?: string): void {
   if (delivered(entry)) {
@@ -9239,14 +9248,15 @@ function keepUnsent(entry: OutboxEntry, reason: UnsentReason, why?: string): voi
   entry.held = true;
   const isNoted = persistHeld(entry, reason);
   if (!isNoted && entry.known) void stopReply(entry.clientMessageId);
+  const said = isOfAnother(entry) ? otherComputer() : why;
   const { report: _waiting, inBox: _box, ...kept } = entry;
-  unsent.set(entry.localId, { ...kept, reason, why });
+  unsent.set(entry.localId, { ...kept, reason, why: said });
   patchPending(entry.machine, entry.threadId, entry.localId, {
     sending: false,
     waiting: false,
     unsent: true,
     uncertain: reason === "uncertain",
-    why,
+    why: said,
   });
   if (!entry.stored) return;
   // Another window may have discarded it just as it was stored here.
@@ -9422,18 +9432,18 @@ async function pumpOutbox(
         keepUnsent(entry, "uncertain", why);
         continue;
       }
-      if (entry.waited && !entry.byHand && isUnnamed(machine)) {
+      if (entry.waited && !entry.asked && isUnnamed(machine)) {
         // The connection was away meanwhile, and nobody can say that it is the same one.
         const host = hostLabel(machine, threadId) || entry.host;
         report(entry, "queued");
-        keepUnsent(entry, "gaveUp", i18n.t("shell:composerToasts.tooOldToName", { host }));
+        const why = i18n.t("shell:composerToasts.tooOldToName", { host });
+        keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp", why);
         continue;
       }
       if (!reachesItsComputer(entry)) {
         // That way in now reaches another daemon, which has no such thread.
         report(entry, "queued");
-        const why = isOfAnother(entry) ? otherComputer() : undefined;
-        keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp", why);
+        keepUnsent(entry, entry.maybeSent ? "uncertain" : "gaveUp");
         continue;
       }
       // Another window is done with it, which a storage that answers again can say now.
@@ -9500,7 +9510,7 @@ async function pumpOutbox(
       patchPending(machine, threadId, entry.localId, { waiting: false, legacy: !deduplicates });
       if (!entry.maybeSent) entry.sentTo = outboxClient(machine)?.history;
       const isNoted = persistHeld(entry, "waiting", { deduplicates });
-      if (!isNoted && !deduplicates && entry.known && !entry.byHand) {
+      if (!isNoted && !deduplicates && entry.known && !entry.asked) {
         // Its copy still says that it never left. An older build asks nothing else, and
         // would send it to such a daemon once more.
         report(entry, "queued");
@@ -9828,6 +9838,7 @@ export function retryUnsentMessage(threadId: ThreadId, localId: string): boolean
     marked: false,
     known: fresh ? false : (entry.known ?? false),
     byHand: !fresh,
+    asked: true,
     restored: false,
     steer: false,
     observedTurn: undefined,

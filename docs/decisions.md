@@ -23797,9 +23797,10 @@ deletes reads it again and decides.
 - **A waiting reply carries the pinned key and the journal it was written for.** Anywhere else it stays as Not
   sent. On a pinned pairing, not knowing counts as a no, so a reply an older build kept without either is offered
   too, unless the daemon's own id matches. Retry is for the computer the person looks at. Where another journal took
-  the place of the one it was written for, at a plain address, its row says that, and where a Retry would go. A daemon
-  too old to name its journal cannot be told from another one of the same host name there: a reply that waited is
-  then Not sent, and says that rein has to be updated on it.
+  the place of the one it was written for, at a plain address, its row says that, and where a
+  Retry or Send again would go, whatever stopped it. A daemon
+  too old to name its journal cannot be told from another one of the same host name there: a reply that waited
+  does not go by itself then, and says that rein has to be updated on it. What the person sends again goes at that press.
 - **A waiting reply asks one database for each attempt to send it.** A discard, or an answer, is written there too,
   so one of the two comes first, whichever windows they are in. A daemon without message ids also needs the reply
   to be claimed there, so only one window has it. The claim outlives a crash and a sign-out, and stays for as long
@@ -23810,8 +23811,11 @@ deletes reads it again and decides.
   answer and need no claim of their own, but an earlier one counts, since they do not know what they took before
   their update. Without IndexedDB only the stored copy is looked at, right before the send. A reply that ran out of
   time while the browser refused to write its copy is noted there as stopped, so the next start does not send it.
-  To a daemon without message ids no reply goes by itself whose copy still says that it never left, since an older
-  build would send that once more: it is Not sent, and says that this device stores nothing.
+  Where the database takes no note either, that start sends it.
+  To a daemon without message ids no reply goes by itself whose copy still says that it never left, nor one that still
+  stands so in the list an older build reads, since such a build would send it once more: it is Not sent, and says that
+  this device stores nothing. That does not hold for a Retry, for a reply that no storage ever took, nor where that
+  list cannot be read.
 - **What a page keeps in memory only names its computer too** (`pageOwner.ts`): folders, diffs, menus, project
   lists, settings, import scans and the logs of agent updates. A machine key is no identity. `local` is also the
   key of the computer paired directly, and the next one paired takes it over without a reload, often with the
@@ -24038,7 +24042,8 @@ gives itself. That is made from the host's name. Two computers named alike had o
   one added or is, belong to the device, whoever is signed in: a box there takes over what is its own. But they are not
   listed either, as a computer of the account that left can have had the same name. For the next thread in a folder such a
   box takes over nothing then. For that a sign-out notes the computers on the account's list that have the name of old
-  words, also those that were not reached from here, and they are remembered for as long as the words are here. Words written after the sign-out are as before, and the computers of the account that left do not count for
+  words, also those that were not reached from here, and they are remembered for as long as the words are here. If this
+  device's own computer has not answered by then, one of them can be itself: its words are unsure until it says so. Words written after the sign-out are as before, and the computers of the account that left do not count for
   them. A build from before this one noted no sign-out. So for an account the day this device came to it counts too, by
   the account's own list of devices, and with nobody signed in, words from before now are nobody's if this device ever
   checked a computer for an account. A sign-in that is on its way or failed is no evidence either. A thread of the saved

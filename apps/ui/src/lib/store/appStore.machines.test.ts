@@ -322,6 +322,31 @@ describe("every computer at once (ADR-115)", () => {
     await settle();
   });
 
+  it("sends a reply that waited for a computer added over SSH, though its rein names nothing", async () => {
+    const BOX = "ssh:0123456789abcdef";
+    fake.lists.box = [thread("t_1", "host_box", "On the box")];
+    store.keepMachine(
+      BOX,
+      { name: "Box" },
+      () => fake.makeClient("box", fake.answerFor("box")) as unknown as ReinClient,
+    );
+    const box = clientNamed("box");
+    const connect = async () => {
+      for (const listener of box.handlers.status) listener(online());
+      for (const listener of box.handlers.ready) listener(ready("host_box", null));
+      await settle();
+    };
+    await connect();
+    for (const listener of box.handlers.status) listener({ ...online(), status: "offline" });
+    expect(await store.sendMessage(scopedThreadId(BOX, "t_1"), "for the box")).toBe("queued");
+    await connect();
+    await vi.waitFor(() =>
+      expect(box.requests.filter(({ type }) => type === "send_message")).toMatchObject([
+        { text: "for the box" },
+      ]),
+    );
+  });
+
   it("releases speculative watches when a background computer's link slows", async () => {
     const local = clientNamed("local");
     store.prefetchThread("t_1");

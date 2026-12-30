@@ -290,8 +290,8 @@ const isPossible = (at: number | null): at is number => at !== null && at <= Dat
 
 /**
  * When the oldest part of a slot was written; null where one of its parts does not
- * say, or cannot be right. A slot is taken over whole, so what one person wrote into it last says nothing
- * of a prompt that another one stashed there before.
+ * say, or cannot be right. A slot is taken over whole, so what one person wrote into it
+ * last says nothing of a prompt that another one stashed there before.
  */
 export function writtenSince(slot: KeptSlot): number | null {
   const times = oldOf(slot).flatMap(({ key }) => timesIn(key));

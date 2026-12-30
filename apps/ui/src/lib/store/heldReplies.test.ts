@@ -246,6 +246,28 @@ describe("held replies (ADR-093)", () => {
     expect(JSON.parse(store.getItem(LIST) ?? "")).toHaveLength(2);
   });
 
+  it("says no where that list has the reply and cannot be told that it left", () => {
+    const store = memoryStorage();
+    setHeldReplyStorageForTests(store);
+    store.setItem(LIST, JSON.stringify([reply("a")]));
+    const setItem = store.setItem;
+    let room = 0;
+    store.setItem = (key, value) => {
+      if (key === LIST && value.length > room) throw new Error("full");
+      setItem(key, value);
+    };
+    const left = { ...reply("a"), sentTo: "run_1", maybeSent: true, maybeSentUnkeyed: true };
+    expect(saveHeldReply("h", "th", left)).toBe(false);
+    // One that is not in it has nothing to do with it.
+    expect(saveHeldReply("h", "th", { ...left, clientMessageId: "b" })).toBe(true);
+    // In a full storage it takes what is no longer than before.
+    room = store.getItem(LIST)?.length ?? 0;
+    expect(saveHeldReply("h", "th", left)).toBe(true);
+    expect(JSON.parse(store.getItem(LIST) ?? "")).toMatchObject([
+      { clientMessageId: "a", maybeSent: true, maybeSentUnkeyed: true },
+    ]);
+  });
+
   it("remembers for a week that a daemon has a reply, in place of its words", () => {
     const store = memoryStorage();
     setHeldReplyStorageForTests(store);
