@@ -61,7 +61,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 import { installPopupStubs } from "@/test/popups";
 import { WorktreeCleanup } from "./WorktreeCleanup";
 
-await ensureNamespaces(["settings"]);
+await ensureNamespaces(["settings", "thread"]);
 
 const tick = (ms = 0) => act(async () => vi.advanceTimersByTimeAsync(ms));
 const press = (name: string) =>

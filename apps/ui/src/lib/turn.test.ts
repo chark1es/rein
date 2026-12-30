@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
-
+import { ensureNamespaces } from "@/lib/i18n";
 import { stoppedNotice } from "./turn";
+
+await ensureNamespaces(["thread"]);
 
 describe("stoppedNotice", () => {
   it("names the limit that stopped the turn", () => {

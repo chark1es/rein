@@ -205,6 +205,9 @@ pub enum TerminalError {
     /// input as fast as it arrives.
     #[error("the terminal's input queue is full")]
     Backpressure,
+    /// No part of a paste over the limit is sent to the shell.
+    #[error("terminal paste exceeds 1 MiB")]
+    PasteTooLarge,
 }
 
 impl TerminalError {
@@ -238,6 +241,11 @@ impl TerminalError {
             ),
             // An existing code, so clients that predate this case still read
             // the error.
+            Self::PasteTooLarge => ProtoError::new(
+                ProtoErrorCode::InvalidRequest,
+                "The paste exceeds 1 MiB. Nothing was sent.",
+                "Paste a smaller selection",
+            ),
             Self::Backpressure => ProtoError::new(
                 ProtoErrorCode::RateLimited,
                 "the program in this terminal is not reading its input, so this input was not sent",
@@ -547,6 +555,7 @@ impl TerminalManager {
             .map_err(|error| match error {
                 session::ViewerInputError::NotAttached => not_found(),
                 session::ViewerInputError::Backpressure => TerminalError::Backpressure,
+                session::ViewerInputError::PasteTooLarge => TerminalError::PasteTooLarge,
                 session::ViewerInputError::Io(error) => TerminalError::Input(error.to_string()),
             })
     }

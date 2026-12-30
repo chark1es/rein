@@ -73,17 +73,17 @@ describe("chat images kept on the device (ADR-297)", () => {
     const other = new ImageCache(backend, LIMITS, () => now);
     const overtaken: CacheBackend = {
       ...backend,
-      change: async (index, decide) => {
+      change: async (...asked) => {
         // The person signs out while the bytes are on their way.
         await other.clearAll();
-        return backend.change(index, decide);
+        return backend.change(...asked);
       },
     };
     cache = new ImageCache(overtaken, LIMITS, () => now);
     await cache.save(image("a"), png(10));
     expect(await backend.getAll("images")).toEqual([]);
     expect(await backend.getAll("imageIndex")).toEqual([
-      { key: "generation", id: expect.any(String) },
+      { key: "generation", id: expect.any(String), at: expect.any(Number) },
     ]);
   });
 });

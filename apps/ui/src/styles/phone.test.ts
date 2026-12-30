@@ -1,13 +1,16 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
+import { phoneCss, quietCss } from "@/test/sheets";
+
 /**
  * The phone's control scale (DESIGN.md "Phone"): one 34 px content button,
  * a 44 px main action, and 16 px / 44 px fields so iOS never zooms the page
- * on focus. phone.css holds the phone pass and must never reach a desktop.
+ * on focus. phone.css holds the phone pass, and the sheets of the screens that
+ * load later hold theirs at the end; neither may ever reach a desktop.
  */
-const quiet = readFileSync(new URL("./quiet.css", import.meta.url), "utf8");
-const phone = readFileSync(new URL("./phone.css", import.meta.url), "utf8");
+const quiet = quietCss();
+const phone = phoneCss();
 const button = readFileSync(new URL("../components/ui/button.tsx", import.meta.url), "utf8");
 const html = readFileSync(new URL("../../index.html", import.meta.url), "utf8");
 

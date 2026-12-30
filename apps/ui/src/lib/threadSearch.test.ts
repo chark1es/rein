@@ -1,19 +1,17 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { threadSummary as thread } from "@/test/threadSummary";
 import { matchesQuery } from "./inbox";
+import { parseSearchQuery, threadMatches, threadSearchFields } from "./threadSearch";
 import {
   clearSearchHistory,
   findTextForHit,
-  parseSearchQuery,
   readSearchHistory,
   rememberQuery,
   rememberSearch,
   resetSearchHistoryCache,
   searchThreads,
-  threadMatches,
-  threadSearchFields,
-} from "./threadSearch";
+} from "./threadSearchHits";
 
 describe("parseSearchQuery", () => {
   it("splits words and quoted phrases, folding case", () => {
@@ -133,6 +131,47 @@ describe("recent searches", () => {
     expect(history[0]).toBe("Q5");
     expect(history).toHaveLength(8);
     expect(history.filter((entry) => entry.toLowerCase() === "q5")).toHaveLength(1);
+  });
+
+  it("does not write back what another window cleared", () => {
+    rememberSearch("deploy");
+    window.localStorage.removeItem("rein.threadSearchHistory");
+    window.dispatchEvent(new StorageEvent("storage", { key: "rein.threadSearchHistory" }));
+    rememberSearch("release");
+    expect(readSearchHistory()).toEqual(["release"]);
+  });
+
+  it("are not mixed with the next account's by a window left open across a sign-out", async () => {
+    const openWindow = async () => {
+      vi.resetModules();
+      return {
+        ...(await import("./searchHistory")),
+        ...(await import("./store/cache/instance")),
+      };
+    };
+    const old = await openWindow();
+    old.rememberSearch("the merger");
+    const other = await openWindow();
+    await other.forgetSavedThreads();
+    other.clearSearchHistory();
+    other.rememberSearch("holiday");
+    // The old window still shows its results, and one of them is opened.
+    old.rememberSearch("the merger");
+    expect(old.readSearchHistory()).toEqual([]);
+    expect((await openWindow()).readSearchHistory()).toEqual(["holiday"]);
+
+    // A list written at the very moment of the sign-out is nobody's after it.
+    const late = { after: null, searches: ["the merger"] };
+    window.localStorage.setItem("rein.threadSearchHistory", JSON.stringify(late));
+    expect((await openWindow()).readSearchHistory()).toEqual([]);
+  });
+
+  it("are not taken over from an older build, whose list does not say whose it is", () => {
+    // Somebody may have signed out there, and somebody else in, without a trace.
+    window.localStorage.setItem("rein.threadSearchHistory", JSON.stringify(["the merger"]));
+    resetSearchHistoryCache();
+    expect(readSearchHistory()).toEqual([]);
+    expect(window.localStorage.getItem("rein.threadSearchHistory")).toBeNull();
   });
 
   it("persists per device and survives broken storage", () => {

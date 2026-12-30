@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => {
     app: { connection: { status: "offline" } },
     started: [] as DictationCallbacks[],
     sessions: [] as Array<{ discard: ReturnType<typeof vi.fn>; suspend: ReturnType<typeof vi.fn> }>,
+    refuseRetry: false,
     retried: [] as Array<{ recording: Blob; callbacks: DictationCallbacks }>,
   };
 });
@@ -37,6 +38,14 @@ vi.mock("./session", () => ({
   },
   retryTranscription: (recording: Blob, callbacks: DictationCallbacks) => {
     mocks.retried.push({ recording, callbacks });
+    if (mocks.refuseRetry) {
+      callbacks.onFailure({
+        kind: "host",
+        message: "Update the host",
+        hint: null,
+        recording: null,
+      });
+    }
     return { finish: vi.fn(), discard: vi.fn(), suspend: vi.fn() };
   },
 }));
@@ -49,7 +58,7 @@ import {
 } from "./dictationStore";
 import { resetDictationPreferenceForTests } from "./engine";
 
-await ensureNamespaces(["composer"]);
+await ensureNamespaces(["composer", "thread"]);
 
 /** One box whose draft follows the open thread, like the real composer. */
 function ThreadComposer({ thread, disabled = false }: { thread: "a" | "b"; disabled?: boolean }) {
@@ -102,6 +111,7 @@ beforeEach(() => {
   mocks.started.length = 0;
   mocks.sessions.length = 0;
   mocks.retried.length = 0;
+  mocks.refuseRetry = false;
   mocks.dismissed.length = 0;
   mocks.count.toasts = 0;
 });
@@ -114,6 +124,16 @@ afterEach(() => {
 });
 
 describe("a dictation the host failed to transcribe", () => {
+  it("can record again when the retry fails before it returns", () => {
+    render(<ThreadComposer thread="a" />);
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    act(() => mocks.started[0]?.onFailure(hostFailure(new Blob(["audio"]))));
+    mocks.refuseRetry = true;
+    act(() => lastToastAction().onClick());
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+    expect(mocks.started).toHaveLength(2);
+  });
+
   it("offers Try again, which sends the same recording and inserts its text", () => {
     render(<ThreadComposer thread="a" />);
     fireEvent.click(screen.getByRole("button", { name: "Dictate" }));

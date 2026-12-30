@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { ReinClient } from "@/lib/client/client";
-import { mayAct, type PrNow, type PrReads, type ReadStamp, sameCommit, unknownHead } from "./reads";
+import {
+  mayAct,
+  PR_ACTS,
+  type PrAct,
+  type PrNow,
+  type PrReads,
+  type ReadStamp,
+  sameCommit,
+  unknownHead,
+} from "./reads";
 
 const client = {} as ReinClient;
 const A = "a".repeat(40);
@@ -75,6 +84,18 @@ describe("what may be done with what was read", () => {
     const { diff: _diff, ...without } = all();
     expect(mayAct("decide", without, now)).toBe(true);
     expect(mayAct("lines", without, now)).toBe(false);
+  });
+
+  it("merges nothing while not every review was read, and holds nothing else for it", () => {
+    const partial = all({ header: stamp({ partialReviews: true }) });
+    const merges: PrAct[] = ["merge", "mergeFromHeader"];
+    for (const act of merges) {
+      expect(mayAct(act, all(), now)).toBe(true);
+      expect(mayAct(act, partial, now)).toBe(false);
+    }
+    for (const act of PR_ACTS.filter((act) => !merges.includes(act))) {
+      expect(mayAct(act, partial, now), act).toBe(true);
+    }
   });
 
   it("runs checks again only for the commit on screen", () => {

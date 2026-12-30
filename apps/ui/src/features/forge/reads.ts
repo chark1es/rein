@@ -31,6 +31,11 @@ export type ReadStamp = ReadSource &
      * did not name itself. A part that still names one is late, not ahead.
      */
     passed?: readonly string[];
+    /**
+     * Of the header: the forge did not give all the reviews, so nobody knows
+     * whether an approval stands.
+     */
+    partialReviews?: boolean;
   };
 
 /** A part of the page. Without a stamp it is remembered, and only to be looked at. */
@@ -102,13 +107,18 @@ type Rule = {
   shown?: readonly PrPart[];
   /** It decides over the commit on screen, so the page may not be on its way to another. */
   code?: boolean;
+  /** It may rest on an approval, so every review has to have been read. */
+  reviews?: boolean;
 };
 
 const RULES = {
-  /** Merge, close, reopen, mark ready, approve and request changes. */
+  /** Close, reopen, mark ready, approve and request changes. */
   decide: { read: ["header", "actions"], shown: ["diff"], code: true },
+  merge: { read: ["header", "actions"], shown: ["diff"], code: true, reviews: true },
   /** The header's menu, which reads what it offers by itself. */
   lifecycle: { read: ["header"], shown: ["diff"], code: true },
+  /** What merges from there, now or later (`NEEDS_REVIEWS`), and a stack's merge. */
+  mergeFromHeader: { read: ["header"], shown: ["diff"], code: true, reviews: true },
   stack: { read: ["header"], shown: ["diff"], code: true },
   /** A review with comments on lines. */
   review: { read: ["header", "tools"], shown: ["diff"], code: true },
@@ -178,13 +188,15 @@ export function isBehind(reads: PrReads, now: ReadSource): boolean {
  * client, with this account, for this pull request. One that decides over a
  * commit also needs those parts to be of the header's commit and from the same
  * round, and no part of the page to name a newer commit: that is a push nobody
- * has looked at.
+ * has looked at. One that merges also needs all the reviews: without them an
+ * approval is neither there nor missing.
  */
 export function mayAct(act: PrAct, reads: PrReads, now: PrNow): boolean {
   const rule: Rule = RULES[act];
   const { header } = reads;
   if (!header || !sameSource(header, now)) return false;
   if (rule.code && (now.doubt || header.round !== now.round || isBehind(reads, now))) return false;
+  if (rule.reviews && header.partialReviews) return false;
   const agrees = (part: PrPart): boolean => {
     const read = reads[part];
     if (!read) return false;

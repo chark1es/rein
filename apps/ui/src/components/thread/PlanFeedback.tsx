@@ -15,7 +15,7 @@ export function PlanFeedback({
   disabled: boolean;
   onKeepPlanning: () => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   return (
     <input
       className="q-input q-ask-q-in"
@@ -27,7 +27,7 @@ export function PlanFeedback({
       onKeyDown={(event) => {
         if (event.key !== "Enter" || event.altKey || isAltGraph(event) || isImeKey(event)) return;
         event.preventDefault();
-        if (!disabled && value.trim()) onKeepPlanning();
+        if (!disabled && !event.repeat && value.trim()) onKeepPlanning();
       }}
     />
   );

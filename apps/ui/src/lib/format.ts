@@ -93,16 +93,16 @@ export function toolStatsLabel(stats: ToolStats | null | undefined): ToolStatsLa
       kind: "text",
       text:
         stats.failed > 0
-          ? i18n.t("thread:tool.passedFailed", { passed: stats.passed, failed: stats.failed })
-          : i18n.t("thread:tool.passed", { passed: stats.passed }),
+          ? i18n.t("threadShell:tool.passedFailed", { passed: stats.passed, failed: stats.failed })
+          : i18n.t("threadShell:tool.passed", { passed: stats.passed }),
     };
   }
   return {
     kind: "text",
     text:
       stats.unit === "files"
-        ? i18n.t("thread:tool.files", { count: stats.count })
-        : i18n.t("thread:tool.matches", { count: stats.count }),
+        ? i18n.t("threadShell:tool.files", { count: stats.count })
+        : i18n.t("threadShell:tool.matches", { count: stats.count }),
   };
 }
 

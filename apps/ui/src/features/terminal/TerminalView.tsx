@@ -10,7 +10,15 @@ import {
   RefreshCwIcon,
   WifiOffIcon,
 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { useIsPhone } from "@/hooks/use-media-query";
@@ -18,7 +26,6 @@ import type { ReinClient } from "@/lib/client/client";
 import { useKeybindingsVersion } from "@/lib/keybindings";
 import { appendToComposer } from "@/lib/store/appStore";
 import { useTerminalScreenReader } from "@/lib/terminalTheme";
-import { pushToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { focusControlsHint } from "./focus-controls";
 import {
@@ -78,6 +85,7 @@ export function TerminalView({
   onFind?: (() => void) | undefined;
   onFindResults?: (results: TerminalFindResults | null) => void;
 }) {
+  const viewRef = useRef<HTMLDivElement>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const controllerRef = useRef<TerminalController | null>(null);
   const shellRef = useRef(shell);
@@ -214,19 +222,16 @@ export function TerminalView({
     if (ctrlArmed) armCtrl(false);
   };
 
-  const paste = async () => {
-    try {
-      const text = await navigator.clipboard.readText();
-      // Through xterm, so a program in bracketed-paste mode gets the markers.
-      if (text) controllerRef.current?.paste(text);
-    } catch {
-      // A webview, or a page that is not secure, may refuse the clipboard.
-      pushToast({
-        title: t("terminal.pasteFailed"),
-        description: t("terminal.pasteFailedHint"),
-        variant: "error",
-      });
-    }
+  // Cancel on the commit that hides or replaces the view. The old
+  // controller's passive cleanup can be later than a clipboard promise.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: mirror the controller lifetime above
+  useLayoutEffect(() => {
+    if (!active) return;
+    return () => controllerRef.current?.clipboard.cancel();
+  }, [active, client, threadId, host, attachTo, attempt]);
+
+  const paste = () => {
+    if (active && viewRef.current) controllerRef.current?.clipboard.start(viewRef.current);
   };
 
   const addToChat = () => {
@@ -243,7 +248,7 @@ export function TerminalView({
   const showClosed = status.phase === "closed";
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div ref={viewRef} className="flex min-h-0 flex-1 flex-col">
       <div className="relative min-h-0 flex-1">
         <div
           ref={surfaceRef}
@@ -341,7 +346,7 @@ export function TerminalView({
           ariaLabel={t("terminal.right")}
           onPress={() => arrow("C")}
         />
-        <KeyButton label={t("terminal.paste")} onPress={() => void paste()} />
+        <KeyButton label={t("terminal.paste")} onPress={paste} />
       </Toolbar>
 
       {showReconnecting || showClosed ? (

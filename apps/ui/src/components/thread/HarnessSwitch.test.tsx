@@ -11,7 +11,7 @@ import { installPopupStubs } from "@/test/popups";
 import { HarnessSwitch, HarnessSwitchCommand } from "./HarnessSwitch";
 import { ThreadControls } from "./ThreadControls";
 
-await ensureNamespaces(["commands", "composer", "dialogs", "settings"]);
+await ensureNamespaces(["commands", "composer", "dialogs", "settings", "thread"]);
 
 const mock = vi.hoisted(() => ({
   switchThreadHarness: vi.fn(async (): Promise<SwitchHarnessResult> => ({ ok: true, dropped: [] })),

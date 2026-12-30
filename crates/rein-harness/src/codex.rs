@@ -262,15 +262,7 @@ impl Harness for CodexHarness {
             }
         };
         let program = self.program(&install);
-        if !spec.workspace.is_dir() {
-            return Err(HarnessError::Spawn {
-                harness: self.kind(),
-                message: format!(
-                    "workspace {} is not a directory on this host",
-                    spec.workspace.display()
-                ),
-            });
-        }
+        crate::agent_process::check_workspace(self.kind(), &spec.workspace).await?;
 
         let mut command = program.command();
         command
@@ -286,7 +278,11 @@ impl Harness for CodexHarness {
             command.args(["-c", &argument]);
         }
         if spec.foreign {
-            for argument in untrusted_arguments(&spec.workspace) {
+            let workspace = spec.workspace.clone();
+            let arguments =
+                crate::agent_process::prepare(self.kind(), move || untrusted_arguments(&workspace))
+                    .await?;
+            for argument in arguments {
                 command.args(["-c", &argument]);
             }
         }
@@ -302,11 +298,14 @@ impl Harness for CodexHarness {
         // Last: the administrator's value wins over the session's own.
         program.apply_env(&mut command);
 
-        let mut child =
-            crate::agent_process::spawn(command).map_err(|error| HarnessError::Spawn {
-                harness: self.kind(),
-                message: format!("failed to spawn {}: {error}", install.path.display()),
-            })?;
+        let mut child = crate::agent_process::on_worker(self.kind(), move || {
+            crate::agent_process::spawn(command)
+        })
+        .await?
+        .map_err(|error| HarnessError::Spawn {
+            harness: self.kind(),
+            message: format!("failed to spawn {}: {error}", install.path.display()),
+        })?;
         let pid = child.id().ok_or_else(|| HarnessError::Spawn {
             harness: self.kind(),
             message: "codex exited before it reported a process id".into(),

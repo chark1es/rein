@@ -58,6 +58,29 @@ describe("the comment pages of an issue", () => {
     });
   });
 
+  it("ask for no further page once the pane is gone", async () => {
+    const pages = new CommentPages();
+    const from = tracker(5);
+    await pages.reread(from.first(), from.read);
+    await pages.more(
+      () => from.read("1"),
+      () => undefined,
+    );
+    const asked: string[] = [];
+    let answer = (_page: Page) => {};
+    const first = new Promise<Page>((resolve) => {
+      answer = resolve;
+    });
+    const again = pages.reread(first, (cursor) => {
+      asked.push(cursor);
+      return from.read(cursor);
+    });
+    pages.stop();
+    answer({ comments: [{ id: "c0" }], next: "1" });
+    await again;
+    expect(asked).toEqual([]);
+  });
+
   it("show a comment posted here once, when its page comes", () => {
     const posted = { comment_id: "c9" };
     expect(joined([{ comment_id: "c1" }, posted], [{ comment_id: "c2" }, posted])).toEqual([

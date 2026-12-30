@@ -35,6 +35,7 @@ import type {
   ForgePrReviewTools,
   ForgePrStack,
   ForgePrState,
+  ForgePrSummary,
   ForgePrWrite,
   ForgePrWritten,
   ForgePullRequest,
@@ -250,14 +251,25 @@ export class ForgeApi {
     return { pr: response.pr, notice: response.notice ?? null };
   }
 
-  /** Re-runs the failed checks; the answer is the refreshed checks snapshot. */
+  /**
+   * Re-runs the failed checks of `head`, the commit they were shown for; the
+   * answer is the refreshed checks snapshot. Null for a daemon that cannot be
+   * told one (`rerunAction`): it re-runs the newest commit's.
+   */
   async rerunChecks(
     repo: ForgeRepoRef,
     number: number,
     accountId: string | null = null,
+    head: string | null = null,
   ): Promise<ForgeChecks> {
     const response = await this.call(
-      { type: "forge_rerun_checks", account_id: accountId, repo, number },
+      {
+        type: "forge_rerun_checks",
+        account_id: accountId,
+        repo,
+        number,
+        ...(head === null ? {} : { expected_head: head }),
+      },
       "forge_checks",
     );
     return response.checks;
@@ -785,12 +797,23 @@ export function summaryChecksLabel(state: ForgeChecksState): string | null {
 }
 
 /**
+ * How the reviews stand together, `unknown` when the forge did not give them
+ * all: an approval may have been taken back, or be among the missing ones. A
+ * request for changes that was read is one either way.
+ */
+export function reviewVerdict(
+  pr: Pick<ForgePrSummary, "review" | "reviews_incomplete">,
+): ForgeReviewState | "unknown" {
+  return pr.reviews_incomplete && pr.review !== "changes_requested" ? "unknown" : pr.review;
+}
+
+/**
  * The list row's review chip, or `null` when there is nothing to say.
  *
  * `pending` says nothing: it is also what a row carries when the list cannot
  * tell how the review stands.
  */
-export function reviewChip(state: ForgeReviewState): {
+export function reviewChip(state: ForgeReviewState | "unknown"): {
   label: string;
   tone: "ok" | "warn" | "";
 } | null {
@@ -801,6 +824,8 @@ export function reviewChip(state: ForgeReviewState): {
       return { label: i18n.t("pullRequests:reviewChip.approved"), tone: "ok" };
     case "commented":
       return { label: i18n.t("pullRequests:reviewChip.commented"), tone: "" };
+    case "unknown":
+      return { label: i18n.t("pullRequests:reviewChip.unknown"), tone: "" };
     case "pending":
     case "dismissed":
       return null;
@@ -891,7 +916,7 @@ export function threadForLine(
 
 /** What the "Re-run failed" action should do for one checks snapshot. */
 export type RerunAction =
-  | { kind: "ready" }
+  | { kind: "ready"; head: string | null }
   | { kind: "nothing"; reason: string }
   | { kind: "unsupported"; reason: string };
 
@@ -910,7 +935,8 @@ export function rerunAction(checks: ForgeChecks): RerunAction {
   if (checks.failed === 0) {
     return { kind: "nothing", reason: i18n.t("pullRequests:rerun.nothing") };
   }
-  return { kind: "ready" };
+  // Without `at_head` the forge picks the commit itself, and the page says so.
+  return { kind: "ready", head: checks.rerun.at_head ? checks.head_sha : null };
 }
 
 /** Separate same-named runs and commit statuses, even when neither has a log URL. */

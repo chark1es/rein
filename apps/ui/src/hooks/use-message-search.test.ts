@@ -149,6 +149,33 @@ describe("useMessageSearch", () => {
     expect(result.current.failed).toBe(true);
   });
 
+  it("asks one computer for every page, whichever is in front by the next", async () => {
+    const other = vi.fn(async () => ({ hits: [] }));
+    const first = mock.request;
+    first
+      .mockImplementationOnce(async () => {
+        mock.request = other;
+        return { hits: [hit("th_a")], next_before_seq: 800 };
+      })
+      .mockRejectedValueOnce(new Error("socket closed"))
+      .mockResolvedValueOnce({ hits: [hit("th_b")] });
+    try {
+      const { result } = renderHook(() => useMessageSearch("deploy", true));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(MESSAGE_SEARCH_DELAY_MS);
+      });
+      await act(async () => {
+        result.current.searchOlder();
+        await vi.runAllTimersAsync();
+      });
+      expect(result.current.hits.map((h) => h.thread_id)).toEqual(["th_a", "th_b"]);
+      expect(first).toHaveBeenCalledTimes(3);
+      expect(other).not.toHaveBeenCalled();
+    } finally {
+      mock.request = first;
+    }
+  });
+
   it("says that the first page failed, and reads it again", async () => {
     mock.request.mockRejectedValueOnce(new Error("socket closed"));
     const { result } = renderHook(() => useMessageSearch("deploy", true));

@@ -13,12 +13,17 @@ import {
   type ConfirmedBase,
   commitSelection,
   confirmBase,
+  destinationGap,
   type ForgeContext,
   forkBaseName,
   isNotARepository,
+  movedFrom,
+  movedSince,
   pullRequestBase,
   pushesToDefaultBranch,
   resolveQuickAction,
+  unreadAction,
+  unreadMenu,
 } from "./logic";
 
 const REPO: ForgeRepoRef = {
@@ -744,5 +749,80 @@ describe("commitSelection", () => {
         paths: null,
       });
     }
+  });
+});
+
+describe("what is not as the person saw it", () => {
+  const seen: GitThreadStatus = {
+    branch: "feature/widget",
+    head_commit: "a".repeat(40),
+    upstream: null,
+    ahead: 0,
+    behind: 0,
+    staged: EMPTY,
+    unstaged: ONE,
+    untracked: EMPTY,
+    operation: null,
+    default_branch: "main",
+    push_target: target(),
+  };
+  const { head_commit: _, ...older } = seen;
+
+  it.each([
+    ["another branch", { branch: "main" }, "branch"],
+    ["no branch", { branch: null }, "branch"],
+    ["another commit", { head_commit: "b".repeat(40) }, "commit"],
+    ["the first commit", { head_commit: "" }, "commit"],
+    ["another remote", { push_target: target({ remote: "fork" }) }, "remote"],
+    ["another address", { push_target: target({ url: "https://example.com/x" }) }, "remote"],
+  ] as const)("notices %s", (_what, change, moved) => {
+    const now = { ...seen, ...change };
+    expect(movedSince(seen, now)).toBe(moved);
+    const pin = {
+      head_commit: seen.head_commit as string,
+      branch: "feature/widget",
+      push_remote: "origin",
+      push_url: target().url,
+    };
+    expect(movedFrom(pin, now)).toBe(moved);
+  });
+
+  it("takes changed files and counts for the same thing, and an older daemon's silence", () => {
+    expect(movedSince(seen, { ...seen, unstaged: EMPTY, ahead: 3 })).toBeNull();
+    expect(movedSince(seen, { ...older, unstaged: EMPTY })).toBeNull();
+    expect(movedSince(older, seen)).toBeNull();
+    // A commit alone goes nowhere, so where a push would go is no matter.
+    const pin = { branch: "feature/widget", push_remote: null, push_url: null };
+    expect(movedFrom(pin, { ...seen, push_target: target({ remote: "fork" }) })).toBeNull();
+  });
+
+  it("tells no remote, several, and one that cannot be confirmed apart", () => {
+    const { push_target: _target, ...nowhere } = seen;
+    const gap = (remote_count?: number | null) =>
+      destinationGap(remote_count === undefined ? nowhere : { ...nowhere, remote_count });
+    expect(gap(0)).toBe("none");
+    // It is there, with several push addresses for one.
+    expect(gap(1)).toBe("unconfirmed");
+    expect(gap(2)).toBe("several");
+    expect(gap(null)).toBe("unconfirmed");
+    expect(
+      resolveQuickAction({ ...nowhere, unstaged: EMPTY, remote_count: 1 }, { kind: "none" }),
+    ).toMatchObject({ hint: "unconfirmedRemote" });
+  });
+
+  it("offers nothing from a status that is from before the push, and keeps its words", () => {
+    expect(unreadAction({ kind: "run", action: "push_pr", label: "pushPr" })).toEqual({
+      kind: "hint",
+      label: "pushPr",
+      hint: "unread",
+    });
+    const view = { kind: "view_pr", url: "u", label: "viewPr" } as const;
+    expect(unreadAction(view)).toBe(view);
+    const off = unreadMenu([
+      { id: "commit", disabledReason: null },
+      { id: "push", disabledReason: null },
+      { id: "pull", disabledReason: "nothingToPull" },
+    ]).map((item) => item.disabledReason);
+    expect(off).toEqual([null, "unread", "nothingToPull"]);
   });
 });

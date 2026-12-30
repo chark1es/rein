@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import "@/lib/i18n";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "./menu";
-import { HeldButton, SpotTip, Tip } from "./tooltip";
+import { HeldButton, SpotTip } from "./tips";
+import { Tip } from "./tooltip";
 
 afterEach(() => {
   cleanup();

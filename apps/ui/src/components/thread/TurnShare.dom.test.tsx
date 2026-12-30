@@ -8,7 +8,7 @@ import type { MessageItem, StreamTurn } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
 import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
-await ensureNamespaces(["composer", "ide"]);
+await ensureNamespaces(["composer", "ide", "thread"]);
 
 const original = window.matchMedia;
 

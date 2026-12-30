@@ -26,7 +26,7 @@ import { TabStrip } from "./TabStrip";
 import { createTab } from "./tabs";
 import type { SearchState } from "./useIdeSession";
 
-await ensureNamespaces(["ide", "preview"]);
+await ensureNamespaces(["ide", "preview", "thread"]);
 
 const thread = "th_1" as ThreadId;
 

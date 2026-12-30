@@ -1,6 +1,14 @@
 import type { HostId, RuntimeMode, ThreadId } from "@/gen";
 import { createAsLoaded } from "./asLoaded";
 import { setBounded } from "./boundedMap";
+import {
+  type KeptSlot,
+  keyPart,
+  LOCAL_THREAD_PREFIX,
+  oldHostOf,
+  splitHost,
+  threadPlace,
+} from "./keptHost";
 import { type PullRequestStart, parsePullStart, samePullStart } from "./pullStart";
 import { isRuntimeMode } from "./runtimeMode";
 import { setFreeingSpares } from "./spareBytes";
@@ -10,8 +18,9 @@ import { hostRefused } from "./store/refusals";
  * Unsent composer text, kept on this device across reloads and restarts.
  *
  * Drafts are keyed by host and target: thread ids only have to be unique on
- * one host, and the new-thread box belongs to a folder on a host. Attachments
- * are kept beside the text by `features/attachments/persistence.ts`.
+ * one host, and the new-thread box belongs to a folder on a host. The host part
+ * names its computer as well (`keptHost.ts`, ADR-323). Attachments are kept
+ * beside the text by `features/attachments/persistence.ts`.
  *
  * Every draft has its own localStorage key, so two tabs (or two windows on
  * different threads) flush only the keys they changed and never erase each
@@ -49,11 +58,7 @@ export type DraftStoreOptions = {
   onAdopt?: (change: DraftChange) => void;
 };
 
-/**
- * Optimistic threads exist only while the daemon starts them. Their ids must
- * never reach storage: another session could reuse the same temporary id.
- */
-export const LOCAL_THREAD_PREFIX = "local-thread-";
+export { LOCAL_THREAD_PREFIX };
 
 export function isLocalThreadId(threadId: string): boolean {
   return threadId.startsWith(LOCAL_THREAD_PREFIX);
@@ -104,13 +109,13 @@ export function normalizeWorkspace(workspace: string): string {
   return workspace.trim();
 }
 
-function encodePart(value: string): string {
-  // A dot separates the parts of a key, so encode the dots inside a part too.
-  return encodeURIComponent(value).replace(/\./g, "%2E");
-}
-
+/** `host` as the computer reports it for a thread, or as `newThreadHost` gives it. */
 export function draftStorageKey(scope: DraftScope, host: string, target: string): string {
-  return `${DRAFT_KEY_PREFIX}${scope}.${encodePart(host)}.${encodePart(target)}`;
+  const { host: name, owner } = splitHost(host);
+  // One that is offered as it is stored (`storedHost`).
+  const kept = owner === "" ? name : host;
+  const place = scope === "thread" ? threadPlace(host, target) : [kept, target];
+  return `${DRAFT_KEY_PREFIX}${scope}.${place.map(keyPart).join(".")}`;
 }
 
 export function parseDraftStorageKey(key: string): DraftTarget | null {
@@ -243,7 +248,7 @@ function storageDraftKeys(storage: DraftStorage): string[] {
 }
 
 function lastWorkspaceStorageKey(host: string): string {
-  return `${LAST_WORKSPACE_KEY_PREFIX}${encodePart(host)}`;
+  return `${LAST_WORKSPACE_KEY_PREFIX}${keyPart(host)}`;
 }
 
 /**
@@ -877,16 +882,15 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
    * included. Reads only: nothing is loaded, repaired or expired for a list.
    */
   function newThreadEntries(hosts: ReadonlySet<string>): DraftChange[] {
-    return entriesOf(hosts).filter(({ scope }) => scope === "new-thread");
+    return entriesOf(({ host }) => hosts.has(host)).filter(({ scope }) => scope === "new-thread");
   }
 
-  /** The same for every slot of `hosts`, a thread's own included. */
-  function entriesOf(hosts: ReadonlySet<string>): DraftChange[] {
+  function entriesOf(isAsked: (slot: KeptSlot) => boolean): DraftChange[] {
     const cutoff = now() - maxAgeMs;
     const keys = new Set([...(storage ? storageDraftKeys(storage) : []), ...memory.keys()]);
     return [...keys].flatMap((key) => {
       const slot = parseDraftStorageKey(key);
-      if (!slot || !hosts.has(slot.host)) return [];
+      if (!slot || !isAsked(slot)) return [];
       if (pendingRemoves.has(key)) return [];
       let value = pendingWrites.get(key);
       if (!value) {
@@ -903,7 +907,9 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
   function readLastWorkspace(host: HostId): string {
     if (!storage) return "";
     try {
-      return storage.getItem(lastWorkspaceStorageKey(host)) ?? "";
+      const last = storage.getItem(lastWorkspaceStorageKey(host));
+      const old = last === null ? oldHostOf(host) : null;
+      return last ?? (old && storage.getItem(lastWorkspaceStorageKey(old))) ?? "";
     } catch {
       return "";
     }
@@ -971,6 +977,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     /** The words of one slot; `features/drafts/slot.ts` has the whole draft. */
     slots: {
       newThreads: newThreadEntries,
+      /** Every draft that `isAsked` says yes to, a thread's own included. */
       all: entriesOf,
       read: ({ scope, host, target }: DraftTarget) => entry(scope, host, target),
       mark: ({ scope, host, target }: DraftTarget) => mark(scope, host, target),

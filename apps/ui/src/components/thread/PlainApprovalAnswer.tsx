@@ -7,7 +7,9 @@ import {
   useApprovalUnreachable,
 } from "@/features/subagents/subagentStore";
 import type { ThreadSummary } from "@/gen";
+import { usePress } from "@/hooks/use-press";
 import { answerApproval } from "@/lib/answerApproval";
+import { useApp } from "@/lib/store/appStore";
 import type { ApprovalItem } from "@/lib/store/projection";
 
 import { PlainQuestionFields, RetryRow } from "./lazyAnswers";
@@ -30,11 +32,23 @@ export function PlainApprovalAnswer({
   retry: () => void;
   onDone: () => void;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const place = useApprovalPlaceText(thread, approval, thread.thread_id);
   const asker = useApprovalAskerLine(thread.thread_id, approval);
   const unreachable = useApprovalUnreachable(thread.thread_id, approval);
   const draft = useQuestionDraft(approval, thread.thread_id);
+  // A copy saved on this device: no answer is taken until the thread is read.
+  const saved = useApp((state) => state.logs[thread.thread_id]?.cached === true);
+  const sending = useApp(
+    (state) => state.logs[thread.thread_id]?.approvals?.[approval.approvalId]?.status === "sending",
+  );
+  const press = usePress();
+  const about = (what: string) =>
+    JSON.stringify([
+      [approval.approvalId, what, approvalPromptText(approval)],
+      [saved, sending],
+      draft.answers,
+    ]);
   const answer = (decision: "approve" | "deny", optionId?: string) => {
     void answerApproval(thread.thread_id, approval.approvalId, decision, optionId);
     onDone();
@@ -58,7 +72,8 @@ export function PlainApprovalAnswer({
       {isQuestion ? (
         <PlainQuestionFields
           draft={draft}
-          disabled={false}
+          disabled={saved}
+          about={about("answer")}
           onSend={(optionId) => answer("approve", optionId)}
           retry={retry}
         />
@@ -73,8 +88,14 @@ export function PlainApprovalAnswer({
           </div>
         </>
       )}
+      {saved ? <div role="status">{t("approval.savedCopy")}</div> : null}
       <div className="flex flex-wrap justify-end gap-2">
-        <button type="button" className="q-btn secondary" onClick={() => answer("deny")}>
+        <button
+          type="button"
+          className="q-btn secondary"
+          disabled={saved}
+          {...press.button(about("deny"), { onClick: () => answer("deny") })}
+        >
           {isQuestion
             ? t("approval.skip")
             : isPlan
@@ -85,12 +106,14 @@ export function PlainApprovalAnswer({
           <button
             type="button"
             className="q-btn primary"
-            disabled={isQuestion && !draft.complete}
-            onClick={() => {
-              if (!isQuestion) return answer("approve");
-              const optionId = draft.optionId();
-              if (optionId !== null) answer("approve", optionId);
-            }}
+            disabled={saved || (isQuestion && !draft.complete)}
+            {...press.button(about("approve"), {
+              onClick: () => {
+                if (!isQuestion) return answer("approve");
+                const optionId = draft.optionId();
+                if (optionId !== null) answer("approve", optionId);
+              },
+            })}
           >
             {isQuestion
               ? t("approval.sendAnswer")

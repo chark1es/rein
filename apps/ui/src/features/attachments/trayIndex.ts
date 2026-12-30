@@ -1,5 +1,6 @@
 /** Saved drafts list file names without loading the composer's byte conversion and writes. */
 import { DRAFT_MAX_AGE_MS, type DraftStorage, isLocalThreadId } from "@/lib/drafts";
+import { threadPlace } from "@/lib/keptHost";
 import { ATTACHMENT_KEY_PREFIX } from "@/lib/spareBytes";
 
 /** More than a message can carry, for a rewind that put extra back. */
@@ -44,7 +45,7 @@ const NEW_THREAD_TRAY_PREFIX = "new-thread:";
  * only have to be unique on one host.
  */
 export function threadTrayKey(host: string, threadId: string): string {
-  return `${THREAD_TRAY_PREFIX}${host}${TRAY_SEPARATOR}${threadId}`;
+  return `${THREAD_TRAY_PREFIX}${threadPlace(host, threadId).join(TRAY_SEPARATOR)}`;
 }
 
 /** The tray of one new-thread draft slot on one host. */
@@ -65,6 +66,18 @@ export function parseNewThreadTrayKey(key: string): { host: string; target: stri
     host: key.slice(NEW_THREAD_TRAY_PREFIX.length, separator),
     target: key.slice(separator + TRAY_SEPARATOR.length),
   };
+}
+
+/** The host a tray is kept under; null for one that names none. */
+export function trayHost(key: string): string | null {
+  const end = key.indexOf(TRAY_SEPARATOR);
+  return end < 0 ? null : key.slice(key.indexOf(":") + 1, end);
+}
+
+/** The thread a tray is for; null for a next thread's. */
+export function trayThread(key: string): string | null {
+  if (!key.startsWith(THREAD_TRAY_PREFIX)) return null;
+  return key.slice(key.indexOf(TRAY_SEPARATOR) + 1);
 }
 
 /** An optimistic thread's tray stays in memory: its temporary id may be reused. */

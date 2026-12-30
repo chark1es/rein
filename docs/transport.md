@@ -59,11 +59,19 @@ offset  size  field
 
 `Reject` carries one byte from `RejectReason` (`not paired`, `revoked`,
 `bad handshake`, `unsupported version`, `session expired`, `resume positions
-incompatible`) and is sent in the clear. It never contains peer-controlled text. `session expired` (byte 5) is
+incompatible`, `busy`) and is sent in the clear. It never contains peer-controlled
+text. A rejection is unauthenticated. An access refusal, including `revoked`,
+hides the computer's saved threads and images in the app. The refusal itself
+never deletes them (ADR-297). `session expired` (byte 5) is
 the answer to a resume ticket the daemon no longer honours; it is sent only
 after the handshake authenticated an allowed device, and an older client reads
 it as a generic rejection. Byte 6 signals a position mismatch and is sent
-only to engines that explicitly requested a continuing resume.
+only to engines that explicitly requested a continuing resume. Byte 7 means
+`busy` when this device has no pending open slot that can be freed.
+The client keeps its ticket and retries. Older engines treat it as a generic
+path rejection and retry, starting a fresh session if the current ticket
+was refused.
+An older daemon may still answer `bad handshake` (byte 3) at that limit.
 
 A record body is a Noise transport message. Its plaintext is:
 
@@ -293,13 +301,22 @@ instead of granting access.
 ### Allowlist and revocation
 
 `PairingPolicy` holds allowed device X25519 keys, an optional PSK, and an
-explicit revocation list. Revocation is an allowlist removal plus a `revoked`
-marker, so a revoked device gets the specific `revoked` reject reason even if
-the PSK is still configured. The reason is a hint, not a proof: `Reject` is sent
-before the channel is encrypted, so anyone on the path can fake it, and a daemon
-also sends it for a loss of access that passes. The app hides what it keeps of
-that computer and deletes nothing for it (`keptDataAccess`, ADR-297). Revocation is a device-level event; the daemon's
-own key does not rotate (ADR-010).
+explicit revocation list. The daemon answers `revoked` (byte 2) when a
+person removed the device and no other grant remains. It remembers the last
+128 such keys in the encrypted registry across restarts. A new registration,
+even a pending one, clears the marker. While a one-time secret is armed,
+`not paired` (byte 1) lets a removed device try a new pairing with that secret.
+The daemon's own key does not rotate (ADR-010).
+
+An expired link, sign-out, missing snapshot entry or unconfirmed pairing
+also gets `not paired`. This is the fallback whenever the reason is uncertain,
+including older removals or recovery from a sidecar that records only denied
+keys. Neither refusal grants access. Older daemons could send `revoked` for
+temporary loss of access too.
+
+The reason is a hint, not a proof: `Reject` is sent before the channel is encrypted, so anyone on the path
+can fake it. The app hides what it keeps of that computer and deletes nothing for it
+(`keptDataAccess`, ADR-297).
 
 ### Rekey and replay
 
@@ -336,9 +353,17 @@ Open { token: Option<[u8; 32]>, recv_next: u64, send_next: u64, mode: Legacy | F
 ```
 
 A ticketless Open starts a session. Concurrent paths from one engine share a
-reserved ticket. Only the first proof creates the application handle. A fresh
-engine restoring a saved ticket gets a rotated ticket and both sequences start
-at 1. On proof the daemon detaches old paths and clears their windows. The app
+reserved ticket. Only the first proof creates the application handle.
+
+At the per-device limit, the daemon answers a new reservation request with
+the two-round-trip handshake. The encrypted `Open` proves the channel is live
+before it can displace the oldest unproved ticketless reservation. Repeating
+a first packet alone cannot displace a connecting device. A reservation with
+a ticket or a proven channel keeps its place. If every place is protected,
+the daemon answers `busy`.
+
+A fresh engine restoring a saved ticket gets a rotated ticket and both
+sequences start at 1. On proof the daemon detaches old paths and clears their windows. The app
 uses its journal cursor for history. A continuing engine keeps its ticket and
 windows. Its receive cursor must be within the retained range and its send
 cursor must reach the daemon's receive position. The daemon answers
@@ -427,8 +452,9 @@ Rules:
   the engine clock. With no usable path the session is `degraded`. Frames queue, the browser transport
   stays open and `ReinClient` keeps its session. Only when no path came back
   within the resume grace (120 s from the last authenticated packet) does the
-  engine report `offline`. Nothing is re-dialed before the first `Welcome`;
-  that retry belongs to the caller.
+  engine report `offline`. Before the first `Welcome` the caller normally
+  owns the retry. If the last socket closes after a ticketed `Open` without
+  an answer, the engine retries that path once with the saved ticket.
 - **Wake check.** `redial_now` (wasm `redial_now`, `SecureTransport.redialNow()`,
   native `Client::redial_now`) probes every live path, which must then answer
   within 1.5 s, and re-dials every failed path without waiting for its
@@ -447,15 +473,20 @@ Rules:
   wait in an overflow queue (1024 frames / 8 MiB, `max_queued_*`) and enter
   the window in order as acknowledgements free it; a send beyond that is
   refused with backpressure.
-- **A refused current resume ends the session.** A losing ticketless dial,
-  an already replaced ticket or a position mismatch overtaken by local
-  progress only fails that path. For a refusal of the current state, `revoked` and `unsupported version` keep their
-  words, anything else closes with `session expired`. An older daemon drops
-  the socket after reading the stale `Open` instead of rejecting; two such
-  closes are treated the same, counting only a path whose own `Open` carried
-  the ticket, while no other path carries the session, and never a relay
-  restart. The browser transport then starts a fresh session in place, without
-  backoff, when it had not opened yet; otherwise it closes with the
+- **The client keeps its ticket on `busy`.** An established session retries
+  that path with backoff. Before
+  the first Welcome, if every path failed, the next attempt can present the
+  saved ticket again. A losing ticketless dial, an already replaced ticket
+  or a position mismatch overtaken by local progress only fails that path.
+  For other refusals of the current state, `revoked` and `unsupported version`
+  keep their words and the rest close with `session expired`. An older daemon
+  drops the socket after reading the stale `Open`. One close preserves
+  the ticket. Losing several paths with outstanding `Open` requests still
+  counts only once. Expiry requires a second silent close on a ticketed
+  `Open` sent after the first close. Neither a relay restart nor a close
+  while another path carries the session counts. On expiry the browser
+  transport starts a fresh session in place without backoff if it had
+  not opened yet. Otherwise it closes with the
   `sessionExpired` kind, which the client reconnects on at once (a second
   expiry within 5 s of the last is treated as a loop and backs off).
 - **A restarting relay.** A relay socket closed with 1012 (`relay_restarting`)
@@ -668,6 +699,10 @@ every token of every other thread through the relay. A daemon whose `hello` repo
 else still reaches it for every thread: summaries, turn starts and ends, approvals, limits, errors,
 guest requests and subagents, which the list, alerts and panels read.
 
+On a file-backed journal the daemon reserves a SQLite reader before it takes the append
+lock for a subscription. It reads the committed head under that lock, then replays from SQL
+outside the lock. Other threads can keep appending while a subscription waits for a reader.
+
 The client names exactly the threads whose logs it holds in memory. Every subscribe carries that
 set as `thread_ids`, so the replay of a gap is filtered like the live stream: the replay leaves
 out other threads' transcript detail, and the `snapshot_required` check counts only the rows the
@@ -718,6 +753,11 @@ The setting persists as `<data_dir>/network-access.json`
 `REIN_NETWORK_ACCESS` are one-shot startup overrides; an override is written
 through so a headless `reind serve` and the desktop UI read the same value.
 `--network-port`/`REIN_NETWORK_PORT` picks the port (default `47810`).
+
+The desktop SSH tunnel checks readiness with `GET /healthz?probe=1`. The daemon
+returns its status and version without visiting thread records. Plain `/healthz`
+still includes diagnostics. An older daemon ignores the query and the probe
+accepts its full answer.
 
 Enabling binds a **dedicated wildcard listener** (`0.0.0.0:47810`, plus
 `[::]:47810` when the host has working IPv6) without restarting and without
@@ -880,7 +920,12 @@ unknown codes leave it running. A full session queue drops the packet to
 avoid stalling the socket. The affected path recovers through session resume. Logical
 sessions stay resumable in `SecureService` while the relay is away (ADR-090).
 
-Those timers run on the monotonic clock, which stops while a laptop sleeps
+The relay waits up to 10 s for a previous socket to release the computer's
+presence lock. After registration, the credential recheck has a separate
+10 s deadline including its retry. On timeout the relay closes the unchecked
+socket and releases the lock so another connection can take over.
+
+Those connector timers run on the monotonic clock, which stops while a laptop sleeps
 (Linux and macOS), so after a wake they act as though no time passed. Every
 2 s the connector compares how far the wall clock moved with how far the
 monotonic clock did. More than 5 s apart means the computer slept: it pings the
@@ -888,6 +933,17 @@ relay at once, and if no frame at all arrives within 3 s it redials without a
 backoff. A relay that answers keeps its socket, so an NTP correction costs one
 ping. A backoff wait in progress when the computer slept is cut short the same
 way (ADR-204).
+
+For shared MCP tools, a signed-in, approved daemon asks for
+`GET /v1/machines?peers=true`. The answer pairs the account's eligible machines,
+host switches and addresses with their daemon keys in one read. An older relay
+returns its usual machine list, so the daemon also asks `/v1/me` for the keys.
+Older daemons can still make both requests as before. A discovery response
+and any retries to save its peer keys belong to the sign-in that requested
+them. Changing accounts invalidates both. A peer handshake has one
+deadline, 10 s for direct paths or 20 s when the relay is a candidate. After a
+valid grants snapshot, even an empty one, the next reconnect waits 250–500 ms.
+Repeated failures double that range up to 15–30 s.
 
 The connector follows the stored session, so `reind login` after `serve`
 started brings it up within 5 s (at once when the daemon saved the session
@@ -1009,11 +1065,38 @@ therefore cannot be re-admitted by a restart. A consumed direct-pairing hook tha
 fails to delete its file now refuses the pairing (`not paired`) and keeps the
 PSK closed.
 
-Registry writes are checked. `persist` returns an error, and an admission or
-confirmation that cannot be written is rolled back and surfaced to the UI. A
-revocation that cannot be written stays revoked in memory and is appended to
-`devices.revoked`; the next `DeviceRegistry::open` applies that sidecar before
-admitting anyone and clears it after a successful rewrite.
+A relay snapshot verifies the whole client list in memory. An unchanged list
+needs no disk write, even just after a restart. A changed list needs one
+registry replacement. If the write fails, new access waits for a successful
+retry and removed access stays revoked. A failed local confirmation stays
+pending and the UI reports the error. The encrypted `devices.revoked` sidecar
+records removals, including which grant was removed from a key paired both
+directly and through Connect. The daemon applies it before admitting anyone
+on restart. A registry replacement acknowledges the sidecar revision before
+deleting it. Every later save retains that revision, even with no devices
+left. Each new sidecar advances its timestamp by at least one millisecond
+even when the clock moves backwards. A copy of the same file cannot undo
+a later pairing. Older daemons can still read all live grants, but a
+rewrite by one that lacks the revision field loses the marker. Without a marker the daemon applies all removals.
+
+If the daemon cannot read the sidecar or its revision predates the one the
+registry already applied, it blocks device access and pairing (ADR-303).
+Settings → Remote on that computer shows the path and the IDs of direct
+pairings to check. Fix permissions or restore the sidecar and its matching
+`devices.revoked.key` from a copy made **after the last device removal**.
+A failed registry write can leave a removal only in the sidecar. Rein cannot
+detect every older backup. Restoring it or deleting just the sidecar can
+silently restore access.
+
+Keep the computer isolated from remote clients throughout recovery. Without
+a current copy, stop reind and move `devices.json`, `devices.revoked` and
+any `devices.unread.json` aside together with their matching `.key` files.
+Restart reind and pair trusted devices again. After any restore, review
+Settings → Remote and remove unwanted devices before reconnecting the computer.
+
+If both writes fail,
+the device stays blocked in memory. Rein warns the owner and retries every
+minute, even while signed out. Free disk space before restarting the daemon.
 
 `--direct` skips connect: the CLI writes `<data_dir>/direct-pairing.json`
 (mode `0600`) with a fresh PSK, expiry and address candidates. The running

@@ -15,12 +15,19 @@ import { useSyncExternalStore } from "react";
 import type { Attachment } from "@/gen";
 import { parseReferences } from "@/lib/composerReferences";
 import { installDraftFlushHandlers } from "@/lib/drafts";
+import { type KeptSlot, parseKeptKey } from "@/lib/keptHost";
 import { parsePullStart } from "@/lib/pullStart";
 import { isRuntimeMode } from "@/lib/runtimeMode";
 import { setFreeingSpares } from "@/lib/spareBytes";
-import { type Draft, isOccupied, STASH_KEY_PREFIX } from "./draftContents";
+import {
+  type Draft,
+  type DraftReceipt,
+  isOccupied,
+  STASH_KEY_PREFIX,
+  stashKey,
+} from "./draftContents";
 
-export { type Draft, type DraftReceipt, isOccupied, stashKey } from "./draftContents";
+export { type Draft, type DraftReceipt, isOccupied, stashKey };
 
 export type PromptStash = Draft & {
   /** When it was stashed, milliseconds since the epoch. */
@@ -35,6 +42,8 @@ export const MAX_STASHES = 20;
 
 const NONE: readonly PromptStash[] = Object.freeze([]);
 const listeners = new Map<string, Set<() => void>>();
+/** Told of a change to any list. */
+const everyListener = new Set<(key: string) => void>();
 /** The last parse of each key, so a render sees the same array until it changes. */
 const parsed = new Map<
   string,
@@ -119,7 +128,8 @@ export function readStashes(key: string): readonly PromptStash[] {
 }
 
 function tell(key: string): void {
-  for (const listener of listeners.get(key) ?? []) listener();
+  for (const listener of [...(listeners.get(key) ?? [])]) listener();
+  for (const listener of [...everyListener]) listener(key);
 }
 
 /** Stores the list; false when storage did not take it, and holds what it held. */
@@ -240,9 +250,53 @@ if (typeof window !== "undefined") {
     },
   );
   window.addEventListener("storage", (event) => {
-    if (!event.key?.startsWith(STASH_KEY_PREFIX)) return;
-    for (const listener of listeners.get(event.key) ?? []) listener();
+    if (event.key?.startsWith(STASH_KEY_PREFIX)) tell(event.key);
   });
+}
+
+/** Told the key of any list that changes, in this window or another. */
+export function onStashes(listener: (key: string) => void): () => void {
+  everyListener.add(listener);
+  return () => everyListener.delete(listener);
+}
+
+/** Every prompt put aside for the threads and projects `isAsked` says yes to. */
+export function stashesOf(
+  isAsked: (slot: KeptSlot) => boolean,
+): { key: string; stash: PromptStash }[] {
+  const keys = new Set(heldBack.keys());
+  try {
+    const store = storage();
+    for (let index = 0; index < (store?.length ?? 0); index += 1) keys.add(store?.key(index) ?? "");
+  } catch {
+    // Unreadable: what this page holds.
+  }
+  return [...keys]
+    .filter((key) => {
+      const slot = key.startsWith(STASH_KEY_PREFIX) ? parseKeptKey(key) : null;
+      return slot !== null && isAsked(slot);
+    })
+    .sort()
+    .flatMap((key) => readStashes(key).map((stash) => ({ key, stash })));
+}
+
+/** Throws one of {@link stashesOf} away: the person asked. */
+export function dropStash(key: string, stash: PromptStash): void {
+  const isIt = (other: PromptStash) => other.at === stash.at && other.text === stash.text;
+  const stored = parseStashes(readRaw(key));
+  const index = stored.findIndex(isIt);
+  if (index >= 0) {
+    write(
+      key,
+      stored.filter((_, at) => at !== index),
+    );
+    return;
+  }
+  heldBack.set(
+    key,
+    (heldBack.get(key) ?? NONE).filter((other) => !isIt(other)),
+  );
+  tell(key);
 }
 
 /** The draft's stashed prompts, oldest first, re-rendering when they change. */

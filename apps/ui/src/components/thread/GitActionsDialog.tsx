@@ -1,3 +1,4 @@
+import "@/styles/viewParts.css";
 import "@/styles/projectDialogs.css";
 
 import {
@@ -10,10 +11,18 @@ import {
   PenLineIcon,
   RefreshCwIcon,
 } from "lucide-react";
-import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
-import { SwapLabel } from "@/components/common/SwapLabel";
-import { Button } from "@/components/ui/button";
+import { SwapLabel, TextRoom } from "@/components/common/SwapLabel";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
   DialogBody,
@@ -25,32 +34,68 @@ import {
 } from "@/components/ui/dialog";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
+import { ActButton } from "@/features/forge/SwapLabel";
 import { ForgeApi, forgeLabel } from "@/features/forge/store";
-import { describeError, NO_MESSAGE, unconfirmedPush } from "@/features/git-actions/chain";
+import {
+  atPin,
+  chainTarget,
+  describeError,
+  isConflict,
+  NO_MESSAGE,
+  pinAfterCommit,
+  unconfirmedPush,
+} from "@/features/git-actions/chain";
 import {
   type CommitSelection,
+  changesKey,
   commitSelection,
   type ForgeContext,
+  lacksDestination,
+  MOVES,
+  type Moved,
+  movedFrom,
+  movedSince,
+  placeKey,
   pullRequestBase,
 } from "@/features/git-actions/logic";
+import { NoDestination } from "@/features/git-actions/NoDestination";
+import { placeText } from "@/features/git-actions/place";
 import {
   clearCommitDraft,
   dropCommitMessage,
+  dropStrayExclusions,
   editCommitDraft,
   endGitAction,
+  excludedFor,
   gitActionsApi,
   gitThreadKey,
+  noteUnreadPush,
   type PullRequestText,
+  readAgain,
   requestTo,
+  type SentCommitDraft,
+  sentCommitDraft,
   setGitStep,
   startCommitMessage,
   startGitAction,
+  unreadPush,
   useCommitDraft,
   useGitStep,
+  useUnreadPush,
 } from "@/features/git-actions/store";
 import { loadForgeContext } from "@/features/git-actions/useGitRepoState";
-import type { ForgeRepoRef, GitThreadStatus, ThreadSummary } from "@/gen";
+import type {
+  ForgeRepoRef,
+  GitCommitResult,
+  GitPushResult,
+  GitTarget,
+  GitThreadStatus,
+  ThreadSummary,
+} from "@/gen";
 import { dropEmptyFields, useFormDraft } from "@/hooks/use-form-draft";
+import { useLatest } from "@/hooks/use-latest";
+import { usePress } from "@/hooks/use-press";
+import { useWorkspaceUpdates } from "@/lib/client/useWorkspaceUpdates";
 import { openExternalUrl } from "@/lib/platform/openExternal";
 import { isImeKey } from "@/lib/softwareKeyboard";
 import { pushToast, useApp } from "@/lib/store/appStore";
@@ -80,6 +125,24 @@ function useShown(open: boolean): RefObject<boolean> {
     };
   }, [open]);
   return shown;
+}
+
+/**
+ * What a question says, or that what it asks about is not as it was. All of it
+ * has its room from the start, so nothing under it moves when that is noticed.
+ */
+function QuestionText({ moved, children }: { moved: Moved | null; children: ReactNode }) {
+  const { t } = useTranslation("dialogs");
+  return (
+    <span className="q-swap q-swap-label q-swap-lines" role="status">
+      <span className="q-swap-i" data-on>
+        {moved ? t(`git.moved.${moved}`) : children}
+      </span>
+      {MOVES.map((move) => (
+        <TextRoom key={move} text={t(`git.moved.${move}`)} />
+      ))}
+    </span>
+  );
 }
 
 /**
@@ -159,15 +222,22 @@ function ChangeSet({
  * A quiet panel for the thread's branch: what changed, a commit message with
  * Generate, and push. Nothing here invents state: every count and path comes
  * from git on the host, and every failure shows git's or the forge's message.
+ *
+ * What it sends is pinned to the status it shows. A newer one replaces that by
+ * itself only while the branch, its latest commit and its remote are the same;
+ * otherwise the panel says so and does nothing until the person looks again.
  */
 export function GitActionsDialog({
   summary,
   open,
+  before = null,
   onOpenChange,
   chain,
 }: {
   summary: ThreadSummary;
   open: boolean;
+  /** What the person had seen, when they came here to look again. */
+  before?: GitThreadStatus | null;
   onOpenChange: (open: boolean) => void;
   /**
    * A one-click chain that stopped for a message, or whose commit failed:
@@ -176,6 +246,10 @@ export function GitActionsDialog({
    */
   chain?: {
     label: string;
+    /** What the chain was decided from. */
+    status?: GitThreadStatus;
+    /** The person looked again: this is what they see now. */
+    onSeen?: (status: GitThreadStatus) => void;
     notice?: string;
     /** Why the commit failed the last time. */
     error?: string;
@@ -187,6 +261,14 @@ export function GitActionsDialog({
 }) {
   const { t } = useTranslation(["dialogs", "common"]);
   const [status, setStatus] = useState<GitThreadStatus | null>(null);
+  /** The newer status that is not the branch, commit or remote shown here. */
+  const [newer, setNewer] = useState<{ status: GitThreadStatus; moved: Moved } | null>(null);
+  /**
+   * What was shown before the person looked again. An amended commit or another
+   * push address leaves every count as it was, so both stand beside each other
+   * until the next press.
+   */
+  const [was, setWas] = useState<GitThreadStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<null | "commit" | "push" | "both">(null);
   const [generating, setGenerating] = useState(false);
@@ -209,34 +291,147 @@ export function GitActionsDialog({
   const { message } = draft;
   // The chain stages everything, so the panel continuing it starts that way.
   const includeUnstaged = draft.includeUnstaged ?? chain !== undefined;
+  const workspace = summary.workspace_path;
+  /** What was taken out on this branch; what was on another one is not left out here. */
+  const excluded = excludedFor(draft, workspace, status?.branch ?? null);
   const selection: CommitSelection | null = status
-    ? commitSelection(status, includeUnstaged, draft.excluded)
+    ? commitSelection(status, includeUnstaged, excluded)
     : null;
   const paths = selection?.paths ?? null;
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    try {
-      setStatus(await api.status(threadId));
-      setError(null);
-    } catch (cause) {
-      setError(describeError(cause));
-    } finally {
-      setLoading(false);
-    }
-  }, [api, threadId]);
+  const latest = useLatest({ status, chain });
+  /** Numbers the reads and writes: only the last one's status is taken. */
+  const statusSeq = useRef(0);
+  const pushes = useUnreadPush(thread);
+  /** The unread pushes there were when the status shown was asked for. */
+  const [readAfter, setReadAfter] = useState(() => unreadPush(thread));
+  /** A push landed and the status after it is not in: this is from before it. */
+  const unread = status !== null && pushes > readAfter;
+
+  /** Takes what the person is about to see; `again` when they had seen another one. */
+  const show = useCallback(
+    (next: GitThreadStatus, again = false) => {
+      const { status: seen } = latest.current;
+      if (again && seen && movedSince(seen, next)) setWas((first) => first ?? seen);
+      dropStrayExclusions(threadId, workspace, next.branch);
+      setStatus(next);
+      setNewer(null);
+      latest.current.chain?.onSeen?.(next);
+    },
+    [threadId, workspace],
+  );
+  /** Holds a status nobody asked for against what the person is deciding from. */
+  const offer = useCallback(
+    (next: GitThreadStatus, seen: GitThreadStatus | null) => {
+      const moved = seen && movedSince(seen, next);
+      if (!moved) dropStrayExclusions(threadId, workspace, next.branch);
+      setStatus(moved ? seen : next);
+      setNewer(moved ? { status: next, moved } : null);
+    },
+    [threadId, workspace],
+  );
+
+  /**
+   * Reads the status: `asked` by the person, who then sees what it is now, or
+   * because something happened. False when it was not read, or dropped for a
+   * later one.
+   */
+  const refresh = useCallback(
+    async (asked: boolean, again = false): Promise<boolean> => {
+      statusSeq.current += 1;
+      const mine = statusSeq.current;
+      const after = unreadPush(thread);
+      if (asked) setLoading(true);
+      try {
+        const next = await api.status(threadId);
+        if (mine !== statusSeq.current) return false;
+        setReadAfter(after);
+        if (asked) {
+          show(next, again);
+          setError(null);
+        } else offer(next, latest.current.status);
+        return true;
+      } catch (cause) {
+        if (asked && mine === statusSeq.current) setError(describeError(cause));
+        return false;
+      } finally {
+        if (asked) setLoading(false);
+      }
+    },
+    [api, offer, show, thread, threadId],
+  );
 
   useEffect(() => {
     generation.current += 1;
     setGenerating(false);
     if (!open) {
+      statusSeq.current += 1;
+      setNewer(null);
       setError(null);
       setGenerationOff(false);
       setBusy(null);
+      setLoading(false);
       return;
     }
-    void refresh();
+    // A chain that comes here was decided from a status of its own, which this
+    // panel goes on from; otherwise this is the first look.
+    const decided = latest.current.chain?.status;
+    if (!decided) {
+      void refresh(true);
+      return;
+    }
+    setStatus(decided);
+    setNewer(null);
+    setLoading(true);
+    void refresh(false).finally(() => setLoading(false));
   }, [open, refresh]);
+
+  /** Something changed while a write of this thread ran, whose answer may not know it. */
+  const due = useRef(false);
+  const changed = () => {
+    if (running) due.current = true;
+    else void refresh(false);
+  };
+  useWorkspaceUpdates(
+    machine,
+    workspace,
+    open,
+    (update) => {
+      if (update.kind === "git_status_changed") changed();
+    },
+    changed,
+  );
+  const idle = open && !running;
+  useEffect(() => {
+    if (!idle || !due.current) return;
+    due.current = false;
+    void refresh(false);
+  }, [idle, refresh]);
+  useEffect(() => {
+    if (!idle || !unread) return;
+    return readAgain(() => refresh(false));
+  }, [idle, unread, refresh]);
+
+  useEffect(() => {
+    if (before) setWas(before);
+  }, [before]);
+  // The next press is a yes to what is there now.
+  useEffect(() => {
+    if (running) setWas(null);
+  }, [running]);
+  /** What it was and what it is, while they are not the same place. */
+  const compared = newer
+    ? { from: status, to: newer.status }
+    : was && status && movedSince(was, status)
+      ? { from: was, to: status }
+      : null;
+
+  const lookAgain = () => {
+    setError(null);
+    if (newer) show(newer.status, true);
+    // What was found then may be old by now, too.
+    void refresh(true, true);
+  };
 
   const generate = async () => {
     generation.current += 1;
@@ -261,12 +456,14 @@ export function GitActionsDialog({
 
   const failed = (step: "commit" | "push", cause: unknown) => {
     const uncertain = step === "push" && unconfirmedPush(cause);
-    if (uncertain) void api.status(threadId).then(setStatus, () => {});
     const reason = uncertain
       ? `${shownError(describeError(cause), t)} ${t("git.pushUnconfirmed")}`
       : describeError(cause);
-    if (shown.current) setError(reason);
-    else {
+    if (shown.current) {
+      setError(reason);
+      // Refused: find out what is different, and say so beside git's reason.
+      if (uncertain || isConflict(cause)) void refresh(false);
+    } else {
       pushToast({
         title: uncertain ? t("git.unconfirmed") : t(`gitButton.failed.${step}`),
         description: shownError(reason, t),
@@ -275,19 +472,46 @@ export function GitActionsDialog({
     }
   };
 
+  /**
+   * What a write goes out for: the branch, commit and remote on screen. Null
+   * while something newer waits to be looked at, or nothing was read yet.
+   */
+  const seen = newer || unread || !status || status.index_lock ? null : status;
+
+  const committed = (result: GitCommitResult, at: GitThreadStatus, sent: SentCommitDraft) => {
+    statusSeq.current += 1;
+    // A hook may have added a commit of its own, which nobody has seen.
+    offer(result.status, at);
+    clearCommitDraft(threadId, sent);
+    pushToast({
+      title: t("git.committed", { commit: result.short_commit, subject: result.subject }),
+      variant: "success",
+    });
+  };
+
+  const pushed = (result: GitPushResult, at: GitThreadStatus) => {
+    statusSeq.current += 1;
+    // What is shown stays, as what was last known, until it can be read.
+    if (result.status_unavailable) noteUnreadPush(thread);
+    else offer(result.status, at);
+    pushToast({
+      title: t("git.pushed", { branch: result.branch, upstream: result.upstream }),
+      ...(result.status_unavailable ? { description: t("git.pushedUnread") } : {}),
+      variant: "success",
+    });
+  };
+
   const commit = async () => {
-    if (!startGitAction(thread, "committing")) return;
+    const pin = seen && chainTarget(seen, "commit");
+    if (!seen || !pin || !startGitAction(thread, "committing")) return;
     dropCommitMessage(threadId);
+    const sent = sentCommitDraft(threadId);
     setBusy("commit");
     setError(null);
+    statusSeq.current += 1;
     try {
-      const result = await api.commit(threadId, message, includeUnstaged, paths);
-      setStatus(result.status);
-      clearCommitDraft(threadId);
-      pushToast({
-        title: t("git.committed", { commit: result.short_commit, subject: result.subject }),
-        variant: "success",
-      });
+      const result = await api.commit(threadId, message, includeUnstaged, paths, pin);
+      committed(result, atPin(seen, pinAfterCommit(pin, result)), sent);
     } catch (cause) {
       failed("commit", cause);
     } finally {
@@ -297,16 +521,13 @@ export function GitActionsDialog({
   };
 
   const push = async () => {
-    if (!startGitAction(thread, "pushing")) return;
+    const pin = seen && chainTarget(seen, "push");
+    if (!seen || !pin || !startGitAction(thread, "pushing")) return;
     setBusy("push");
     setError(null);
+    statusSeq.current += 1;
     try {
-      const result = await api.push(threadId, true);
-      setStatus(result.status);
-      pushToast({
-        title: t("git.pushed", { branch: result.branch, upstream: result.upstream }),
-        variant: "success",
-      });
+      pushed(await api.push(threadId, true, pin), seen);
     } catch (cause) {
       failed("push", cause);
     } finally {
@@ -318,27 +539,21 @@ export function GitActionsDialog({
   const commitAndPush = async () => {
     // One busy state for the whole pair: the button that started it says so
     // until both the commit and the push are done.
-    if (!startGitAction(thread, "committing")) return;
+    let pin = seen && chainTarget(seen, "commit_push");
+    if (!seen || !pin || !startGitAction(thread, "committing")) return;
     dropCommitMessage(threadId);
+    const sent = sentCommitDraft(threadId);
     setBusy("both");
     setError(null);
+    statusSeq.current += 1;
     let step: "commit" | "push" = "commit";
     try {
-      const committed = await api.commit(threadId, message, includeUnstaged, paths);
-      setStatus(committed.status);
-      clearCommitDraft(threadId);
-      pushToast({
-        title: t("git.committed", { commit: committed.short_commit, subject: committed.subject }),
-        variant: "success",
-      });
+      const result = await api.commit(threadId, message, includeUnstaged, paths, pin);
+      pin = pinAfterCommit(pin, result);
+      committed(result, atPin(seen, pin), sent);
       step = "push";
       setGitStep(thread, "pushing");
-      const pushed = await api.push(threadId, true);
-      setStatus(pushed.status);
-      pushToast({
-        title: t("git.pushed", { branch: pushed.branch, upstream: pushed.upstream }),
-        variant: "success",
-      });
+      pushed(await api.push(threadId, true, pin), atPin(seen, pin));
     } catch (cause) {
       failed(step, cause);
     } finally {
@@ -351,17 +566,36 @@ export function GitActionsDialog({
   // is a real state, not a reason to fall back to the thread's old branch.
   const detached = status !== null && status.branch === null;
   const branch = status ? status.branch : (summary.branch ?? null);
-  const canPush = !running && !loading && !detached && branch !== null && !status?.index_lock;
+  /** The daemon could not decide where a push goes, so none is offered. */
+  const nowhere = status !== null && !detached && lacksDestination(status);
+  const canPush = !running && !loading && seen !== null && !detached && !nowhere;
   const unchosen = selection?.unchosen ?? null;
   const canCommit =
     message.trim().length > 0 &&
     !running &&
     !loading &&
+    seen !== null &&
     !detached &&
-    !status?.index_lock &&
     !selection?.none &&
     unchosen === null;
+  const press = usePress();
+  /** Everything on screen that a commit or a push from here is a yes to. */
+  const asked = JSON.stringify([
+    placeKey(status),
+    newer !== null,
+    unread,
+    message,
+    includeUnstaged,
+    paths,
+    changesKey(status),
+  ]);
+  const place = status ? placeText(t, status) : null;
   const runChain = () => {
+    // It came while the panel was open on something else.
+    if (chain?.status && seen && movedSince(chain.status, seen)) {
+      offer(seen, chain.status);
+      return;
+    }
     dropCommitMessage(threadId);
     chain?.run(message.trim(), includeUnstaged, paths);
   };
@@ -370,16 +604,21 @@ export function GitActionsDialog({
     status && selection?.selectable
       ? {
           offered,
-          excluded: new Set(draft.excluded),
+          excluded: new Set(excluded),
           partly: new Set(
             status.staged.paths.filter((path) => status.unstaged.paths.includes(path)),
           ),
           disabled: busy !== null,
           toggle: (path: string) =>
             editCommitDraft(threadId, {
-              excluded: draft.excluded.includes(path)
-                ? draft.excluded.filter((out) => out !== path)
-                : [...draft.excluded, path],
+              excluded: excluded.includes(path)
+                ? excluded.filter((out) => out !== path)
+                : [...excluded, path],
+              // In a rebase no branch is checked out: it stays with the one before.
+              excludedOn:
+                status.branch === null
+                  ? (draft.excludedOn ?? { workspace, branch: "" })
+                  : { workspace, branch: status.branch },
             }),
         }
       : null;
@@ -433,7 +672,7 @@ export function GitActionsDialog({
                     type="button"
                     className="q-ibtn"
                     aria-label={t("git.refresh")}
-                    onClick={() => void refresh()}
+                    onClick={() => void refresh(true, true)}
                     disabled={loading}
                   >
                     <RefreshCwIcon
@@ -478,23 +717,54 @@ export function GitActionsDialog({
                   ))}
                 </LoadingState>
               ) : null}
-              {status?.index_lock ? (
-                <p className="q-git-note" role="status">
-                  {t("git.indexLocked", { path: status.index_lock })}
-                </p>
-              ) : null}
-              {tooMany ? <p className="q-git-note">{t("git.tooManyToChoose")}</p> : null}
-              {selection?.none ? <p className="q-git-note">{t("git.noneChosen")}</p> : null}
-              {unchosen !== null ? (
-                <p className="q-git-note" role="status">
-                  {t("git.unchosen", { path: unchosen })}
-                </p>
-              ) : null}
-              {selection && selection.whole.length > 0 ? (
-                <p className="q-git-note">
-                  {t("git.takesWhole", { count: selection.whole.length })}
-                </p>
-              ) : null}
+              <div className="q-git-notes">
+                {status?.index_lock ? (
+                  <p className="q-git-note" role="status">
+                    {t("git.indexLocked", { path: status.index_lock })}
+                  </p>
+                ) : null}
+                {newer ? (
+                  <p className="q-git-note" role="status">
+                    {t(`git.moved.${newer.moved}`)}{" "}
+                    <button type="button" className="q-link" onClick={lookAgain}>
+                      {t("git.lookAgain")}
+                    </button>
+                  </p>
+                ) : unread ? (
+                  <p className="q-git-note" role="status">
+                    {t("git.unread")}
+                  </p>
+                ) : null}
+                {compared ? (
+                  <p className="q-git-note q-git-place" role="status">
+                    <span>
+                      {t("git.before", {
+                        place: (compared.from && placeText(t, compared.from)) ?? "",
+                      })}
+                    </span>
+                    <span>{t("git.now", { place: placeText(t, compared.to) ?? "" })}</span>
+                  </p>
+                ) : place ? (
+                  <p className="q-git-note q-git-place">{place}</p>
+                ) : null}
+                {nowhere && status ? (
+                  <p className="q-git-note" role="status">
+                    <NoDestination status={status} />
+                  </p>
+                ) : null}
+                {tooMany ? <p className="q-git-note">{t("git.tooManyToChoose")}</p> : null}
+                {selection?.none ? <p className="q-git-note">{t("git.noneChosen")}</p> : null}
+                {unchosen !== null ? (
+                  <p className="q-git-note" role="status">
+                    {t("git.unchosen", { path: unchosen })}
+                  </p>
+                ) : null}
+                {selection && selection.whole.length > 0 ? (
+                  <p className="q-git-note">
+                    {t("git.takesWhole", { count: selection.whole.length })}
+                  </p>
+                ) : null}
+              </div>
             </div>
 
             <div className="q-field q-field-block">
@@ -525,7 +795,8 @@ export function GitActionsDialog({
                     (event.metaKey || event.ctrlKey)
                   ) {
                     event.preventDefault();
-                    if (!canCommit) return;
+                    // A held key is one press.
+                    if (!canCommit || event.repeat) return;
                     if (chain) runChain();
                     else void commit();
                   }
@@ -579,11 +850,15 @@ export function GitActionsDialog({
               {t("git.createPr")}
             </Button>
             <span className="grow" />
-            <Button variant="secondary" onClick={() => void push()} disabled={!canPush}>
+            <Button
+              variant="secondary"
+              {...press.button(asked, { onClick: () => void push() })}
+              disabled={!canPush}
+            >
               <SwapLabel labels={[t("git.push"), t("git.pushing")]} on={busy === "push"} />
             </Button>
             {chain ? (
-              <Button onClick={runChain} disabled={!canCommit}>
+              <Button {...press.button(asked, { onClick: runChain })} disabled={!canCommit}>
                 <GitCommitHorizontalIcon className="q-icon s14" aria-hidden />
                 {chain.label}
               </Button>
@@ -591,15 +866,18 @@ export function GitActionsDialog({
               <>
                 <Button
                   variant="secondary"
-                  onClick={() => void commitAndPush()}
-                  disabled={!canCommit}
+                  {...press.button(asked, { onClick: () => void commitAndPush() })}
+                  disabled={!canCommit || nowhere}
                 >
                   <SwapLabel
                     labels={[t("git.commitAndPush"), t("git.committingAndPushing")]}
                     on={busy === "both"}
                   />
                 </Button>
-                <Button onClick={() => void commit()} disabled={!canCommit}>
+                <Button
+                  {...press.button(asked, { onClick: () => void commit() })}
+                  disabled={!canCommit}
+                >
                   <GitCommitHorizontalIcon className="q-icon s14" aria-hidden />
                   <SwapLabel
                     labels={[t("git.commit"), t("git.committing")]}
@@ -615,9 +893,14 @@ export function GitActionsDialog({
       <CreatePullRequestDialog
         summary={summary}
         status={status}
+        moved={newer?.moved ?? null}
+        onLookAgain={() => {
+          setPrOpen(false);
+          lookAgain();
+        }}
         open={prOpen}
         onOpenChange={setPrOpen}
-        onPushed={refresh}
+        onPushed={() => void refresh(true)}
       />
     </>
   );
@@ -631,6 +914,8 @@ export function CreatePullRequestDialog({
   summary,
   status,
   forge: forgeAnswer,
+  moved: movedMeanwhile = null,
+  onLookAgain,
   open,
   onOpenChange,
   onPushed,
@@ -643,6 +928,10 @@ export function CreatePullRequestDialog({
    * itself when the dialog opens.
    */
   forge?: ForgeContext;
+  /** What is not as `status` says any more: then nothing opens from it. */
+  moved?: Moved | null;
+  /** Leaves for the workspace as it is now; what is written here is kept. */
+  onLookAgain?: () => void;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onPushed?: () => void;
@@ -718,6 +1007,9 @@ export function CreatePullRequestDialog({
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [generationOff, setGenerationOff] = useState(false);
+  /** The daemon refused to open it, and this is what had changed. */
+  const [refused, setRefused] = useState<Moved | null>(null);
+  const moved = movedMeanwhile ?? refused;
   /** No supported forge remote was found for the workspace. */
   const [noRemote, setNoRemote] = useState(false);
 
@@ -732,6 +1024,7 @@ export function CreatePullRequestDialog({
     setRepo(null);
     setRepoError(null);
     setNoRemote(false);
+    setRefused(null);
   }, [open]);
 
   // The forge's answer can land after the dialog opened: the base it names
@@ -743,8 +1036,15 @@ export function CreatePullRequestDialog({
   }, [open, confirming]);
   const targetRepo = confirming ? null : (prBase?.repo ?? null);
   const hasTarget = target !== null;
+  /** The daemon could not decide where the branch is pushed: no remote is taken for it. */
+  const nowhere = status !== null && lacksDestination(status);
   useEffect(() => {
     if (!open) return;
+    if (nowhere) {
+      setRepo(null);
+      setNoRemote(true);
+      return;
+    }
     if (confirming) {
       setRepo(null);
       setRepoError(confirmError);
@@ -772,7 +1072,16 @@ export function CreatePullRequestDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, summary.workspace_path, hasTarget, targetRepo, confirming, confirmError, forgeApi]);
+  }, [
+    open,
+    summary.workspace_path,
+    hasTarget,
+    targetRepo,
+    confirming,
+    confirmError,
+    forgeApi,
+    nowhere,
+  ]);
 
   const generate = async () => {
     const before = written.read();
@@ -803,9 +1112,23 @@ export function CreatePullRequestDialog({
     }
   };
 
+  const press = usePress();
+  const goesTo = status ? placeText(t, status) : null;
   const create = async () => {
-    if (!repo || !startGitAction(thread, "opening_pr")) return;
+    if (!repo || moved || nowhere || status?.index_lock || !startGitAction(thread, "opening_pr"))
+      return;
     const sent = written.read();
+    const pin: GitTarget | null = target
+      ? {
+          ...(status?.head_commit === undefined ? {} : { head_commit: status.head_commit }),
+          branch: target.branch,
+          push_remote: target.remote,
+          push_url: target.url,
+          // Pinned like the button's own open: a changed upstream refuses
+          // it rather than opening on another repository.
+          ...(prBase?.repo ? { base_repo: prBase.repo } : {}),
+        }
+      : null;
     setBusy(true);
     setError(null);
     try {
@@ -816,16 +1139,7 @@ export function CreatePullRequestDialog({
         body,
         base.trim(),
         draft,
-        target
-          ? {
-              branch: target.branch,
-              push_remote: target.remote,
-              push_url: target.url,
-              // Pinned like the button's own open: a changed upstream refuses
-              // it rather than opening on another repository.
-              ...(prBase?.repo ? { base_repo: prBase.repo } : {}),
-            }
-          : null,
+        pin,
       );
       const ref = `${pr.summary.repo.owner}/${pr.summary.repo.repo}#${pr.summary.number}`;
       if (draft && !pr.summary.draft) {
@@ -854,8 +1168,13 @@ export function CreatePullRequestDialog({
       const reason = uncertain
         ? `${shownError(describeError(cause), t)} ${t("git.pushUnconfirmed")}`
         : describeError(cause);
-      if (shown.current) setError(reason);
-      else {
+      if (shown.current) {
+        setError(reason);
+        if (pin && isConflict(cause)) {
+          const now = await api.status(summary.thread_id).catch(() => null);
+          setRefused(now && movedFrom(pin, now));
+        }
+      } else {
         pushToast({
           title: uncertain ? t("git.unconfirmed") : t("gitButton.failed.pr"),
           description: shownError(reason, t),
@@ -874,28 +1193,42 @@ export function CreatePullRequestDialog({
         <DialogHeader>
           <DialogTitle>{t("pullRequest.title")}</DialogTitle>
           <DialogDescription>
-            {repo
-              ? prBase?.headOwner
-                ? t("pullRequest.repoFromFork", {
-                    repo: `${repo.owner}/${repo.repo}`,
-                    forge: forgeLabel(repo.forge),
-                    head: `${prBase.headOwner}:${target?.branch ?? ""}`,
-                  })
-                : t("pullRequest.repo", {
-                    repo: `${repo.owner}/${repo.repo}`,
-                    forge: forgeLabel(repo.forge),
-                  })
-              : ((repoError && shownError(repoError, t)) ??
-                (noRemote ? (
-                  t("pullRequest.noRemote")
-                ) : (
-                  <LoadingState inline label={t("pullRequest.looking")} className="block">
-                    <Skeleton width={180} height={9} style={{ marginBlock: 4 }} />
-                  </LoadingState>
-                )))}
+            <QuestionText moved={moved}>
+              {repo
+                ? prBase?.headOwner
+                  ? t("pullRequest.repoFromFork", {
+                      repo: `${repo.owner}/${repo.repo}`,
+                      forge: forgeLabel(repo.forge),
+                      head: `${prBase.headOwner}:${target?.branch ?? ""}`,
+                    })
+                  : t("pullRequest.repo", {
+                      repo: `${repo.owner}/${repo.repo}`,
+                      forge: forgeLabel(repo.forge),
+                    })
+                : ((repoError && shownError(repoError, t)) ??
+                  (noRemote ? (
+                    t("pullRequest.noRemote")
+                  ) : (
+                    <LoadingState inline label={t("pullRequest.looking")} className="block">
+                      <Skeleton width={180} height={9} style={{ marginBlock: 4 }} />
+                    </LoadingState>
+                  )))}
+            </QuestionText>
           </DialogDescription>
         </DialogHeader>
         <DialogBody>
+          {status?.index_lock ? (
+            <p className="q-git-note" role="status">
+              {t("git.indexLocked", { path: status.index_lock })}
+            </p>
+          ) : goesTo ? (
+            <p className="q-git-note q-git-place">{goesTo}</p>
+          ) : null}
+          {nowhere && status ? (
+            <p className="q-git-note" role="status">
+              <NoDestination status={status} />
+            </p>
+          ) : null}
           <div className="q-field q-field-block">
             <div className="t q-git-label">
               <label htmlFor="git-pr-title">{t("pullRequest.titleField")}</label>
@@ -970,15 +1303,33 @@ export function CreatePullRequestDialog({
           ) : null}
         </DialogBody>
         <DialogFooter>
-          <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            {t("common:cancel")}
-          </Button>
           <Button
-            onClick={() => void create()}
-            disabled={running || !repo || !title.trim() || !base.trim()}
+            variant="ghost"
+            onClick={() => (moved && onLookAgain ? onLookAgain() : onOpenChange(false))}
+          >
+            <SwapLabel
+              labels={[t("common:cancel"), t("git.lookAgain")]}
+              on={moved !== null && onLookAgain !== undefined}
+            />
+          </Button>
+          <ActButton
+            className={buttonVariants()}
+            {...press.button(
+              JSON.stringify([placeKey(status), moved, repo, title, body, base, draft]),
+              { onClick: () => void create() },
+            )}
+            disabled={
+              running ||
+              nowhere ||
+              !!status?.index_lock ||
+              moved !== null ||
+              !repo ||
+              !title.trim() ||
+              !base.trim()
+            }
           >
             <SwapLabel labels={[t("pullRequest.open"), t("pullRequest.opening")]} on={busy} />
-          </Button>
+          </ActButton>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -996,6 +1347,10 @@ export function GitDefaultBranchConfirmDialog({
   cancelLabel,
   continueLabel,
   newBranch,
+  moved = null,
+  place = null,
+  asked = "",
+  onLookAgain,
   onCancel,
   onContinue,
 }: {
@@ -1014,17 +1369,31 @@ export function GitDefaultBranchConfirmDialog({
     note?: string;
     onCreate: (name: string) => void;
   };
+  /** What is not as the question says any more: then the answer to it is off. */
+  moved?: Moved | null;
+  /** The commit it is about and where the push goes, in words. */
+  place?: string | null;
+  /** The same as a key: a press that began on another one does nothing. */
+  asked?: string;
+  /** Leaves the question for the workspace as it is now. */
+  onLookAgain: () => void;
   onCancel: () => void;
   onContinue: () => void;
 }) {
+  const { t } = useTranslation("dialogs");
   // The suggestion may arrive after the dialog; a typed name stays.
   const name = newBranch?.typed ?? newBranch?.suggested ?? "";
+  const press = usePress();
+  const about = JSON.stringify([asked, title, description, moved]);
   return (
     <Dialog open={open} onOpenChange={(next) => !next && onCancel()}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{description}</DialogDescription>
+          <DialogDescription>
+            <QuestionText moved={moved}>{description}</QuestionText>
+          </DialogDescription>
+          {place ? <p className="q-git-note q-git-place">{place}</p> : null}
         </DialogHeader>
         {newBranch ? (
           <DialogBody>
@@ -1043,16 +1412,27 @@ export function GitDefaultBranchConfirmDialog({
           </DialogBody>
         ) : null}
         <DialogFooter className={newBranch ? "flex-wrap" : undefined}>
-          <Button variant="ghost" onClick={onCancel}>
-            {cancelLabel}
+          {/* Both leave without doing anything, so they share a place. */}
+          <Button variant="ghost" onClick={moved ? onLookAgain : onCancel}>
+            <SwapLabel labels={[cancelLabel, t("git.lookAgain")]} on={moved !== null} />
           </Button>
-          <Button variant={newBranch ? "secondary" : undefined} onClick={onContinue}>
+          <ActButton
+            className={buttonVariants({ variant: newBranch ? "secondary" : "default" })}
+            {...press.button(about, { onClick: onContinue })}
+            disabled={moved !== null}
+          >
             {continueLabel}
-          </Button>
+          </ActButton>
           {newBranch ? (
-            <Button onClick={() => newBranch.onCreate(name.trim())} disabled={!name.trim()}>
+            <ActButton
+              className={buttonVariants()}
+              {...press.button(JSON.stringify([about, name]), {
+                onClick: () => newBranch.onCreate(name.trim()),
+              })}
+              disabled={moved !== null || !name.trim()}
+            >
               {newBranch.actionLabel}
-            </Button>
+            </ActButton>
           ) : null}
         </DialogFooter>
       </DialogContent>

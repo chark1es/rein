@@ -5,6 +5,7 @@ import { preloadPanes } from "@/components/shell/lazyPanes";
 import { useProjects } from "@/features/projects/store";
 import type { HostId, Project } from "@/gen";
 import { hostEnabled } from "@/lib/host-switch";
+import { newThreadHost } from "@/lib/keptHost";
 import { goUp } from "@/lib/platform/goBack";
 import { type NewThreadTarget, navigate, openNewThread, useApp } from "@/lib/store/appStore";
 import { defaultThreadHostId } from "@/lib/thread-hosts";
@@ -33,12 +34,14 @@ export function homeDraftTarget(
 ): NewThreadTarget | null {
   if (saved && "workspace" in saved) {
     // A project saved on another daemon's host is not this one's, even at the
-    // same path.
-    if (saved.host !== undefined && saved.host !== host) return { host, chat: true, auto: true };
+    // same path, nor one on another computer whose host has the same name. An
+    // older build saved the name alone.
+    const isHere = saved.host === host || saved.host === newThreadHost(host);
+    if (saved.host !== undefined && !isHere) return { host, chat: true, auto: true };
     if (status === "loading") return null;
     // Only a project saved on this host is trusted without a list.
     if (status === "failed") {
-      return saved.host === host
+      return isHere
         ? { host, workspace: saved.workspace, auto: true }
         : { host, chat: true, auto: true };
     }

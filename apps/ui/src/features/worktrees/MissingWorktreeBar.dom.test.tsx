@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { GitActionsApi } from "@/features/git-actions/store";
 import type { GitThreadStatus, MissingWorktree, ThreadSummary, WorktreeRestore } from "@/gen";
-import { i18n } from "@/lib/i18n";
+import { ensureNamespaces, i18n } from "@/lib/i18n";
 
 const moved = vi.hoisted(() => ({ ids: [] as string[] }));
 vi.mock("@/features/threads/extras", () => ({
@@ -16,6 +16,8 @@ vi.mock("@/features/threads/extras", () => ({
 import { MissingWorktreeBar } from "./MissingWorktreeBar";
 import { noteMissingWorktree } from "./missingWorktree";
 import { UNSEEN_REASON } from "./unseenReason";
+
+await ensureNamespaces(["thread"]);
 
 const COMMIT = "0123456789abcdef0123456789abcdef01234567";
 

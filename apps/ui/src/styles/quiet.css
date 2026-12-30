@@ -4,6 +4,12 @@
  *
  * The class names and measurements mirror design/a-quiet-native/index.html so
  * the real app and the approved prototype stay comparable at a glance.
+ *
+ * This sheet loads before the first frame, so it holds what that frame can
+ * draw. The parts of a screen that loads on first use are in viewParts.css,
+ * conversation.css, panels.css, pages.css and connect.css, which that screen
+ * imports (screenSheets.test.ts). They load after this one and win a tie, so a
+ * rule of theirs that has to lose one stays here.
  */
 
 /* Base */
@@ -139,10 +145,6 @@ body {
 .q-accent {
   color: var(--accent-tx);
 }
-.q-sep {
-  color: var(--line-2);
-  margin: 0 6px;
-}
 
 .q-dot {
   width: 6px;
@@ -259,9 +261,6 @@ body {
 .q-inline-end {
   padding-inline: 6px;
 }
-.q-inline-start {
-  margin-inline-start: -6px;
-}
 .q-inline-end {
   margin-inline-end: -6px;
 }
@@ -305,21 +304,6 @@ body {
     padding: 0 12px;
   }
 }
-/* Settings → Shortcuts: a binding you can click to re-record. */
-.q-keybind {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
-  min-width: 112px;
-  height: 28px;
-  padding: 0 6px;
-  border-radius: 6px;
-  box-shadow: inset 0 0 0 1px transparent;
-  transition:
-    background var(--duration-micro),
-    box-shadow var(--duration-micro);
-}
 @media (hover: hover) {
   .q-keybind:not(:disabled):hover {
     background: var(--hover);
@@ -335,10 +319,6 @@ body {
 .q-keybind:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 1px;
-}
-/* A binding this computer cannot use (window capture on X11, ADR-154). */
-.q-keybind:disabled {
-  opacity: var(--disabled-opacity);
 }
 .q-btn.primary [data-slot="kbd"] {
   color: var(--accent-fg);
@@ -409,13 +389,6 @@ body {
 .q-input.q-mono {
   font-size: 12px;
 }
-/* A text area that grows with its text, over the room of a text it always has. */
-.q-field > .ctl > .q-input-room {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  flex: 1 1 0%;
-  min-width: 8rem;
-}
 .q-input-room > .q-input {
   grid-area: 1 / 1;
   height: auto;
@@ -454,11 +427,6 @@ body {
   height: 12px;
   stroke-width: 3;
 }
-@media (hover: hover) {
-  label:hover .q-check:not(.on) {
-    box-shadow: inset 0 0 0 1px var(--input-hover);
-  }
-}
 
 /* A plain checkbox or radio wears the same face as the shared ones. */
 input:where([type="checkbox"], [type="radio"]):where(:not(.sr-only)) {
@@ -496,20 +464,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
     appearance: auto;
   }
 }
-
-.q-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 20px;
-  padding: 0 6px;
-  border-radius: 4px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--fg-2);
-  background: var(--fill);
-  white-space: nowrap;
-}
 .q-badge.warn {
   color: var(--warn);
   background: var(--warn-soft);
@@ -528,96 +482,10 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 }
 
 /* Linked pull requests: the header badge and its quiet panel. */
-/* Sized and outlined like the small secondary buttons beside it (Stop,
-   Snooze); the state keeps its tone in the text only. */
-.q-badge.q-pr-badge {
-  height: 28px;
-  padding: 0 8px;
-  gap: 6px;
-  border: 0;
-  border-radius: 6px;
-  background: var(--bg-raised);
-  box-shadow: inset 0 0 0 1px var(--line-2);
-  cursor: pointer;
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-}
 @media (hover: hover) {
   .q-badge.q-pr-badge:hover {
     background: var(--hover);
   }
-}
-.q-pr-more {
-  color: var(--fg-3);
-}
-.q-pr-link-form {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.q-pr-link-form input {
-  flex: 1;
-}
-.q-pr-picks {
-  display: flex;
-  flex-direction: column;
-  max-height: 280px;
-  overflow: auto;
-  scrollbar-gutter: stable;
-  border-top: 1px solid var(--line);
-  padding-top: 4px;
-  margin: 0;
-  padding-left: 0;
-  list-style: none;
-}
-.q-pr-pick {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px;
-  border: 0;
-  border-radius: 4px;
-  background: none;
-  color: var(--fg);
-  text-align: left;
-  cursor: pointer;
-}
-@media (hover: hover) {
-  .q-pr-pick:hover {
-    background: var(--hover);
-  }
-}
-.q-pr-pick-title {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* Identity + state */
-.q-blob {
-  display: inline-block;
-  flex: none;
-  vertical-align: -3px;
-}
-.q-orb {
-  position: relative;
-  display: inline-block;
-  width: 14px;
-  height: 14px;
-  flex: none;
-  color: var(--fg-2);
-}
-.q-caret {
-  display: inline-block;
-  width: 2px;
-  height: 1.05em;
-  background: var(--fg);
-  vertical-align: -2px;
-  margin-left: 1px;
-  animation: q-blink 1s steps(1) infinite;
 }
 @keyframes q-blink {
   50% {
@@ -663,18 +531,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
     height: 20px;
   }
 }
-/* A diff that is still loading: gutter and code bars at the hunk's line height. */
-.q-hunk-skel {
-  padding: 6px 0;
-  background: var(--bg-sunk);
-}
-.q-hunk-skel-line {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  height: 18px;
-  padding: 0 10px;
-}
 /* Bars appear only after 180 ms, so a fast load never flashes. The delay is
    not motion, so it stays under reduced motion (tokens.css keeps delays). */
 .q-skel-wait {
@@ -688,19 +544,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   to {
     visibility: visible;
   }
-}
-.q-skel-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 0;
-}
-.q-skel-row-text {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  flex-direction: column;
-  gap: 6px;
 }
 .q-skel-text {
   display: flex;
@@ -1089,18 +932,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .dark .q-side .q-row.sel {
   background: var(--sel);
 }
-.q-snoozed {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 40px;
-  padding: 0 16px;
-  border-top: 1px solid var(--line);
-  color: var(--fg-2);
-  flex: none;
-  width: 100%;
-  text-align: left;
-}
 .q-side .q-snoozed {
   display: flex;
   align-items: center;
@@ -1181,11 +1012,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   min-height: 0;
   flex: 1;
 }
-/* A centred column (the pull request list): the room on both sides, so it stays
-   under its header. */
-.q-scroll-mid {
-  scrollbar-gutter: stable both-edges;
-}
 .q-main {
   flex: 1;
   min-width: 0;
@@ -1199,24 +1025,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-pr-rows {
   max-width: 880px;
   margin: 0 auto;
-}
-/* Where the column fills the pane, its padding gives the bar's room back. */
-@media (min-width: 640px) {
-  .q-scroll-mid > .q-pr-rows {
-    padding-inline: clamp(
-      max(0px, calc(6px - var(--bar-room))),
-      calc(6px + (100% - 880px) / 2),
-      6px
-    );
-  }
-}
-
-/* Thread rows */
-.q-rows .q-inbox-vrow {
-  position: absolute;
-  top: 0;
-  left: 6px;
-  right: 6px;
 }
 .q-row.sel::before,
 .q-row.sel + .q-row::before,
@@ -1353,12 +1161,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-pg-mcs + .hn {
   margin-inline-start: -3px;
 }
-/* The title bar wears the open thread's computer colour, faintly, when the
-   person turned the tint on. */
-.q-th-head.q-tinted,
-.q-ph-nav.q-tinted {
-  background: color-mix(in oklch, var(--mc) 9%, var(--bg));
-}
 .q-row-machine + .q-row-meta {
   margin-inline-start: -4px;
 }
@@ -1447,11 +1249,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-pr-st.closed {
   color: var(--danger);
 }
-.q-pr-num {
-  flex: none;
-  font-size: 12px;
-  color: var(--fg-3);
-}
 .q-pr-rows .q-row-l2 {
   gap: 6px;
   color: var(--fg-3);
@@ -1462,50 +1259,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
    0.625rem, so it holds at any root font size). */
 .q-inbox .q-row-l2 {
   margin-inline-start: calc(-1 * (var(--q-row-st-w) + 0.625rem));
-}
-.q-pr-state {
-  flex: none;
-  color: var(--fg-2);
-  font-weight: 500;
-}
-.q-pr-state::after {
-  content: "·";
-  margin-left: 6px;
-  color: var(--fg-3);
-  font-weight: 400;
-}
-.q-pr-branch {
-  display: flex;
-  flex: 0 100 auto;
-  min-width: 0;
-  white-space: nowrap;
-  color: var(--fg-3);
-}
-.q-pr-head-ref {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.q-pr-arrow {
-  flex: none;
-  padding: 0 4px;
-}
-.q-pr-base-ref {
-  flex: none;
-}
-.q-pr-signals {
-  display: flex;
-  flex: 0 1 auto;
-  min-width: 0;
-  gap: 14px;
-  margin-left: auto;
-  padding-left: 16px;
-  white-space: nowrap;
-}
-.q-pr-signals > span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .q-pr-checks.failing {
   color: var(--danger);
@@ -1518,19 +1271,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 }
 .q-pr-review.ok {
   color: var(--ok);
-}
-/* A narrow pane (a phone) has no room for both: checks and review drop to
-   their own line under the branch instead of squeezing it to a few letters. */
-@container (max-width: 560px) {
-  .q-pr-rows .q-row-l2 {
-    flex-wrap: wrap;
-    row-gap: 2px;
-  }
-  .q-pr-signals {
-    flex-basis: 100%;
-    margin-left: 0;
-    padding-left: 0;
-  }
 }
 .q-ph-pg .q-row-meta,
 .q-ph-pg .q-row-machine,
@@ -1564,17 +1304,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   flex: 1 1 120px;
   min-width: 0;
 }
-/* A thread's title and its pull request, which follows the title's last word. */
-.q-th-lead {
-  flex: 1 1 120px;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.q-th-lead > .q-th-titles {
-  flex: 0 1 auto;
-}
 .q-th-titles h1 {
   margin: 0;
   font-size: 16px;
@@ -1602,10 +1331,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   max-width: max-content;
   color: var(--fg-3);
 }
-.q-th-crumb > .q-sep {
-  flex: none;
-  margin: 0 8px;
-}
 .q-th-crumb > .q-th-name {
   flex: 0 100000 auto;
   min-width: 64px;
@@ -1614,20 +1339,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--fg);
-}
-.q-prov {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--fg-2);
-  margin-top: 2px;
-  white-space: nowrap;
-  overflow: hidden;
-}
-.q-prov .q-sep {
-  margin: 0 2px;
 }
 .q-signin-details .q-mono {
   display: block;
@@ -1660,11 +1371,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   min-width: 20px;
   flex-shrink: 100;
 }
-.q-th-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
 /* A collapsed label leaves the layout but stays the control's accessible
    name; a tooltip shows it on hover or focus instead. */
 @container q-head (max-width: 1100px) {
@@ -1681,14 +1387,7 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
     padding-right: 0;
   }
 }
-/* A short form stands in for a collapsed label; it is hidden until then. */
-.q-cshort {
-  display: none;
-}
 @container q-head (max-width: 1019px) {
-  .q-th-head .q-pr-badge .q-cshort {
-    display: inline;
-  }
   .q-th-head .q-pr-badge .q-clabel {
     position: absolute;
     width: 1px;
@@ -1706,9 +1405,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
      status dot between them pulls each in to 8px. */
   .q-th-head > .q-th-state {
     margin-inline: -4px;
-  }
-  .q-th-actions {
-    gap: 4px;
   }
   .q-th-actions .q-vsep {
     margin: 0 4px;
@@ -1753,55 +1449,10 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   padding-top: 0;
   padding-bottom: 12px;
 }
-/* "Jump to latest": a zero-height strip stuck to the scroller's bottom edge,
-   so it takes no room in the thread and floats just above the composer. */
-.q-stream-jump {
-  position: sticky;
-  bottom: 0;
-  height: 0;
-  display: flex;
-  justify-content: center;
-  pointer-events: none;
-  /* A selection across the thread copies its words, not this button's. */
-  user-select: none;
-  -webkit-user-select: none;
-}
-.q-stream-jump-btn {
-  position: absolute;
-  bottom: 12px;
-  pointer-events: auto;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--bg-raised);
-  color: var(--fg-2);
-  box-shadow: var(--shadow-popup);
-}
 @media (hover: hover) {
   .q-stream-jump-btn:hover {
     color: var(--fg);
   }
-}
-/* Older turns of a thread read from its newest (ADR-229). */
-.q-stream-earlier {
-  position: absolute;
-  top: 0;
-  left: calc(32px - var(--bar-room));
-  right: calc(32px - var(--bar-room));
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  color: var(--fg-3);
-  font-size: 12px;
-}
-.q-stream-earlier-btn {
-  border: 0;
-  background: none;
-  padding: 4px 8px;
-  border-radius: 6px;
-  color: var(--fg-2);
-  font: inherit;
-  cursor: pointer;
 }
 @media (hover: hover) {
   .q-stream-earlier-btn:not([aria-disabled="true"]):hover {
@@ -1817,113 +1468,11 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   cursor: default;
   color: var(--fg-3);
 }
-.q-vrow {
-  position: absolute;
-  top: 0;
-  left: calc(32px - var(--bar-room));
-  right: calc(32px - var(--bar-room));
-  /* What a row layers (an app's question, a code block's header) stays in it. */
-  isolation: isolate;
-}
-.q-bubble {
-  background: var(--fill);
-  padding: 10px 16px;
-  border-radius: 12px;
-  font-size: 14px;
-  line-height: 22px;
-  max-width: 84%;
-  white-space: pre-wrap;
-  color: var(--fg);
-  overflow-wrap: anywhere;
-}
-.q-rewind-choices {
-  margin: 0;
-  padding: 0;
-  border: 0;
-  display: grid;
-  border-radius: 8px;
-  box-shadow: inset 0 0 0 1px var(--line);
-  overflow: hidden;
-}
-.q-rewind-choice {
-  display: flex;
-  gap: 10px;
-  padding: 11px 12px;
-  align-items: flex-start;
-  cursor: pointer;
-}
-.q-rewind-choice + .q-rewind-choice {
-  border-top: 1px solid var(--line);
-}
-@media (hover: hover) {
-  .q-rewind-choice:hover {
-    background: var(--hover);
-  }
-}
-.q-rewind-choice.on {
-  background: var(--sel);
-}
-.q-rewind-choice input {
-  margin: 2px 0 0;
-}
-.q-rewind-tx {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: 13px;
-  line-height: 18px;
-}
-.q-rewind-tx b {
-  font-weight: 500;
-  color: var(--fg);
-}
-.q-rewind-tx span {
-  color: var(--fg-2);
-  font-size: 12px;
-  line-height: 17px;
-}
 .q-rewind-note {
   margin: 0;
   font-size: 12px;
   line-height: 17px;
   color: var(--fg-2);
-}
-.q-rewind-warning {
-  display: flex;
-  gap: 8px;
-  padding: 9px 11px;
-  border-radius: 8px;
-  background: var(--warn-soft);
-  color: var(--warn);
-  font-size: 12px;
-  line-height: 17px;
-}
-.q-rewind-warning .q-icon {
-  flex: none;
-  margin-top: 1px;
-}
-.q-attach {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 9px 0 8px;
-  border-radius: 6px;
-  box-shadow: inset 0 0 0 1px var(--line);
-  font-size: 12px;
-  color: var(--fg-2);
-  background: var(--bg);
-}
-/* A composer with something stashed (Cmd/Ctrl+S brings it back). */
-.q-stash {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding: 0 7px;
-  border-radius: 6px;
-  font-size: 12px;
-  color: var(--fg-3);
 }
 .q-stash:hover {
   background: var(--hover);
@@ -1933,87 +1482,13 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 1px;
 }
-/* A suggested next prompt (ADR-143): the Tab keycap beside the composer's
-   footer actions takes it. Quiet like the stash button; it never takes focus. */
-.q-suggest-tab {
-  display: inline-flex;
-  align-items: center;
-  height: 24px;
-  padding: 0 4px;
-  border-radius: 6px;
-  color: var(--fg-3);
-}
 .q-suggest-tab:hover {
   background: var(--hover);
   color: var(--fg-2);
 }
-/* The phone's tap target for the same: a small labelled pill above the input
-   row, so it never reads as a second send button and the ghost text keeps the
-   row's full width. */
-.q-ph-suggest {
-  display: flex;
-  justify-content: flex-end;
-  min-width: 0;
-}
-/* It comes by itself, so it takes no room (ADR-295): it floats over the end of
-   the thread, whose last 36px are empty (the receipt's and the stream's bottom
-   padding, and the dock's top one). Under a card it has its own row instead. */
-.q-dock-above:empty + .q-ph-composer > .q-ph-suggest[data-float] {
-  position: absolute;
-  inset-inline-end: 0;
-  bottom: calc(100% + 4px);
-  z-index: 1;
-  max-width: 100%;
-}
-.q-suggest-use {
-  position: relative;
-  display: inline-flex;
-  flex: 0 1 auto;
-  min-width: 0;
-  align-items: center;
-  height: 28px;
-  padding: 0 12px;
-  border-radius: 999px;
-  /* Opaque: it may float over the thread. */
-  background: var(--bg-raised);
-  box-shadow: inset 0 0 0 1px var(--line-2);
-  color: var(--fg-2);
-  font-size: 13px;
-  font-weight: 500;
-  white-space: nowrap;
-}
-.q-suggest-use::after {
-  /* A 44px touch target around the 28px pill. */
-  content: "";
-  position: absolute;
-  inset: -8px 0;
-}
-.q-suggest-use:active {
-  background: var(--hover);
-}
 /* A sidebar thread held over the composer it would be referenced in. */
 .q-composer.q-drop-ref {
   box-shadow: inset 0 0 0 1px var(--ring);
-}
-.q-fork-line {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  margin-top: 2px;
-  font-size: 12px;
-  color: var(--fg-3);
-}
-.q-fork-link {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg-3);
-  text-align: left;
-}
-.q-fork-link bdi {
-  color: var(--fg-2);
 }
 @media (hover: hover) {
   .q-fork-link:hover {
@@ -2022,45 +1497,9 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
     text-underline-offset: 2px;
   }
 }
-/* Copy on every message (ADR-110): quiet until the message is hovered,
-   always there where nothing hovers. */
-.q-msg-act {
-  width: 22px;
-  height: 22px;
-  display: inline-grid;
-  place-items: center;
-  border-radius: 6px;
-  color: var(--fg-3);
-  opacity: 0;
-  transition:
-    opacity var(--duration-micro),
-    background var(--duration-micro),
-    color var(--duration-micro);
-}
-.q-msg:hover .q-msg-act,
-.q-you-msg:hover .q-msg-act,
-.q-msg-act:focus-visible,
-.q-msg-act[aria-expanded="true"],
-.q-msg-act[data-copied],
-.q-msg-act[data-reading] {
-  opacity: 1;
-}
 .q-msg-act:hover {
   background: var(--hover);
   color: var(--fg);
-}
-@media (hover: none) {
-  .q-msg-act {
-    opacity: 1;
-  }
-}
-/* Under a reply from its first word on, so its actions push nothing when
-   they come. While the turn runs its last one holds the live line. */
-.q-msg-foot {
-  display: flex;
-  align-items: center;
-  min-height: 22px;
-  margin: -2px 0 6px -4px;
 }
 /* "Quote in composer", under a selection in a reply or plan. */
 .q-cite {
@@ -2097,19 +1536,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-cite:active {
   background: var(--hover);
 }
-/* Message actions take a thumb on touch: the icon stays small, the target grows. */
-@media (pointer: coarse) {
-  .q-msg-foot {
-    min-height: 36px;
-    gap: 4px;
-    margin: -4px 0 4px -10px;
-  }
-  .q-msg-foot .q-msg-act {
-    width: 36px;
-    height: 36px;
-    border-radius: 8px;
-  }
-}
 
 .q-prose {
   font-size: 14px;
@@ -2117,71 +1543,9 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   margin: 0 0 12px;
   text-wrap: pretty;
 }
-/* ── Tool calls ──────────────────────────────────────────────────────────
-   T3 Code's work log: each call is one quiet line (kind icon, the tool's
-   name as words, what it worked on, what came of it). A finished call has
-   no status glyph; a failed one tints its icon faintly red and says so. */
-.q-tools {
-  margin: 4px 0 14px;
-}
-.q-tool {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 28px;
-  padding: 0 8px;
-  margin: 0 -8px;
-  border-radius: 6px;
-  font-size: 13px;
-  color: var(--fg-2);
-  width: calc(100% + 16px);
-  text-align: left;
-  transition: background-color var(--duration-micro);
-}
-.q-changes {
-  position: relative;
-  border-radius: 12px;
-  margin: 4px 0 16px;
-  overflow: hidden;
-  padding-bottom: 4px;
-  background: var(--bg);
-}
-/* The outline is drawn over the card's rows: an inset shadow on the card
-   itself sits under the file header and diff rows, which hide its sides. */
-.q-changes::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  box-shadow: inset 0 0 0 1px var(--line);
-  pointer-events: none;
-}
-.q-ch-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: 40px;
-  padding: 0 16px;
-  background: var(--bg-sunk);
-}
 .q-ch-head .t {
   font-weight: 600;
   flex: 1;
-}
-.q-add {
-  color: var(--add-tx);
-}
-.q-del {
-  color: var(--del-tx);
-}
-.q-ch-file {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: 32px;
-  padding: 0 16px;
-  border-top: 1px solid var(--line);
-  font-size: 12px;
 }
 .q-ch-file .p {
   font-family: var(--mono);
@@ -2192,52 +1556,9 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.q-legend span {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.q-ch-file .p span {
-  color: var(--fg-3);
-}
-.q-change-banner {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--line);
-  font-size: 12px;
-  color: var(--fg-2);
-  background: var(--bg-sunk);
-  flex: none;
-}
-.q-change-banner .grow {
-  flex: 1;
-}
-.q-hunk {
-  border-top: 1px solid var(--line);
-  font: 12px / 20px var(--mono);
-  background: var(--bg-sunk);
-  overflow: auto;
-  /* Past the end of a line a sideways swipe stops, instead of going Back. */
-  overscroll-behavior-x: contain;
-  tab-size: 4;
-}
 .q-hunk .hh {
   color: var(--fg-3);
   padding: 4px 14px;
-}
-.q-ln {
-  display: flex;
-  width: 100%;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  white-space: pre;
-  cursor: pointer;
 }
 .q-ln .n {
   width: 40px;
@@ -2262,14 +1583,8 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   color: var(--ok);
   font-family: var(--mono);
 }
-.q-ln.a .sg {
-  color: var(--add-tx);
-}
 .q-ln.d {
   background: var(--del-bg);
-}
-.q-ln.d .sg {
-  color: var(--del-tx);
 }
 .q-ln.sel {
   background: var(--sel);
@@ -2279,104 +1594,9 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: -2px;
 }
-.q-diff-bar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex: none;
-  min-height: 36px;
-  padding: 0 16px;
-  border-bottom: 1px solid var(--line);
-  font-size: 12px;
-  color: var(--fg-2);
-}
-.q-diff-bar .grow {
-  flex: 1;
-}
-.q-diff-scope {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.q-diff-comments {
-  color: var(--fg-3);
-  white-space: nowrap;
-}
-.q-diff-body {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-}
-.q-diff-scroll {
-  flex: 1;
-  min-width: 0;
-  border-top: 0;
-}
-/* Every row is as wide as the longest line, so an added or removed line keeps
-   its colour across the whole row when the pane scrolls sideways. */
-.q-diff-lines {
-  width: max-content;
-  min-width: 100%;
-}
 /* The review pane's two number columns: old side, then new side. */
 .q-diff-lines .q-ln .n {
   width: 44px;
-}
-.q-diff-more {
-  padding: 8px 16px 12px;
-  font-family: var(--font-sans);
-}
-.q-diff-note {
-  margin: 0;
-  flex: none;
-  border-bottom: 1px solid var(--line);
-  color: var(--fg-3);
-  padding: 5px 16px;
-  font-size: 12px;
-}
-/* git's "\ No newline at end of file", beside the line it is about. */
-.q-nonl {
-  margin-left: 12px;
-  font-family: var(--font-sans);
-  font-size: 11px;
-  color: var(--fg-3);
-  user-select: none;
-}
-.q-diff-files {
-  width: 248px;
-  flex: none;
-  overflow: auto;
-  scrollbar-gutter: stable;
-  border-right: 1px solid var(--line);
-  background: var(--bg);
-}
-.q-diff-files-head {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 12px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg);
-  font-size: 12px;
-  color: var(--fg-3);
-}
-.q-diff-file {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  min-height: 28px;
-  padding: 0 10px;
-  border: 0;
-  background: transparent;
-  color: var(--fg-2);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
 }
 @media (hover: hover) {
   .q-diff-file:hover {
@@ -2386,12 +1606,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-diff-file.sel {
   background: var(--sel);
   color: var(--fg);
-}
-.q-diff-file .badge {
-  width: 12px;
-  flex: none;
-  font: 11px var(--mono);
-  text-align: center;
 }
 .q-diff-file .p {
   flex: 1;
@@ -2410,17 +1624,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-diff-file .was {
   color: var(--fg-3);
 }
-.q-diff-file .counts {
-  flex: none;
-  font: 10.5px var(--mono);
-}
-.q-diff-files-note {
-  margin: 0;
-  padding: 8px 12px;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--fg-3);
-}
 .q-diff-files .q-add,
 .q-diff-file .q-add {
   color: var(--add-tx);
@@ -2428,31 +1631,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
 .q-diff-files .q-del,
 .q-diff-file .q-del {
   color: var(--del-tx);
-}
-.q-review-row {
-  /* Starts where the code does: two number columns and the sign. */
-  padding: 4px 16px 8px 104px;
-  background: var(--bg-sunk);
-}
-.q-review-note {
-  max-width: 640px;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--bg-raised);
-  font: 12px / 18px var(--font-sans);
-  color: var(--fg-2);
-}
-.q-review-note.editing {
-  border-color: var(--line-2);
-}
-.q-review-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 0 0 4px;
-  font-size: 12px;
-  color: var(--fg-3);
 }
 .q-review-note textarea {
   width: 100%;
@@ -2465,60 +1643,11 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   color: var(--fg);
   font: 12px / 18px var(--font-sans);
 }
-.q-review-note textarea:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: -1px;
-}
-.q-review-text {
-  margin: 0;
-  white-space: pre-wrap;
-  color: var(--fg);
-}
-.q-review-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 6px;
-  margin-top: 6px;
-}
-.q-review-hidden {
-  padding: 12px 0 16px;
-}
-.q-review-hidden .q-review-row {
-  background: transparent;
-  padding-left: 16px;
-}
-.q-review-hidden .q-review-meta {
-  padding: 0 16px;
-}
-.q-cx {
-  white-space: pre;
-}
-.q-live-line {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--fg-3);
-  margin-top: -2px;
-}
 /* The 14px glyph centres in a tool row's 16px status slot and the words
    start on the tool rows' label column (slot plus their 10px gap). */
 .q-live-line > :first-child {
   flex: none;
   margin-inline: 1px 3px;
-}
-.q-sub-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: 32px;
-  padding: 0 10px;
-  border-radius: 8px;
-  box-shadow: inset 0 0 0 1px var(--line);
-  margin: 6px 0 14px;
-  font-size: 13px;
-  width: 100%;
-  text-align: left;
 }
 .q-sub-row .t {
   flex: 1;
@@ -2526,27 +1655,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-/* Subagents launched together read as one list: one outline, hairlines
-   between the rows. */
-.q-sub-row:has(+ .q-sub-row) {
-  margin-bottom: 0;
-  border-end-start-radius: 0;
-  border-end-end-radius: 0;
-}
-.q-sub-row + .q-sub-row {
-  margin-top: -1px;
-  border-start-start-radius: 0;
-  border-start-end-radius: 0;
-}
-/* Status, model and time: on a phone this moves under the title (phone.css). */
-.q-sub-row-meta {
-  font-size: 12px;
-  white-space: nowrap;
-}
-/* A subagent waiting on the person reads as the one to look at (ADR-155). */
-.q-sub-row.q-sub-row-wait {
-  background: var(--accent-soft);
 }
 
 .q-dock {
@@ -2558,13 +1666,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   display: flex;
   flex-direction: column;
   gap: 10px;
-}
-.q-dock-above:empty {
-  display: none;
-}
-.q-banner.q-dock-notice {
-  flex: none;
-  margin: 0;
 }
 /* The keyboard can leave less room than the dock wants. The cards over the
    composer give way first and scroll, then the files and references in it,
@@ -2580,22 +1681,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   flex: 0 1 auto;
   min-height: 0;
   width: 100%;
-}
-/* Whatever still does not fit runs up over the header, never down under the
-   keyboard: the end of the text and Send are at the bottom. */
-:root[data-keyboard="open"] :is(.q-docked, .q-docked > .q-dock, .q-docked > .q-dock > .q-col) {
-  justify-content: flex-end;
-}
-:root[data-keyboard="open"] .q-dock .q-col > .q-dock-above {
-  flex-shrink: 1;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-:root[data-keyboard="open"] .q-dock :is(.q-att-tray, .q-comp-refs, .q-edit-files) {
-  /* 330px: the header, the box's text, controls and edges. */
-  max-height: clamp(34px, calc((var(--room) - 330px) / 2), calc(var(--room) * 0.25));
-  overflow-y: auto;
 }
 /* A small or turned phone: the text and its controls, or that card. The rest of
    the dock, a phone's title over the thread, a page's header over its field, and
@@ -2618,20 +1703,6 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   opacity: 0;
   pointer-events: none;
 }
-.q-guest-off {
-  display: flex;
-  gap: 10px;
-  padding: 12px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: var(--bg-sunk);
-  color: var(--fg-2);
-  font-size: 13px;
-}
-.q-guest-off svg {
-  flex: none;
-  margin-top: 2px;
-}
 
 .q-ask {
   border-radius: 12px;
@@ -2653,62 +1724,12 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-.q-ask-h {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
 .q-ask-h .t {
   font-weight: 600;
   flex: 1;
   font-size: 14px;
   line-height: 20px;
   overflow-wrap: anywhere;
-}
-.q-ask-sub {
-  font-size: 12px;
-  color: var(--fg-2);
-  margin: 2px 0 0 24px;
-  overflow-wrap: anywhere;
-}
-/* The subagent that asks, named on the parent's card (ADR-155). Kept on
-   narrow screens, where the folder line is hidden. */
-.q-ask-who {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  font-size: 12px;
-  color: var(--fg-2);
-  margin: 2px 0 6px 24px;
-}
-.q-ph-ask .q-ask-who,
-.q-ph-sheet-who {
-  margin-left: 0;
-}
-.q-cmd {
-  font: 13px / 20px var(--mono);
-  background: var(--fill);
-  padding: 10px 12px;
-  border-radius: 8px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  margin-top: 12px;
-}
-.q-ask > .q-cmd {
-  min-height: 40px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-.dark .q-ask .q-cmd {
-  background: var(--bg-sunk);
-}
-.q-ask-f {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 12px 0 0;
-  flex-wrap: wrap;
 }
 .q-ask-f > .q-btn {
   min-height: 32px;
@@ -2734,63 +1755,11 @@ input:where([type="checkbox"], [type="radio"]):focus-visible {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-.q-ask-qs {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  margin-top: 12px;
-}
-.q-ask-q {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-  border: 0;
-  padding: 0;
-  margin: 0;
-}
-.q-ask-q-t {
-  font-size: 13px;
-  line-height: 20px;
-  overflow-wrap: anywhere;
-}
-.q-ask-q-h {
-  display: inline-block;
-  margin-inline-end: 6px;
-  font-size: 11px;
-  line-height: 16px;
-  color: var(--fg-2);
-  padding: 0 6px;
-  border-radius: 4px;
-  background: var(--fill);
-}
-.q-ask-q-opts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.q-ask-opt {
-  height: auto;
-  min-height: 32px;
-  max-width: 100%;
-  flex-direction: column;
-  align-items: flex-start;
-  padding-block: 5px;
-  white-space: normal;
-  text-align: start;
-  overflow-wrap: anywhere;
-}
 .q-ask-opt .d {
   font-size: 11px;
   line-height: 16px;
   font-weight: 400;
   color: var(--fg-2);
-}
-.q-ask-opt[aria-pressed="true"] {
-  box-shadow: inset 0 0 0 1.5px var(--focus);
-}
-.q-ask-q-in {
-  height: 32px;
 }
 /* A question's answer grows with its lines, then scrolls. Browsers without
    `field-sizing` get the height from AnswerField. */
@@ -2814,29 +1783,6 @@ textarea.q-ask-q-in {
     line-height: 22px;
   }
 }
-.q-ask-plan {
-  margin-top: 12px;
-  padding: 10px 14px;
-  border-radius: 8px;
-  background: var(--fill);
-  min-height: 40px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-.dark .q-ask-plan {
-  background: var(--bg-sunk);
-}
-.q-ask-plan + .q-ask-q-in {
-  margin-top: 10px;
-}
-.q-resolved {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--fg-2);
-  padding: 4px 2px;
-}
 .q-composer {
   border-radius: 12px;
   background: var(--bg-raised);
@@ -2855,15 +1801,6 @@ textarea.q-ask-q-in {
   padding: 0;
   color: var(--fg);
 }
-/* As tall as its words, up to the cap, with nothing measured on a key press.
-   Browsers without `field-sizing` get the height from Composer. */
-@supports (field-sizing: content) {
-  .q-composer:not(.q-draft-comp) .q-comp-in > textarea {
-    field-sizing: content;
-    height: auto;
-    min-height: 1lh;
-  }
-}
 /* A suggested prompt stays on the box's one line: it comes by itself, and a
    taller box would move the thread (ADR-295). Its title has all of it. */
 .q-composer textarea[data-suggestion]:placeholder-shown,
@@ -2881,13 +1818,6 @@ textarea.q-ask-q-in {
 .q-composer textarea:focus-visible {
   outline: none;
 }
-.q-comp-in {
-  position: relative;
-  min-width: 0;
-}
-.q-composer .q-comp-in {
-  width: 100%;
-}
 .q-comp-menu {
   position: absolute;
   z-index: 24;
@@ -2903,118 +1833,19 @@ textarea.q-ask-q-in {
 .dark .q-comp-menu {
   background: oklch(0.215 0.005 260);
 }
-.q-comp-menu-list {
-  max-height: 264px;
-  overflow: auto;
-  scrollbar-gutter: stable;
-  overscroll-behavior: contain;
-}
 /* Over an on-screen keyboard: short enough to fit. */
 :root[data-keyboard="open"] .q-comp-menu {
   display: flex;
   flex-direction: column;
 }
-:root[data-keyboard="open"] .q-comp-menu-list {
-  min-height: 0;
-  max-height: min(264px, calc((100dvh - var(--rein-keyboard, 0px)) * 0.4));
-}
-.q-comp-menu-item {
-  display: flex;
-  width: 100%;
-  min-height: 32px;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 8px;
-  border-radius: 6px;
-  text-align: left;
-  font-size: 13px;
-  color: var(--fg);
-}
 .q-comp-menu-item[aria-selected="true"] {
   background: var(--sel);
-}
-.q-comp-menu-hint {
-  margin-left: auto;
-  max-width: 52%;
-  padding-left: 12px;
-  color: var(--fg-3);
-  font-size: 12px;
-}
-.q-comp-menu-group {
-  padding: 8px 8px 4px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--fg-3);
-}
-.q-comp-menu-groupbox {
-  margin: 0;
-  padding: 0;
-  border: 0;
-  min-width: 0;
-}
-.q-comp-menu-groupbox:first-child > .q-comp-menu-group {
-  padding-top: 4px;
-}
-.q-comp-menu-empty {
-  padding: 10px;
-  font-size: 12px;
-  color: var(--fg-3);
-}
-.q-comp-menu-note {
-  padding: 6px 10px 8px;
-  font-size: 12px;
-  color: var(--fg-3);
-}
-.q-comp-menu-foot {
-  display: flex;
-  gap: 12px;
-  margin-top: 2px;
-  padding: 5px 8px 3px;
-  border-top: 1px solid var(--line);
-  font-size: 12px;
-  color: var(--fg-3);
-}
-/* No hints for keys over an on-screen keyboard. */
-:root[data-keyboard="open"] .q-comp-menu-foot {
-  display: none;
 }
 .q-comp-menu .q-comp-menu-item .q-mono {
   font-size: 12px;
 }
-.q-comp-f {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  margin-left: -6px;
-}
 .q-comp-f .grow {
   flex: 1;
-}
-/* The PR comment box: a note under the text's left edge, the action right. */
-.q-pr-comp-f {
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 6px 0 0;
-}
-.q-pr-comp-note {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
-  color: var(--fg-3);
-}
-/* The composer's model control: the compact Select size, borderless. */
-.q-model {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 24px;
-  padding: 0 6px;
-  border-radius: 6px;
-  color: var(--fg-2);
-  font-size: 12px;
-  font-weight: 500;
 }
 .q-model[data-open] {
   background: var(--hover);
@@ -3026,42 +1857,8 @@ textarea.q-ask-q-in {
     color: var(--fg-1);
   }
 }
-.q-model:disabled {
-  opacity: var(--disabled-opacity);
-}
-/* A mode asked for and not in force yet. It takes no room, and says so without
-   the busy mark's motion too. */
-.q-model[data-pending]:not(:focus-visible) {
-  outline: 1px dashed var(--fg-3);
-  outline-offset: -1px;
-}
-/* The composer's thread controls: one small trigger each, toolbar-tight. */
-.q-tctrls {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-}
-.q-tctrls > .q-model:first-child {
-  min-width: 0;
-}
 .q-tctrls .q-model .truncate {
   max-width: 200px;
-}
-/* The header's harness name is a quiet control that opens the switch panel. */
-.q-harness-switch {
-  display: inline-flex;
-  align-items: center;
-  min-width: 0;
-  white-space: nowrap;
-  gap: 4px;
-  height: 22px;
-  padding: 0 6px;
-  margin-left: -6px;
-  border-radius: 6px;
-  color: var(--fg-2);
-  font-size: 12px;
-  font-weight: 500;
 }
 @media (hover: hover) {
   .q-harness-switch:hover {
@@ -3069,55 +1866,13 @@ textarea.q-ask-q-in {
     color: var(--fg-1);
   }
 }
-/* The picker's hover pad hangs into the gaps on both sides, so its label
-   keeps the same spacing to the separators as plain text. */
-.q-ctx-foot .q-harness-switch {
-  margin-right: -6px;
-}
-/* The chevron's glyph sits inset in its box; pull it in so the gap after it
-   reads like the gap after text. */
-.q-ctx-foot .q-harness-switch > svg:last-child {
-  margin-right: -4px;
-}
 /* An ellipsized name keeps a few letters rather than shrinking to a sliver. */
 .q-ctx-foot .q-harness-switch > .truncate {
   min-width: 3ch;
 }
-.q-tctrl-head {
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: 0;
-  text-transform: none;
-  color: var(--fg-2);
-  margin-top: 10px;
-  margin-bottom: 4px;
-}
-.q-tctrl-note {
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--fg-3);
-  margin: 0 0 4px;
-}
-.q-tctrl-quiet {
-  max-width: 150px;
-  color: var(--fg-3);
-  font-weight: 400;
-}
-.q-send {
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  background: var(--fill-2);
-  color: var(--fg-3);
-}
 .q-send.ready {
   background: var(--accent);
   color: var(--accent-fg);
-}
-.q-send[disabled] {
-  cursor: not-allowed;
 }
 /* Around a button whose tip is wanted most while it is disabled (SpotTip): some
    browsers give a disabled button no pointer, so the spot takes it instead. */
@@ -3137,184 +1892,14 @@ textarea.q-ask-q-in {
   background: var(--fg);
   color: var(--bg);
 }
-.q-send > .q-stop-icon {
-  width: 10px;
-  height: 10px;
-  fill: currentColor;
-}
 /* Runs on the composer's content edges: its text column on the left and its
    send button's edge on the right. */
-/* The one row under the composer: where the
-   thread runs on the left, the stats in the free space after it, and the
-   memory chip, context meter and branch on the right. It never wraps: the
-   stats give way first (.q-foot-stats), then the meter's label, then the
-   computer's name, then the memory chip's word and part of the meter's
-   hairline, by the container queries below. Only then does the branch
-   ellipsize, then the computer's name, and the harness last. */
-.q-ctx-foot {
-  container: q-foot / inline-size;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  white-space: nowrap;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--fg-2);
-  padding: 0 10px 0 14px;
-  margin-top: -4px;
-}
-.q-ctx-foot > .q-sep {
-  margin: 0 2px;
-  flex: none;
-}
-.q-ctx-foot > .hst,
-.q-ctx-foot > .hn,
-.q-ctx-foot > .br {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.q-ctx-foot > .hst {
-  flex: 0 10 auto;
-  min-width: 48px;
-}
-/* The harness gives way only after the branch and the computer's name. */
-.q-ctx-foot > .hn {
-  flex: 0 0.01 auto;
-}
 .q-ctx-foot > .grow {
   flex: 1 1 12px;
-}
-.q-ctx-foot > .br {
-  flex: 0 100 auto;
-  gap: 4px;
-  min-width: 48px;
-}
-@container q-foot (max-width: 560px) {
-  .q-ctx-foot .q-ctxmeter > .lbl {
-    display: none;
-  }
-}
-@container q-foot (max-width: 520px) {
-  .q-ctx-foot > .hst {
-    min-width: 0;
-    flex: none;
-  }
-  .q-ctx-foot > .hst > .nm {
-    display: none;
-  }
-}
-/* Then the memory chip keeps only its icon (and count; its name stays in
-   its label), the meter's hairline shortens and the meter leaves the window
-   to its tooltip, so the harness keeps its name in a narrow window beside a
-   wide sidebar, in any language. */
-@container q-foot (max-width: 480px) {
-  .q-ctx-foot > .q-mem-ind > .lbl {
-    display: none;
-  }
-  .q-ctx-foot .q-ctxbar {
-    width: 20px;
-  }
-  .q-ctx-foot .q-ctxmeter > .full {
-    display: none;
-  }
-  .q-ctx-foot .q-ctxmeter > .short {
-    display: inline;
-  }
-}
-/* The phone's footer: the stats, then the context meter at the far edge. */
-.q-usage-foot {
-  container: q-foot / inline-size;
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  white-space: nowrap;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--fg-3);
-  padding: 0 10px 0 14px;
-}
-@container q-foot (max-width: 300px) {
-  .q-usage-foot .q-ctxmeter > .lbl {
-    display: none;
-  }
-}
-/* The thread's stats take the row's free space and no more: the tokens
-   always show, and the rest sit on a line as tall as the text, where a stat
-   that does not fit wraps below, out of sight. The rest's own width never
-   asks the row for room (contain), so the stats only ever give way, from the
-   end of the list (UsageStats orders them); they never push the branch or
-   the computer's name to ellipsize. */
-.q-foot-stats {
-  display: flex;
-  flex: 1 1 auto;
-  appearance: none;
-  background: none;
-  border: 0;
-  padding: 0;
-  margin: 0;
-  font: inherit;
-  text-align: start;
-  white-space: nowrap;
-  cursor: default;
-  color: var(--fg-3);
-  border-radius: 4px;
-  outline: none;
-}
-.q-foot-stats:focus-visible {
-  box-shadow: 0 0 0 2px var(--focus);
-}
-.q-foot-stats > [data-stat] {
-  flex: none;
-}
-.q-foot-stats > .more {
-  flex: 1 1 0;
-  min-width: 0;
-  contain: inline-size;
-  display: flex;
-  flex-wrap: wrap;
-  height: 16px;
-  overflow: hidden;
-}
-/* A margin, not a gap, so the line takes no room once every stat in it has
-   given way. */
-.q-foot-stats > .more > span {
-  margin-left: 12px;
-}
-/* The first item on a flex line never wraps: it would overflow and show
-   clipped. An empty first item holds the line, so every stat can give way. */
-.q-foot-stats > .more::before {
-  content: "";
-  width: 0;
-  height: 16px;
-}
-.q-ctx-foot > .q-foot-stats {
-  margin-left: 8px;
-}
-/* The stats tooltip: every stat on its own line, then the estimate's note. */
-.q-foot-tip {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
 }
 .q-foot-tip > .hint {
   margin-top: 4px;
   color: var(--fg-3);
-}
-/* Context meter: label, a hairline that fills, tokens against the window. */
-.q-ctxmeter > .short {
-  display: none;
-}
-.q-ctxmeter {
-  --ctx-tone: var(--fg-3);
-  color: var(--fg-3);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border-radius: 4px;
-  outline: none;
 }
 /* Amber marks only the hairline; red, near the end, takes the numbers too. */
 .q-ctxmeter[data-tone="warn"] {
@@ -3324,111 +1909,8 @@ textarea.q-ask-q-in {
   --ctx-tone: var(--danger);
   color: var(--danger);
 }
-.q-ctxmeter:focus-visible {
-  box-shadow: 0 0 0 2px var(--focus);
-}
-.q-ctx-foot > .q-mem-ind,
-.q-ctx-foot > .q-ctxmeter,
-.q-usage-foot > .q-ctxmeter {
-  flex: none;
-}
-.q-ctx-foot > .q-ctxmeter {
-  margin-left: 6px;
-}
-.q-ctxbar {
-  position: relative;
-  display: inline-block;
-  width: 40px;
-  height: 3px;
-  border-radius: 3px;
-  background: var(--fill-2);
-  overflow: hidden;
-}
 /* The fill is the track's full width, slid left so only --ctx-fill of it
    shows (at least 2 px): transform moves on the compositor, width did not. */
-/* Where the harness compacts by itself (ADR-245): a hairline across the
-   track at that share of the window. */
-.q-ctxbar .q-ctxtick {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: var(--ctx-tick, 100%);
-  width: 1px;
-  background: var(--fg-2);
-  opacity: 0.7;
-}
-.q-ctxbar i {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--ctx-tone, var(--fg-3));
-  transform: translateX(max(calc(var(--ctx-fill, 0%) - 100%), calc(2px - 100%)));
-  transition: transform var(--duration-modal) var(--ease-enter);
-}
-@media (prefers-reduced-motion: reduce) {
-  .q-ctxbar i {
-    transition: none;
-  }
-}
-
-/* Inspector */
-.q-tree {
-  padding: 14px 12px 16px 16px;
-}
-.q-node {
-  position: relative;
-  display: flex;
-  gap: 10px;
-  padding: 10px 10px 10px 8px;
-  border-radius: 8px;
-  width: 100%;
-  text-align: left;
-}
-.q-kids {
-  padding-left: 30px;
-  position: relative;
-  margin: 0;
-  list-style: none;
-}
-.q-kids > .q-node::before {
-  content: "";
-  position: absolute;
-  left: -14px;
-  top: 0;
-  height: 19px;
-  width: 11px;
-  border-left: 1px solid var(--line-2);
-  border-bottom: 1px solid var(--line-2);
-  border-bottom-left-radius: 6px;
-}
-/* Deeper rows (.kid2) follow every direct child and hang under the last
-   one, so a direct child's spine runs on only to a later direct child, and
-   the last one carries a line from its glyph down to the rows under it. */
-.q-kids > .q-node:not(.kid2):has(~ .q-node:not(.kid2))::after,
-.q-kids > .q-node.kid2:not(:last-child)::after {
-  content: "";
-  position: absolute;
-  left: -14px;
-  top: 0;
-  bottom: 0;
-  border-left: 1px solid var(--line-2);
-}
-.q-kids > .q-node:not(.kid2):has(+ .kid2)::after {
-  content: "";
-  position: absolute;
-  left: 16px;
-  top: 30px;
-  bottom: 0;
-  border-left: 1px solid var(--line-2);
-}
-.q-node.parent::after {
-  content: "";
-  position: absolute;
-  left: 16px;
-  top: 30px;
-  bottom: 0;
-  border-left: 1px solid var(--line-2);
-}
 @media (hover: hover) {
   .q-node:hover {
     background: var(--hover);
@@ -3437,41 +1919,11 @@ textarea.q-ask-q-in {
 .q-node.sel {
   background: var(--sel);
 }
-.q-node .gl {
-  width: 16px;
-  display: grid;
-  place-items: center;
-  height: 18px;
-  flex: none;
-}
-.q-node .bd {
-  flex: 1;
-  min-width: 0;
-}
-.q-legend i {
-  width: 8px;
-  height: 8px;
-  border-radius: 4px;
-  display: inline-block;
-}
-.q-meter i {
-  display: block;
-  height: 100%;
-  background: var(--fg-2);
-  border-radius: 4px;
-}
 .q-node .t {
   font-weight: 500;
   display: flex;
   gap: 8px;
   align-items: baseline;
-}
-.q-node .t span:first-child {
-  flex: 1;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .q-node .w {
   font-size: 12px;
@@ -3498,23 +1950,6 @@ textarea.q-ask-q-in {
   font-size: 12px;
   color: var(--fg-3);
   margin-top: 3px;
-}
-.q-node .prog {
-  height: 3px;
-  border-radius: 4px;
-  background: var(--fill-2);
-  margin-top: 8px;
-  overflow: hidden;
-}
-.q-node .prog i {
-  display: block;
-  height: 100%;
-  background: var(--fg-2);
-  border-radius: 4px;
-}
-.q-insp-sec {
-  border-top: 1px solid var(--line);
-  padding: 14px 16px;
 }
 .q-insp-sec h3 {
   margin: 0 0 8px;
@@ -3557,12 +1992,6 @@ textarea.q-ask-q-in {
 :root[data-keyboard="open"] .q-dock ~ .q-term[data-typing] {
   min-height: min(300px, calc((100dvh - var(--rein-keyboard, 0px)) * 0.35));
 }
-/* A tight window has room for one of the two boxes over the keyboard: the one being
-   typed in. The other is back when the keyboard goes. */
-:root[data-keyboard-tight] .q-term-open > .q-dock:not([data-typing]),
-:root[data-keyboard-tight] .q-term-open > .q-dock[data-typing] ~ .q-term {
-  display: none;
-}
 /* On a phone: header, then output. */
 .q-term-main {
   display: flex;
@@ -3571,75 +2000,9 @@ textarea.q-ask-q-in {
   min-width: 0;
   min-height: 0;
 }
-/* On a desktop the terminal list is a column at the inline end, spanning the
-   header's row and the output's. In the DOM it comes between the two, so
-   keyboard focus reaches it before xterm, which keeps Tab for itself. The
-   column narrows to 128px on a narrow panel; it is not hidden. */
-.q-term-main.with-side {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(128px, 20%, 168px);
-  grid-template-rows: auto minmax(0, 1fr);
-}
 .q-term.hidden,
 .q-term[hidden] {
   display: none;
-}
-.q-term-head {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  height: 36px;
-  padding: 0 8px 0 12px;
-  border-bottom: 1px solid var(--line);
-  flex: none;
-}
-.q-term-side {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  border-inline-start: 1px solid var(--line);
-}
-.q-term-main.with-side > .q-term-head {
-  grid-area: 1 / 1;
-}
-.q-term-main.with-side > .q-term-side {
-  grid-area: 1 / 2 / 3 / 3;
-}
-.q-term-main.with-side > .q-term-out {
-  grid-area: 2 / 1;
-}
-/* Same height and hairline as the main header so the two read as one rule. */
-.q-term-side-head {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  height: 36px;
-  padding: 0 8px;
-  border-bottom: 1px solid var(--line);
-  flex: none;
-}
-.q-term-list {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  scrollbar-gutter: stable;
-  scrollbar-width: thin;
-  scrollbar-color: var(--scroll-thumb) transparent;
-}
-.q-ttabs-v {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding: 4px 6px;
-}
-.q-ttab-row {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding-inline-end: 4px;
-  border-radius: 6px;
-  transition: background var(--duration-micro);
 }
 @media (hover: hover) {
   .q-ttab-row:hover {
@@ -3649,41 +2012,9 @@ textarea.q-ask-q-in {
 .q-ttab-row.sel {
   background: var(--sel);
 }
-.q-ttab-v {
-  flex: 1;
-  justify-content: flex-start;
-  gap: 8px;
-  height: 28px;
-  padding-block: 0;
-  padding-inline: 8px 4px;
-  border-radius: 6px;
-  color: var(--fg-2);
-  font-size: 12px;
-  font-weight: 500;
-}
 .q-ttab-v[aria-selected="true"] {
   color: var(--fg);
   font-weight: 600;
-}
-.q-ttab-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.q-ttab-wrap {
-  display: inline-flex;
-  align-items: center;
-  flex: none;
-}
-.q-ttab-x {
-  display: inline-grid;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 4px;
-  color: var(--fg-3);
-  opacity: 0;
-  transition: opacity var(--duration-micro) var(--ease-enter);
 }
 :where(.q-ttab-wrap):hover .q-ttab-x,
 :where(.q-ttab-wrap):focus-within .q-ttab-x {
@@ -3699,80 +2030,6 @@ textarea.q-ask-q-in {
 .sel > .q-ttab-x {
   opacity: 1;
 }
-/* A touch screen has no hover to reveal it, and a hidden control must not
-   take a tap, so every row of the terminal list shows its close control.
-   `any-pointer` also catches touchscreen laptops and tablets with a
-   trackpad, whose primary pointer is fine. */
-@media (any-pointer: coarse), (hover: none) {
-  .q-ttab-row > .q-ttab-x {
-    opacity: 1;
-  }
-}
-.q-term-meta {
-  min-width: 0;
-  margin-right: 6px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-size: 12px;
-  white-space: nowrap;
-}
-.q-term-meta .q-num {
-  font-variant-numeric: tabular-nums;
-}
-/* The way out of xterm (ADR-063): quiet, and the first thing to give way on a
-   narrow panel. */
-.q-term-hint {
-  display: block;
-  flex: 0 1 auto;
-  min-width: 0;
-  margin-inline-end: 6px;
-  overflow: hidden;
-  font-size: 12px;
-  line-height: 18px;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.q-term-hint > kbd {
-  vertical-align: top;
-}
-
-.q-term-body {
-  flex: 1;
-  overflow: auto;
-  padding: 10px 16px;
-  font: 12.5px / 19px var(--mono);
-  white-space: pre;
-  color: var(--fg);
-}
-/* xterm owns its own scroll strip; keep it quiet and match the palette. Its
-   thumb (`--scroll-thumb`) stands out from the ground by 3:1. */
-.terminal-surface .xterm-viewport {
-  scrollbar-width: thin;
-  scrollbar-color: var(--scroll-thumb) transparent;
-}
-.terminal-surface .xterm-viewport::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-.terminal-surface .xterm-viewport::-webkit-scrollbar-track {
-  background: transparent;
-}
-.terminal-surface .xterm-viewport::-webkit-scrollbar-thumb {
-  background: var(--scroll-thumb);
-  border-radius: 4px;
-}
-.terminal-surface .xterm .scrollbar.vertical {
-  width: 6px !important;
-}
-.terminal-surface .xterm .scrollbar.vertical .slider {
-  width: 6px !important;
-  left: 0 !important;
-  border-radius: 4px;
-  background: var(--scroll-thumb) !important;
-}
-.terminal-surface .xterm-viewport::-webkit-scrollbar-thumb:hover {
-  background: var(--fg-3);
-}
 .q-term-body .p {
   color: var(--accent-tx);
 }
@@ -3787,14 +2044,6 @@ textarea.q-ask-q-in {
 }
 .q-term-body .y {
   color: var(--warn);
-}
-.q-term-cur {
-  display: inline-block;
-  width: 7.5px;
-  height: 15px;
-  background: var(--fg);
-  vertical-align: -3px;
-  animation: q-blink 1s steps(1) infinite;
 }
 
 /* Generic page */
@@ -3831,10 +2080,6 @@ textarea.q-ask-q-in {
   border-bottom: 1px solid var(--line);
   flex: none;
 }
-.q-pr-list-head {
-  --page-w: 880px;
-  --page-gutter: 16px;
-}
 .q-page-head h1 {
   margin: 0 4px 0 0;
   font-size: 17px;
@@ -3866,10 +2111,6 @@ textarea.q-ask-q-in {
   flex: 1;
   line-height: 20px;
 }
-/* A dialog's body already spaces its parts. */
-[data-slot="dialog-body"] > .q-sec-h {
-  margin-bottom: -6px;
-}
 .q-sec-h .aside {
   font-size: 12px;
   color: var(--fg-3);
@@ -3879,21 +2120,6 @@ textarea.q-ask-q-in {
 .q-sec-h > .q-btn {
   margin-block: -4px;
 }
-.q-list {
-  border-top: 1px solid var(--line);
-}
-.q-li {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-height: 44px;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--line);
-}
-.q-li .grow {
-  flex: 1;
-  min-width: 0;
-}
 .q-li .t {
   font-weight: 500;
 }
@@ -3902,83 +2128,13 @@ textarea.q-ask-q-in {
   color: var(--fg-2);
   margin-top: 2px;
 }
-.q-tbl {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-.q-tbl th {
-  text-align: left;
-  font-weight: 500;
-  font-size: 12px;
-  color: var(--fg-2);
-  height: 36px;
-  border-bottom: 1px solid var(--line);
-  padding: 0 12px 0 0;
-  white-space: nowrap;
-}
-.q-tbl td {
-  height: 40px;
-  border-bottom: 1px solid var(--line);
-  padding: 0 12px 0 0;
-  white-space: nowrap;
-}
 /* The last column ends on the content edge, like the controls around it. */
 .q-tbl th:last-child,
 .q-tbl td:last-child {
   padding-right: 0;
 }
-.q-tbl .r {
-  text-align: right;
-}
-.q-tbl th.r {
-  text-align: right;
-}
-@media (hover: hover) {
-  .q-tbl tr.hov:hover td {
-    background: var(--hover);
-  }
-}
-/* A table cell's inline field: as tall as the row's buttons and as wide as
-   the name it replaces could be, so editing does not move the columns. */
-.q-tbl-input {
-  width: 100%;
-  max-width: 16rem;
-  min-width: 8rem;
-}
-/* The inline field and, when the value is refused, the reason under it. */
-.q-tbl-edit {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  flex: 1;
-  min-width: 0;
-  padding: 4px 0;
-}
-.q-tbl-edit-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
 .q-tbl-edit-row > .q-tbl-input {
   flex: 1 1 12rem;
-}
-.q-tbl-edit-error {
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--danger);
-}
-/* A row's trailing actions: one line, buttons on the column's right edge. */
-.q-tbl-actions {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-}
-.q-cell-id {
-  display: flex;
-  align-items: center;
-  gap: 8px;
 }
 /* States */
 .q-banner {
@@ -4025,27 +2181,7 @@ textarea.q-ask-q-in {
   background: var(--danger-soft);
   color: var(--danger);
 }
-.q-ebar .grow {
-  flex: 1;
-}
-.q-statusbar .grow {
-  flex: 1;
-}
 .q-mrow .grow {
-  flex: 1;
-  min-width: 0;
-}
-.q-conflict .grow {
-  flex: 1;
-}
-.q-chk .grow {
-  flex: 1;
-}
-.q-commit .grow {
-  flex: 1;
-  min-width: 0;
-}
-.q-ph-li .grow {
   flex: 1;
   min-width: 0;
 }
@@ -4075,28 +2211,12 @@ textarea.q-ask-q-in {
 .q-ph-pg-h .grow {
   flex: 1;
 }
-.q-ph-sum .grow {
-  flex: 1;
-}
 .q-group > h2 .grow {
   flex: 1;
 }
 .q-banner.err .grow {
   white-space: normal;
   overflow: visible;
-}
-.q-signin-err {
-  margin: 12px 0;
-  align-items: flex-start;
-  font-size: 13px;
-  line-height: 18px;
-}
-.q-signin-err .ic {
-  margin-top: 2px;
-}
-.q-signin-details {
-  margin-top: 4px;
-  color: var(--fg-3);
 }
 .q-banner.err .ic {
   color: var(--danger);
@@ -4155,87 +2275,13 @@ textarea.q-ask-q-in {
   padding: 0 16px;
   min-width: 0;
 }
-.q-center-empty .q-box {
-  width: min(680px, 100%);
-  min-width: 0;
-}
 .q-cmt > p {
   margin: 0 0 10px;
   font-size: 14px;
   line-height: 21px;
 }
-.q-pair-empty p {
-  margin: 0;
-}
 .q-center-empty .q-box p {
   max-width: none;
-}
-
-/* The new-thread draft, after T3 Code's draft hero (ChatView's composer
-   overlay, DraftHeroHeadline, ComposerSurface, BranchToolbar). The composer's
-   top sits 5rem above the middle of the view; the heading hangs above it and
-   the notes below it, both out of flow, so neither moves the composer. */
-.q-draft-stage {
-  position: relative;
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow-x: hidden;
-  overflow-y: auto;
-  scrollbar-gutter: stable both-edges;
-}
-.q-draft-stage::before {
-  content: "";
-  flex: 0 0 max(0px, calc(50% - 5rem));
-}
-/* Over a keyboard the room above goes first, so Start stays while the text grows. */
-:root[data-keyboard="open"] .q-draft-stage::before {
-  flex-shrink: 1;
-}
-.q-draft-stage::after {
-  content: "";
-  flex: none;
-  height: 20px;
-}
-/* A short window keeps the composer near the bottom, with room for the
-   heading above it. */
-@media (max-height: 34rem) {
-  .q-draft-stage::before {
-    flex-basis: max(0px, calc(100% - 12rem));
-  }
-}
-.q-draft-stage[data-docked] {
-  justify-content: flex-end;
-}
-.q-draft-stage[data-docked]::before {
-  flex-basis: 0;
-}
-.q-draft-lane {
-  flex: none;
-  width: 100%;
-  padding: 0 12px;
-}
-@media (min-width: 640px) {
-  .q-draft-lane {
-    padding: 0 48px;
-  }
-}
-.q-draft-stack {
-  position: relative;
-  width: 100%;
-  max-width: 736px;
-  margin: 0 auto;
-}
-.q-draft-hero {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 100%;
-  padding-bottom: 16px;
-  transition:
-    opacity var(--duration-micro) var(--ease-enter),
-    visibility 0s;
 }
 .q-draft-stage[data-docked] .q-draft-hero {
   opacity: 0;
@@ -4243,42 +2289,6 @@ textarea.q-ask-q-in {
   transition:
     opacity var(--duration-micro-exit) var(--ease-exit),
     visibility 0s linear var(--duration-micro-exit);
-}
-.q-draft-notes {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 100%;
-  padding-top: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.q-draft-stage[data-docked] .q-draft-notes {
-  position: static;
-  padding-top: 8px;
-}
-@media (max-height: 34rem) {
-  .q-draft-notes {
-    position: static;
-  }
-}
-.q-th-head.q-draft-head {
-  border-bottom: 0;
-}
-
-/* The heading: 24 px, 30 px from 640 px, regular weight; the project is the
-   medium-weight picker. */
-.q-hero {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  width: 100%;
-  margin: 0 auto;
-}
-.q-hero-head {
-  position: relative;
-  width: 100%;
 }
 .q-hero-title {
   margin: 0;
@@ -4297,135 +2307,11 @@ textarea.q-ask-q-in {
     line-height: 36px;
   }
 }
-/* Stacked: "What should we build?" over the picker at 16 px. Inline (it fits
-   and the window is 1024 px or wider): one 30 px sentence. */
-.q-hero-split {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-}
-.q-hero-lead {
-  max-width: 100%;
-}
-.q-hero-inline {
-  display: none;
-}
-.q-hero-pickline {
-  display: flex;
-  min-width: 0;
-  max-width: 100%;
-  align-items: baseline;
-  justify-content: center;
-  font-size: 16px;
-  line-height: 24px;
-  letter-spacing: 0;
-}
-@media (min-width: 1024px) {
-  .q-hero-head[data-inline="true"] .q-hero-split {
-    flex-direction: row;
-  }
-  .q-hero-head[data-inline="true"] .q-hero-lead {
-    flex-shrink: 0;
-  }
-  .q-hero-head[data-inline="true"] .q-hero-stacked {
-    display: none;
-  }
-  .q-hero-head[data-inline="true"] .q-hero-inline {
-    display: inline;
-  }
-  .q-hero-head[data-inline="true"] .q-hero-pickline {
-    font-size: 30px;
-    line-height: 36px;
-    letter-spacing: -0.025em;
-  }
-  .q-hero-head[data-inline="true"] .q-hero-suffix {
-    flex-shrink: 0;
-    white-space: pre;
-  }
-}
-/* Too short for the question: the picker alone. */
-@media (max-height: 28rem) {
-  .q-hero-lead {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-  .q-hero-head .q-hero-suffix {
-    display: none !important;
-  }
-}
-/* A copy of the inline sentence, measured to decide inline or stacked. */
-.q-hero-measure {
-  position: absolute;
-  inset: 0 0 auto;
-  height: 0;
-  overflow: hidden;
-  visibility: hidden;
-  pointer-events: none;
-}
-.q-hero-measure-in {
-  display: flex;
-  width: max-content;
-  align-items: baseline;
-  gap: 8px;
-  white-space: nowrap;
-  font-size: 30px;
-  line-height: 36px;
-  font-weight: 400;
-  letter-spacing: -0.025em;
-}
-/* T3's inline picker: the project in the heading's own type, underlined on
-   hover and while its list is open. */
-.q-hero-picker {
-  display: inline-flex;
-  min-width: 0;
-  max-width: 100%;
-  align-items: center;
-  font: inherit;
-  letter-spacing: inherit;
-  font-weight: 500;
-  color: var(--fg);
-  text-decoration-line: underline;
-  text-decoration-color: transparent;
-  text-decoration-thickness: from-font;
-  text-underline-offset: 4px;
-  vertical-align: baseline;
-  cursor: pointer;
-}
-.q-hero-picker[data-open] {
-  text-decoration-color: currentColor;
-}
-@media (hover: hover) {
-  .q-hero-picker:hover {
-    text-decoration-color: currentColor;
-  }
-}
 .q-hero-picker:focus-visible,
 .q-hero-muted:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
   border-radius: 4px;
-}
-.q-hero-alt {
-  margin: 8px 0 0;
-  display: flex;
-  height: 24px;
-  width: 100%;
-  align-items: center;
-  justify-content: center;
-  font-size: 14px;
-  line-height: 20px;
-}
-.q-hero-muted {
-  font-weight: 500;
-  color: var(--fg-2);
-  text-underline-offset: 2px;
-  cursor: pointer;
 }
 @media (hover: hover) {
   .q-hero-muted:hover {
@@ -4433,115 +2319,12 @@ textarea.q-ask-q-in {
     text-decoration-line: underline;
   }
 }
-
-/* The draft's composer: T3's 16 px card with a light hairline and a small
-   shadow, 16 px of room around the text, and the controls row 8 px in. */
-.q-composer.q-draft-comp {
-  container: q-draft-comp / inline-size;
-  border-radius: 16px;
-  padding: 0;
-  background: var(--bg-raised);
-  box-shadow:
-    inset 0 0 0 1px var(--composer-line),
-    var(--composer-shadow);
-}
-.q-draft-comp .q-comp-in {
-  padding: 16px 16px 8px;
-}
-/* Files sit inside the card's edge, over the text. */
-.q-draft-comp > .q-att-tray {
-  margin: 0;
-  padding: 12px 12px 0;
-}
 .q-draft-comp textarea {
   display: block;
   font-size: 14px;
   line-height: 22px;
   min-height: 52px;
   max-height: 208px;
-}
-/* As the thread's box: the pane is short over a keyboard, and Start is in it.
-   The phone's own cap is in phone.css. */
-@media (min-width: 640px) {
-  :root[data-keyboard="open"] .q-draft-comp textarea {
-    max-height: clamp(52px, calc((100dvh - var(--rein-keyboard, 0px)) * 0.28), 208px);
-  }
-}
-.q-draft-comp .q-comp-f {
-  flex-wrap: wrap;
-  margin: 0;
-  padding: 0 8px 8px;
-  gap: 4px 2px;
-}
-/* The trailing group (stash, model, mic, Start) sits on the right; nothing in
-   it but the model's name gives way, and a box too narrow for one row puts
-   the whole group on a second one. */
-.q-comp-r {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-  max-width: 100%;
-  margin-left: auto;
-}
-.q-comp-r > * {
-  flex-shrink: 0;
-}
-.q-comp-r > .q-tctrls {
-  flex-shrink: 1;
-  min-width: 96px;
-}
-.q-draft-comp .q-send {
-  flex-shrink: 0;
-  width: 32px;
-  height: 32px;
-  margin-left: 6px;
-}
-/* A narrow box drops the stash's word and keeps its icon, as T3 drops its
-   controls' labels. */
-@container q-draft-comp (max-width: 520px) {
-  .q-draft-comp .q-stash-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-}
-/* The row under the composer: the machine, a hairline, where the agent
-   works; the origin switch and the permission at the trailing end. */
-.q-draft-strip {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  min-height: 32px;
-  padding: 8px 8px 0;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--fg-2);
-}
-.q-draft-sep {
-  width: 1px;
-  height: 14px;
-  margin: 0 2px;
-  background: var(--line-2);
-}
-.q-draft-strip-note {
-  display: inline-flex;
-  min-width: 0;
-  align-items: center;
-  gap: 6px;
-  padding: 0 6px;
-  color: var(--fg-3);
-}
-.q-draft-strip-end {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin-left: auto;
 }
 .q-hero-hint {
   margin: 0;
@@ -4569,57 +2352,6 @@ textarea.q-ask-q-in {
   outline: 2px solid var(--focus);
   outline-offset: 1px;
   border-radius: 4px;
-}
-
-.q-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 2px 0 0;
-}
-.q-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 24px;
-  padding: 0 6px;
-  border-radius: 6px;
-  background: var(--bg-raised);
-  box-shadow: inset 0 0 0 1px var(--input);
-  color: var(--fg);
-  font-size: 12px;
-  font-weight: 500;
-  white-space: nowrap;
-  max-width: 220px;
-}
-@media (hover: hover) {
-  .q-chip:hover {
-    background: var(--hover);
-  }
-}
-.q-ch-diffhead {
-  position: sticky;
-  top: 0;
-  height: 28px;
-  display: flex;
-  align-items: center;
-  padding: 0 14px;
-  font-size: 12px;
-  color: var(--fg-2);
-  background: var(--bg-sunk);
-  border-top: 1px solid var(--line);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.q-chip.q-chip-field {
-  padding: 0 6px 0 7px;
-  cursor: text;
-}
-.q-chip.q-chip-field:focus-within {
-  box-shadow:
-    inset 0 0 0 1px var(--focus),
-    0 0 0 3px color-mix(in oklch, var(--focus) 18%, transparent);
 }
 .q-chip-field input {
   border: 0;
@@ -4656,61 +2388,10 @@ textarea.q-ask-q-in {
     translate: 0 8px;
   }
 }
-.q-pal-kbd {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-}
-/* IDE */
-.q-ftree {
-  width: 244px;
-  flex: none;
-  border-right: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  background: var(--bg);
-}
-
-/* As tall as the side panel's toolbar (.q-rp-bar), so the two rules meet
-   in one line where the editor and the panel touch. */
-.q-etabs {
-  display: flex;
-  align-items: flex-end;
-  height: 44px;
-  border-bottom: 1px solid var(--line);
-  padding: 0 8px;
-  gap: 2px;
-  /* Fills the row so its rule runs to the panel edge. */
-  flex: 1;
-  min-width: 0;
-}
-/* The wrapper is the tab's shape, so the close control sits inside the
-   selected tab rather than hanging off its edge. */
-.q-etab-wrap {
-  position: relative;
-  gap: 2px;
-  height: 30px;
-  padding-inline-end: 6px;
-  border-radius: 6px 6px 0 0;
-}
 .q-etab-wrap.sel {
   background: var(--bg-sunk);
   box-shadow: inset 0 0 0 1px var(--line);
   clip-path: inset(-1px -1px 1px -1px);
-}
-.q-etab {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 100%;
-  padding: 0 4px 0 12px;
-  border-radius: 6px 6px 0 0;
-  color: var(--fg-2);
-  font-size: 13px;
-  position: relative;
 }
 /* One weight throughout: a bolder name is wider, and moves the tabs after it. */
 .q-etab[aria-selected="true"] {
@@ -4730,81 +2411,17 @@ textarea.q-ask-q-in {
   background: var(--fg-2);
   pointer-events: none;
 }
-.q-ebar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: 40px;
-  padding: 0 16px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg-sunk);
-  flex: none;
-  font-size: 12px;
-  color: var(--fg-2);
-}
-.q-code {
-  flex: 1;
-  overflow: auto;
-  overscroll-behavior-x: contain;
-  background: var(--bg-sunk);
-  font: 12.5px / 20px var(--mono);
-  padding: 8px 0;
-}
-.q-code .q-ln {
-  padding-right: 16px;
-}
 .q-code .q-ln .n {
   width: 52px;
-}
-.q-sk {
-  color: var(--syn-kw);
-}
-.q-ss {
-  color: var(--syn-str);
-}
-.q-sf {
-  color: var(--syn-fn);
-}
-.q-sc {
-  color: var(--syn-cm);
-}
-/* Bottom bars are 44px like the sidebar's footer, so the bars that sit side
-   by side (sidebar, editor, right panel) share one top edge. */
-.q-statusbar {
-  height: 44px;
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 0 16px;
-  border-top: 1px solid var(--line);
-  font-size: 12px;
-  color: var(--fg-3);
-  background: var(--bg);
-  flex: none;
-}
-.q-ftree.fill {
-  width: 100%;
-  border-right: 0;
 }
 .q-etabs .q-ttab-x {
   opacity: 0;
   flex: none;
 }
-/* The selected tab shows its ×, like the active terminal, unless the
-   unsaved dot stands in for it (below). */
-.q-ttab-wrap:hover .q-ttab-x,
-.q-ttab-wrap:focus-within .q-ttab-x,
-.q-etab-wrap.sel > .q-ttab-x {
-  opacity: 1;
-}
 /* The dirty dot and the close control share the same slot: the dot marks
    unsaved changes at rest, the × takes its place on hover or focus. */
 .q-etab-wrap.dirty:not(:hover, :focus-within) > .q-ttab-x {
   opacity: 0;
-}
-.q-ttab-wrap:hover .q-etab .dirty,
-.q-ttab-wrap:focus-within .q-etab .dirty {
-  display: none;
 }
 /* A tap sets :hover before it lands, so on touch the dot cannot share the
    ×'s slot: it would reveal the × under the finger and close the file.
@@ -4815,44 +2432,6 @@ textarea.q-ask-q-in {
   .q-etab-wrap.dirty:not(:hover, :focus-within) > .q-ttab-x {
     opacity: 1;
   }
-  .q-etab .dirty,
-  .q-ttab-wrap:hover .q-etab .dirty,
-  .q-ttab-wrap:focus-within .q-etab .dirty {
-    display: block;
-    position: static;
-    margin-top: 0;
-  }
-}
-.q-code > .cm-editor {
-  height: 100%;
-}
-.q-code > div {
-  min-height: 0;
-  height: 100%;
-}
-@media (hover: hover) {
-  .q-hover-row:hover {
-    background: var(--hover);
-  }
-}
-
-/* Library */
-.q-mrow {
-  display: flex;
-  gap: 10px;
-  padding: 10px;
-  border-radius: 8px;
-  width: 100%;
-  align-items: flex-start;
-  text-align: left;
-}
-@media (hover: hover) {
-  .q-mrow:hover {
-    background: var(--hover);
-  }
-}
-.q-mrow.sel {
-  background: var(--sel);
 }
 .q-mrow .t {
   font-weight: 500;
@@ -4864,58 +2443,6 @@ textarea.q-ask-q-in {
   font-size: 12px;
   color: var(--fg-2);
   margin-top: 3px;
-}
-/* The words set the box's baseline, so a presence cell shares a table row's
-   baseline with the plain cells beside it; the dot or icon centres on them. */
-.q-health {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 5px;
-  font-size: 12px;
-  color: var(--fg-2);
-  white-space: nowrap;
-}
-.q-health > .q-dot,
-.q-health > svg {
-  align-self: center;
-}
-.q-conflict {
-  display: flex;
-  gap: 12px;
-  padding: 12px 14px;
-  border-radius: 12px;
-  background: var(--warn-soft);
-  margin: 12px 0 0;
-  align-items: flex-start;
-}
-/* The icon stays on the title's line; the actions centre on the card. */
-.q-conflict > :not(.q-icon, .grow) {
-  align-self: center;
-}
-.q-conflict .t {
-  font-weight: 500;
-}
-/* A question for the person (MCP sync's "Send MCP secrets to …?"), not a
-   warning: the same card on the quiet fill. */
-.q-conflict.q-ask {
-  background: var(--fill);
-}
-/* A machine key's fingerprint, compared by eye on two screens. */
-.q-fingerprint {
-  font-family: var(--font-mono);
-  font-size: 13px;
-  letter-spacing: 0.04em;
-  color: var(--fg);
-  overflow-wrap: anywhere;
-}
-
-.q-resolve-opt {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-  padding: 7px 2px;
-  font-size: 13px;
-  cursor: pointer;
 }
 .q-resolve-opt .sub {
   display: block;
@@ -4930,113 +2457,11 @@ textarea.q-ask-q-in {
   box-shadow: inset 0 0 0 1.5px var(--input);
   position: relative;
 }
-.q-radio.on {
-  box-shadow: inset 0 0 0 1.5px var(--accent);
-}
-.q-radio.on::after {
-  content: "";
-  position: absolute;
-  inset: 4px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-.q-resolve-opt:has(input:focus-visible) .q-radio {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
-}
-
-/* PR */
-.q-pr-cols {
-  display: flex;
-  gap: 40px;
-  max-width: 1040px;
-  margin: 0 auto;
-  padding: 24px 32px 48px;
-}
-.q-pr-main {
-  flex: 1;
-  min-width: 0;
-}
-.q-pr-side {
-  width: 264px;
-  flex: none;
-}
-.q-pr-head {
-  --page-w: 1040px;
-  height: auto;
-  padding-block: 14px;
-  align-items: flex-start;
-}
-/* The keyboard's room is the field's: the header leaves while the field is
-   under it, and scrolls while its own title is being edited. */
-:root[data-keyboard="open"] .q-pr-head {
-  flex: 0 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-}
-:root[data-keyboard="open"] .q-pr-head:not([data-typing]) {
-  display: none;
-}
-/* The header block is centred on its title line, so the action sits there. */
-.q-pr-head > .q-btn,
-.q-pr-actions {
-  align-self: center;
-}
-.q-pr-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.q-pr-waiting {
-  font-size: 12px;
-}
-/* Not disabled: it takes focus so its tooltip can say what is missing. */
-.q-pr-blocked {
-  color: var(--fg-3);
-  cursor: default;
-}
-.q-pr-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 8px;
-  margin-top: 4px;
-  font-size: 12px;
-  line-height: 18px;
-}
-.q-pr-meta > * {
-  white-space: nowrap;
-}
-.q-crumb {
-  display: flex;
-  align-items: center;
-  gap: 0;
-  margin-bottom: 4px;
-  font-size: 12px;
-  color: var(--fg-3);
-}
-.q-crumb-link {
-  padding: 0;
-  border: 0;
-  background: none;
-  font: inherit;
-  color: inherit;
-  cursor: pointer;
-}
 @media (hover: hover) {
   .q-crumb-link:hover {
     color: var(--fg);
     text-decoration: underline;
   }
-}
-.q-quote {
-  margin: 4px 0 12px;
-  border-radius: 6px;
-  overflow: hidden;
-  font: 12px / 18px var(--mono);
-  background: var(--bg-sunk);
-  box-shadow: inset 0 0 0 1px var(--line);
 }
 .q-cmt-reply {
   display: flex;
@@ -5047,75 +2472,6 @@ textarea.q-ask-q-in {
 .q-cmt-reply textarea {
   resize: none;
   width: 100%;
-}
-/* What a person can do on a pull request, and why not, in words. */
-.q-pr-acts {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin: 8px 0 4px;
-}
-.q-pr-act-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.q-pr-act-row:empty {
-  display: none;
-}
-.q-pr-why {
-  margin: 4px 0;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--fg-3);
-}
-.q-pr-acts .q-pr-why {
-  margin: 0;
-}
-/* Over the page, when what it shows could not be read again. */
-.q-pr-stale {
-  max-width: 1040px;
-  margin: 0 auto;
-  padding: 16px 32px 0;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--fg-2);
-}
-@media (max-width: 639px) {
-  .q-pr-stale {
-    padding: 12px 16px 0;
-  }
-}
-.q-pr-labels {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 6px;
-}
-.q-cmt {
-  padding: 16px 0;
-  border-bottom: 1px solid var(--line);
-}
-.q-cmt-h {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--fg-3);
-  margin-bottom: 8px;
-}
-.q-cmt-h b {
-  color: var(--fg);
-  font-weight: 600;
-  font-size: 13px;
-}
-.q-ctx-code {
-  border-radius: 8px;
-  box-shadow: inset 0 0 0 1px var(--line);
-  overflow: hidden;
-  margin-bottom: 10px;
-  font: 12px / 20px var(--mono);
-  background: var(--bg-sunk);
 }
 .q-ctx-code .fh {
   font-family: var(--font);
@@ -5130,24 +2486,6 @@ textarea.q-ask-q-in {
   gap: 8px;
   flex-wrap: wrap;
 }
-.q-chk {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: 34px;
-  font-size: 13px;
-}
-.q-commit {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-height: 48px;
-  padding: 8px 0;
-  border-bottom: 1px solid var(--line);
-}
-.q-commit:last-of-type {
-  border-bottom: 0;
-}
 .q-commit .t {
   font-size: 14px;
   line-height: 20px;
@@ -5159,22 +2497,11 @@ textarea.q-ask-q-in {
   font-size: 12px;
   color: var(--fg-3);
 }
-.q-commit-sha {
-  font-size: 12px;
-  color: var(--fg-2);
-  text-decoration: none;
-  flex: none;
-}
 @media (hover: hover) {
   .q-commit-sha:hover {
     color: var(--fg);
     text-decoration: underline;
   }
-}
-.q-side-sec {
-  padding: 0 0 18px;
-  margin-bottom: 18px;
-  border-bottom: 1px solid var(--line);
 }
 .q-side-sec h3 {
   margin: 0 0 8px;
@@ -5197,36 +2524,10 @@ textarea.q-ask-q-in {
 .q-form:not(.wide) > :where(:not([popover])) {
   max-width: var(--container-form);
 }
-/* "Settings for [All computers ▾]" over a computer-backed Settings page
-   (ADR-159): one quiet line on the form's column, then at most one line on
-   what a change will not reach. */
-.q-scope-note {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  margin: 4px 0 0;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--fg-2);
-}
 .q-scope-note > .q-icon {
   flex: none;
   margin-top: 2px;
   color: var(--fg-3);
-}
-.q-scope-bar {
-  max-width: var(--container-settings);
-  margin: 0 auto;
-  padding: 20px 32px 0;
-}
-.q-scope-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  column-gap: 16px;
-}
-.q-scope-bar > .q-scope-note {
-  margin: 0;
 }
 .q-scope-bar > .row {
   display: flex;
@@ -5244,26 +2545,6 @@ textarea.q-ask-q-in {
   height: 28px;
   font-size: 13px;
   color: var(--fg-1);
-}
-.q-scope-bar + .q-form {
-  padding-top: 16px;
-}
-/* A computer's own contents under All computers (ADR-159): one row per
-   connected computer, its face and name, that folds its contents. The
-   computer in front starts open. */
-.q-scope-section {
-  border-top: 1px solid var(--line);
-}
-.q-scope-section:last-of-type {
-  border-bottom: 1px solid var(--line);
-  margin-bottom: 32px;
-}
-.q-scope-section-h {
-  margin: 0;
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 600;
-  color: var(--fg);
 }
 .q-scope-section-h > button {
   display: flex;
@@ -5289,19 +2570,6 @@ textarea.q-ask-q-in {
 [aria-expanded="true"] > .q-disclosure-chev {
   transform: rotate(90deg);
 }
-.q-scope-section-body {
-  padding: 4px 0 20px;
-}
-.q-scope-section-body > .q-group:last-child {
-  margin-bottom: 0;
-}
-/* Where the computers in scope disagree (T3 Code's "Mixed"). */
-.q-mixed {
-  flex: none;
-  margin-right: 8px;
-  font-size: 12px;
-  color: var(--fg-3);
-}
 /* A 28px line from the top of the header, the height of the buttons beside
    it, so a title and its actions share a centre line; the lead below stays
    where it was. */
@@ -5319,11 +2587,6 @@ textarea.q-ask-q-in {
   max-width: 78ch;
   line-height: 20px;
   text-wrap: pretty;
-}
-.q-form-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
 }
 .q-form-head > :first-child {
   flex: 1;
@@ -5365,10 +2628,6 @@ textarea.q-ask-q-in {
 .q-field:first-of-type {
   border-top: 1px solid var(--line);
 }
-/* A field whose control sits below its label rather than beside it. */
-.q-field-block {
-  display: block;
-}
 .q-field .lab {
   flex: 0 1 320px;
   min-width: 200px;
@@ -5378,10 +2637,6 @@ textarea.q-ask-q-in {
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
-}
-.q-agentchg .t {
-  font-weight: 600;
-  line-height: 16px;
 }
 .q-field .lab .t {
   font-weight: 500;
@@ -5420,24 +2675,6 @@ textarea.q-ask-q-in {
   gap: 8px;
   min-width: 0;
 }
-.q-secret {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 6px;
-  background: var(--fill);
-  font-size: 12px;
-  color: var(--fg-2);
-  white-space: nowrap;
-}
-/* Access keys entered with a new profile: label, key, remove. */
-.q-keydrafts {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
 .q-keydrafts .row {
   display: flex;
   align-items: center;
@@ -5466,25 +2703,6 @@ textarea.q-ask-q-in {
     justify-content: flex-end;
   }
 }
-.q-harness .ctl {
-  gap: 12px;
-}
-.q-cfgpath {
-  flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-  white-space: normal;
-  font-size: 12px;
-}
-.q-envprev {
-  margin: 0 0 8px;
-  padding: 4px 0;
-  border-radius: 8px;
-  background: var(--bg-sunk);
-  box-shadow: inset 0 0 0 1px var(--line);
-  font-size: 12px;
-  line-height: 20px;
-}
 .q-envprev .ln {
   display: flex;
   gap: 10px;
@@ -5496,266 +2714,15 @@ textarea.q-ask-q-in {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.q-qr {
-  width: 168px;
-  height: 168px;
-  padding: 10px;
-  border-radius: 12px;
-  background: #fff;
-  box-shadow: inset 0 0 0 1px var(--line);
-  flex: none;
-}
-/* Relay pairing: the QR beside the code, scopes and actions; stacked in a
-   narrow settings area (see the 36rem container block). */
-.q-pair-panel {
-  display: flex;
-  gap: 28px;
-  padding: 18px 0 4px;
-}
-/* The second column starts on the settings control column (20rem from the
-   right edge, like .q-field's). */
-.q-pair-scopes {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 20rem);
-  gap: 0 24px;
-}
-.q-pair-scope {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-  padding: 6px 0;
-  cursor: default;
-}
-/* Centres the 16px box on the 18px label line. */
-.q-pair-scope .q-check {
-  margin-top: 1px;
-}
-/* Skills import: the "manage these folders" choice and greyed rows. */
-.q-skill-manage {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--bg-sunk);
-  box-shadow: inset 0 0 0 1px var(--line);
-  cursor: pointer;
-}
-.q-skill-manage .q-check {
-  margin-top: 1px;
-}
-.q-skill-manage-t {
-  display: block;
-  font-weight: 500;
-  color: var(--fg);
-}
-.q-skill-manage-s {
-  display: block;
-  margin-top: 2px;
-  font-size: 12px;
-  line-height: 17px;
-  color: var(--fg-2);
-}
-.q-skill-manage:has(input:focus-visible) .q-check,
-.q-li:has(input:focus-visible) .q-check {
-  outline: 2px solid var(--focus);
-  outline-offset: 1px;
-}
-.q-li.q-li-off .t {
-  color: var(--fg-2);
-}
-/* Skills list (ADR-130): the name, one truncated line of description, a
-   faint source line, and one switch at the end. */
-.q-skill-row {
-  gap: 12px;
-}
-.q-skill-desc {
-  font-size: 12px;
-  color: var(--fg-2);
-  margin-top: 1px;
-}
-.q-skill-src {
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--fg-3);
-  margin-top: 2px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-/* Sync runs on its own; one quiet line says where it stands. */
-.q-skill-sync {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  margin: 0 0 18px;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--fg-2);
-}
-.q-skill-sync > .inline-flex {
-  margin-top: 2px;
-}
-/* Several skills held back: one line each, name and what to fix. */
-.q-skill-sync-list {
-  margin: 2px 0 0;
-  padding: 0;
-  list-style: none;
-  overflow-wrap: anywhere;
-}
-/* A duplicated skill: the folders a harness loads it from, one to keep. */
-.q-skill-dup {
-  align-items: flex-start;
-  flex-wrap: wrap;
-  row-gap: 8px;
-}
-.q-skill-dup-places {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 8px 0 0;
-  padding: 0;
-  border: 0;
-  min-width: 0;
-}
-.q-skill-dup-place {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  min-width: 0;
-}
-.q-skill-dup-place input {
-  margin-top: 3px;
-}
-.q-skill-twin {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 2px;
-  font-size: 12px;
-  color: var(--fg-2);
-}
-/* Which folders each harness reads, folded away below the list. */
-.q-skill-folders {
-  margin-top: 24px;
-}
-.q-skill-folders > summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 0;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--fg-2);
-  cursor: pointer;
-  list-style: none;
-}
-.q-skill-folders > summary::-webkit-details-marker {
-  display: none;
-}
-.q-skill-folders > summary:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
-  border-radius: 4px;
-}
 .q-skill-folders-chev {
   transition: transform var(--duration-micro) ease-out;
 }
 .q-skill-folders[open] .q-skill-folders-chev {
   transform: rotate(90deg);
 }
-.q-skill-folders > .q-list {
-  margin-top: 8px;
-}
-.q-skill-folders-note {
-  margin-top: 8px;
-}
-/* A harness that sees an older version, a duplicate or a missing copy: the
-   one mark of colour on the row; the details dialog says which. */
-.q-skill-drift {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--warn-dot);
-  flex: none;
-}
-/* The managed-mode switch sits as a single settings row above the list. */
-.q-skill-mode {
-  border-top: 1px solid var(--line);
-}
-.q-skill-mode-t {
-  font-weight: 500;
-}
-.q-skill-mode-s {
-  font-size: 12px;
-  color: var(--fg-2);
-  margin-top: 2px;
-  max-width: 48rem;
-}
 .q-pair-scope .sub {
   display: block;
   font-size: 12px;
-}
-.q-pair-scope:has(input:focus-visible) .q-check {
-  outline: 2px solid var(--focus);
-  outline-offset: 1px;
-}
-.q-sas {
-  padding: 8px 0 0;
-  text-align: center;
-}
-.q-sas-code {
-  font: 500 28px / 36px var(--mono);
-  letter-spacing: 0.08em;
-  padding: 16px 0 8px;
-  font-variant-numeric: tabular-nums;
-}
-.q-sas-waiting {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding-top: 12px;
-  color: var(--fg-muted);
-  font-size: 13px;
-}
-/* Still: waiting on you is not work happening, so it does not pulse
-   (DESIGN.md, Motion). */
-.q-sas-waiting::before {
-  content: "";
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-.q-sas-host {
-  margin-top: 14px;
-  margin-inline: 0;
-  padding: 12px 0 0;
-  border-top: 1px solid var(--line);
-  border-inline: 0;
-  border-bottom: 0;
-  min-inline-size: 0;
-}
-.q-sas-host > legend {
-  padding: 0;
-}
-.q-sas-host .q-sas-code {
-  font-size: 24px;
-  line-height: 28px;
-  padding: 2px 0 2px;
-}
-.q-code-big {
-  font: 500 22px / 28px var(--mono);
-  letter-spacing: 0.06em;
-}
-.q-preview {
-  border-radius: 8px;
-  box-shadow: inset 0 0 0 1px var(--line);
-  background: var(--bg-sunk);
-  font: 12px / 20px var(--mono);
-  padding: 8px 0;
-  margin-top: 10px;
 }
 .q-preview .q-ln .n {
   width: 28px;
@@ -5766,24 +2733,11 @@ textarea.q-ask-q-in {
   .q-side {
     display: none;
   }
-  .q-pane {
-    width: 100%;
-    border-right: 0;
-  }
-  .q-pane-head {
-    height: 44px;
-    padding: 0 8px;
-  }
   .q-pane-head h2 {
     font-size: 16px;
   }
   .q-rows {
     padding: 0 0 16px;
-  }
-  .q-snoozed {
-    min-height: 66px;
-    padding: 0 16px;
-    font-size: 16px;
   }
   .q-row {
     min-height: 66px;
@@ -5806,10 +2760,6 @@ textarea.q-ask-q-in {
   }
   .q-row + .q-row::before {
     left: 42px;
-    right: 0;
-  }
-  .q-rows .q-inbox-vrow {
-    left: 0;
     right: 0;
   }
   .q-rows [data-index]:not(:first-child) > .q-row::before {
@@ -5858,20 +2808,6 @@ textarea.q-ask-q-in {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .q-fork-line {
-    margin-top: 3px;
-    font-size: 13px;
-  }
-  .q-ph-th-meta {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 6px;
-    font-size: 14px;
-    color: var(--fg-2);
-    margin-top: 4px;
-    min-width: 0;
-  }
   /* Each item on the meta line is whole: when the line runs out of room the
      next item moves to a second line instead of cutting a word ("Ne…"). Only
      a host name too long for the whole line ellipsizes. */
@@ -5879,34 +2815,14 @@ textarea.q-ask-q-in {
     flex: none;
     white-space: nowrap;
   }
-  .q-ph-th-meta > .q-ph-th-host {
-    flex: 0 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  /* Follows the harness on the same line, or starts the second line at the
-     left edge when it wraps, like every other phone meta line. */
-  .q-ph-th-status {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
   .q-th-state {
     font-size: 14px;
-  }
-  .q-ph-th-meta .q-th-state {
-    font-size: 14px;
-    padding-right: 0;
   }
   .q-th-titles h1 {
     font-size: 20px;
     line-height: 26px;
     letter-spacing: -0.015em;
     white-space: normal;
-  }
-  .q-prov {
-    font-size: 14px;
   }
   .q-col {
     padding: 0 16px;
@@ -5924,23 +2840,10 @@ textarea.q-ask-q-in {
   .q-stream .q-receipt {
     padding: 0 0 12px;
   }
-  .q-vrow,
-  .q-stream-earlier {
-    left: 0;
-    right: 0;
-  }
-  .q-bubble {
-    font-size: 16px;
-    line-height: 23px;
-  }
   .q-prose,
   .stream-prose {
     font-size: 16px;
     line-height: 24px;
-  }
-  .q-tool {
-    height: 36px;
-    font-size: 14px;
   }
   .q-dock {
     padding: 8px 16px max(12px, var(--safe-bottom));
@@ -5958,11 +2861,6 @@ textarea.q-ask-q-in {
     border-radius: 12px;
     padding: 4px 10px 4px 12px;
   }
-  /* The stats read from the dock's edge; the context meter keeps the far
-     edge of the same line. */
-  .q-usage-foot {
-    padding: 0 4px;
-  }
   .q-dock .q-ph-ask,
   .q-dock .q-composer,
   .q-dock .q-usage-foot {
@@ -5974,55 +2872,17 @@ textarea.q-ask-q-in {
     line-height: 22px;
     height: 40px;
   }
-  .q-composer .q-comp-f {
-    margin-left: -4px;
-  }
-  .q-composer .q-model {
-    max-width: 150px;
-    min-width: 0;
-    overflow: hidden;
-  }
   .q-composer .q-model .truncate {
     max-width: 110px;
-  }
-  .q-ask-f {
-    flex-wrap: wrap;
-    margin-left: 0;
-  }
-  .q-ask-f [data-slot="kbd-group"] {
-    display: none;
-  }
-  .q-ask-sub,
-  .q-ask .q-ask-h .q-faint {
-    display: none;
   }
   .q-term {
     height: auto;
     flex: 1;
   }
-  .q-main.q-phone-term > .q-ph-nav,
-  .q-main.q-phone-term > .q-ph-th-title,
-  .q-main.q-phone-term > .q-stream,
-  .q-main.q-phone-term > .q-dock {
-    display: none;
-  }
   .q-main.q-phone-term .q-term {
     display: flex;
     flex: 1;
     border-top: 0;
-  }
-  .q-ph-term-meta {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 0 16px 10px;
-    font-size: 13px;
-    color: var(--fg-2);
-    flex: none;
-    min-width: 0;
-  }
-  .q-ph-term-meta .grow {
-    flex: 1;
   }
 }
 
@@ -6161,9 +3021,6 @@ textarea.q-ask-q-in {
   line-height: 18px;
   flex: none;
 }
-.q-ph-seg {
-  padding: 0 16px 10px;
-}
 
 .q-ph-body {
   flex: 1;
@@ -6180,17 +3037,6 @@ textarea.q-ask-q-in {
   box-shadow: inset 0 0 0 1px var(--line);
   overflow: hidden;
 }
-/* In dark the group's fill is close to a sheet's raised surface, so it keeps
-   the light theme's 1px edge to stay distinct on any surface. */
-.dark .q-ph-group {
-  background: var(--fill);
-}
-.q-ph-gh {
-  font-size: 13px;
-  color: var(--fg-2);
-  padding: 0 32px 8px;
-  font-weight: 500;
-}
 .q-ph-li {
   display: flex;
   width: 100%;
@@ -6202,31 +3048,6 @@ textarea.q-ask-q-in {
   position: relative;
   font-size: 16px;
   line-height: 22px;
-}
-.q-ph-li + .q-ph-li::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: 16px;
-  right: 0;
-  height: 1px;
-  background: var(--line);
-}
-.q-ph-node {
-  align-items: flex-start;
-}
-.q-ph-node .q-ph-node-gl {
-  padding-top: 3px;
-  width: 16px;
-  display: grid;
-  place-items: center;
-  flex: none;
-}
-.q-ph-node .q-ph-node-t {
-  font-weight: 500;
-}
-.q-ph-node.kid {
-  padding-left: 36px;
 }
 .q-ph-li.sel {
   background: var(--accent-soft);
@@ -6242,89 +3063,6 @@ textarea.q-ask-q-in {
   padding: 8px 0;
   border-radius: 12px;
 }
-.q-comp-sheet-head {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 8px;
-  padding: 0 16px 6px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--fg-2);
-}
-.q-comp-sheet-done {
-  padding: 4px 0;
-  color: var(--accent-tx);
-  font-size: 14px;
-  font-weight: 500;
-}
-.q-comp-sheet-list {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: auto;
-}
-.q-comp-sheet > .q-comp-menu-note {
-  flex: none;
-  padding: 6px 16px 2px;
-}
-.q-comp-sheet .q-comp-menu-item {
-  min-height: 44px;
-  padding: 10px 16px;
-  border-radius: 0;
-  font-size: 14px;
-}
-.q-comp-sheet .q-comp-menu-empty {
-  padding: 12px 16px;
-}
-.q-ph-composer {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-}
-.q-ph-ask {
-  border-radius: 12px;
-  background: var(--bg-raised);
-  box-shadow: inset 0 0 0 1px var(--line-2);
-  padding: 12px;
-}
-.dark .q-ph-ask {
-  background: var(--fill);
-  box-shadow: none;
-}
-.q-ph-ask-h {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 16px;
-  font-weight: 600;
-  line-height: 20px;
-  overflow-wrap: anywhere;
-}
-.q-ph-ask-cmd {
-  font-family: var(--mono);
-  font-size: 13px;
-  line-height: 19px;
-  color: var(--fg-2);
-  margin: 6px 0 10px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-/* A plan or a question previews as text in the body font. */
-.q-ph-ask-cmd.q-ph-ask-text {
-  font-family: inherit;
-  font-size: 14px;
-  line-height: 20px;
-}
-.q-ph-ask-f {
-  display: flex;
-  gap: 12px;
-}
-.q-ph-ask-f > .q-btn {
-  flex: 1;
-  height: 44px;
-}
 .q-ph-scrim {
   position: absolute;
   inset: 0;
@@ -6334,21 +3072,6 @@ textarea.q-ask-q-in {
   background: var(--scrim);
   /* The scrim and the sheet over it move as one: same time, same curve. */
   animation: q-fade var(--duration-modal) var(--ease-enter);
-}
-.q-ph-sheet-cmd {
-  margin: 0 16px;
-  padding: 12px;
-}
-/* A command on a dark sheet sits in a sunk well, like an approval card's. */
-.dark .q-ph-sheet-cmd {
-  background: var(--bg-sunk);
-}
-.q-ph-sheet .q-ph-group {
-  margin-top: 16px;
-}
-.q-ph-sheet-cmd + .q-ph-group {
-  margin-block: 0;
-  flex-shrink: 0;
 }
 .q-ph-sheet {
   position: absolute;
@@ -6371,94 +3094,10 @@ textarea.q-ask-q-in {
     opacity: 0;
   }
 }
-.q-grab {
-  width: 36px;
-  height: 5px;
-  border-radius: 4px;
-  background: var(--line-2);
-  margin: 0 auto 10px;
-}
-/* The composer's file picker is a sheet above the composer, not a bottom sheet:
-   `.q-ph-sheet`'s bottom placement would cover the input it belongs to. The
-   component replaces bottom/max-height inline once it has measured the visual
-   viewport, so this is only the first render's guess. */
-.q-ph-sheet.q-comp-sheet {
-  top: auto;
-  bottom: calc(100% + 8px);
-  padding: 8px 0;
-  border-radius: 12px;
-  max-height: 46vh;
-}
-.q-ph-sheet.q-comp-sheet .q-grab {
-  display: none;
-}
-.q-term-note {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 16px;
-  font-size: 13px;
-  line-height: 18px;
-  color: var(--fg-2);
-  flex: none;
-}
-.q-keybar {
-  display: flex;
-  gap: 6px;
-  padding: 8px 16px;
-  overflow-x: auto;
-  border-top: 1px solid var(--line);
-  background: var(--bg-side);
-}
-@media (min-width: 640px) {
-  .q-term-note,
-  .q-keybar {
-    display: none;
-  }
-}
-.q-key {
-  height: 44px;
-  min-width: 44px;
-  padding: 0 12px;
-  border-radius: 8px;
-  background: var(--bg-raised);
-  box-shadow:
-    0 1px 0 var(--line-2),
-    inset 0 0 0 1px var(--line);
-  font-size: 14px;
-  font-weight: 500;
-  display: inline-grid;
-  place-items: center;
-  flex: none;
-}
 .q-key.on {
   background: var(--accent-soft);
   color: var(--accent-tx);
   box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--accent) 40%, transparent);
-}
-.q-key svg {
-  width: 16px;
-  height: 16px;
-}
-
-/* Pairing flow (static shell) */
-.q-pair-body {
-  max-width: 560px;
-  width: 100%;
-  margin: 0 auto;
-}
-.q-pair-hero {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  padding: 18px 24px 24px;
-}
-.q-pair-hero .ttl {
-  font-size: 20px;
-  font-weight: 600;
-  margin-top: 8px;
-  letter-spacing: -0.015em;
 }
 .q-pair-hero .sub {
   font-size: 14px;
@@ -6470,89 +3109,8 @@ textarea.q-ask-q-in {
   color: var(--fg-3);
   margin-top: 6px;
 }
-.q-pair-empty {
-  padding: 8px 24px 0;
-  text-align: center;
-  font-size: 16px;
-  line-height: 22px;
-  color: var(--fg-2);
-}
-.q-pair-empty h3 {
-  margin: 0 0 6px;
-  font-size: 16px;
-  line-height: 24px;
-  font-weight: 600;
-  color: var(--fg);
-}
-.q-pair-code {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  width: 100%;
-  margin: 20px auto 0;
-  font-size: 14px;
-  text-align: center;
-}
-.q-pair-code .q-input {
-  height: 44px;
-  font: 500 20px / 28px var(--mono);
-  letter-spacing: 0.08em;
-  text-align: center;
-  text-transform: uppercase;
-}
-.q-pair-note {
-  font-size: 13px;
-  line-height: 18px;
-  color: var(--fg-3);
-  padding: 0 32px;
-  margin: 12px 0 0;
-}
-.q-ph-group + .q-pair-note {
-  margin: -8px 0 18px;
-}
-.q-pair-note + .q-pair-note {
-  margin-top: 6px;
-}
-/* As wide as the 22px avatar in the "also included" card below, so both
-   cards' text starts on one column. */
-.q-scope-mark {
-  width: 22px;
-  height: 18px;
-  display: inline-grid;
-  place-items: center;
-  flex: none;
-  color: var(--fg-2);
-}
 .q-ph-li.off {
   color: var(--fg-3);
-}
-.q-pair-foot {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  flex: none;
-  margin-top: auto;
-  padding: 12px 16px 34px;
-  border-top: 1px solid var(--line);
-}
-/* Between its nav and foot a tight window has no room for the code: all scrolls. */
-:root[data-keyboard-tight] .q-pair {
-  overflow-y: auto;
-}
-:root[data-keyboard-tight] .q-pair > .q-ph-body {
-  flex: none;
-  overflow: visible;
-}
-.q-pair-foot > .q-faint {
-  font-size: 13px;
-  text-align: center;
-  margin-bottom: 10px;
-}
-
-.q-pair-foot-row {
-  flex-direction: row;
-  justify-content: center;
-  gap: 12px;
 }
 
 /* A phone action at full touch height: the one step a screen offers
@@ -6612,23 +3170,8 @@ textarea.q-ask-q-in {
   margin-top: 8px;
   min-width: 200px;
 }
-/* Add a computer (ADR-083): grouped inset lists in T3 Code's order,
-   rein-connect first. One column on every width, phone-first. */
-.q-ac-body {
-  width: 100%;
-  max-width: 560px;
-  margin: 0 auto;
-  padding: 6px 0 calc(var(--rein-safe-area-bottom, 0px) + 32px);
-}
 .q-ac-sec {
   margin-bottom: 26px;
-}
-.q-ac-gh {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 28px;
-  padding: 0 32px 4px;
 }
 .q-ac-gh > h2 {
   flex: 1;
@@ -6637,352 +3180,18 @@ textarea.q-ask-q-in {
   font-weight: 500;
   color: var(--fg-2);
 }
-.q-ac-sec > .q-ph-group {
-  margin-bottom: 0;
-}
-.q-ac-sec > .q-pair-note {
-  margin-top: 8px;
-}
-.q-ac-signin {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 4px;
-  padding: 16px 16px 12px;
-}
-.q-ac-signin-title {
-  font-size: 16px;
-  line-height: 22px;
-  font-weight: 600;
-  color: var(--fg);
-}
-.q-ac-signin-body {
-  margin: 0 0 12px;
-  font-size: 14px;
-  line-height: 20px;
-  color: var(--fg-2);
-}
-.q-ac-wide {
-  width: 100%;
-}
-.q-ac-probe {
-  display: flex;
-  justify-content: center;
-  padding-top: 6px;
-}
-.q-ac-busy {
-  margin: 6px 0 0;
-  font-size: 13px;
-  line-height: 18px;
-  color: var(--fg-2);
-  text-align: center;
-}
 .q-btn.q-ac-link {
   color: var(--accent-tx);
   font-size: 14px;
 }
-.q-btn.q-ac-other {
-  align-self: center;
-  margin-top: 6px;
-}
-.q-ac-alert {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  margin: 0 0 12px;
-  padding: 10px 10px 10px 12px;
-  border-radius: 8px;
-  background: var(--danger-soft);
-  color: var(--danger);
-  font-size: 13px;
-  line-height: 18px;
-}
-.q-ac-alert > svg {
-  margin-top: 2px;
-}
-.q-ac-alert b {
-  font-weight: 600;
-}
-/* The camera notice sits under its group, on the page gutter. */
-.q-ac-alert-block {
-  margin: 10px 16px 0;
-  align-items: center;
-  background: var(--fill);
-  color: var(--fg-2);
-}
-.q-ac-alert-block b {
-  color: var(--fg);
-}
-/* The server row under the sign-in block takes the list's inset hairline. */
-.q-ac-signin + .q-ph-li::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: 16px;
-  right: 0;
-  height: 1px;
-  background: var(--line);
-}
-.q-ac-server {
-  gap: 8px;
-  font-size: 15px;
-}
-.q-ac-server-url {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font: 13px / 18px var(--mono);
-  color: var(--fg-2);
-}
-.q-ac-server.editing {
-  padding-block: 6px;
-}
-/* Fields inside a grouped list are the row itself: no box of their own. */
-.q-ac-input {
-  flex: 1;
-  min-width: 0;
-  height: 36px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--fg);
-  font-size: 16px;
-}
 .q-ac-input.q-mono {
   font-size: 14px;
-}
-.q-ac-input::placeholder {
-  color: var(--fg-3);
-}
-.q-ac-input:focus-visible {
-  outline: none;
-}
-.q-ph-group:has(.q-ac-input:focus-visible) {
-  box-shadow:
-    inset 0 0 0 1px var(--focus),
-    0 0 0 3px color-mix(in oklch, var(--focus) 25%, transparent);
-}
-.q-ac-paste {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 52px;
-  padding: 0 8px 0 16px;
-}
-.q-ac-machine {
-  min-height: 60px;
-}
-.q-ac-machine-name {
-  display: block;
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.q-ac-sub {
-  display: flex;
-  align-items: center;
-  gap: 6px;
 }
 .q-ac-machine.off {
   color: var(--fg-3);
 }
-.q-ac-machine[disabled] {
-  cursor: default;
-}
-.q-ac-machine:not([disabled]):active,
-.q-ac-row:not([disabled]):active {
-  background: var(--hover);
-}
-.q-ac-machine[aria-current="true"] {
-  background: var(--sel);
-}
 .q-ac-chev {
   color: var(--fg-3);
-}
-.q-ac-row {
-  min-height: 64px;
-  align-items: center;
-}
-.q-ac-glyph {
-  width: 36px;
-  height: 36px;
-  display: grid;
-  place-items: center;
-  flex: none;
-  border-radius: 8px;
-  background: var(--fill-2);
-  color: var(--fg-2);
-}
-.q-ac-empty {
-  margin: 0;
-  padding: 14px 16px;
-  font-size: 14px;
-  line-height: 20px;
-  color: var(--fg-2);
-}
-.q-ac-devcode {
-  container-type: inline-size;
-  padding: 0 16px;
-}
-.q-ac-adv-trigger.q-ac-adv-trigger {
-  margin: 0 22px;
-  min-height: 44px;
-  font-size: 14px;
-}
-.q-ac-adv-tag {
-  margin-inline-start: 6px;
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--fg-3);
-}
-.q-ac-adv-form {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 4px;
-  padding: 14px 16px 16px;
-}
-.q-ac-field {
-  font-size: 13px;
-  color: var(--fg-2);
-}
-.q-ac-input.q-ac-boxed {
-  flex: none;
-  height: 40px;
-  margin-bottom: 8px;
-  padding: 0 12px;
-  border-radius: 8px;
-  background: var(--bg);
-  box-shadow: inset 0 0 0 1px var(--input);
-}
-.q-ac-input.q-ac-boxed:focus-visible {
-  box-shadow:
-    inset 0 0 0 1px var(--focus),
-    0 0 0 3px color-mix(in oklch, var(--focus) 25%, transparent);
-}
-
-/* A step the person has to take before the list works: pair an unpaired
-   computer, or finish a link opened before sign-in. Sits on the page gutter
-   under its group, like the camera notice, on a quiet fill. */
-.q-ac-note {
-  margin: 10px 16px 0;
-  padding: 12px 12px 12px 14px;
-  border-radius: 12px;
-  background: var(--fill);
-  font-size: 14px;
-  line-height: 20px;
-  color: var(--fg-2);
-}
-/* Above the computer list rather than under it. */
-.q-ac-note.lead {
-  margin: 0 16px 12px;
-}
-.q-ac-note-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 28px;
-}
-.q-ac-note-head > h3 {
-  flex: 1;
-  min-width: 0;
-  margin: 0;
-  font-size: 15px;
-  line-height: 20px;
-  font-weight: 600;
-  color: var(--fg);
-}
-.q-ac-note-body {
-  margin: 2px 0 12px;
-}
-.q-ac-note-acts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-/* A pairing link waiting for a yes (ADR-230): where it points, in full. */
-.q-ac-offer-rows {
-  margin: 4px 0 10px;
-}
-.q-ac-offer-rows > div {
-  display: flex;
-  flex-wrap: wrap;
-  column-gap: 8px;
-}
-.q-ac-offer-rows dt {
-  color: var(--fg-3);
-}
-.q-ac-offer-rows dd {
-  margin: 0;
-  min-width: 0;
-  color: var(--fg);
-  overflow-wrap: anywhere;
-}
-/* A risk to read before the yes (plain ws:// off this computer): the
-   warning tone on its own soft fill, quieter than an error. */
-.q-ac-offer-warning {
-  display: flex;
-  gap: 8px;
-  margin: 2px 0 12px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: var(--warn-soft);
-  color: var(--warn);
-}
-.q-ac-offer-warning .q-icon {
-  flex: none;
-  margin-top: 3px;
-}
-/* A long name in another language wraps inside the card, never past it. */
-.q-ac-offer .q-ac-note-acts .q-btn {
-  height: auto;
-  min-height: 28px;
-  max-width: 100%;
-  padding-block: 5px;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  text-align: center;
-}
-
-/* The QR scanner runs windowed: the camera is behind the webview, so while
-   it is open the page is see-through and only the overlay draws. */
-html.q-scanning,
-html.q-scanning body {
-  background: transparent !important;
-}
-html.q-scanning #root {
-  visibility: hidden;
-}
-.q-scan {
-  position: fixed;
-  inset: 0;
-  z-index: 2147483000;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 20px;
-  padding: calc(var(--rein-safe-area-top, 0px) + 24px) 24px
-    calc(var(--rein-safe-area-bottom, 0px) + 24px);
-  color: oklch(0.99 0 0);
-}
-.q-scan-frame {
-  width: min(64vw, 260px);
-  aspect-ratio: 1;
-  border-radius: 20px;
-  box-shadow:
-    inset 0 0 0 2px oklch(1 0 0 / 0.92),
-    0 0 0 100vmax oklch(0.12 0.004 260 / 0.5);
-}
-.q-scan-hint {
-  max-width: 280px;
-  margin: 0;
-  font-size: 15px;
-  line-height: 20px;
-  text-align: center;
-  text-shadow: 0 1px 2px oklch(0 0 0 / 0.5);
 }
 .q-btn.q-scan-cancel {
   position: absolute;
@@ -6995,14 +3204,6 @@ html.q-scanning #root {
   background: oklch(0.12 0.004 260 / 0.62);
   box-shadow: inset 0 0 0 1px oklch(1 0 0 / 0.28);
   color: oklch(0.99 0 0);
-}
-.q-btn.q-scan-cancel:active {
-  background: oklch(0.12 0.004 260 / 0.78);
-}
-
-/* ── Layout v2: main header view cluster, right panel, IDE ──────────────── */
-.q-th-head.bare {
-  padding-left: 12px;
 }
 .q-hd-l {
   display: flex;
@@ -7045,75 +3246,15 @@ html.q-scanning #root {
   height: 7px;
   box-shadow: 0 0 0 2px var(--bg);
 }
-/* New terminal: "+" opens the default shell, the chevron picks another.
-   The two read as one control. Their hit areas grow away from each other so
-   neither covers the other: the "+" into the empty head before it, the 16 px
-   chevron into the head's 8 px end padding after it (24 px wide).
-   Both keep the usual height, and on touch the 44 px one. */
-.q-term-new {
-  display: inline-flex;
-  align-items: center;
-  flex: none;
-}
-.q-term-new > .q-ibtn {
-  border-start-end-radius: 0;
-  border-end-end-radius: 0;
-}
 .q-term-new > .q-ibtn.q-term-new-more {
   width: 16px;
   border-radius: 0;
   border-start-end-radius: 6px;
   border-end-end-radius: 6px;
 }
-.q-term-new > .q-ibtn::after {
-  inset-inline-start: auto;
-  inset-inline-end: 0;
-  width: max(100%, 2rem);
-  translate: 0 -50%;
-}
-.q-term-new > .q-ibtn.q-term-new-more::after {
-  inset-inline-start: 0;
-  inset-inline-end: auto;
-  /* The 8 px is .q-term-side-head's end padding. */
-  width: calc(100% + 8px);
-}
-@media (pointer: coarse), (max-width: 639px) {
-  .q-term-new > .q-ibtn::after {
-    width: max(100%, 2.75rem);
-    height: max(100%, 2.75rem);
-  }
-  .q-term-new > .q-ibtn.q-term-new-more::after {
-    width: calc(100% + 8px);
-  }
-}
 .q-term-new-more[aria-expanded="true"] {
   background: var(--fill);
   color: var(--fg);
-}
-.q-ws-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.q-tchip {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 28px;
-  padding: 0 10px 0 9px;
-  border-radius: 6px;
-  background: var(--bg-raised);
-  box-shadow: inset 0 0 0 1px var(--line-2);
-  font-weight: 500;
-  max-width: 340px;
-  min-width: 0;
-  flex: 0 1 auto;
-  transition: background var(--duration-micro);
-}
-@media (hover: hover) {
-  .q-tchip:hover {
-    background: var(--hover);
-  }
 }
 
 /* One right panel, scoped to the selected thread */
@@ -7159,48 +3300,6 @@ html.q-scanning #root {
   border-bottom: 1px solid var(--line);
   flex: none;
 }
-
-.q-rp-body {
-  flex: 1;
-  overflow: auto;
-  min-height: 0;
-}
-.q-rp-by {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 12px 16px 8px;
-  font-size: 12px;
-  color: var(--fg-2);
-  line-height: 18px;
-}
-.q-pm {
-  font-size: 12px;
-  white-space: nowrap;
-}
-.q-flist {
-  padding: 0 8px 10px;
-}
-.q-fr {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  height: 30px;
-  padding: 0 8px;
-  border-radius: 6px;
-  font-size: 12px;
-  color: var(--fg-3);
-  text-align: left;
-}
-@media (hover: hover) {
-  .q-fr:hover {
-    background: var(--hover);
-  }
-}
-.q-fr.sel {
-  background: var(--sel);
-}
 .q-fr .p {
   font-family: var(--mono);
   flex: 1;
@@ -7210,39 +3309,9 @@ html.q-scanning #root {
   white-space: nowrap;
   color: var(--fg);
 }
-.q-fr .p span {
-  color: var(--fg-3);
-}
-.q-rp-note {
-  margin: 4px 16px 16px;
-  font-size: 12px;
-  color: var(--fg-3);
-  line-height: 17px;
-}
-.q-dfile {
-  border-top: 1px solid var(--line);
-}
 /* A bare diff (no file header) has only the file's own rule above its code. */
 .q-dfile > .q-hunk:first-child {
   border-top: 0;
-}
-.q-dfile-h {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 36px;
-  padding: 0 8px 0 16px;
-  background: var(--bg);
-  border-bottom: 1px solid var(--line);
-  font-size: 12px;
-}
-/* Stats and the open button sit on the changes list's columns above: its rows
-   end their stats 10px before the row's icon button. */
-.q-dfile-h > .q-pm {
-  margin-inline-end: 2px;
 }
 .q-dfile-h .p {
   color: var(--fg);
@@ -7250,9 +3319,6 @@ html.q-scanning #root {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.q-rp .q-hunk {
-  border-top: 0;
 }
 .q-rp .q-hunk .hh {
   padding: 6px 16px;
@@ -7266,23 +3332,9 @@ html.q-scanning #root {
 /* On a phone every diff wraps its code inside the card, like the Changes
    sheet does, with room before the card's right edge. */
 @media (max-width: 639px) {
-  /* A phone wraps code instead of scrolling it sideways. */
-  .q-diff-lines {
-    width: auto;
-  }
   .q-diff-lines .q-ln .n {
     width: 32px;
     padding-right: 6px;
-  }
-  .q-review-row {
-    padding-left: 16px;
-  }
-  .q-ln .q-cx {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    min-width: 0;
-    flex: 1;
-    padding-right: 12px;
   }
 }
 .q-rp .q-ln .q-cx,
@@ -7293,69 +3345,8 @@ html.q-scanning #root {
   flex: 1;
   padding-right: 12px;
 }
-.q-rp-foot {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 44px;
-  padding: 0 12px 0 16px;
-  border-top: 1px solid var(--line);
-}
-.q-rp .q-tree {
-  padding: 12px 12px 16px 16px;
-}
 .q-rp .q-empty p {
   max-width: 40ch;
-}
-.q-filter {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: 6px;
-  color: var(--fg-3);
-  background: var(--bg-raised);
-  box-shadow: inset 0 0 0 1px var(--input);
-}
-.q-filter input {
-  flex: 1;
-  min-width: 0;
-  border: 0;
-  background: transparent;
-  font: inherit;
-  color: var(--fg);
-}
-.q-filter input::placeholder {
-  color: var(--fg-3);
-}
-.q-filter input:focus-visible {
-  outline: none;
-}
-.q-filter:focus-within {
-  box-shadow:
-    inset 0 0 0 1px var(--focus),
-    0 0 0 3px color-mix(in oklch, var(--focus) 25%, transparent);
-}
-/* A 44px bottom bar like the others; its two lines are set tight to fit. */
-.q-agentchg {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  height: 44px;
-  padding: 0 12px 0 16px;
-  border-top: 1px solid var(--line);
-  text-align: left;
-  transition: background var(--duration-micro);
-}
-@media (hover: hover) {
-  .q-agentchg:hover {
-    background: var(--hover);
-  }
 }
 
 .q-sub-empty {
@@ -7364,82 +3355,6 @@ html.q-scanning #root {
   color: var(--fg-2);
   line-height: 18px;
 }
-
-/* Preview: an HTML file in a sandboxed frame, never a second app window */
-.q-pv {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  background: var(--bg);
-}
-.q-pv-bar {
-  gap: 8px;
-}
-.q-pv .q-pv-bar .grow {
-  flex: 1;
-}
-.q-pv-name {
-  min-width: 0;
-  font-size: 12px;
-  color: var(--fg-2);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-/* A Markdown file in the Preview tab (ADR-110). */
-.q-pv-md {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: 16px 20px 24px;
-  padding-inline-end: max(0px, calc(20px - var(--bar-room)));
-}
-.q-pv-body {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: auto;
-}
-.q-pv-note {
-  flex: none;
-  margin: 0;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg-sunk);
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--fg-3);
-}
-.q-pv-frame {
-  flex: 1;
-  width: 100%;
-  min-height: 0;
-  border: 0;
-  background: #fff;
-}
-/* A link clicked in the page asks first; the frame can forge anything inside. */
-.q-pv-link {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 40px;
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg-sunk);
-}
-.q-pv-link-t {
-  min-width: 0;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--fg-2);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .q-pv .q-pv-link .q-btn {
   flex: none;
   height: 24px;
@@ -7447,34 +3362,14 @@ html.q-scanning #root {
   font-size: 12px;
 }
 @media (hover: none) {
-  .q-pv-link {
-    min-height: 48px;
-  }
   .q-pv .q-pv-link .q-btn {
     height: 36px;
     padding: 0 12px;
   }
 }
-.q-pv-state {
-  padding: 20px 16px;
-}
-.q-pv-state-t {
-  margin: 0 0 4px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--fg);
-}
 .q-pv .q-pv-state p {
   margin: 0 0 12px;
   max-width: 46ch;
-}
-.q-pv-via {
-  min-width: 0;
-  font-size: 12px;
-  color: var(--fg-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 /* A server's address never shrinks for the note beside it. */
 .q-pv-bar .q-pv-name:has(+ .q-pv-via) {
@@ -7807,46 +3702,8 @@ html.q-scanning #root {
   right: 0;
   height: var(--chrome-strip-h);
 }
-.q-pv-phone-bar {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 44px;
-  padding: 0 16px;
-  border-bottom: 1px solid var(--line);
-}
-.q-ph-sheet .q-pv-body,
-[data-slot="drawer-content"] .q-pv-body {
-  overflow: hidden;
-}
 
 /* IDE: the header chip, per-project tabs, and the changes strip */
-/* Sits in the tabs' own 30px band, so its text shares their line. */
-.q-etabs-note {
-  font-size: 12px;
-  line-height: 30px;
-  align-self: flex-end;
-  padding-right: 8px;
-}
-/* The last search's matches, until the running one has its first. */
-.q-search-results[inert] {
-  opacity: 0.55;
-}
-.q-ide-empty {
-  flex: 1;
-  display: grid;
-  place-items: center;
-}
-.q-ide-empty .box {
-  width: 420px;
-}
-.q-ide-hint {
-  font-size: 12px;
-  color: var(--fg-2);
-  line-height: 18px;
-  padding: 16px;
-}
 
 /* Phone: project groups and the changes/subagents sheet */
 .q-ph-pg-h {
@@ -7892,37 +3749,6 @@ html.q-scanning #root {
 .q-ph-sheet:focus {
   outline: none;
 }
-.q-ph-sum {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 6px 16px 14px;
-}
-.q-ph-chg {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 48px;
-  padding: 0 14px;
-  margin: 4px 0 14px;
-  border-radius: 12px;
-  box-shadow: inset 0 0 0 1px var(--line);
-  font-size: 16px;
-  font-weight: 500;
-  width: 100%;
-  text-align: left;
-}
-.q-ph-diff {
-  margin: 0 16px 22px;
-  border-radius: 12px;
-  overflow: hidden;
-  box-shadow: inset 0 0 0 1px var(--line);
-}
-.q-ph-diff .q-hunk {
-  border-top: 0;
-  font-size: 12px;
-  line-height: 18px;
-}
 .q-ph-diff .q-ln .n {
   width: 30px;
   padding-right: 8px;
@@ -7933,80 +3759,15 @@ html.q-scanning #root {
   text-overflow: ellipsis;
   padding: 6px 12px;
 }
-.q-ph-note {
-  font-size: 13px;
-  line-height: 18px;
-  color: var(--fg-3);
-  padding: 0 32px;
-  margin: -6px 0 24px;
-}
-.q-ph-desktop-only {
-  font-size: 13px;
-  line-height: 18px;
-  color: var(--fg-3);
-  padding: 8px 32px 24px;
-}
 
 /* Pull requests stack: the checks column moves under the conversation and
    the header wraps instead of squeezing the title to one word per line. */
 @media (max-width: 760px) {
-  .q-pr-list-head,
-  .q-pr-head {
-    height: auto;
-    min-height: 52px;
-    flex-wrap: wrap;
-    row-gap: 8px;
-    padding: 10px 16px;
-    align-items: flex-start;
-  }
-  /* The repository sits on the line of the button beside it. */
-  .q-pr-list-head {
-    align-items: center;
-  }
-  .q-pr-head {
-    flex-direction: column;
-    align-items: stretch;
-  }
-  .q-pr-head > .q-btn,
-  .q-pr-actions {
-    align-self: flex-start;
-  }
-  .q-pr-list-head h1,
-  .q-pr-head h1 {
-    white-space: nowrap;
-  }
-  /* Stacked, its rows keep their height and it scrolls (see .q-pr-head). */
-  :root[data-keyboard="open"] .q-pr-head {
-    flex-wrap: nowrap;
-  }
-  :root[data-keyboard="open"] .q-pr-head > * {
-    flex-shrink: 0;
-  }
-
-  .q-pr-cols {
-    flex-direction: column;
-    gap: 22px;
-    padding: 16px 16px 40px;
-  }
-  .q-pr-side {
-    width: auto;
-  }
-
-  .q-cmt-h {
-    flex-wrap: wrap;
-    row-gap: 2px;
-  }
   .q-cmt-a {
     flex-wrap: wrap;
   }
   .q-cmt-a textarea {
     flex: 1 1 100% !important;
-  }
-  .q-chk {
-    height: auto;
-    min-height: 34px;
-    flex-wrap: wrap;
-    row-gap: 4px;
   }
 }
 
@@ -8014,34 +3775,6 @@ html.q-scanning #root {
   .q-skel {
     opacity: 0.7;
   }
-  .q-caret,
-  .q-term-cur {
-    animation: none;
-  }
-}
-
-@media (max-width: 639px) {
-  .q-ph .q-stats {
-    grid-template-columns: 1fr 1fr;
-    padding: 12px 16px;
-    gap: 12px 20px;
-    border: 0;
-  }
-}
-
-/* Remote account + live subagent additions */
-.q-account-name {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--fg);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.q-account-badge {
-  display: flex;
-  flex-direction: column;
-  line-height: 1.3;
 }
 .q-node.q-sub-node {
   border: 0;
@@ -8058,58 +3791,20 @@ html.q-scanning #root {
 .q-node.q-sub-node.sel {
   background: var(--sel);
 }
-.q-node.q-sub-node {
-  min-width: 0;
-}
 /* Indented a full step per level (at most two past the first, as T3 Code
    clamps), so its elbow drops from its parent's glyph. */
 .q-node.q-sub-node.kid2 {
   margin-left: calc(30px * var(--d, 1));
   width: calc(100% - 30px * var(--d, 1));
 }
-/* A row is the select button plus its actions (ADR-156). */
-.q-node.q-sub-node {
-  padding: 0;
-  align-items: stretch;
-}
-.q-sub-pick {
-  all: unset;
-  box-sizing: border-box;
-  display: flex;
-  gap: 10px;
-  flex: 1;
-  min-width: 0;
-  padding: 10px 10px 10px 8px;
-  border-radius: 8px;
-  cursor: pointer;
-  text-align: start;
-}
 .q-sub-pick:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: -2px;
-}
-.q-sub-pick .bd {
-  display: flex;
-  flex-direction: column;
-}
-.q-sub-acts {
-  display: flex;
-  align-items: flex-start;
-  padding: 8px 6px 0 0;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--duration-micro) var(--ease-enter);
 }
 .q-node.q-sub-node:hover .q-sub-acts,
 .q-node.q-sub-node:focus-within .q-sub-acts {
   opacity: 1;
   pointer-events: auto;
-}
-@media (pointer: coarse) {
-  .q-sub-acts {
-    opacity: 1;
-    pointer-events: auto;
-  }
 }
 .q-spin {
   animation: q-spin 1s linear infinite;
@@ -8189,28 +3884,13 @@ html.q-scanning #root {
   .q-form:not(.wide) > :where(:not([popover])) {
     max-width: none;
   }
-  .q-form-head {
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-bottom: 20px;
-  }
   .q-form .lead {
     max-width: none;
     margin-bottom: 20px;
   }
-  .q-form-head > :first-child .lead {
-    margin-bottom: 4px;
-  }
-  .q-form-head > :first-child {
-    flex: 1 1 100% !important;
-  }
   .q-form-head > .q-btn,
   .q-form-head > div:not(:first-child) {
     flex: 1 1 auto;
-  }
-  .q-form-head > div:not(:first-child) > .q-btn {
-    width: 100%;
-    justify-content: center;
   }
   .q-group > h2 {
     flex-wrap: wrap;
@@ -8270,16 +3950,6 @@ html.q-scanning #root {
   .q-field .ctl > span[style*="flex:1"] {
     display: none;
   }
-  .q-secret {
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .q-pair-scopes {
-    grid-template-columns: 1fr;
-  }
   .q-faint.q-mono,
   .q-form .q-mono {
     overflow-wrap: anywhere;
@@ -8289,86 +3959,14 @@ html.q-scanning #root {
     display: block;
     width: 100%;
   }
-  /* Headers leave the layout but stay for assistive tech, so each card value
-     keeps its column name. */
-  .q-tbl thead {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-  /* Each labelled value shows its column name above it; the "/ ''" keeps
-     screen readers, which already have the header, from reading it twice. */
-  .q-tbl td[data-label]::before {
-    content: attr(data-label) / "";
-    display: block;
-    font-size: 11px;
-    line-height: 14px;
-    color: var(--fg-3);
-  }
-  .q-tbl tr {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 2px 12px;
-    padding: 10px 0;
-    border-bottom: 1px solid var(--line);
-  }
-  .q-tbl td {
-    display: block;
-    height: auto;
-    min-height: 0;
-    padding: 0;
-    border: 0;
-    white-space: normal;
-    min-width: 0;
-    font-size: 13px;
-    color: var(--fg-2);
-  }
   .q-tbl td:first-child {
     flex: 1 1 100%;
     font-size: 14px;
     color: var(--fg);
   }
-  .q-tbl td:last-child:not(:first-child) {
-    margin-left: auto;
-  }
-  .q-tbl td[colspan] {
-    flex: 1 1 100%;
-  }
-  .q-tbl tr.hov:hover td {
-    background: transparent;
-  }
-}
-
-/* Harness CLI versions and app update notice (ADR-043). */
-.q-group-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 8px;
 }
 .q-group-head > h2 {
   margin: 0;
-}
-/* A heading with a group of actions wraps on a phone rather than pushing the
-   last action past the screen edge (longer labels in some languages). */
-@media (max-width: 639px) {
-  .q-group-head {
-    flex-wrap: wrap;
-  }
-  .q-group-head > div {
-    flex-wrap: wrap;
-  }
-}
-/* One argument or environment override in the ACP agent form. */
-.q-acp-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
 }
 .q-acp-row .q-acp-name {
   flex: 0 0 180px;
@@ -8380,10 +3978,6 @@ html.q-scanning #root {
 /* A phone stacks the name, the value and Remove. Three controls in one row
    leave each of them too narrow to read or tap. */
 @media (max-width: 639px) {
-  .q-acp-row {
-    flex-direction: column;
-    align-items: stretch;
-  }
   .q-acp-row .q-acp-name,
   .q-acp-row .q-acp-value {
     flex: none;
@@ -8399,90 +3993,9 @@ html.q-scanning #root {
 .q-harness-row + .q-harness-row > .q-field {
   border-top: 0;
 }
-.q-harness-manual {
-  margin: 0;
-  padding: 8px 0 10px;
-  font-size: 12px;
-  color: var(--fg-2);
-  border-bottom: 1px solid var(--line);
-}
-/* A result block under a settings list (Worktrees uses it). */
-.q-harness-out {
-  padding: 8px 0 10px;
-  border-bottom: 1px solid var(--line);
-  font-size: 12px;
-  color: var(--fg-2);
-}
-.q-harness-out .res {
-  margin: 0;
-}
-.q-harness-out .res.bad {
-  color: var(--danger);
-}
-/* A harness row, as T3 Code lists providers: name, version and the update
-   arrow on one line; where it stands below. */
-.q-harness-name {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
 .q-harness-name > code {
   font-size: 12px;
   font-weight: 400;
-}
-.q-harness-adv,
-.q-harness-copy {
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  justify-content: center;
-}
-/* The arrow's hover pad sits beside the version, not a full gap away, and
-   overhangs the line so rows with an update keep the same height. */
-.q-harness-adv {
-  margin-inline-start: -4px;
-  margin-block: -4px;
-}
-.q-harness-row .lab .s {
-  overflow-wrap: anywhere;
-}
-.q-harness-row .lab .s.bad {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  color: var(--danger);
-}
-.q-harness-dot {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-  translate: 0 -1px;
-}
-.q-harness-ctl {
-  justify-content: flex-end;
-}
-.q-harness-head {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-/* Inside the update popover. */
-.q-harness-now {
-  width: 100%;
-  justify-content: center;
-}
-.q-harness-cmd {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  padding: 2px 2px 2px 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--bg-sunk);
 }
 .q-harness-cmd > code {
   flex: 1;
@@ -8491,13 +4004,6 @@ html.q-scanning #root {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 12px;
-}
-/* The update log dialog. */
-.q-harness-logbox {
-  max-height: min(60vh, 420px);
-  overflow: auto;
-  border-radius: 6px;
-  background: var(--bg-sunk);
 }
 .q-harness-logbox pre {
   margin: 0;
@@ -8666,19 +4172,6 @@ button.q-upd-notes {
   border-radius: 0;
   font-size: 14px;
 }
-/* Folder browser */
-.q-fb {
-  border-radius: 8px;
-  box-shadow: inset 0 0 0 1px var(--line);
-  overflow: hidden;
-}
-.q-fb-bar {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 6px;
-  border-bottom: 1px solid var(--line);
-}
 .q-fb-bar .q-input {
   flex: 1;
   margin-left: 4px;
@@ -8688,34 +4181,6 @@ button.q-upd-notes {
   height: 28px;
   margin: 0 4px 0 6px;
   font-weight: 600;
-}
-
-/* The header's git button: the one action the branch needs, and a chevron
-   for each step on its own. One raised surface with a hairline, like the PR
-   badge beside it; the two halves share it and split at a 1px rule. It is a
-   fieldset for its group semantics, so the browser's frame is reset. */
-.q-git-split {
-  display: inline-flex;
-  align-items: stretch;
-  min-width: 0;
-  height: 28px;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: var(--bg-raised);
-  box-shadow: inset 0 0 0 1px var(--line-2);
-}
-.q-git-part {
-  height: 28px;
-  font-size: 12px;
-  background: transparent;
-  color: var(--fg);
-}
-.q-git-part.main {
-  max-width: 220px;
-  padding: 0 10px 0 8px;
-  border-radius: 6px 0 0 6px;
 }
 .q-git-part.menu {
   width: 24px;
@@ -8730,19 +4195,8 @@ button.q-upd-notes {
     background: var(--hover);
   }
 }
-@media (hover: hover) {
-  .q-git-part.menu:not(:disabled):hover {
-    color: var(--fg);
-  }
-}
 .q-git-part.off {
   color: var(--fg-3);
-  cursor: default;
-}
-.q-git-split.busy > .q-git-part.main {
-  color: var(--fg-2);
-}
-.q-git-part:disabled {
   cursor: default;
 }
 /* In a narrow header the label folds away like the PR badge's; the icon and
@@ -8810,29 +4264,6 @@ button.q-upd-notes {
   .q-switch-scrim {
     animation: none;
   }
-}
-.q-switch-sheet {
-  max-height: min(72dvh, calc(100dvh - 64px - var(--rein-keyboard, 0px)));
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  padding-bottom: max(12px, var(--safe-bottom));
-}
-/* The title row over the grouped model list, lined up with its group labels. */
-.q-switch-head {
-  display: flex;
-  flex: none;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 4px 6px 4px 12px;
-  border-bottom: 1px solid var(--line);
-}
-.q-switch-sheet .q-switch-head {
-  padding-top: 0;
-}
-.q-switch-head .q-tctrl-head {
-  margin: 0;
 }
 .q-rot180 {
   transform: rotate(180deg);
@@ -8930,57 +4361,6 @@ button.q-upd-notes {
   flex: 1 1 auto;
   max-width: 36rem;
 }
-/* What a section's switches mean once they are off: one quiet line under
-   the last row, the same in every section. */
-.q-field-note {
-  margin: 8px 0 0;
-  max-width: 36rem;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--fg-2);
-}
-/* A field with its label above it, as the Custom snooze dialog lays them out. */
-.q-stack-label {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--fg-2);
-}
-.q-stack-label > .q-input {
-  width: 100%;
-}
-/* Settings → Threads → Snooze options: one row per option on a shared grid,
-   so every field, preview and remove button lines up down the list. The
-   middle column holds either an amount and unit or "at" and a time, at one
-   width either way. */
-.q-snooze-opts {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 8px;
-  margin: 0;
-  border: 0;
-  padding: 12px 0 8px;
-}
-.q-snooze-opt {
-  display: grid;
-  grid-template-columns: 8.5rem 13rem minmax(0, 1fr) auto;
-  align-items: center;
-  column-gap: 8px;
-  min-width: 0;
-  margin: 0;
-  border: 0;
-  padding: 0;
-}
-.q-snooze-opt-detail {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
 .q-snooze-opt-detail > [data-slot="select-trigger"],
 .q-snooze-opt-detail > .q-input:not(.q-input-num) {
   flex: 1 1 0%;
@@ -8991,170 +4371,23 @@ button.q-upd-notes {
   flex: none;
   padding-inline: 2px;
 }
-.q-snooze-opt-preview {
-  min-width: 0;
-  overflow: hidden;
-  font-size: 12px;
-  color: var(--fg-3);
-  text-align: end;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.q-snooze-opts-add {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 4px;
-  font-size: 12px;
-}
-@media (max-width: 639px) {
-  .q-snooze-opts {
-    gap: 0;
-    padding-top: 0;
-  }
-  /* The fields take the whole first line, so the unit reads in full ("hours",
-     not "h…"); the preview and the remove button share the second. */
-  .q-snooze-opt {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr);
-    row-gap: 6px;
-    padding: 12px 0;
-    border-bottom: 1px solid var(--line);
-  }
-  .q-snooze-opt-preview {
-    grid-row: 2;
-    grid-column: 1;
-    text-align: start;
-  }
-  .q-snooze-opt > .q-ibtn {
-    grid-row: 2;
-    grid-column: 2;
-    justify-self: end;
-  }
-  .q-snooze-opt .q-input {
-    height: 44px;
-    font-size: 16px;
-  }
-  /* The time field says what it is; the connecting word costs a phone's width. */
-  .q-snooze-opt-detail > .q-faint {
-    display: none;
-  }
-  .q-snooze-opts-add {
-    margin-top: 8px;
-  }
-}
-/* A validation message under a form, in the danger tone and nothing louder. */
-.q-field-error {
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--danger);
-}
-/* Device-code sign-in: the QR a phone scans beside the code to type, its
-   actions and what the app is waiting for, all on one left edge. */
-.q-devcode {
-  display: flex;
-  align-items: flex-start;
-  gap: 24px;
-  padding: 16px 0;
-  border-bottom: 1px solid var(--line);
-}
-.q-devcode .q-qr {
-  width: auto;
-  height: auto;
-  padding: 8px;
-}
 .q-devcode .q-qr svg {
   display: block;
-}
-.q-devcode-body {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-}
-.q-devcode-label {
-  font-weight: 500;
-  font-size: 13px;
-  color: var(--fg-2);
-}
-.q-devcode-body > .q-code-big {
-  margin: 2px 0 4px;
-  font-size: 28px;
-  line-height: 36px;
-}
-.q-devcode-hint {
-  margin: 0 0 14px;
-  max-width: 44ch;
-  font-size: 12px;
-  color: var(--fg-2);
-}
-.q-devcode-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.q-devcode-status {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 12px 0 0;
-  font-size: 12px;
-  color: var(--fg-3);
-}
-@container (max-width: 36rem) {
-  .q-devcode {
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-  }
-  .q-devcode-body {
-    align-items: center;
-  }
-  .q-devcode-actions {
-    justify-content: center;
-  }
-}
-/* Inside the phone's grouped list the group's edge closes the panel. */
-.q-ac-devcode .q-devcode {
-  border-bottom: 0;
 }
 /* A segmented control with many or long options (.q-seg-stack) fills the row
    and wraps when the page is too narrow for it, judged by the settings area's
    own width, not the window's: a narrow window with the sidebar open needs it
    as much as a phone. Labels keep their full words, in reading order. */
 @container (max-width: 42rem) {
-  .q-field .q-seg-stack {
-    display: flex;
-    flex-wrap: wrap;
-    width: 100%;
-    height: auto;
-  }
-  .q-field .q-seg-stack > [data-slot="segmented-control-item"] {
-    flex: 1 0 auto;
-    height: 32px;
-  }
   .q-field:has(> .lab + .ctl > .q-seg-stack) > .ctl {
     flex: 1 1 100%;
   }
-}
-/* Save and Reset close their section: a status note on the left, the buttons
-   at the trailing edge, under the last field's rule. */
-.q-savebar {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding-top: 12px;
 }
 .q-savebar > .note {
   flex: 1 1 0;
   min-width: 8rem;
   font-size: 12px;
   color: var(--fg-3);
-}
-.q-savebar > .note.err {
-  color: var(--danger);
 }
 .q-field > .ctl > .q-input,
 .q-field > .ctl > input:not([type="checkbox"], [type="radio"]),
@@ -9202,20 +4435,6 @@ button.q-upd-notes {
   font-size: 12px;
   color: var(--fg-2);
 }
-.q-form label.q-field-block > textarea.q-input {
-  display: block;
-  width: 100%;
-  height: auto;
-  margin-top: 8px;
-  resize: vertical;
-}
-/* A phone keeps phone.css's padding and line height for its 16 px text. */
-@media (min-width: 640px) {
-  .q-form label.q-field-block > textarea.q-input {
-    padding: 6px 10px;
-    line-height: 18px;
-  }
-}
 /* A segmented control never pushes past its row: in a language whose labels
    are longer than the row, it scrolls sideways inside its own track. */
 .q-field > .ctl > [data-slot="segmented-control"] {
@@ -9228,23 +4447,8 @@ button.q-upd-notes {
    label's line, and table rows become two-line cards, so nothing (a row's
    Save and Cancel included) ends up past the edge. */
 @container (max-width: 36rem) {
-  .q-form-head {
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-bottom: 20px;
-  }
   .q-form-head > :first-child {
     flex: 1 1 100%;
-  }
-  .q-form-head > :first-child .lead {
-    margin-bottom: 4px;
-  }
-  .q-pair-scopes {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .q-pair-panel {
-    flex-direction: column;
-    gap: 16px;
   }
   .q-form .q-field:has(> .lab + .ctl) {
     display: flex;
@@ -9265,18 +4469,8 @@ button.q-upd-notes {
     max-width: none;
     margin-left: 0;
   }
-  .q-form .q-field.q-field-inline:has(> .lab + .ctl) {
-    flex-direction: row;
-    align-items: center;
-  }
   .q-form .q-field.q-field-inline:has(> .lab + .ctl) > .lab {
     flex: 1 1 auto;
-  }
-  .q-form .q-field.q-field-inline:has(> .lab + .ctl) > .ctl {
-    flex: none;
-    flex-wrap: nowrap;
-    justify-content: flex-end;
-    align-self: center;
   }
   .q-form
     .q-field:has(> .ctl > :is([data-slot="switch"], [data-slot="switch-skeleton"])):not(
@@ -9301,60 +4495,6 @@ button.q-upd-notes {
     flex-wrap: nowrap;
     justify-content: flex-end;
     align-self: center;
-  }
-}
-/* Settings tables turn into cards a little earlier than fields stack: their
-   columns need room for translated labels and the device actions. */
-@container (max-width: 48rem) {
-  .q-form .q-tbl,
-  .q-form .q-tbl tbody {
-    display: block;
-    width: 100%;
-  }
-  .q-form .q-tbl thead {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-  .q-form .q-tbl td[data-label]::before {
-    content: attr(data-label) / "";
-    display: block;
-    font-size: 11px;
-    line-height: 14px;
-    color: var(--fg-3);
-  }
-  .q-form .q-tbl tr {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 2px 12px;
-    padding: 10px 0;
-    border-bottom: 1px solid var(--line);
-  }
-  .q-form .q-tbl td {
-    display: block;
-    height: auto;
-    min-height: 0;
-    padding: 0;
-    border: 0;
-    white-space: normal;
-    min-width: 0;
-    font-size: 13px;
-    color: var(--fg-2);
-  }
-  .q-form .q-tbl td:first-child {
-    flex: 1 1 100%;
-    font-size: 14px;
-    color: var(--fg);
-  }
-  .q-form .q-tbl td:last-child:not(:first-child) {
-    margin-left: auto;
-  }
-  .q-form .q-tbl td[colspan] {
-    flex: 1 1 100%;
   }
 }
 
@@ -9766,32 +4906,12 @@ button.q-upd-notes {
 .q-conn-details.q-ph-conn .q-conn-facts dd.q-mono {
   font-size: 12px;
 }
-
-/* Settings → Hosts: a machine's version and its update (ADR-095). */
-.q-host-ver {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 8px;
-  min-width: 0;
-}
-.q-host-ver-st {
-  font-size: 12px;
-  color: var(--fg-2);
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
 .q-host-ver-st.q-danger {
   color: var(--danger);
 }
 .q-btn.q-host-ver-btn {
   height: 24px;
   padding: 0 8px;
-}
-.q-field.q-field-sub > .lab > .t {
-  font-weight: 400;
-  color: var(--fg-2);
-  padding-inline-start: 12px;
 }
 /* On a touch screen wider than a phone the row's Update is a full 44 px
    target. On a phone it is the 34 px content button, in the row's action
@@ -9887,63 +5007,8 @@ button.q-upd-notes {
 .q-row-harness-stack:first-child {
   margin-left: auto;
 }
-
-/* The right panel's Side chat tab. */
-.q-side-ask {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  padding-inline-end: max(0px, calc(16px - var(--bar-room)));
-}
-.q-side-ask-note {
-  margin: 0;
-  font-size: 12px;
-}
-.q-side-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 6px;
-}
-.q-side-chat {
-  padding: 12px 16px;
-  padding-inline-end: max(0px, calc(16px - var(--bar-room)));
-}
-.q-side-turn {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-bottom: 12px;
-  margin-bottom: 12px;
-  border-bottom: 1px solid var(--line);
-}
-.q-side-turn:last-of-type {
-  border-bottom: 0;
-}
-.q-side-q {
-  margin: 0;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: var(--bg-sunk);
-  color: var(--fg-2);
-  white-space: pre-wrap;
-  font-size: 13px;
-}
 .q-side-a {
   font-size: 13px;
-}
-.q-side-err {
-  margin: 0;
-  color: var(--danger);
-  font-size: 12px;
-}
-.q-side-reply {
-  display: flex;
-  align-items: flex-end;
-  gap: 6px;
-  padding: 8px 12px 10px 16px;
-  border-top: 1px solid var(--line);
-  flex: none;
 }
 
 /* New-device alerts and approvals (ADR-121), and the WSL fallback notice:
@@ -10112,99 +5177,11 @@ button.q-upd-notes {
 .q-approval-meta {
   font-size: 12px;
 }
-/* Approve a computer (`reind up`'s link). */
-.q-approve-signin,
-.q-approve-enter {
-  display: grid;
-  gap: 8px;
-}
-.q-approve-row {
-  display: flex;
-  gap: 8px;
-  max-width: 420px;
-}
-.q-approve .q-approve-row > .q-input {
-  flex: 1;
-  min-width: 0;
-  letter-spacing: 0.06em;
-}
-.q-approve-card {
-  display: grid;
-  gap: 12px;
-  max-width: 520px;
-  padding: 16px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--bg-raised);
-}
-.q-approve-who {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.q-approve .q-approve-who > .q-icon {
-  color: var(--fg-3);
-}
-.q-approve-name {
-  display: block;
-  font-size: 15px;
-  line-height: 20px;
-  font-weight: 600;
-}
-.q-approve-meta {
-  display: block;
-  font-size: 12px;
-  color: var(--fg-2);
-}
-.q-approve-code {
-  display: grid;
-  gap: 4px;
-}
-.q-approve-code > code {
-  font-size: 24px;
-  line-height: 32px;
-  font-weight: 500;
-  letter-spacing: 0.08em;
-}
-.q-approve-note {
-  margin: 0;
-  font-size: 13px;
-  color: var(--fg-2);
-}
-.q-approve-warn {
-  margin: 0;
-  font-size: 12px;
-  color: var(--warn);
-}
-.q-approve-error {
-  margin: 0;
-  font-size: 12px;
-  color: var(--danger);
-}
-.q-approve-done {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
-}
-.q-approve-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
 @media (max-width: 639px) {
   .q-approve-actions .q-btn,
   .q-device-notice-actions .q-btn {
     min-height: 44px;
   }
-}
-
-/* A quiet word beside a group heading: "Connected" beside the machine the
-   app is connected to on Settings → Harnesses (ADR-138). */
-.q-group-note {
-  margin-inline-start: 8px;
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--fg-3);
 }
 
 /* Thread groups (ADR-145): a heading over the group's rows in Pinned and
@@ -10344,33 +5321,6 @@ button.q-upd-notes {
     transition: none;
   }
 }
-/* Add to group: the groups to pick, then Create group. */
-.q-tg-pick {
-  display: flex;
-  flex-direction: column;
-  max-height: 240px;
-  overflow-y: auto;
-  scrollbar-gutter: stable;
-}
-.q-tg-pick-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  min-height: 32px;
-  padding: 0 8px;
-  border-radius: 6px;
-  color: var(--fg);
-  font-size: 13px;
-  text-align: left;
-}
-.q-tg-pick-nm {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
 .q-tg-pick-row[aria-selected="true"] {
   background: var(--sel);
 }
@@ -10383,45 +5333,14 @@ button.q-upd-notes {
   outline: 2px solid var(--focus);
   outline-offset: -2px;
 }
-.q-tg-pick-row:disabled {
-  opacity: var(--disabled-opacity);
-}
-.q-tg-create {
-  color: var(--fg-2);
-}
-@media (pointer: coarse) {
-  .q-tg-pick-row {
-    min-height: 44px;
-    font-size: 16px;
-  }
-}
-/* The new-thread draft says which group the thread joins. */
-.q-nt-group {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  margin: 0;
-  padding: 0 8px;
-  font-size: 12px;
-  color: var(--fg-2);
-}
 
 /* The dock over an on-screen keyboard, continued from `.q-dock`. Down here since
    these reach any element, and the linter wants plainer selectors first. */
 :root[data-keyboard="open"] .q-dock :is(.q-composer, .q-ph-text) textarea {
   max-height: clamp(44px, calc(var(--room) * 0.3), 132px);
 }
-:root[data-keyboard="open"] .q-dock-above > * {
-  flex-shrink: 0;
-}
 :root[data-keyboard="open"] .q-dock .q-col > * {
   flex-shrink: 0;
-}
-/* A card being answered has the dock to itself; the composer and the files and
-   notices in it are back when the answer is done. */
-:root[data-keyboard="open"] .q-dock-above[data-typing]:not(:empty) ~ * {
-  display: none;
 }
 
 /* Windows contrast themes (ADR-261). The system replaces every background and

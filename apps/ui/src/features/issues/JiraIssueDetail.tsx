@@ -33,8 +33,6 @@ import { type IssuePress, issueApis, useIssuePress } from "./press";
 import { type IssueRow, issueError, relativeIssueAge } from "./store";
 import { useReadAgain } from "./useTrackerReads";
 
-const defaultApi = () => issueApis().jira;
-
 /** Jira has one assignee, whose name may have a comma in it. */
 const onePerson = (text: string): string[] => (text.trim() ? [text.trim()] : []);
 
@@ -81,7 +79,8 @@ export function JiraIssueDetail({
   interrupted,
   onChanged,
   onLinkChange,
-  api = defaultApi,
+  reader: given,
+  api,
 }: {
   /** The computer the issue is read from. */
   host: HostId;
@@ -101,9 +100,14 @@ export function JiraIssueDetail({
   interrupted?: () => boolean;
   onChanged: () => void;
   onLinkChange: () => void;
+  /** The computer the page was opened on; the one in front otherwise. */
+  reader?: JiraApi;
+  /** A test's own reader, which also takes the changes. */
   api?: () => JiraApi;
 }) {
   const { t } = useTranslation(["issues", "common"]);
+  // One computer for as long as the pane is there: the cursors are its own.
+  const [reader] = useState(() => given ?? api?.() ?? issueApis().jira);
   const detailKey = `${row.key}:${row.accountId}`;
   const [kept] = useState(() => memory?.details.get(detailKey));
   const [issue, setIssue] = useState<JiraIssue | null>(kept?.jira ?? null);
@@ -125,7 +129,7 @@ export function JiraIssueDetail({
   const press = (): Pick<IssuePress, "jira"> | null => {
     const go = pressed();
     // A test, or a page with its own reader, gives its own.
-    return go && (api === defaultApi ? go : { jira: api() });
+    return go && (api ? { jira: api() } : go);
   };
   const again = useReadAgain(session, error !== null);
 
@@ -147,12 +151,12 @@ export function JiraIssueDetail({
     setVisibility(null);
   }
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `api` is a factory; the issue is read again when it is another one, or when another pane saved it
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the issue is read again when it is another one, or when another pane saved it
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setAnswers(false);
-    const read = (cursor: string | null) => api().read(row.accountId, row.id, cursor);
+    const read = (cursor: string | null) => reader.read(row.accountId, row.id, cursor);
     const commentPage = async (from: ReturnType<typeof read>) => {
       const page = (await from).issue;
       return { comments: page.comments, next: page.comments_next_cursor };
@@ -180,8 +184,9 @@ export function JiraIssueDetail({
       });
     return () => {
       cancelled = true;
+      pages.stop();
     };
-  }, [row.accountId, row.id, again, savedElsewhere, retries, pages]);
+  }, [row.accountId, row.id, again, savedElsewhere, retries, pages, reader]);
   useEffect(() => {
     if (fresh && issue) memory?.details.set(detailKey, { jira: issue, comments: [], readOnly });
   }, [fresh, issue, readOnly, memory, detailKey]);
@@ -260,7 +265,7 @@ export function JiraIssueDetail({
   const loadMore = () =>
     run(() =>
       pages.more(
-        () => api().read(row.accountId, row.id, issue.comments_next_cursor),
+        () => reader.read(row.accountId, row.id, issue.comments_next_cursor),
         (result) =>
           setIssue((current) =>
             current

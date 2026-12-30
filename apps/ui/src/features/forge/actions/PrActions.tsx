@@ -41,11 +41,19 @@ import type {
   ForgePrSummary,
 } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
+import { usePress } from "@/hooks/use-press";
 import { formatList } from "@/lib/i18n";
 import { pushToast } from "@/lib/store/appStore";
 import type { Press } from "../reads";
 import { ActButton } from "../SwapLabel";
-import { asksFirst, autoMerge, defaultMethod, type PrPrimary, prActionPlan } from "./plan";
+import {
+  asksFirst,
+  autoMerge,
+  defaultMethod,
+  NEEDS_REVIEWS,
+  type PrPrimary,
+  prActionPlan,
+} from "./plan";
 import { usePrLifecycle } from "./usePrLifecycle";
 
 /** An action waiting for the person's answer, with the commit they decided from. */
@@ -65,6 +73,7 @@ export function PrActions({
   about = "",
   elsewhere,
   held = false,
+  partialReviews = false,
   press,
   end,
   onChanged,
@@ -82,6 +91,8 @@ export function PrActions({
   elsewhere?: ReadonlySet<ForgePrActionKind>;
   /** Nothing may be done now: something else is on its way, or the state is not known. */
   held?: boolean;
+  /** Not every review could be read: what merges waits, and says why. */
+  partialReviews?: boolean;
   /**
    * Asked when an action is sent: what it goes through, having claimed the pull
    * request for it. Null while it may not be done, or another one is on its way.
@@ -124,13 +135,16 @@ export function PrActions({
   }, [movedTo, onHeadMoved]);
 
   const locked = busy !== null || moved || held || !current;
+  const waits = (action: ForgePrActionKind) => partialReviews && NEEDS_REVIEWS.has(action);
   // Whatever holds the buttons takes an open question back, too. It is asked
   // again from the buttons, about what is on screen by then.
-  const lock = useLatest({ locked, shown });
+  const lock = useLatest({ locked, shown, waits });
+  const taken = locked || (asked !== null && waits(asked.action.type));
   useEffect(() => {
-    if (locked) setAsking(false);
-  }, [locked]);
+    if (taken) setAsking(false);
+  }, [taken]);
 
+  const hold = usePress();
   if (error !== null) {
     return (
       <Tip label={error} type="description">
@@ -148,12 +162,13 @@ export function PrActions({
 
   const perform = async ({ action, head }: Asked) => {
     const now = lock.current;
-    const held = now.locked || (now.shown !== null && now.shown !== head);
+    const waiting = now.waits(action.type);
+    const held = now.locked || waiting || (now.shown !== null && now.shown !== head);
     const go = held ? null : press(action.type);
     if (!go) {
       pushToast({
         title: t("lifecycle.failed"),
-        description: t("notReadYet"),
+        description: t(waiting ? "reviewsPartial.held" : "notReadYet"),
         variant: "error",
       });
       return;
@@ -226,6 +241,8 @@ export function PrActions({
           method={method}
           busy={busy}
           locked={locked}
+          waits={waits(primary.kind === "blocked" ? "merge" : primary.kind)}
+          head={shown ?? lifecycle.head_sha}
           onPick={setPicked}
           onStart={start}
         />
@@ -249,8 +266,11 @@ export function PrActions({
                     icon={ICONS[item.action.type]}
                     destructive={item.action.type === "delete_branch"}
                     // The menu's button keeps the focus while an action runs.
-                    disabled={locked}
-                    onSelect={() => start(item.action)}
+                    disabled={locked || waits(item.action.type)}
+                    description={waits(item.action.type) ? t("reviewsPartial.held") : null}
+                    {...hold.item(JSON.stringify([shown ?? lifecycle.head_sha, item.action]), () =>
+                      start(item.action),
+                    )}
                   >
                     {label(item.action)}
                   </MenuItem>
@@ -262,7 +282,7 @@ export function PrActions({
       ) : null}
       {asked ? (
         <ActionQuestion
-          open={asking && !locked}
+          open={asking && !taken}
           asked={asked}
           summary={summary}
           lifecycle={lifecycle}
@@ -314,6 +334,8 @@ function PrimaryControl({
   method,
   busy,
   locked,
+  waits,
+  head,
   onPick,
   onStart,
 }: {
@@ -321,10 +343,16 @@ function PrimaryControl({
   method: ForgeLifecycleMergeMethod | null;
   busy: ForgePrActionKind | null;
   locked: boolean;
+  /** It merges, and not every review could be read. */
+  waits: boolean;
+  /** The commit on screen. */
+  head: string;
   onPick: (method: ForgeLifecycleMergeMethod) => void;
   onStart: (action: ForgePrLifecycleAction) => void;
 }) {
   const { t } = useTranslation("pullRequests");
+  const hold = usePress();
+  const about = JSON.stringify([head, primary, method]);
   const icon = (idle: ReactNode) =>
     busy === primary.kind ? (
       <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
@@ -332,13 +360,27 @@ function PrimaryControl({
       idle
     );
 
-  if (primary.kind === "blocked") {
+  if (primary.kind === "blocked" || waits) {
+    // Another reading can offer another of these in the same place.
+    const words = [
+      t(`lifecycle.method.${(primary.kind === "merge" && method) || "merge"}`),
+      t("lifecycle.enable_auto_merge"),
+      t("lifecycle.join_merge_queue"),
+    ];
+    const which = ["enable_auto_merge", "join_merge_queue"].indexOf(primary.kind) + 1;
     // Focusable, so the reason reaches a keyboard and a screen reader too.
     return (
-      <Tip label={t(`lifecycle.blocked.${primary.reason}`)} type="description">
+      <Tip
+        label={
+          waits || primary.kind !== "blocked"
+            ? t("reviewsPartial.held")
+            : t(`lifecycle.blocked.${primary.reason}`)
+        }
+        type="description"
+      >
         <button type="button" className="q-btn secondary q-pr-blocked" aria-disabled="true">
           <GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {t("lifecycle.method.merge")}
+          <SwapLabel labels={words} on={which} />
         </button>
       </Tip>
     );
@@ -348,7 +390,7 @@ function PrimaryControl({
       <ActButton
         className="q-btn secondary"
         disabled={locked}
-        onClick={() => onStart({ type: "mark_ready" })}
+        {...hold.button(about, { onClick: () => onStart({ type: "mark_ready" }) })}
       >
         {icon(<CheckCheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         {t("lifecycle.mark_ready")}
@@ -361,7 +403,7 @@ function PrimaryControl({
       <ActButton
         className="q-btn secondary"
         disabled={locked}
-        onClick={() => onStart({ type: kind })}
+        {...hold.button(about, { onClick: () => onStart({ type: kind }) })}
       >
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         {t(`lifecycle.${kind}`)}
@@ -385,7 +427,11 @@ function PrimaryControl({
   };
   if (primary.methods.length < 2) {
     return (
-      <ActButton className="q-btn secondary" disabled={locked} onClick={start}>
+      <ActButton
+        className="q-btn secondary"
+        disabled={locked}
+        {...hold.button(about, { onClick: start })}
+      >
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         {text}
       </ActButton>
@@ -393,7 +439,11 @@ function PrimaryControl({
   }
   return (
     <fieldset className="q-git-split" aria-label={t("lifecycle.group")}>
-      <ActButton className="q-btn q-git-part main" disabled={locked} onClick={start}>
+      <ActButton
+        className="q-btn q-git-part main"
+        disabled={locked}
+        {...hold.button(about, { onClick: start })}
+      >
         {icon(<GitMergeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />)}
         <span className="q-clabel">{text}</span>
       </ActButton>
@@ -424,7 +474,7 @@ function PrimaryControl({
 
 function ActionQuestion({
   open,
-  asked: { action },
+  asked,
   summary,
   lifecycle,
   confirmLabel,
@@ -440,6 +490,7 @@ function ActionQuestion({
   onConfirm: () => void;
 }) {
   const { t } = useTranslation("pullRequests");
+  const { action } = asked;
   const names = {
     number: summary.number,
     base: summary.base_branch,
@@ -486,6 +537,7 @@ function ActionQuestion({
       title={title}
       description={description}
       confirmLabel={confirmLabel}
+      about={JSON.stringify([asked.head, action])}
       tone={action.type === "delete_branch" ? "destructive" : "default"}
       onOpenChange={(next) => {
         if (!next) onClose();

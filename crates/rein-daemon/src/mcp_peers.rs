@@ -40,12 +40,12 @@ use rein_transport::keys::{DeviceIdentity, KEY_LEN};
 use rein_transport::server::SecureService;
 use rein_transport::wire::SESSION_ID_LEN;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
 use crate::mcp::{TransportMcpTunnel, TunnelConnection};
-use crate::remote::{DeviceRegistry, PeerRelayConnector, RelayDialer, Role};
+use crate::remote::{DeviceRegistry, PeerRelayConnector, RelayDialer, Role, SessionIdentity};
 
 /// Marker for the grant-discovery handshake on `/secure-mcp`.
 pub(crate) const GRANTS_HANDSHAKE: &str = rein_protocol::legacy::LEGACY_MCP_GRANTS_HANDSHAKE;
@@ -99,9 +99,9 @@ pub struct PeerDirectory {
     /// Consecutive registry-write failures per peer key, and when the next
     /// attempt may retry. A failed admission is never permanent for the run.
     retries: std::sync::Mutex<HashMap<[u8; KEY_LEN], RetryState>>,
-    /// The last merged set a source reported. The retry driver re-applies it
-    /// without waiting for another report.
-    last: RwLock<Vec<Peer>>,
+    /// The session that supplied the connect source. Updated under the
+    /// registry owner lock, which also covers the admission retry driver.
+    connect_owner: std::sync::Mutex<Option<SessionIdentity>>,
     /// Wakes the retry driver when a source reports (or devices attach) so it
     /// can recompute its earliest deadline or re-run `apply`.
     retry_notify: tokio::sync::Notify,
@@ -144,7 +144,7 @@ impl PeerDirectory {
             devices: RwLock::new(None),
             version: watch::channel(0).0,
             retries: std::sync::Mutex::new(HashMap::new()),
-            last: RwLock::new(Vec::new()),
+            connect_owner: std::sync::Mutex::new(None),
             retry_notify: tokio::sync::Notify::new(),
             reconciled: AtomicBool::new(false),
         }
@@ -185,10 +185,6 @@ impl PeerDirectory {
             }
         }
         let after = self.peers();
-        *self
-            .last
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = after.clone();
         // A source has now reported: its union is authoritative even when
         // empty, so persisted hosts absent from it are revoked on this pass.
         self.reconciled.store(true, Ordering::SeqCst);
@@ -200,15 +196,48 @@ impl PeerDirectory {
         self.version.send_modify(|version| *version += 1);
     }
 
-    /// Re-applies the last merged set so a pending admission can retry without
-    /// waiting for another source report.
+    /// Commit the entire report under the same lock as sign-out. The read
+    /// itself can take seconds and always happens before taking this lock.
+    pub(crate) fn replace_connect(
+        &self,
+        devices: &DeviceRegistry,
+        owner: &SessionIdentity,
+        report: impl FnOnce() -> Vec<Peer>,
+    ) -> bool {
+        devices
+            .as_owner(owner, || {
+                *self.connect_owner.lock().unwrap_or_else(|p| p.into_inner()) = Some(owner.clone());
+                self.replace_source("connect", report());
+            })
+            .is_some()
+    }
+
+    /// Called with the registry owner locked. Clear a former account before
+    /// another discovery read or retry, even if the new account is offline.
+    pub(crate) fn discard_stale_connect(&self, current: Option<&SessionIdentity>) {
+        let mut listed = self.connect_owner.lock().unwrap_or_else(|p| p.into_inner());
+        if listed.is_some() && listed.as_ref() != current {
+            *listed = None;
+            drop(listed);
+            self.replace_source("connect", Vec::new());
+        }
+    }
+
+    /// Retry the current set. A cached copy from before a sign-out or a
+    /// replacement could otherwise put a revoked host back on the allowlist.
     pub fn retry_pending(&self) {
-        let last = self
-            .last
+        let devices = self
+            .devices
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|p| p.into_inner())
             .clone();
-        self.apply(&last, &last);
+        if let Some(devices) = devices {
+            devices.with_connect_owner(|current| {
+                self.discard_stale_connect(current);
+                let peers = self.peers();
+                self.apply(&peers, &peers);
+            });
+        }
     }
 
     /// The earliest backoff deadline among pending admissions, if any.
@@ -270,7 +299,7 @@ impl PeerDirectory {
                 let (removed, persisted) = devices.remove_key(&key);
                 if removed {
                     if let Some(service) = &service {
-                        service.revoke(key);
+                        service.unpair(key);
                     }
                     tracing::info!(
                         key = %hex::encode(key),
@@ -371,7 +400,7 @@ impl PeerDirectory {
                 }
             }
             if let Some(service) = &service {
-                service.revoke(old.noise_public);
+                service.unpair(old.noise_public);
             }
             retries.remove(&old.noise_public);
         }
@@ -540,17 +569,32 @@ pub(crate) async fn establish(
     let engine = EngineConfig::new(session_id, identity.clone(), daemon_public);
     let mut client =
         Client::connect(ClientConfig::new(engine, paths)).map_err(|error| error.to_string())?;
-    loop {
-        match tokio::time::timeout(timeout, client.recv()).await {
-            Ok(Some(ClientEvent::Established(_))) => return Ok(client),
+    let events = futures::stream::unfold(&mut client, |client| async move {
+        client.recv().await.map(|event| (event, client))
+    });
+    wait_for_handshake(timeout, events).await?;
+    Ok(client)
+}
+
+async fn wait_for_handshake(
+    timeout: Duration,
+    events: impl futures::Stream<Item = ClientEvent>,
+) -> Result<(), String> {
+    use futures::StreamExt as _;
+    let mut events = std::pin::pin!(events);
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, events.next()).await {
+            Ok(Some(ClientEvent::Established(_))) => return Ok(()),
             Ok(Some(ClientEvent::Closed { reason })) => {
                 return Err(format!("the secure MCP tunnel closed: {reason}"));
             }
             Ok(Some(_)) => {}
             Ok(None) => return Err("the secure MCP client stopped during connect".into()),
-            Err(_) => return Err("timed out opening the secure MCP tunnel".into()),
+            Err(_) => break,
         }
     }
+    Err("timed out opening the secure MCP tunnel".into())
 }
 
 /// A tunnel that always opens `remote`, whatever local alias it is registered
@@ -669,6 +713,28 @@ impl PeerLinks {
     }
 }
 
+struct GrantRetries(Duration);
+
+impl GrantRetries {
+    fn next_delay(&mut self, jitter: f64) -> Duration {
+        let delay = self.0.mul_f64(0.5 + jitter * 0.5);
+        self.0 = (self.0 * 2).min(MAX_BACKOFF);
+        delay
+    }
+
+    // A valid snapshot (even an empty one) proves the session worked.
+    // Establishing a socket alone does not.
+    fn snapshot(&mut self, text: &str) -> Option<Vec<WireGrant>> {
+        #[derive(Deserialize)]
+        struct Snapshot {
+            grants: Vec<WireGrant>,
+        }
+        let snapshot: Snapshot = serde_json::from_str(text).ok()?;
+        self.0 = MIN_BACKOFF;
+        Some(snapshot.grants)
+    }
+}
+
 /// Follows one peer: connect, mirror its grants, clean up, back off, repeat.
 async fn run_peer(
     peer: Peer,
@@ -679,10 +745,10 @@ async fn run_peer(
     mut stop: watch::Receiver<bool>,
 ) {
     let registered: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
-    let mut backoff = MIN_BACKOFF;
+    let mut retries = GrantRetries(MIN_BACKOFF);
     loop {
         let outcome = tokio::select! {
-            outcome = follow(&peer, &hub, &identity, &local_host, &registered, relay.as_ref()) => outcome,
+            outcome = follow(&peer, &hub, &identity, &local_host, &registered, relay.as_ref(), &mut retries) => outcome,
             _ = stop.changed() => Err(String::new()),
         };
         // A closed session or a stop both drop everything the peer granted;
@@ -693,15 +759,13 @@ async fn run_peer(
         if *stop.borrow() {
             return;
         }
-        match outcome {
-            Ok(()) => backoff = MIN_BACKOFF,
-            Err(error) => tracing::debug!(peer = %peer.host, %error, "grants session ended"),
+        if let Err(error) = outcome {
+            tracing::debug!(peer = %peer.host, %error, "grants session ended");
         }
         tokio::select! {
-            _ = tokio::time::sleep(backoff) => {}
+            _ = tokio::time::sleep(retries.next_delay(rand::random())) => {}
             _ = stop.changed() => return,
         }
-        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
@@ -712,6 +776,7 @@ async fn follow(
     local_host: &HostId,
     registered: &Arc<Mutex<HashMap<String, String>>>,
     relay: Option<&Arc<RelayDialer>>,
+    retries: &mut GrantRetries,
 ) -> Result<(), String> {
     let paths = peer_paths(peer, relay);
     let mut client = establish(paths.clone(), identity, peer.noise_public).await?;
@@ -727,13 +792,7 @@ async fn follow(
                 let Some(text) = frame.as_text() else {
                     continue;
                 };
-                let Ok(value) = serde_json::from_str::<Value>(text) else {
-                    continue;
-                };
-                let Some(grants) = value.get("grants").cloned() else {
-                    continue;
-                };
-                let Ok(grants) = serde_json::from_value::<Vec<WireGrant>>(grants) else {
+                let Some(grants) = retries.snapshot(text) else {
                     continue;
                 };
                 reconcile(peer, hub, identity, local_host, registered, &paths, &grants).await;
@@ -870,6 +929,41 @@ mod tests {
             .await
             .unwrap(),
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incidental_events_never_renew_the_handshake_budget() {
+        let start = tokio::time::Instant::now();
+        let events = futures::stream::unfold(0, |step| async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            (step < 6).then(|| {
+                (
+                    ClientEvent::Error {
+                        path: None,
+                        message: "still dialing".into(),
+                    },
+                    step + 1,
+                )
+            })
+        });
+        let error = wait_for_handshake(CONNECT_TIMEOUT, events)
+            .await
+            .unwrap_err();
+        assert!(error.contains("timed out"));
+        assert_eq!(start.elapsed(), CONNECT_TIMEOUT);
+    }
+
+    #[test]
+    fn only_a_valid_grants_snapshot_resets_the_jittered_retry() {
+        let mut retries = GrantRetries(MIN_BACKOFF);
+        for _ in 0..12 {
+            retries.next_delay(1.0);
+        }
+        assert!(retries.snapshot(r#"{"grants":[{}]}"#).is_none());
+        assert_eq!(retries.next_delay(1.0), MAX_BACKOFF);
+        assert_eq!(retries.next_delay(0.0), MAX_BACKOFF / 2);
+        assert!(retries.snapshot(r#"{"grants":[]}"#).unwrap().is_empty());
+        assert_eq!(retries.next_delay(0.5), MIN_BACKOFF.mul_f64(0.75));
     }
 
     fn grant(server: &str, revision: &str) -> WireGrant {
@@ -1062,6 +1156,39 @@ mod tests {
             device_id: None,
             online: true,
         }
+    }
+
+    #[test]
+    fn a_discovery_result_and_its_retry_cannot_cross_an_account_change() {
+        let directory = PeerDirectory::new();
+        let devices = Arc::new(DeviceRegistry::in_memory());
+        directory.attach_devices(devices.clone());
+        let first = SessionIdentity {
+            connect_url: "https://c.example".into(),
+            user_id: "one".into(),
+            device_id: "d".into(),
+            machine_id: "m".into(),
+            sign_in_id: "first".into(),
+        };
+        let second = SessionIdentity {
+            user_id: "two".into(),
+            sign_in_id: "second".into(),
+            ..first.clone()
+        };
+        devices.init_connect_owner(Some(first.clone()));
+        let old = || vec![peer("old", 1)];
+        assert!(directory.replace_connect(&devices, &first, old));
+        assert!(devices.is_admitted(&[1; KEY_LEN]));
+        devices.set_connect_owner(Some(second.clone()));
+        directory.retry_pending();
+        assert!(!devices.is_admitted(&[1; KEY_LEN]));
+        assert!(directory.peers().is_empty());
+
+        assert!(directory.replace_connect(&devices, &second, || vec![peer("new", 2)]));
+        assert!(!directory.replace_connect(&devices, &first, old));
+        assert_eq!(directory.peers(), vec![peer("new", 2)]);
+        assert!(devices.is_admitted(&[2; KEY_LEN]));
+        assert!(!devices.is_admitted(&[1; KEY_LEN]));
     }
 
     #[test]

@@ -133,7 +133,7 @@ pub(crate) async fn start(
         harness: HARNESS,
         message,
     })?;
-    let (pi, events_tx, events_rx) = Pi::spawn(&config, &args, &agent.name)?;
+    let (pi, events_tx, events_rx) = Pi::launch(&config, args, agent.name.clone()).await?;
     let (version, opened) = tokio::join!(read_version(&config), Opened::read(&pi.link));
     refuse_old(version.as_deref())?;
     let mut opened = opened?;
@@ -198,6 +198,8 @@ pub(crate) async fn start(
     }
 
     Ok(Box::new(PiSession {
+        live_id: Arc::new(Mutex::new(opened.session_id.clone())),
+        workspace: config.workspace.clone(),
         pi,
         events_rx: Some(events_rx),
         opened,
@@ -227,7 +229,7 @@ pub(crate) async fn probe(
             return;
         }
     };
-    let mut pi = match Pi::spawn(&config, &args, &agent.name) {
+    let mut pi = match Pi::launch(&config, args, agent.name.clone()).await {
         Ok((pi, _, _)) => pi,
         Err(error) => {
             probe.error = Some(error.to_string());
@@ -335,13 +337,18 @@ fn mode_position(args: &[String]) -> usize {
 async fn read_version(config: &AcpClientConfig) -> Option<String> {
     let mut args = config.args[..mode_position(&config.args)].to_vec();
     args.push("--version".into());
-    let mut child = spawn_agent(
-        &config.program,
-        &args,
-        &config.workspace,
-        &config.env,
-        &scrubbed(config),
-    )
+    let config = config.clone();
+    let mut child = crate::agent_process::on_worker(HARNESS, move || {
+        spawn_agent(
+            &config.program,
+            &args,
+            &config.workspace,
+            &config.env,
+            &scrubbed(&config),
+        )
+    })
+    .await
+    .ok()?
     .ok()?;
     drop(child.stdin.take());
     let stdout = child.stdout.take()?;
@@ -695,6 +702,38 @@ impl Link {
         Ok(reply["data"].take())
     }
 
+    async fn refresh_session(
+        &self,
+        live: &Mutex<String>,
+        workspace: &std::path::Path,
+    ) -> Option<HarnessEvent> {
+        if self.health.is_closed() {
+            return None;
+        }
+        let state = self
+            .request(json!({"type":"get_state"}), Duration::from_secs(2))
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "could not refresh Pi's session id"))
+            .ok()?;
+        // Never adopt sessionFile. Pi resolves --session-id in this folder.
+        let id = state["sessionId"]
+            .as_str()
+            .filter(|id| crate::native_session_id(id))?;
+        if let Some(cwd) = state.get("cwd")
+            && cwd.as_str().map(std::path::Path::new) != Some(workspace)
+        {
+            return None;
+        }
+        let mut current = lock(live);
+        if id == *current {
+            return None;
+        }
+        *current = id.to_owned();
+        Some(HarnessEvent::SessionChanged {
+            session_id: id.to_owned(),
+        })
+    }
+
     fn gone(&self) -> String {
         lock(&self.death)
             .clone()
@@ -864,6 +903,16 @@ struct Pi {
 type Spawned = (Pi, mpsc::Sender<HarnessEvent>, mpsc::Receiver<HarnessEvent>);
 
 impl Pi {
+    async fn launch(
+        config: &AcpClientConfig,
+        args: Vec<String>,
+        label: String,
+    ) -> Result<Spawned, HarnessError> {
+        let config = config.clone();
+        crate::agent_process::on_worker(HARNESS, move || Self::spawn(&config, &args, &label))
+            .await?
+    }
+
     fn spawn(
         config: &AcpClientConfig,
         args: &[String],
@@ -960,6 +1009,8 @@ impl Drop for Pi {
 
 /// One live Pi session.
 struct PiSession {
+    live_id: Arc<Mutex<String>>,
+    workspace: std::path::PathBuf,
     pi: Pi,
     events_rx: Option<mpsc::Receiver<HarnessEvent>>,
     opened: Opened,
@@ -1047,6 +1098,39 @@ impl HarnessSession for PiSession {
 
     fn events(&mut self) -> BoxStream<'static, HarnessEvent> {
         match self.events_rx.take() {
+            Some(receiver) if self.resumes => {
+                // Wait on the consumer side. The stdout reader must remain
+                // free to dispatch the reply. Each request has its own id,
+                // and a timeout removes it before the next turn can start.
+                let link = Arc::clone(&self.pi.link);
+                let live_id = Arc::clone(&self.live_id);
+                let workspace = Arc::new(self.workspace.clone());
+                ReceiverStream::new(receiver)
+                    .then(move |event| {
+                        let refresh = matches!(
+                            event,
+                            HarnessEvent::TurnCompleted { .. }
+                                | HarnessEvent::ProviderTurnCompleted { .. }
+                        )
+                        .then(|| {
+                            (
+                                Arc::clone(&link),
+                                Arc::clone(&live_id),
+                                Arc::clone(&workspace),
+                            )
+                        });
+                        async move {
+                            let changed = if let Some((link, live_id, workspace)) = refresh {
+                                link.refresh_session(&live_id, &workspace).await
+                            } else {
+                                None
+                            };
+                            futures::stream::iter(changed.into_iter().chain(std::iter::once(event)))
+                        }
+                    })
+                    .flatten()
+                    .boxed()
+            }
             Some(receiver) => ReceiverStream::new(receiver).boxed(),
             None => futures::stream::empty().boxed(),
         }
@@ -1073,7 +1157,7 @@ impl HarnessSession for PiSession {
     }
 
     fn session_id(&self) -> Option<String> {
-        Some(self.opened.session_id.clone())
+        Some(lock(&self.live_id).clone())
     }
 
     fn agent_state(&self) -> AgentState {

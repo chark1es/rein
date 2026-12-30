@@ -194,7 +194,27 @@
       "hint": "附带 MCP 应用的工具会在工具调用下方以沙盒方式显示该应用。关闭后，此电脑上的线程不再显示；工具仍会运行。",
       "toggle": "在线程中显示 {{name}} 的应用",
       "failed": "无法更改 {{name}} 的应用设置"
-    }
+    },
+    "saveFailed": "无法保存 {{name}}。",
+    "nothingChanged": "这台机器上没有任何更改。",
+    "removeFailed": "无法移除 {{name}}。",
+    "stillConfigured": "该服务器仍处于配置状态。",
+    "turnOnFailed": "无法开启 {{name}}。",
+    "turnOffFailed": "无法关闭 {{name}}。",
+    "switchBack": "开关已恢复原状；守护进程仍保留旧设置。",
+    "importFailed": "无法应用导入。",
+    "resolveFailed": "无法解决 {{name}} 的冲突。",
+    "conflictOpen": "冲突仍未解决。",
+    "shareFailed": "无法共享 {{name}}。",
+    "stillLocal": "该服务器仍仅限本地使用。",
+    "unshareFailed": "无法取消共享 {{name}}。",
+    "stillReachable": "那台机器仍可访问该服务器。",
+    "toolsFailed": "无法列出 {{name}} 的工具。",
+    "stillStarting": "服务器可能仍在启动。",
+    "callFailed": "无法调用 {{tool}}。",
+    "checkServer": "请检查服务器状态和参数。",
+    "syncResolveFailed": "无法解决冲突",
+    "syncConfirmFailed": "无法确认这台电脑"
   },
   "skills": {
     "findExisting": "查找已有技能",
@@ -358,6 +378,37 @@
       "keepSelected": "保留所选",
       "fixing": "正在处理…",
       "twins": "{{names}} 的文件相同，只是名称不同。"
-    }
+    },
+    "addFailed": "无法添加该技能。",
+    "checkSkillFile": "请确认 SKILL.md 存在且路径可读。",
+    "updateFailed": "无法更新该技能。",
+    "unchanged": "当前版本未改变。",
+    "removeFailed": "无法移除该技能。",
+    "stillRegistered": "它仍在注册表中。",
+    "enableFailed": "无法为 {{harness}} 启用 {{skill}}。",
+    "disableFailed": "无法为 {{harness}} 停用 {{skill}}。",
+    "enableFailedUnnamed": "无法为 {{harness}} 启用该技能。",
+    "disableFailedUnnamed": "无法为 {{harness}} 停用该技能。",
+    "switchBack": "开关已恢复原状。",
+    "scanFailed": "无法扫描 harness 的技能目录。",
+    "checkDirectories": "请确认 harness 目录可读。",
+    "importFailed": "无法导入这些技能。",
+    "rescan": "请重新扫描后重试。",
+    "resolveFailed": "无法解决 {{name}} 的冲突。",
+    "stillOpen": "冲突仍未解决。",
+    "compareFailed": "无法比较这些版本。",
+    "pickVersions": "请选择注册表中仍有的两个版本。",
+    "restoreKept_other": "{{count, number}} 个技能仍在一旁",
+    "restoreKeptBody": "原位置已有同名文件夹。请在“已移到一旁”中恢复或删除它们。",
+    "manageFailed": "无法开启技能管理。",
+    "unmanageFailed": "无法关闭技能管理。",
+    "disabledFailed": {
+      "restore": "无法恢复 {{name}}。",
+      "import": "无法导入 {{name}}。",
+      "delete": "无法删除 {{name}}。"
+    },
+    "turnOnFailed": "无法开启 {{name}}。",
+    "turnOffFailed": "无法关闭 {{name}}。",
+    "duplicateFailed": "无法处理重复的 {{name}}。"
   }
 }

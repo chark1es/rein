@@ -1976,6 +1976,14 @@ pub enum ClientRequest {
         repo: crate::forge::ForgeRepoRef,
         /// PR number.
         number: u32,
+        /// Commit whose failed checks the person saw. The daemon then re-runs
+        /// that commit's checks only, and refuses with `conflict` once the
+        /// PR's head is another one. Without it the newest commit's are
+        /// re-run. Sent only where `ForgeChecks.rerun.at_head` says that the
+        /// daemon reads it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_head: Option<String>,
     },
     /// Read what this account can do to a PR now: merge, close, update its
     /// branch and the rest of its lifecycle. The daemon answers `unsupported`
@@ -3168,6 +3176,14 @@ pub enum ClientRequest {
     /// [`crate::ResponseBody::Transcription`], and deletes the recording
     /// unless something else already uses the same bytes.
     TranscribeAudio {
+        /// Never forward this recording to a generator, even after a settings change.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        local_only: bool,
+        /// The host dictation choice when recording began.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        speech_epoch: Option<String>,
         /// Content address of the uploaded recording.
         blob: AttachmentId,
         /// Folder it was dictated for: its project's preferred spellings go
@@ -4343,6 +4359,7 @@ mod tests {
                     account_id: None,
                     repo: repo(),
                     number: 1,
+                    expected_head: None,
                 },
                 Approve,
             ),

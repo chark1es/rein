@@ -3,10 +3,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { accountsForRepo, type ForgeApi } from "@/features/forge/store";
 import { noteWorktreeStatus } from "@/features/worktrees/missingWorktree";
 import type { ForgePrSummary, ForgeRepoRef, GitPushTarget, GitThreadStatus } from "@/gen";
+import { useWorkspaceUpdates } from "@/lib/client/useWorkspaceUpdates";
+import type { MachineKey } from "@/lib/store/machines";
 
 import { describeError } from "./chain";
 import { type ConfirmedBase, confirmBase, type ForgeContext } from "./logic";
-import type { GitActionsApi } from "./store";
+import { type GitActionsApi, readAgain, unreadPush, useUnreadPush } from "./store";
 
 /**
  * The open (or draft) pull request on `repo` whose head is `branch`; from a
@@ -87,6 +89,13 @@ export type GitRepoState = {
   status: GitThreadStatus | null;
   statusError: string | null;
   /**
+   * `status` is from before a push that landed: the status after it could not
+   * be read, and is being asked for again. Nothing is decided from it.
+   */
+  unread: boolean;
+  /** Counts the statuses read, to tell one read since from the one before. */
+  reads: number;
+  /**
    * The forge's answer for the branch now checked out. An answer read for
    * another branch, or not read yet, is `loading`, never shown as current.
    */
@@ -133,16 +142,26 @@ function sameKey(key: ForgeKey | null, status: GitThreadStatus | null): boolean 
  * window regains focus (a request opened or merged in the browser shows when
  * the person comes back), when the menu opens and after every chain; never on
  * a timer. The remote is fetched on focus and when the menu opens, behind the
- * status and at most once a minute.
+ * status and at most once a minute. When the daemon says that a git action
+ * elsewhere changed this workspace, both are asked at once, and a read already
+ * on its way is dropped.
  */
 export function useGitRepoState({
   threadId,
+  thread,
+  machine,
+  workspace,
   activity,
   enabled,
   git,
   forge,
 }: {
   threadId: string;
+  /** The thread across every computer (`gitThreadKey`). */
+  thread: string;
+  /** The computer it is on, null for the only one, and the folder it works in. */
+  machine: MachineKey | null;
+  workspace: string;
   /** Changes whenever the thread does something; a status re-read follows. */
   activity: string;
   enabled: boolean;
@@ -155,9 +174,17 @@ export function useGitRepoState({
     null,
   );
   const statusSeq = useRef(0);
+  const [reads, setReads] = useState(0);
   const forgeSeq = useRef(0);
   /** The key of the forge read in flight or last finished. */
   const forgeKey = useRef<ForgeKey | null>(null);
+  /** The forge was to be asked by a read that a newer one replaced. */
+  const forgeDue = useRef(false);
+  const pushes = useUnreadPush(thread);
+  /** The unread pushes there were when the status shown was asked for. */
+  const [readAfter, setReadAfter] = useState(() => unreadPush(thread));
+  const readAfterRef = useRef(readAfter);
+  const shown = useRef(false);
 
   const loadForge = useCallback(
     async (status: GitThreadStatus) => {
@@ -173,26 +200,58 @@ export function useGitRepoState({
   const refresh = useCallback(
     async (withForge = false): Promise<GitThreadStatus | null> => {
       const seq = ++statusSeq.current;
+      if (withForge) forgeDue.current = true;
+      const after = unreadPush(thread);
       try {
         const next = await git.status(threadId);
         if (seq !== statusSeq.current) return next;
+        shown.current = true;
         setStatus(next);
         setStatusError(null);
+        setReads((count) => count + 1);
+        readAfterRef.current = after;
+        setReadAfter(after);
         noteWorktreeStatus(threadId, next);
-        if (withForge || !sameKey(forgeKey.current, next)) void loadForge(next);
+        if (forgeDue.current || !sameKey(forgeKey.current, next)) {
+          forgeDue.current = false;
+          void loadForge(next);
+        }
         return next;
       } catch (cause) {
         // A failed read leaves nothing to act on: the last status may no
         // longer be true, so the button says the status is unavailable
-        // instead of offering a chain decided from it.
-        if (seq === statusSeq.current) {
+        // instead of offering a chain decided from it. After a push that landed
+        // the last one stays, marked as unknown: nothing about it failed.
+        const landed = shown.current && unreadPush(thread) > readAfterRef.current;
+        if (seq === statusSeq.current && !landed) {
+          shown.current = false;
           setStatus(null);
           setStatusError(describeError(cause));
         }
         return null;
       }
     },
-    [git, threadId, loadForge],
+    [git, thread, threadId, loadForge],
+  );
+
+  const unread = pushes > readAfter;
+  useEffect(() => {
+    if (!enabled || !unread) return;
+    // By what is shown, not by the answer: a newer read may have dropped it.
+    return readAgain(async () => {
+      await refresh(true);
+      return unreadPush(thread) <= readAfterRef.current;
+    });
+  }, [enabled, unread, refresh, thread]);
+
+  useWorkspaceUpdates(
+    machine,
+    workspace,
+    enabled,
+    (update) => {
+      if (update.kind === "git_status_changed") void refresh(true);
+    },
+    () => void refresh(true),
   );
 
   const fetchedAt = useRef(0);
@@ -218,10 +277,12 @@ export function useGitRepoState({
   // A new thread starts from nothing, so a status from the last one is never shown.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset on thread change only
   useEffect(() => {
+    shown.current = false;
     setStatus(null);
     setStatusError(null);
     setForgeAnswer(null);
     forgeKey.current = null;
+    forgeDue.current = false;
     fetchedAt.current = 0;
     statusSeq.current++;
     return () => {
@@ -245,5 +306,13 @@ export function useGitRepoState({
 
   const current: ForgeContext =
     forgeAnswer && sameKey(forgeAnswer.key, status) ? forgeAnswer.context : { kind: "loading" };
-  return { status, statusError, forge: current, refresh, look };
+  return {
+    status,
+    statusError,
+    unread: unread && status !== null,
+    reads,
+    forge: current,
+    refresh,
+    look,
+  };
 }

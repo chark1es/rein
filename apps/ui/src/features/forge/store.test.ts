@@ -34,6 +34,7 @@ import {
   requiredMark,
   rerunAction,
   reviewChip,
+  reviewVerdict,
   shortSha,
   stateLabel,
   summaryChecksLabel,
@@ -261,6 +262,19 @@ describe("labels", () => {
     expect(reviewChip("dismissed")).toBeNull();
   });
 
+  test("reviews that were not all read are neither an approval nor a missing one", () => {
+    for (const review of ["approved", "pending", "commented", "dismissed"] as const) {
+      const verdict = reviewVerdict({ review, reviews_incomplete: true });
+      expect(verdict).toBe("unknown");
+      expect(reviewChip(verdict)).toEqual({ label: "Review unknown", tone: "" });
+      expect(reviewVerdict({ review })).toBe(review);
+    }
+    // What was read of a request for changes stands.
+    expect(reviewVerdict({ review: "changes_requested", reviews_incomplete: true })).toBe(
+      "changes_requested",
+    );
+  });
+
   test("mergeability says nothing when the forge cannot tell", () => {
     expect(mergeableLabel("conflicting")).toEqual({ label: "Merge conflicts", tone: "danger" });
     expect(mergeableLabel("unknown")).toBeNull();
@@ -452,7 +466,7 @@ describe("check actions", () => {
   });
 
   test("Re-run failed is ready, idle or unsupported with the daemon's reason", () => {
-    expect(rerunAction(gitHubChecks)).toEqual({ kind: "ready" });
+    expect(rerunAction(gitHubChecks)).toEqual({ kind: "ready", head: null });
     expect(rerunAction({ ...gitHubChecks, failed: 0 })).toEqual({
       kind: "nothing",
       reason: "No checks failed",

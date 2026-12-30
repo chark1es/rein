@@ -40,7 +40,7 @@ import { type AnsiRun, ansiOutput } from "@/lib/ansiOutput";
 import { setBounded } from "@/lib/boundedMap";
 import { copyText as putOnClipboard } from "@/lib/clipboard";
 import { toolStatsLabel } from "@/lib/format";
-import { formatDuration } from "@/lib/i18n";
+import { formatDuration } from "@/lib/i18n/durations";
 import { toolFindKey } from "@/lib/threadFind";
 import { cn } from "@/lib/utils";
 import { inputFields, type ToolKind, toolKind, toolLabel, toolSummary } from "./toolPresentation";

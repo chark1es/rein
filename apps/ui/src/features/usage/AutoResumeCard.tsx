@@ -11,9 +11,10 @@ import {
   MenuItem,
   MenuTrigger,
 } from "@/components/ui/menu";
-import { HeldButton } from "@/components/ui/tooltip";
+import { HeldButton } from "@/components/ui/tips";
 import type { FailoverOptions, HarnessKind } from "@/gen";
 import { useNow } from "@/hooks/use-now";
+import { usePress } from "@/hooks/use-press";
 import { harnessLabel } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
 import { useApp } from "@/lib/store/appStore";
@@ -48,6 +49,7 @@ export function AutoResumeCards({
   const threads = useApp((state) => state.threads);
   const thread = threadId ? threads[threadId] : undefined;
   const { t } = useTranslation("usage");
+  const press = usePress();
 
   // A thread can open without ever visiting Usage, so the schedule list is
   // fetched lazily as soon as the summary says one is armed.
@@ -125,7 +127,9 @@ export function AutoResumeCards({
                 type="button"
                 className="q-resume-act primary"
                 disabled={state !== undefined}
-                onClick={() => void resumeNow(schedule.thread_id)}
+                {...press.button(JSON.stringify([schedule.thread_id, schedule.resume_at]), {
+                  onClick: () => void resumeNow(schedule.thread_id),
+                })}
               >
                 <SwapLabel
                   labels={[t("resume.resumeNow"), t("resume.resuming")]}

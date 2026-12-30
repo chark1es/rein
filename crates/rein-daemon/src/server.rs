@@ -1002,7 +1002,13 @@ async fn secure_mcp_handler(State(state): State<AppState>, ws: WebSocketUpgrade)
 }
 
 /// Unauthenticated liveness response.
-pub async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
+pub async fn healthz(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    if query.get("probe").is_some_and(|probe| probe == "1") {
+        return Json(json!({ "status": "ok", "version": crate::version() }));
+    }
     let threads = state.manager.list_threads(&Default::default()).await.len();
     let active_turns = state.manager.active_turn_count().await;
     let running_installs = state.harness_versions.machine_installs().in_flight();
@@ -1758,6 +1764,7 @@ struct Connection {
     last_seq: Arc<AtomicU64>,
     device: Option<DeviceInfo>,
     viewer_id: crate::terminal::ViewerId,
+    paste_budget: Arc<Semaphore>,
     tx: mpsc::Sender<Outbound>,
     /// Who opened this session, for the remote audit trail.
     origin: SessionOrigin,
@@ -2351,6 +2358,7 @@ async fn handle_socket<S, E>(
         last_seq,
         device: None,
         viewer_id,
+        paste_budget: Arc::new(Semaphore::new(crate::terminal::session::INPUT_QUEUE_BYTES)),
         tx: tx.clone(),
         origin,
         watches: HashMap::new(),
@@ -3195,6 +3203,10 @@ impl Connection {
                             local_servers: true,
                             home_widgets: true,
                             local_speech: true,
+                            local_speech_partials: true,
+                            local_speech_guard: true,
+                            speech_epochs: true,
+                            speech_destinations: true,
                             project_folders: true,
                             voice_words: true,
                             browser_agent: true,
@@ -3231,6 +3243,8 @@ impl Connection {
                             daemon_now: Some(chrono::Utc::now()),
                             mcp_edits: true,
                             thread_tail: true,
+                            terminal_paste: true,
+                            terminal_paste_ack: true,
                             workspace_updates: true,
                             long_push: true,
                             idempotent_actions: true,
@@ -3721,11 +3735,18 @@ impl Connection {
                     let terminals = Arc::clone(&self.state.terminals);
                     let viewer_id = self.viewer_id;
                     let limit = self.frame_limit();
-                    let viewer = Viewer::for_connection(
+                    let mut viewer = Viewer::for_connection(
                         self.tx.clone(),
                         limit,
                         snapshot_parts.unwrap_or(false),
                     );
+                    let devices = Arc::clone(&self.state.devices);
+                    let origin = self.origin.clone();
+                    viewer.paste_budget = Arc::clone(&self.paste_budget);
+                    viewer.input_allowed = Box::new(move || {
+                        crate::remote::authorize_scope(&devices, &origin, PairScope::Terminal)
+                            .is_ok()
+                    });
                     match tokio::task::spawn_blocking(move || {
                         terminals.attach(
                             &terminal_id,
@@ -4190,6 +4211,20 @@ impl Connection {
         match frame.kind {
             // A viewer typing into a PTY.
             BinaryKind::PtyInput => {
+                // Only a new app requests this result. The response goes to
+                // this connection alone and echoes the exact final flag word.
+                let confirm = frame.seq >> 4 != 0 && matches!(frame.seq & 15, 10 | 12);
+                let result = |ok: bool| {
+                    Outbound::Binary(
+                        BinaryFrame {
+                            kind: BinaryKind::PtyPasteResult,
+                            stream_id: frame.stream_id,
+                            seq: frame.seq,
+                            payload: vec![u8::from(ok)],
+                        }
+                        .encode(),
+                    )
+                };
                 // Stream ids are small sequential integers, so possession of
                 // one proves nothing: the same scope a TerminalAttach needs,
                 // and a viewer this very connection attached, are required.
@@ -4198,6 +4233,9 @@ impl Connection {
                     &self.origin,
                     PairScope::Terminal,
                 ) {
+                    if confirm {
+                        return Some(result(false));
+                    }
                     return Some(Outbound::Text(binary_error_frame(seq, error)));
                 }
                 // `seq` is a flag word for input: bit 0 marks xterm's own
@@ -4208,7 +4246,7 @@ impl Connection {
                 // altogether and wrote the frame as ordinary input, which
                 // still works.
                 let reply = if frame.seq & rein_protocol::PTY_INPUT_REPLY == 0 {
-                    QueryReply::No
+                    QueryReply::input(frame.seq)
                 } else {
                     match rein_protocol::pty_input_reply_position(frame.seq) {
                         Some(position) => QueryReply::At {
@@ -4224,6 +4262,7 @@ impl Connection {
                     &frame.payload,
                     reply,
                 ) {
+                    accepted if confirm => Some(result(accepted.is_ok())),
                     Ok(()) => None,
                     Err(error) => Some(Outbound::Text(binary_error_frame(seq, error.into_proto()))),
                 }
@@ -4355,19 +4394,27 @@ impl Connection {
         limits: ReplayLimits,
     ) -> Result<ResponseBody, ProtoError> {
         let manager = &self.state.manager;
+        // Queue behind a replay on this connection before reserving a
+        // reader. Never wait for either while excluding appends.
+        let gate = if since_seq.is_some() {
+            Some(self.replay_gate.write().await)
+        } else {
+            None
+        };
+        let journal_error = |error: crate::journal::JournalError| {
+            crate::threads::ManagerError::Internal(error.to_string()).into_proto()
+        };
+        let read = manager
+            .subscription_journal()
+            .reserve_head()
+            .await
+            .map_err(journal_error)?;
+        let guard = manager.lock_append().await;
+        let head = read.await.map_err(journal_error)?;
         let Some(since) = since_seq else {
-            // The append lock is held until the connection is live: an event
-            // appended after the head is read cannot land before `ready` and
-            // be skipped. This arm reads one row, so the hold is short.
-            let guard = manager.lock_append().await;
-            let head = manager.journal_head().await;
-            let replay_through = match head {
-                Ok(head) => head,
-                Err(error) => {
-                    drop(guard);
-                    return Err(error.into_proto());
-                }
-            };
+            // Keep the lane until live so an append cannot fall between
+            // the head and ready. The reader is already free.
+            let replay_through = head;
             #[cfg(test)]
             if let Some(pause) = &limits.pause {
                 pause.head_fixed.notify_one();
@@ -4384,14 +4431,7 @@ impl Connection {
             });
         };
 
-        // Taken before the head: a live event above it cannot be forwarded
-        // until the replay below it is queued.
-        let gate = self.replay_gate.write().await;
-        let head = {
-            let _append = manager.lock_append().await;
-            manager.journal_head().await
-        };
-        let head = head.map_err(crate::threads::ManagerError::into_proto)?;
+        drop(guard);
         #[cfg(test)]
         if let Some(pause) = &limits.pause {
             pause.head_fixed.notify_one();
@@ -7017,6 +7057,7 @@ mod tests {
         };
         let daemon = crate::daemon::DaemonBuilder::new(config)
             .with_local_host(HostId::new("host_replay_test"), "replay test")
+            .with_harness_homes(data.path().join("claude"), data.path().join("codex"))
             .without_title_agents()
             .with_catalog(Arc::new(crate::harnesses::StaticHarnessCatalog::with(
                 Arc::new(rein_harness::FakeHarness::new()),
@@ -7032,6 +7073,25 @@ mod tests {
             .await
             .expect("create thread");
         (data, state, thread.thread_id)
+    }
+
+    #[tokio::test]
+    async fn ssh_probe_never_waits_for_a_thread_record() {
+        let (_data, state, thread) = replay_fixture().await;
+        let held = state.manager.hold_thread_record(&thread).await.unwrap();
+        let Json(probe) = within(
+            "SSH probe",
+            healthz(
+                State(state.clone()),
+                Query(HashMap::from([("probe".into(), "1".into())])),
+            ),
+        )
+        .await;
+        assert_eq!(probe, json!({"status":"ok", "version":crate::version()}));
+        drop(held);
+        let Json(diagnostics) = healthz(State(state), Query(HashMap::new())).await;
+        assert_eq!(diagnostics["threads"], 1);
+        assert!(diagnostics["active_turns"].is_number());
     }
 
     /// A new thread on [`replay_fixture`]'s host.
@@ -7266,7 +7326,7 @@ mod tests {
             "the message waits"
         );
         tokio::time::timeout(Duration::from_secs(3), async {
-            let Json(health) = healthz(State(state.clone())).await;
+            let Json(health) = healthz(State(state.clone()), Query(HashMap::new())).await;
             assert_eq!(health["threads"], 1);
             let mut socket = LiveSocket::open(&state).await;
             socket.send(
@@ -7659,6 +7719,7 @@ mod tests {
             last_seq: Arc::new(AtomicU64::new(0)),
             device: None,
             viewer_id: state.terminals.next_viewer_id(),
+            paste_budget: Arc::new(Semaphore::new(crate::terminal::session::INPUT_QUEUE_BYTES)),
             tx: tx.clone(),
             origin: SessionOrigin::local(),
             watches: HashMap::new(),
@@ -7822,6 +7883,29 @@ mod tests {
         .await
         .expect("a close frame");
         assert_eq!(closed, stream_id);
+    }
+
+    #[tokio::test]
+    async fn refused_paste_results_name_the_stream_and_paste_only_when_requested() {
+        let (_data, state, _thread) = replay_fixture().await;
+        let (mut connection, _rx) = replay_connection(&state, 8);
+        for seq in [26, 28] {
+            let bytes = BinaryFrame::new(BinaryKind::PtyInput, 99, seq).encode();
+            let Some(Outbound::Binary(reply)) = connection.handle_binary(&bytes) else {
+                panic!("missing paste result")
+            };
+            let frame = BinaryFrame::decode(&reply).unwrap();
+            assert_eq!(frame.kind, BinaryKind::PtyPasteResult);
+            assert_eq!(
+                (frame.stream_id, frame.seq, frame.payload),
+                (99, seq, vec![0])
+            );
+        }
+        let old = BinaryFrame::new(BinaryKind::PtyInput, 99, 22).encode();
+        assert!(matches!(
+            connection.handle_binary(&old),
+            Some(Outbound::Text(_))
+        ));
     }
 
     #[tokio::test]
@@ -8874,6 +8958,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn import_scan_and_start_leave_the_connection_free_and_recheck_the_grant() {
+        let (data, state, _) = replay_fixture().await;
+        let root = std::fs::canonicalize(data.path()).unwrap();
+        let dir = root.join("claude/projects/app");
+        std::fs::create_dir_all(&dir).unwrap();
+        let prompt = serde_json::json!({"type":"user","cwd":root,"sessionId":"s","message":{"content":"Hello"}});
+        std::fs::write(dir.join("s.jsonl"), format!("{prompt}\n")).unwrap();
+        let host = state.hosts.local_id().clone();
+        let viewer = [53; 32];
+        state
+            .devices
+            .insert_scoped(
+                "import-client",
+                viewer,
+                vec![PairScope::View, PairScope::Approve],
+            )
+            .unwrap();
+        let (mut conn, mut rx) = replay_connection(&state, 1);
+        conn.origin = SessionOrigin::secure(viewer);
+        let mut events = state.import.subscribe();
+        // Neither reply can enter the queue until the grant is gone.
+        let held = conn.tx.clone().reserve_owned().await.unwrap();
+        for (id, body) in [
+            (1, ClientRequest::ScanSessionImports { host: host.clone() }),
+            (
+                2,
+                ClientRequest::ImportSessions {
+                    host: host.clone(),
+                    projects: vec![format!("path:{}", root.display())],
+                    submission_id: None,
+                },
+            ),
+        ] {
+            let request = serde_json::to_string(&ClientFrame { id, body }).unwrap();
+            assert!(conn.handle_text(&request).await.is_none());
+        }
+        let status = ClientFrame {
+            id: 3,
+            body: ClientRequest::SessionImportStatus { host },
+        };
+        assert!(
+            conn.handle_text(&serde_json::to_string(&status).unwrap())
+                .await
+                .is_some()
+        );
+        within("the accepted import", events.recv()).await.unwrap();
+        state.devices.remove("import-client").1.unwrap();
+        drop(held);
+        for _ in 0..2 {
+            let Some(Outbound::Text(text)) = within("refused import reply", rx.recv()).await else {
+                panic!("expected a grant refusal");
+            };
+            assert!(
+                matches!(
+                    serde_json::from_str::<ServerFrame>(&text).unwrap(),
+                    ServerFrame::Response {
+                        result: Err(ProtoError {
+                            code: ProtoErrorCode::Forbidden,
+                            ..
+                        }),
+                        ..
+                    }
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn listing_mcp_tools_uses_the_bounded_read_queue_while_stop_stays_inline() {
         let (_data, state, thread_id) = replay_fixture().await;
         let (mut connection, mut rx) = replay_connection(&state, 2);
@@ -9845,6 +9998,41 @@ mod tests {
             panic!("the connection closed before frame {seq}");
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn waiting_subscriptions_leave_the_append_lane_free() {
+        let (_data, state, thread_id) = replay_fixture().await;
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            readers.push(
+                state
+                    .manager
+                    .subscription_journal()
+                    .reserve_head()
+                    .await
+                    .unwrap(),
+            );
+        }
+        let (live, _live_rx) = replay_connection(&state, 256);
+        let (replay, _replay_rx) = replay_connection(&state, 256);
+        let mut live = std::pin::pin!(live.subscribe(None, true));
+        let mut replay = std::pin::pin!(replay.subscribe(Some(0), true));
+        assert!(futures::poll!(&mut live).is_pending());
+        assert!(futures::poll!(&mut replay).is_pending());
+        let seq = within(
+            "append with every reader busy",
+            state
+                .manager
+                .append_wire_only(&thread_id, filler(&thread_id, 1, 8)),
+        )
+        .await
+        .unwrap();
+        drop(readers);
+        // The query starts after reservation, not when subscribe was called.
+        for answer in [live.await.unwrap(), replay.await.unwrap()] {
+            assert!(boundary(&answer).0 >= seq);
+        }
     }
 
     #[tokio::test]

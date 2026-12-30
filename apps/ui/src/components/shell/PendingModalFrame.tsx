@@ -9,8 +9,8 @@ import {
   useRef,
 } from "react";
 import { useTranslation } from "react-i18next";
-
 import { useIsPhone } from "@/hooks/use-media-query";
+import { focusOpener } from "@/lib/focus";
 import { cn } from "@/lib/utils";
 
 const FOCUSABLE_SELECTOR = [
@@ -70,9 +70,7 @@ export function PendingModalFrame({
     const previous = previousRef.current;
     previousRef.current = null;
     onCloseRef.current();
-    if (previous?.isConnected) {
-      previous.focus({ preventScroll: true });
-    }
+    if (previous?.isConnected) focusOpener(previous);
   };
   const dismissRef = useRef(dismiss);
   dismissRef.current = dismiss;

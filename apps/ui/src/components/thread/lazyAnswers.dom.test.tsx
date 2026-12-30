@@ -7,10 +7,12 @@ vi.mock("./ApprovalAnswer", () => {
   throw new TypeError("Failed to fetch dynamically imported module");
 });
 
+import { ensureNamespaces } from "@/lib/i18n";
 import type { ApprovalItem } from "@/lib/store/projection";
-
 import { PlanBody, QuestionFields } from "./lazyAnswers";
 import type { QuestionDraft } from "./questionDraft";
+
+await ensureNamespaces(["thread"]);
 
 beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => {});
@@ -61,7 +63,7 @@ describe("approval answers without their chunk", () => {
   it("still lets a pending question be answered", async () => {
     const onSend = vi.fn();
     const questions = draft();
-    render(<QuestionFields draft={questions} disabled={false} onSend={onSend} />);
+    render(<QuestionFields about="q" draft={questions} disabled={false} onSend={onSend} />);
     await flush();
     expect(document.querySelector("[data-answer-fallback]")).not.toBeNull();
     expect(screen.getByText("Which port should the server use?")).toBeTruthy();
@@ -105,7 +107,9 @@ describe("approval answers without their chunk", () => {
         return this.complete;
       },
     };
-    const { rerender } = render(<QuestionFields draft={oneTap} disabled={false} onSend={onSend} />);
+    const { rerender } = render(
+      <QuestionFields about="q" draft={oneTap} disabled={false} onSend={onSend} />,
+    );
     await flush();
     // The choices are on screen and answer with the agent's own ids.
     fireEvent.click(screen.getByRole("button", { name: "Not yet" }));
@@ -114,7 +118,7 @@ describe("approval answers without their chunk", () => {
     fireEvent.change(screen.getByPlaceholderText("Or answer in your own words"), {
       target: { value: "after lunch" },
     });
-    rerender(<QuestionFields draft={oneTap} disabled={false} onSend={onSend} />);
+    rerender(<QuestionFields about="q" draft={oneTap} disabled={false} onSend={onSend} />);
     expect(screen.queryByRole("button", { name: "Send answer" })).toBeNull();
     const field = screen.getByPlaceholderText("Or answer in your own words");
     fireEvent.keyDown(field, { key: "Enter", keyCode: 229 });

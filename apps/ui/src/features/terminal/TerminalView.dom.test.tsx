@@ -45,46 +45,53 @@ vi.mock("@/lib/toast", async (importOriginal) => ({
 
 // Stands in for the controller: like the real one it opens xterm inside the
 // element and points xterm's input at the description it was given.
-vi.mock("./terminal-controller", () => ({
-  TerminalController: class {
-    async start(options: {
-      element: HTMLElement;
-      inputDescribedBy?: string;
-      onStatus?: (status: { phase: string }) => void;
-    }) {
-      const input = document.createElement("textarea");
-      input.setAttribute("aria-label", "Terminal input");
-      if (options.inputDescribedBy) {
-        input.setAttribute("aria-describedby", options.inputDescribedBy);
+vi.mock("./terminal-controller", async () => {
+  const { TerminalClipboard } = await import("./terminal-clipboard");
+  return {
+    TerminalController: class {
+      clipboard = new TerminalClipboard((text) => this.paste(text));
+      async start(options: {
+        element: HTMLElement;
+        inputDescribedBy?: string;
+        onStatus?: (status: { phase: string }) => void;
+      }) {
+        const input = document.createElement("textarea");
+        input.setAttribute("aria-label", "Terminal input");
+        if (options.inputDescribedBy) {
+          input.setAttribute("aria-describedby", options.inputDescribedBy);
+        }
+        options.element.append(input);
+        controllers.onStatus = options.onStatus ?? null;
+        controllers.options = options as unknown as typeof controllers.options;
+        controllers.starts += 1;
       }
-      options.element.append(input);
-      controllers.onStatus = options.onStatus ?? null;
-      controllers.options = options as unknown as typeof controllers.options;
-      controllers.starts += 1;
-    }
-    armCtrl(armed: boolean): void {
-      controllers.armed.push(armed);
-    }
-    sendArrow(direction: string, ctrl: boolean): void {
-      controllers.arrows.push([direction, ctrl]);
-    }
-    setScreenReader(on: boolean): void {
-      controllers.screenReader.push(on);
-    }
-    clearSelection(): void {}
-    fit(): void {}
-    send(): void {}
-    paste(text: string): void {
-      controllers.pasted.push(text);
-    }
-    retryAttach = controllers.retryAttach;
-    dispose = controllers.dispose;
-  },
-}));
+      armCtrl(armed: boolean): void {
+        controllers.armed.push(armed);
+      }
+      sendArrow(direction: string, ctrl: boolean): void {
+        controllers.arrows.push([direction, ctrl]);
+      }
+      setScreenReader(on: boolean): void {
+        controllers.screenReader.push(on);
+      }
+      clearSelection(): void {}
+      fit(): void {}
+      send(): void {}
+      paste(text: string): void {
+        controllers.pasted.push(text);
+      }
+      retryAttach = controllers.retryAttach;
+      dispose() {
+        this.clipboard.cancel();
+        controllers.dispose();
+      }
+    },
+  };
+});
 
 import { TerminalView } from "./TerminalView";
 
-await ensureNamespaces(["commands", "settings"]);
+await ensureNamespaces(["commands", "settings", "thread"]);
 
 const client = {
   onStatus: () => () => undefined,
@@ -255,6 +262,28 @@ describe("TerminalView", () => {
     await screen.findByRole("textbox", { name: "Terminal input" });
     fireEvent.click(screen.getByRole("button", { name: "Paste" }));
     await waitFor(() => expect(toasts).toEqual(["Can’t read the clipboard"]));
+  });
+
+  it("cancels a pending key row paste across hide and controller replacement", async () => {
+    controllers.pasted.length = 0;
+    toasts.length = 0;
+    const read = Promise.withResolvers<string>();
+    Object.defineProperty(navigator, "clipboard", {
+      value: { readText: () => read.promise },
+      configurable: true,
+    });
+    const view = (active: boolean, host = "host_1") => (
+      <TerminalView client={client} threadId={null} host={host} cwd="/tmp" active={active} />
+    );
+    const { rerender } = render(view(true));
+    fireEvent.click(await screen.findByRole("button", { name: "Paste" }));
+    rerender(view(false));
+    rerender(view(true));
+    fireEvent.click(screen.getByRole("button", { name: "Paste" }));
+    rerender(view(true, "host_2"));
+    await act(async () => read.resolve("old command"));
+    expect(controllers.pasted).toEqual([]);
+    expect(toasts).toEqual(["Paste cancelled", "Paste cancelled"]);
   });
 
   it("pastes from the key row the way xterm pastes", async () => {

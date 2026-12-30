@@ -5,9 +5,13 @@ that opens it sees the same shell (ADR-007).
 
 ## How long a terminal lives
 
-Only the **X** on a terminal's tab ends it, on every device at once. Opening another thread, Inbox or
-Settings, reloading or closing the app, and losing the connection all leave it running, with
-whatever runs in it. When you come back to the thread, on this device or another, its running
+The **X** on a terminal's tab asks before ending the shell and its jobs on every device. **Cancel**
+has focus first. A shell that is still opening gets the same question. A tab whose shell has ended
+goes away immediately. The **X** on the panel just hides it.
+
+Opening another thread, Inbox or Settings, reloading or closing the app, and losing the connection
+all leave the shell and its jobs running, even if you leave while the shell is still opening.
+When you come back to the thread, on this device or another, its running
 terminals are there as tabs, on the one you had in front (after a reload, the newest). A device
 only takes part in a terminal's size once it has shown its tab. Any device paired with terminal
 access can open, type in and close the terminals of a thread.
@@ -36,8 +40,27 @@ your other threads and terminals keep working. When more than 1 MiB is waiting, 
 input until the program catches up. Everything you send meanwhile, Ctrl+C too, waits behind the
 stuck paste until the program reads it; closing the terminal always works (ADR-206).
 
-When several devices view one terminal, a question the program asks the terminal (its size, its
-colours) gets exactly one answer (ADR-192).
+A paste belongs to the terminal where you asked for it. If you leave, hide the panel or interrupt
+the program while rein is reading the clipboard, a notice says the paste was cancelled. rein removes
+control characters from pasted or dropped text and lets you know when it does. Tabs and line breaks
+stay in the text. In a shell without bracketed paste, a line break can run a command.
+
+With an updated app and daemon, the shell receives the whole paste together. Typing on another
+device waits behind it. If the sending device disconnects before it finishes, or the transfer takes
+15 seconds, the daemon discards the unfinished paste and lets other input through. A paste must fit
+in the 1 MiB input queue, including any brackets. With an older daemon it must fit in one message
+(just under 512 KiB). Split longer text into smaller pastes (ADR-307).
+
+An updated app waits for the daemon to accept the paste before sending what you type after it,
+including Enter. If the paste is refused or the connection ends before confirmation, rein drops
+those waiting keys and shows a notice. The clipboard stays as it was. Check the line before
+trying again, since the shell might have received a paste whose confirmation was lost.
+
+When several devices view one terminal, a question the program asks the terminal (its cursor
+position, its colours) gets one answer, even when a device falls behind and gets a new copy of the
+screen (ADR-192, ADR-307). When you finish dragging a divider, rein sends the new grid size to the
+computer. The terminal uses the smallest width and height requested by its viewers, even when
+two devices change size together.
 
 ### Keys
 
@@ -60,9 +83,11 @@ applies to the next character you type or arrow you tap, so `Ctrl` then `c` inte
 - A web address opens in your browser. `localhost` means the terminal's computer, so it opens inside
   rein, like the same link in a message; hold `Ctrl` or `⌘` for your browser instead.
 - `path:line` (also `path(line,column)` and Python's `File "path", line n`) opens the file in the IDE
-  at that line, when the file is in the thread's workspace. Paths are read against the workspace, not
-  the folder you have changed to, and files Git ignores are not linked. A full path under a workspace
-  whose name has spaces is read whole, without quotes too. The phone has no IDE, so it
+  at that line, when the file is in the thread's workspace. Paths with spaces can be quoted, with
+  the position inside or outside the quotes (`"my dir/index.ts:12"` or `"my dir/index.ts":12`).
+  Paths are read against the workspace root. Files Git ignores are not linked. A full path under
+  a workspace whose name has spaces is read whole, without quotes too. Signs such as `#`, `?`, `%` and
+  brackets are part of a name. The phone has no IDE, so it
   links no files.
 - Select output and choose **Add to chat** to put it in the thread's draft as a code block. In the IDE,
   where the composer is not on screen, a short notice says so.
@@ -136,7 +161,8 @@ affected.
 
 A program that asks the terminal a question before your device has attached (its device type or
 cursor position) is answered by the daemon, the way xterm.js would answer it. Once a device has
-attached, that device answers.
+attached, that device normally answers. When it skips output while catching up, the daemon can
+answer from the cursor position at the time the program asked.
 
 On macOS and Linux the daemon watches the shell itself, so `exit` is reported within about half a
 second even when a background job you started is still running; that job is then ended, as when

@@ -73,6 +73,7 @@ import {
 } from "@/lib/platform/sessionState";
 import { listenOnShell } from "@/lib/platform/tauri";
 import { AUTH_CALLBACK_ROUTE, isAuthCallbackPath, safeReturnTo, withBase } from "@/lib/router";
+import { clearSearchHistory } from "@/lib/searchHistory";
 import { forgetSpareBytes } from "@/lib/spareBytes";
 import {
   bringMachineToFront,
@@ -87,11 +88,14 @@ import {
   restartConnection,
 } from "@/lib/store/appStore";
 import {
+  type AskedAccount,
+  askedAccount,
   forgetRemovedMachines,
   forgetSavedTarget,
   forgetSavedThreads,
 } from "@/lib/store/cache/instance";
 import { onComputerNamed } from "@/lib/store/computerNamed";
+import { setAccountKeys } from "@/lib/store/keptComputers";
 import { LOCAL_MACHINE, machineIdOf as machineIdOfKey, machineKeyFor } from "@/lib/store/machines";
 import { runAccountTeardowns } from "./accountTeardown";
 import {
@@ -1242,7 +1246,7 @@ export async function refresh(): Promise<boolean> {
     const fresh = machineReadIsFresh(read);
     if (fresh) {
       noteMachines(machines);
-      forgetGoneMachines(machines, linked);
+      forgetGoneMachines(machines, linked, read.account);
       refreshActiveAddresses(machines);
       followTrustedKey(client, machines, me.devices);
     }
@@ -1359,11 +1363,14 @@ type MachineRead = {
   switchChanges: number;
   presencePushes: number;
   namePushes: number;
+  /** Whose computers it asks for, by what this device keeps for them. */
+  account: AskedAccount | null;
 };
 
 function startMachineRead(): MachineRead {
   machineReadsStarted += 1;
-  return { seq: machineReadsStarted, switchChanges, presencePushes, namePushes };
+  const account = askedAccount();
+  return { seq: machineReadsStarted, switchChanges, presencePushes, namePushes, account };
 }
 
 /**
@@ -1466,7 +1473,7 @@ export function applyComputerName(machineId: string, name: string): void {
     machines.some((machine, index) => machine !== state.machines[index]) ||
     linkedMachines.some((machine, index) => machine !== state.linkedMachines[index]) ||
     devices.some((device, index) => device !== state.devices[index]);
-  const saved = readActiveRemote();
+  const saved = ownActiveRemote();
   if (saved?.machineId === machineId && saved.machineName !== name) {
     writeActiveRemote({ ...saved, machineName: name });
   }
@@ -1493,9 +1500,16 @@ function machineReadIsFresh(read: MachineRead): boolean {
  * (ADR-094). Only a complete answer prunes: without the linked list a
  * machine this device reaches through a link could look removed.
  */
-function forgetGoneMachines(machines: MachineSummary[], linked: LinkedMachines | null): void {
+function forgetGoneMachines(
+  machines: MachineSummary[],
+  linked: LinkedMachines | null,
+  asked: AskedAccount | null,
+): void {
   if (linked === null || !linked.supported) return;
-  forgetRemovedMachines([...machines, ...linked.machines].map((machine) => machine.id));
+  forgetRemovedMachines(
+    [...machines, ...linked.machines].map((machine) => machine.id),
+    asked,
+  );
 }
 
 /**
@@ -1550,8 +1564,8 @@ function patchHostSwitch(machineId: string, hostId: string, enabled: boolean): v
 
 /**
  * Leaves the active machine when its main host is switched off, from here or
- * from another device. This is the same clean disconnect as Disconnect, and it
- * also keeps a saved choice from reconnecting to it on the next start.
+ * from another device. It only disconnects, which also keeps a saved choice
+ * from reconnecting to it on the next start; nothing is forgotten.
  *
  * Only a switch Connect confirmed counts. While this device's own change to
  * the main host is still in flight the session stays, so a refused change
@@ -1573,7 +1587,13 @@ function leaveMachine(machineId: string, name: string): void {
   if (mockFixtures) {
     patch({ activeMachineId: null });
   } else {
-    forgetMachine();
+    // Off is not removed: this tab lets go of it, and everything kept of it
+    // stays, for when it is switched on again.
+    releaseMachine(machineKeyFor(machineId));
+    if (readActiveRemote()?.machineId === machineId) clearActiveRemote();
+    if (getRemoteState().activeMachineId === machineId) {
+      patch({ active: null, activeMachineId: null });
+    }
   }
   pushToast({
     variant: "info",
@@ -1613,7 +1633,7 @@ export async function refreshMachines(): Promise<boolean> {
     // says more; this answer would only take it back.
     if (!machineReadIsFresh(read)) return true;
     noteMachines(machines);
-    forgetGoneMachines(machines, linked);
+    forgetGoneMachines(machines, linked, read.account);
     refreshActiveAddresses(machines);
     patch({
       ...machinesPatch(machines, linked, read),
@@ -1710,13 +1730,23 @@ function readMachinesAgain(): void {
 }
 
 /**
+ * The record of the machine in use, while it names this tab's. All tabs share it,
+ * and writing it makes its machine this tab's: another tab's is that tab's to keep,
+ * also when this one uses none, as on this device's own computer.
+ */
+function ownActiveRemote(): ActiveRemote | null {
+  const active = readActiveRemote();
+  return active?.machineId === getRemoteState().activeMachineId ? active : null;
+}
+
+/**
  * Keeps the addresses of the machine in use current. The transport reads them
  * again on every re-dial (ADR-091), so a daemon that moved to a new address
  * is reached without a reconnect. Only the addresses change here: the rest of
  * the record (key, name, presence) has its own writers.
  */
 export function refreshActiveAddresses(machines: readonly MachineSummary[]): void {
-  const active = readActiveRemote();
+  const active = ownActiveRemote();
   if (!active) return;
   const machine = machines.find((candidate) => candidate.id === active.machineId);
   if (!machine) return;
@@ -1744,7 +1774,7 @@ function followTrustedKey(
   devices: ConnectDevice[],
 ): void {
   if (mockFixtures) return;
-  const active = readActiveRemote();
+  const active = ownActiveRemote();
   if (!active || !sameConnectUrl(active.connectUrl, client.connectUrl)) return;
   const machine = machines.find((candidate) => candidate.id === active.machineId);
   if (machine?.account_trusted !== true) return;
@@ -2172,6 +2202,8 @@ function endLocalSession(): void {
   void forgetSavedThreads();
   // Drafts keep their references, but forget the file bytes.
   forgetSpareBytes();
+  // What was searched for names threads of this account (ADR-321).
+  clearSearchHistory();
   forgetMachineSessions(knownMachineIds());
   clearTicketMachines();
   claimedMachines.clear();
@@ -2439,6 +2471,21 @@ function publishedKey(devices: ConnectDevice[], machine: MachineSummary): string
   }
 }
 
+// Whose daemon has which key, for telling one computer from two (ADR-323). An entry
+// that never had a daemon is no computer yet.
+setAccountKeys(() => {
+  const { phase, lastSyncAt, machines, linkedMachines, devices } = remoteStore.getState();
+  if (phase !== "signed_in" || lastSyncAt === null) return null;
+  return new Map(
+    [...machines, ...linkedMachines]
+      .filter((machine) => machine.daemon_device_id !== null)
+      .map((machine) => {
+        const key = publishedKey(devices, machine) ?? remoteDescriptor(machine.id)?.daemonNoiseKey;
+        return [`machine:${machine.id}`, key?.toLowerCase() ?? null];
+      }),
+  );
+});
+
 /** The one read that begins the allowlist, shared by everyone waiting on it. */
 let beginning: Promise<void> | null = null;
 
@@ -2683,8 +2730,10 @@ export async function activateMachine(machineId: string): Promise<boolean> {
  * computer comes to the front. It stays on the account and on every other
  * device; Settings → Hosts offers to add it back.
  */
-export function forgetMachine(): void {
-  const machineId = readActiveRemote()?.machineId;
+export function forgetMachine(
+  /** The one the person was shown: another tab may use another one. */
+  machineId = getRemoteState().activeMachineId ?? readActiveRemote()?.machineId,
+): void {
   if (!machineId) {
     clearActiveRemote();
     patch({ active: null, activeMachineId: null });

@@ -31,9 +31,10 @@ import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
 import { closeGroupDialog, useGroupDialog } from "@/features/threads/groupDialogs";
 import { askToRunSetup, useSetupAsked } from "@/features/worktrees/worktreeSetup";
 import { useIsPhone } from "@/hooks/use-media-query";
-import { ensureNamespaces, type Namespace } from "@/lib/i18n";
+import { focusOpener } from "@/lib/focus";
+import { type Namespace, namespaceLoads } from "@/lib/i18n";
 import { useBackLayer } from "@/lib/platform/backStack";
-import { loadAhead } from "@/lib/platform/staleChunks";
+import { followImport, reloadPage } from "@/lib/platform/staleChunks";
 import { closeNewThread } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { RegionBoundary } from "./ErrorBoundaries";
@@ -100,40 +101,40 @@ export function lazyPane<P>(
   namespaces: readonly Namespace[] = [],
 ): LazyPane<P> {
   let ready: ComponentType<P> | null = null;
-  let inFlight: Promise<ComponentType<P>> | null = null;
-  // Somebody waits for the code that is on its way.
-  let wanted = false;
+  /** The load on its way, and whether somebody waits for it by now. */
+  let inFlight: { code: Promise<ComponentType<P>>; wanted: boolean } | null = null;
+  const start = () => {
+    const attempt = { wanted: false };
+    const code = (async () => load())();
+    const texts = namespaceLoads(namespaces);
+    for (const part of [code, ...texts]) followImport(part, () => attempt.wanted);
+    const all = (async () => {
+      let loaded: ComponentType<P> | undefined;
+      try {
+        [loaded] = await Promise.all([code, ...texts]);
+      } catch (error) {
+        throw new PaneLoadError(error);
+      }
+      // Vite resolves a failed import to nothing once a reload is under way.
+      if (!loaded) throw new PaneLoadError(undefined);
+      ready = loaded;
+      return loaded;
+    })();
+    const started = Object.assign(attempt, { code: all });
+    all.catch(() => {
+      if (inFlight === started) inFlight = null;
+    });
+    return started;
+  };
   const imported = (): Promise<ComponentType<P>> => {
     if (ready) return Promise.resolve(ready);
-    if (!inFlight) {
-      const attempt = (async () => {
-        let loaded: ComponentType<P> | undefined;
-        try {
-          const [component] = await Promise.all([load(), ensureNamespaces(namespaces)]);
-          loaded = component;
-        } catch (error) {
-          throw new PaneLoadError(error);
-        }
-        // Vite resolves a failed import to nothing once a reload is under way.
-        if (!loaded) throw new PaneLoadError(undefined);
-        ready = loaded;
-        return loaded;
-      })();
-      inFlight = attempt;
-      attempt.catch(() => {
-        if (inFlight !== attempt) return;
-        inFlight = null;
-        // After whoever loaded ahead has looked at it.
-        queueMicrotask(() => {
-          if (inFlight === null) wanted = false;
-        });
-      });
-    }
-    return inFlight;
+    inFlight ??= start();
+    return inFlight.code;
   };
   const demanded = (): Promise<ComponentType<P>> => {
-    wanted = true;
-    return imported();
+    const code = imported();
+    if (inFlight) inFlight.wanted = true;
+    return code;
   };
   let pending: LazyExoticComponent<ComponentType<P>> = lazy(async () => ({
     default: await demanded(),
@@ -157,7 +158,7 @@ export function lazyPane<P>(
       pending = lazy(async () => ({ default: await demanded() }));
     },
     preload: async () => {
-      if (!ready) await loadAhead(imported(), () => wanted);
+      await imported();
     },
   };
 }
@@ -239,10 +240,11 @@ export function savesData(): boolean {
  * (docs/performance.md).
  */
 export const PANE_NAMESPACES = {
-  ide: ["ide", "dialogs", "composer", "memory", "instructions", "pullRequests", "issues"],
+  ide: ["thread", "ide", "dialogs", "composer", "memory", "instructions", "pullRequests", "issues"],
   usage: ["usage", "dialogs"],
-  terminal: ["commands"],
+  terminal: ["thread", "commands"],
   settings: [
+    "thread",
     "settings",
     "commands",
     "dialogs",
@@ -254,12 +256,12 @@ export const PANE_NAMESPACES = {
     "secrets",
     "sync",
   ],
-  threadExtras: ["dialogs"],
-  pullRequests: ["pullRequests", "dialogs"],
-  issues: ["issues", "dialogs"],
+  threadExtras: ["thread", "dialogs"],
+  pullRequests: ["thread", "pullRequests", "dialogs"],
+  issues: ["thread", "issues", "dialogs"],
   mcpPage: ["library", "dialogs", "settings"],
   skillsPage: ["library", "dialogs", "settings"],
-  workflowsPage: ["workflows", "settings"],
+  workflowsPage: ["thread", "workflows", "settings"],
   memory: ["memory", "dialogs", "settings"],
   pairing: ["pairing", "settings"],
   addComputer: ["pairing", "settings"],
@@ -267,11 +269,12 @@ export const PANE_NAMESPACES = {
   sshComputers: ["ssh"],
   approveComputer: ["pairing", "settings"],
   welcome: ["welcome", "settings", "dialogs"],
-  rightPanel: ["ide", "preview", "dialogs", "memory", "composer"],
-  previewPanel: ["preview", "ide"],
-  browser: ["browser", "preview", "composer"],
+  rightPanel: ["thread", "ide", "preview", "dialogs", "memory", "composer"],
+  previewPanel: ["thread", "preview", "ide"],
+  browser: ["thread", "browser", "preview", "composer"],
   devicePanel: ["devices"],
   threadPane: [
+    "thread",
     "composer",
     "dialogs",
     "commands",
@@ -284,7 +287,7 @@ export const PANE_NAMESPACES = {
     "secrets",
     "navigation",
   ],
-  newThreadView: ["composer", "dialogs", "commands", "navigation"],
+  newThreadView: ["thread", "composer", "dialogs", "commands", "navigation"],
   conversationWindowAway: ["navigation"],
 } as const satisfies Record<string, readonly Namespace[]>;
 
@@ -449,13 +452,13 @@ export function returnFocusIfLost(opener: HTMLElement | null): number | undefine
   return window.setTimeout(() => {
     const active = document.activeElement;
     if (opener.isConnected && (!active || active === document.body)) {
-      opener.focus({ preventScroll: true });
+      focusOpener(opener);
     }
   });
 }
 
 /** Reloads the page; replaced in tests. */
-export const pageReload = { run: () => window.location.reload() };
+export const pageReload = { run: () => reloadPage() };
 
 type BoundaryProps = {
   /** What fills the screen's place when its code did not load. */
@@ -498,7 +501,11 @@ export class PaneLoadBoundary extends Component<BoundaryProps, BoundaryState> {
     this.props.retry().then(
       () =>
         this.setState((state) => ({ error: null, attempt: state.attempt + 1, retrying: false })),
-      () => pageReload.run(),
+      () => {
+        pageReload.run();
+        // The person may have stayed: Retry works again.
+        this.setState({ retrying: false });
+      },
     );
   };
 
@@ -661,7 +668,7 @@ export function UsagePage() {
  * thread screen around it.
  */
 export function TerminalPanel(props: ComponentProps<typeof terminal.current>) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   // On a phone the terminal covers the thread, from the press that opens it:
   // Back closes it, whether its code is here yet or not (ADR-260).
   useBackLayer(useIsPhone() && !props.hidden, props.onClose);
@@ -740,7 +747,7 @@ export function SettingsPage(props: { section?: string | undefined }) {
  * person sees their click land.
  */
 export function ThreadExtrasDialogs() {
-  const { t } = useTranslation(["sidebar", "thread"]);
+  const { t } = useTranslation(["sidebar", "threadShell"]);
   const moving = useMovingThread();
   const computer = useComputerMove();
   const asking = useSideChatAsk();
@@ -753,9 +760,9 @@ export function ThreadExtrasDialogs() {
     : moving
       ? t("sidebar:extras.moveTitle")
       : asking
-        ? t("thread:sideChat.askTitle")
+        ? t("threadShell:sideChat.askTitle")
         : setup
-          ? t("thread:worktreeSetup.title")
+          ? t("threadShell:worktreeSetup.title")
           : grouping?.kind === "rename"
             ? t("sidebar:groups.renameDialog.title")
             : grouping?.kind === "unpin"
@@ -806,7 +813,7 @@ export function ThreadExtrasDialogs() {
  * the same namespaces.
  */
 export function ProjectConfigReviewDialog() {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const reviewing = useProjectConfigState((state) => state.reviewing !== null);
   const opener = useModalOpener(reviewing);
   if (!reviewing) return null;
@@ -843,7 +850,7 @@ export function ProjectConfigReviewDialog() {
 }
 
 export function ThreadPane(props: ComponentProps<typeof threadPane.current>) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const frame = (body: ReactNode) => (
     <main className="q-main" aria-label={t("pane.loading")}>
       <PhoneThreadBar />
@@ -1176,7 +1183,7 @@ export function WelcomePage() {
 }
 
 export function RightPanel(props: ComponentProps<typeof rightPanel.current>) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const frame = (body: ReactNode) => (
     <aside className="q-rp" aria-label={t("panel.label")}>
       {body}
@@ -1200,7 +1207,7 @@ export function RightPanel(props: ComponentProps<typeof rightPanel.current>) {
 }
 
 export function PreviewPanel(props: ComponentProps<typeof previewPanel.current>) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const frame = (body: ReactNode) => (
     <main className="q-main" aria-label={t("panel.preview")}>
       {body}
@@ -1225,7 +1232,7 @@ export function PreviewPanel(props: ComponentProps<typeof previewPanel.current>)
 
 /** The Browser tab (ADR-148): its code, page runtime and words load on first use. */
 export function BrowserPane(props: ComponentProps<typeof browserPane.current>) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const frame = (body: ReactNode) => (
     <section className="flex min-h-0 flex-1 flex-col" aria-label={t("panel.browser")}>
       {body}

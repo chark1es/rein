@@ -2271,6 +2271,27 @@ async fn a_bogus_position_cannot_claim_a_real_answer() {
     drop(cwd);
 }
 
+/// The unpositioned reply must correspond to a question this viewer
+/// really received. Let cat output that question before sending the reply.
+async fn legacy_viewer_with_query(
+    manager: &Arc<TerminalManager>,
+    terminal: &TerminalInfo,
+) -> (
+    u64,
+    mpsc::Receiver<Outbound>,
+    rein_daemon::terminal::Attached,
+) {
+    let (id, mut rx, attached) = attach_viewer_declaring(manager, terminal, true, false);
+    manager
+        .input_by_stream(terminal.stream_id, id, b"\x1b[?12$p", QueryReply::No)
+        .unwrap();
+    read_until(&mut rx, manager, &terminal.terminal_id, id, |output| {
+        output.contains("\x1b[?12$p")
+    })
+    .await;
+    (id, rx, attached)
+}
+
 /// An old client is known to be old when it attaches, so the terminal is in
 /// the legacy single-owner mode from that moment, before any reply arrives.
 /// The first marked reply owns every answer; positioned replies from the owner
@@ -2278,7 +2299,7 @@ async fn a_bogus_position_cannot_claim_a_real_answer() {
 #[tokio::test]
 async fn an_old_client_keeps_one_reply_owner_until_it_detaches() {
     let (manager, terminal, cwd) = raw_cat_terminal().await;
-    let (first_id, _first_rx, first) = attach_viewer_declaring(&manager, &terminal, false, false);
+    let (first_id, _first_rx, first) = legacy_viewer_with_query(&manager, &terminal).await;
     mark_sent(&first, 10);
     let (second_id, mut second_rx, second) = attach_viewer(&manager, &terminal, true);
     mark_sent(&second, 10);
@@ -2356,7 +2377,7 @@ async fn an_old_client_keeps_one_reply_owner_until_it_detaches() {
 #[tokio::test]
 async fn mixed_versions_old_client_answers_first_writes_once() {
     let (manager, terminal, cwd) = raw_cat_terminal().await;
-    let (first_id, _first_rx, first) = attach_viewer_declaring(&manager, &terminal, false, false);
+    let (first_id, _first_rx, first) = legacy_viewer_with_query(&manager, &terminal).await;
     mark_sent(&first, 10);
     let (second_id, mut second_rx, second) = attach_viewer(&manager, &terminal, true);
     mark_sent(&second, 10);
@@ -2403,7 +2424,7 @@ async fn mixed_versions_old_client_answers_first_writes_once() {
 #[tokio::test]
 async fn mixed_versions_new_client_answers_first_writes_once() {
     let (manager, terminal, cwd) = raw_cat_terminal().await;
-    let (first_id, _first_rx, first) = attach_viewer_declaring(&manager, &terminal, false, false);
+    let (first_id, _first_rx, first) = legacy_viewer_with_query(&manager, &terminal).await;
     mark_sent(&first, 10);
     let (second_id, mut second_rx, second) = attach_viewer(&manager, &terminal, true);
     mark_sent(&second, 10);
@@ -2449,7 +2470,7 @@ async fn mixed_versions_new_client_answers_first_writes_once() {
 #[tokio::test]
 async fn a_rejected_reply_does_not_claim_the_legacy_owner() {
     let (manager, terminal, cwd) = raw_cat_terminal().await;
-    let (old_id, _old_rx, old) = attach_viewer_declaring(&manager, &terminal, false, false);
+    let (old_id, _old_rx, old) = legacy_viewer_with_query(&manager, &terminal).await;
     mark_sent(&old, 10);
     let (new_id, mut new_rx, new) = attach_viewer(&manager, &terminal, true);
     mark_sent(&new, 10);
@@ -2463,7 +2484,7 @@ async fn a_rejected_reply_does_not_claim_the_legacy_owner() {
         .input_by_stream(
             terminal.stream_id,
             old_id,
-            b"iOLD",
+            MODE_REPLY,
             QueryReply::Unpositioned,
         )
         .expect("the old client's valid reply is written");
@@ -2480,7 +2501,7 @@ async fn a_rejected_reply_does_not_claim_the_legacy_owner() {
     )
     .await;
     assert_eq!(
-        output.matches("iOLD").count(),
+        output.matches(WRITTEN_MODE_REPLY).count(),
         1,
         "a rejected claim must not suppress the old client's reply: {output:?}"
     );
@@ -2501,7 +2522,7 @@ async fn a_rejected_reply_does_not_claim_the_legacy_owner() {
 #[tokio::test]
 async fn another_legacy_viewer_cannot_reset_the_owner() {
     let (manager, terminal, cwd) = raw_cat_terminal().await;
-    let (owner_id, _owner_rx, owner) = attach_viewer_declaring(&manager, &terminal, false, false);
+    let (owner_id, _owner_rx, owner) = legacy_viewer_with_query(&manager, &terminal).await;
     mark_sent(&owner, 10);
     let (new_id, mut new_rx, new) = attach_viewer(&manager, &terminal, true);
     mark_sent(&new, 10);
@@ -2511,7 +2532,7 @@ async fn another_legacy_viewer_cannot_reset_the_owner() {
         .input_by_stream(
             terminal.stream_id,
             owner_id,
-            b"iOWNER",
+            MODE_REPLY,
             QueryReply::Unpositioned,
         )
         .expect("the old client owns the first reply");
@@ -2525,12 +2546,7 @@ async fn another_legacy_viewer_cannot_reset_the_owner() {
     // The new client's reply is the one that must be dropped: the owner is
     // unchanged and can still answer the query.
     manager
-        .input_by_stream(
-            terminal.stream_id,
-            new_id,
-            b"iNEW",
-            QueryReply::Unpositioned,
-        )
+        .input_by_stream(terminal.stream_id, new_id, b"iNEW", at(3, 0))
         .expect("a non-owner's reply is dropped");
     manager
         .input_by_stream(terminal.stream_id, new_id, b"iHELLO", QueryReply::No)
@@ -2545,7 +2561,7 @@ async fn another_legacy_viewer_cannot_reset_the_owner() {
     )
     .await;
     assert_eq!(
-        output.matches("iOWNER").count(),
+        output.matches(WRITTEN_MODE_REPLY).count(),
         1,
         "the owner's reply stays the only one written: {output:?}"
     );

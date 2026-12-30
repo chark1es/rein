@@ -22,7 +22,7 @@ export function AnsweredQuestion({
   /** The thread and turn it was asked in, so its open state is its own. */
   scope: string;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation("threadShell");
   const [open, toggle] = useOpenRow(`${scope}|question|${item.approvalId}`);
   const detailId = useId();
   const structured = item.questions ?? [];

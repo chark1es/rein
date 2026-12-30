@@ -1,6 +1,6 @@
 import { type MouseEvent, type RefObject, useLayoutEffect } from "react";
 
-import { focusAfterPress, focusThreadBox } from "@/features/composer/autofocus";
+import { focusAfterPress, focusAgain } from "@/features/composer/autofocus";
 import { getState, togglePanel } from "@/lib/store/appStore";
 
 /**
@@ -18,16 +18,13 @@ function giveFocusBack(): void {
   cameFrom = null;
   // Something else took the focus meanwhile.
   if (document.activeElement !== null && document.activeElement !== document.body) return;
-  if (back?.isConnected) back.focus({ preventScroll: true });
-  if (document.activeElement !== document.body) return;
-  // The place is gone. In a conversation the message box is the way on.
-  focusThreadBox();
+  focusAgain(back);
 }
 
 /**
  * Closing the panel by key or by its button removes the element that had the
  * focus, which would leave the keyboard nowhere. It goes back to where it was
- * before it entered the panel, or to the message box when that is gone.
+ * before it entered the panel, or to the message box when that is gone or a button.
  */
 export function usePanelFocusReturn(panel: RefObject<HTMLElement | null>): void {
   useLayoutEffect(() => {

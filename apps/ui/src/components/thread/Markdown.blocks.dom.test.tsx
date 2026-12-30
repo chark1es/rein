@@ -2,8 +2,10 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import type { Components } from "react-markdown";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
+import { ensureNamespaces } from "@/lib/i18n";
 import { Markdown } from "./Markdown";
+
+await ensureNamespaces(["thread"]);
 
 beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => {});

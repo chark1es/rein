@@ -6,6 +6,7 @@
 //! endpoint, with the key it stores. The key never leaves this host, and the
 //! reply is only the text.
 
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rein_protocol::{
@@ -42,6 +43,14 @@ pub enum DictationError {
     /// The picked generator cannot transcribe right now.
     #[error("{0}")]
     NotConfigured(String),
+    /// The recording cannot be tied to the current speech setting.
+    #[error(
+        "the dictation choice changed or could not be verified. The recording stayed on this host"
+    )]
+    ChoiceChanged,
+    /// A retry is safe only after restoring the original generator and endpoint.
+    #[error("The dictation service or its address changed. The recording was not sent.")]
+    DestinationChanged,
     /// The recording cannot be sent.
     #[error("{0}")]
     InvalidAudio(String),
@@ -73,6 +82,14 @@ impl DictationError {
             Self::NotConfigured(_) => (
                 ProtoErrorCode::NotFound,
                 "Check the dictation generator and model in Settings → Voice.",
+            ),
+            Self::DestinationChanged => (
+                ProtoErrorCode::Conflict,
+                "Restore the original service and address in Settings, then try again.",
+            ),
+            Self::ChoiceChanged => (
+                ProtoErrorCode::Unsupported,
+                "Check Settings → Voice and record again with an up-to-date app.",
             ),
             Self::InvalidAudio(_) => (
                 ProtoErrorCode::InvalidRequest,
@@ -253,24 +270,60 @@ fn transcript_text(parsed: &serde_json::Value) -> Option<String> {
         .map(|text| text.trim().to_owned())
 }
 
+impl super::Store {
+    fn destination(&self) -> Option<&StoredGenerator> {
+        let id = self.dictation.generator_id.as_ref()?;
+        self.generators.iter().find(|generator| &generator.id == id)
+    }
+}
+
+// The app needs to recognise a destination, never to learn its URL. Restoring
+// the same generator and URL permits retry. Changing only the model is fine.
+fn destination_tag(key: &[u8; 32], generator: &StoredGenerator) -> String {
+    let mut hash = blake3::Hasher::new_keyed(key);
+    hash.update(generator.id.as_str().as_bytes());
+    hash.update(&[0]);
+    hash.update(generator.base_url.as_bytes());
+    hash.finalize().to_hex().to_string()
+}
+
 impl TextGenerationService {
+    /// The opaque destination part of the recording's speech epoch.
+    pub(crate) async fn dictation_destination(&self) -> String {
+        self.store
+            .lock()
+            .await
+            .destination()
+            .map_or_else(String::new, |g| destination_tag(&self.destination_key, g))
+    }
+
     /// Transcribes one recording with the host's dictation settings.
     ///
     /// `mime` is the blob's sniffed type. An empty transcript is a valid
     /// answer: the recording held no speech.
-    pub async fn transcribe(&self, audio: &[u8], mime: &str) -> Result<String, DictationError> {
-        self.transcribe_hinted(audio, mime, None).await
+    #[cfg(test)]
+    async fn transcribe(&self, audio: &[u8], mime: &str) -> Result<String, DictationError> {
+        self.transcribe_hinted(
+            audio,
+            mime,
+            None,
+            self.dictation_destination().await,
+            || true,
+        )
+        .await
     }
 
-    /// [`Self::transcribe`] with words the recording may hold, which the
+    /// Transcribe with words the recording may hold, which the
     /// speech model then spells that way (`prompt` in OpenAI's API).
-    pub async fn transcribe_hinted(
+    pub(crate) async fn transcribe_hinted(
         &self,
         audio: &[u8],
         mime: &str,
         hint: Option<&str>,
+        destination: String,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<String, DictationError> {
-        self.transcribe_within(audio, mime, hint, TRANSCRIBE_TIMEOUT)
+        self.transcribe_within(audio, mime, hint, TRANSCRIBE_TIMEOUT, destination, allowed)
             .await
     }
 
@@ -283,6 +336,8 @@ impl TextGenerationService {
         mime: &str,
         hint: Option<&str>,
         budget: Duration,
+        destination: String,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<String, DictationError> {
         let deadline = tokio::time::Instant::now() + budget;
         if audio.is_empty() {
@@ -299,16 +354,30 @@ impl TextGenerationService {
         let extension = audio_extension(mime).ok_or_else(|| {
             DictationError::InvalidAudio(format!("{mime} is not a recording rein can transcribe"))
         })?;
-        let settings = self.dictation_settings().await;
-        let id = settings.generator_id.ok_or(DictationError::Off)?;
+        // Read the selection, endpoint and its key under one lock. In
+        // particular, removing the generator midway must retain the audio
+        // just like any other change of destination.
+        let (settings, generator, key) = {
+            let store = self.store.lock().await;
+            let Some(generator) = store.destination() else {
+                return Err(if destination.is_empty() {
+                    DictationError::Off
+                } else {
+                    DictationError::DestinationChanged
+                });
+            };
+            if destination_tag(&self.destination_key, generator) != destination {
+                return Err(DictationError::DestinationChanged);
+            }
+            let key = self
+                .keys
+                .load_async(&generator.id)
+                .await
+                .map_err(|error| DictationError::Local(error.to_string()))?;
+            (store.dictation.clone(), generator.clone(), key)
+        };
         let model = settings.model.ok_or_else(|| {
             DictationError::NotConfigured("no transcription model is named".into())
-        })?;
-        let (generator, key) = self.snapshot(&id).await.map_err(|error| match error {
-            TextGenerationError::NotFound(_) => DictationError::NotConfigured(
-                "the text generator picked for dictation is gone".into(),
-            ),
-            other => DictationError::Local(other.to_string()),
         })?;
         if generator.kind != TextGeneratorKind::OpenAiCompatible {
             return Err(DictationError::NotConfigured(
@@ -330,6 +399,35 @@ impl TextGenerationService {
             "{}/audio/transcriptions",
             generator.base_url.trim_end_matches('/')
         );
+        // The settings and key reads above may have waited for the disk.
+        // Check again now, and at the actual handoff of the one audio
+        // frame: even the first poll of send() may only start a connection.
+        if !allowed() {
+            return Err(DictationError::ChoiceChanged);
+        }
+        // A transport error *after* handoff cannot prove the audio stayed
+        // here. Only the body itself can report that it refused the upload.
+        let blocked = Arc::new(OnceLock::new());
+        let store = Arc::clone(&self.store);
+        let refused = Arc::clone(&blocked);
+        let size = body.len();
+        let body = reqwest::Body::wrap_stream(futures::stream::once(async move {
+            // Both settings writers take this lock. Keep it until the one
+            // frame is released, never across socket I/O.
+            let current = store.lock().await;
+            let reason = if !current
+                .destination()
+                .is_some_and(|now| now.id == generator.id && now.base_url == generator.base_url)
+            {
+                DictationError::DestinationChanged
+            } else if !allowed() {
+                DictationError::ChoiceChanged
+            } else {
+                return Ok(body);
+            };
+            let _ = refused.set(reason.clone());
+            Err(reason)
+        }));
         let mut request = self
             .http
             .post(&url)
@@ -338,6 +436,7 @@ impl TextGenerationService {
                 "content-type",
                 format!("multipart/form-data; boundary={boundary}"),
             )
+            .header("content-length", size)
             .body(body);
         if let Some(key) = key {
             request = request.bearer_auth(key);
@@ -348,6 +447,9 @@ impl TextGenerationService {
             .await
             .map_err(|_| DictationError::Timeout)?
             .map_err(|error| {
+                if let Some(reason) = blocked.get() {
+                    return reason.clone();
+                }
                 if error.is_timeout() {
                     DictationError::Timeout
                 } else {
@@ -463,6 +565,123 @@ mod tests {
         bytes.extend_from_slice(b"\x9f\x42\x82\x84webm");
         bytes.extend(std::iter::repeat_n(0u8, 64));
         bytes
+    }
+
+    #[tokio::test]
+    async fn a_recording_cannot_follow_a_generator_or_url_change() {
+        let old = wiremock::MockServer::start().await;
+        let new = wiremock::MockServer::start().await;
+        let (_dir, service) = service();
+        let kind = TextGeneratorKind::OpenAiCompatible;
+        let one = add_generator(&service, kind, &old.uri(), None).await;
+        let two = add_generator(&service, kind, &new.uri(), None).await;
+        service
+            .set_dictation_settings(settings(&one, "first"))
+            .await
+            .unwrap();
+        let start = service.dictation_destination().await;
+        service
+            .set_dictation_settings(settings(&two, "first"))
+            .await
+            .unwrap();
+        let audio = webm_bytes();
+        let retry =
+            || service.transcribe_hinted(&audio, "video/webm", None, start.clone(), || true);
+        assert!(matches!(
+            retry().await,
+            Err(DictationError::DestinationChanged)
+        ));
+        service
+            .set_dictation_settings(settings(&one, "different-model"))
+            .await
+            .unwrap();
+        assert_eq!(service.dictation_destination().await, start);
+        service
+            .update_generator(
+                &one,
+                rein_protocol::TextGeneratorPatch {
+                    base_url: Some(new.uri()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            retry().await,
+            Err(DictationError::DestinationChanged)
+        ));
+        assert!(new.received_requests().await.unwrap().is_empty());
+        assert!(old.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_audio_frame_rechecks_the_endpoint_after_the_post_is_prepared() {
+        let server = wiremock::MockServer::start().await;
+        let (_dir, service) = service();
+        let id = add_generator(
+            &service,
+            TextGeneratorKind::OpenAiCompatible,
+            &server.uri(),
+            None,
+        )
+        .await;
+        service
+            .set_dictation_settings(settings(&id, "speech"))
+            .await
+            .unwrap();
+        let store = service.store.clone();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let result = service
+            .transcribe_hinted(
+                &webm_bytes(),
+                "video/webm",
+                None,
+                service.dictation_destination().await,
+                move || {
+                    if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        store.try_lock().unwrap().generators[0].base_url =
+                            "https://other.invalid".into();
+                    }
+                    true
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(DictationError::DestinationChanged)));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_change_while_opening_the_connection_withholds_the_audio_frame() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::MockServer;
+
+        let server = MockServer::start().await;
+        let (_dir, service) = service();
+        let id = add_generator(
+            &service,
+            TextGeneratorKind::OpenAiCompatible,
+            &server.uri(),
+            None,
+        )
+        .await;
+        service
+            .set_dictation_settings(settings(&id, "speech"))
+            .await
+            .unwrap();
+        // Allowed when assembling the POST, revoked when the HTTP client
+        // asks for the bytes. A check only before send() would leak them.
+        let checks = AtomicUsize::new(0);
+        let result = service
+            .transcribe_hinted(
+                &webm_bytes(),
+                "video/webm",
+                None,
+                service.dictation_destination().await,
+                move || checks.fetch_add(1, Ordering::SeqCst) == 0,
+            )
+            .await;
+        assert!(matches!(result, Err(DictationError::ChoiceChanged)));
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -725,6 +944,8 @@ mod tests {
                 "video/webm",
                 None,
                 Duration::from_millis(500),
+                service.dictation_destination().await,
+                || true,
             )
             .await;
         assert!(

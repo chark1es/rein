@@ -483,7 +483,11 @@ impl Authed {
     }
 }
 
-impl FromRequestParts<AppState> for Authed {
+/// Validates the session, device approval and single-use proof. A
+/// discovery read has no use for the union of a device's pairing scopes.
+struct Verified(AccessClaims, Authenticated);
+
+impl FromRequestParts<AppState> for Verified {
     type Rejection = AppError;
 
     async fn from_request_parts(
@@ -551,6 +555,31 @@ impl FromRequestParts<AppState> for Authed {
                 "this proof was already used",
             ));
         }
+        Ok(Self(
+            claims,
+            Authenticated {
+                user,
+                device,
+                session,
+                approval,
+            },
+        ))
+    }
+}
+
+impl FromRequestParts<AppState> for Authed {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
+        let Verified(
+            claims,
+            Authenticated {
+                user,
+                device,
+                session,
+                approval,
+            },
+        ) = Verified::from_request_parts(parts, state).await?;
         let scopes = state.store.device_scopes(device.id).await?;
         Ok(Authed {
             claims,
@@ -2351,6 +2380,9 @@ struct MachineListQuery {
     /// Only machines this device is linked to, or runs.
     #[serde(default)]
     linked: bool,
+    /// Daemon discovery includes the pinned keys in the same answer.
+    #[serde(default)]
+    peers: bool,
 }
 
 /// Response header naming the filter a machine list was served with.
@@ -2379,10 +2411,20 @@ fn machine_list_headers(linked: bool) -> HeaderMap {
 
 async fn list_machines(
     State(state): State<AppState>,
-    authed: Authed,
+    Verified(_, authed): Verified,
     Query(query): Query<MachineListQuery>,
-) -> Result<(HeaderMap, Json<Vec<MachineSummary>>)> {
+) -> Result<Response> {
     let online = state.relay.online_machines(authed.user.id).await;
+    if query.peers {
+        if authed.device.kind != "daemon" || authed.device.machine_id.is_none() || query.linked {
+            return Err(AppError::forbidden(
+                "daemon_required",
+                "only a daemon can discover peers",
+            ));
+        }
+        let (machines, keys) = state.store.peer_machines(authed.user.id, &online).await?;
+        return Ok(Json(serde_json::json!({"machines": machines, "keys": keys})).into_response());
+    }
     let mut machines = state.store.machines(authed.user.id, &online).await?;
     let (linked, vouched) = state
         .store
@@ -2404,7 +2446,7 @@ async fn list_machines(
         // is linked to (or runs) are addressable for presence and switching.
         machines.retain(is_linked);
     }
-    Ok((machine_list_headers(query.linked), Json(machines)))
+    Ok((machine_list_headers(query.linked), Json(machines)).into_response())
 }
 
 /// Checks a computer's name with the rules every rein follows (ADR-141).

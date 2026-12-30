@@ -43,10 +43,12 @@ vi.mock("@/lib/platform/mobile", async (importOriginal) => {
 });
 
 import { readBootConfig } from "@/lib/client/config";
+import { notePinReplaced } from "@/lib/client/secure";
 import "@/lib/i18n";
 import { forgetSecret, peekSecret, rememberSecret } from "@/lib/platform/secrets";
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { getState, navigate } from "@/lib/store/appStore";
+import { endRefusals, refusalOf } from "@/lib/store/refusals";
 import {
   BAD_ENDPOINT_DIRECT_LINK,
   DIRECT_LINK as DIRECT,
@@ -152,6 +154,22 @@ describe("the debug build's daemon URL form", () => {
     // Home, whether the commit reloads (from `/`) or not.
     expect(commits.urls).toEqual(["/?daemon=ws%3A%2F%2F10.0.2.2%3A47800%2Fws"]);
     expect(getState().ui.route).toEqual({ kind: "inbox" });
+  });
+});
+
+describe("a direct pairing that takes another one's place", () => {
+  it("leaves the notice of what was written for the first, through the transport's own clean-up", async () => {
+    const pin = { endpoint: "ws://192.168.1.4:47800", daemonPublic: "key_a", label: null };
+    rememberSecret("rein.secure.pin", JSON.stringify({ ...pin, relay: null }));
+    await applyAddInput({ kind: "direct", raw: DIRECT });
+    expect(refusalOf("paired:key_a")).toMatchObject({ replaced: true });
+    // The new pairing's first dial, and its handshake.
+    notePinReplaced("key_b");
+    notePinReplaced("key_b");
+    expect(refusalOf("paired:key_a")).toMatchObject({ replaced: true });
+    // Paired with the first one again: nothing is out of reach any more.
+    endRefusals((target) => target === "paired:key_a");
+    expect(refusalOf("paired:key_a")).toBeNull();
   });
 });
 

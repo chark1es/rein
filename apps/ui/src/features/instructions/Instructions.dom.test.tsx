@@ -35,7 +35,7 @@ import { LayerEditor } from "./LayerEditor";
 import { setExternalEditorForTests, setInstructionsRequesterForTests } from "./store";
 import { ThreadInstructions } from "./ThreadInstructions";
 
-await ensureNamespaces(["instructions"]);
+await ensureNamespaces(["instructions", "thread"]);
 beforeAll(installPopupStubs);
 
 const reinClient = client as unknown as ReinClient;

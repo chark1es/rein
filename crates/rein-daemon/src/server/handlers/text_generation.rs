@@ -247,9 +247,12 @@ pub(crate) async fn off_loop(
                 .await?;
             Ok(ResponseBody::PromptEnhanced { text })
         }
-        ClientRequest::TranscribeAudio { blob, path } => {
-            transcribe(state, origin, blob, path).await
-        }
+        ClientRequest::TranscribeAudio {
+            blob,
+            path,
+            local_only,
+            speech_epoch,
+        } => transcribe(state, origin, blob, path, local_only, speech_epoch).await,
         ClientRequest::VoiceWords {
             request: VoiceWordsRequest::Clean { path, text },
         } => super::voice_words::clean(state, origin, path, text).await,
@@ -265,6 +268,8 @@ async fn transcribe(
     origin: &SessionOrigin,
     blob: rein_protocol::AttachmentId,
     path: Option<String>,
+    local_only: bool,
+    speech_epoch: Option<String>,
 ) -> Result<ResponseBody, ProtoError> {
     use crate::blobs::BlobError;
     use crate::text_generation::{DictationError, MAX_RECORDING_BYTES};
@@ -279,6 +284,13 @@ async fn transcribe(
         None => None,
     };
 
+    let (local_epoch, destination) = speech_epoch
+        .as_deref()
+        .and_then(|epoch| epoch.split_once('.'))
+        .map_or((None, ""), |(local, target)| {
+            (Some(local.to_owned()), target)
+        });
+
     // The recorded size is checked first: an oversized blob is never read
     // into memory.
     let (size, result) = match state
@@ -288,7 +300,7 @@ async fn transcribe(
     {
         // A speech model picked on this computer transcribes here, and only
         // here: when it cannot, nothing goes to the text generator instead.
-        Ok((info, bytes)) if state.local_speech.is_selected() => (
+        Ok((info, bytes)) if local_only || state.local_speech.is_selected() => (
             info.size,
             state
                 .local_speech
@@ -296,11 +308,26 @@ async fn transcribe(
                 .await
                 .map_err(ProtoError::from),
         ),
+        Ok((info, _))
+            if local_epoch.is_none()
+                || !state.local_speech.permits_generator(local_epoch.as_deref()) =>
+        {
+            (info.size, Err(DictationError::ChoiceChanged.into()))
+        }
         Ok((info, bytes)) => (
             info.size,
             state
                 .text_generation
-                .transcribe_hinted(&bytes, &info.mime, hint.as_deref())
+                .transcribe_hinted(
+                    &bytes,
+                    &info.mime,
+                    hint.as_deref(),
+                    destination.to_owned(),
+                    {
+                        let speech = state.local_speech.clone();
+                        move || speech.permits_generator(local_epoch.as_deref())
+                    },
+                )
                 .await
                 .map_err(ProtoError::from),
         ),

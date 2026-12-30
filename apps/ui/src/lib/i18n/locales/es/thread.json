@@ -1,37 +1,12 @@
 {
-  "glyph": {
-    "queued": "En cola",
-    "scheduled": "Reanudación programada",
-    "unreachable": "Host inaccesible",
-    "thinking": "Pensando",
-    "searching": "Buscando",
-    "reading": "Leyendo",
-    "editing": "Editando",
-    "runningTool": "Ejecutando una herramienta",
-    "runningNamed": "Ejecutando {{tool}}",
-    "needsApproval": "Requiere aprobación",
-    "limited": "Limitado",
-    "limitedNeedsYou": "Limitado · te necesita",
-    "failed": "Fallido",
-    "done": "Terminado",
-    "doneUnread": "Terminado · no leído",
-    "idle": "Inactivo",
-    "idlePinned": "Inactivo · fijado",
-    "settled": "Resuelto",
-    "lastSeenRunning": "Visto en marcha por última vez",
-    "waiting": "Esperando"
-  },
   "header": {
     "view": "Vista",
     "switchView": "Cambiar de vista",
-    "thread": "Hilo",
     "toggleTerminal": "Mostrar u ocultar la terminal",
     "terminal": "Terminal",
     "rightPanel": "Panel derecho",
     "doneAge": "Terminado · {{when}}",
     "actions": "Acciones del hilo",
-    "back": "Volver a la bandeja",
-    "inbox": "Bandeja",
     "panels": "Cambios y subagentes",
     "stop": "Detener",
     "stopping": "Deteniendo…",
@@ -49,12 +24,9 @@
     "waitingOn": "Esperando · {{what}}"
   },
   "pane": {
-    "loading": "Cargando el hilo",
     "waitingFor": "Esperando a {{harness}} en {{host}}…",
     "waitingNote": "El hilo existe en el daemon. Aún no ha llegado nada; el primer token reemplazará este esquema.",
     "loadFailed": "No se pudo cargar este hilo",
-    "drawFailed": "No se pudo mostrar este hilo",
-    "drawFailedBody": "Algo falló al dibujarlo en este dispositivo. El hilo sigue intacto en su host.",
     "stillActive": "{{message}} Puede que siga en marcha en su host.",
     "notFound": "Puede que se haya resuelto o que el daemon se haya reiniciado. Puede que siga en marcha en su host.",
     "nothingLost": "Puede que siga en marcha allí; no se perdió nada en este dispositivo.",
@@ -62,14 +34,10 @@
     "unreachable": "{{host}} no es accesible desde este dispositivo.",
     "readingAsOf": "Puede que el turno siga en marcha allí. Estás viendo el hilo tal como estaba a las {{time}}.",
     "stale": "Puede que el contenido no esté al día.",
-    "details": "Detalles",
-    "thread": "Hilo",
-    "error": "Error",
     "host": "Host",
     "lastSeen": "Visto por última vez",
     "status": "Estado",
     "lastEvent": "Último evento",
-    "copyDiagnostics": "Copiar diagnóstico",
     "emptyTitle": "Aún no ha llegado nada",
     "emptyFinished": "El hilo terminó en {{host}}. Responde abajo para empezar el siguiente turno.",
     "emptyIdle": "El hilo está inactivo en {{host}}. Responde abajo para empezar el siguiente turno."
@@ -105,23 +73,6 @@
     "contextRecovered": "El contexto se llenó. Se inició una sesión nueva con el historial reciente.",
     "switched": "Cambiado de {{from}} a {{to}}",
     "retryable": "Puedes reintentar el turno desde el compositor.",
-    "errors": {
-      "contextTooLarge": "El mensaje y los archivos adjuntos son demasiado grandes. Acorta el mensaje, quita archivos o elige un modelo con una ventana de contexto mayor.",
-      "contextApproval": "El contexto se llenó. Responde a la solicitud pendiente o descártala antes de volver a intentarlo.",
-      "contextBusy": "El contexto se llenó. Espera a que terminen las tareas en segundo plano o detenlas antes de volver a intentarlo.",
-      "routedWithoutModel": "Este harness ahora pasa por {{profile}}; elige uno de sus modelos.",
-      "routedWithoutModelHint": "Elige un modelo en el selector de modelos del hilo y vuelve a enviar.",
-      "cronsEnded_one": "La sesión del agente terminó y la tarea programada (CronCreate o /loop) que tenía se detuvo con ella.",
-      "cronsEnded_many": "La sesión del agente terminó y las {{count, number}} tareas programadas (CronCreate o /loop) que tenía se detuvieron con ella.",
-      "cronsEnded_other": "La sesión del agente terminó y las {{count, number}} tareas programadas (CronCreate o /loop) que tenía se detuvieron con ella.",
-      "cronsEndedCeiling_one": "La sesión inactiva del agente se cerró después de {{hours, number}} horas y la tarea programada (CronCreate o /loop) que tenía se detuvo con ella.",
-      "cronsEndedCeiling_many": "La sesión inactiva del agente se cerró después de {{hours, number}} horas y las {{count, number}} tareas programadas (CronCreate o /loop) que tenía se detuvieron con ella.",
-      "cronsEndedCeiling_other": "La sesión inactiva del agente se cerró después de {{hours, number}} horas y las {{count, number}} tareas programadas (CronCreate o /loop) que tenía se detuvieron con ella.",
-      "cronsEndedHint": "Solo existían en esa sesión. Pide al agente que las vuelva a programar si todavía las necesitas.",
-      "harnessUpdating": "{{harness}} se está actualizando en este ordenador. Este turno empezará cuando termine la actualización.",
-      "harnessUpdateTooLong": "La actualización de {{harness}} en este ordenador sigue en curso, así que este turno no empezó.",
-      "harnessUpdateTooLongHint": "Vuelve a enviar el mensaje cuando termine la actualización."
-    },
     "failed": "El turno falló. No se ejecutó nada después.",
     "interrupted": "El turno se interrumpió. No se ejecutó nada después.",
     "paused": "En pausa desde las {{time}} · se pondrá al día al reconectar",
@@ -149,17 +100,24 @@
       "turn": "Objetivo · turno {{turn}} de {{cap}}",
       "cleared": "Objetivo quitado",
       "other": "Objetivo"
+    },
+    "errors": {
+      "contextTooLarge": "El mensaje y los archivos adjuntos son demasiado grandes. Acorta el mensaje, quita archivos o elige un modelo con una ventana de contexto mayor.",
+      "contextApproval": "El contexto se llenó. Responde a la solicitud pendiente o descártala antes de volver a intentarlo.",
+      "contextBusy": "El contexto se llenó. Espera a que terminen las tareas en segundo plano o detenlas antes de volver a intentarlo.",
+      "routedWithoutModel": "Este harness ahora pasa por {{profile}}; elige uno de sus modelos.",
+      "routedWithoutModelHint": "Elige un modelo en el selector de modelos del hilo y vuelve a enviar.",
+      "cronsEnded_one": "La sesión del agente terminó y la tarea programada (CronCreate o /loop) que tenía se detuvo con ella.",
+      "cronsEnded_many": "La sesión del agente terminó y las {{count, number}} tareas programadas (CronCreate o /loop) que tenía se detuvieron con ella.",
+      "cronsEnded_other": "La sesión del agente terminó y las {{count, number}} tareas programadas (CronCreate o /loop) que tenía se detuvieron con ella.",
+      "cronsEndedCeiling_one": "La sesión inactiva del agente se cerró después de {{hours, number}} horas y la tarea programada (CronCreate o /loop) que tenía se detuvo con ella.",
+      "cronsEndedCeiling_many": "La sesión inactiva del agente se cerró después de {{hours, number}} horas y las {{count, number}} tareas programadas (CronCreate o /loop) que tenía se detuvieron con ella.",
+      "cronsEndedCeiling_other": "La sesión inactiva del agente se cerró después de {{hours, number}} horas y las {{count, number}} tareas programadas (CronCreate o /loop) que tenía se detuvieron con ella.",
+      "cronsEndedHint": "Solo existían en esa sesión. Pide al agente que las vuelva a programar si todavía las necesitas.",
+      "harnessUpdating": "{{harness}} se está actualizando en este ordenador. Este turno empezará cuando termine la actualización.",
+      "harnessUpdateTooLong": "La actualización de {{harness}} en este ordenador sigue en curso, así que este turno no empezó.",
+      "harnessUpdateTooLongHint": "Vuelve a enviar el mensaje cuando termine la actualización."
     }
-  },
-  "rewind": {
-    "notLoaded": "El hilo aún no se ha cargado.",
-    "unsupported": "{{harness}} no puede quitar turnos de su propio historial.",
-    "unsupportedUnnamed": "Este agente no puede quitar turnos de su propio historial.",
-    "approval": "Responde primero a la aprobación pendiente.",
-    "delivery": "Puede que un mensaje haya llegado al agente. Reenvíalo o descártalo primero.",
-    "queued": "Hay un mensaje esperando para ejecutarse. Deja que termine primero.",
-    "running": "Espera a que termine el turno actual o detenlo primero.",
-    "resume": "Cancela primero la reanudación automática."
   },
   "tool": {
     "status": {
@@ -168,14 +126,6 @@
       "failed": "fallido",
       "denied": "denegado"
     },
-    "passed": "{{passed, number}} superadas",
-    "passedFailed": "{{passed, number}} superadas · {{failed, number}} fallidas",
-    "files_one": "{{count, number}} archivo",
-    "files_many": "{{count, number}} archivos",
-    "files_other": "{{count, number}} archivos",
-    "matches_one": "{{count, number}} coincidencia",
-    "matches_many": "{{count, number}} coincidencias",
-    "matches_other": "{{count, number}} coincidencias",
     "calls_one": "{{count, number}} llamada a herramienta",
     "calls_many": "{{count, number}} llamadas a herramientas",
     "calls_other": "{{count, number}} llamadas a herramientas",
@@ -189,51 +139,6 @@
   "announce": {
     "finished": "El agente terminó.",
     "step": "Ejecutando {{tool}}"
-  },
-  "approval": {
-    "label": "Solicitud de aprobación",
-    "answered": "Respondida",
-    "noAnswer": "Sin respuesta",
-    "theHost": "el host",
-    "agent": "Agente",
-    "fromSubagent": "Lo pide el subagente «{{name}}»",
-    "fromSubagentUnnamed": "Lo pide un subagente",
-    "fromSubagentOn": "Lo pide el subagente «{{name}}» en {{computer}}",
-    "fromSubagentUnnamedOn": "Lo pide un subagente en {{computer}}",
-    "wants": {
-      "command": "{{harness}} en {{host}} quiere ejecutar un comando",
-      "file_change": "{{harness}} en {{host}} quiere cambiar un archivo",
-      "permission": "{{harness}} en {{host}} quiere usar un permiso",
-      "plan": "{{harness}} en {{host}} terminó un plan para que lo revises",
-      "question": "{{harness}} en {{host}} tiene una pregunta para ti",
-      "commandShort": "{{harness}} en {{host}} quiere ejecutar"
-    },
-    "more_one": "+{{count, number}} más",
-    "more_many": "+{{count, number}} más",
-    "more_other": "+{{count, number}} más",
-    "now": "ahora",
-    "reconnect": "Reconecta para aprobar o denegar. No se ejecuta nada hasta entonces.",
-    "mayNotHaveSent": "Puede que tu respuesta no se haya enviado. Esta tarjeta desaparece si llegó; responde de nuevo si sigue aquí.",
-    "deny": "Denegar",
-    "approve": "Aprobar",
-    "approving": "Aprobando…",
-    "ownAnswer": "O responde con tus propias palabras",
-    "typeAnswer": "Escribe tu respuesta",
-    "answerTo": "Respuesta a: {{question}}",
-    "planFeedback": "¿Qué debería cambiar? (opcional)",
-    "skip": "Omitir",
-    "keepPlanning": "Seguir planificando",
-    "sendAnswer": "Enviar respuesta",
-    "approvePlan": "Aprobar plan",
-    "phone": {
-      "details": "Detalles",
-      "review": "Revisar",
-      "runCommandOn": "Ejecutar un comando en {{host}}",
-      "reviewRequestOn": "Revisar una solicitud en {{host}}",
-      "folder": "Carpeta",
-      "asked": "Solicitado"
-    },
-    "plainForm": "El formulario completo no se cargó. Aún puedes responder aquí."
   },
   "guest": {
     "requests": "Solicitudes de invitados",
@@ -258,8 +163,6 @@
     "loading": "Cargando {{name}}…",
     "previewFailed": "{{message}} Comprueba la conexión o descarga el original.",
     "loadFailed": "No se pudo cargar el archivo.",
-    "cancelled": "Se canceló la descarga.",
-    "stalled": "El daemon dejó de enviar el archivo.",
     "notSavedOffline": "No se guardó sin conexión",
     "viewerHint": "Pellizca o toca dos veces para ampliar. Desliza a los lados para ver las otras imágenes, o hacia abajo para cerrar.",
     "position": "{{index, number}} de {{count, number}}",
@@ -317,17 +220,13 @@
     "ownModel": "el modelo que elija"
   },
   "panel": {
-    "label": "Panel del hilo",
     "tabs": "Panel",
     "changes": "Cambios",
     "files": "Archivos",
-    "preview": "Vista previa",
-    "browser": "Navegador",
     "previewHint": "Previsualizar un archivo HTML",
     "subagents": "Subagentes",
     "needsYou": "te necesita",
     "close": "Cerrar panel",
-    "resize": "Cambiar el tamaño del panel",
     "sideChat": "Chat lateral",
     "maximize": "Maximizar el panel",
     "restore": "Restaurar el panel",
@@ -431,16 +330,6 @@
     }
   },
   "subagents": {
-    "state": {
-      "starting": "Iniciando",
-      "running": "En marcha",
-      "awaiting_approval": "Requiere aprobación",
-      "scheduled": "Programado",
-      "completed": "Terminado",
-      "failed": "Fallido",
-      "cancelled": "Cancelado",
-      "budget_exceeded": "Presupuesto superado"
-    },
     "tokens": "{{tokens}} tokens",
     "turnOf": "turno {{turn, number}} de {{cap, number}}",
     "waitingOnYou": "esperándote",
@@ -464,16 +353,6 @@
     "finished_many": "Terminados · {{count, number}}",
     "finished_other": "Terminados · {{count, number}}",
     "native": {
-      "status": {
-        "label": "Estado",
-        "starting": "Iniciando",
-        "running": "En curso",
-        "waiting": "Necesita aprobación",
-        "scheduled": "Programado",
-        "completed": "Hecho",
-        "failed": "Falló",
-        "stopped": "Detenido"
-      },
       "toolUses_one": "{{count, number}} llamada a herramienta",
       "toolUses_many": "{{count, number}} llamadas a herramientas",
       "toolUses_other": "{{count, number}} llamadas a herramientas",
@@ -567,23 +446,15 @@
       "placeholder": "¿Qué debe hacer ahora?",
       "send": "Enviar seguimiento",
       "native": "{{harness}} ejecuta sus propios subagentes dentro del hilo; para pedir más, escribe en el hilo."
-    },
-    "remote": {
-      "unreachable": "No se puede contactar con {{name}}"
     }
   },
   "terminal": {
-    "panel": "Panel de terminal",
-    "back": "Volver al hilo",
-    "thread": "Hilo",
     "title": "Terminal",
     "tabs": "Terminales",
     "new": "Nueva terminal",
     "chooseShell": "Elegir una shell",
     "controlsHint": "{{shortcut}} mueve el foco aquí desde la terminal",
     "reachControls": "<kbd/> para ir a los controles de la terminal",
-    "reachControlsText": "{{shortcut}} para ir a los controles de la terminal",
-    "setControls": "Mayús+Tab para ir a los controles de la terminal · asigna un atajo en Ajustes → Atajos",
     "defaultShell": "Shell predeterminada",
     "defaultHint": "Predeterminada",
     "tabTip": "{{title}} en {{host}}",
@@ -619,27 +490,18 @@
     "reconnecting": "Reconectando. El shell sigue en marcha.",
     "closedAway": "Esta terminal se cerró mientras no estabas.",
     "inputNotSent": "La entrada no llegó a la terminal",
-    "inputPartlySent": "Solo una parte de lo pegado llegó a la terminal",
+    "pasteTooLarge": "El texto es demasiado largo. Selecciona menos texto e inténtalo de nuevo.",
     "inputNotSentHint": "La conexión estaba ocupada o caída. Vuelve a intentarlo cuando la terminal esté activa.",
     "addToChat": "Añadir al chat",
     "quoted": "De la terminal ({{name}}):",
+    "endTitle": "¿Finalizar {{name}}?",
+    "endHint": "Se cerrará la sesión y se detendrán sus procesos en todos los dispositivos.",
+    "end": "Finalizar terminal",
+    "pasteUnconfirmed": "No se confirmó el pegado. Se descartó lo escrito después.",
+    "pasteCleaned": "Se quitaron los caracteres de control del texto pegado",
+    "pasteCancelled": "Se canceló el pegado",
     "pasteFailed": "No se puede leer el portapapeles",
     "pasteFailedHint": "Permite que rein lo use o pega desde el portapapeles de tu teclado."
-  },
-  "wait": {
-    "pullRequest": "#{{number}}",
-    "subagents_one": "{{count, number}} subagente",
-    "subagents_many": "{{count, number}} subagentes",
-    "subagents_other": "{{count, number}} subagentes",
-    "task": {
-      "command": "comando en segundo plano",
-      "monitor": "monitor",
-      "agent": "agente en segundo plano",
-      "other": "trabajo en segundo plano"
-    },
-    "wakeup": "despierta a las {{time}}",
-    "more": "{{what}} +{{count, number}}",
-    "title": "Esperando: {{what}}"
   },
   "toolCallModes": {
     "all": "Mostrar todo",
@@ -666,7 +528,6 @@
     "noFinishedTurn": "Un chat lateral parte de un turno terminado. Pregunta cuando termine la primera respuesta.",
     "lead": "Pregunta sobre este hilo sin añadirle nada. El chat lateral ve la conversación hasta ahora y usa el mismo agente; el hilo sigue trabajando.",
     "ask": "Preguntar",
-    "askTitle": "Hacer una pregunta aparte",
     "placeholder": "¿Qué quieres saber?",
     "addToChat": "Añadir al chat",
     "followUp": "Responder en el chat lateral",
@@ -698,15 +559,9 @@
     "unseen": "rein no pudo revisarlo todo; si dentro hay un worktree de otro repositorio, se perdería también."
   },
   "worktreeSetup": {
-    "menu": "Ejecutar preparación…",
-    "held": "Sin ejecutar: este código es de un fork",
-    "running": "Ejecutando la preparación…",
-    "title": "¿Ejecutar la preparación de este fork?",
     "about": "Hilo: {{title}}.",
     "body": "Este código viene del fork de otra persona. Su hook de checkout, sus submódulos y la preparación de su rein.json se ejecutan en este ordenador, ahora y cada vez que este worktree se vuelva a extraer. Se descargan sus archivos de Git LFS y, desde entonces, git ejecuta aquí sus hooks y filtros. También se activa la configuración de agentes del proyecto: sus ajustes, hooks, reglas de permisos, plugins y servidores MCP pueden ejecutar comandos sin preguntar. También las acciones que se ejecutan al resolver un hilo.",
-    "run": "Ejecutar preparación",
-    "done": "La preparación del fork se ejecutó",
-    "failed": "No se pudo ejecutar la preparación"
+    "run": "Ejecutar preparación"
   },
   "message": {
     "copy": "Copiar mensaje",
@@ -762,7 +617,6 @@
       "inThreads_other": "En {{count, number}} hilos"
     },
     "reviewDialog": {
-      "title": "Revisar rein.json",
       "description": "Estos comandos se ejecutan en {{computer}} con tu cuenta. Apruébalos para ejecutarlos desde el menú de acciones y, donde se indica, por sí solos.",
       "loading": "Leyendo rein.json",
       "gone": "Esta carpeta no tiene rein.json.",
@@ -799,21 +653,6 @@
       "duplicate_action": "nombre ya usado",
       "too_many_actions": "más de 50 acciones"
     }
-  },
-  "attachmentsBlocked": {
-    "uploading": "Espera a que terminen de subirse los adjuntos.",
-    "failed": "Reintenta o quita el adjunto fallido.",
-    "tooMany_one": "Un mensaje admite {{max}} adjuntos. Quita {{count, number}} antes de enviarlo.",
-    "tooMany_many": "Un mensaje admite {{max}} adjuntos. Quita {{count, number}} antes de enviarlo.",
-    "tooMany_other": "Un mensaje admite {{max}} adjuntos. Quita {{count, number}} antes de enviarlo.",
-    "removeFailed": "Quita el adjunto que no se pudo adjuntar.",
-    "checking": "Comprobando que los adjuntos siguen en el ordenador…"
-  },
-  "attachmentsLeftOut": {
-    "title_one": "{{count, number}} archivo no se adjuntó",
-    "title_other": "{{count, number}} archivos no se adjuntaron",
-    "title_many": "{{count, number}} archivos no se adjuntaron",
-    "description": "Un mensaje puede llevar {{max}} archivos adjuntos. Quita uno para añadir más."
   },
   "compaction": {
     "running": "Compactando la conversación…",

@@ -24,8 +24,9 @@ import {
 import { useTranslation } from "react-i18next";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { KeyCaps, TAB } from "@/components/ui/kbd";
-import { Menu, MenuContent, MenuContextTrigger, MenuItem } from "@/components/ui/menu";
-import { HeldButton, SpotTip, Tip } from "@/components/ui/tooltip";
+import { Menu, MenuContent, MenuContextTrigger } from "@/components/ui/menu";
+import { HeldButton, SpotTip } from "@/components/ui/tips";
+import { Tip } from "@/components/ui/tooltip";
 import { AttachMenu, offersCamera } from "@/features/attachments/AttachMenu";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
 import {
@@ -88,7 +89,8 @@ import { wslDistroFromPlatform } from "@/features/wsl/wslPaths";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
 import { useLatest } from "@/hooks/use-latest";
 import { useIsPhone } from "@/hooks/use-media-query";
-import { canStopTurn, isTurnRunning } from "@/lib/agent";
+import { isTurnRunning } from "@/lib/agent";
+import { canStopTurn } from "@/lib/agentGlyph";
 import { useFollowUpBehavior } from "@/lib/chatSettings";
 import { composerCommands } from "@/lib/composerCommands";
 import { sentPrompts } from "@/lib/composerHistory";
@@ -104,6 +106,7 @@ import {
   belowDraft,
   clearThreadDraftIfRevision,
   type DraftRevision,
+  draftStorageKey,
   flushDrafts,
   readThreadDraft,
   readThreadDraftEntry,
@@ -115,6 +118,7 @@ import { harnessLabel } from "@/lib/entities";
 import { formatList, useActiveLocale } from "@/lib/i18n";
 import { chordFromEvent, matchCommand } from "@/lib/keybindings";
 import { openPhonePanel } from "@/lib/phonePanels";
+import { addBusyCheck } from "@/lib/platform/otaSafeApply";
 import {
   isOccupied,
   keepStash,
@@ -157,6 +161,7 @@ import {
   unwrappedWidth,
   wrapsByHeight,
 } from "./phoneComposer";
+import { PressButton, PressHeldButton, PressMenuItem } from "./pressed";
 import { useTypedAnswersBack } from "./questionDraft";
 import { beginEditSave, useSavingEdit } from "./queuedEditSave";
 import { ThreadControls } from "./ThreadControls";
@@ -481,6 +486,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     [draftRefsKey],
   );
 
+  // A recalled prompt is only in the box: it is not the stored draft.
+  const { history: recall } = box;
+  useEffect(() => addBusyCheck(() => recall.current.index >= 0), [recall]);
   const editor = useComposerEditor({
     box,
     onTextChange: (value) => {
@@ -491,7 +499,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         acceptSuggestion("");
         return;
       }
-      update(value);
+      update(value, true);
     },
     inputRef: ref,
     prompts: () => sentPrompts(getState().logs[summary.thread_id]),
@@ -605,7 +613,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   useEffect(() => {
     return subscribeDraftChanges((change) => {
       if (change.scope !== "thread") return;
-      if (change.host !== summary.host || change.target !== summary.thread_id) return;
+      // A change names the host as it is stored, with its computer (ADR-323).
+      const key = draftStorageKey(change.scope, change.host, change.target);
+      if (key !== draftStorageKey("thread", summary.host, summary.thread_id)) return;
       if (editing) return;
       editor.reset();
       revision.current = change.revision;
@@ -920,8 +930,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
 
   const showText = box.show;
   const update = useCallback(
-    (value: string) => {
-      showText(value);
+    (value: string, typed = false) => {
+      showText(value, typed);
       // While editing a queued message the box holds that message, not the
       // thread's draft; the draft stays in storage untouched for Cancel.
       if (!editing) {
@@ -1229,8 +1239,11 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
      * tab, have it. A recalled prompt is only on screen.
      */
     const inBox = () => {
-      const files = readTray(trayKey).keys;
-      if (!submission.keys.every((key) => files.includes(key))) return false;
+      // The files themselves too: a picture drawn on again keeps its chip.
+      const files = readTray(trayKey);
+      if (!submission.keys.every((key) => files.keys.includes(key))) return false;
+      const ids = files.attachments.map((file) => file.id);
+      if (!submission.attachments.every((file) => ids.includes(file.id))) return false;
       const chips = readReferences(refsKey).map(referenceKey);
       if (!sentReferences.every((chip) => chips.includes(referenceKey(chip)))) return false;
       if (recalled) {
@@ -1735,22 +1748,45 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         : running
           ? t("send.queueTitle")
           : t("send.sendTitle")));
-  const sendAction = (
-    <button
-      type="button"
+  /**
+   * What a press on Send, Save or Stop is a yes to: what the button does, with
+   * this draft, its files and its chips, to this turn. A message being edited can
+   * start, and a turn can end, while the button is down (ADR-322). Typing goes on the
+   * same draft: a phone's keyboard may put a word right as Send is touched.
+   */
+  const about = (what: string) =>
+    JSON.stringify([
+      [what, trayKey, running, summary.active_turn_id, goalTitle],
+      [editing?.messageId, box.draft],
+      attachments.tasks.map((task) => task.key),
+      references.map(referenceKey),
+    ]);
+  const sendAction = editing ? (
+    // A button of its own: a press on it never ends on Send.
+    <PressButton
+      key="save"
+      about={about("save")}
+      className={cn("q-send", canSend && "ready")}
+      disabled={!canSend}
+      onClick={() => void saveEdit()}
+      aria-description={sendTitle}
+      aria-label={t("send.saveLabel")}
+      data-action="save"
+    >
+      <CheckIcon className="q-icon" strokeWidth={2} aria-hidden />
+    </PressButton>
+  ) : (
+    <PressButton
+      about={about(goalAction ? "goal" : defaultAction)}
       className={cn("q-send", canSend && "ready")}
       disabled={!canSend}
       aria-describedby={offersChoice ? choiceHoldId : undefined}
-      onClick={() => void (editing ? saveEdit() : submit())}
+      onClick={() => void submit()}
       aria-description={sendTitle}
-      aria-label={
-        editing ? t("send.saveLabel") : goalAction ? (goalTitle ?? "") : t("send.sendLabel")
-      }
-      data-action={editing ? "save" : goalAction ? "goal" : defaultAction}
+      aria-label={goalAction ? (goalTitle ?? "") : t("send.sendLabel")}
+      data-action={goalAction ? "goal" : defaultAction}
     >
-      {editing ? (
-        <CheckIcon className="q-icon" strokeWidth={2} aria-hidden />
-      ) : goalAction ? (
+      {goalAction ? (
         <GoalIcon className="q-icon" strokeWidth={2} aria-hidden />
       ) : defaultAction === "steer" ? (
         <CornerDownRightIcon className="q-icon" strokeWidth={2} aria-hidden />
@@ -1759,11 +1795,11 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       ) : (
         <ArrowUpIcon className="q-icon" strokeWidth={2} aria-hidden />
       )}
-    </button>
+    </PressButton>
   );
 
   // Stop stands in the same spot: React keeps the one button, and with it the
-  // focus, when a turn starts or ends.
+  // focus, when a turn starts or ends. A press is still for one of the two.
   const sendButton = <SpotTip label={sendTitle}>{sendAction}</SpotTip>;
 
   const goalChip = summary.goal ? (
@@ -1793,7 +1829,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         <XIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         {t("common:cancel")}
       </button>
-      <HeldButton
+      <PressHeldButton
+        about={about("save")}
         className="q-btn ghost"
         disabled={!sendable || editSaving}
         reason={heldReason}
@@ -1802,7 +1839,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       >
         <CheckIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
         {t("common:save")}
-      </HeldButton>
+      </PressHeldButton>
     </div>
   ) : null;
 
@@ -1847,18 +1884,18 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const stopLabel = stopping ? t("thread:header.stopping") : t("thread:header.stop");
   const stopButton = showStop ? (
     <SpotTip label={stopLabel} command={isPhone || stopping ? undefined : "turn.interrupt"}>
-      <button
-        type="button"
+      <PressButton
+        about={about("stop")}
         className="q-send q-stop"
+        disabled={stopping}
         // Like T3: the click leaves the caret in the box, so typing goes on.
         onPointerDown={(event) => event.preventDefault()}
-        disabled={stopping}
         onClick={() => void interruptThread(summary.thread_id)}
         aria-label={stopLabel}
         data-action="stop"
       >
         <SquareIcon className="q-icon q-stop-icon" strokeWidth={2} aria-hidden />
-      </button>
+      </PressButton>
     </SpotTip>
   ) : null;
 
@@ -1892,8 +1929,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             {t("send.choiceDefault")}
           </span>
           {(["queue", "steer"] as const).map((action) => (
-            <MenuItem
+            <PressMenuItem
               key={action}
+              about={about(action)}
               aria-describedby={action === defaultAction ? choiceDefaultId : undefined}
               icon={
                 action === "steer" ? (
@@ -1917,7 +1955,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
               onSelect={() => void submit(action !== defaultAction)}
             >
               {t(action === "steer" ? "send.steer" : "send.queue")}
-            </MenuItem>
+            </PressMenuItem>
           ))}
         </MenuContent>
       </Menu>

@@ -5,6 +5,7 @@ import { recordEdit, stepEdit } from "@/features/composer/draftUndo";
 import { endRefusals, keptDataAccess, noteRefusal, REFUSED_KEEP_MS, refusalOf } from "../refusals";
 import { memoryBackend } from "./backend";
 import {
+  askedAccount,
   forgetLongRefused,
   forgetRemovedMachines,
   forgetSavedTarget,
@@ -147,6 +148,20 @@ describe("forgetRemovedMachines", () => {
     forgetRemovedMachines([]);
     expect(await cache.saveHost("paired:key_a", { ...saved, cursor: 9 }, pass)).toBe(true);
     expect((await cache.loadHost("journal:jrn_a"))?.cursor).toBe(9);
+  });
+
+  it("changes nothing by a list that was asked for before a sign-out", async () => {
+    const asked = askedAccount();
+    await forgetSavedThreads();
+    // The next account's computer.
+    await cache.saveHost("machine:m_1", saved);
+    forgetRemovedMachines([], asked);
+    await cache.hostKeys();
+    expect(await cache.loadTarget("machine:m_1")).not.toBeNull();
+    expect(refusalOf("machine:m_1")).toBeNull();
+    // Asked under this one, it counts.
+    forgetRemovedMachines([], askedAccount());
+    expect(await cache.loadTarget("machine:m_1")).toBeNull();
   });
 
   it("keeps saving for a machine still in the account", async () => {

@@ -509,7 +509,8 @@ pub struct TextGenerationService {
     generators_path: PathBuf,
     settings_path: PathBuf,
     dictation_path: PathBuf,
-    store: tokio::sync::Mutex<Store>,
+    store: std::sync::Arc<tokio::sync::Mutex<Store>>,
+    destination_key: [u8; 32],
     keys: KeyStore,
     agents: AgentLocator,
     http: reqwest::Client,
@@ -593,12 +594,13 @@ impl TextGenerationService {
             generators_path,
             settings_path,
             dictation_path,
-            store: tokio::sync::Mutex::new(Store {
+            destination_key: rand::random(),
+            store: std::sync::Arc::new(tokio::sync::Mutex::new(Store {
                 generators,
                 settings,
                 dictation,
                 voice_words,
-            }),
+            })),
             keys,
             agents: AgentLocator {
                 overrides: HashMap::new(),

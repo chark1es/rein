@@ -18,6 +18,8 @@
  * or discarding (`HiddenComputers.tsx`).
  */
 import { useSyncExternalStore } from "react";
+import { splitHost } from "../keptHost";
+import { ownersOf } from "./keptComputers";
 import type { MachineKey } from "./machines";
 
 /** How long what is kept of a computer stays hidden before it is deleted. */
@@ -44,6 +46,8 @@ export type Refusal = {
   host: string | null;
   /** It does not refuse: it is no longer in the account, removed on another device. */
   left?: boolean;
+  /** With `left`: it was never in an account, but another pairing took its place here. */
+  replaced?: boolean;
 };
 
 type Refusals = Readonly<Record<string, Refusal>>;
@@ -83,6 +87,7 @@ function parse(raw: string): Refusals {
                   name: typeof value.name === "string" ? value.name : "",
                   host: typeof value.host === "string" ? value.host : null,
                   ...(value.left === true ? { left: true } : {}),
+                  ...(value.replaced === true ? { replaced: true } : {}),
                 },
               ],
             ]
@@ -186,7 +191,8 @@ export function noteLeft(
   for (const [target, refusal] of Object.entries(refusals)) {
     if (!refusal.left)
       next[target] = isGone(target) ? { ...refusal, left: true, since: now } : refusal;
-    else if (isGone(target) && now - refusal.since < LEFT_KEEP_MS) next[target] = refusal;
+    else if ((refusal.replaced || isGone(target)) && now - refusal.since < LEFT_KEEP_MS)
+      next[target] = refusal;
   }
   for (const { target, name, host } of [...knownComputers(), ...others]) {
     if (!isGone(target)) continue;
@@ -198,9 +204,37 @@ export function noteLeft(
   if (!isSame) write(next);
 }
 
+/**
+ * Another pairing took the place of `target`'s. The replies and drafts written
+ * for its computer cannot go to the new one, so they are offered as those of a
+ * computer that left are.
+ */
+export function noteReplaced(
+  target: string,
+  about: { name: string; host: string | null },
+  now = Date.now(),
+): void {
+  const kept = Object.entries(read()).filter(
+    ([, refusal]) => !refusal.replaced || now - refusal.since < LEFT_KEEP_MS,
+  );
+  write({
+    ...Object.fromEntries(kept),
+    [target]: { ...about, computer: target, since: now, left: true, replaced: true },
+  });
+}
+
 /** An authenticated connection with the computer: what was hidden may be used again. */
 export function noteAccepted(computer: MachineKey): void {
   endRefusals((target) => target === targetOf(computer));
+}
+
+/**
+ * What was saved of `target` goes: so does its record, but not the one that
+ * another pairing took its place. That one names the words left for it, and the
+ * transport forgets a replaced pairing once more with every handshake.
+ */
+export function forgetRefusal(target: string): void {
+  endRefusals((refused) => refused === target && read()[target]?.replaced !== true);
 }
 
 /** Ends the record of each target `gone` picks: its data went another way, or is back. */
@@ -229,9 +263,17 @@ export function nextExpiry(now = Date.now()): number | null {
   return waiting.length === 0 ? null : Math.min(...waiting);
 }
 
-/** Whether drafts kept under `host` belong to a computer that refuses this device. */
+/**
+ * Whether drafts kept under `host` belong to a computer that refuses this device:
+ * by its owner, and by its name alone for what an older build kept.
+ */
 export function hostRefused(host: string): boolean {
-  return Object.values(read()).some((refusal) => !refusal.left && refusal.host === host);
+  const refusing = Object.entries(read()).filter(([, refusal]) => !refusal.left);
+  if (refusing.length === 0) return false;
+  const { owner } = splitHost(host);
+  return refusing.some(([target, refusal]) =>
+    owner === null ? refusal.host === host : ownersOf(target).includes(owner),
+  );
 }
 
 /** Whether `computer` itself refuses this device, rather than having left the account. */

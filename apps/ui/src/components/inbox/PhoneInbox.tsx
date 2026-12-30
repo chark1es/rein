@@ -176,7 +176,7 @@ export function PhoneInbox() {
               }
             />
           )}
-          {noComputer ? null : <HiddenComputers />}
+          <HiddenComputers />
           <div className={noComputer ? "h-4" : "q-ph-fab-gap"} />
         </div>
         {noComputer ? null : <NewThreadFab />}

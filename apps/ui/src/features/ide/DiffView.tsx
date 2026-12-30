@@ -24,7 +24,8 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { EmptyState } from "@/components/common/EmptyState";
 import { SwapLabel } from "@/components/common/SwapLabel";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
-import { HeldButton, Tip } from "@/components/ui/tooltip";
+import { HeldButton } from "@/components/ui/tips";
+import { Tip } from "@/components/ui/tooltip";
 import type {
   FsDiff,
   FsDiffCommitList,
@@ -726,7 +727,9 @@ export function DiffView({
     if (!quote) return;
     setSelection(range);
     // A key is one under its new name too, and any line quoted from it is part of it.
-    const secret = diff !== null && mayHoldSecret([path, diff.old_path], [diff.before, diff.after]);
+    const secret =
+      diff !== null &&
+      mayHoldSecret([path, diff.old_path, activeFile?.old_path], [diff.before, diff.after]);
     setDraft((current) => ({ quote, text: current?.text ?? "", secret }));
     setDraftOpened((count) => count + 1);
   };

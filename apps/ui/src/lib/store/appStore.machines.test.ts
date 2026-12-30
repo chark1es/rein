@@ -159,6 +159,7 @@ vi.mock("@/lib/platform/phoneStart", async (importOriginal) => ({
 }));
 
 import type { ReinClient } from "@/lib/client/client";
+import { ensureNamespaces } from "@/lib/i18n";
 import { inboxForState } from "@/lib/inbox";
 import {
   defaultNewThreadMachine,
@@ -169,6 +170,8 @@ import {
   scopedThreadId,
   splitThreadId,
 } from "./machines";
+
+await ensureNamespaces(["library"]);
 
 type Store = typeof import("./appStore");
 let store: Store;

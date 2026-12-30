@@ -66,12 +66,8 @@ pub fn settle_grants(
     for (key, before) in before {
         let after = devices.authorization(&key).map(|grant| grant.scopes);
         match (before, after) {
-            (None, None) => {
-                if service.is_allowed(&key) {
-                    service.revoke(key);
-                }
-            }
-            (Some(_), None) => service.revoke(key),
+            (_, None) if devices.explicitly_removed(&key) => service.revoke(key),
+            (_, None) => service.unpair(key),
             (None, Some(_)) => service.allow(key),
             (Some(before), Some(after)) => {
                 if before.iter().all(|scope| after.contains(scope)) {
@@ -79,7 +75,7 @@ pub fn settle_grants(
                         service.allow(key);
                     }
                 } else {
-                    service.revoke(key);
+                    service.unpair(key);
                     service.allow(key);
                 }
             }
@@ -121,6 +117,9 @@ pub async fn run_grant_expiry(
     service: std::sync::Arc<rein_transport::server::SecureService>,
     devices: std::sync::Arc<DeviceRegistry>,
 ) {
+    let mut retry =
+        tokio::time::interval_at(tokio::time::Instant::now() + EXPIRY_TICK, EXPIRY_TICK);
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let wait = devices.next_expiry().map_or(EXPIRY_TICK, |at| {
             (at - devices.now())
@@ -134,6 +133,7 @@ pub async fn run_grant_expiry(
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
             () = devices.expiry_changed().notified() => {}
+            _ = retry.tick() => devices.retry_revocations(),
         }
         expire_account_grants(&service, &devices);
     }
@@ -152,6 +152,9 @@ pub fn follow_connect_owner(
     devices: &std::sync::Arc<DeviceRegistry>,
     service: Option<std::sync::Arc<rein_transport::server::SecureService>>,
 ) {
+    if let Some(service) = &service {
+        devices.restore_removals(service);
+    }
     devices.init_connect_owner(client.credentials().map(|stored| stored.identity()));
     let devices = std::sync::Arc::clone(devices);
     client.observe_identity(std::sync::Arc::new(move |owner| {
@@ -837,6 +840,10 @@ mod tests {
         tokio::time::sleep(EXPIRY_TICK + std::time::Duration::from_secs(1)).await;
         assert!(devices.authorization(&phone).is_none());
         assert!(!service.is_allowed(&phone), "its sessions ended");
+        assert!(
+            !service.is_revoked(&phone),
+            "an expired link is not a removal"
+        );
         assert!(service.is_allowed(&both), "the direct pairing admits it");
         assert_eq!(devices.scopes_for_key(&both), Some(vec![PairScope::View]));
         assert_eq!(devices.direct_devices().len(), 1);

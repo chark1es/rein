@@ -9,7 +9,16 @@
  * same rule, each in a database of its own.
  */
 
-import { endRefusals, expiredTargets, noteLeft, targetExpired } from "../refusals";
+import { keptComputers, ownersOf } from "../keptComputers";
+import {
+  endRefusals,
+  expiredTargets,
+  forgetRefusal,
+  noteLeft,
+  noteReplaced,
+  refusalOf,
+  targetExpired,
+} from "../refusals";
 import { IMAGES, indexedDbBackend } from "./backend";
 import type { Pass } from "./fence";
 import { tellThreadsForgotten } from "./forgotten";
@@ -20,7 +29,14 @@ import {
   PHONE_IMAGE_LIMITS,
   type SavedImage,
 } from "./imageCache";
-import { dropWorkOrigins, forgetAllWork, forgetWorkOf, startKeptWork } from "./keptWork";
+import {
+  dropWorkFromBefore,
+  dropWorkOrigins,
+  forgetAllWork,
+  forgetWorkOf,
+  startKeptWork,
+  workAccount,
+} from "./keptWork";
 import { ThreadCache } from "./threadCache";
 
 /** The store; `undefined` until first asked for, `null` where there is none. */
@@ -60,6 +76,17 @@ export function signedOutElsewhere(): boolean {
   return mark !== null && mark !== knownMark;
 }
 
+/** The last sign-out this tab knows of: what it keeps for the account is kept under it. */
+export function accountMark(): string | null {
+  return knownMark;
+}
+
+/** When that sign-out was; null when none is known of. */
+export function signedOutAt(): number | null {
+  const at = Number.parseInt(knownMark?.split("-")[0] ?? "", 36);
+  return Number.isNaN(at) ? null : at;
+}
+
 /**
  * A hello named the daemon a computer's connection reached. Returns the pass its
  * saves need; null when nothing may be saved: there is no store, or another tab
@@ -90,6 +117,7 @@ function followHosts(threads: ThreadCache): void {
       ?.clearHost(hostKey)
       .catch(() => undefined);
   };
+  // A computer added again meanwhile only has its images downloaded once more.
   threads.onForgotten = async (names) => {
     await savedImages()
       ?.forget(names)
@@ -220,16 +248,39 @@ export async function forgetSavedThreads(): Promise<void> {
  * replaces it.
  */
 export async function forgetSavedTarget(target: string): Promise<void> {
-  endRefusals((refused) => refused === target);
+  forgetRefusal(target);
+  const at = Date.now();
   const work = forgetWorkOf(target, null);
   tellThreadsForgotten((forgotten) => forgotten === target);
   // Storage that refuses the delete refused the writes too.
   const names = await savedThreads()
     ?.clearTarget(target)
     .catch(() => []);
-  // The same daemon's work, whichever way it was reached.
+  // The same daemon's work, whichever way it was reached. The images went first,
+  // and the computer may be back by now.
   const others = (names ?? []).filter((name) => name !== target);
-  await Promise.all([work, ...others.map((name) => forgetWorkOf(null, name))]);
+  await Promise.all([work, ...others.map((name) => dropWorkFromBefore(name, at))]);
+}
+
+/**
+ * Another pairing takes the place of `target`'s, or a daemon at an address does:
+ * the person did not remove that computer. What was saved of it goes, and what
+ * they wrote and did not send or save is kept, and offered under its name (ADR-323).
+ * The transport says so again with each handshake, which changes nothing.
+ */
+export async function leaveReplacedPairing(target: string): Promise<void> {
+  if (refusalOf(target)?.replaced !== true) {
+    const [owner = ""] = ownersOf(target);
+    const known = keptComputers()[owner];
+    noteReplaced(target, { name: known?.name ?? "", host: known?.hosts[0] ?? null });
+  }
+  const is = (other: string) => other === target;
+  const origins = dropWorkOrigins(is);
+  tellThreadsForgotten(is);
+  await savedThreads()
+    ?.clearTarget(target)
+    .catch(() => []);
+  await origins;
 }
 
 /**
@@ -257,21 +308,41 @@ export async function forgetSavedHost(hostKey: string): Promise<void> {
 }
 
 /**
+ * The account this device is signed in to when a question goes out to it. What
+ * it answers is about that account's computers only, and may come after a
+ * sign-out, and a sign-in as somebody else, made in another tab.
+ */
+export type AskedAccount = { mark: string | null; threads: Pass | null; work: Pass };
+
+/** Null when another tab signed this device out: nothing it is told counts here any more. */
+export function askedAccount(): AskedAccount | null {
+  if (signedOutElsewhere()) return null;
+  return { mark: knownMark, threads: savedThreads()?.account() ?? null, work: workAccount() };
+}
+
+/**
  * Forgets saved threads of rein-connect machines no longer in the account,
  * after a complete machine list: a removed computer takes its threads with it.
+ * Only while the account is the one the list was `asked` of. Each database is
+ * asked again inside its own transaction.
  */
-export function forgetRemovedMachines(machineIds: Iterable<string>): void {
+export function forgetRemovedMachines(
+  machineIds: Iterable<string>,
+  asked: AskedAccount | null = askedAccount(),
+): void {
+  const isSameAccount = () => asked !== null && !signedOutElsewhere() && knownMark === asked.mark;
+  if (asked === null || !isSameAccount()) return;
   const keep = new Set(machineIds);
   const gone = (target: string) =>
     target.startsWith("machine:") && !keep.has(target.slice("machine:".length));
   // The account's answer, not the person's: what they wrote and did not send is
   // kept, and offered under the name of the computer that left.
   noteLeft(gone);
-  void dropWorkOrigins(gone).then((left) => {
-    if (left.length > 0) noteLeft(gone, left);
+  void dropWorkOrigins(gone, asked.work).then((left) => {
+    if (left.length > 0 && isSameAccount()) noteLeft(gone, left);
   });
   tellThreadsForgotten(gone);
   void savedThreads()
-    ?.keepMachines(keep)
+    ?.keepMachines(keep, asked.threads ?? undefined)
     .catch(() => undefined);
 }

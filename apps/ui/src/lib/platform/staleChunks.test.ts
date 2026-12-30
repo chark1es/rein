@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { loadAhead, RELOAD_WINDOW_MS, recoverFromStaleChunks } from "./staleChunks";
+import { addBusyCheck } from "./otaSafeApply";
+import { followImport, RELOAD_WINDOW_MS, recoverFromStaleChunks } from "./staleChunks";
 
 /** A window with its own session storage and a reload that only counts. */
 function fakeWindow(storage: Pick<Storage, "getItem" | "setItem"> = memoryStorage()) {
@@ -28,13 +29,18 @@ function preloadError(payload?: Error): Event {
 }
 
 /** An import as Vite wraps it: it tells the window, then fails, unless that was handled. */
-async function failingImport(win: ReturnType<typeof fakeWindow>): Promise<undefined> {
-  await Promise.resolve();
+async function failingImport(win: ReturnType<typeof fakeWindow>, after = 0): Promise<undefined> {
+  await new Promise((resolve) => setTimeout(resolve, after));
   const error = new Error("404");
   const event = preloadError(error);
   win.dispatchEvent(event);
-  if (!event.defaultPrevented) throw new Error("The screen did not load", { cause: error });
+  if (!event.defaultPrevented) throw error;
   return undefined;
+}
+/** What a screen's loader does with one of its imports. */
+function follow(load: Promise<unknown>, wanted: () => boolean): Promise<unknown> {
+  followImport(load, wanted);
+  return load.catch(() => undefined);
 }
 const passed = () => new Promise((resolve) => setTimeout(resolve, 5));
 
@@ -67,12 +73,16 @@ describe("recovering from code a deploy renamed (ADR-114)", () => {
     expect(win.location.reload).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps a working page when only code fetched ahead is missing, however often", async () => {
+  it("keeps a working page when a screen fetched ahead is missing, its texts too", async () => {
     const win = fakeWindow();
     let now = 1_000_000;
     const stop = recoverFromStaleChunks(win, () => now);
     for (let round = 0; round < 3; round += 1) {
-      await expect(loadAhead(failingImport(win), () => false)).rejects.toThrow("did not load");
+      // The texts fail well after the code did.
+      await Promise.all([
+        follow(failingImport(win), () => false),
+        follow(failingImport(win, 10), () => false),
+      ]);
       await passed();
       now += RELOAD_WINDOW_MS;
     }
@@ -84,7 +94,7 @@ describe("recovering from code a deploy renamed (ADR-114)", () => {
     const win = fakeWindow();
     let now = 1_000_000;
     const stop = recoverFromStaleChunks(win, () => now);
-    const idle = loadAhead(failingImport(win), () => false).catch(() => undefined);
+    const idle = follow(failingImport(win), () => false);
     await failingImport(win).catch(() => undefined);
     await idle;
     await passed();
@@ -92,11 +102,33 @@ describe("recovering from code a deploy renamed (ADR-114)", () => {
 
     now += RELOAD_WINDOW_MS;
     let wanted = false;
-    const shared = loadAhead(failingImport(win), () => wanted).catch(() => undefined);
+    const shared = follow(failingImport(win), () => wanted);
     wanted = true;
     await shared;
     await passed();
     expect(win.location.reload).toHaveBeenCalledTimes(2);
+
+    // Texts two screens wait for, one of them opened.
+    now += RELOAD_WINDOW_MS;
+    const texts = failingImport(win);
+    await Promise.all([follow(texts, () => false), follow(texts, () => true)]);
+    await passed();
+    expect(win.location.reload).toHaveBeenCalledTimes(3);
+    stop();
+  });
+
+  it("never reloads over unfinished work, which would be lost", () => {
+    const win = fakeWindow();
+    const stop = recoverFromStaleChunks(win, () => 1_000_000);
+    const release = addBusyCheck(() => true);
+    const event = preloadError();
+    win.dispatchEvent(event);
+    release();
+    expect(win.location.reload).not.toHaveBeenCalled();
+    // The import fails as it would have, so its screen offers Retry.
+    expect(event.defaultPrevented).toBe(false);
+    win.dispatchEvent(preloadError());
+    expect(win.location.reload).toHaveBeenCalledTimes(1);
     stop();
   });
 

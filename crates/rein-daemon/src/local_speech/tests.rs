@@ -131,7 +131,7 @@ impl Fixture {
         }
     }
 
-    /// Nothing is left of a download: no partial file, model or program.
+    /// No installation or temporary work remains. The resume cache is separate.
     async fn assert_clean(&self) {
         let left = || {
             let count =
@@ -191,6 +191,56 @@ async fn opening_fetches_nothing() {
 }
 
 #[tokio::test]
+async fn a_cleared_pre_marker_choice_is_not_proof_a_recording_was_always_remote() {
+    let fixture = Fixture::new().await;
+    std::fs::create_dir_all(fixture.root()).unwrap();
+    std::fs::write(fixture.root().join(SETTINGS), r#"{"model":null}"#).unwrap();
+    let service = fixture.open();
+    assert!(!service.is_selected());
+    assert!(!service.permits_generator(None));
+    assert!(service.permits_generator(service.view().speech_epoch.as_deref()));
+}
+
+#[tokio::test]
+async fn switching_to_local_and_back_does_not_release_earlier_recordings() {
+    let fixture = Fixture::new().await;
+    fixture.serve_all_but(&[]).await;
+    let service = fixture.open();
+    let before = service.view().speech_epoch.unwrap();
+    assert!(service.permits_generator(Some(&before)));
+    assert!(service.permits_generator(None));
+    service.download("one").unwrap();
+    ended(&service).await;
+    let during = service
+        .configure(Some("one"), None)
+        .unwrap()
+        .speech_epoch
+        .unwrap();
+    assert!(!service.permits_generator(Some(&during)));
+    let after = service.configure(None, None).unwrap().speech_epoch.unwrap();
+    assert!(!service.permits_generator(Some(&before)));
+    assert!(!service.permits_generator(Some(&during)));
+    assert!(!service.permits_generator(None));
+    assert!(service.permits_generator(Some(&after)));
+    let reopened = fixture.open();
+    assert!(!reopened.permits_generator(None));
+    assert!(!reopened.permits_generator(Some(&after)));
+}
+
+#[tokio::test]
+async fn unreadable_settings_never_authorise_sending_audio_to_a_generator() {
+    let fixture = Fixture::new().await;
+    std::fs::create_dir_all(fixture.root()).unwrap();
+    for bytes in ["{", "{}", r#"{"model":1}"#] {
+        std::fs::write(fixture.root().join(SETTINGS), bytes).unwrap();
+        let service = fixture.open();
+        assert!(service.is_selected() && service.view().choice_required);
+        service.configure(None, None).unwrap();
+        assert!(!service.is_selected());
+    }
+}
+
+#[tokio::test]
 async fn a_model_downloads_is_picked_and_goes_with_its_program() {
     let fixture = Fixture::new().await;
     fixture.serve_all_but(&[]).await;
@@ -230,14 +280,29 @@ async fn a_model_downloads_is_picked_and_goes_with_its_program() {
     assert_eq!(view.language.as_deref(), Some("ja"));
     assert_eq!(state_of(&view, "one"), LocalSpeechModelState::Ready);
 
+    // A confirmation opened before installation must not remove a model
+    // another device subsequently finished and picked.
+    let view = reopened.remove_partial("one").unwrap();
+    assert_eq!(state_of(&view, "one"), LocalSpeechModelState::Ready);
+    assert_eq!(view.selected.as_deref(), Some("one"));
     let view = reopened.remove("one").expect("it is removed");
-    assert_eq!(view.selected, None);
+    assert_eq!(view.selected.as_deref(), Some("one"));
+    assert!(fixture.open().is_selected());
+    std::fs::remove_file(fixture.root().join(SETTINGS)).unwrap();
+    let missing = fixture.open();
+    assert!(missing.is_selected() && missing.view().choice_required);
+    // Even clearing the whole folder of models must not opt into a generator.
+    std::fs::remove_dir_all(fixture.root()).unwrap();
+    let missing = fixture.open();
+    assert!(missing.is_selected() && missing.view().choice_required);
+    missing.configure(None, None).unwrap();
+    assert!(!fixture.open().is_selected());
     assert_eq!(state_of(&view, "one"), LocalSpeechModelState::Absent);
     fixture.assert_clean().await;
 }
 
 #[tokio::test]
-async fn a_changed_file_is_refused_and_nothing_is_kept() {
+async fn a_changed_file_is_refused_and_the_corrupt_entry_is_removed() {
     let fixture = Fixture::new().await;
     fixture.serve_all_but(&["tokens.txt"]).await;
     // The right size, other bytes.
@@ -252,6 +317,15 @@ async fn a_changed_file_is_refused_and_nothing_is_kept() {
     let failure = ended(&service).await.failure.expect("a failure");
     assert_eq!(failure.model_id, "one");
     assert!(failure.message.contains("integrity"), "{}", failure.message);
+    let tokens = &service.model("one").unwrap().files[2];
+    assert!(
+        !fixture
+            .root()
+            .join(PARTIAL)
+            .join("one")
+            .join(download::key(tokens))
+            .exists()
+    );
     fixture.assert_clean().await;
 }
 
@@ -289,7 +363,7 @@ async fn a_brief_server_error_is_retried() {
 }
 
 #[tokio::test]
-async fn cancelling_deletes_what_arrived() {
+async fn cancelling_keeps_verified_files_until_the_model_is_removed() {
     let fixture = Fixture::new().await;
     fixture.serve_all_but(&["decoder.onnx"]).await;
     fixture
@@ -313,7 +387,7 @@ async fn cancelling_deletes_what_arrived() {
     // Wait until files have really been written.
     for _ in 0..1_000 {
         let received = service.view().download.map_or(0, |it| it.received_bytes);
-        if received > fixture.archive.len() as u64 {
+        if received >= (fixture.archive.len() + DETECTOR.len() + ENCODER.len()) as u64 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -321,7 +395,22 @@ async fn cancelling_deletes_what_arrived() {
     let view = service.cancel_download();
     assert_eq!(view.download, None);
     assert_eq!(view.failure, None, "a cancel is not a failure");
+    let saved = (fixture.archive.len() + DETECTOR.len() + ENCODER.len()) as u64;
+    assert_eq!(view.models[0].partial_bytes, Some(saved));
+    assert_eq!(view.models[1].partial_bytes, None);
+    let partial = fixture.root().join(PARTIAL).join("one");
+    let encoder = partial.join(download::key(&service.model("one").unwrap().files[0]));
+    let _writer = service.downloads.lock().await;
     fixture.assert_clean().await;
+    assert_eq!(std::fs::read(&encoder).unwrap(), ENCODER);
+    let reopened = fixture.open();
+    assert_eq!(std::fs::read(&encoder).unwrap(), ENCODER);
+    assert_eq!(reopened.view().models[0].partial_bytes, Some(saved));
+    assert_eq!(
+        reopened.remove_partial("one").unwrap().models[0].partial_bytes,
+        None
+    );
+    assert!(!partial.exists());
 }
 
 #[tokio::test]
@@ -365,7 +454,7 @@ async fn cancelling_does_not_wait_for_a_recording() {
     let view = service.cancel_download();
     assert_eq!(view.download, None);
     assert_eq!(view.failure, None, "a cancel is not a failure");
-    // Everything goes while the recording is still being transcribed, and
+    // The staging folder goes while the recording is being transcribed, and
     // the download no longer keeps another one out.
     fixture.assert_clean().await;
     assert!(service.files.try_read().is_ok());
@@ -385,6 +474,130 @@ async fn opening_clears_an_interrupted_download_and_an_old_program() {
     }
     let _service = fixture.open();
     fixture.assert_clean().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_resume_cache_never_follows_a_directory_link() {
+    let fixture = Fixture::new().await;
+    let elsewhere = fixture.dir.path().join("elsewhere");
+    let model = elsewhere.join("one");
+    std::fs::create_dir_all(&model).unwrap();
+    std::fs::write(model.join("keep"), "unrelated").unwrap();
+    std::fs::create_dir_all(fixture.root()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, fixture.root().join(PARTIAL)).unwrap();
+    let service = fixture.open();
+    service.download("one").unwrap();
+    assert!(ended(&service).await.failure.is_some());
+    service.remove("one").unwrap();
+    assert!(model.join("keep").exists());
+}
+
+#[tokio::test]
+async fn a_cancelled_prefix_survives_reopen_and_resumes_at_the_saved_offset() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = tokio::spawn(async move {
+        let mut request = [0; 4096];
+        let (mut first, _) = listener.accept().await.unwrap();
+        assert!(first.read(&mut request).await.unwrap() > 0);
+        first
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\nthe ")
+            .await
+            .unwrap();
+        let (mut retry, _) = listener.accept().await.unwrap();
+        let length = retry.read(&mut request).await.unwrap();
+        let headers = String::from_utf8_lossy(&request[..length]).to_ascii_lowercase();
+        retry.write_all(b"HTTP/1.1 206 Partial Content\r\ncontent-length: 7\r\ncontent-range: bytes 4-10/11\r\n\r\nencoder").await.unwrap();
+        headers
+    });
+    let fixture = Fixture::new().await;
+    fixture.serve_all_but(&["encoder.onnx"]).await;
+    let service = {
+        let catalog = fixture.open();
+        let mut models = catalog.models.clone();
+        models[0].files[0].url = format!("http://{address}/encoder.onnx");
+        Arc::new(LocalSpeechService::with_catalog(
+            fixture.root(),
+            reqwest::Client::new(),
+            models,
+            catalog.runtime.clone(),
+        ))
+    };
+    service.download("one").unwrap();
+    let prefix = (fixture.archive.len() + DETECTOR.len() + 4) as u64;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while service.view().download.unwrap().received_bytes != prefix {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    service.cancel_download();
+    drop(service.downloads.lock().await);
+    let models = service.models.clone();
+    let runtime = service.runtime.clone();
+    drop(service);
+    let service = Arc::new(LocalSpeechService::with_catalog(
+        fixture.root(),
+        reqwest::Client::new(),
+        models,
+        runtime,
+    ));
+    service.download("one").unwrap();
+    let view = ended(&service).await;
+    assert_eq!(view.failure, None);
+    assert!(served.await.unwrap().contains("range: bytes=4-"));
+    assert_eq!(
+        std::fs::read(service.model_dir("one").join("encoder.onnx")).unwrap(),
+        ENCODER
+    );
+    assert!(!fixture.root().join(PARTIAL).join("one").exists());
+    let requests = fixture.server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/programs.zip")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_server_can_ignore_a_range_but_cannot_move_it() {
+    for ignore in [true, false] {
+        let fixture = Fixture::new().await;
+        let remote = file(&fixture.server, "encoder.onnx", ENCODER, sha256(ENCODER));
+        let to = fixture.dir.path().join("partial");
+        std::fs::write(&to, b"old ").unwrap();
+        let answer = if ignore {
+            ResponseTemplate::new(200).set_body_bytes(ENCODER)
+        } else {
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 3-10/11")
+                .set_body_bytes(&ENCODER[3..])
+        };
+        fixture.serve("encoder.onnx", answer).await;
+        let (_stop, mut stopped) = oneshot::channel();
+        let received = AtomicU64::new(0);
+        let result = download::fetch(
+            &reqwest::Client::new(),
+            &remote,
+            &to,
+            &received,
+            &mut stopped,
+        )
+        .await;
+        if ignore {
+            result.unwrap();
+            assert_eq!(std::fs::read(&to).unwrap(), ENCODER);
+            assert_eq!(received.load(Ordering::Relaxed), ENCODER.len() as u64);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&to).unwrap(), b"old ");
+        }
+    }
 }
 
 #[tokio::test]
@@ -419,9 +632,16 @@ async fn a_broken_connection_continues_where_it_stopped() {
         size: ENCODER.len() as u64,
         digest: sha256(ENCODER),
     };
-    download::fetch(&reqwest::Client::new(), &remote, &to, &received)
-        .await
-        .expect("the whole file");
+    let (_stop, mut stopped) = oneshot::channel();
+    download::fetch(
+        &reqwest::Client::new(),
+        &remote,
+        &to,
+        &received,
+        &mut stopped,
+    )
+    .await
+    .expect("the whole file");
     assert_eq!(std::fs::read(&to).unwrap(), ENCODER);
     assert_eq!(received.load(Ordering::Relaxed), ENCODER.len() as u64);
     let asked = served.await.unwrap();

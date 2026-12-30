@@ -58,7 +58,7 @@ import { resetSkillsStore } from "../skills/store";
 import { GuestSettingsForm } from "./GuestSettings";
 import { resetGuestStoreForTests } from "./guestStore";
 
-await ensureNamespaces(["memory", "settings"]);
+await ensureNamespaces(["memory", "settings", "thread", "library"]);
 
 beforeEach(() => {
   app.managedPolicy = null;

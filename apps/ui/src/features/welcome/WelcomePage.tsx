@@ -1,3 +1,5 @@
+import "@/styles/viewParts.css";
+
 /**
  * The Welcome page (ADR-116): set up an agent, put rein on your phone, bring
  * your projects. It opens by itself once on a fresh desktop install and stays

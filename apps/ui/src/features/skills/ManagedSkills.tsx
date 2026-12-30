@@ -22,7 +22,8 @@ import {
 } from "@/components/ui/dialog";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { Switch } from "@/components/ui/switch";
-import { Tip, TruncatedText } from "@/components/ui/tooltip";
+import { TruncatedText } from "@/components/ui/tips";
+import { Tip } from "@/components/ui/tooltip";
 import type {
   ProtoError,
   SkillDisabledEntry,

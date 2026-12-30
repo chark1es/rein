@@ -818,6 +818,7 @@ impl DaemonBuilder {
                 home,
             ),
         });
+        import.recover_projects().await;
         // A harness subagent's transcript is read where the import reads
         // that harness's conversations (ADR-156).
         manager.set_harness_homes(

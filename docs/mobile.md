@@ -457,11 +457,11 @@ names that relay starts the demo too once you tap **Pair** on its card, as does
 
 A **Demo mode** strip stays at the top of every screen. **Exit demo** (or **Sign out** in
 Settings → Account & relay) restarts the app where it was before: the relay URL that was in
-the field, and home's **No computer connected** on a fresh install. Entering the
-demo saves a copy of the app's local storage, and leaving it puts that copy back, so drafts,
-layout and anything else the demo wrote are gone. The demo never reads or writes the secret
-store. Device notifications say "Not available in demo mode." and their switch is off;
-relay calls refuse with the same words.
+the field, and home's **No computer connected** on a fresh install. The demo keeps what it
+stores apart from everything else on the device, and leaving it removes that. So it shows
+nothing of your real computers, threads or drafts, and changes nothing of them (ADR-321). It
+never reads or writes the secret store. Device notifications say "Not available in demo mode."
+and their switch is off; relay calls refuse with the same words.
 
 The same works in the desktop app and the browser: Settings → Account & relay (or Settings →
 Hosts) → Relay → `demo.example.com` → Use.

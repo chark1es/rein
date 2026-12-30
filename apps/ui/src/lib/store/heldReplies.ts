@@ -30,6 +30,14 @@ export const HELD_REPLY_RESEND_MS = 7 * 24 * 60 * 60 * 1000;
 /** Where a held reply stood when it was last written. */
 export type HeldStatus = "waiting" | "gaveUp" | "refused" | "uncertain";
 
+/**
+ * The computer behind a connection, as this device knows it without asking the
+ * computer in use now: what its data is kept under (`machine:<id>`, or a direct
+ * pairing's `paired:<pinned key>`), and the journal its hello named. Null for
+ * what was not known.
+ */
+export type ComputerIdentity = { target: string | null; hostKey: string | null };
+
 /** One held reply, as stored. */
 export type HeldReply = {
   /** The client message id it is sent under. */
@@ -47,6 +55,12 @@ export type HeldReply = {
    * read as the computer in front at the start.
    */
   machine?: string;
+  /**
+   * Whom it was written for. `machine` alone does not say for a direct pairing:
+   * that is `local`, whichever computer it is with. Missing on a reply an older
+   * build kept.
+   */
+  identity?: ComputerIdentity;
   maybeSent: boolean;
   maybeSentUnkeyed: boolean;
   status: HeldStatus;
@@ -112,6 +126,12 @@ function parseKey(key: string): { host: string; threadId: ThreadId; id: string |
   }
 }
 
+function isIdentity(value: unknown): value is ComputerIdentity {
+  if (typeof value !== "object" || value === null) return false;
+  const { target, hostKey } = value as Partial<ComputerIdentity>;
+  return [target, hostKey].every((name) => name === null || typeof name === "string");
+}
+
 function isHeldReply(value: unknown): value is HeldReply {
   if (typeof value !== "object" || value === null) return false;
   const reply = value as Partial<HeldReply>;
@@ -124,6 +144,7 @@ function isHeldReply(value: unknown): value is HeldReply {
     typeof reply.maybeSent === "boolean" &&
     typeof reply.maybeSentUnkeyed === "boolean" &&
     (reply.machine === undefined || typeof reply.machine === "string") &&
+    (reply.identity === undefined || isIdentity(reply.identity)) &&
     (reply.steer === undefined || typeof reply.steer === "boolean") &&
     (reply.observedTurn === undefined ||
       reply.observedTurn === null ||
@@ -193,6 +214,73 @@ export function removeHeldReply(host: string, threadId: ThreadId, clientMessageI
     } catch {
       // Nothing can be written: it was marked as maybe sent before it went.
     }
+  }
+}
+
+/** The id of the reply whose stored copy `key` is; null for any other key. */
+export function heldReplyIdIn(key: string): string | null {
+  return key.startsWith(HELD_REPLY_KEY_PREFIX) ? (parseKey(key)?.id ?? null) : null;
+}
+
+/**
+ * Whether another window is done with a reply this one still holds and had
+ * stored: accepted, or discarded. False where storage cannot say.
+ */
+export function heldReplyIsOver(
+  host: string,
+  threadId: ThreadId,
+  clientMessageId: string,
+): boolean {
+  const store = storage();
+  if (!store) return false;
+  try {
+    const record = readKey(store, recordKey(host, threadId, clientMessageId));
+    if (record !== undefined) return record === GONE;
+    return !readList(store, threadKey(host, threadId)).some(
+      (held) => isHeldReply(held) && held.clientMessageId === clientMessageId,
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a reply's stored copy says that it may have reached a daemon, and one that
+ * knows no repeats. Another window can have written that. Null where it does not say.
+ */
+export function heldReplySent(
+  host: string,
+  threadId: ThreadId,
+  clientMessageId: string,
+): Pick<HeldReply, "maybeSentUnkeyed"> | null {
+  try {
+    const store = openStorage();
+    const record = store && readKey(store, recordKey(host, threadId, clientMessageId));
+    return isHeldReply(record) && record.maybeSent
+      ? { maybeSentUnkeyed: record.maybeSentUnkeyed }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The id of every reply with a stored copy here; null where storage does not say. */
+export function storedReplyIds(): Set<string> | null {
+  try {
+    const store = openStorage();
+    const ids = new Set<string>();
+    for (let index = 0; index < (store?.length ?? 0); index += 1) {
+      const key = store?.key(index);
+      const target = key?.startsWith(HELD_REPLY_KEY_PREFIX) ? parseKey(key) : null;
+      if (!store || !key || !target) continue;
+      if (target.id !== null) ids.add(target.id);
+      else
+        for (const held of readList(store, key))
+          if (isHeldReply(held)) ids.add(held.clientMessageId);
+    }
+    return ids;
+  } catch {
+    return null;
   }
 }
 

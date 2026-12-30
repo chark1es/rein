@@ -34,7 +34,7 @@ import { DEV_CONNECT } from "@/lib/platform/phoneStart";
 import { setSecret } from "@/lib/platform/secrets";
 import { forgetBehind, replaceRoute } from "@/lib/router";
 import { navigate } from "@/lib/store/appStore";
-import { forgetSavedTarget } from "@/lib/store/cache/instance";
+import { leaveReplacedPairing } from "@/lib/store/cache/instance";
 import { formatShortCode, isCompleteShortCode } from "./pairingScopes";
 import { pairByCode, pairMachine, parseConnectPairing, restartOnOwnWayIn } from "./remoteStore";
 
@@ -124,9 +124,10 @@ function refuseInDemo(): void {
 export async function adoptDirectPairing(raw: string): Promise<void> {
   refuseInDemo();
   const link = await readDirectLink(raw);
-  // The pairing it replaces takes its saved threads with it (ADR-094).
+  // The pairing it replaces takes its saved threads with it (ADR-094). What the
+  // person wrote for it and did not send or save is offered from here on (ADR-323).
   const replaced = pinnedDaemonKey();
-  if (replaced !== null) await forgetSavedTarget(`paired:${replaced}`);
+  if (replaced !== null) await leaveReplacedPairing(`paired:${replaced}`);
   await setSecret(DIRECT_PAIRING_KEY, link.raw);
   // A link offered earlier was measured against the computer this replaces:
   // it goes, rather than later replacing this one under an old description.

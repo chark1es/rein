@@ -21,6 +21,14 @@ models: Array<LocalSpeechModel>,
  */
 selected: string | null, 
 /**
+ * Dictation is blocked because the saved choice could not be read.
+ */
+choice_required?: boolean, 
+/**
+ * Changes when the host dictation choice changes or the host restarts.
+ */
+speech_epoch?: string, 
+/**
  * The spoken language, for a model that takes one; `None` detects it.
  */
 language: string | null, 

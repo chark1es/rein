@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { NativeSubagent, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { getState, store } from "@/lib/store/appStore";
 import { createThreadLog, type ThreadLog } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
@@ -12,6 +13,8 @@ import { hoverFacts } from "./SubagentHoverCard";
 import { SubagentsPanel } from "./SubagentsPanel";
 import { rowFromNative } from "./subagentRows";
 import { subagentStore } from "./subagentStore";
+
+await ensureNamespaces(["thread"]);
 
 const request = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/store/appStore", async (original) => {

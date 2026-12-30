@@ -18,7 +18,7 @@ import {
   useSubagentStore,
 } from "@/features/subagents/subagentStore";
 import type { AgentState, HarnessKind } from "@/gen";
-import { glyphForAgentState } from "@/lib/agent";
+import { glyphForAgentState } from "@/lib/agentGlyph";
 import { harnessLabel } from "@/lib/entities";
 import { useApp } from "@/lib/store/appStore";
 import type { DelegatedItem, NativeSubagentItem } from "@/lib/store/projection";
@@ -82,7 +82,7 @@ function Line({
   /** Open on the transcript rather than the row. */
   transcript?: boolean;
 }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const label = (
     <span className="t">
       <span className="q-faint">{t("turn.delegated")}</span> {title}
@@ -151,7 +151,7 @@ export function NativeSubagentLine({
 
 /** A subagent rein delegated to (a child thread). */
 export function DelegatedLine({ item, threadId }: { item: DelegatedItem; threadId: string }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   // The same view the Subagents tab shows, so the line's time and hover card
   // match its row; the timeline's own item stands in until it arrives.
   const view = useSubagentStore(
@@ -181,7 +181,7 @@ export function DelegatedLine({ item, threadId }: { item: DelegatedItem; threadI
       rowKey={`sa:${item.subagentId}`}
       title={row?.title ?? item.task}
       status={status}
-      statusLabel={t(`subagents.state.${view?.state ?? item.state}`)}
+      statusLabel={t(`threadShell:subagents.state.${view?.state ?? item.state}`)}
       agentState={view?.agent_state ?? item.agentState}
       meta={[harnessLabel(harness), model].filter(Boolean).join(" · ")}
       elapsed={row ? elapsedLabel(row, now) : ""}

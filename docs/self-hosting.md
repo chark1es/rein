@@ -397,7 +397,12 @@ It describes the hosted service at rein.spwnd.dev, so most self-hosted relays le
 - **Presence:** the `presence` table records when the relay last heard from each daemon
   (`last_seen_at`, refreshed about once a minute while it is connected, and set to its last
   frame when it disconnects). `GET /v1/machines` and presence pushes return it with
-  `online_since`, so apps can say "offline since 14:02".
+  `online_since`, so apps can say "offline since 14:02". The relay groups heartbeats from
+  up to 256 daemons per write. A delayed heartbeat cannot move the timestamp backwards
+  or bring an offline computer back online. The last daemon socket to publish online
+  remains responsible for going offline if a replacement fails its credential check.
+  For overlapping connections, use `connection_id` and `event_at` in the metadata of
+  `relay.connected` and `relay.disconnected` to trace the order across audit writers.
 - **Revocation** works offline. `DELETE /v1/devices/{id}` revokes the device's sessions and
   disconnects its relay sockets. Revoking a computer’s current daemon also removes its machine,
   hosts, pairings and account links and revokes the linked desktop apps.
@@ -623,6 +628,26 @@ so the daemon's regular host reports never reset it. A machine whose main host
 is off gets no relay sessions (`host_disabled`), sends no phone alerts and takes
 no part in skill sync or peer discovery. Apply migration `0010_host_enabled.sql`
 by upgrading the relay: every existing host starts switched on.
+
+### Restoring a daemon backup or downgrading
+
+**Review directly paired devices after restoring a backup.** Direct pairings
+in the daemon's `devices.json` take effect on startup without asking the relay.
+An older copy can therefore let a device back in even if you removed it after
+the backup. Keep the computer isolated from remote clients while you review
+the list in Settings → Remote and remove any devices that should no longer
+have access.
+
+If a removal could not be saved in `devices.json`, the daemon records it in
+`devices.revoked`. Keep both files and their matching `.key` files together.
+Older daemons ignore `direct:` lines that remove a direct pairing while the
+same key keeps its account link. **Downgrade only once `devices.revoked` is
+gone and Settings → Remote shows no pending removal.** If both writes failed,
+the removal may be in memory alone. Keep reind running, fix permissions or
+free disk space and let it retry. Reopen Settings → Remote to check again.
+Never delete the sidecar to force a downgrade. A restored sidecar must be
+newer than the last removal. Follow the [recovery instructions](transport.md#pairing-1)
+if you cannot confirm that.
 
 ## 5. Tests
 

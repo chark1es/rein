@@ -7,7 +7,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 import { closePreview, getState, openPreview } from "@/lib/store/appStore";
 import { WorkspaceFileRow } from "./WorkspaceFiles";
 
-await ensureNamespaces(["ide", "preview"]);
+await ensureNamespaces(["ide", "preview", "thread"]);
 
 const usage: Usage = {
   input_tokens: 0,

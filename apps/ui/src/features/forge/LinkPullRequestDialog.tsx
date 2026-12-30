@@ -1,3 +1,6 @@
+import "@/styles/pages.css";
+import "@/styles/viewParts.css";
+
 import { GitPullRequestIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -16,6 +19,7 @@ import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { ForgePrSummary, ForgeRemote, ThreadSummary } from "@/gen";
 import { useFormDraft } from "@/hooks/use-form-draft";
+import type { FormDraft } from "@/lib/sideDrafts";
 import { isImeKey } from "@/lib/softwareKeyboard";
 import { getClient, pushToast } from "@/lib/store/appStore";
 
@@ -69,12 +73,12 @@ function LinkForm({
   // An address typed and not linked is there when the dialog opens again.
   const written = useFormDraft(["link-pr", thread.host, thread.thread_id]);
   const url = written.typed.url ?? "";
-  /** This form is the one on screen: a late answer closes no other. */
-  const live = useRef(false);
+  /** This opening of the form, while it is on screen: a late answer closes no other. */
+  const opening = useRef<object | null>(null);
   useEffect(() => {
-    live.current = open;
+    opening.current = open ? {} : null;
     return () => {
-      live.current = false;
+      opening.current = null;
     };
   }, [open]);
   const [repos, setRepos] = useState<ForgeRemote[]>([]);
@@ -114,16 +118,21 @@ function LinkForm({
     };
   }, [open, workspace, api]);
 
-  const link = async (repo: ForgeRemote["repo"], number: number) => {
+  /** `sent` is the typed address, when that is what is linked: only it is forgotten. */
+  const link = async (repo: ForgeRemote["repo"], number: number, sent: FormDraft | null) => {
     if (busy) return;
+    const from = opening.current;
+    const typed = written.read();
     setBusy(true);
     setError(null);
     try {
       await api().linkPullRequest(thread.thread_id, repo, number);
       notifyThreadLinks(thread.thread_id);
       pushToast({ title: t("linkDialog.linked", { number }), variant: "success" });
-      written.clear();
-      if (live.current) onClose();
+      // Opened again, or typed in since: that is about the next one.
+      const done = from !== null && opening.current === from && written.read() === typed;
+      if (sent) written.clear(sent);
+      if (done) onClose();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -140,7 +149,7 @@ function LinkForm({
       setError(t("linkDialog.invalid"));
       return;
     }
-    void link(reference.repo, reference.number);
+    void link(reference.repo, reference.number, written.read());
   };
 
   const knownRepo = repos[0]?.repo;
@@ -203,7 +212,7 @@ function LinkForm({
                       type="button"
                       className="q-pr-pick"
                       disabled={busy}
-                      onClick={() => void link(pr.repo, pr.number)}
+                      onClick={() => void link(pr.repo, pr.number, null)}
                     >
                       <GitPullRequestIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                       <span className="q-num">#{pr.number}</span>

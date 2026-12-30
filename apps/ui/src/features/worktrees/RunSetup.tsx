@@ -12,14 +12,14 @@ import { askToRunSetup, runSetup, type SetupAsked } from "./worktreeSetup";
  * it once, since a thread's row asks as well, with no pane of that thread open.
  */
 export function RunSetupDialog({ asked }: { asked: SetupAsked }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const { threadId, machine } = asked;
   const title = useApp((state) => summaryOf(stableThreadId(threadId, machine), state)?.title);
   return (
     <ConfirmDialog
       open
       tone="default"
-      title={t("worktreeSetup.title")}
+      title={t("threadShell:worktreeSetup.title")}
       description={joinSentences([
         title ? t("worktreeSetup.about", { title }) : null,
         t("worktreeSetup.body"),

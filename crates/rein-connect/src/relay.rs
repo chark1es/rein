@@ -39,8 +39,9 @@ use tokio::sync::{Notify, RwLock, mpsc, oneshot, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::api::{AppState, Authed, ClientIp};
+use crate::api::{AppState, ClientIp};
 use crate::error::{AppError, Result};
+use crate::store::Authenticated;
 
 pub mod activity;
 pub mod credentials;
@@ -68,6 +69,10 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long a restarting relay tries to deliver its 1012 close.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// One deadline for both credential reads and the retry delay. Bound the
+/// queue for a daemon's presence lock independently of the database too.
+const RECHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How the relay watches one socket it cannot otherwise see.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +172,23 @@ pub struct Unregistered {
     /// Sessions opened on this socket. The caller tells each partner they are
     /// gone; the device's own presence is untouched when `live` is false.
     pub sessions: Vec<Session>,
+}
+
+/// A replacement can take over while the previous socket drains. Forget
+/// only our own generation on exit or cancellation.
+struct GenerationGuard<'a> {
+    generations: &'a StdRwLock<HashMap<Uuid, u64>>,
+    device: Uuid,
+    generation: u64,
+}
+
+impl Drop for GenerationGuard<'_> {
+    fn drop(&mut self) {
+        let mut generations = write_lock(self.generations);
+        if generations.get(&self.device) == Some(&self.generation) {
+            generations.remove(&self.device);
+        }
+    }
 }
 
 /// The connected sockets, by connection, device, account and machine.
@@ -311,7 +333,12 @@ struct HeartbeatQueue {
     pending: std::sync::Mutex<HashMap<Uuid, (Uuid, DateTime<Utc>)>>,
     wake: Notify,
     started: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    batches: AtomicU64,
     written: AtomicU64,
+    failed: AtomicU64,
+    timed_out: AtomicU64,
+    dropped: AtomicU64,
 }
 
 impl HeartbeatQueue {
@@ -336,21 +363,37 @@ pub const HEARTBEAT_QUEUE_CAP: usize = 10_000;
 /// How long one heartbeat write may take before it is given up.
 pub const HEARTBEAT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Limit how many presence rows a single statement can lock.
+const HEARTBEAT_BATCH: usize = 256;
+const HEARTBEAT_GATHER: Duration = Duration::from_millis(20);
+
 /// Writes queued heartbeats for as long as the process runs.
 async fn write_heartbeats(queue: Arc<HeartbeatQueue>, store: crate::store::Store) {
     loop {
         queue.wake.notified().await;
-        for (device_id, at) in queue.take() {
-            match tokio::time::timeout(HEARTBEAT_WRITE_TIMEOUT, store.touch_presence(device_id, at))
+        // Heartbeats are a minute apart. Give nearby arrivals a chance
+        // to share one statement, even when Postgres answers at once.
+        tokio::time::sleep(HEARTBEAT_GATHER).await;
+        for batch in queue.take().chunks(HEARTBEAT_BATCH) {
+            #[cfg(test)]
+            queue.batches.fetch_add(1, Ordering::Relaxed);
+            let count = batch.len() as u64;
+            // Never put a failed batch back over fresher queued work.
+            match tokio::time::timeout(HEARTBEAT_WRITE_TIMEOUT, store.touch_presence_batch(batch))
                 .await
             {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    tracing::debug!(%device_id, code = %error.body().code, "presence heartbeat not written");
+                Ok(Ok(written)) => {
+                    queue.written.fetch_add(written, Ordering::Relaxed);
                 }
-                Err(_) => tracing::debug!(%device_id, "presence heartbeat timed out"),
+                Ok(Err(error)) => {
+                    queue.failed.fetch_add(count, Ordering::Relaxed);
+                    tracing::debug!(count, code = %error.body().code, "presence heartbeats not written");
+                }
+                Err(_) => {
+                    queue.timed_out.fetch_add(count, Ordering::Relaxed);
+                    tracing::debug!(count, "presence heartbeat batch timed out");
+                }
             }
-            queue.written.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -482,9 +525,12 @@ pub struct RelayHub {
     /// a socket a reconnect already replaced cannot report the device offline
     /// after the replacement published it online. Generations come from one
     /// relay-wide counter and are never reused, so a device's entry is dropped
-    /// with its last socket (ADR-127) without a later socket ever matching an
-    /// older one's number.
+    /// with its last socket once its writer drains (ADR-127). A later socket
+    /// never matches an older one's number.
     generations: StdRwLock<HashMap<Uuid, u64>>,
+    /// Last generation that actually published online, independent of a
+    /// replacement still checking credentials. Access under the presence lock.
+    published: StdRwLock<HashMap<Uuid, u64>>,
     next_generation: AtomicU64,
     /// One presence lock per device: presence is read, checked and written as
     /// one step, so online and offline updates cannot pass each other. An
@@ -540,6 +586,9 @@ pub struct RelayHub {
     /// Holds `/relay` upgrades just after they are counted, for tests.
     #[cfg(test)]
     auth_gate: std::sync::Mutex<Option<AuthGate>>,
+    /// Holds a replacement after eviction, before the credential re-check.
+    #[cfg(test)]
+    recheck_hold: std::sync::Mutex<Option<PublicationHold>>,
     /// Skips the credential re-check after registering, for unit tests that
     /// serve sockets without a database.
     #[cfg(test)]
@@ -617,6 +666,7 @@ impl Default for RelayHub {
             peers: StdRwLock::default(),
             sessions: StdRwLock::default(),
             generations: StdRwLock::default(),
+            published: StdRwLock::default(),
             next_generation: AtomicU64::new(0),
             presence_locks: PresenceLocks::default(),
             guests: RwLock::default(),
@@ -635,6 +685,8 @@ impl Default for RelayHub {
             open_authorisations: Arc::new(tokio::sync::Semaphore::new(DEFAULT_OPEN_AUTHORISATIONS)),
             #[cfg(test)]
             auth_gate: std::sync::Mutex::default(),
+            #[cfg(test)]
+            recheck_hold: std::sync::Mutex::default(),
             #[cfg(test)]
             assume_credentials_live: std::sync::atomic::AtomicBool::new(false),
         }
@@ -810,14 +862,20 @@ impl RelayHub {
         self.generation(device_id).await == generation
     }
 
-    /// Whether the closing connection `generation` may report the device
-    /// offline: it is still the current one, or the device has no connection
-    /// left at all (its entry went with its last socket). A replacement holds
-    /// a newer generation, so its online state is never overwritten.
+    /// Called under the presence lock when committing to the online write
+    /// and broadcast. A registration alone cannot take over offline cleanup.
+    fn publish_online(&self, device: Uuid, generation: u64) -> GenerationGuard<'_> {
+        write_lock(&self.published).insert(device, generation);
+        GenerationGuard {
+            generations: &self.published,
+            device,
+            generation,
+        }
+    }
+
+    /// Only the most recent publisher may now send the offline update.
     pub async fn may_publish_offline(&self, device_id: Uuid, generation: u64) -> bool {
-        read_lock(&self.generations)
-            .get(&device_id)
-            .is_none_or(|current| *current == generation)
+        read_lock(&self.published).get(&device_id) == Some(&generation)
     }
 
     /// Drops a device's generation once it has no socket left.
@@ -861,15 +919,34 @@ impl RelayHub {
     /// were opened on a socket that is gone, and leaving them would route
     /// frames to the replacement under a `conn_id` it never opened.
     pub async fn unregister(&self, device_id: Uuid, connection: Uuid) -> Unregistered {
+        self.unregister_for_drain(device_id, connection).0
+    }
+
+    fn unregister_for_drain(
+        &self,
+        device_id: Uuid,
+        connection: Uuid,
+    ) -> (Unregistered, Option<GenerationGuard<'_>>) {
         // The check and the removal are one critical section, so a socket that
         // reconnects in this instant cannot be erased by the old one closing.
-        let removed = {
+        let (removed, draining) = {
             let mut peers = write_lock(&self.peers);
             let removed = peers.remove(connection);
-            if removed.is_some() {
-                self.forget_generation_if_gone(device_id, &peers);
+            let mut draining = None;
+            if let Some(peer) = &removed {
+                if peer.is_daemon() {
+                    draining = read_lock(&self.generations)
+                        .get(&device_id)
+                        .map(|&generation| GenerationGuard {
+                            generations: &self.generations,
+                            device: device_id,
+                            generation,
+                        });
+                } else {
+                    self.forget_generation_if_gone(device_id, &peers);
+                }
             }
-            removed
+            (removed, draining)
         };
         if let Some(peer) = &removed {
             peer.tx.release();
@@ -890,7 +967,7 @@ impl RelayHub {
         // keeps waiting for the grace it was given; no one is left asleep.
         self.greeted_now.notify_waiters();
         let sessions = write_lock(&self.sessions).remove_for_connection(connection);
-        Unregistered { live, sessions }
+        (Unregistered { live, sessions }, draining)
     }
 
     /// Tells each session's other end that the session is gone.
@@ -1467,9 +1544,24 @@ impl RelayHub {
         self.heartbeat_queue.pending().len()
     }
 
-    /// How many queued heartbeats the background writer has finished.
+    /// How many presence rows heartbeats actually advanced.
     pub fn heartbeats_written(&self) -> u64 {
         self.heartbeat_queue.written.load(Ordering::Relaxed)
+    }
+
+    /// Device updates lost to database errors, excluding timeouts.
+    pub fn heartbeats_failed(&self) -> u64 {
+        self.heartbeat_queue.failed.load(Ordering::Relaxed)
+    }
+
+    /// Device updates whose statement missed its deadline.
+    pub fn heartbeats_timed_out(&self) -> u64 {
+        self.heartbeat_queue.timed_out.load(Ordering::Relaxed)
+    }
+
+    /// Device updates refused because the pending queue was full.
+    pub fn heartbeats_dropped(&self) -> u64 {
+        self.heartbeat_queue.dropped.load(Ordering::Relaxed)
     }
 
     /// Leaves a daemon's `last_seen_at` refresh for the background writer,
@@ -1494,6 +1586,7 @@ impl RelayHub {
                     }
                 }
                 None if full => {
+                    queue.dropped.fetch_add(1, Ordering::Relaxed);
                     tracing::debug!(%device_id, "presence heartbeat skipped: queue full");
                     return;
                 }
@@ -2046,12 +2139,10 @@ async fn upgrade_inner(
         .ok_or_else(|| AppError::unauthorized("proof_required", "the relay needs a proof nonce"))?;
 
     let claims = crate::jwt::verify_access_token(&state.keystore, &token, Utc::now())?;
-    let crate::store::Authenticated {
-        user,
-        device,
-        session,
-        approval,
-    } = state.store.authenticate(&claims).await?;
+    // Opens check their own machine's permissions. The union of all
+    // pairing scopes has no bearing on a socket upgrade.
+    let authed = state.store.authenticate(&claims).await?;
+    let device = &authed.device;
     let public_key = crate::crypto::b64(&device.proof_public_key);
     crate::dpop::verify_proof(
         &crate::dpop::Proof {
@@ -2068,7 +2159,7 @@ async fn upgrade_inner(
     // A device waiting for approval (ADR-121) reaches no computer. Checked
     // before its proof is remembered, so it takes no room in the replay
     // cache (ADR-218).
-    if approval.is_some() {
+    if authed.approval.is_some() {
         return Err(crate::api::approval_pending_error());
     }
     if !state.replay.first_use(
@@ -2082,15 +2173,6 @@ async fn upgrade_inner(
             "this proof was already used",
         ));
     }
-    let scopes = state.store.device_scopes(device.id).await?;
-    let authed = Authed {
-        claims,
-        user,
-        device,
-        session,
-        scopes,
-        approval: None,
-    };
     // A current daemon promises a hello on this socket. The marker is part of
     // the connection, so a build that predates hellos (no marker) keeps the
     // legacy upload path while a current one can never be mistaken for it.
@@ -2127,6 +2209,14 @@ async fn upgrade_inner(
 /// is dropped and its client reconnects with backoff, rather than a socket
 /// that may have been revoked staying up.
 async fn credential_still_live(state: &AppState, device_id: Uuid, session_id: Uuid) -> bool {
+    #[cfg(test)]
+    {
+        let hold = state.relay.recheck_hold.lock().unwrap().take();
+        if let Some(hold) = hold {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
+    }
     #[cfg(test)]
     if state
         .relay
@@ -2510,7 +2600,7 @@ async fn serve_peer<Si, St, E>(
     state: AppState,
     sink: Si,
     stream: St,
-    authed: Authed,
+    authed: Authenticated,
     announces_hello: bool,
     binary_data: bool,
     liveness: Liveness,
@@ -2540,6 +2630,20 @@ where
         .relay
         .watch_credential(connection, authed.session.family_id);
     state.relay.registration_checkpoint().await;
+    // Take the device's lock before evicting the old daemon. Its final
+    // offline check must see either our publication or our failed re-check,
+    // even when its writer drains before the database answers us.
+    let presence = if is_daemon {
+        match tokio::time::timeout(RECHECK_TIMEOUT, state.relay.presence_guard(device.id)).await {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                tracing::warn!(device_id = %device.id, "timed out waiting to register a daemon");
+                return SocketEnd::Released;
+            }
+        }
+    } else {
+        None
+    };
     let generation = state
         .relay
         .register(Peer {
@@ -2566,8 +2670,14 @@ where
     // socket was registered, so read it again now that the socket is
     // reachable (ADR-127): either that disconnect saw this socket, or it ran
     // after the commit this read sees.
-    if !credential_still_live(&state, device.id, authed.session.id).await {
+    let checked = tokio::time::timeout(
+        RECHECK_TIMEOUT,
+        credential_still_live(&state, device.id, authed.session.id),
+    )
+    .await;
+    if !matches!(checked, Ok(true)) {
         let closed = state.relay.unregister(device.id, connection).await;
+        drop(presence);
         state
             .relay
             .close_partners(connection, closed.sessions)
@@ -2575,7 +2685,7 @@ where
         // Its queue is released, so the writer sends a close and ends.
         let _ = tokio::time::timeout(CLOSE_TIMEOUT * 2, writer).await;
         drop(credential_watch);
-        tracing::info!(device_id = %device.id, "closed a relay socket revoked while it connected");
+        tracing::info!(device_id = %device.id, timed_out = checked.is_err(), "closed a relay socket whose credential could not be confirmed");
         return SocketEnd::Released;
     }
 
@@ -2583,16 +2693,20 @@ where
     // per-socket writer task so pipelined `Open` + `Data(Noise msg1)` never
     // blocks on a synchronous DB write, DB load stays bounded, and every
     // `relay.opened` commits strictly before socket disconnect (ADR-178).
-    let (log_tx, log_writer) = spawn_relay_log_writer(state.store.clone());
+    let (log_tx, log_writer) = spawn_relay_log_writer(
+        state.store.clone(),
+        Arc::clone(&state.relay),
+        user_id,
+        device.id,
+        generation,
+    );
     let _ = log_tx.try_send(RelayLogOp::TouchDevice(device.id));
     let mut work = SocketWork::new(&authed, log_tx);
-    if is_daemon {
-        // The presence write is serialized per device and checks the
-        // connection's generation, so a socket a reconnect already replaced
-        // cannot publish "online" after the replacement's own write. Such a
-        // socket's writer has already ended, so the loop below stops at once.
-        let _presence = state.relay.presence_guard(device.id).await;
+    let mut publication = None;
+    if let Some(_presence) = presence {
+        // An explicit disconnect may have removed us during the re-check.
         if state.relay.owns_presence(device.id, generation).await {
+            publication = Some(state.relay.publish_online(device.id, generation));
             let _ = state
                 .store
                 .set_presence(device.id, user_id, machine_id, true, connected_at)
@@ -2604,7 +2718,7 @@ where
                 if !announces_hello
                     && let Err(error) = state
                         .store
-                        .set_machine_account_links(machine_id, false)
+                        .record_hello(user_id, device.id, machine_id, false)
                         .await
                 {
                     tracing::warn!(%machine_id, %error, "could not record a daemon's account-link support");
@@ -2631,18 +2745,19 @@ where
                     )
                     .await;
             }
-            state
-                .store
-                .audit(
-                    Some(user_id),
-                    Some(device.id),
-                    "relay.connected",
-                    Some("device"),
-                    Some(&device.id.to_string()),
-                    serde_json::json!({"kind": kind, "machine_id": machine_id.map(|id| id.to_string())}),
-                )
-                .await
-                .ok();
+            // No frame has been read yet. Only TouchDevice precedes this
+            // audit, so it always has a slot, even on a blocked database.
+            let connected = RelayLogOp::Audit {
+                user_id: Some(user_id),
+                device_id: Some(device.id),
+                event: "relay.connected",
+                target_kind: Some("device"),
+                target_id: Some(device.id.to_string()),
+                details: connection_details(connection, machine_id, connected_at, None),
+            };
+            if work.log_tx.send(connected).await.is_err() {
+                tracing::warn!(%user_id, "relay log writer stopped before the connected audit");
+            }
         }
     }
 
@@ -2672,6 +2787,7 @@ where
             Inbound::End(end) => break end,
         }
     };
+    let disconnected_at = stored_now();
     let last_seen_at = reader.last_inbound_at();
     drop(credential_watch);
     if state.relay.shutting_down() || end == SocketEnd::CredentialEnded {
@@ -2718,30 +2834,28 @@ where
         }
     }
 
-    // A socket that a reconnect already replaced must not report the device
-    // offline: the new connection is the device's presence now. Its sessions
-    // still go, though, so frames stop routing to the replacement under a
-    // `conn_id` the replacement never opened.
+    // Stop routing sessions immediately. The last publisher still owes
+    // an offline update if a replacement fails its credential check.
     if is_daemon {
         state.relay.forget_heartbeat(device.id, connection);
     }
-    let closed = state.relay.unregister(device.id, connection).await;
+    let (closed, draining) = state.relay.unregister_for_drain(device.id, connection);
+    // Discard pending capability changes from a sign-in that ended.
+    let draining = draining.filter(|_| end != SocketEnd::CredentialEnded);
     state
         .relay
         .close_partners(connection, closed.sessions)
         .await;
-    // Drain all queued `touch_device` / `relay.opened` writes before returning
+    // Drain queued device, hello and connected/opened writes before returning
     // or recording `relay.disconnected`, preserving audit order.
     drop(work);
     let _ = log_writer.await;
-    if !closed.live || !is_daemon {
+    drop(draining);
+    let Some(_publication) = publication else {
         return end;
-    }
-
-    // The offline write holds the device's presence lock and re-checks the
-    // connection generation: a replacement that registered (and published
-    // online) since `unregister` must not be overwritten by this socket's
-    // close, and one that registers now publishes after this write.
+    };
+    // A replacement can publish while this writer drains, or register and
+    // leave without publishing anything. Serialize this check with its write.
     let _presence = state.relay.presence_guard(device.id).await;
     if !state.relay.may_publish_offline(device.id, generation).await {
         return end;
@@ -2777,14 +2891,32 @@ where
             "relay.disconnected",
             Some("device"),
             Some(&device.id.to_string()),
-            serde_json::json!({
-                "machine_id": machine_id.map(|id| id.to_string()),
-                "reason": end.as_str(),
-            }),
+            connection_details(connection, machine_id, disconnected_at, Some(end)),
         )
         .await
         .ok();
     end
+}
+
+/// Audit rows from different socket writers may commit out of order.
+/// Carry the event time and socket id independently of the database clock.
+fn connection_details(
+    connection: Uuid,
+    machine: Option<Uuid>,
+    at: DateTime<Utc>,
+    end: Option<SocketEnd>,
+) -> serde_json::Value {
+    let mut details = serde_json::json!({
+        "machine_id": machine,
+        "connection_id": connection,
+        "event_at": at,
+    });
+    if let Some(reason) = end {
+        details["reason"] = reason.as_str().into();
+    } else {
+        details["kind"] = "daemon".into();
+    }
+    details
 }
 
 /// Bounded per-socket background DB write queue for relay metadata.
@@ -2810,6 +2942,10 @@ enum RelayLogOp {
 
 fn spawn_relay_log_writer(
     store: crate::store::Store,
+    relay: Arc<RelayHub>,
+    user: Uuid,
+    device: Uuid,
+    generation: u64,
 ) -> (mpsc::Sender<RelayLogOp>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<RelayLogOp>(RELAY_LOG_QUEUE_CAPACITY);
     let handle = tokio::spawn(async move {
@@ -2822,7 +2958,13 @@ fn spawn_relay_log_writer(
                     machine_id,
                     enabled,
                 } => {
-                    if let Err(error) = store.set_machine_account_links(machine_id, enabled).await {
+                    // A queued hello cannot overwrite a replacement's
+                    // capability, including a pre-hello downgrade.
+                    let _guard = relay.presence_guard(device).await;
+                    if relay.owns_presence(device, generation).await
+                        && let Err(error) =
+                            store.record_hello(user, device, machine_id, enabled).await
+                    {
                         tracing::warn!(%machine_id, %error, "could not record a daemon's account-link support");
                     }
                 }
@@ -3001,7 +3143,7 @@ enum Begun {
 }
 
 impl SocketWork {
-    fn new(authed: &Authed, log_tx: mpsc::Sender<RelayLogOp>) -> Self {
+    fn new(authed: &Authenticated, log_tx: mpsc::Sender<RelayLogOp>) -> Self {
         let activity_key = (authed.device.kind == "daemon").then(|| {
             authed
                 .device
@@ -3188,8 +3330,8 @@ async fn finish_open(state: AppState, job: OpenJob) {
         pending,
     } = job;
     loop {
-        let next = match open_session(&state, opener, &conn_id, request, connection, &log_tx).await
-        {
+        let open = open_session(&state, opener, &conn_id, request, connection);
+        let next = match audit_open(&log_tx, opener, &conn_id, request, open).await {
             Ok(()) => route_held(&state, connection, &conn_id, &pending).await,
             Err(error) => {
                 // What was held for a refused open goes with it.
@@ -3273,7 +3415,7 @@ async fn route_or_answer(state: &AppState, connection: Uuid, frame: RelayFrame) 
 /// fails that relay path at once instead of waiting out its open timeout.
 async fn handle_text(
     state: &AppState,
-    authed: &Authed,
+    authed: &Authenticated,
     connection: Uuid,
     work: &mut SocketWork,
     text: &str,
@@ -3298,7 +3440,7 @@ async fn handle_text(
 /// anything else in binary is told so, unechoed.
 async fn handle_binary(
     state: &AppState,
-    authed: &Authed,
+    authed: &Authenticated,
     connection: Uuid,
     work: &mut SocketWork,
     bytes: &[u8],
@@ -3316,7 +3458,7 @@ async fn handle_binary(
 
 async fn handle_frame(
     state: &AppState,
-    authed: &Authed,
+    authed: &Authenticated,
     connection: Uuid,
     work: &mut SocketWork,
     frame: RelayFrame,
@@ -3393,7 +3535,7 @@ fn activity_payload(
 
 async fn dispatch(
     state: &AppState,
-    authed: &Authed,
+    authed: &Authenticated,
     frame: RelayFrame,
     connection: Uuid,
     work: &mut SocketWork,
@@ -3631,7 +3773,6 @@ async fn open_session(
     conn_id: &str,
     request: OpenRequest,
     connection: Uuid,
-    log_tx: &mpsc::Sender<RelayLogOp>,
 ) -> Result<()> {
     let OpenRequest {
         machine_id,
@@ -3739,24 +3880,34 @@ async fn open_session(
             },
             frame,
         )
-        .await?;
-    // Queue the audit row onto this socket's bounded ordered writer so
-    // the pipelined `Data(Noise msg1)` frame behind `Open` forwards
-    // immediately while preserving `relay.opened` before close/disconnect
-    // and applying backpressure under DB saturation (ADR-178).
-    let _ = log_tx
-        .send(RelayLogOp::Audit {
-            user_id: Some(opener.user_id),
-            device_id: Some(opener.device_id),
-            event: "relay.opened",
-            target_kind: Some("machine"),
-            target_id: Some(machine_id.to_string()),
-            details: serde_json::json!({
-                "conn_id": conn_id,
-                "service": service.as_str(),
-            }),
-        })
-        .await;
+        .await
+}
+
+/// Reserve before authorisation so a full queue cannot leave an already
+/// authorised open waiting across a revocation. Once the session is visible
+/// there is no cancellation point before the audit reaches the writer.
+async fn audit_open(
+    log_tx: &mpsc::Sender<RelayLogOp>,
+    opener: Opener,
+    conn_id: &str,
+    request: OpenRequest,
+    open: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    let permit = log_tx.reserve().await.map_err(|_| {
+        AppError::unavailable("relay_backpressure", "the relay audit writer stopped")
+    })?;
+    open.await?;
+    permit.send(RelayLogOp::Audit {
+        user_id: Some(opener.user_id),
+        device_id: Some(opener.device_id),
+        event: "relay.opened",
+        target_kind: Some("machine"),
+        target_id: Some(request.machine_id.to_string()),
+        details: serde_json::json!({
+            "conn_id": conn_id,
+            "service": request.service.as_str(),
+        }),
+    });
     Ok(())
 }
 
@@ -3779,7 +3930,6 @@ mod tests {
     use crate::config::Config;
     use crate::crypto::{Envelope, Keystore, b64, random_bytes};
     use crate::dpop::ReplayCache;
-    use crate::jwt::AccessClaims;
     use crate::oidc::OidcRegistry;
     use crate::push::FcmClient;
     use crate::rate_limit::RateLimiter;
@@ -3907,7 +4057,7 @@ mod tests {
         }
     }
 
-    fn authed(kind: &str) -> Authed {
+    fn authed(kind: &str) -> Authenticated {
         let user = UserRow {
             id: Uuid::now_v7(),
             email: None,
@@ -3947,25 +4097,10 @@ mod tests {
             revoked_at: None,
             revoke_reason: None,
         };
-        let claims = AccessClaims {
-            iss: "rein-connect".to_string(),
-            sub: user.id.to_string(),
-            aud: "rein".to_string(),
-            iat: Utc::now().timestamp(),
-            exp: Utc::now().timestamp() + 60,
-            jti: Uuid::now_v7().to_string(),
-            device_id: device.id.to_string(),
-            session_id: session.id.to_string(),
-            family_id: session.family_id.to_string(),
-            typ: "access".to_string(),
-            scp: Vec::new(),
-        };
-        Authed {
-            claims,
+        Authenticated {
             user,
             device,
             session,
-            scopes: Vec::new(),
             approval: None,
         }
     }
@@ -4042,6 +4177,80 @@ mod tests {
         let mut want = vec![newest, other_connection];
         want.sort();
         assert_eq!(listed, want);
+    }
+
+    #[test]
+    fn delayed_connection_audits_can_be_ordered_across_socket_writers() {
+        let machine = Some(Uuid::now_v7());
+        let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+        let start = stored_now();
+        let later = start + chrono::Duration::seconds(1);
+        let end = later + chrono::Duration::seconds(1);
+        // The first writer only gets to its connected entry after the
+        // replacement has already written both of its events.
+        let connected = connection_details(second, machine, later, None);
+        let closed = connection_details(second, machine, end, Some(SocketEnd::Idle));
+        let delayed = connection_details(first, machine, start, None);
+        assert_eq!(connected["connection_id"], closed["connection_id"]);
+        assert_ne!(delayed["connection_id"], connected["connection_id"]);
+        assert_eq!(delayed["event_at"], serde_json::json!(start));
+        assert_eq!(connected["event_at"], serde_json::json!(later));
+        assert_eq!(closed["event_at"], serde_json::json!(end));
+        assert_eq!(closed["reason"], "idle");
+        assert_eq!(connected["kind"], "daemon");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_open_waiting_for_audit_space_leaves_no_session() {
+        let hub = RelayHub::new();
+        let (user, device, machine) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let (daemon, mut rx) = peer(device, user, Some(machine), 8);
+        let opener = Opener {
+            user_id: user,
+            device_id: Uuid::now_v7(),
+            own_machine: None,
+            is_daemon: false,
+        };
+        let request = OpenRequest {
+            machine_id: machine,
+            service: RelayService::Secure,
+        };
+        let session = Session {
+            conn_id: "open".to_owned(),
+            client_device_id: opener.device_id,
+            daemon_device_id: device,
+            machine_id: machine,
+            user_id: user,
+            client_connection: Uuid::now_v7(),
+            daemon_connection: daemon.connection_id,
+        };
+        hub.register(daemon).await;
+        let (tx, mut log) = mpsc::channel(1);
+        tx.send(RelayLogOp::TouchDevice(device)).await.unwrap();
+        let open = || {
+            hub.open(
+                session.clone(),
+                RelayFrame::open("open", machine.to_string()),
+            )
+        };
+        {
+            let mut blocked = std::pin::pin!(audit_open(&tx, opener, "open", request, open()));
+            assert!(futures::poll!(&mut blocked).is_pending());
+        }
+        assert!(!hub.has_session("open"));
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(log.try_recv(), Ok(RelayLogOp::TouchDevice(_))));
+        audit_open(&tx, opener, "open", request, open())
+            .await
+            .unwrap();
+        assert!(hub.has_session("open"));
+        assert!(matches!(
+            log.try_recv(),
+            Ok(RelayLogOp::Audit {
+                event: "relay.opened",
+                ..
+            })
+        ));
     }
 
     #[tokio::test]
@@ -4235,6 +4444,31 @@ mod tests {
             hub.online(daemon).await,
             "closing the replaced socket marked the live one offline"
         );
+    }
+
+    #[tokio::test]
+    async fn a_queued_hello_survives_disconnect_but_never_a_replacement() {
+        let hub = RelayHub::new();
+        let machine = Uuid::now_v7();
+        let daemon = Uuid::now_v7();
+        let user = Uuid::now_v7();
+        let (old, _rx) = peer(daemon, user, Some(machine), 8);
+        let connection = old.connection_id;
+        let generation = hub.register(old).await;
+        let (_, drain) = hub.unregister_for_drain(daemon, connection);
+        assert!(!hub.online(daemon).await);
+        assert!(hub.owns_presence(daemon, generation).await);
+
+        let (new, _rx) = peer(daemon, user, Some(machine), 8);
+        let connection = new.connection_id;
+        let replacement = hub.register(new).await;
+        assert!(!hub.owns_presence(daemon, generation).await);
+        drop(drain);
+        assert!(hub.owns_presence(daemon, replacement).await);
+        let (_, drain) = hub.unregister_for_drain(daemon, connection);
+        drop(drain);
+        assert_eq!(hub.generation(daemon).await, 0);
+        assert!(!hub.owns_presence(daemon, generation).await);
     }
 
     #[tokio::test]
@@ -4655,18 +4889,47 @@ mod tests {
                 let _guard = hub.presence_guard(socket.device_id).await;
                 assert!(hub.owns_presence(socket.device_id, generation).await);
             }
-            live.push((socket.device_id, socket.connection_id, generation));
+            let publication = socket
+                .is_daemon()
+                .then(|| hub.publish_online(socket.device_id, generation));
+            live.push((
+                socket.device_id,
+                socket.connection_id,
+                generation,
+                publication,
+            ));
             outboxes.push(rx);
         }
         assert_eq!(read_lock(&hub.peers).index_sizes(), [50, 50, 50, 25]);
-        for (device, connection, generation) in live {
+        for (device, connection, generation, publication) in live {
             assert!(hub.unregister(device, connection).await.live);
-            // The closing socket may still report the device offline.
-            assert!(hub.may_publish_offline(device, generation).await);
+            assert_eq!(
+                hub.may_publish_offline(device, generation).await,
+                publication.is_some()
+            );
         }
         assert_eq!(read_lock(&hub.peers).index_sizes(), [0, 0, 0, 0]);
         assert!(read_lock(&hub.generations).is_empty());
+        assert!(read_lock(&hub.published).is_empty());
         assert!(hub.presence_locks.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_replacement_that_fails_credentials_leaves_cleanup_to_the_last_publisher() {
+        let hub = RelayHub::new();
+        let (device, user, machine) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let (first, _rx) = peer(device, user, Some(machine), 4);
+        let old = hub.register(first.clone()).await;
+        let _published = hub.publish_online(device, old);
+        let (_, _drain) = hub.unregister_for_drain(device, first.connection_id);
+        let (second, _rx) = peer(device, user, Some(machine), 4);
+        let new = hub.register(second.clone()).await;
+        assert!(hub.may_publish_offline(device, old).await);
+        assert!(!hub.may_publish_offline(device, new).await);
+        // The failed credential recheck unregisters without publishing.
+        hub.unregister(device, second.connection_id).await;
+        assert!(hub.may_publish_offline(device, old).await);
+        assert!(!hub.may_publish_offline(device, new).await);
     }
 
     #[tokio::test]
@@ -4675,10 +4938,12 @@ mod tests {
         let (device, user, machine) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         let (first, _first_rx) = peer(device, user, Some(machine), 4);
         let old = hub.register(first.clone()).await;
+        let _first = hub.publish_online(device, old);
         hub.unregister(device, first.connection_id).await;
         // A new socket registers before the old one's offline write runs.
         let (second, _second_rx) = peer(device, user, Some(machine), 4);
         let new = hub.register(second).await;
+        let _second = hub.publish_online(device, new);
         assert_ne!(old, new, "generations are never reused");
         assert!(!hub.may_publish_offline(device, old).await);
         assert!(hub.owns_presence(device, new).await);
@@ -5251,7 +5516,7 @@ mod tests {
 
     fn spawn_peer(
         state: &AppState,
-        authed: Authed,
+        authed: Authenticated,
     ) -> (FakeSocket, tokio::task::JoinHandle<SocketEnd>) {
         spawn_peer_framed(state, authed, false)
     }
@@ -5259,7 +5524,7 @@ mod tests {
     /// [`spawn_peer`] for a socket that asked for binary data frames or not.
     fn spawn_peer_framed(
         state: &AppState,
-        authed: Authed,
+        authed: Authenticated,
         binary_data: bool,
     ) -> (FakeSocket, tokio::task::JoinHandle<SocketEnd>) {
         let (inbound, stream) = futures::channel::mpsc::unbounded();
@@ -5398,6 +5663,83 @@ mod tests {
             elapsed >= Duration::from_secs(85) && elapsed < Duration::from_secs(86),
             "the deadline did not restart at the pong: {elapsed:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_stays_online_until_its_replacement_finishes_the_recheck() {
+        for succeeds in [true, false] {
+            let state = inert_state();
+            let daemon = authed("daemon");
+            let (watcher, mut rx) = peer(Uuid::now_v7(), daemon.user.id, None, 16);
+            state.relay.register(watcher).await;
+            let (_old, mut old_task) = spawn_peer(&state, daemon.clone());
+            assert!(next_presence(&mut rx).await.online);
+
+            let hold = PublicationHold::default();
+            *state.relay.recheck_hold.lock().unwrap() = Some(hold.clone());
+            let (new, new_task) = spawn_peer(&state, daemon);
+            hold.reached.notified().await;
+            // Long enough for the released writer and its log to drain.
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), &mut old_task)
+                    .await
+                    .is_err()
+            );
+            assert!(rx.try_recv().is_err(), "offline during the re-check");
+
+            state
+                .relay
+                .assume_credentials_live
+                .store(succeeds, Ordering::Relaxed);
+            hold.release.notify_one();
+            assert_eq!(next_presence(&mut rx).await.online, succeeds);
+            old_task.await.unwrap();
+            if succeeds {
+                drop(new);
+                assert!(!next_presence(&mut rx).await.online);
+            }
+            new_task.await.unwrap();
+            assert!(rx.try_recv().is_err(), "duplicate presence update");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_recheck_fails_closed_and_releases_the_next_daemon() {
+        let state = inert_state();
+        let daemon = authed("daemon");
+        let device = daemon.device.id;
+        let (watcher, mut rx) = peer(Uuid::now_v7(), daemon.user.id, None, 16);
+        state.relay.register(watcher).await;
+        let (_first, first_task) = spawn_peer(&state, daemon.clone());
+        assert!(next_presence(&mut rx).await.online);
+
+        let stalled = PublicationHold::default();
+        *state.relay.recheck_hold.lock().unwrap() = Some(stalled.clone());
+        let (_second, second_task) = spawn_peer(&state, daemon.clone());
+        stalled.reached.notified().await;
+        let second = connection_of(&state.relay, device).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let started = Instant::now();
+        let (mut third, third_task) = spawn_peer(&state, daemon);
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(connection_of(&state.relay, device).await, second);
+        assert!(
+            rx.try_recv().is_err(),
+            "unchecked socket published presence"
+        );
+
+        // Never release the second socket's database read. The third must
+        // register, pass its own check and serve a frame within the bound.
+        tokio::time::timeout(Duration::from_secs(2), echo(&mut third, "ready"))
+            .await
+            .expect("a stalled re-check blocked the next daemon");
+        assert!(started.elapsed() <= Duration::from_secs(10));
+        assert_ne!(connection_of(&state.relay, device).await, second);
+        assert_eq!(second_task.await.unwrap(), SocketEnd::Released);
+        first_task.await.unwrap();
+        assert!(state.relay.online(device).await);
+        drop(third);
+        third_task.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -5976,7 +6318,7 @@ mod tests {
     /// Feeds one frame to `handle_text` as the socket's read loop would.
     async fn feed(
         state: &AppState,
-        authed: &Authed,
+        authed: &Authenticated,
         connection: Uuid,
         work: &mut SocketWork,
         frame: RelayFrame,
@@ -7077,8 +7419,16 @@ mod tests {
         );
         // The writer gives the stuck write up after its own timeout, not the
         // pool's 10 s, so nothing queued behind it waits that long.
-        tokio::time::sleep(HEARTBEAT_WRITE_TIMEOUT).await;
-        assert_eq!(state.relay.heartbeats_written(), 1);
+        tokio::time::timeout(HEARTBEAT_WRITE_TIMEOUT + Duration::from_secs(1), async {
+            while state.relay.heartbeats_timed_out() == 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the batch exceeded its deadline");
+        assert_eq!(state.relay.heartbeats_timed_out(), 1);
+        assert_eq!(state.relay.heartbeats_failed(), 0);
+        assert_eq!(state.relay.heartbeats_written(), 0);
         drop(socket);
         task.await.unwrap();
         drop(silent);
@@ -7214,6 +7564,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn first_frame_does_not_wait_for_the_connected_audit() {
+        let (state, _silent) = silent_database_state();
+        let daemon = authed("daemon");
+        let device = daemon.device.id;
+        let (mut socket, task) = spawn_peer(&state, daemon);
+        connection_of(&state.relay, device).await;
+        // Presence, a pre-hello downgrade and the snapshot each spend
+        // the 10 s database timeout. A fourth wait would be the audit.
+        tokio::time::timeout(Duration::from_secs(35), echo(&mut socket, "first"))
+            .await
+            .expect("first frame waited for audit");
+        drop(socket);
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_hello_never_holds_up_the_daemons_other_frames_on_a_slow_database() {
         // The hello records the daemon's account-link support in the
         // database; that write must not stall the socket (ADR-218).
@@ -7342,6 +7708,7 @@ mod tests {
             HEARTBEAT_QUEUE_CAP,
             "the queue grew past its cap"
         );
+        assert_eq!(state.relay.heartbeats_dropped(), 1);
         let _ = state.relay.heartbeat_queue.take();
 
         // A socket that ends takes its waiting heartbeat with it, but not one
@@ -7353,6 +7720,33 @@ mod tests {
         state.relay.queue_heartbeat(&state.store, device, new, now);
         state.relay.forget_heartbeat(device, old);
         assert_eq!(state.relay.heartbeats_pending(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_heartbeat_batches_count_devices_and_never_count_as_writes() {
+        let state = inert_state();
+        // A closed pool fails immediately, distinct from a timed-out write.
+        state.store.pool().close().await;
+        for _ in 0..=HEARTBEAT_BATCH {
+            state
+                .relay
+                .queue_heartbeat(&state.store, Uuid::now_v7(), Uuid::now_v7(), Utc::now());
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while state.relay.heartbeats_failed() <= HEARTBEAT_BATCH as u64 {
+                tokio::time::sleep(HEARTBEAT_GATHER).await;
+            }
+        })
+        .await
+        .expect("both batches finished");
+        assert_eq!(
+            state.relay.heartbeat_queue.batches.load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(state.relay.heartbeats_failed(), HEARTBEAT_BATCH as u64 + 1);
+        assert_eq!(state.relay.heartbeats_written(), 0);
+        assert_eq!(state.relay.heartbeats_timed_out(), 0);
+        assert_eq!(state.relay.heartbeats_dropped(), 0);
     }
 
     #[tokio::test]

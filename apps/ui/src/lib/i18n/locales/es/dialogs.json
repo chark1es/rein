@@ -221,7 +221,23 @@
     "unchosen": "Estos archivos no se pueden incluir en un commit sin {{path}}: un archivo nuevo o una carpeta ocupa ahí el lugar de un archivo anterior. Marca todos los archivos, o desactiva «Incluir cambios sin preparar» y marca todos los preparados.",
     "takesWhole_one": "{{count, number}} archivo elegido está preparado solo en parte. Un commit de archivos elegidos incluye todos sus cambios.",
     "takesWhole_many": "{{count, number}} archivos elegidos están preparados solo en parte. Un commit de archivos elegidos incluye todos sus cambios.",
-    "takesWhole_other": "{{count, number}} archivos elegidos están preparados solo en parte. Un commit de archivos elegidos incluye todos sus cambios."
+    "takesWhole_other": "{{count, number}} archivos elegidos están preparados solo en parte. Un commit de archivos elegidos incluye todos sus cambios.",
+    "pushedUnread": "Todavía no se pudo leer qué cambió desde entonces; rein vuelve a preguntar.",
+    "unread": "Push hecho. Esto es de antes del push: todavía no se pudo leer el estado posterior.",
+    "lookAgain": "Volver a mirar",
+    "moved": {
+      "branch": "Este espacio de trabajo está ahora en otra rama, no en la que se muestra aquí. Vuelve a mirar antes de seguir.",
+      "commit": "El último commit de esta rama ya no es el que se muestra aquí. Vuelve a mirar antes de seguir.",
+      "remote": "Un push iría ahora a otro sitio, no al que se muestra aquí. Vuelve a mirar antes de seguir."
+    },
+    "noCommitYet": "sin commits todavía",
+    "before": "Antes: {{place}}",
+    "now": "Ahora: {{place}}",
+    "noDestination": {
+      "several": "Este espacio de trabajo tiene varios remotos y rein no adivina adónde va un push: ninguno es origin, o el elegido tiene más de una dirección. Elige uno en una terminal y actualiza:",
+      "none": "Este espacio de trabajo no tiene ningún remoto, así que no hay adónde hacer push.",
+      "unconfirmed": "rein no pudo confirmar la única dirección a la que va un push desde aquí. Puede que el remoto tenga varias direcciones de push, o una que no se puede leer. Míralas en una terminal:"
+    }
   },
   "pullRequest": {
     "title": "Crear pull request",
@@ -286,8 +302,10 @@
       "noRemote": "Este espacio de trabajo no tiene un remoto al que hacer push.",
       "noCommits": "Aún no hay commits para hacer push.",
       "upToDate": "Al día: nada que confirmar ni enviar.",
-      "ambiguousRemote": "Hay varios remotos y ninguno es origin. Configura primero el upstream de esta rama y el push lo usará.",
-      "forgeLoading": "Consultando la forja…"
+      "ambiguousRemote": "Hay varios remotos y no está claro a cuál va un push. Configura primero el upstream de esta rama y el push lo usará.",
+      "forgeLoading": "Consultando la forja…",
+      "unread": "Push hecho. Todavía no se pudo leer el estado posterior; rein vuelve a preguntar.",
+      "unconfirmedRemote": "No se pudo confirmar la única dirección a la que va un push. Puede que el remoto tenga varias direcciones de push."
     },
     "menu": {
       "commit": "Commit…",
@@ -315,8 +333,10 @@
       "onDefault": "Estás en la rama predeterminada.",
       "noCommits": "Aún no hay commits para una pull request.",
       "noCommitsAhead": "Aún no hay commits por delante de {{base}}.",
-      "ambiguousRemote": "Hay varios remotos y ninguno es origin; configura primero el upstream de esta rama.",
-      "forgeElsewhere": "Esta rama hace push a {{remote}}, que no es un remoto de forja compatible."
+      "ambiguousRemote": "Hay varios remotos y no está claro a cuál va un push; configura primero el upstream de esta rama.",
+      "forgeElsewhere": "Esta rama hace push a {{remote}}, que no es un remoto de forja compatible.",
+      "unread": "Todavía no se pudo leer el estado posterior al push.",
+      "unconfirmedRemote": "No se pudo confirmar la dirección de push."
     },
     "failed": {
       "commit": "El commit falló",
@@ -352,6 +372,17 @@
       "details": "«{{thread}}» necesita un título de pull request para continuar.",
       "untitled": "Nuevo hilo",
       "open": "Abrir hilo"
+    },
+    "refused": {
+      "branch": "Este espacio de trabajo está ahora en {{now}}, no en {{before}}, así que rein se detuvo.",
+      "detached": "Este espacio de trabajo ya no tiene ninguna rama activa, y antes estaba en {{before}}, así que rein se detuvo.",
+      "commit": "El último commit de {{branch}} ya no es el que viste, así que rein se detuvo.",
+      "remote": "Un push desde {{branch}} iría ahora a otro sitio que cuando miraste, así que rein se detuvo."
+    },
+    "elsewhere": {
+      "title": "La rama nueva hace push a otro sitio",
+      "body": "Se creó {{branch}}, pero haría push a {{now}}, no a {{before}}. No se hizo ningún commit ni push.",
+      "nowhere": "ningún sitio"
     }
   },
   "guest": {
@@ -782,5 +813,71 @@
       "copyFallback": "Una copia, porque en este equipo no se pueden crear enlaces (en Windows hace falta el modo de desarrollador)",
       "notOnThisComputer": "No está instalada en este equipo"
     }
+  },
+  "groups": {
+    "unpinConfirm": {
+      "title": "¿Desfijar «{{name}}»?",
+      "body": "Todos los hilos fijados de este grupo salen de «Fijados», en cada computadora que tenga alguno."
+    },
+    "dialog": {
+      "moveTitle": "Mover a otro grupo",
+      "description": "Un grupo reúne hilos con un mismo objetivo, entre proyectos y computadoras.",
+      "search": "Nombre del grupo",
+      "placeholder": "Busca un grupo o escribe el nombre de uno nuevo",
+      "create": "Crear el grupo «{{name}}»",
+      "createShort": "Crear grupo",
+      "none": "Aún no hay grupos. Escribe un nombre para crear uno.",
+      "noMatch": "Ningún grupo se llama así. Créalo abajo.",
+      "add": "Añadir",
+      "move": "Mover"
+    },
+    "renameDialog": {
+      "description": "El nuevo nombre aparece en todas las computadoras con un hilo de este grupo.",
+      "name": "Nombre",
+      "save": "Cambiar nombre"
+    },
+    "draft": "Se une a {{name}}",
+    "draftRemove": "Empezarlo fuera del grupo",
+    "draftSkipped": "Empieza fuera de {{name}}. Este ordenador tiene los grupos de hilos desactivados."
+  },
+  "customSnooze": {
+    "title": "Posponer hasta…",
+    "description": "Elige cuándo vuelve este hilo a tu lista.",
+    "mode": "Posponer por",
+    "dateMode": "Fecha y hora",
+    "durationMode": "Duración",
+    "date": "Fecha",
+    "time": "Hora",
+    "amount": "Posponer durante",
+    "unit": "Unidad",
+    "units": {
+      "minutes": "Minutos",
+      "hours": "Horas",
+      "days": "Días"
+    },
+    "invalidDate": "Elige una fecha y hora futuras que existan en tu zona horaria.",
+    "invalidDuration": "Introduce una duración mayor que cero.",
+    "wakes": "Vuelve: {{when}}",
+    "editOptions": "Editar opciones de posponer"
+  },
+  "arrange": {
+    "title": "Ordenar hilos",
+    "hint": "Arrastra un asa para reordenar, fijar o resolver. Cada cambio se guarda al soltar.",
+    "handle": "Mover «{{title}}»",
+    "handleHint": "Arrástralo o usa las acciones para moverlo.",
+    "emptyPinned": "Suelta un hilo aquí para fijarlo",
+    "emptyActive": "No hay hilos activos",
+    "settledDrop": "Suelta aquí para resolver",
+    "timeOrdered": "Con la sección En curso activada, Activos se ordena por cuándo volvieron los hilos, así que solo cuentan los cambios entre secciones.",
+    "done": "Listo"
+  },
+  "extras": {
+    "moveDescription": "La conversación pasa a otro proyecto de este equipo. Su siguiente turno se ejecuta en la carpeta de ese proyecto.",
+    "noOtherProjects": "Este equipo aún no tiene otro proyecto. Añade uno desde el selector de proyectos.",
+    "moveTo": "Proyecto",
+    "pickProject": "Elige un proyecto",
+    "moveNote": "Los archivos se quedan donde están, incluido un worktree que creó el hilo. El siguiente turno abre allí una sesión nueva con la conversación hasta ahora.",
+    "moveChatNote": "La carpeta del chat se queda donde está. Para seguir trabajando en ella como proyecto, elige Convertir en proyecto.",
+    "move": "Mover"
   }
 }

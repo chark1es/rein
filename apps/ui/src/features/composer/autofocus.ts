@@ -7,6 +7,7 @@
  * a dialog, a menu, an approval, an embedded page, or a control reached with
  * the keys.
  */
+import { focusBack, isPressed } from "@/lib/focus";
 import { isAltGraph } from "@/lib/keybindings";
 import { OPEN_LAYER } from "@/lib/openLayer";
 
@@ -153,6 +154,21 @@ export function focusThreadBox(): void {
   if (window.getSelection()?.isCollapsed === false) return;
   take(box);
   if (document.activeElement === box) taken = { field: box, after: person.at, text: box.value };
+}
+
+/**
+ * Gives the focus back to `back` once what it went into has closed. Never to a
+ * button, which may be Approve (ADR-322), and a field that is gone cannot take
+ * it: then the message box is the way on, and where that may not have it (an
+ * approval waits) the place the button is in.
+ */
+export function focusAgain(back: HTMLElement | null): void {
+  if (!back?.isConnected || isPressed(back)) {
+    const before = document.activeElement;
+    focusThreadBox();
+    if (document.activeElement !== before) return;
+  }
+  focusBack(back);
 }
 
 /** Runs `then` in the next frame, unless the person did something else by then. */

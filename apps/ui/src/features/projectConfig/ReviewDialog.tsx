@@ -26,6 +26,7 @@ import {
 } from "@/components/ui/dialog";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import type { ProjectActionIcon, ProjectConfigView, ProjectConfigWarning } from "@/gen";
+import { usePress } from "@/hooks/use-press";
 import type { ReinClient } from "@/lib/client/client";
 import { tildePath } from "@/lib/format";
 import { getClient, useApp } from "@/lib/store/appStore";
@@ -82,7 +83,7 @@ const ICONS: Record<ProjectActionIcon, LucideIcon> = {
 };
 
 function Ignored({ warnings }: { warnings: ProjectConfigWarning[] }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   if (warnings.length === 0) return null;
   return (
     <div>
@@ -100,7 +101,7 @@ function Ignored({ warnings }: { warnings: ProjectConfigWarning[] }) {
 
 /** The file's own commands for making and removing worktrees (ADR-280). */
 function WorktreeCommands({ view }: { view: ProjectConfigView }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const commands = [
     {
       key: "create",
@@ -145,7 +146,7 @@ export function ProjectConfigCommands({ view }: { view: ProjectConfigView }) {
 }
 
 function ActionCommands({ view }: { view: ProjectConfigView }) {
-  const { t } = useTranslation("thread");
+  const { t } = useTranslation(["thread", "threadShell"]);
   const actions = view.config?.actions ?? [];
   if (actions.length === 0) return <p className="q-pc-note">{t("projectActions.none")}</p>;
   return (
@@ -195,7 +196,7 @@ function ActionCommands({ view }: { view: ProjectConfigView }) {
  * changes, the daemon refuses it and asks again.
  */
 export function ProjectConfigReviewDialog() {
-  const { t } = useTranslation(["thread", "common"]);
+  const { t } = useTranslation(["thread", "threadShell", "common"]);
   const reviewing = useProjectConfigState((state) => state.reviewing);
   const entry = useProjectConfig(
     reviewing?.host ?? null,
@@ -226,6 +227,18 @@ export function ProjectConfigReviewDialog() {
     ? t("projectActions.reviewDialog.approveAndRun", { name: runAfter.name })
     : t("projectActions.reviewDialog.approve");
 
+  const press = usePress();
+  /**
+   * What a press is a yes to: this content on this computer, and the command that
+   * runs right after. The file is read again while the review is open, and a
+   * command can change under its name (ADR-322).
+   */
+  const about = (what: "approve" | "revoke") =>
+    JSON.stringify([
+      [what, hostName, view?.host, view?.path, view?.hash],
+      [reviewing?.threadId, runAfter?.name, runAfter?.command],
+    ]);
+
   const approve = async () => {
     if (!view || !reviewing) return;
     setBusy(true);
@@ -249,7 +262,7 @@ export function ProjectConfigReviewDialog() {
     >
       <DialogContent size="lg">
         <DialogHeader>
-          <DialogTitle>{t("projectActions.reviewDialog.title")}</DialogTitle>
+          <DialogTitle>{t("threadShell:projectActions.reviewDialog.title")}</DialogTitle>
           <DialogDescription>
             {t("projectActions.reviewDialog.description", { computer: hostName })}
           </DialogDescription>
@@ -309,18 +322,20 @@ export function ProjectConfigReviewDialog() {
           </Button>
           {view?.trust === "trusted" && !worktreeCommandsPending(view) ? (
             <Button
+              key="revoke"
               variant="secondary"
               disabled={busy}
-              onClick={() => {
-                void revokeProjectConfig(view).then(closeReview);
-              }}
+              {...press.button(about("revoke"), {
+                onClick: () => void revokeProjectConfig(view).then(closeReview),
+              })}
             >
               {t("projectActions.reviewDialog.revoke")}
             </Button>
           ) : (
             <Button
+              key="approve"
               disabled={busy || !view?.hash || !!view.error || !view.present}
-              onClick={() => void approve()}
+              {...press.button(about("approve"), { onClick: () => void approve() })}
             >
               {approveLabel}
             </Button>

@@ -1,0 +1,194 @@
+{
+  "glyph": {
+    "queued": "En cola",
+    "scheduled": "Reanudación programada",
+    "unreachable": "Host inaccesible",
+    "thinking": "Pensando",
+    "searching": "Buscando",
+    "reading": "Leyendo",
+    "editing": "Editando",
+    "runningTool": "Ejecutando una herramienta",
+    "runningNamed": "Ejecutando {{tool}}",
+    "needsApproval": "Requiere aprobación",
+    "limited": "Limitado",
+    "limitedNeedsYou": "Limitado · te necesita",
+    "failed": "Fallido",
+    "done": "Terminado",
+    "doneUnread": "Terminado · no leído",
+    "idle": "Inactivo",
+    "idlePinned": "Inactivo · fijado",
+    "settled": "Resuelto",
+    "lastSeenRunning": "Visto en marcha por última vez",
+    "waiting": "Esperando"
+  },
+  "header": {
+    "thread": "Hilo",
+    "back": "Volver a la bandeja",
+    "inbox": "Bandeja"
+  },
+  "pane": {
+    "loading": "Cargando el hilo",
+    "drawFailed": "No se pudo mostrar este hilo",
+    "drawFailedBody": "Algo falló al dibujarlo en este dispositivo. El hilo sigue intacto en su host.",
+    "details": "Detalles",
+    "thread": "Hilo",
+    "error": "Error",
+    "copyDiagnostics": "Copiar diagnóstico"
+  },
+  "rewind": {
+    "notLoaded": "El hilo aún no se ha cargado.",
+    "unsupported": "{{harness}} no puede quitar turnos de su propio historial.",
+    "unsupportedUnnamed": "Este agente no puede quitar turnos de su propio historial.",
+    "approval": "Responde primero a la aprobación pendiente.",
+    "delivery": "Puede que un mensaje haya llegado al agente. Reenvíalo o descártalo primero.",
+    "queued": "Hay un mensaje esperando para ejecutarse. Deja que termine primero.",
+    "running": "Espera a que termine el turno actual o detenlo primero.",
+    "resume": "Cancela primero la reanudación automática."
+  },
+  "tool": {
+    "passed": "{{passed, number}} superadas",
+    "passedFailed": "{{passed, number}} superadas · {{failed, number}} fallidas",
+    "files_one": "{{count, number}} archivo",
+    "files_many": "{{count, number}} archivos",
+    "files_other": "{{count, number}} archivos",
+    "matches_one": "{{count, number}} coincidencia",
+    "matches_many": "{{count, number}} coincidencias",
+    "matches_other": "{{count, number}} coincidencias"
+  },
+  "approval": {
+    "label": "Solicitud de aprobación",
+    "answered": "Respondida",
+    "noAnswer": "Sin respuesta",
+    "theHost": "el host",
+    "agent": "Agente",
+    "fromSubagent": "Lo pide el subagente «{{name}}»",
+    "fromSubagentUnnamed": "Lo pide un subagente",
+    "fromSubagentOn": "Lo pide el subagente «{{name}}» en {{computer}}",
+    "fromSubagentUnnamedOn": "Lo pide un subagente en {{computer}}",
+    "wants": {
+      "command": "{{harness}} en {{host}} quiere ejecutar un comando",
+      "file_change": "{{harness}} en {{host}} quiere cambiar un archivo",
+      "permission": "{{harness}} en {{host}} quiere usar un permiso",
+      "plan": "{{harness}} en {{host}} terminó un plan para que lo revises",
+      "question": "{{harness}} en {{host}} tiene una pregunta para ti",
+      "commandShort": "{{harness}} en {{host}} quiere ejecutar"
+    },
+    "more_one": "+{{count, number}} más",
+    "more_many": "+{{count, number}} más",
+    "more_other": "+{{count, number}} más",
+    "now": "ahora",
+    "reconnect": "Reconecta para aprobar o denegar. No se ejecuta nada hasta entonces.",
+    "savedCopy": "Esta es una copia guardada en este dispositivo. Podrás responder cuando se haya leído el hilo.",
+    "mayNotHaveSent": "Puede que tu respuesta no se haya enviado. Esta tarjeta desaparece si llegó; responde de nuevo si sigue aquí.",
+    "deny": "Denegar",
+    "approve": "Aprobar",
+    "approving": "Aprobando…",
+    "ownAnswer": "O responde con tus propias palabras",
+    "typeAnswer": "Escribe tu respuesta",
+    "answerTo": "Respuesta a: {{question}}",
+    "planFeedback": "¿Qué debería cambiar? (opcional)",
+    "skip": "Omitir",
+    "keepPlanning": "Seguir planificando",
+    "sendAnswer": "Enviar respuesta",
+    "approvePlan": "Aprobar plan",
+    "phone": {
+      "details": "Detalles",
+      "review": "Revisar",
+      "runCommandOn": "Ejecutar un comando en {{host}}",
+      "reviewRequestOn": "Revisar una solicitud en {{host}}",
+      "folder": "Carpeta",
+      "asked": "Solicitado"
+    },
+    "plainForm": "El formulario completo no se cargó. Aún puedes responder aquí."
+  },
+  "attachments": {
+    "cancelled": "Se canceló la descarga.",
+    "stalled": "El daemon dejó de enviar el archivo."
+  },
+  "panel": {
+    "label": "Panel del hilo",
+    "preview": "Vista previa",
+    "browser": "Navegador",
+    "resize": "Cambiar el tamaño del panel"
+  },
+  "subagents": {
+    "state": {
+      "starting": "Iniciando",
+      "running": "En marcha",
+      "awaiting_approval": "Requiere aprobación",
+      "scheduled": "Programado",
+      "completed": "Terminado",
+      "failed": "Fallido",
+      "cancelled": "Cancelado",
+      "budget_exceeded": "Presupuesto superado"
+    },
+    "native": {
+      "status": {
+        "label": "Estado",
+        "starting": "Iniciando",
+        "running": "En curso",
+        "waiting": "Necesita aprobación",
+        "scheduled": "Programado",
+        "completed": "Hecho",
+        "failed": "Falló",
+        "stopped": "Detenido"
+      }
+    },
+    "remote": {
+      "unreachable": "No se puede contactar con {{name}}"
+    }
+  },
+  "terminal": {
+    "panel": "Panel de terminal",
+    "back": "Volver al hilo",
+    "thread": "Hilo",
+    "reachControlsText": "{{shortcut}} para ir a los controles de la terminal",
+    "setControls": "Mayús+Tab para ir a los controles de la terminal · asigna un atajo en Ajustes → Atajos"
+  },
+  "wait": {
+    "pullRequest": "#{{number}}",
+    "subagents_one": "{{count, number}} subagente",
+    "subagents_many": "{{count, number}} subagentes",
+    "subagents_other": "{{count, number}} subagentes",
+    "task": {
+      "command": "comando en segundo plano",
+      "monitor": "monitor",
+      "agent": "agente en segundo plano",
+      "other": "trabajo en segundo plano"
+    },
+    "wakeup": "despierta a las {{time}}",
+    "more": "{{what}} +{{count, number}}",
+    "title": "Esperando: {{what}}"
+  },
+  "sideChat": {
+    "askTitle": "Hacer una pregunta aparte"
+  },
+  "worktreeSetup": {
+    "menu": "Ejecutar preparación…",
+    "held": "Sin ejecutar: este código es de un fork",
+    "running": "Ejecutando la preparación…",
+    "title": "¿Ejecutar la preparación de este fork?",
+    "done": "La preparación del fork se ejecutó",
+    "failed": "No se pudo ejecutar la preparación"
+  },
+  "projectActions": {
+    "reviewDialog": {
+      "title": "Revisar rein.json"
+    }
+  },
+  "attachmentsBlocked": {
+    "uploading": "Espera a que terminen de subirse los adjuntos.",
+    "failed": "Reintenta o quita el adjunto fallido.",
+    "tooMany_one": "Un mensaje admite {{max}} adjuntos. Quita {{count, number}} antes de enviarlo.",
+    "tooMany_many": "Un mensaje admite {{max}} adjuntos. Quita {{count, number}} antes de enviarlo.",
+    "tooMany_other": "Un mensaje admite {{max}} adjuntos. Quita {{count, number}} antes de enviarlo.",
+    "removeFailed": "Quita el adjunto que no se pudo adjuntar.",
+    "checking": "Comprobando que los adjuntos siguen en el ordenador…"
+  },
+  "attachmentsLeftOut": {
+    "title_one": "{{count, number}} archivo no se adjuntó",
+    "title_other": "{{count, number}} archivos no se adjuntaron",
+    "title_many": "{{count, number}} archivos no se adjuntaron",
+    "description": "Un mensaje puede llevar {{max}} archivos adjuntos. Quita uno para añadir más."
+  }
+}
