@@ -31,11 +31,10 @@ const fake = vi.hoisted(() => {
     queueRevisions: false,
     // Which computer the connection reached, as the real client numbers them.
     computer: 1,
-    // Which run of its daemon answers, and the runs it goes on from (ADR-321).
+    // Which run of its daemon answers (ADR-321).
     history: "run_1",
-    goesOn: [] as string[],
     goesOnFrom(run?: string): boolean {
-      return run === this.history || this.goesOn.includes(run ?? "");
+      return this.history !== "" && run === this.history;
     },
     // Whether the daemon reads a thread's newest turns first (ADR-229).
     threadTail: false,
@@ -1116,16 +1115,13 @@ describe("idempotent starts (ADR-062)", () => {
 
     beforeEach(() => {
       fake.client.history = "run_1";
-      fake.client.goesOn = [];
       store.setState({ ...getState(), savedData: null, lastSyncAt: 1, loadingThreads: false });
     });
 
-    it("asks it again under the same id where it goes on from the one before", async () => {
+    it("asks it again under the same id when the same run answers", async () => {
       loseAnswer();
       const started = startThread({ ...input, startId: "start-restart" });
       await vi.waitFor(() => expect(creates()).toHaveLength(1));
-      fake.client.history = "run_2";
-      fake.client.goesOn = ["run_1"];
       fake.request.mockImplementationOnce(async () => created("th_restart", "start-restart"));
       setConnection("online");
       expect(await started).toEqual({ ok: true });
@@ -3310,7 +3306,6 @@ describe("the send outbox (ADR-093)", () => {
       localHostId: "outbox_host",
     });
     fake.client.history = "run_1";
-    fake.client.goesOn = [];
     setConnection("online");
   });
 
@@ -3379,12 +3374,8 @@ describe("the send outbox (ADR-093)", () => {
       expect(second?.client_message_id).not.toBe(first?.client_message_id);
     });
 
-    it.each([
-      ["the same run", "run_1", []],
-      ["one that goes on from it, as after an ordinary restart", "run_2", ["run_1"]],
-    ])("sends %s the same message under its id", async (_, run, goesOn) => {
-      fake.client.goesOn = goesOn;
-      await loseAnswer("after a short drop", run);
+    it("sends the same run the same message under its id", async () => {
+      await loseAnswer("after a short drop", "run_1");
       const [first, second] = sends();
       expect(second?.client_message_id).toBe(first?.client_message_id);
       expect(pending()).toMatchObject([{ sending: false }]);
@@ -3401,11 +3392,9 @@ describe("the send outbox (ADR-093)", () => {
     });
 
     it.each([
-      ["run_1", [], 2],
-      ["run_2", ["run_1"], 2],
-      ["run_2", [], 1],
-    ])("goes by it also after the app was opened again (%s, %j)", async (run, goesOn, copies) => {
-      fake.client.goesOn = goesOn;
+      ["run_1", 2],
+      ["run_2", 1],
+    ])("goes by it also after the app was opened again (%s)", async (run, copies) => {
       setHeldReplyStorageForTests(memoryStorage());
       fake.request.mockImplementationOnce(async () => {
         setConnection("offline");

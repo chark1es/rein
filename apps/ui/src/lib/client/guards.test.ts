@@ -216,13 +216,14 @@ describe("a request belongs to the computer it was made for", () => {
   const nameless = at("jrn_a");
   it.each<[string, boolean, [Offers, Head], [Offers, Head]]>([
     ["the same run", true, [run("one"), 90], [run("one"), 90]],
-    ["another run that goes on from the cursor", true, [run("one"), 90], [run("two"), 95]],
+    ["a backup taken at the cursor before the send", false, [run("one"), 90], [run("two"), 90]],
+    ["a restored backup that grew past the cursor", false, [run("one"), 90], [run("two"), 95]],
     ["another run that is behind it", false, [run("one"), 90], [run("two"), 40]],
     ["another run that skipped the gap", false, [run("one"), 90], [run("two"), "skipped"]],
     ["another run that does not answer in time", false, [run("one"), 90], [run("two"), null]],
     ["another run where nothing was read before", false, [run("one"), 0], [run("two"), 90]],
     ["another run that cannot look the cursor up", false, [run("one"), 90], [unchecked, 95]],
-    ["one without a name for its run", true, [nameless, 90], [nameless, 95]],
+    ["one without a name for its run", false, [nameless, 90], [nameless, 95]],
     ["the same that is behind the cursor", false, [nameless, 90], [nameless, 40]],
     ["the same that does not say where it is", false, [nameless, 90], [nameless, null]],
     ["an older one that names no journal either", false, [NEWEST, 90], [NEWEST, 90]],
@@ -250,9 +251,9 @@ describe("a request belongs to the computer it was made for", () => {
     client.stop();
   });
 
-  it("is sent again past several restarts, each of which goes on", async () => {
-    const [one, two] = [new Socket(run("one"), false, 90), new Socket(run("two"), false, 95)];
-    const three = new Socket(run("three"), true, 99);
+  it("is sent again past several drops in the same run", async () => {
+    const [one, two] = [new Socket(run("one"), false, 90), new Socket(run("one"), false, 95)];
+    const three = new Socket(run("one"), true, 99);
     const client = through(one, two, three);
     await pass();
     const cut = client.request(message);
@@ -267,7 +268,7 @@ describe("a request belongs to the computer it was made for", () => {
     client.stop();
   });
 
-  it("forgets the runs of long ago", async () => {
+  it("trusts only the current run after successive restarts", async () => {
     const runs = Array.from({ length: 40 }, (_, index) => `run_${index}`);
     const sockets = runs.map((name) => new Socket(run(name), true, 90));
     const client = through(...sockets);
@@ -279,7 +280,7 @@ describe("a request belongs to the computer it was made for", () => {
     }
     expect(client.history).toBe("run_39:");
     const known = runs.filter((name) => client.goesOnFrom(`${name}:`));
-    expect(known).toEqual(runs.slice(40 - 33));
+    expect(known).toEqual(["run_39"]);
     client.stop();
   });
 
@@ -297,7 +298,7 @@ describe("a request belongs to the computer it was made for", () => {
     client.stop();
   });
 
-  it("goes by the run of the cursor that was saved, after a reload", async () => {
+  it("a saved cursor does not prove that a later send survived a restore", async () => {
     for (const isSaved of [true, false]) {
       const client = new ReinClient({
         transportFactory: () => new Socket(run("two"), true, 95),
@@ -309,7 +310,7 @@ describe("a request belongs to the computer it was made for", () => {
       await pass(0);
       client.start();
       await pass();
-      expect(client.goesOnFrom("one:")).toBe(isSaved);
+      expect(client.goesOnFrom("one:")).toBe(false);
       client.stop();
     }
   });

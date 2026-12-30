@@ -14813,8 +14813,14 @@ impl ThreadManager {
                 .as_ref()
                 .and_then(|run| record.waiting_run(&run.task_id))
                 .or_else(|| {
+                    // A task owns its row even when another task or
+                    // automatic send uses exactly the same prompt.
+                    if scheduled.is_some() {
+                        return None;
+                    }
                     record.meta.queued.iter().position(|row| {
                         row.automatic
+                            && row.scheduled.is_none()
                             && (news_ready || row.pr_news.is_empty())
                             && !row.message.delivery_unknown
                             && row.message.text == text
@@ -35009,6 +35015,47 @@ mod tests {
                 .await
                 .linked_worktree
         );
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_thread_id_holds_its_start_without_blocking_boot() {
+        let host = HostId::new("host_test");
+        let journal = Arc::new(SqliteJournal::in_memory().await.unwrap());
+        for key in ["broken", "healthy"] {
+            let mut meta = ThreadMeta::for_tests(
+                ThreadId::new(key),
+                host.clone(),
+                HarnessKind::Codex,
+                Utc::now(),
+            );
+            meta.start_id = Some(key.to_owned());
+            journal.upsert_thread(&meta).await.unwrap();
+        }
+        let pool = journal.sql_pool().unwrap();
+        sqlx::query(
+            "UPDATE daemon_threads SET thread_id=CAST(x'ff' AS TEXT) WHERE start_id='broken'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let manager =
+            open_test_manager_with_journal(FakeHarness::new(), host, journal.clone()).await;
+        assert!(
+            manager
+                .thread_summary(&ThreadId::new("healthy"))
+                .await
+                .is_some()
+        );
+        assert_eq!(manager.damaged_count(), 1);
+        let held = manager.inner.start_index.lock().unwrap()["broken"].clone();
+        assert!(manager.quarantined(&held));
+        let bytes: String =
+            sqlx::query_scalar("SELECT hex(thread_id) FROM daemon_threads WHERE start_id='broken'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(bytes, "FF");
         manager.shutdown().await;
     }
 

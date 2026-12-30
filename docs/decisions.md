@@ -20842,8 +20842,8 @@ events close together the second was a skip, so the one that mattered could be t
    skipped, takes the waiting row's place and id, so an edited prompt is the one that runs. A row that may
    already have been delivered does not count, since it never starts by itself.
 3. **A held queue keeps ADR-251's rule**: the run joins it, a later one reuses its row, and nothing
-   starts. The match is by task first, so an edited prompt no longer adds a second row, and then by the
-   same text and files, as before.
+   starts. Match a scheduled run only by task id. Only automatic messages without a task can
+   share a row by matching text and files.
 4. **The run carries its model, effort and speed, and the thread takes them when its turn starts.** They
    used to be set just before the send. On a live session that acts on the turn it is running, so a
    waiting run would have moved the person's own turn, and the messages ahead of it, to the task's
@@ -22743,6 +22743,8 @@ twice or overwrite the only copy of a prompt. Failing the whole start leaves eve
 
 Keep unreadable recovery rows in place. Reserve their thread and start IDs but create no live
 handle. A move receipt for such a destination leaves the sender waiting for confirmation.
+An unreadable thread ID gets a temporary hold for its readable start and workspace.
+Never guess the original ID or use the temporary key to start work.
 A damaged lifecycle snapshot still falls back to replay. A log that cannot be replayed isolates
 its thread before recovery writes anything. A failed database query still fails startup.
 
@@ -22756,6 +22758,8 @@ their snapshots even while one thread needs repair.
 Read supervisor ownership before releasing parked prompts, restoring PR watches or taking
 the snapshot protection list. Store the request ID separately from each supervisor record.
 An unreadable older record with no independent key blocks keyed retries by its parent.
+If the independent identities disagree with the saved delegation, hold both sets
+of identities until repair. Only a missing legacy column value permits backfill.
 PR watch replacement preserves unreadable rows. A failed initial read cannot authorize
 a replacement of existing watches. Report an unknown count when a watch cannot be decoded.
 An explicit stop or unlink deletes the exact key in the same transaction as the snapshot.
@@ -22814,8 +22818,11 @@ replacement beside its destination, flush the file with its mode, rename and flu
 directory. This applies in both directions. Shutdown can interrupt rollback between files.
 The next attempt skips completed paths and rechecks the others before writing.
 Live rollback after an apply or commit failure visits only paths actually
-replaced or removed. Remove skipped paths from the durable journal before
-continuing, so a restart leaves those files alone too. Verify the staged mode
+replaced or removed. Record plans separately from applied changes. Flush
+staging names before starting the renames. Replacing a path consumes its
+stage and deleting one moves it to its stage. A skipped path does neither,
+even if its content exactly matches the checkpoint. Record the outcome
+before removing the stages, including during recovery. Verify the staged mode
 where the drive supports it. Probe the nearest existing destination folder
 once per device, since a linked worktree can be on a different drive from
 its repository. If the probe finds synthetic modes, record that the mode
@@ -23732,22 +23739,14 @@ deletes reads it again and decides.
   unknown outcome, any other was not sent. What another computer is, one rule says (`reached.ts`): another
   rein-connect machine or another journal, and without journals another host id. A restart, an update, a sign-in and
   another host name change nothing. Work of more than one request passes the computer it began with to each (`client.computer`).
-- **What may have arrived goes again only to a daemon that still has it.** That is the run it went to, or one that is
-  confirmed to go on from it. Another run can stand on a restored backup, or on a copied disk, without the id.
-  `ReinClient.history` names the run. A request with an id, a waiting reply (also one of an earlier page) and a start
-  (also one saved with its draft) keep the name their first copy went to, and `goesOnFrom` decides about the next one.
-  A run is confirmed when it resumed from a cursor that the earlier one issued, in the same journal, and looked that
-  up (ADR-325). The runs which that one went on from count as well. So an ordinary restart or update sends again what
-  was on its way. It is settled before anything goes on after a hello. A journal that is behind, a gap that was
-  skipped, a resume that is not answered in time, no cursor (such as after a reload without a saved one) and an older
-  daemon that does not look the cursor up confirm nothing. Nor does a start that an older build saved without a run:
-  it is only looked for. Before the first hello nothing is decided. A reply then stays as May have been delivered, unless the
-  thread shows it by then, and a start looks for its thread in the list and else says that nobody knows. An action
-  that the daemon remembers in memory only (ADR-210) goes to the very run alone. A daemon that does not name its run
-  counts as another one when it is behind the cursor or does not answer the subscribe in time, and one that names no
-  journal either, with every connection.
-  Accepted: a backup taken when this device had read everything up to its cursor, and before the message came, goes on
-  from there as well. Restored while the answer is still outstanding, it is sent the message a second time.
+- **What may have arrived goes again automatically only to the same daemon run.**
+  A backup can contain every event through a cursor and still predate the send. Use the
+  cursor to resume reads (ADR-325). Use the run named by `ReinClient.history` when the
+  request was written to decide whether a keyed write can go again, including waiting
+  replies and starts kept across reloads. A daemon without a run ID gets a new identity
+  per connection. After a restart look for the thread or reply by ID. If it cannot be
+  confirmed, keep the words and report the uncertain outcome. A reply that never left
+  the device can still go automatically.
 - **A connection says which computer it is.** Its threads, images and unsaved edits are saved under the journal its
   hello named and the owner of that computer (ADR-323). Two computers restored from one disk name the same journal.
   They share nothing, and removing one leaves the other's. What a released version saved, by the journal alone, goes
@@ -24152,8 +24151,9 @@ failure count, keeping the original due time if the Once schedule and time
 zone are unchanged. Keep the original due time even when a pause cancels
 the first launch. Save it and the failure count with the slot identity.
 Save the retry deadline with the task revision so restart keeps the remaining
-wait. Spend a returned Once slot with the history entry for a successful
-manual start. A refused manual attempt leaves its deadline alone.
+wait. Spend a returned Once slot in the transaction accepting a manual
+prompt. Keep it spent through edits before history commits so an older
+daemon cannot send it again. A refused manual attempt leaves its deadline alone.
 Pause after eight unsuccessful starts,
 when the next delay would reach an hour. A late history write applies a retry
 delay only to its own task revision. A recovered manual request cancelled by an

@@ -4193,6 +4193,54 @@ async fn a_returned_slot_is_not_due_while_a_manual_run_is_starting() {
 }
 
 #[tokio::test]
+async fn a_manual_retry_is_spent_before_history_even_after_an_edit() {
+    let f = fixture(
+        FakeHarness::new(),
+        Arc::new(ManualClock::at("2026-10-24T12:00:00Z".parse().unwrap())),
+    )
+    .await;
+    let task = f
+        .service
+        .create(draft(
+            &f.workspace_path,
+            once_at_half_past_two(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .unwrap();
+    f.clock.advance(task.next_run_at.unwrap() - f.clock.now());
+    f.manager.fail_next_append("clock prompt refused");
+    f.service.run_due_settled().await;
+    f.service.fail_next_commit();
+    assert!(f.service.run_now(&task.task_id).await.is_err());
+    for edit in [false, true] {
+        if edit {
+            let mut draft = task.draft();
+            draft.name = "renamed".into();
+            f.service.update(&task.task_id, draft).await.unwrap();
+        }
+        // A downgrade reads only this row, without recovering receipts.
+        let row = f.journal.schedule(&task.task_id).await.unwrap().unwrap();
+        assert!(row.once_consumed);
+        assert_eq!(
+            row.once_consumed_slot,
+            task.schedule.once_slot(&task.timezone)
+        );
+        assert!(row.next_run_at.is_none());
+        assert!(row.once_retry.is_none());
+        assert!(row.once_retry_at.is_none());
+    }
+    let restarted = reopen_dispatch(&f).await;
+    f.clock.advance(backoff_for(1));
+    restarted.run_due_settled().await;
+    let runs = restarted.runs(&task.task_id).await.unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+    assert!(runs[0].scheduled_for.is_none());
+    assert_eq!(restarted.task(&task.task_id).await.unwrap().name, "renamed");
+}
+
+#[tokio::test]
 async fn a_failed_manual_wakeup_keeps_the_original_retry_deadline() {
     let f = fixture(
         FakeHarness::new(),
