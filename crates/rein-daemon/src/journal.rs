@@ -273,6 +273,7 @@ pub struct QuarantinedThread {
     pub(crate) project: Result<Option<String>, ()>,
     pub(crate) parent: Result<Option<ThreadId>, ()>,
     pub(crate) references: Vec<ThreadId>,
+    pub(crate) delegated: bool,
     /// Known messages alone. Even an empty queue cannot prove that no
     /// replies, restart continuations or other work remain due.
     pub(crate) queued: Option<usize>,
@@ -301,6 +302,7 @@ impl From<&ThreadMeta> for QuarantinedThread {
                 .parent_thread_id
                 .clone()
                 .or_else(|| meta.side_chat_of.clone())),
+            delegated: meta.parent_thread_id.is_some(),
             references: meta
                 .forked_from
                 .iter()
@@ -319,6 +321,14 @@ impl From<&ThreadMeta> for QuarantinedThread {
 }
 
 impl QuarantinedThread {
+    pub(crate) fn owes_parent(&self) -> bool {
+        self.run
+            .get()
+            .is_none_or(|run| run.active || run.stop_owed || run.wake_owed)
+            || self.queued != Some(0)
+            || self.claimed != Some(0)
+    }
+
     fn read(id: ThreadId, row: &sqlx::sqlite::SqliteRow) -> Self {
         fn read<T: serde::de::DeserializeOwned>(
             row: &sqlx::sqlite::SqliteRow,
@@ -349,6 +359,10 @@ impl QuarantinedThread {
                 })
                 .map(|id| id.map(ThreadId::new))
                 .map_err(|_| ()),
+            delegated: !matches!(
+                row.try_get::<Option<String>, _>("parent_thread_id"),
+                Ok(None)
+            ),
             references: [
                 ("forked_json", "/thread_id"),
                 ("moves_json", "/outgoing/phase/thread_id"),
@@ -376,6 +390,30 @@ impl QuarantinedThread {
                 .map(|v| v.len()),
         }
     }
+}
+
+#[test]
+fn a_finished_child_only_holds_work_that_it_still_owes() {
+    let mut row = QuarantinedThread::from(&ThreadMeta::for_tests(
+        ThreadId::new("kid"),
+        HostId::new("local"),
+        HarnessKind::Codex,
+        Utc::now(),
+    ));
+    row.run
+        .set(HeldRun {
+            parent: ThreadId::new("parent"),
+            active: false,
+            stop_owed: false,
+            wake_owed: false,
+        })
+        .unwrap();
+    assert!(!row.owes_parent());
+    row.run.get_mut().unwrap().stop_owed = true;
+    assert!(row.owes_parent());
+    row.run.get_mut().unwrap().stop_owed = false;
+    row.queued = None;
+    assert!(row.owes_parent());
 }
 
 /// Everything the daemon needs to rebuild a thread row without replaying it.

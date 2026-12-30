@@ -9565,14 +9565,46 @@ impl ThreadManager {
                 .filter(|row| {
                     row.run.get().map_or_else(
                         || {
-                            row.parent
-                                .as_ref()
-                                .map_or(true, |id| id.as_ref() == Some(parent))
+                            row.delegated
+                                && row
+                                    .parent
+                                    .as_ref()
+                                    .map_or(true, |id| id.as_ref() == Some(parent))
                         },
-                        |run| run.active && &run.parent == parent,
+                        |run| (run.active || run.stop_owed) && &run.parent == parent,
                     )
                 })
                 .count()
+        })
+    }
+
+    /// A move carries finished descendants too, including those beyond
+    /// the preview limit. Walk upward from every unreadable row.
+    pub(crate) fn owns_damaged_descendant(&self, root: &ThreadId) -> bool {
+        let Some(held) = self.inner.quarantined.get().filter(|held| !held.is_empty()) else {
+            return false;
+        };
+        let parents = self
+            .inner
+            .family_parents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        held.values().any(|row| {
+            let Ok(parent) = &row.parent else { return true };
+            parent
+                .iter()
+                .chain(row.run.get().map(|run| &run.parent))
+                .any(|mut id| {
+                    let mut seen = HashSet::new();
+                    while seen.insert(id) {
+                        if id == root {
+                            return true;
+                        }
+                        let Some(next) = parents.get(id) else { break };
+                        id = next;
+                    }
+                    false
+                })
         })
     }
 
@@ -20718,6 +20750,7 @@ impl Inner {
             .get()
             .into_iter()
             .flat_map(|held| held.values())
+            .filter(|row| row.owes_parent())
             .filter(move |row| {
                 row.run.get().is_some_and(|run| &run.parent == parent)
                     || row
@@ -33265,6 +33298,14 @@ mod tests {
                 .is_some()
         );
         let workspace = tempfile::tempdir().unwrap();
+        manager
+            .inner
+            .family_parents
+            .lock()
+            .unwrap()
+            .insert(ThreadId::new("healthy"), ThreadId::new("grandparent"));
+        assert!(manager.owns_damaged_descendant(&ThreadId::new("grandparent")));
+        assert!(!manager.owns_damaged_descendant(&ThreadId::new("unrelated")));
         assert!(manager.recovery_holds_folder(held_folder.path()).await);
         assert!(manager.folder_in_use(held_folder.path()).await);
         for path in [

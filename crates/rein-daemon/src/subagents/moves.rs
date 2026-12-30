@@ -188,7 +188,7 @@ impl SubagentManager {
         computer: HostId,
         project_id: String,
     ) -> Result<ThreadSummary, ManagerError> {
-        if self.inner.threads.blocked_by_child(&id) {
+        if self.inner.threads.owns_damaged_descendant(&id) {
             return Err(ManagerError::Conflict("A child thread could not be read. Repair its saved data before moving this thread.".into()));
         }
         let peer = self
@@ -263,7 +263,7 @@ impl Inner {
         id: &ThreadId,
         attempt: &ComputerMove,
     ) -> Result<usize, Failure> {
-        if self.threads.blocked_by_child(id) {
+        if self.threads.owns_damaged_descendant(id) {
             return Err(Failure::Busy);
         }
         if !self.threads.thread_moves_enabled().await {
