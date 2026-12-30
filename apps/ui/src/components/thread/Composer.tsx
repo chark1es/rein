@@ -1762,7 +1762,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     </button>
   );
 
-  const sendButton = isPhone ? sendAction : <SpotTip label={sendTitle}>{sendAction}</SpotTip>;
+  // Stop stands in the same spot: React keeps the one button, and with it the
+  // focus, when a turn starts or ends.
+  const sendButton = <SpotTip label={sendTitle}>{sendAction}</SpotTip>;
 
   const goalChip = summary.goal ? (
     <GoalChip
@@ -1844,12 +1846,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     !hasContent && !editing && stopNow && canStopTurn(summary, { stale, hostOnline });
   const stopLabel = stopping ? t("thread:header.stopping") : t("thread:header.stop");
   const stopButton = showStop ? (
-    <Tip
-      lazy
-      side="top"
-      label={stopLabel}
-      command={isPhone || stopping ? undefined : "turn.interrupt"}
-    >
+    <SpotTip label={stopLabel} command={isPhone || stopping ? undefined : "turn.interrupt"}>
       <button
         type="button"
         className="q-send q-stop"
@@ -1862,7 +1859,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       >
         <SquareIcon className="q-icon q-stop-icon" strokeWidth={2} aria-hidden />
       </button>
-    </Tip>
+    </SpotTip>
   ) : null;
 
   // The draft's files, not a queued message's: they wait with its text.

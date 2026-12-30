@@ -152,10 +152,12 @@ function HeldButton({
  */
 function SpotTip({
   label,
+  command,
   side = "top",
   children,
 }: {
   label: string | null;
+  command?: CommandId | undefined;
   side?: TipProps["side"];
   children: React.ReactElement;
 }) {
@@ -163,7 +165,12 @@ function SpotTip({
   return (
     <Tooltip type="description" onOpenChange={setOpen} {...(label ? {} : { disabled: true })}>
       <TooltipTrigger render={<span className="q-tip-spot" />}>{children}</TooltipTrigger>
-      {open && label ? <TooltipContent side={side}>{label}</TooltipContent> : null}
+      {open && label ? (
+        <TooltipContent side={side}>
+          <span className="min-w-0">{label}</span>
+          {command ? <ShortcutCaps command={command} /> : null}
+        </TooltipContent>
+      ) : null}
     </Tooltip>
   );
 }

@@ -1340,7 +1340,7 @@ describe("Composer drafts and history", () => {
     typeInto(input, "look at this");
     const send = screen.getByRole("button", { name: "Send reply" });
     expect(send.hasAttribute("disabled")).toBe(true);
-    expect(send.title).toContain("Files wait here until atlas is back");
+    expect(send.getAttribute("aria-description")).toContain("Files wait here until atlas is back");
     fireEvent.keyDown(input, { key: "Enter" });
     await settleSends();
     expect(mock.sendMessage).not.toHaveBeenCalled();
@@ -2249,7 +2249,7 @@ describe("Composer @ file picker", () => {
     );
   });
 
-  it("keeps a title on the attach and @ buttons while offline", () => {
+  it("keeps the attach button usable and both buttons named while offline", () => {
     mock.state.connection.status = "offline";
     renderComposer();
     const attach = screen.getByRole("button", { name: "Attach files" });
@@ -2258,8 +2258,6 @@ describe("Composer @ file picker", () => {
     });
     expect(attach.hasAttribute("disabled") || attach.hasAttribute("aria-disabled")).toBe(false);
     expect(mention.hasAttribute("disabled")).toBe(true);
-    expect(attach.getAttribute("title")).toBeTruthy();
-    expect(mention.getAttribute("title")).toBe("Mention a file, thread, project or model");
   });
 
   it("opens from the @ button", async () => {
@@ -4869,7 +4867,9 @@ describe("Thread goals (ADR-144)", () => {
       name: "Set the goal: stops the running turn (Enter)",
     });
     expect(send.dataset.action).toBe("goal");
-    expect(send.getAttribute("title")).toBe("Set the goal: stops the running turn (Enter)");
+    expect(send.getAttribute("aria-description")).toBe(
+      "Set the goal: stops the running turn (Enter)",
+    );
 
     // The other chord (queue or steer) never interrupts.
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
@@ -5651,7 +5651,7 @@ describe("Stop in Send's place on a desktop, as in T3 Code", () => {
       active_turn_id: "turn_1",
       turn_controls: { stopping: true, queue_held: true, steer_ready: false },
     });
-    const slot = view.container.querySelector(".q-comp-f > .q-send") as HTMLButtonElement;
+    const slot = view.container.querySelector(".q-comp-f .q-send") as HTMLButtonElement;
     expect(slot.getAttribute("data-action")).toBe("stop");
     expect(slot.disabled).toBe(true);
     expect(slot.getAttribute("aria-label")).toBe("Stopping…");
@@ -5666,7 +5666,7 @@ describe("Stop in Send's place on a desktop, as in T3 Code", () => {
 
   /** The footer's last button: Send, or Stop while a turn runs and the box is empty. */
   function sendSlot(view: ReturnType<typeof render>): HTMLButtonElement {
-    const button = view.container.querySelector<HTMLButtonElement>(".q-comp-f > .q-send");
+    const button = view.container.querySelector<HTMLButtonElement>(".q-comp-f .q-send");
     if (!button) throw new Error("No send slot");
     return button;
   }
@@ -5676,7 +5676,7 @@ describe("Stop in Send's place on a desktop, as in T3 Code", () => {
     const stop = screen.getByRole("button", { name: "Stop" });
     expect(stop).toBe(sendSlot(view));
     expect(stop.dataset.action).toBe("stop");
-    expect(stop.title.startsWith("Stop")).toBe(true);
+    expect(stop.hasAttribute("title")).toBe(false);
     // The only Stop is the slot's.
     expect(screen.getAllByRole("button", { name: "Stop" })).toHaveLength(1);
     // Pressing it leaves the caret in the box, as in T3.

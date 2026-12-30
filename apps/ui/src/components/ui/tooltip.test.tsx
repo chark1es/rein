@@ -178,6 +178,20 @@ describe("HeldButton", () => {
 });
 
 describe("SpotTip", () => {
+  it("keeps one button, and the focus on it, when another action takes the spot", () => {
+    const draw = (name: string) => (
+      <SpotTip label={name}>
+        <button type="button" aria-label={name} />
+      </SpotTip>
+    );
+    const view = render(draw("Stop"));
+    const button = screen.getByRole("button", { name: "Stop" });
+    act(() => button.focus());
+    view.rerender(draw("Send"));
+    expect(screen.getByRole("button", { name: "Send" })).toBe(button);
+    expect(document.activeElement).toBe(button);
+  });
+
   it("shows over a button that is disabled", async () => {
     vi.useFakeTimers();
     render(
