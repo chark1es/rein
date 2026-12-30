@@ -978,12 +978,16 @@ impl BlobStream {
             .ok()
             .and_then(|s| s.strip_suffix('\n'))
             .ok_or_else(invalid)?;
-        if let Some((oid, size)) = header.split_once(" tree ") {
+        if let Some((oid, size)) = header
+            .split_once(" tree ")
+            .or_else(|| header.split_once(" commit "))
+        {
             if !matches!(oid.len(), 40 | 64) || !valid_sha(oid) || size.parse::<u64>().is_err() {
                 return Err(invalid());
             }
-            // Never drain a potentially huge directory to reach another
-            // reply. Confirm it with ls-tree, then reopen for any other side.
+            // A gitlink can name a commit the parent repository also
+            // happens to store. Never drain a directory or commit to reach
+            // the next reply. Confirm the mode and ID with ls-tree.
             self.broken = true;
             return Ok(Blob::Missing);
         }
@@ -1499,6 +1503,83 @@ fn tree_record(repo: &Path, rev: &str, path: &str) -> Result<Vec<u8>, FsError> {
     )
 }
 
+// A gitlink stores a commit ID, not a blob. The commit usually exists
+// only in the submodule. Validate the exact path as well as the mode.
+fn gitlink<'a>(entry: &'a [u8], path: &str) -> Result<Option<&'a str>, FsError> {
+    let Some(rest) = entry.strip_prefix(b"160000 ") else {
+        return Ok(None);
+    };
+    let invalid = || FsError::Io("invalid gitlink entry".into());
+    let (header, name) = std::str::from_utf8(rest)
+        .map_err(|_| invalid())?
+        .split_once('\t')
+        .ok_or_else(invalid)?;
+    if name.strip_suffix('\0') != Some(path) {
+        return Err(invalid());
+    }
+    let oid = header
+        .strip_prefix("commit ")
+        .or_else(|| header.strip_suffix(" 0"));
+    oid.filter(|oid| matches!(oid.len(), 40 | 64) && valid_sha(oid))
+        .map(Some)
+        .ok_or_else(invalid)
+}
+
+fn subproject(oid: &str) -> String {
+    format!("Subproject commit {oid}\n")
+}
+
+/// A checked-out submodule can be ahead of the index. A deinitialised
+/// submodule is an empty directory and keeps the recorded index ID.
+pub(super) fn working_gitlink(
+    workspace: &Path,
+    rel: &str,
+    path: &Path,
+) -> Result<Option<String>, FsError> {
+    if path != workspace.join(rel) || !path.is_dir() {
+        return Ok(None);
+    }
+    // A directory pathspec alone could list the entire subtree. First
+    // establish that the index contains an entry at this exact path.
+    let (status, _, _) = git::run_raw_command_with_input(
+        git_in(workspace).args(["rev-parse", "--verify", "--quiet", &format!(":./{rel}")]),
+        None,
+        review_timeout(),
+    )
+    .map_err(FsError::Io)?;
+    if status.code() == Some(1) {
+        return Ok(None);
+    }
+    if !status.success() {
+        return Err(FsError::Io(
+            "could not read the submodule index entry".into(),
+        ));
+    }
+    let entry = run_git(
+        workspace,
+        &[
+            "ls-files",
+            "--stage",
+            "-z",
+            "--",
+            &format!(":(literal){rel}"),
+        ],
+    )?;
+    let Some(index) = gitlink(&entry, rel)? else {
+        return Ok(None);
+    };
+    if !path
+        .join(".git")
+        .try_exists()
+        .map_err(|e| FsError::Io(e.to_string()))?
+    {
+        return Ok(Some(subproject(index)));
+    }
+    let oid =
+        head(path)?.ok_or_else(|| FsError::Io("could not read the submodule commit".into()))?;
+    Ok(Some(subproject(&oid)))
+}
+
 /// One bounded stream for both sides of a review. If the first blob is
 /// oversized, close its pipe without draining it and ask for the second alone.
 pub(super) fn blobs<const N: usize>(
@@ -1563,10 +1644,12 @@ pub(super) fn blobs<const N: usize>(
     // Batch mode also prints "missing" for an unknown revision or a
     // missing object in a damaged checkout, even if Git exits successfully.
     // Confirm only negative answers against the pinned tree.
-    for (blob, (rev, path)) in result.iter().zip(requested) {
+    for (blob, (rev, path)) in result.iter_mut().zip(requested) {
         if *blob == Blob::Missing && rev != EMPTY_TREE {
             let entry = tree_record(repo, rev, path)?;
-            if !entry.is_empty() && !entry.starts_with(b"040000 tree ") {
+            if let Some(oid) = gitlink(&entry, path)? {
+                *blob = Blob::Bytes(subproject(oid).into_bytes());
+            } else if !entry.is_empty() && !entry.starts_with(b"040000 tree ") {
                 return Err(FsError::Io(
                     "git could not read a blob named by the tree".into(),
                 ));
@@ -2130,6 +2213,7 @@ mod tests {
         plain_git(repo, &["add", "."]);
         plain_git(repo, &["commit", "-q", "-m", "init"]);
         let base = plain_git(repo, &["rev-parse", "HEAD"]);
+        let first = plain_git(&nested, &["rev-parse", "HEAD"]);
         std::fs::write(nested.join("n.txt"), "two\n").expect("write");
         plain_git(&nested, &["commit", "-q", "-a", "-m", "two"]);
         std::fs::write(repo.join("a.txt"), "changed\n").expect("write");
@@ -2150,8 +2234,35 @@ mod tests {
         let listed = listed_paths(repo, &range);
         assert_eq!(listed, porcelain(repo));
         assert_eq!(listed, ["a.txt", "nested"]);
+        let second = plain_git(&nested, &["rev-parse", "HEAD"]);
+        let data = tempfile::tempdir().unwrap();
+        let service = crate::fs::FsService::new(data.path()).unwrap();
+        let root = service.allow_root(repo).unwrap();
+        let review = |against| {
+            let diff = service
+                .diff(root.to_str().unwrap(), "nested", &against)
+                .unwrap();
+            assert_eq!(diff.before, Some(format!("Subproject commit {first}\n")));
+            assert_eq!(diff.after, Some(format!("Subproject commit {second}\n")));
+        };
+        review(rein_protocol::DiffAgainst::Head);
+        review(rein_protocol::DiffAgainst::Base {
+            base: Some("main".into()),
+        });
         plain_git(repo, &["add", "nested"]);
         plain_git(repo, &["commit", "-m", "Update submodule"]);
+        let sha = plain_git(repo, &["rev-parse", "HEAD"]);
+        review(rein_protocol::DiffAgainst::Commit { sha });
+        // Also cover a commit object present in the parent repository.
+        plain_git(
+            repo,
+            &["update-index", "--cacheinfo", "160000", &base, "nested"],
+        );
+        plain_git(repo, &["commit", "-m", "Known commit"]);
+        assert_eq!(
+            blob_at(repo, "HEAD", "nested").unwrap(),
+            Blob::Bytes(subproject(&base).into_bytes())
+        );
         assert_eq!(listed_paths(repo, &[base.as_str(), "HEAD"]), ["nested"]);
     }
 }
