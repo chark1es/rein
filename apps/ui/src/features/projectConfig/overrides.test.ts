@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ClientRequest, ProjectConfigOverrides, ProjectConfigView } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
+import { protoError, ReinRequestError } from "@/lib/client/errors";
 
 import { saveProjectOverrides } from "./ProjectConfigSettings";
 
@@ -23,21 +24,65 @@ function computer(overrides: Record<string, unknown>) {
 }
 
 describe("one project override", () => {
-  it("names the edited field even when it goes back to inherit", async () => {
-    const before = { base_branch: "review", submodules: "recursive" };
-    let edit: ClientRequest | undefined;
+  /** A computer that changes only the named fields; `refuse` answers as after another device. */
+  function fieldComputer(overrides: ProjectConfigOverrides, refuse = false) {
+    const sent: ClientRequest[] = [];
     const client = {
       projectOverrideFields: true,
       request: async (request: ClientRequest) => {
-        if (request.type === "set_project_config_overrides") edit = request;
-        return { type: "project_config", view: { ...folder, overrides: before } };
+        sent.push(request);
+        if (refuse && request.type === "set_project_config_overrides") {
+          throw new ReinRequestError(protoError("conflict", "changed"));
+        }
+        return { type: "project_config", view: { ...folder, overrides } };
       },
     } as unknown as ReinClient;
-    await saveProjectOverrides(folder, { base_branch: "" }, { base_branch: "review" }, client);
-    expect(edit).toMatchObject({
-      fields: ["base_branch"],
-      expected_overrides: before,
-      overrides: { submodules: "recursive" },
+    return { sent, client };
+  }
+
+  it("sends the edited field alone, with the value it had on screen", async () => {
+    const { sent, client } = fieldComputer({ base_branch: "review", submodules: "recursive" });
+    const from = { base_branch: "review", submodules: "recursive" } as const;
+    await saveProjectOverrides(folder, { base_branch: "" }, from, client);
+    // Absent from `overrides`: it inherits again. Nothing is read first.
+    expect(sent).toEqual([
+      {
+        type: "set_project_config_overrides",
+        ...folder,
+        fields: ["base_branch"],
+        overrides: {},
+        expected_overrides: { base_branch: "review" },
+      },
+    ]);
+  });
+
+  it("asks about what another device set, and sends nothing again by itself", async () => {
+    const { sent, client } = fieldComputer({ base_branch: "theirs" }, true);
+    const patch = { base_branch: "mine" };
+    const from = { base_branch: "main" };
+    expect(await saveProjectOverrides(folder, patch, from, client)).toEqual({
+      saved: false,
+      conflict: { base_branch: "theirs" },
+    });
+    expect(sent.map((request) => request.type)).toEqual([
+      "set_project_config_overrides",
+      "get_project_config",
+    ]);
+  });
+
+  it("sends an older computer neither the fields nor the values before", async () => {
+    let edit: ClientRequest | undefined;
+    const client = {
+      request: async (request: ClientRequest) => {
+        if (request.type === "set_project_config_overrides") edit = request;
+        return { type: "project_config", view: { ...folder, overrides: { submodules: "none" } } };
+      },
+    } as unknown as ReinClient;
+    await saveProjectOverrides(folder, { base_branch: "mine" }, {}, client);
+    expect(edit).toEqual({
+      type: "set_project_config_overrides",
+      ...folder,
+      overrides: { base_branch: "mine", submodules: "none" },
     });
   });
 
