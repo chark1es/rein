@@ -396,6 +396,35 @@ describe("work kept on this device", () => {
     expect(stored()).toEqual(["typed since"]);
   });
 
+  it("keeps a reply's claim for as long as the reply", async () => {
+    const page = await openPage();
+    expect(await page.mayReplyGo("c_1", true)).toBe("mine");
+    const reply = {
+      clientMessageId: "c_1",
+      text: "hello",
+      attachments: [],
+      at: "",
+      since: 0,
+      daemonMachineId: null,
+      maybeSent: false,
+      maybeSentUnkeyed: false,
+      status: "waiting",
+    };
+    const key = "rein.heldReplies.v1.host.t_1.c_1";
+    localStorage.setItem(key, JSON.stringify(reply));
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + DRAFT_MAX_AGE_MS + 1_000);
+    const later = await openPage();
+    later.startKeptWork();
+    // The first answer only comes after the look for what is too old was asked for.
+    await later.mayReplyGo("c_1", false);
+    expect(await later.mayReplyGo("c_1", false)).toBe("taken");
+    localStorage.removeItem(key);
+    const last = await openPage();
+    last.startKeptWork();
+    await last.mayReplyGo("c_1", false);
+    expect(await last.mayReplyGo("c_1", false)).toBe("mine");
+  });
+
   it("keeps the words for a computer that left the account by somebody else's hand", async () => {
     const page = await openPage();
     const owner = await page.reach("journal:a", "machine:m_1");
