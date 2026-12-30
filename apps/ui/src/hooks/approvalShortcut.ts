@@ -106,7 +106,8 @@ function readToEnd(asks: HTMLElement): boolean {
 if (typeof window !== "undefined") {
   // The text's own box scrolls, or its card around it.
   const onScroll = ({ target }: Event) => {
-    if (!(target instanceof HTMLElement)) return;
+    // Every scroll of the app comes by here; mostly nothing waits for an answer.
+    if (answers.size === 0 || !(target instanceof HTMLElement)) return;
     const asks = target.matches("[data-approval-asks]")
       ? target
       : target.querySelector<HTMLElement>(":scope > [data-approval-asks]");
