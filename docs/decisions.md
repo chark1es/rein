@@ -22060,7 +22060,16 @@ Absence from the live list cannot prove deletion. The recovery registry keeps th
 workspace, project, parent and readable counts of pending messages and claims. The supervisor
 adds ownership and outstanding work from its own records. These facts can block cleanup,
 settlement or a move. They grant no filesystem access. Unknown ownership blocks the affected
-operation. Global journal compaction waits until all rows can be recovered.
+operation. Compaction skips only those threads and their known references. Cursors pass
+over kept rows, so earlier deltas and tool calls can remain after repair. Snapshot cleanup
+keeps the held manifests, their blobs and checkpoint refs. A move checks every descendant,
+while a finished child with no outstanding delivery or stop releases its parent.
+
+Only a local app or a fully authorised client can see the recovery count, inspect a saved
+thread, read its export or retry it. Retry decodes the saved row, provider turns, lifecycle log
+and transcript again. On success a separate read-only handle serves lists and history.
+The next normal startup restores the live handle and its workers together. This prevents
+a retry from waking a scheduled run or sending a queued message.
 
 Workflow steps keep their checkpoints and pending stops while their targets cannot be read.
 Pull request watches stay dormant and an explicit removal also removes a dormant watch.
