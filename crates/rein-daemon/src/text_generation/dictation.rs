@@ -354,19 +354,30 @@ impl TextGenerationService {
         let extension = audio_extension(mime).ok_or_else(|| {
             DictationError::InvalidAudio(format!("{mime} is not a recording rein can transcribe"))
         })?;
-        if self.dictation_destination().await != destination {
-            return Err(DictationError::DestinationChanged);
-        }
-        let settings = self.dictation_settings().await;
-        let id = settings.generator_id.ok_or(DictationError::Off)?;
+        // Read the selection, endpoint and its key under one lock. In
+        // particular, removing the generator midway must retain the audio
+        // just like any other change of destination.
+        let (settings, generator, key) = {
+            let store = self.store.lock().await;
+            let Some(generator) = store.destination() else {
+                return Err(if destination.is_empty() {
+                    DictationError::Off
+                } else {
+                    DictationError::DestinationChanged
+                });
+            };
+            if destination_tag(&self.destination_key, generator) != destination {
+                return Err(DictationError::DestinationChanged);
+            }
+            let key = self
+                .keys
+                .load_async(&generator.id)
+                .await
+                .map_err(|error| DictationError::Local(error.to_string()))?;
+            (store.dictation.clone(), generator.clone(), key)
+        };
         let model = settings.model.ok_or_else(|| {
             DictationError::NotConfigured("no transcription model is named".into())
-        })?;
-        let (generator, key) = self.snapshot(&id).await.map_err(|error| match error {
-            TextGenerationError::NotFound(_) => DictationError::NotConfigured(
-                "the text generator picked for dictation is gone".into(),
-            ),
-            other => DictationError::Local(other.to_string()),
         })?;
         if generator.kind != TextGeneratorKind::OpenAiCompatible {
             return Err(DictationError::NotConfigured(
@@ -391,9 +402,6 @@ impl TextGenerationService {
         // The settings and key reads above may have waited for the disk.
         // Check again now, and at the actual handoff of the one audio
         // frame: even the first poll of send() may only start a connection.
-        if destination_tag(&self.destination_key, &generator) != destination {
-            return Err(DictationError::DestinationChanged);
-        }
         if !allowed() {
             return Err(DictationError::ChoiceChanged);
         }
