@@ -22761,13 +22761,18 @@ replacement beside its destination, flush the file with its mode, rename and flu
 directory. This applies in both directions. Shutdown can interrupt rollback between files.
 The next attempt skips completed paths and rechecks the others before writing.
 Live rollback after an apply or commit failure visits only paths actually
-replaced or removed. Verify the staged mode before replacing a file. Write the
+replaced or removed. Remove skipped paths from the durable journal before
+continuing, so a restart leaves those files alone too. Verify the staged mode
+where the drive supports it. If the worktree probe finds synthetic modes,
+record that the mode is unknown and compare regular files by contents.
+Publish backup blobs atomically and check their bytes before reuse. Write the
 staging names into the journal before use and verify abandoned files against
 the recorded contents before removing them. Durably assign a new name before
 retrying a rollback if the old name is occupied by an unverifiable file.
 Active journals block pruning. Retired `.json.aside` journals keep their backup
 blobs referenced, and an unreadable one stops blob deletion. Temporary journal
-files have no such effect. Keep the recorded canonical checkout path as it was at restore time.
+files have no such effect. Collect abandoned temporary files after a day.
+Keep the recorded canonical checkout path as it was at restore time.
 Resolve the requested path off the runtime workers and outside the reservation
 lock. A replacement symlink cannot transfer an existing hold to another checkout.
 
@@ -24007,8 +24012,10 @@ entry only if the same launch still has no receipt and remains unaccepted.
 A pause still returns the slot but leaves the task disabled. For an enabled task
 the admission backoff applies again. A successful edit clears that wait and
 failure count, keeping the original due time if the Once schedule and time
-zone are unchanged. Store the returned time and failed starts with the slot
-identity so a pause and restart retain it. Pause after eight unsuccessful starts,
+zone are unchanged. Keep the original due time even when a pause cancels
+the first launch. Save it and the failure count with the slot identity.
+Save the retry deadline with the task revision so restart keeps the remaining
+wait. Pause after eight unsuccessful starts,
 when the next delay would reach an hour. A late history write applies a retry
 delay only to its own task revision. A recovered manual request cancelled by an
 edit gives back its slot and retires the launch under the task lock. A failed
@@ -24018,6 +24025,8 @@ Unreadable receipts and missing thread records hold dispatch. The task list
 shows the hold in the last-run field while the daemon rechecks the task.
 Publish changes to the hold with the task. The hold never enters history.
 A webhook skipped during a hold appends history without rewriting the task.
+The response names the hold. Failure to save a new launch returns HTTP 503
+so the sender can retry.
 An older spent marker with no launch record
 stays spent. The guarantee ends at acceptance by
 rein. A provider can lose the connection after taking a message. If an older
@@ -24219,10 +24228,10 @@ sequence numbers a device remembers, even with the same journal id.
 - A queue action can name the revision of that message. The daemon checks it under the lock that
   edits, removes, moves or claims the row, including after waiting for a session or attachments.
   An edit or a change in delivery certainty changes that revision. The sender's message id stays
-  with the row. Another message moving in the queue leaves this revision alone. A new row starts
-  at Unix time in microseconds. A change takes the larger of that reading and the previous revision
-  plus one. This avoids counting back through the same versions after restoring a backup, and
-  advances within a row even if the clock moves back. During startup assign and persist fresh
+  with the row. Another message moving in the queue leaves this revision alone. Draw a fresh
+  nonzero 53-bit random token on creation and each change, excluding the current value. This
+  fits a JavaScript integer and avoids replaying a sequence after restoring a backup, even if
+  the clock has moved back. During startup assign and persist fresh
   revisions for legacy queue rows and claims before recovering them. The page counter remains
   local to one boot.
 - Linear and Jira pages return the account and team or project used for the read. The next
