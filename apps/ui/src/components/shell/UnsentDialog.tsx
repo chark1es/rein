@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { SwapLabel } from "@/components/common/SwapLabel";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -82,7 +83,7 @@ function UnsentRow({ words, onDiscard }: { words: Unsent; onDiscard: () => void 
           {t("hiddenComputer.discard")}
         </Button>
         <Button type="button" variant="secondary" size="sm" onClick={copy}>
-          {copied ? t("connection.copied") : t("common:copy")}
+          <SwapLabel labels={[t("common:copy"), t("connection.copied")]} on={copied} />
         </Button>
       </div>
     </li>

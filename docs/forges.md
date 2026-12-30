@@ -1251,12 +1251,46 @@ The page draws what it knows while it reads ([ADR-298](decisions.md)):
   blank until it is known. A connection that resumes the same session reads nothing.
 - **When the page moves to newer commits**, the earlier files stay until the new diff arrives. Until then
   nothing can be merged, reviewed, commented on by line or marked as viewed. The same holds from the moment the list or
-  an event names a newer commit.
+  an event names a newer commit. [When each comes back](#when-a-held-action-comes-back) is listed below.
 - **Closing a pull request** returns to the list with every page from **Load more** and its place, and reads
   as many pages again.
 - **Workspace remotes** are read four at a time. The first repository in order is chosen as soon as it is
   known, with the open thread's workspace first.
 - **A long file** in Files shows 2,000 lines, then **Show more**. A line with a drafted comment is always there.
+
+### When a held action comes back
+
+An action waits for the parts in its row. They have to be read through this computer and account, and for all but the
+last three rows for the commit in the header.
+
+| Action | Comes back when these were read |
+|---|---|
+| Merge, close, reopen, mark ready, approve, request changes | pull request, what the account may do, and the files if any are on screen |
+| The header's menu, stack merge and restack | pull request, their own list, and the files if any are on screen |
+| Submit a review with line comments | pull request, review tools, and the files if any are on screen |
+| Comment on a line, mark as viewed | pull request and files |
+| Work on this PR | as for a merge, and the folder it starts in |
+| Resolve a conversation | pull request, conversation, and what the account may do |
+| Re-run failed checks | pull request and checks |
+| Reply, comment | pull request and conversation |
+| Edit title or description, labels, reviewers, reactions | pull request and review tools, and the conversation for something in it |
+| Hand to an agent | pull request, the thread's repository, and the conversation when it is handed over |
+
+No state needs the app to be reloaded:
+
+- **A part is slow.** Only the actions in its rows wait, until it answers or its request times out.
+- **A part failed.** **Retry** stands where the part does: at the top for the pull request, in the side column for the
+  actions and the review tools, in its tab for the files, checks, commits and conversation, and in the header for its
+  menu and the stack. If only the files failed, those of the same commit stay and hold nothing, and those of another
+  commit go.
+- **Somebody pushed.** The pull request is read once for each new commit that something names. If the forge has it, the
+  page says so and offers **Show them**, which reads every part for the commits there are now. That works the same when
+  the head moves again before or after the press.
+- **A part still names the commit before.** The pull request's own answer decides. The part is read once more, and
+  meanwhile holds only the actions that need it.
+- **The connection was lost.** When it is back, the checks and what the account may do are read again, and so is every
+  other part in the page that had failed; the header's menu and the stack keep their button. After a sign-in or a pairing, or once a refused pull request can be read, everything is.
+- **A folder's repository could not be read.** Refreshing the list, or a new connection, reads it again.
 
 **What you type stays on this device** until the forge has it or you discard it: comments, replies, unfinished comments
 on a line, changes to drafted ones, and edits of the title, the description or a comment. An unfinished line comment is

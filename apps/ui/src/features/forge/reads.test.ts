@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ReinClient } from "@/lib/client/client";
-import { mayAct, type PrNow, type PrReads, type ReadStamp, sameCommit } from "./reads";
+import { mayAct, type PrNow, type PrReads, type ReadStamp, sameCommit, unknownHead } from "./reads";
 
 const client = {} as ReinClient;
 const A = "a".repeat(40);
@@ -118,6 +118,28 @@ describe("what may be done with what was read", () => {
     }
     // Words are not about a commit.
     expect(mayAct("reply", all(change), now)).toBe(true);
+  });
+
+  it("is not held by a part that is late: the header knew its commit and stood by its own", () => {
+    const header = stamp({ passed: [B] });
+    const late = all({ header, checks: stamp({ head: B, base: null }) });
+    for (const act of ["decide", "review", "stack", "start", "lines"] as const) {
+      expect(mayAct(act, late, now)).toBe(true);
+    }
+    // They are still another commit's checks, and still not news.
+    expect(mayAct("rerun", late, now)).toBe(false);
+    expect(unknownHead(late, now)).toBeNull();
+    // What needs the part itself waits for it.
+    expect(mayAct("review", all({ header, tools: stamp({ head: B }) }), now)).toBe(false);
+
+    const C = "c".repeat(40);
+    const news = all({ header, checks: stamp({ head: C, base: null }) });
+    expect(unknownHead(news, now)).toBe(C);
+    expect(mayAct("decide", news, now)).toBe(false);
+    // The forge's own word is not outlived by anything.
+    expect(mayAct("decide", all({ header: stamp({ forgeHead: B, passed: [B] }) }), now)).toBe(
+      false,
+    );
   });
 
   it("decides nothing in doubt or on the way to other commits, but still takes words", () => {

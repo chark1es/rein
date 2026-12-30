@@ -26,6 +26,11 @@ export type ReadStamp = ReadSource &
     round: number;
     /** The forge's own head, where the page still shows an earlier one. */
     forgeHead?: string | null;
+    /**
+     * Of the header: commits something had named when it was asked for, and that it
+     * did not name itself. A part that still names one is late, not ahead.
+     */
+    passed?: readonly string[];
   };
 
 /** A part of the page. Without a stamp it is remembered, and only to be looked at. */
@@ -85,6 +90,8 @@ export type PrReads = Partial<Record<PrPart, ReadStamp | null>>;
 
 /** Parts that say something about one commit, so they have to be about the header's. */
 const OF_CODE: ReadonlySet<PrPart> = new Set(["actions", "diff", "checks", "tools"]);
+/** Parts that say by themselves which commit they are of, so the first news of a push. */
+const NAMING: readonly PrPart[] = ["actions", "checks", "tools"];
 /** Parts the computer in front answers for, whatever the page is routed through. */
 const OF_FRONT: ReadonlySet<PrPart> = new Set(["thread", "folder"]);
 
@@ -137,25 +144,40 @@ export type PrNow = ReadSource & {
   doubt: boolean;
 };
 
-/** Whether some part of the page, the header's own read included, names another commit than it. */
+/**
+ * A commit that one of `parts` names and the header knows nothing of: somebody
+ * pushed since it was asked for. Reading the header again settles it, whatever
+ * the answer is, so nothing waits for good on a part that is late.
+ */
+export function unknownHead(
+  reads: PrReads,
+  now: ReadSource,
+  parts: readonly PrPart[] = NAMING,
+): string | null {
+  const { header } = reads;
+  if (!header?.head) return null;
+  const known = [header.head, header.forgeHead ?? null, ...(header.passed ?? [])];
+  for (const part of parts) {
+    const read = reads[part];
+    if (!read?.head || !sameSource(read, now)) continue;
+    if (!known.some((head) => sameCommit(head, read.head))) return read.head;
+  }
+  return null;
+}
+
+/** Whether the forge has, or some part of the page names, a newer commit than the header's. */
 export function isBehind(reads: PrReads, now: ReadSource): boolean {
   const { header } = reads;
   if (!header?.head) return false;
-  const others = [
-    header.forgeHead,
-    ...[...OF_CODE].map((part) => {
-      const read = reads[part];
-      return read && sameSource(read, now) ? read.head : null;
-    }),
-  ];
-  return others.some((head) => !!head && !sameCommit(head, header.head));
+  if (header.forgeHead && !sameCommit(header.forgeHead, header.head)) return true;
+  return unknownHead(reads, now) !== null;
 }
 
 /**
  * Whether `act` may be done now: every part it needs was read through this
  * client, with this account, for this pull request. One that decides over a
  * commit also needs those parts to be of the header's commit and from the same
- * round, and no part of the page to name another commit: that is a push nobody
+ * round, and no part of the page to name a newer commit: that is a push nobody
  * has looked at.
  */
 export function mayAct(act: PrAct, reads: PrReads, now: PrNow): boolean {
