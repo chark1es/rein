@@ -179,7 +179,8 @@ export function createSchedulesStore(clientOf: () => ReinClient) {
     draft: ScheduleDraft,
     expected?: string,
     client = clientOf(),
-    onConflict?: () => Promise<void>,
+    /** Answers whether the editor says itself what is different. */
+    onConflict?: () => Promise<boolean>,
   ): Promise<ScheduleTask | null> {
     set({ saving: true, saveError: null });
     try {
@@ -197,8 +198,8 @@ export function createSchedulesStore(clientOf: () => ReinClient) {
       set({ saving: false });
       return response.task;
     } catch (error) {
-      if (toProtoError(error).code === "conflict") await onConflict?.();
-      set({ saving: false, saveError: describe(error) });
+      const isTold = toProtoError(error).code === "conflict" && (await onConflict?.()) === true;
+      set({ saving: false, saveError: isTold ? null : describe(error) });
       return null;
     }
   }
@@ -237,9 +238,9 @@ export function createSchedulesStore(clientOf: () => ReinClient) {
     }
     return updateSchedule(taskId, draft, seen?.updated_at, client, async () => {
       const response = await sendTo(client, { type: "list_schedules" }).catch(() => null);
-      if (response?.type !== "schedules") return;
+      if (response?.type !== "schedules") return false;
       set({ tasks: response.tasks });
-      merge(response.tasks.find((task) => task.task_id === taskId) ?? null);
+      return merge(response.tasks.find((task) => task.task_id === taskId) ?? null) === null;
     });
   }
 

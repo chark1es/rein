@@ -134,7 +134,8 @@ describe("Find opened on a search result (ADR-314)", () => {
   it("is not ended by the thread that is on its way out", () => {
     mock.log = { earlier: 40, loaded: true };
     const view = render(bar(newest, "before"));
-    act(() => openThreadFind("th", "deploy", target));
+    // A target of its own, as each chosen result has: this one was not begun yet.
+    act(() => openThreadFind("th", "deploy", { ...target }));
     expect(getThreadFind().jump).not.toBeNull();
     mock.log = { loaded: true };
     view.rerender(bar([...older, ...newest]));
