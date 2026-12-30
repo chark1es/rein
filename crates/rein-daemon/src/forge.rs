@@ -849,6 +849,7 @@ impl ForgeService {
         account.display_name = viewer.display_name;
         account.scopes = viewer.scopes;
 
+        crate::server::check_effect().map_err(|e| ForgeError::Conflict(e.message))?;
         if account.source.stores_token() {
             self.tokens.save(&account.account_id, token)?;
         }
@@ -908,6 +909,7 @@ impl ForgeService {
             .into());
         }
         let start = auth::start_github_device_flow(&client_id, auth::GITHUB_DEVICE_SCOPES).await?;
+        crate::server::check_effect().map_err(|e| ForgeError::Conflict(e.message))?;
         let flow_id = format!("flow_{}", uuid::Uuid::now_v7().simple());
         let expires_at = Utc::now() + chrono::Duration::seconds(start.expires_in as i64);
         self.flows
@@ -3636,13 +3638,19 @@ pub(crate) mod tests {
                 .mount(&server)
                 .await;
         }
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let revoked = Arc::new(AtomicBool::new(false));
+        let revoke = revoked.clone();
         Mock::given(method("GET"))
             .and(path("/2.0/repositories/acme/widget"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "type": "repository",
-                "name": "widget",
-                "full_name": "acme/widget"
-            })))
+            .respond_with(move |_: &wiremock::Request| {
+                revoke.store(true, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "type": "repository",
+                    "name": "widget",
+                    "full_name": "acme/widget"
+                }))
+            })
             .mount(&server)
             .await;
 
@@ -3668,6 +3676,26 @@ pub(crate) mod tests {
         let client: Arc<dyn Forge> = Arc::new(
             rein_forge::BitbucketClient::new(&server.uri(), "ATBB-repo", None, 120).unwrap(),
         );
+        // Lose the grant while the last validation request is in flight.
+        // The next caller is local, with no such restriction.
+        let grant = crate::server::Permission::new(move || {
+            if revoked.load(Ordering::SeqCst) {
+                Err(ProtoError::plain(ProtoErrorCode::Forbidden, "revoked"))
+            } else {
+                Ok(())
+            }
+        });
+        let refused = crate::server::checked_task(
+            Some(grant),
+            service.finish_add_account(account.clone(), "ATBB-repo", client.clone(), Some(&repo)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            refused,
+            ForgeServiceError::Forge(ForgeError::Conflict(_))
+        ));
+        assert!(service.list_accounts().0.is_empty());
         let saved = service
             .finish_add_account(account, "ATBB-repo", client, Some(&repo))
             .await

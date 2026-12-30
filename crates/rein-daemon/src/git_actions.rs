@@ -2269,9 +2269,16 @@ fn undo_staging(
     let &CommitPlan {
         workspace, target, ..
     } = plan;
-    let recover = |failure: GitActionError| match backups.and_then(|root| backup.recovery(root)) {
-        Some(note) => failure.with_note(&note),
-        None => failure,
+    let recover = |failure: GitActionError| {
+        let note = backups.and_then(|root| {
+            // A hook can move HEAD, even from an unborn branch.
+            let base = target.head.clone().or_else(|| empty_tree(workspace).ok());
+            backup.recovery(root, base.as_deref())
+        });
+        match note {
+            Some(note) => failure.with_note(&note),
+            None => failure,
+        }
     };
     if !backup.added() {
         // An `add` that failed can have staged some of its files. Otherwise only
@@ -3735,7 +3742,7 @@ fn look_at_branches(workspace: &Path, remote: &str, branches: &[&str]) -> Result
         .zip(&tracked)
         .map(|(branch, (_, seen, _))| format!("+refs/heads/{branch}:{seen}"))
         .collect();
-    fetch_refs(workspace, remote, &refspecs)?;
+    fetch_refs(workspace, remote, &refspecs, || Ok(()))?;
     for (tracking, _, over) in &tracked {
         if let Some(tip) = before.get(tracking) {
             git::run_with_timeout(workspace, ["update-ref", over, tip], STATUS_TIMEOUT)?;
@@ -3766,21 +3773,16 @@ fn drop_unused_seen(workspace: &Path) {
     }
 }
 
-/// Fetches `branches` of `remote` into their own remote-tracking refs, as the
-/// person asked with Pull.
-fn fetch_branches(workspace: &Path, remote: &str, branches: &[&str]) -> Result<(), String> {
-    let refspecs: Vec<String> = branches
-        .iter()
-        .map(|branch| format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}"))
-        .collect();
-    fetch_refs(workspace, remote, &refspecs)
-}
-
 /// Fetches `refspecs` and nothing else: no tags, no submodules, no ref the
 /// remote's configured refspecs name (`--refmap=`), and `FETCH_HEAD` stays
 /// what the person's or the agent's own fetch wrote. The error is git's own
 /// text.
-fn fetch_refs(workspace: &Path, remote: &str, refspecs: &[String]) -> Result<(), String> {
+fn fetch_refs(
+    workspace: &Path,
+    remote: &str,
+    refspecs: &[String],
+    before_spawn: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
     let mut args = vec![
         "fetch",
         "--quiet",
@@ -3793,9 +3795,14 @@ fn fetch_refs(workspace: &Path, remote: &str, refspecs: &[String]) -> Result<(),
     }
     args.extend(["--", remote]);
     args.extend(refspecs.iter().map(String::as_str));
-    git::run_network_read(workspace, &args, FETCH_TIMEOUT)
-        .and_then(git::into_text)
-        .map(drop)?;
+    git::run_network_read_with_ssh(
+        workspace,
+        &args,
+        FETCH_TIMEOUT,
+        git::uses_default_ssh,
+        before_spawn,
+    )
+    .and_then(git::into_text)?;
     // Daemon git never starts Git's own gc (ADR-207).
     git::repack_fetched_objects_when_due(workspace);
     Ok(())
@@ -3943,11 +3950,18 @@ fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), Git
         if let Some(pin) = expect {
             check_target(workspace, pin, "pulled")?;
         }
-        destination.verify(workspace, &remote)?;
-        ensure_commit_target(workspace, &target, &budget, "pull")
+        ensure_commit_target(workspace, &target, &budget, "pull")?;
+        destination.verify(workspace, &remote)
     };
+    // A retry can overwrite the tracking ref before the merge check.
+    let refs = [format!(
+        "+refs/heads/{branch}:refs/remotes/{remote}/{branch}"
+    )];
+    let fetched = fetch_refs(workspace, &remote, &refs, || {
+        unchanged().map_err(|error| error.to_string())
+    });
     unchanged()?;
-    fetch_branches(workspace, &remote, &[&branch]).map_err(|error| {
+    fetched.map_err(|error| {
         let error = rein_forge::redact(&redact_url_credentials(&error));
         let detail = tail(&error);
         if credential_rejected(&error.to_ascii_lowercase()) {
@@ -3956,7 +3970,6 @@ fn pull_blocking(workspace: &Path, expect: Option<&GitTarget>) -> Result<(), Git
             GitActionError::Git(format!("git fetch failed: {detail}"))
         }
     })?;
-    unchanged()?;
     // What is compared is what is merged, whatever moves the ref meanwhile.
     let theirs = git_text(
         workspace,

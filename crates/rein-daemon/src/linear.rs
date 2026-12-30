@@ -126,6 +126,7 @@ impl LinearService {
             email: viewer.email,
             created_at: Utc::now(),
         };
+        crate::server::check_effect().map_err(|e| ForgeError::Conflict(e.message))?;
         self.tokens.save(&account.account_id, api_key.trim())?;
         {
             let mut accounts = self
@@ -225,6 +226,7 @@ impl LinearService {
                     team.account_id, team.team_id
                 ))
             })?;
+        crate::server::check_effect().map_err(|e| ForgeError::Conflict(e.message))?;
         let mapping = LinearProjectTeam {
             project_id: project_id.to_owned(),
             account_id: team.account_id,
