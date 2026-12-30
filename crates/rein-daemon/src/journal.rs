@@ -4522,7 +4522,7 @@ async fn compact_deltas_on(
 /// names it, so SQLite reads only summaries: left to itself it would walk
 /// every event below the horizon by key and parse each one. The newer-one
 /// probe is one index seek per summary.
-const REPLACED_SUMMARIES: &str = "SELECT old.seq FROM daemon_wire_events AS old
+const REPLACED_SUMMARIES: &str = "SELECT old.seq, old.thread_id FROM daemon_wire_events AS old
            INDEXED BY idx_daemon_wire_events_summaries
      WHERE json_extract(old.event_json, '$.type') = 'thread_upserted'
        AND old.seq <= ?1
@@ -4711,15 +4711,57 @@ impl Journal for SqliteJournal {
 
     async fn compact_summaries(&self, through: u64, limit: usize) -> Result<u64, JournalError> {
         self.ensure_summary_index().await?;
-        let removed = sqlx::query(&format!(
-            "DELETE FROM daemon_wire_events WHERE seq IN ({REPLACED_SUMMARIES})"
-        ))
-        .bind(i64::try_from(through).unwrap_or(i64::MAX))
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .bind(serde_json::to_string(self.compaction_holds().as_ref())?)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
+        // One indexed lookup and decode per owner, even if that thread
+        // accounts for the entire batch. Keep the check and the deletion
+        // together. A damaged replacement must not fill every future batch.
+        let mut held = self.compaction_holds().as_ref().clone();
+        let mut removed = 0;
+        let mut remaining = limit;
+        while remaining > 0 {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let rows = sqlx::query(&format!(
+                "SELECT batch.thread_id, json_group_array(batch.seq) AS older,
+                    (SELECT event_json FROM daemon_wire_events AS latest
+                     WHERE latest.thread_id=batch.thread_id
+                       AND json_extract(latest.event_json, '$.type')='thread_upserted'
+                     ORDER BY latest.seq DESC LIMIT 1) AS replacement
+                 FROM ({REPLACED_SUMMARIES}) AS batch GROUP BY batch.thread_id"
+            ))
+            .bind(i64::try_from(through).unwrap_or(i64::MAX))
+            .bind(i64::try_from(remaining).unwrap_or(i64::MAX))
+            .bind(serde_json::to_string(&held)?)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut candidates = 0;
+            let mut deletions = Vec::new();
+            for row in rows {
+                let owner = ThreadId::new(row.try_get::<String, _>("thread_id")?);
+                let older: Vec<i64> = serde_json::from_str(row.try_get("older")?)?;
+                candidates += older.len();
+                if matches!(row.try_get::<&str,_>("replacement").ok()
+                    .and_then(|json|serde_json::from_str::<Event>(json).ok()),
+                    Some(Event::ThreadUpserted(summary)) if summary.thread_id==owner)
+                {
+                    deletions.extend(older);
+                } else {
+                    held.insert(owner);
+                }
+            }
+            if !deletions.is_empty() {
+                removed += sqlx::query(
+                    "DELETE FROM daemon_wire_events WHERE seq IN (SELECT value FROM json_each(?))",
+                )
+                .bind(serde_json::to_string(&deletions)?)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            }
+            tx.commit().await?;
+            if candidates < remaining {
+                break;
+            }
+            remaining -= deletions.len();
+        }
         WriteCounts::add(&self.counts.pruned_wire_events, removed);
         Ok(removed)
     }
@@ -8335,6 +8377,26 @@ mod tests {
         summary.thread_id = ThreadId::new(thread_id);
         summary.title = title.into();
         Event::ThreadUpserted(summary)
+    }
+
+    #[tokio::test]
+    async fn a_bad_replacement_keeps_its_older_summary_without_blocking_other_owners() {
+        let journal = SqliteJournal::in_memory().await.unwrap();
+        for id in ["bad", "good"] {
+            journal
+                .append(
+                    &meta(id),
+                    &[],
+                    &[summary_for(id, "first"), summary_for(id, "second")],
+                )
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE daemon_wire_events SET event_json=? WHERE seq=(SELECT max(seq) FROM daemon_wire_events WHERE thread_id='bad')")
+            .bind(r#"{"type":"thread_upserted"}"#).execute(&journal.pool).await.unwrap();
+        assert_eq!(journal.compact_summaries(100, 1).await.unwrap(), 1);
+        let counts:Vec<(String,i64)>=sqlx::query_as("SELECT thread_id,count(*) FROM daemon_wire_events GROUP BY thread_id ORDER BY thread_id").fetch_all(&journal.pool).await.unwrap();
+        assert_eq!(counts, vec![("bad".to_owned(), 2), ("good".to_owned(), 1)]);
     }
 
     #[tokio::test]
