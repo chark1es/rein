@@ -453,6 +453,10 @@
       "message": "This computer can't share its agents with this browser yet.",
       "hint": "Update rein on that computer to let its agents use the browser."
     },
+    "localSpeechGuardUnsupported": {
+      "message": "This host cannot guarantee that recordings stay local.",
+      "hint": "Update rein on the host before using local dictation or removing a model."
+    },
     "localSpeechUnsupported": {
       "message": "This computer can't run speech models itself yet.",
       "hint": "Update rein on that computer, then open Voice settings again."

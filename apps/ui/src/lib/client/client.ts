@@ -120,6 +120,13 @@ const PROJECT_CONFIG_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "list_project_action_runs",
 ]);
 
+function needsLocalSpeechGuard(body: ClientRequest): boolean {
+  return (
+    (body.type === "transcribe_audio" && body.local_only === true) ||
+    (body.type === "local_speech" && body.request.type === "remove")
+  );
+}
+
 function removesPartialDownload(body: ClientRequest): boolean {
   return body.type === "local_speech" && body.request.type === "remove_partial";
 }
@@ -1503,6 +1510,13 @@ export class ReinClient {
   /** Whether the daemon runs speech models itself (`hello.local_speech`). */
   private localSpeechSupported = false;
   private localSpeechPartials = false;
+  private localSpeechGuard = false;
+
+  /** Check before uploading, and again at request time after a reconnect. */
+  get keepsSpeechLocal(): boolean {
+    return this.localSpeechGuard;
+  }
+
   private readonly homeWidgetsListeners = new Set<(view: HomeWidgetsView) => void>();
   /** Whether the daemon lets its agents use this app's browser (`hello.browser_agent`, ADR-148). */
   private browserAgentSupported = false;
@@ -2312,6 +2326,9 @@ export class ReinClient {
     ) {
       throw new ReinRequestError(clientProto("unsupported", "localSpeechUnsupported"));
     }
+    if (needsLocalSpeechGuard(body) && !this.localSpeechGuard) {
+      throw new ReinRequestError(clientProto("unsupported", "localSpeechGuardUnsupported"));
+    }
     if (body.type === "server_browser" && !this.serverBrowserSupported) {
       throw new ReinRequestError(clientProto("unsupported", "serverBrowserUnsupported"));
     }
@@ -2818,6 +2835,7 @@ export class ReinClient {
       this.homeWidgetsSupported = hello.home_widgets ?? false;
       this.localSpeechSupported = hello.local_speech ?? false;
       this.localSpeechPartials = hello.local_speech_partials ?? false;
+      this.localSpeechGuard = hello.local_speech_guard ?? false;
       this.browserAgentSupported = hello.browser_agent ?? false;
       this.serverBrowserSupported = hello.server_browser ?? false;
       this.appAppearanceSupported = hello.app_appearance ?? false;

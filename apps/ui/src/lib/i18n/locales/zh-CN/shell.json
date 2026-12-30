@@ -445,6 +445,10 @@
       "message": "这台电脑还不能让其智能体使用此浏览器。",
       "hint": "请在那台电脑上更新 rein，让其智能体可以使用浏览器。"
     },
+    "localSpeechGuardUnsupported": {
+      "message": "此主机无法保证录音仅保留在本地。",
+      "hint": "请先更新主机上的 rein，再使用本地听写或移除模型。"
+    },
     "localSpeechUnsupported": {
       "message": "这台电脑还不能自己运行语音模型。",
       "hint": "请在那台电脑上更新 rein，然后重新打开语音设置。"

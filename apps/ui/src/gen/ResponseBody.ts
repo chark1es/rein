@@ -448,6 +448,10 @@ local_speech?: boolean,
  */
 local_speech_partials?: boolean, 
 /**
+ * Whether removal preserves local dictation and TranscribeAudio honors local_only.
+ */
+local_speech_guard?: boolean, 
+/**
  * Whether the daemon answers `ProjectFolders` and reads the object
  * form of `CreateThread.worktree` (ADR-278). An older daemon omits
  * it (`false`); a client then offers the project's own folder only.

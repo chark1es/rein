@@ -40,6 +40,10 @@ the files. You can cancel during that wait.
   Removing an unfinished download never removes a model installed in the meantime.
 - **Stop using** keeps the model and goes back to the generator.
 
+A recording begun with local dictation stays local through upload and retry, even if another
+device changes the choice. If an older host cannot enforce this, update it before using local
+dictation or removing a model.
+
 Downloading, picking and removing need the `admin` scope. Reading the list needs `view`.
 
 While a model is in use, the host never sends a recording to the generator. If the model cannot run
