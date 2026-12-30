@@ -383,11 +383,20 @@ in progress to notice. So before staging, rein reads each unmerged file the
 commit would take, and refuses, naming the files, when one has both a
 `<<<<<<<` and a `>>>>>>>` line. A `=======` line alone is ordinary text.
 
-A commit that fails after rein staged files for it (a hook said no, nothing to
-commit, a lock) puts the index back as it was: hunks you chose stay chosen and
-new files stay untracked. Only rein's own staging is undone. When a hook or a
-terminal staged something meanwhile, or another git holds the index lock, the
-index is left alone and the error says that the files are still staged.
+When a commit fails, rein tries to undo only its own staging. If a hook
+staged another file, rein can keep that file staged and restore the hunks
+you chose in the first one. Newer staging on the same path takes precedence.
+If the branch moved, the index is locked or a comparison is inconclusive,
+review what is still staged before trying again.
+
+A message line such as `#123` survives even when Git normally strips comments.
+Rein asks Git how it would interpret your comment prefix and switches to
+whitespace cleanup only when Git would remove text you entered. On Unix a
+space at either end of a selected file name is part of the name.
+
+The status, generated messages and branch review show submodule commit
+changes even when `diff.ignoreSubmodules=all`. Uncommitted edits inside the
+submodule belong to its own checkout.
 
 A message that **Generate** is still writing goes into the panel only while nothing
 newer took its place: typing, a commit and another **Generate** each drop it. Closing
@@ -501,12 +510,17 @@ Only git's own refusal before any hook ran is tried again. A hook
 that fails, even with a lock message, runs once and is reported with its
 output.
 
-rein's own reads never hold that lock against an agent. The thread's Git status, the commit
-message input and the review pane read the working tree with git's plumbing (`diff-files`,
-`diff-index`) through a private, refreshed copy of the index, so a touched but unchanged file is
-not listed and the real index is not rewritten. Now and then the refreshed copy replaces the
-index, only while no other git holds the lock, which rein then holds for a single rename
-(ADR-207).
+Passive status reads wait briefly for a busy index, then report the lock if
+it is still held. They refresh a private copy and never install it. Explicit
+commit and review reads can still publish a verified stat refresh (ADR-207).
+Apps that subscribe to status updates hear when another Git switches the
+branch or releases the checkout's index lock, including in a linked worktree.
+If the system cannot watch that folder, refresh on focus still works.
+
+Pre-push hooks have the same 30-minute safety limit as a commit. You can
+close the dialog while Git runs. Older apps can give up waiting after 200
+seconds even while Git is still working. Refresh and check the remote branch
+before retrying an interrupted push.
 
 A push is never tried again by itself, because a second try would push
 whatever the branch names by then and run the pre-push hook again. If the
@@ -539,12 +553,10 @@ Then it asks the forge to open the
 request. On GitHub, Bitbucket
 and Azure DevOps the draft flag travels in its own field; GitLab and Gitea have
 no such field on the create request and mark a draft with a `Draft:` or `WIP:`
-title prefix (a title that already carries one is sent as it is). The lookup,
-the push and the forge call share one 220-second budget — the lookup may use at
-most 30 seconds and the push at most 160. The forge call gets whatever is left
-and includes its wait for a rate limit in that time: a wait the remaining budget
-cannot cover fails at once with "rate limited; try again in Ns" instead of
-outliving the dialog's 240-second wait. An ordinary request — a viewer, a
+title prefix (a title that already carries one is sent as it is). The remote check has up to 30 seconds, the push up to 30 minutes and
+the forge request up to 220 seconds including rate limits. The dialog waits
+up to 36 minutes. Older apps can stop waiting after four minutes. Check both
+the branch and the pull request before trying again. An ordinary request — a viewer, a
 repository lookup, a list — keeps the older timing: a documented rate-limit
 reset is waited out before the transfer's timeout starts, so a reset longer than
 one transfer does not fail it, and only a wait beyond a minute is refused. The

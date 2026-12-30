@@ -22908,3 +22908,44 @@ sidebar button kept the focus after Alt+Tab, and the header's button after it cl
 - A comment kept until reload is also lost when another tab stores a change to a review, as any setting
   storage refused is.
 - The forges' own trimming of a review's text, and a guest's, are the daemon's and stay as they are.
+
+## ADR-311: Git writes use the checkout and branch the person confirmed
+
+**Status** Accepted. Extends ADR-125, ADR-194, ADR-207, ADR-208 and ADR-301.
+
+### Context
+
+Two branches can point at the same commit. A terminal can switch between them
+while a dialog is open. A hook can also stage unrelated changes before
+rejecting a commit. Restoring the entire index would lose that work, while
+leaving it untouched can lose a person's earlier selection of hunks.
+
+### Decision
+
+Compare the captured branch, tip and applicable remote with the confirmation.
+Check again at the write, including the first attempt. Push one explicit object
+to the named branch. Never repeat a real push after an uncertain result.
+Pre-push hooks get the cancellable 30-minute safety ceiling for long writes.
+A forge request after a push retains its own time allowance.
+
+For a rejected commit, compare the original, post-add and current index entries.
+Keep newer staging. Restore only unambiguous entries on a private copy with
+hooks disabled, verify the result, then recheck the index and checkout under
+the index lock before installing it. Leave ambiguous state for inspection.
+Show changed submodule pointers even if the repository's display settings
+would hide what the commit includes.
+
+Admit at most eight shared Git read jobs at a time across workspaces. Passive
+jobs take at most four slots. A blocking worker owns its slot until it exits.
+Passive status reads back off on the actual worktree's index lock and never
+install their private refresh. Watch the directory containing HEAD for clients
+that already request Git status updates. A switch or an index unlock prompts
+a new read. Focus refresh remains available when watching fails.
+
+### Consequences
+
+An external writer can still race Git between a final check and the command.
+The checks narrow that window. They do not create a transaction with another
+program. Unsupported staging states and an interrupted push can require a
+person to check the index or remote. Older clients may stop waiting before a
+long hook finishes. The daemon keeps the existing reply and update formats.
