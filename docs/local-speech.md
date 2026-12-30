@@ -44,12 +44,16 @@ Wait for **Listening** before speaking. **Starting** means the app is checking t
 waiting for the microphone. Hovering over the microphone or focusing it starts only the settings
 check. It does not open the microphone.
 
-Before opening the microphone the app reads the host’s current choice. Selecting local speech,
+Before opening the microphone the app reads the host’s current choice. On an updated host, selecting local speech,
 even briefly, keeps that recording local through upload and retry. A host restart also cancels
 permission to send an earlier recording to a generator. Changing the generator or its address
 keeps the recording on your device for retry. Restore the original destination before retrying.
-Changing only the model at the same address is fine. Update older apps and hosts before using
-a generator for dictation so both can check the destination.
+Changing only the model at the same address is fine.
+
+On older computers, dictation still works with a generator. The app compares the settings it can
+read before recording, before each upload and again before transcription. It cannot detect changes
+hidden by permissions or made after the last check. If the computer cannot enforce a local choice,
+update it before using a local model. Update older apps to dictate to an updated computer.
 
 Downloading, picking and removing need the `admin` scope. Reading the list needs `view`.
 

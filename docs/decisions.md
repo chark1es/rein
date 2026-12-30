@@ -7066,6 +7066,14 @@ audio blob at once: a recording discarded after its upload committed but before 
 went out would otherwise sit on the host until the sweep. It refuses anything that is not audio, so
 it is not a general delete.
 
+**Recording destination.** The app binds each recording and retry to the host’s speech choice,
+generator and endpoint. A host advertising `speech_destinations` checks that binding when the
+HTTP client takes the audio. On older hosts the app compares the visible settings before opening
+the microphone, before every upload and again before asking for transcription. An unreadable
+setting matches only one that was equally unreadable when recording began. The app cannot see
+changes hidden on both reads or a change between the last read and the old daemon’s own read.
+An older host that cannot enforce local transcription cannot take a local recording.
+
 **Shortcut.** `mod+alt+v` (V for voice), because rein binds `mod+shift+d` to the Changes panel and
 moving an existing chord would break muscle memory. It is free in every browser and OS rein runs
 on, rebindable, and shown in the shortcuts dialog.

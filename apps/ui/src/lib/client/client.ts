@@ -121,6 +121,13 @@ const PROJECT_CONFIG_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "list_project_action_runs",
 ]);
 
+function ignoresRecordingGuard(body: ClientRequest, localOnly: boolean, destination: boolean) {
+  return (
+    body.type === "transcribe_audio" &&
+    ((body.local_only && !localOnly) || (body.speech_epoch != null && !destination))
+  );
+}
+
 function removesSpeechModel(body: ClientRequest): boolean {
   return body.type === "local_speech" && body.request.type === "remove";
 }
@@ -1519,6 +1526,15 @@ export class ReinClient {
   private localSpeechGuard = false;
   private speechEpochs = false;
 
+  /** Older hosts may report a local choice without enforcing local_only. */
+  get hasSpeechStatus(): boolean {
+    return this.localSpeechSupported;
+  }
+
+  get honorsLocalOnly(): boolean {
+    return this.localSpeechGuard;
+  }
+
   /** Check before uploading, and again at request time after a reconnect. */
   get keepsSpeechLocal(): boolean {
     return this.localSpeechGuard && this.speechEpochs;
@@ -2336,7 +2352,7 @@ export class ReinClient {
     }
     if (
       (removesSpeechModel(body) && !this.localSpeechGuard) ||
-      (body.type === "transcribe_audio" && !this.keepsSpeechLocal)
+      ignoresRecordingGuard(body, this.localSpeechGuard, this.keepsSpeechLocal)
     ) {
       throw new ReinRequestError(clientProto("unsupported", "localSpeechGuardUnsupported"));
     }

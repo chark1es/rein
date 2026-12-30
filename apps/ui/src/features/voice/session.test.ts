@@ -6,7 +6,9 @@ import { ensureNamespaces } from "@/lib/i18n";
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
   keepsSpeechLocal: true,
-  speech: { selected: null as string | null, speech_epoch: "start" },
+  hasSpeechStatus: true,
+  honorsLocalOnly: false,
+  speech: { selected: null as string | null, speech_epoch: "start", choice_required: false },
   toSpeechWav: vi.fn<(recording: Blob) => Promise<Blob>>(),
   uploads: [] as Array<{
     file: File;
@@ -15,17 +17,24 @@ const mocks = vi.hoisted(() => ({
   }>,
 }));
 
-vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({
+vi.mock("@/lib/store/appStore", () => {
+  const client = {
     request: (body: { type: string }, ...args: unknown[]) =>
       body.type === "local_speech"
         ? Promise.resolve({ view: { ...mocks.speech } })
         : mocks.request(body, ...args),
-    keepsSpeechLocal: mocks.keepsSpeechLocal,
-  }),
-}));
-
-vi.mock("../localSpeech/wav", () => ({ toSpeechWav: mocks.toSpeechWav }));
+    get keepsSpeechLocal() {
+      return mocks.keepsSpeechLocal;
+    },
+    get hasSpeechStatus() {
+      return mocks.hasSpeechStatus;
+    },
+    get honorsLocalOnly() {
+      return mocks.honorsLocalOnly;
+    },
+  };
+  return { getClient: () => client };
+});
 
 vi.mock("../attachments/upload", () => {
   /** An upload the test finishes by hand. */
@@ -67,7 +76,7 @@ import {
   transientTranscribeError,
 } from "./session";
 
-await ensureNamespaces(["composer"]);
+await ensureNamespaces(["composer", "shell"]);
 
 class FakeTrack {
   stopped = false;
@@ -129,7 +138,9 @@ beforeEach(() => {
   FakeRecorder.last = null;
   mocks.request.mockReset();
   mocks.keepsSpeechLocal = true;
-  mocks.speech = { selected: null, speech_epoch: "start" };
+  mocks.hasSpeechStatus = true;
+  mocks.honorsLocalOnly = false;
+  mocks.speech = { selected: null, speech_epoch: "start", choice_required: false };
   mocks.request.mockResolvedValue({ type: "ack" });
   mocks.toSpeechWav.mockReset();
   mocks.uploads.length = 0;
@@ -138,6 +149,100 @@ beforeEach(() => {
 afterEach(() => {
   resetLocalSpeechForTests();
   delete (globalThis as { MediaRecorder?: unknown }).MediaRecorder;
+});
+
+describe("dictation on a host without destination checks", () => {
+  let id: string;
+  let address: string;
+  let hidden: boolean;
+
+  beforeEach(() => {
+    mocks.keepsSpeechLocal = false;
+    id = "one";
+    address = "http://localhost:9000";
+    hidden = false;
+    mocks.request.mockImplementation(async (body: { type: string }) => {
+      if (body.type === "get_dictation_settings") return { settings: { generator_id: id } };
+      if (body.type === "list_text_generators") {
+        if (hidden)
+          throw new ReinRequestError({ code: "forbidden", message: "denied", hint: null });
+        return { generators: [{ id, base_url: address }] };
+      }
+      return { type: "transcription", text: "heard" };
+    });
+  });
+
+  async function ready() {
+    await settle();
+    await settle();
+  }
+
+  it.each([true, false])(
+    "still works with unchanged settings (address hidden: %s)",
+    async (hide) => {
+      mocks.hasSpeechStatus = false;
+      hidden = hide;
+      const out = callbacks();
+      const session = startDictation("host", "en", out);
+      await ready();
+      session.finish();
+      await ready();
+      mocks.uploads[0]?.resolve({ id: "audio" });
+      await ready();
+      expect(out.onText).toHaveBeenCalledWith("heard");
+      expect(mocks.request).toHaveBeenCalledWith(
+        { type: "transcribe_audio", blob: "audio" },
+        expect.anything(),
+      );
+    },
+  );
+
+  it.each(["selected", "required"])("refuses an unguarded local choice (%s)", async (choice) => {
+    if (choice === "selected") mocks.speech.selected = "tiny";
+    else mocks.speech.choice_required = true;
+    const out = callbacks();
+    startDictation("host", "en", out);
+    await ready();
+    expect(out.onFailure).toHaveBeenCalledOnce();
+    expect(getUserMedia).not.toHaveBeenCalled();
+  });
+
+  it.each(["service", "address", "local", "rights"])(
+    "keeps the recording and checks the original %s again on retry",
+    async (change) => {
+      const out = callbacks();
+      const session = startDictation("host", "en", out);
+      await ready();
+      if (change === "service") id = "two";
+      if (change === "address") address = "https://another.example";
+      if (change === "local") mocks.speech.selected = "tiny";
+      if (change === "rights") hidden = true;
+      session.finish();
+      await ready();
+      const failure = out.onFailure.mock.calls[0]?.[0];
+      expect(failure?.message).toContain("dictation service");
+      expect(failure?.recording).toBeInstanceOf(Blob);
+      const again = callbacks();
+      retryTranscription(failure.recording, again);
+      await ready();
+      expect(again.onFailure.mock.calls[0]?.[0].recording).toBe(failure.recording);
+      expect(mocks.uploads).toHaveLength(0);
+    },
+  );
+
+  it("checks again after a slow upload and discards the host copy if the address changed", async () => {
+    const out = callbacks();
+    const session = startDictation("host", "en", out);
+    await ready();
+    session.finish();
+    await ready();
+    address = "https://another.example";
+    mocks.uploads[0]?.resolve({ id: "audio" });
+    await ready();
+    expect(mocks.request).toHaveBeenCalledWith({ type: "discard_recording", blob: "audio" });
+    expect(out.onFailure.mock.calls[0]?.[0].recording).toBeInstanceOf(Blob);
+    expect(out.onText).not.toHaveBeenCalled();
+  });
 });
 
 describe("a recording in the making", () => {
@@ -318,11 +423,11 @@ describe("a recording the host transcribes", () => {
   });
 
   it("uses the host choice before recording even if the cached generator looks unchanged", async () => {
-    mocks.speech = { selected: "tiny", speech_epoch: "local" };
+    mocks.speech = { ...mocks.speech, selected: "tiny", speech_epoch: "local" };
     mocks.toSpeechWav.mockResolvedValue(new Blob(["wav"], { type: "audio/wav" }));
     const session = startDictation("host", "en", callbacks());
     await settle();
-    mocks.speech = { selected: null, speech_epoch: "after" };
+    mocks.speech = { ...mocks.speech, selected: null, speech_epoch: "after" };
     session.finish();
     await settle();
     mocks.uploads[0]?.resolve({ id: "recording" });
@@ -510,8 +615,11 @@ describe("a recording the host transcribes", () => {
 
     it("refuses an older host before opening the microphone", async () => {
       mocks.keepsSpeechLocal = false;
+      mocks.request.mockResolvedValueOnce({ settings: { generator_id: "one" } });
+      mocks.request.mockResolvedValueOnce({ generators: [] });
       const out = callbacks();
       startDictation("host", "en", out);
+      await settle();
       await settle();
       expect(out.onFailure).toHaveBeenCalledOnce();
       expect(getUserMedia).not.toHaveBeenCalled();
