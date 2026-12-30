@@ -510,7 +510,8 @@
     "closed_other": "已关闭 {{count, number}} 个拉取请求。",
     "askTitle_other": "关闭 {{count, number}} 个拉取请求？",
     "askBody": "它们会直接关闭而不合并。分支会保留，你可以重新打开它们。",
-    "askConfirm_other": "关闭 {{count, number}} 个拉取请求"
+    "askConfirm_other": "关闭 {{count, number}} 个拉取请求",
+    "moved": "自读取此列表后它已更改，因此未发送任何内容。请刷新列表后重新查看。"
   },
   "viewed": {
     "label": "已查看",

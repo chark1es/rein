@@ -536,7 +536,8 @@
     "askBody": "Se cierran sin fusionar. Las ramas se conservan y puedes reabrirlos.",
     "askConfirm_one": "Cerrar {{count, number}} pull request",
     "askConfirm_many": "Cerrar {{count, number}} pull requests",
-    "askConfirm_other": "Cerrar {{count, number}} pull requests"
+    "askConfirm_other": "Cerrar {{count, number}} pull requests",
+    "moved": "Ha cambiado desde que se leyó esta lista, así que no se envió nada. Actualiza la lista y vuelve a mirar."
   },
   "viewed": {
     "label": "Visto",

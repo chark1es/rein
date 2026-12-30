@@ -4,7 +4,9 @@ import type {
   ForgePrState,
   ForgePrSummary,
 } from "@/gen";
-import type { ForgeApi } from "../store";
+import { i18n } from "@/lib/i18n";
+import { type Press, sameCommit } from "../reads";
+import { NotSentError } from "../route/request";
 
 /**
  * Actions a row offers. Merging is not one: the row does not show the code it
@@ -48,27 +50,41 @@ const FULL_SHA = /^[0-9a-f]{40,64}$/i;
 /**
  * Performs one row's action through the guarded lifecycle request.
  *
+ * `press` is asked before each request that matters. A row without a full
+ * commit id has it looked up first, and by the time that answered the rows may
+ * be another account's, or the pull request another commit's than the row says.
+ *
  * A close whose reply was lost, or that someone else did first, is read back:
  * a closed pull request is what was asked for, not a failure.
  */
 export async function actFromRow(
-  api: ForgeApi,
+  press: () => Pick<Press, "api"> | null,
   pr: ForgePrSummary,
   accountId: string | null,
   action: RowAction,
 ): Promise<void> {
+  const refuse = (why: "notReadYet" | "rows.moved") =>
+    new NotSentError(i18n.t(`pullRequests:${why}`));
+  let go = press();
+  if (!go) throw refuse("notReadYet");
   try {
+    let head = pr.head_sha;
     // The daemon takes only a full commit id, and some lists have none.
-    const head =
-      pr.head_sha && FULL_SHA.test(pr.head_sha)
-        ? pr.head_sha
-        : (await api.prLifecycle(pr.repo, pr.number, accountId)).head_sha;
-    await api.applyPrLifecycle(pr.repo, pr.number, accountId, head, {
+    if (!head || !FULL_SHA.test(head)) {
+      const now = await go.api.prLifecycle(pr.repo, pr.number, accountId);
+      go = press();
+      if (!go) throw refuse("notReadYet");
+      if ((head && !sameCommit(head, now.head_sha)) || !now.actions.includes(action)) {
+        throw refuse("rows.moved");
+      }
+      head = now.head_sha;
+    }
+    await go.api.applyPrLifecycle(pr.repo, pr.number, accountId, head, {
       type: action,
     } as ForgePrLifecycleAction);
   } catch (cause) {
-    if (action === "close") {
-      const now = await api.getPr(pr.repo, pr.number, accountId).catch(() => null);
+    if (action === "close" && go && !(cause instanceof NotSentError)) {
+      const now = await go.api.getPr(pr.repo, pr.number, accountId).catch(() => null);
       if (now?.summary.state === "closed") return;
     }
     throw cause;
