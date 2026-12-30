@@ -332,6 +332,7 @@ import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { pushStash, readStashes, resetStashMemory, stashKey } from "@/lib/promptStash";
 import { approvalDrafts, queuedEdits } from "@/lib/sideDrafts";
 import { Composer } from "./Composer";
+import { offeredRoom } from "./offeredRoom";
 
 // The thread loader's own production list, not a hand-written superset.
 await ensureNamespaces(PANE_NAMESPACES.threadPane);
@@ -5408,6 +5409,74 @@ function Seen({ of: shown, look }: { of: string; look: () => void }) {
 it("writes in the direction of the words in the box", () => {
   renderComposer();
   expect(textarea().getAttribute("dir")).toBe("auto");
+});
+
+describe("a suggested prompt and the thread above the composer", () => {
+  /** The composer's height as laid out, and the observer that reports it. */
+  let height = 50;
+  let report: () => void = () => undefined;
+  const suggested = { suggested_prompt: { text: "Run the tests", turn_id: "turn_9" } };
+
+  beforeEach(() => {
+    height = 50;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private readonly callback: () => void;
+        constructor(callback: () => void) {
+          this.callback = callback;
+        }
+        observe(target: Element) {
+          if (target.tagName !== "FIELDSET") return;
+          report = this.callback;
+          report();
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(() => height);
+  });
+
+  const box = (over: Partial<ThreadSummary>) => (
+    <WorkspaceFilesContext.Provider value={fileLister}>
+      <Composer summary={{ ...summary, agent_state: "done", ...over }} />
+    </WorkspaceFilesContext.Provider>
+  );
+
+  it("says how much of the composer's height the offer is, while there is one", () => {
+    const view = render(box({}));
+    expect(offeredRoom()).toBe(0);
+    view.rerender(box(suggested));
+    height = 122;
+    report();
+    expect(offeredRoom()).toBe(72);
+    // The person's own words are not the offer's.
+    typeInto(textarea(), "no, something else");
+    expect(offeredRoom()).toBe(0);
+    view.unmount();
+    expect(offeredRoom()).toBe(0);
+  });
+
+  it("takes no room for one that was there when the thread opened", () => {
+    height = 122;
+    render(box(suggested));
+    expect(offeredRoom()).toBe(0);
+  });
+
+  it("offers nothing while a message is on its way, and again if it was not sent", () => {
+    const pending = { id: "p1", text: "go", attachments: [], at: "", sending: true };
+    mock.state.logs[THREAD] = { ...log([]), pending: [pending] };
+    const view = render(box(suggested));
+    expect(textarea().hasAttribute("data-suggestion")).toBe(false);
+    view.unmount();
+    mock.state.logs[THREAD] = {
+      ...log([]),
+      pending: [{ ...pending, sending: false, unsent: true }],
+    };
+    render(box(suggested));
+    expect(textarea().hasAttribute("data-suggestion")).toBe(true);
+  });
 });
 
 describe("a key held down in the composer", () => {

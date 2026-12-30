@@ -22102,6 +22102,12 @@ header, which the code never did.
   the live line in it. The receipt has a slot of one line whether or not it says anything. Heights
   that belong to the same place in time are the same number in the stylesheet, and a Chromium test
   compares positions.
+- **What cannot have its room beforehand covers the end instead of pushing it.** A suggested prompt
+  (ADR-143) comes by itself a moment after a reply and makes the phone's composer 72 px taller.
+  Keeping that room free on every thread would waste it, and floating the offer would hide its text
+  or the thread's. The composer says how much of its height is the offer's (`offeredRoom.ts`), and
+  following stops that far short of the end. The receipt and the empty space around it are covered,
+  with a two-line offer also the lower edge of the reply's actions, and scrolling shows them. The composer growing for the person's own words still moves the thread.
 - **The virtualizer writes positions itself, as `top`.** `directDomUpdates` moves the rows below a
   growing one in the resize observer's own frame. Its default is a 3D transform, which gives each row
   a compositor layer and its text greyscale edges on Windows and Linux, so rein uses `position`.

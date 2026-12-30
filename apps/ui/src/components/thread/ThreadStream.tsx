@@ -33,8 +33,9 @@ import {
   restoredOffset,
 } from "@/lib/store/streamPlaces";
 import { cn } from "@/lib/utils";
+import { offeredRoom } from "./offeredRoom";
 import { QueuedTurn } from "./QueuedTurn";
-import { StreamFollow } from "./streamFollow";
+import { AT_END_PX, StreamFollow } from "./streamFollow";
 import { measuredOrViewport } from "./streamRect";
 import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
@@ -292,21 +293,34 @@ export function ThreadStream({
   const [mountedIn] = useState(placesGeneration);
   // Whether the stream keeps its end in sight (see `streamFollow.ts`). The
   // pin and cancel reach the virtualizer through a ref: it is made below.
-  const virtualizerRef = useRef<{ scrollToEnd: () => void; cancelScroll: () => void } | null>(null);
+  const virtualizerRef = useRef<{
+    scrollToEnd: () => void;
+    scrollToOffset: (offset: number) => void;
+    cancelScroll: () => void;
+  } | null>(null);
   const turnCount = useRef(turns.length);
   turnCount.current = turns.length;
   const [jumpShown, setJumpShown] = useState(restoreAt !== null);
   // The turns as last drawn, for handlers set up once.
   const turnsRef = useRef(turns);
   turnsRef.current = turns;
+  /** The turn shortcuts go on from the newest turn. */
+  const atNewest = () => {
+    focusTurn.current = Math.max(0, turnCount.current - 1);
+    focusTurnId.current = turnsRef.current[focusTurn.current]?.id ?? null;
+  };
   const [follow] = useState(
     () =>
       new StreamFollow(restoreAt === null, {
         pin: () => {
           virtualizerRef.current?.scrollToEnd();
-          focusTurn.current = Math.max(0, turnCount.current - 1);
-          focusTurnId.current = turnsRef.current[focusTurn.current]?.id ?? null;
+          atNewest();
         },
+        pinTo: (top) => {
+          virtualizerRef.current?.scrollToOffset(top);
+          atNewest();
+        },
+        room: offeredRoom,
         cancel: () => virtualizerRef.current?.cancelScroll(),
         onChange: (following) => setJumpShown(!following),
       }),
@@ -471,6 +485,11 @@ export function ThreadStream({
     if (rows.length > 0) follow.request();
   }, [signature, rows.length, follow]);
 
+  // A suggestion offered under the thread takes room in this commit: said now,
+  // so that no pin still settling goes on to the end it moved.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the suggestion is the trigger
+  useLayoutEffect(() => follow.resized(), [summary.suggested_prompt, follow]);
+
   // Whoever sends wants to see it, wherever they had scrolled. Pending rows
   // are only ever this device's own; one that comes back after a restart was
   // written long before.
@@ -529,7 +548,7 @@ export function ThreadStream({
     return {
       row: top?.index ?? 0,
       inside: top !== undefined && offset - top.start > 4,
-      atEnd: scroller.scrollHeight - scroller.clientHeight - offset <= 8,
+      atEnd: scroller.scrollHeight - scroller.clientHeight - offset <= AT_END_PX + offeredRoom(),
     };
   }, [virtualizer]);
   const loadEarlier = useCallback(() => void loadEarlierTurns(threadId), [threadId]);

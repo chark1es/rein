@@ -138,6 +138,7 @@ import { scopedThreadId } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import { sizesItself } from "./AnswerField";
 import { composerMessage } from "./composerMessage";
+import { watchOfferedRoom } from "./offeredRoom";
 import {
   boxMetrics,
   type PhoneBoxWidth,
@@ -655,9 +656,14 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // The harness's prediction of the next message (ADR-143), offered only in an
   // empty box with nothing in the way: no running turn, no queued message open
   // for editing, a daemon in reach.
+  // A message on its way is the next prompt: offering one until its turn starts
+  // would make the box taller and shorter again under it.
+  const onItsWay = useApp(
+    (state) => state.logs[summary.thread_id]?.pending?.some((message) => !message.unsent) ?? false,
+  );
   const suggestion = useOfferedSuggestion(summary, {
     empty: text.length === 0 && attachments.attachments.length === 0 && references.length === 0,
-    blocked: editing !== null || running || !writable || sending || newThreadOpen,
+    blocked: editing !== null || running || !writable || sending || onItsWay || newThreadOpen,
   });
   /**
    * Why Send (or an edit's Save) is off although there is something to send,
@@ -835,6 +841,15 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       if (frame) cancelAnimationFrame(frame);
     };
   }, [isPhone]);
+
+  // The room an offered suggestion takes is told to the thread, which then
+  // does not move for it.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another thread, or the other layout's root, is measured afresh
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    return watchOfferedRoom(root);
+  }, [isPhone, summary.host, summary.thread_id]);
 
   // A phone has no Tab or Escape key: it is told about the button instead.
   const announceWords = useCallback(
@@ -1857,6 +1872,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         ref={rootRef}
         {...editor.dropTargetProps}
         aria-label={t("label")}
+        data-offered={suggestion.text !== null ? "" : undefined}
         className="q-ph-composer"
         style={{ margin: 0, minWidth: 0, position: "relative" }}
         onBlur={(event) => {
@@ -1947,6 +1963,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         ref={rootRef}
         {...editor.dropTargetProps}
         aria-label={t("label")}
+        data-offered={suggestion.text !== null ? "" : undefined}
         className="q-composer"
         style={{ margin: 0, minWidth: 0, position: "relative" }}
         onBlur={(event) => {
