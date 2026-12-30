@@ -2122,20 +2122,13 @@ fn commit_pinned(
         None => None,
     };
 
-    // Staging goes to the real index before the hooks run, so a commit that
-    // fails after it puts the index back as it was.
-    let mut backup = None;
-    let stages = include_unstaged || paths.is_some();
-    if stages {
+    if include_unstaged || paths.is_some() {
         refuse_conflict_markers(workspace, paths.as_deref(), &budget)?;
-        backup = Some(
-            git::IndexBackup::take(workspace, budget.read()?).ok_or_else(|| {
-                GitActionError::Local(
-                    "Could not preserve the original index. Nothing was staged.".into(),
-                )
-            })?,
-        );
     }
+    // Even a staged-only commit runs hooks that can reset the index.
+    let mut backup = git::IndexBackup::take(workspace, budget.read()?).ok_or_else(|| {
+        GitActionError::Local("Could not preserve the original index. Nothing was staged.".into())
+    })?;
     let plan = CommitPlan {
         workspace,
         message,
@@ -2148,17 +2141,12 @@ fn commit_pinned(
         budget: &budget,
     };
     let action = format!("rein commit {}", uuid::Uuid::now_v7().simple());
-    if let Err(error) = stage_and_commit(&plan, &mut backup, &action) {
-        if !stages {
+    let mut attempted = false;
+    if let Err(error) = stage_and_commit(&plan, &mut backup, &action, &mut attempted) {
+        if !attempted {
             return Err(error);
         }
-        return Err(undo_staging(
-            workspace,
-            &target,
-            backup.as_ref(),
-            error,
-            backups,
-        ));
+        return Err(undo_staging(workspace, &target, &backup, error, backups));
     }
 
     // The commit landed. Nothing below may report it as failed: a retry would
@@ -2275,19 +2263,27 @@ const MAYBE_STAGED: &str = "Files rein staged for this commit may still be stage
 fn undo_staging(
     workspace: &Path,
     target: &CommitTarget,
-    backup: Option<&git::IndexBackup>,
+    backup: &git::IndexBackup,
     error: GitActionError,
     backups: Option<&Path>,
 ) -> GitActionError {
-    let Some(backup) = backup else {
-        return error.with_note(
-            "Files rein staged for this commit may still be staged, because the staging before it could not be kept.",
-        );
-    };
     let recover = |failure: GitActionError| match backups.and_then(|root| backup.recovery(root)) {
         Some(note) => failure.with_note(&note),
         None => failure,
     };
+    if !backup.added() {
+        // Only a hook or another writer could have changed this index.
+        // Offer inspection without ever overwriting the newer staging.
+        return if backup.untouched(workspace, STATUS_TIMEOUT) {
+            error
+        } else {
+            recover(
+                error.with_note(
+                    "The index may have changed. Review the staged files before retrying.",
+                ),
+            )
+        };
+    }
     // The commit's own budget may be what ran out.
     let budget = CommitBudget {
         limit: STATUS_TIMEOUT,
@@ -2327,8 +2323,9 @@ fn undo_staging(
 /// so the caller can undo exactly that when this fails.
 fn stage_and_commit(
     plan: &CommitPlan<'_>,
-    backup: &mut Option<git::IndexBackup>,
+    backup: &mut git::IndexBackup,
     action: &str,
+    attempted: &mut bool,
 ) -> Result<(), GitActionError> {
     let &CommitPlan {
         workspace,
@@ -2396,16 +2393,15 @@ fn stage_and_commit(
             let mut prepare = || {
                 check()?;
                 crate::server::check_effect().map_err(|e| GitActionError::Conflict(e.message))?;
-                if let Some(backup) = backup.as_mut() {
-                    backup.prepare_add(workspace, run, input.as_deref(), budget.read()?);
-                }
+                backup.prepare_add(workspace, run, input.as_deref(), budget.read()?);
                 check()?;
-                if backup.as_ref().is_some_and(|backup| !backup.unchanged()) {
+                if !backup.unchanged() {
                     return Err(GitActionError::Conflict("The index changed during staging preparation. Review the new staged changes before trying again.".into()));
                 }
                 Ok(())
             };
             prepare()?;
+            *attempted = true;
             git_write_input(
                 workspace,
                 run,
@@ -2414,9 +2410,7 @@ fn stage_and_commit(
                 prepare,
                 budget,
             )?;
-            if let Some(backup) = backup.as_mut() {
-                backup.staged();
-            }
+            backup.staged();
         }
     }
 
@@ -2544,6 +2538,7 @@ fn stage_and_commit(
     only_chosen()?;
     recheck()?;
     check()?;
+    *attempted = true;
     if let Err(error) = git_write_output(
         workspace,
         &args,

@@ -3607,6 +3607,37 @@ mod lock_retry_unix {
     }
 
     #[test]
+    fn a_switch_before_the_first_add_does_not_offer_recovery() {
+        let repo = Repo::new();
+        repo.git(&["branch", "other"]);
+        repo.write("a.txt", "change");
+        install_hook(&repo, "pre-commit", "exit 1");
+        let scratch = tempfile::tempdir().unwrap();
+        let fake = scratch.path().join("git");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\ngit \"$@\" || exit $?\ncase \" $* \" in *' add '*) if test -n \"$GIT_INDEX_FILE\"; then unset GIT_INDEX_FILE; git -C '{}' symbolic-ref HEAD refs/heads/other; fi;; esac\n",
+                repo.path().display()
+            ),
+        );
+        let error = with_git(fake, || {
+            commit_pinned(
+                repo.path(),
+                "Rejected",
+                true,
+                None,
+                None,
+                Some(scratch.path()),
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(error, GitActionError::Conflict(_)), "{error}");
+        assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), "refs/heads/other");
+        assert!(!error.to_string().contains("GIT_INDEX_FILE"), "{error}");
+    }
+
+    #[test]
     fn a_switch_after_staging_stops_the_initial_commit_without_a_lock_retry() {
         let repo = Repo::new();
         repo.git(&["branch", "other"]);
@@ -4514,31 +4545,33 @@ fn a_hook_replacing_a_staged_empty_file_with_intent_to_add_keeps_its_intent() {
 #[cfg(unix)]
 #[test]
 fn a_rejected_commit_that_resets_head_keeps_the_original_partial_staging() {
-    let repo = Repo::new();
-    let backups = tempfile::tempdir().unwrap();
-    let initial = repo.head();
-    repo.write("b.txt", "another commit\n");
-    repo.git(&["commit", "-am", "Second"]);
-    repo.write("a.txt", "partial\n");
-    repo.git(&["add", "a.txt"]);
-    repo.write("a.txt", "whole\n");
-    install_hook(
-        &repo,
-        "pre-commit",
-        "git reset --mixed HEAD^ || exit 2; exit 1",
-    );
-    let error = commit_pinned(
-        repo.path(),
-        "Rejected",
-        true,
-        None,
-        None,
-        Some(backups.path()),
-    )
-    .unwrap_err();
-    assert_eq!(repo.head(), initial);
-    assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "");
-    assert_original_staging(&repo, &error, "partial\n");
+    for include_unstaged in [true, false] {
+        let repo = Repo::new();
+        let backups = tempfile::tempdir().unwrap();
+        let initial = repo.head();
+        repo.write("b.txt", "another commit\n");
+        repo.git(&["commit", "-am", "Second"]);
+        repo.write("a.txt", "partial\n");
+        repo.git(&["add", "a.txt"]);
+        repo.write("a.txt", "whole\n");
+        install_hook(
+            &repo,
+            "pre-commit",
+            "git reset --mixed HEAD^ || exit 2; exit 1",
+        );
+        let error = commit_pinned(
+            repo.path(),
+            "Rejected",
+            include_unstaged,
+            None,
+            None,
+            Some(backups.path()),
+        )
+        .unwrap_err();
+        assert_eq!(repo.head(), initial);
+        assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "");
+        assert_original_staging(&repo, &error, "partial\n");
+    }
 }
 
 #[cfg(unix)]

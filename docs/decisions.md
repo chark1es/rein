@@ -23361,7 +23361,10 @@ Pre-push hooks get the cancellable 30-minute safety ceiling for long writes.
 A forge request after a push retains its own time allowance. Closing the
 app after dispatch does not cancel either step. Revoking access still does.
 
-For a rejected commit, compare four versions of the index. Start with the
+Keep the original index before a staged-only commit too. A rejecting hook
+can reset it even when rein never ran add. Offer inspection if that index
+changed. A refusal before either write needs no recovery copy.
+For a rejected commit with staging, compare four versions of the index. Start with the
 original, predict what add would stage without hooks, then inspect the real
 post-add result and the latest index. With no staging or rejecting hooks,
 use the post-add result as the prediction. Each batch pays for a config

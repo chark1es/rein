@@ -1034,8 +1034,12 @@ impl IndexBackup {
         self.shared = self.shared || self.staged.is_none();
     }
 
+    pub(crate) fn added(&self) -> bool {
+        self.staged.is_some() || self.shared
+    }
+
     /// Whether the index still stages what it did before rein's first `add`.
-    fn untouched(&self, dir: &Path, limit: Duration) -> bool {
+    pub(crate) fn untouched(&self, dir: &Path, limit: Duration) -> bool {
         let Some(before) = &self.before else {
             return !self.index.exists();
         };
