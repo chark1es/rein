@@ -15,7 +15,9 @@ that holds the conversation. Ask a full-access agent to find it with
 `conversation_import_scan`. The first call lists projects. A second call
 with the chosen `project_key` lists individual sessions. Pass that key and
 the exact `session_id` to `conversation_import`. Omitting the ID picks the
-most recent session in the project. If the full transcript names another
+most recent session in the project. If a newer transcript's folder is
+still unknown after the search, rein stops. Scan again or name the exact
+session ID to rule out unrelated transcripts. If the full transcript names another
 session or project, rein stops before creating a thread or sending the
 optional prompt. When a session was imported earlier, rein also checks
 that the existing thread still belongs to the selected checkout before

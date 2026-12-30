@@ -19,6 +19,7 @@ pub(super) struct Budget {
     /// Decoded bytes still available for finding a folder past the preview.
     pub search: Cell<u64>,
     pub deferred: Cell<bool>,
+    pub lookup: bool,
 }
 
 impl Budget {
@@ -28,6 +29,7 @@ impl Budget {
             cancel: Cancel::new(),
             search: Cell::new(super::FOLDER_SEARCH_BYTES),
             deferred: Cell::new(false),
+            lookup: false,
         }
     }
 

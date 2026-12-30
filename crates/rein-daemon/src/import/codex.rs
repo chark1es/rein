@@ -82,8 +82,9 @@ pub(super) fn peek(path: &Path, head: &Budget) -> Result<Peek, SkipReason> {
     while let Some(record) = budget.next_preview::<TranscriptRecord>(
         &mut records,
         head,
-        cwd.usable.is_some(),
-        has_visible && session_id.is_some(),
+        &cwd,
+        has_visible,
+        session_id.is_some(),
     )? {
         if budget.past_preview() && cwd.usable.is_none() && preview.is_none() {
             preview = Some((

@@ -1730,7 +1730,7 @@ fn scan_blocking(
         }
         let located = match examined {
             Examined::Located(located) => *located,
-            Examined::Hidden | Examined::Commands => continue,
+            Examined::Hidden | Examined::Commands | Examined::Deferred(_) => continue,
             Examined::Unusable(warning) => {
                 warnings.push(warning);
                 continue;
@@ -1933,6 +1933,9 @@ struct Located {
 /// What reading a transcript's head found.
 enum Examined {
     Located(Box<Located>),
+    /// A single import could not establish the project. Only a native
+    /// session id can rule this file out for a named lookup.
+    Deferred(Option<String>),
     /// Nothing to offer, and nothing the person needs to hear about.
     Hidden,
     Commands,
@@ -1945,6 +1948,7 @@ enum Examined {
 #[derive(Default)]
 struct Heads {
     cache: cache::HeadCache,
+    lookup: bool,
     search_spent: u64,
     identities: HashMap<PathBuf, Result<Checkout, SkipReason>>,
     cancel: Cancel,
@@ -1972,6 +1976,7 @@ fn examine(
         cancel: heads.cancel.clone(),
         search: allowance.into(),
         deferred: false.into(),
+        lookup: heads.lookup,
     };
     let peek = heads
         .cache
@@ -1984,6 +1989,13 @@ fn examine(
             ImportSource::Codex => codex::peek(&candidate.path, &bytes),
         });
     heads.search_spent += allowance - bytes.search.get();
+    if heads.lookup && bytes.deferred.get() {
+        return Examined::Deferred(
+            peek.ok()
+                .filter(|p| p.named_session)
+                .and_then(|p| p.session_id),
+        );
+    }
     // Claude sidechains share the main transcript's id. An invisible
     // copy must not reserve it. Codex rewinds supersede even on failure.
     if candidate.source == ImportSource::ClaudeCode

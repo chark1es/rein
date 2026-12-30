@@ -96,6 +96,7 @@ pub(crate) struct ImportedSession {
 #[derive(Default)]
 struct Walk {
     project: Option<SessionProject>,
+    deferred: bool,
     /// Transcripts that cannot be imported, and why.
     unusable: Vec<(PathBuf, String)>,
     /// The picker window ended before all transcripts were seen.
@@ -115,6 +116,8 @@ struct Lookup {
     /// Both paths see this many newest files. One more head is reserved
     /// for looking up an older transcript by filename.
     window: usize,
+    #[cfg(test)]
+    search_spent: u64,
 }
 
 impl Lookup {
@@ -126,6 +129,7 @@ impl Lookup {
         &self,
         project_key: &str,
         named: Option<&str>,
+        lookup: bool,
         warnings: &mut Vec<String>,
         mut visit: impl FnMut(FoundSession, bool) -> ControlFlow<()>,
     ) -> Walk {
@@ -137,6 +141,9 @@ impl Lookup {
         let mut heads = Heads {
             cache: self.cache.clone(),
             cancel: self.cancel.clone(),
+            lookup,
+            #[cfg(test)]
+            search_spent: self.search_spent,
             ..Heads::default()
         };
         let names = Arc::new(names::CodexNames::new(&self.codex_home));
@@ -154,6 +161,15 @@ impl Lookup {
             }
             let located = match examine(&candidate, &self.home, &self.imported, &mut heads, true) {
                 Examined::Located(located) => *located,
+                Examined::Deferred(id) => {
+                    if let (Some(want), Some(saw)) = (named, id.as_deref())
+                        && want != saw
+                    {
+                        continue;
+                    }
+                    walk.deferred = true;
+                    break;
+                }
                 Examined::Hidden => continue,
                 Examined::Commands => {
                     if named.is_some_and(|id| file_names_session(&candidate.path, id)) {
@@ -235,7 +251,7 @@ impl Lookup {
         let mut met = 0usize;
         let mut sessions = Vec::new();
         let mut more = false;
-        let walk = self.walk(project_key, None, &mut warnings, |found, owned| {
+        let walk = self.walk(project_key, None, false, &mut warnings, |found, owned| {
             if owned || !seen.insert(found.identity()) {
                 return ControlFlow::Continue(());
             }
@@ -271,12 +287,12 @@ impl Lookup {
     /// thread `except`.
     fn find(
         &self,
-        project_key: &str,
+        key: &str,
         session_id: Option<&str>,
         except: &ThreadId,
     ) -> Result<FoundSession, ProtoError> {
         let mut result = None;
-        let walk = self.walk(project_key, session_id, &mut Vec::new(), |found, owned| {
+        let walk = self.walk(key, session_id, true, &mut Vec::new(), |found, owned| {
             match session_id {
                 Some(id) if found.session.session_id.as_deref() != Some(id) => {
                     return ControlFlow::Continue(());
@@ -293,6 +309,13 @@ impl Lookup {
             result = Some(Ok(found));
             ControlFlow::Break(())
         });
+        if walk.deferred {
+            return Err(ProtoError::new(
+                ProtoErrorCode::Conflict,
+                "A newer saved conversation could not be checked.",
+                "Scan again or specify the exact session id.",
+            ));
+        }
         if let Some(result) = result {
             return result;
         }
@@ -306,7 +329,7 @@ impl Lookup {
             return Err(ProtoError::plain(ProtoErrorCode::InvalidRequest, reason));
         }
         let message = match (&walk.project, session_id) {
-            (None, _) => format!("No saved conversations of `{project_key}` were found."),
+            (None, _) => format!("No saved conversations of `{key}` were found."),
             (Some(project), Some(_)) => {
                 format!(
                     "{} has no saved conversation with that session id.",
@@ -598,6 +621,8 @@ impl ImportService {
             imported: self.claims().await?,
             owned: self.owned().await?,
             window: MAX_HEADS - 1,
+            #[cfg(test)]
+            search_spent: 0,
         })
     }
 }

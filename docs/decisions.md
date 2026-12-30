@@ -9161,7 +9161,8 @@ was already connected. The `~` home folder was read once and kept across compute
   hosted forges known to ignore its case (github.com, gitlab.com, bitbucket.org, codeberg.org),
   since a self-hosted server may serve `Team/API` and `team/api` as two repositories.
   For a home-relative SSH path on other hosts, grouping and clone reuse prefix the key
-  with a digest of the explicit login. The conventional `git` login keeps the HTTPS key.
+  with a digest of the login. An omitted login gets its own digest because SSH chooses
+  the account. The conventional `git`, `gitea`, `forgejo` and `gogs` logins keep the HTTPS key.
   Memory keeps its existing host/path spelling so saved fork splits still apply. No
   `git` process runs; an older daemon sends none. Every project the daemon returns carries it (an
   add, a rename, a finished clone and a clone that reopened a folder), so a new checkout joins its
@@ -23136,6 +23137,9 @@ folder searches beyond the first 200 lines. Start with the newest files.
 On exhaustion use the original preview without caching it. On the next scan
 give the interrupted file a full allowance, or move on if it already used
 one by itself. Keep examining previews in order so newer copies still win.
+For a single import, read through setup that names no folder even after
+the search allowance runs out. Stop if an unfinished search could still
+match the requested conversation.
 Cache completed previews until a missing folder returns, the chosen folder
 disappears or the transcript changes. Allow one minute for the picker or a
 batch start to respond. Run at most two full scans at a time on dedicated
