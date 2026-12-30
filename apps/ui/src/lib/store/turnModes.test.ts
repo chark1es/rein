@@ -14,6 +14,11 @@ const working = {
   turns: [{ id: "turn_1", items: [{ kind: "tool" }] }],
 } as unknown as ThreadLog;
 
+/** Nothing of the turn yet but the person's own message. */
+const starting = {
+  turns: [{ id: "turn_1", items: [{ kind: "message", role: "user" }] }],
+} as unknown as ThreadLog;
+
 afterEach(resetTurnModesForTests);
 
 /** What the turn may still have after the thread's mode went through `modes`. */
@@ -28,10 +33,17 @@ function heldAfter(
 }
 
 describe("the mode a running turn may still have", () => {
-  it("is the one it began in for Codex, stricter or looser", () => {
+  it("is the loosest Codex may have been sent its prompt in", () => {
     expect(heldAfter("codex", ["full_access", "approval_required"])).toBe("full_access");
-    expect(heldAfter("codex", ["approval_required", "full_access"])).toBe("approval_required");
     expect(heldAfter("codex", ["full_access", "approval_required", "full_access"])).toBeNull();
+    // The turn is announced before its prompt goes out. Full access picked in
+    // between is that turn's own, so approval is not promised for it, not even
+    // when the mode is taken back.
+    expect(heldAfter("codex", ["approval_required", "full_access"], starting)).toBeNull();
+    expect(heldAfter("codex", ["approval_required", "full_access"])).toBeNull();
+    expect(heldAfter("codex", ["approval_required", "full_access", "approval_required"])).toBe(
+      "full_access",
+    );
     // Until that turn is over: the next one begins in the thread's own.
     heldAfter("codex", ["full_access", "approval_required"]);
     noteTurnMode("t", summary("codex", "approval_required", "turn_2"));
@@ -41,7 +53,7 @@ describe("the mode a running turn may still have", () => {
   it("is the thread's own at once for Claude Code, but for Plan and a session still starting", () => {
     expect(heldAfter("claude_code", ["full_access", "approval_required"])).toBeNull();
     expect(heldAfter("claude_code", ["full_access", "plan"])).toBe("full_access");
-    expect(heldAfter("claude_code", ["full_access", "approval_required"], undefined)).toBe(
+    expect(heldAfter("claude_code", ["full_access", "approval_required"], starting)).toBe(
       "full_access",
     );
   });

@@ -23,22 +23,22 @@ const AUTONOMY: Record<RuntimeMode, number> = {
 const looser = (a: RuntimeMode, b: RuntimeMode) => (AUTONOMY[a] >= AUTONOMY[b] ? a : b);
 
 /**
- * When a running turn takes up a mode it is given, as each harness has it
- * (`set_runtime_mode` in `crates/rein-harness`):
+ * Whether a session that runs takes a mode up at once, as far as anybody can
+ * say (`set_runtime_mode` in `crates/rein-harness`). Only Claude Code confirms
+ * the change on the running session, and Plan mode waits for a fresh one where
+ * this one remembers permissions, which the summary does not say. The others:
  *
- * - Codex carries the mode with each turn it starts: the next one.
- * - Claude Code confirms the change on the running session, at once. Plan mode
- *   waits for a fresh session where this one remembers permissions, which the
- *   summary does not say.
+ * - Codex carries the mode with each prompt it is sent. A turn is announced
+ *   before its prompt goes out, which can take a while (a checkpoint, another
+ *   computer's grant), so a change in between is in force for that very turn,
+ *   and nothing says whether it came in time.
  * - OpenCode's rules are written to the session at once, but nothing says that
  *   a turn already running reads them again.
  * - An ACP agent takes it at once, or only when it is started again: that
  *   depends on the agent.
  */
-export function modeStarts(harness: HarnessKind, mode: RuntimeMode): "now" | "next" | "unclear" {
-  if (harness === "codex") return "next";
-  if (harness === "claude_code" && mode !== "plan") return "now";
-  return "unclear";
+export function takenAtOnce(harness: HarnessKind, mode: RuntimeMode): boolean {
+  return harness === "claude_code" && mode !== "plan";
 }
 
 /** A running turn: the mode the thread has, and the one the turn may still have. */
@@ -53,7 +53,11 @@ function sessionRuns(log: ThreadLog | undefined, turnId: string): boolean {
   return turn?.items.some((item) => item.kind !== "message" || item.role !== "user") ?? false;
 }
 
-/** Takes up what a thread's summary says now; `id` is its merged-list id. */
+/**
+ * Takes up what a thread's summary says; `id` is its merged-list id, and `log`
+ * its transcript as it was then. Every summary counts, also one that the next
+ * replaces before anything is drawn: the turn may have taken up its mode.
+ */
 export function noteTurnMode(id: string, summary: ThreadSummary, log?: ThreadLog): void {
   const known = turns.get(id);
   let next: Turn | undefined;
@@ -63,10 +67,10 @@ export function noteTurnMode(id: string, summary: ThreadSummary, log?: ThreadLog
     if (known?.id !== turnId) next = { id: turnId, mode, may: mode };
     else if (known.mode === mode) return;
     else {
-      const starts = modeStarts(summary.harness, mode);
       // A session that is still starting has the settings it was started with.
-      const now = starts === "now" && sessionRuns(log, turnId);
-      const may = now ? mode : starts === "next" ? known.may : looser(known.may, mode);
+      const taken = takenAtOnce(summary.harness, mode) && sessionRuns(log, turnId);
+      // Otherwise the looser one, for as long as this turn runs (ADR-322).
+      const may = taken ? mode : looser(known.may, mode);
       next = { id: turnId, mode, may };
     }
   }
@@ -92,7 +96,11 @@ export function onTurnModes(listener: () => void): () => void {
 type Slice = { threads: Record<string, ThreadSummary>; logs: Record<string, ThreadLog> };
 type Threads = Slice & { focus: MachineKey | null; elsewhere: Record<MachineKey, Slice> };
 
-/** Follows every computer's threads. Takes up only the summaries that changed. */
+/**
+ * Follows every computer's threads as they are in the store. The summaries that
+ * come one by one are noted as they are folded in (`flushEvents`); this takes up
+ * the lists that are read whole.
+ */
 export function watchTurnModes(store: {
   getState(): Threads;
   subscribe(listener: () => void): () => void;

@@ -126,4 +126,38 @@ describe("folding live events", () => {
     vi.advanceTimersByTime(0);
     expect(store.queuedEventCountForTests()).toBe(0);
   });
+
+  it("notes a mode the thread had between two others of one flush", async () => {
+    const { heldTurnMode } = await import("./turnModes");
+    let seq = 0;
+    const says = (runtime_mode: string) => {
+      seq += 1;
+      const summary = {
+        thread_id: "t",
+        host: "atlas",
+        harness: "opencode",
+        title: "T",
+        runtime_mode,
+        active_turn_id: "turn_1",
+        agent_state: "thinking",
+        queued_count: 0,
+        queue_revision: 0,
+      };
+      for (const listener of fake.events) {
+        listener({
+          seq,
+          event: { type: "thread_upserted", ...summary },
+        } as unknown as EventEnvelope);
+      }
+    };
+    const held = () => heldTurnMode(store.fixedThreadId("t"));
+    says("approval_required");
+    store.flushEvents();
+    expect(held()).toBeNull();
+    // The window slept while somebody else went to Full access and back.
+    says("full_access");
+    says("approval_required");
+    store.flushEvents();
+    expect(held()).toBe("full_access");
+  });
 });

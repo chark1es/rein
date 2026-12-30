@@ -222,7 +222,7 @@ import { forgetRefusedSend, noteRefusedSend, resetRefusedSendsForTests } from ".
 import { forgetStreamPlaces } from "./streamPlaces";
 import { mergeThreadList } from "./threadList";
 import { inTurn } from "./threadTurns";
-import { watchTurnModes } from "./turnModes";
+import { noteTurnMode, watchTurnModes } from "./turnModes";
 
 export type Theme = "light" | "dark" | "system";
 
@@ -2491,11 +2491,22 @@ export function flushEvents(): void {
       return state;
     }
   }
+  /**
+   * A summary is noted as it is folded in, with the transcript as it is at that
+   * point: a mode the thread had for a moment only may be the running turn's.
+   */
+  const noteMode = ({ event }: EventEnvelope, key: MachineKey | null, folded: AppState) => {
+    if (event.type !== "thread_upserted") return;
+    const { type: _type, ...summary } = event;
+    const id = summary.thread_id;
+    noteTurnMode(key === null ? id : scopedThreadId(key, id), summary, folded.logs[id]);
+  };
   for (const { envelope, app } of batch) {
     // An event belongs to the computer whose connection sent it, whichever
     // one is in front by the time it is applied (ADR-115).
     if (app === null || app === client) {
       next = fold(next, envelope, app ?? client);
+      if (!failed.has(envelope)) noteMode(envelope, next.focus, next);
       continue;
     }
     const key = clientKeys.get(app);
@@ -2514,6 +2525,7 @@ export function flushEvents(): void {
       for (const threadId of adoptedStarts.splice(mark)) rereadInFront(key, threadId);
     }
     if (applied === composed) continue;
+    if (!failed.has(envelope)) noteMode(envelope, key, applied);
     next = { ...next, elsewhere: { ...next.elsewhere, [key]: sliceOf(applied) } };
   }
   if (next !== before) setState(next);
