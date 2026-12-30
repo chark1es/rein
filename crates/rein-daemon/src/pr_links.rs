@@ -23,7 +23,8 @@ mod watch_memory;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -1814,6 +1815,7 @@ impl PrLinkService {
                     && let Some(watch) = watched.watchers.get_mut(thread_id.as_str())
                 {
                     // The forge answers again.
+                    watched.limits = 0;
                     watched.outages = 0;
                     watched.retry_at = None;
                     if watch.generation != generation {
@@ -1844,6 +1846,9 @@ impl PrLinkService {
                 }
             }
             Err(error) => {
+                if let PrSourceError::RateLimited { retry_after } = &error {
+                    self.pause(&key, *retry_after);
+                }
                 tracing::debug!(
                     repo = %repo.full_name(),
                     pr = number,
@@ -2214,13 +2219,7 @@ impl PrLinkService {
         let snapshot = match read {
             Ok(snapshot) => snapshot,
             Err(PrSourceError::RateLimited { retry_after }) => {
-                let pause = retry_after
-                    .filter(|seconds| *seconds > 0)
-                    .unwrap_or(DEFAULT_RATE_LIMIT_PAUSE_SECS)
-                    .max(5);
-                if let Some(watched) = self.lock_watches().prs.get_mut(key) {
-                    watched.paused_until = Some(Instant::now() + Duration::from_secs(pause));
-                }
+                self.pause(key, retry_after);
                 return;
             }
             Err(PrSourceError::Transient(message)) => {
@@ -2255,6 +2254,7 @@ impl PrLinkService {
             let Some(watched) = prs.get_mut(key) else {
                 return;
             };
+            watched.limits = 0;
             watched.outages = 0;
             watched.retry_at = None;
             watched.observe(
@@ -2375,6 +2375,16 @@ impl PrLinkService {
         watched.watchers.remove(thread_id.as_str());
         if watched.watchers.is_empty() {
             watches.prs.remove(key);
+        }
+    }
+
+    fn pause(&self, key: &PrKey, retry_after: Option<u64>) {
+        if let Some(watched) = self.lock_watches().prs.get_mut(key) {
+            let fallback = (DEFAULT_RATE_LIMIT_PAUSE_SECS << watched.limits.min(3)).min(600);
+            let seconds = retry_after.filter(|n| *n > 0).unwrap_or(fallback).max(5);
+            watched.limits = watched.limits.saturating_add(1);
+            let until = Instant::now() + Duration::from_secs(seconds.min(86400 * 365));
+            watched.paused_until = Some(watched.paused_until.map_or(until, |old| old.max(until)));
         }
     }
 
@@ -2642,6 +2652,7 @@ struct WatchedPr {
     /// Shared by every watcher: a rate limit applies to the account, not to
     /// one thread, so a new watch never clears it.
     paused_until: Option<Instant>,
+    limits: u32,
     /// Reads in a row the forge could not answer, and when the next may run.
     outages: u32,
     retry_at: Option<Instant>,
@@ -5654,6 +5665,28 @@ pub(crate) mod tests {
         assert!(!refused(http(408)));
         assert!(!refused(ForgeError::Network("no route".into())));
         assert!(!refused(ForgeError::Parse("half a page".into())));
+    }
+
+    #[tokio::test]
+    async fn secondary_throttles_back_off_until_a_successful_poll() {
+        let (service, source, sink) = service().await;
+        watched(&service, &sink, &thread("th_secondary")).await;
+        tokio::time::pause();
+        source.reset_calls();
+        source.set(|state| state.error = Some(PrSourceError::RateLimited { retry_after: None }));
+        for (i, seconds) in [120, 240].into_iter().enumerate() {
+            service.poll_once().await;
+            tokio::time::advance(Duration::from_secs(seconds - 1)).await;
+            service.poll_once().await;
+            assert_eq!(source.get_pr_calls(), i + 1);
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        tokio::time::resume();
+        source.set(|state| state.error = None);
+        alice_commented(&source);
+        service.poll_once().await;
+        service.poll_once().await;
+        assert_eq!(sink.wakes().len(), 1);
     }
 
     #[tokio::test]

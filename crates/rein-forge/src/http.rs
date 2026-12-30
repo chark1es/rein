@@ -758,7 +758,15 @@ impl ForgeHttp {
 
     fn rate_limited(&self, headers: &HeaderMap, message: &str) -> ForgeError {
         let retry_after_secs = retry_after(headers);
-        let retry_at = retry_at(headers);
+        // With requests left, GitHub's primary reset does not describe
+        // the secondary throttle. Keep Retry-After if one was provided.
+        let retry_at = if self.forge == ForgeKind::GitHub
+            && header_u64(headers, "x-ratelimit-remaining").is_some_and(|n| n > 0)
+        {
+            None
+        } else {
+            retry_at(headers)
+        };
         ForgeError::RateLimited {
             forge: self.forge,
             retry_after_secs,
@@ -2759,6 +2767,30 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "the 403 paused the client"
         );
+    }
+
+    #[tokio::test]
+    async fn secondary_limit_does_not_inherit_the_primary_reset() {
+        let server = wiremock::MockServer::start().await;
+        let http = github(&server);
+        for (remaining, delay) in [("4900", None), ("4900", Some(35)), ("0", None)] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-ratelimit-reset", "2000000000".parse().unwrap());
+            headers.insert("x-ratelimit-remaining", remaining.parse().unwrap());
+            if delay.is_some() {
+                headers.insert("retry-after", "35".parse().unwrap());
+            }
+            let Some(ForgeError::RateLimited {
+                retry_at,
+                retry_after_secs,
+                ..
+            }) = http.forbidden_rate_limit_in(&headers, "secondary rate limit")
+            else {
+                panic!("expected a limit");
+            };
+            assert_eq!(retry_at.is_some(), remaining == "0");
+            assert_eq!(retry_after_secs, delay);
+        }
     }
 
     /// GitHub's secondary limit is a `403` whose body names it.
