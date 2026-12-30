@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { GitThreadStatus, ThreadSummary } from "@/gen";
+import type { GitPushTarget, GitThreadStatus, ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const request = vi.hoisted(() => vi.fn());
@@ -722,6 +722,47 @@ describe("what the panel sends is what it shows", () => {
     expect(sent("git_push")).toHaveLength(1);
   });
 
+  it.each([
+    [
+      "an amended commit",
+      { head_commit: LATER },
+      "feature/widget · aaaaaaa → origin",
+      "feature/widget · ccccccc → origin",
+    ],
+    [
+      "another push address",
+      { push_target: { ...(AT.push_target as object), url: "git@public:acme/widget.git" } },
+      "→ origin (https://github.com/acme/widget.git)",
+      "→ origin (git@public:acme/widget.git)",
+    ],
+  ])("shows %s beside what it was until the next press", async (_what, change, was, is) => {
+    await shown();
+    now = { ...AT, ...change } as GitThreadStatus;
+    await changed();
+    fireEvent.click(await screen.findByRole("button", { name: "Look again" }));
+    await waitFor(() => expect(button("Push").disabled).toBe(false));
+    // The counts and files are the same: only this says what is different.
+    expect(screen.getByText(/^Before:/).textContent).toContain(was);
+    expect(screen.getByText(/^Now:/).textContent).toContain(is);
+    fireEvent.click(button("Push"));
+    await waitFor(() => expect(screen.queryByText(/^Before:/)).toBeNull());
+  });
+
+  it("pushes and opens nothing while the daemon cannot say where to", async () => {
+    const { push_target: _, ...nowhere } = AT;
+    now = { ...nowhere, remote_count: 2 };
+    await shown();
+    expect(screen.getByText(/rein does not guess where a push goes/)).toBeTruthy();
+    expect(screen.getByText("git config remote.pushDefault <remote>")).toBeTruthy();
+    for (const name of ["Push", "Commit & push", "Create pull request…"]) {
+      expect(button(name).disabled).toBe(true);
+    }
+    // A commit goes nowhere.
+    fireEvent.click(button("Commit"));
+    await waitFor(() => expect(sent("git_commit")).toHaveLength(1));
+    expect(sent("git_push")).toEqual([]);
+  });
+
   it("pins nothing it was not told by an older daemon", async () => {
     now = STATUS;
     await shown();
@@ -977,12 +1018,47 @@ describe("CreatePullRequestDialog", () => {
     ).toBe(true);
   });
 
+  it("takes no detected remote for a branch the daemon knows no destination for", async () => {
+    respond((body) => {
+      if (body.type === "forge_detect_repo") {
+        return { type: "forge_repos", repos: [{ remote: "origin", repo: REPO, url: "u" }] };
+      }
+      throw new Error(`unexpected ${body.type}`);
+    });
+    render(
+      <CreatePullRequestDialog
+        summary={THREAD}
+        status={{ ...STATUS, head_commit: "a".repeat(40), remote_count: 2 }}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+    await screen.findByText(/rein does not guess where a push goes/);
+    const open = screen.getByRole("button", { name: "Open pull request" });
+    expect((open as HTMLButtonElement).disabled).toBe(true);
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it("opens nothing once what it was written for has moved, and keeps the text", async () => {
     const onLookAgain = vi.fn();
     const dialog = (moved: "commit" | null) => (
       <CreatePullRequestDialog
         summary={THREAD}
-        status={{ ...STATUS, head_commit: "a".repeat(40) }}
+        status={{
+          ...STATUS,
+          head_commit: "a".repeat(40),
+          push_target: {
+            remote: "origin",
+            url: "https://github.com/acme/widget.git",
+            repo: REPO as GitPushTarget["repo"],
+            branch: "feature/widget",
+            remote_branch_exists: true,
+            ahead: 2,
+            behind: 0,
+            default_branch: "main",
+            ahead_of_default: 2,
+          },
+        }}
         moved={moved}
         onLookAgain={onLookAgain}
         open

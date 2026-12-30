@@ -615,6 +615,36 @@ export function movedSince(seen: GitThreadStatus, now: GitThreadStatus): Moved |
   return sameDestination(seen, now) ? null : "remote";
 }
 
+/**
+ * Whether this daemon says where a push goes. One that does and names no
+ * `push_target` could not decide it: several remotes, or none. An older one
+ * says nothing either way.
+ */
+export function namesDestination(status: GitThreadStatus): boolean {
+  return (
+    status.push_target != null ||
+    status.remote_count !== undefined ||
+    status.head_commit !== undefined
+  );
+}
+
+/** Whether a push is known to have nowhere to go, so none may be sent. */
+export function lacksDestination(status: GitThreadStatus): boolean {
+  return namesDestination(status) && pushTarget(status) === null;
+}
+
+/** The branch, commit and place to push to, as one string: what a press says yes to. */
+export function placeKey(status: GitThreadStatus | null): string {
+  const target = status && pushTarget(status);
+  return JSON.stringify([
+    status?.branch,
+    status?.head_commit,
+    target?.remote,
+    target?.url,
+    target?.repo,
+  ]);
+}
+
 /** Whether both are on the same branch and push it to the same place. */
 export function sameDestination(a: GitThreadStatus, b: GitThreadStatus): boolean {
   const [from, to] = [pushTarget(a), pushTarget(b)];

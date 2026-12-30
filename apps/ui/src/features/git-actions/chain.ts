@@ -14,6 +14,7 @@ import {
   type ForgeContext,
   type GitChainAction,
   type GitStep,
+  lacksDestination,
   pullRequestBase,
 } from "./logic";
 
@@ -169,11 +170,15 @@ export function isConflict(cause: unknown): boolean {
  * URL. A commit-only chain is not refused over a remote it never uses. An older
  * daemon names no commit, and then neither does the pin; "" is a branch with no
  * commit yet, which is something to hold on to like any other.
+ *
+ * Null when there is nothing to pin: no branch, or a push whose place the daemon
+ * could not decide. It would refuse or choose by itself, so nothing is sent.
  */
 export function chainTarget(status: GitThreadStatus, action: GitChainAction): GitTarget | null {
   if (status.branch === null) return null;
   const target = status.push_target ?? null;
   const pushes = CHAIN_STEPS[action].some((step) => step !== "commit");
+  if (pushes && lacksDestination(status)) return null;
   return {
     ...(status.head_commit === undefined ? {} : { head_commit: status.head_commit }),
     branch: status.branch,

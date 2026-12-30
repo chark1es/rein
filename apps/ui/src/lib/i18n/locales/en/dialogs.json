@@ -221,6 +221,13 @@
       "branch": "This workspace is on another branch now than the one shown here. Look again before you go on.",
       "commit": "This branch has another latest commit now than the one shown here. Look again before you go on.",
       "remote": "A push would go somewhere else now than shown here. Look again before you go on."
+    },
+    "noCommitYet": "no commit yet",
+    "before": "Before: {{place}}",
+    "now": "Now: {{place}}",
+    "noDestination": {
+      "several": "This workspace has several remotes and none is origin, so rein does not guess where a push goes. Choose one in a terminal, then refresh:",
+      "none": "This workspace has no remote, so there is nowhere to push to."
     }
   },
   "pullRequest": {
@@ -359,6 +366,11 @@
       "detached": "This workspace has no branch checked out now, not {{before}}, so rein stopped.",
       "commit": "{{branch}} has another latest commit now than when you looked, so rein stopped.",
       "remote": "A push from {{branch}} would go somewhere else now than when you looked, so rein stopped."
+    },
+    "elsewhere": {
+      "title": "The new branch pushes somewhere else",
+      "body": "{{branch}} was created, but it would push to {{now}}, not to {{before}}. Nothing was committed or pushed.",
+      "nowhere": "nowhere"
     }
   },
   "guest": {
