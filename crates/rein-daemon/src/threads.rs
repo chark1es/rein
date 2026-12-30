@@ -26805,20 +26805,14 @@ impl Inner {
             // Text gathered in this iteration, applied even when the manager
             // is closing (see the `closed` check below).
             let mut gathered: Option<Gathered> = None;
-            // Settle held output before anything read after it, so releasing it
-            // keeps the adapter's order. A dispatch that left `Claimed` (the
-            // write failed, the turn was stopped or settled) never accepted
-            // this attempt: drop what it held. A current attempt whose
-            // acceptance is durable gives its events back to the queue to apply
-            // in order. Acceptance alone is not enough: the completion gate and
-            // the promoted-write hold both re-hold output until the journal has
-            // the acceptance, so releasing earlier would release and re-hold the
-            // same events in an endless loop while SQLite is busy.
+            // A Stop can arrive after the adapter reported its only
+            // completion but before the journal accepted the boundary.
+            // Replay that attempt in order: the adapter may already have
+            // retired its turn id, so cancel will produce no second event.
+            // A failed or replaced attempt still loses its held output.
             if let Some((dispatch, attempt)) = held_owner.as_ref()
                 && !held.is_empty()
             {
-                let holding =
-                    dispatch.state() == DispatchState::Claimed && dispatch.holds_attempt(*attempt);
                 let active = {
                     let record = handle.lock().await;
                     record
@@ -26826,11 +26820,18 @@ impl Inner {
                         .as_ref()
                         .is_some_and(|active| Arc::ptr_eq(&active.dispatch, dispatch))
                 };
-                if !holding || !active {
+                let state = dispatch.state();
+                let stopped = state == DispatchState::ClaimedStopped
+                    && dispatch.write_accepted()
+                    && dispatch.write_attempt() == *attempt;
+                if !active
+                    || !dispatch.holds_attempt(*attempt)
+                    || (state != DispatchState::Claimed && !stopped)
+                {
                     held.clear();
                     held_counted = 0;
                     held_owner = None;
-                } else if dispatch.write_durable() {
+                } else if stopped || dispatch.write_durable() {
                     // The held events were read after anything already in
                     // `pending`, so they belong behind it, in their own order.
                     pending.extend(held.drain(..));
@@ -26967,6 +26968,17 @@ impl Inner {
             // that is not durable yet keeps both: releasing it here would hand
             // the accumulated events back to the top of the loop only to be
             // re-held, and a completion among them must wait for the journal.
+            // A Stop while the pump was reading must take the same
+            // path above before this later event can settle the turn.
+            if !buffered
+                && let Some((dispatch, _)) = held_owner.as_ref()
+                && !held.is_empty()
+                && dispatch.state() == DispatchState::ClaimedStopped
+                && dispatch.write_accepted()
+            {
+                lookahead = Some(event);
+                continue;
+            }
             if !buffered
                 && let Some((dispatch, attempt)) = held_owner.as_ref()
                 && !held.is_empty()
@@ -61044,6 +61056,47 @@ mod tests {
         assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
         assert_eq!(prompts.get(), vec![RESTART_CONTINUE_PROMPT.to_owned()]);
         restarted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stop_releases_the_only_completion_while_the_boundary_keeps_failing() {
+        let journal = FlakyJournal::in_memory().await;
+        let host = HostId::new("host_test");
+        let fake = FakeHarness::new()
+            .with_kind(HarnessKind::Codex)
+            .with_ignored_interrupt();
+        let manager = open_test_manager_with_journal(fake, host.clone(), journal.clone()).await;
+        let workspace = tempfile::tempdir().unwrap();
+        let mut events = manager.subscribe();
+        journal.fail_boundaries.store(usize::MAX, Ordering::SeqCst);
+        let mut request = new_thread(host, workspace.path(), "done at the provider");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), journal.boundary_failed.notified())
+            .await
+            .unwrap();
+        let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+        let dispatch = handle
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .unwrap()
+            .dispatch
+            .clone();
+        assert!(wait_until(|| dispatch.held_holds() > 0).await);
+        manager.interrupt(&created.thread_id).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                settled_turn(&mut events, &created.turn_id)
+            )
+            .await
+            .unwrap(),
+            TurnStatus::Completed
+        );
+        assert!(handle.lock().await.active.is_none());
+        manager.shutdown().await;
     }
 
     #[tokio::test]
